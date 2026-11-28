@@ -76,6 +76,19 @@ class IndependentRelationalWriteRecoveryE2ETest extends ContainerTestBase {
         assertThat(attempt.exitCode()).isNotZero();
         var pending = storedIntent(processes);
         assertThat(pending.state()).isEqualTo("PENDING");
+        var failed = processes.status(pending.queryId());
+        assertThat(failed.state()).isEqualTo("FAILED");
+        assertThat(failed.error()).isNotNull();
+        assertThat(failed.resultDisposition()).isEqualTo(ResultDisposition.NONE);
+        assertThat(failed.resultEndpoint()).isNull();
+        assertThat(processes.reports().deliveries().stream()
+                .map(ProcessStatusReportRelay.Delivery::report)
+                .filter(report -> pending.queryId().equals(report.queryId()) && "FINISHED".equals(report.state())))
+                .anySatisfy(report -> {
+                    assertThat(report.canonicalTaskReport()).isNotNull();
+                    assertThat(report.writeResult()).isNotNull();
+                    assertThat(report.writeResult().commitMetadata()).isNotEmpty();
+                });
         // For Lance the pointer and journal share one PostgreSQL transaction.
         // The same fault leaves the staged data unpublished until recovery.
         requireRows(processes, table, target != Target.LANCE);

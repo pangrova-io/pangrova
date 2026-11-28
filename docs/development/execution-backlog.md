@@ -45,7 +45,6 @@ description: "Pangrova 查询与写入优化、Java 类型和包更名及单机�
 |---|---|
 | A1/B1 | `QueryAdmission` 与 PostgreSQL query journal。以 `QueryManagerDurableAcceptanceTest`、`JdbcQueryStateJournalIntegrationTest` 为定向入口。 |
 | A2/B2 | `QueryTerminalCleanup`、`QueryOwnershipTracker`、Native owner 释放和租约退役。以 `CoordinatorFailoverOrphanE2ETest`、`IndependentClientCancellationE2ETest` 和 `ReadCompletionDatabaseBudgetE2ETest` 复核。 |
-| A3 | `ResultDisposition` 贯通 HTTP、CLI 与 Flight。独立进程夹具覆盖 STREAM 和 NONE，另需核对迟到 Ready、失败 EOF 与取消交错。 |
 | A4/B3 | `PersistentTenantOverloadE2ETest` 已有独立双 Coordinator 固定到达率路径，`AsyncSubmitSaturationE2ETest` 覆盖提交压力。需要同机当前版本的数据与阶段归因。 |
 | A6 | `WorkerHeartbeatBootstrap` 发布全 Worker 在途总量，`WorkerPlacementWork` 对该总量与本 Coordinator 本地计数取最大值。两者的重叠与外部负荷需要分别核对。参考 `SplitPlacementWeightTest` 和 `WorkerHeartbeatIdentityTest`。 |
 | A7/A8 | `NativeS3ReadEvidenceE2ETest` 是对象存储 I/O 与读取身份定向入口。验收聚焦受支持格式、精确对象身份与删除语义。 |
@@ -309,6 +308,10 @@ Paimon 最新定向 32 项通过，其中枚举预算 11 项，分布式删除�
 同源独立进程另通过延迟 Ready 1 项。夹具扣住真实 Worker 任务提交，期间客户端显示
 `PENDING`、无端点且尚未排空。转发原始提交后，独立 CLI 读到 42，查询成功并退还槽位。
 见 `delivery-independent-delayed-ready.log`。
+写入确认失败 3 项在同一组角色上通过，覆盖 Iceberg、Paimon 和 Lance。实际 Native 完成报告
+已带提交分片。拒绝 PostgreSQL 提交确认时，客户端看到 `FAILED`、`NONE` 和空端点，
+写入保留原 fingerprint 和 `PENDING`。Coordinator 重启后确认原写入并读回精确行。
+见 `delivery-independent-failed-write-disposition.log`。
 
 ### 2026-11-29 Paimon 枚举验收
 
@@ -363,7 +366,6 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
 |---|---|---|
 | A1 · WP1.1 HTTP 受理、幂等与准入 | 普通新受理单条 INSERT，真实双 Coordinator 并发重放取回同一签名回执并实际释放 | 在组合故障中覆盖 Worker 退出、响应丢失、未知提交及 principal 隔离。核对正常路径 SQL 计数。见 B1/B3 |
 | A2 · WP1.2 查询所有权与物理排空 | 已有签名回执定向转发、精确派发和退出凭证、租约与槽位同事务退还、本地 Flight 排空与持久接管 | 验证同机独立进程退出、旧实例迟到报告、租约过期、同名实例替换、接管与客户端重连。分别证明 Native 任务与结果、Shuffle、快照 pin 和槽位退役，并检查对外 DRAINED 的发布时间。覆盖已发布写入的成功保留和无运行所有者的回收。见 B1/B2/B6/B7 |
-| A3 · WP1.3 结果状态 | 同源双 Worker 验证空 Flight 流、无结果集写入，以及 EOF 后仍可取消并实际释放 | 补写入分片已经退出后提交失败的客户端与持久状态契约。见 B2/B6/B8 |
 | A4 · WP2 关键路径归因与容量 | 已有准备排队/执行、Worker 回报、胜出超时和全局物理排空等观测，本地真实 PostgreSQL 已验证排空计数不重复 | 跑同机固定到达率矩阵，覆盖短长查询、租户过载、目录阻塞、终态报告压力和 durable commit。关联真实提交、规划、ACK、JNI 创建、首末批、终态和排空，分离连接池、锁和实际执行时间。按 B3 证明饱和时独立查询与取消仍能推进 |
 | A6 · WP3.3 分片工作量与 Worker 放置 | 窗口合并持久认领，已纳入冻结 split、交换字节和精确在途计数。已区分本地预留与进入派发的 attempt | 补多 Coordinator 样本传播和并发放置验证。核对 Worker incarnation、样本新鲜度、ACK、派发前回滚、在途与心跳重叠以及实际释放。按格式、冷热、删除文件和并发校准打包/放置，测分配等待和最长任务。共享样本不可扩大查询授权 |
 | A7 · WP3.4 物理读取覆盖 | Parquet/Iceberg 支持基于合法范围读取并共享对象长度，Lance/Paimon 已有各自的整文件或范围约束 | 验证受保护产物贯穿授权与读取的整对象身份、本地对象存储的 GET/HEAD 次数，以及删除文件较大时的成本与位置正确性。范围不得重叠或缺失，需核对整文件对照、删除语义、投影、压缩和对象版本不匹配。见 A8 |
