@@ -728,6 +728,14 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
   严格日志扫描另发现依赖包中 Folly 和 libc++ 的整数诊断，继续通过仓库的
   `build-darwin-asan-folly.py` 资格化依赖后复跑。见 `delivery-native-asan-qualified-sources.log`、
   原始 `ctest.log` 和 `delivery-native-asan-abseil-recheck.log`。
+- B6 已验收。私有 LLVM 17.0.6 下核对 Folly ABI 配置一致，按固定 Folly 和 libc++
+  补丁重建并重新链接 ASan Native。新插桩 JNI SHA-256 为
+  `62ff6c88cd28e09e49dddf7042a06663c709ab334371e241fa17014faa6c0ca4`。
+  用 `run-native-tests.py` 跑写批、位置删除、删除向量、创建与排空、
+  Native Flight、Shuffle 和依赖包定向测试。使用 `detect_leaks=0:halt_on_error=1`，
+  148 项全部通过，32.86 s，严格日志扫描通过。结合最终 Flight、300 次长稳及同机对照，
+  B6 验收齐全。见 `delivery-darwin-qualified-asan-folly.log`、
+  `delivery-native-asan-qualified-targeted.log` 和 `native-asan-qualified-targeted.xml`。
 
 ## A 实现工作包与单项验证 {#remaining-work}
 
@@ -743,18 +751,10 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
 `PaimonDistributedDeleteCommitTest#missingStagedObjectReceiptsLeaveCleanupPending` 验证缺少
 对象回执时保留回收义务。共 6 项通过，见 `delivery-qualified-authority-boundaries.log`。
 
-## B 单机联合验收 {#production-acceptance}
-
-| ID | 现有本地证据 | 仍需交付 |
-|---|---|---|
-| B6 | 66 项 Java Profile 与 Native 回报合同回归，300 次同机长稳。最终同源包通过 4 项 Flight 与双 Shuffle Service 定向验证、4,392 项 Release CTest 和 96 条交错对照 | 跑完本机受影响 Native 所有权与并发路径的 sanitizer |
-
 ## 仍需跑通的专项与设计门槛 {#focused-probes}
 
-- **A11/B6 数据面。** 区分 Native 出口首包、队列、每次 push、实际关闭与跨流饥饿。若出口带宽饱和、消费持有资源主导或单出口是显著瓶颈，再评估并行 endpoint、范围有序合并或 spooling。复核 ORDER BY/LIMIT、EOF、取消和实际释放。分别归因对象 I/O、解码、Velox CPU、缓存、reclaim 和 spill。
+- **A11 数据面。** 在远端响应未知时，分别记录实际在途 I/O、对象可见性、写入关闭与存储权威证据。
 - **A12/A13 写入和混合负载。** 计量本地与对象存储的文件尺寸、文件数、写放大和 catalog/commit/journal 锁等待。验证来源重放窗口和受保护对象的清理边界。单列后台 compaction、索引、检索和物化刷新对前台 P95 的影响，检索需保留 recall/Top-K 正确性。
-- **B6 单机计量。** 最终角色包复核 Flight 运行与实际排空。阶段百分位分开量测，
-  样本足够时报告 P99。
 
 ## 运行合同与关闭门槛 {#hard-gates}
 
