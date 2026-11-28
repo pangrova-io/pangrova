@@ -736,6 +736,9 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
   148 项全部通过，32.86 s，严格日志扫描通过。结合最终 Flight、300 次长稳及同机对照，
   B6 验收齐全。见 `delivery-darwin-qualified-asan-folly.log`、
   `delivery-native-asan-qualified-targeted.log` 和 `native-asan-qualified-targeted.xml`。
+- 用相同的插桩二进制及本机选项再执行全量 CTest，`--parallel 4` 下 4,392 项通过，
+  584.07 s。仓库 runner 对全量保存的日志扫描通过。见
+  `delivery-native-asan-qualified-full.log` 和 `native-asan-qualified-full.xml`。
 
 ## A 实现工作包与单项验证 {#remaining-work}
 
