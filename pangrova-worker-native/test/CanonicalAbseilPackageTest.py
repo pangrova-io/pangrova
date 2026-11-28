@@ -40,8 +40,9 @@ class CanonicalAbseilPackageTest(unittest.TestCase):
                 body += '  if(NOT target MATCHES "^absl::")\n'
                 body += '    message(FATAL_ERROR "Raw SDK Abseil archive remains")\n  endif()\n'
                 body += '  get_target_property(location "${target}" IMPORTED_LOCATION_RELEASE)\n'
+                body += '  file(REAL_PATH "${location}" canonical_location)\n'
                 prefix = OPTIONS.package.resolve().parents[2] / "lib"
-                body += f'  string(FIND "${{location}}" "{prefix}/" prefix_position)\n'
+                body += f'  string(FIND "${{canonical_location}}" "{prefix}/" prefix_position)\n'
                 body += '  if(NOT prefix_position EQUAL 0)\n'
                 body += '    message(FATAL_ERROR "Target escaped selected package: ${location}")\n'
                 body += "  endif()\nendforeach()\n"
