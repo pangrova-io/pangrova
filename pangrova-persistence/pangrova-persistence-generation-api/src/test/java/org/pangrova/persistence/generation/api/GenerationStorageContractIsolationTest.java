@@ -81,8 +81,8 @@ class GenerationStorageContractIsolationTest {
                             template, List.of(), List.of(), true);
             Class<?> purposeType = loader.loadClass(GenerationGraphPurpose.class.getName());
             Object graph = graphType.getConstructor(int.class, purposeType, List.class, List.class, List.class)
-                    .newInstance(2, purposeType.getField("ARTIFACT_GENERATION").get(null),
-                            List.of(stage), List.of(), List.of());
+                    .newInstance(graphType.getField("FORMAT_VERSION").getInt(null),
+                            purposeType.getField("ARTIFACT_GENERATION").get(null), List.of(stage), List.of(), List.of());
             Class<?> scopeType = loader.loadClass(DeferredAuthorizationScope.class.getName());
             Class<?> tableType = loader.loadClass(QualifiedTableName.class.getName());
             Object table = tableType.getConstructor(String.class, String.class, String.class)
@@ -146,8 +146,27 @@ class GenerationStorageContractIsolationTest {
         for (Class<?> record : records) {
             assertThat(record.isRecord()).isTrue();
             assertThat(record.getClassLoader()).isSameAs(loader);
-            assertThat(record.getConstructors()).hasSize(1);
-            for (var component : record.getRecordComponents()) {
+            var components = record.getRecordComponents();
+            var canonicalTypes = java.util.Arrays.stream(components)
+                    .map(java.lang.reflect.RecordComponent::getType).toArray(Class<?>[]::new);
+            var canonical = record.getConstructor(canonicalTypes);
+            switch (record.getSimpleName()) {
+                case "PreparedPartition" -> {
+                    assertThat(components[components.length - 1].getName()).isEqualTo("inputRange");
+                    var compatibility = record.getConstructor(
+                            java.util.Arrays.copyOf(canonicalTypes, components.length - 1));
+                    assertThat(record.getConstructors()).containsExactlyInAnyOrder(canonical, compatibility);
+                }
+                case "InputRange" -> assertThat(record.getConstructors())
+                        .containsExactlyInAnyOrder(canonical, record.getConstructor(int.class, int.class));
+                default -> assertThat(record.getConstructors()).containsExactly(canonical);
+            }
+            for (var constructor : record.getConstructors()) {
+                for (var parameter : constructor.getGenericParameterTypes()) {
+                    requireStorageSignatureWithoutJdbc(parameter);
+                }
+            }
+            for (var component : components) {
                 requireStorageSignatureWithoutJdbc(component.getGenericType());
             }
         }
