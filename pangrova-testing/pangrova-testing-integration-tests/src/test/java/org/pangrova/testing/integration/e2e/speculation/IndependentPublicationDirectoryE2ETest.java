@@ -3,10 +3,12 @@ package org.pangrova.testing.integration.e2e.speculation;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.common.client.session.RetryPolicy;
+import org.pangrova.common.enums.QueryWaitTarget;
 import org.pangrova.materialization.api.domain.MaterializationId;
 import org.pangrova.persistence.materialization.postgresql.JdbcMaterializationCatalog;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.E2ETest;
+import org.pangrova.transport.client.exception.TransportException;
 
 import javax.sql.DataSource;
 import java.sql.SQLException;
@@ -18,6 +20,8 @@ import java.util.Map;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
 import static org.pangrova.testing.integration.e2e.speculation.ProcessQueryResults.awaitResult;
 import static org.pangrova.testing.integration.e2e.speculation.ProcessQueryResults.consumeAndDrain;
 
@@ -45,6 +49,90 @@ class IndependentPublicationDirectoryE2ETest extends ContainerTestBase {
                                     + " and " + reader.retainDiagnostics()));
                     throw failure;
                 }
+            }
+        }
+    }
+
+    @Test
+    @org.junit.jupiter.api.parallel.ResourceLock("pangrova-shuffle-acceptance-aws-properties")
+    void replacingTheResultWorkerReleasesTheGenerationPinAndRemoteShuffleTogether() throws Exception {
+        try (var processes = IndependentLocalProcesses.remoteShuffle()) {
+            try {
+                verifyPublishedResultWorkerLoss(processes);
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException(
+                        "Published read recovery diagnostics at " + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
+    private static void verifyPublishedResultWorkerLoss(IndependentLocalProcesses processes) throws Exception {
+        var flight = ResultProtocol.GRPC_TLS;
+        processes.startCoordinatorAndFirstWorker();
+        processes.createSourceCatalog();
+        processes.command("CREATE TABLE " + SOURCE + " (id BIGINT)", flight);
+        for (int id = 1; id <= 4; id++) {
+            processes.command("INSERT INTO " + SOURCE + " VALUES (" + id + ")," + "(" + id + ")", flight);
+        }
+        processes.query("CREATE DYNAMIC TABLE " + DYNAMIC + " TARGET_LAG = 'PT5M' AS SELECT id FROM " + SOURCE,
+                flight);
+        var name = MaterializationId.parse(ProcessSecurityAuthority.TENANT + "/" + DYNAMIC);
+        var catalog = new JdbcMaterializationCatalog(processes.metadataDataSource());
+        UUID generation = catalog.findPublished(name).orElseThrow().generation().value();
+        processes.startSecondWorker();
+        var sql = "SELECT id, COUNT(*) AS occurrences FROM " + DYNAMIC + " GROUP BY id ORDER BY id";
+
+        try (var client = processes.coordinatorClientBuilder().retryPolicy(RetryPolicy.NONE).build()) {
+            var query = client.beginQuery(sql, Map.of());
+            var id = query.submission().queryId();
+            long deadline = System.currentTimeMillis() + Duration.ofSeconds(60).toMillis();
+            var endpoint = awaitResult(query, deadline);
+            await("published snapshot and shuffle allocation retained by the same query")
+                    .atMost(Duration.ofSeconds(30)).untilAsserted(() -> {
+                        assertThat(readerPins(processes.metadataDataSource(), id)).containsExactly(generation);
+                        assertThat(hasRemoteAllocation(processes.metadataDataSource(), id)).isTrue();
+                        assertThat(processes.remoteShuffleObjectsReleased()).isFalse();
+                        assertThat(processes.activeTenantReservations()).isOne();
+                    });
+            var worker = processes.reports().registrations().stream()
+                    .map(ProcessStatusReportRelay.Registration::request)
+                    .filter(request -> request.resultServerPort() == endpoint.port()
+                            && request.httpHost().equals(endpoint.host()))
+                    .findFirst().orElseThrow();
+            processes.crashWorker(worker.workerId());
+            assertThatThrownBy(() -> client.openResult(endpoint, deadline).close())
+                    .isInstanceOf(TransportException.class);
+            assertThat(readerPins(processes.metadataDataSource(), id)).containsExactly(generation);
+            assertThat(processes.activeTenantReservations()).isOne();
+            processes.replaceExitedWorker(worker.workerId());
+
+            long recoveryDeadline = System.currentTimeMillis() + Duration.ofSeconds(60).toMillis();
+            var status = query.awaitStatus(QueryWaitTarget.DRAINED, recoveryDeadline);
+            while (!Boolean.TRUE.equals(status.drained())) {
+                status = query.awaitStatus(QueryWaitTarget.DRAINED, recoveryDeadline);
+            }
+            assertThat(status.state()).isEqualTo("FAILED");
+            assertThat(readerPins(processes.metadataDataSource(), id)).isEmpty();
+            assertThat(hasRemoteAllocation(processes.metadataDataSource(), id)).isFalse();
+            assertThat(processes.remoteShuffleObjectsReleased()).isTrue();
+            assertThat(processes.activeTenantReservations()).isZero();
+            assertThat(catalog.findPublished(name).orElseThrow().generation().value()).isEqualTo(generation);
+
+            var rerun = client.beginQuery(sql, Map.of());
+            long rerunDeadline = System.currentTimeMillis() + Duration.ofSeconds(30).toMillis();
+            consumeAndDrain(client, rerun, awaitResult(rerun, rerunDeadline), List.of(1L, 2L, 3L, 4L), rerunDeadline);
+            assertThat(processes.activeTenantReservations()).isZero();
+        }
+    }
+
+    private static boolean hasRemoteAllocation(DataSource source, String queryId) throws SQLException {
+        try (var connection = source.getConnection();
+                var statement = connection.prepareStatement(
+                        "SELECT 1 FROM shuffle.shuffle_allocation WHERE query_id=?")) {
+            statement.setString(1, queryId);
+            try (var rows = statement.executeQuery()) {
+                return rows.next();
             }
         }
     }
