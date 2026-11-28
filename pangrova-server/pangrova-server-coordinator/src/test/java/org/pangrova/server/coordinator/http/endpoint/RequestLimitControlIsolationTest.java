@@ -133,10 +133,17 @@ class RequestLimitControlIsolationTest {
 
     @Test
     void authenticatedRegistrationRejectsDeclaredEnvelopeOverflow() throws Exception {
-        var response = postRegistration("Bearer " + SECRET,
-                HttpRequest.BodyPublishers.ofByteArray(
-                        new byte[WorkerRegistrationRequest.MAX_REGISTRATION_BODY_BYTES + 1]));
+        var body = HttpRequest.BodyPublishers.fromPublisher(subscriber -> {
+            throw new AssertionError("Oversized registration body was requested");
+        }, WorkerRegistrationRequest.MAX_REGISTRATION_BODY_BYTES + 1L);
+        var request = HttpRequest.newBuilder(base.resolve("/v1/workers/register"))
+                .header("Authorization", "Bearer " + SECRET)
+                .expectContinue(true)
+                .POST(body)
+                .build();
+        var response = client.send(request, HttpResponse.BodyHandlers.ofString());
         assertThat(response.statusCode()).isEqualTo(413);
+        assertThat(response.body()).contains("PAYLOAD_TOO_LARGE");
     }
 
     @Test
