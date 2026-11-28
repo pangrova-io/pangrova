@@ -264,6 +264,43 @@ sanitizer 结果仍只覆盖该目标。
 当前可见的 Pangrova GitHub 组织仓库只包含本项目。仓内插件随 reactor 构建，
 同版本部署时需要用各外部插件的源码重新构建。
 
+### PostgreSQL 路径预算
+
+| 路径 | 已验收的语句增量 |
+|---|---|
+| 普通查询完成 | 当前所有者 fencing SELECT 1 次，写入 journal SELECT 0 次，单独退役状态读取 0 次。独立进程上另验证 query journal 和 execution 原子退役 1 次。 |
+| 认证查询状态、重连与诊断 | 正常活跃 owner 路径 query journal SELECT 0 次。显式持久回执恢复读取 1 次。不同 principal 的活跃查询状态、取消和 profile 保持 404，随后 journal 或 audit 读取 0 次。 |
+| 普通 INSERT 及提交后物理退出 | 独立 fencing SELECT 2 次，原子 anchor 和租户槽位退役 1 次，materialization attempt 读取 0 次。 |
+| 受管读取准入和策略 | 单表合并登记与目录读取 1 次，独立登记、目录、角色、授权、行策略及 mask SELECT 均为 0。四个不同表经五个 alias 共用 1 次 subject、1 次 policy 读取，初始表准入 4 次。 |
+| Iceberg 具名快照与已发布普通表 | 具名快照正常读取目录指针 2 次，命名空间和表枚举 0 次。热普通查询的精确发布目录、租户目录快照及独立 revision 读取均为 0。 |
+| 版本化统计 | 多表 Join 在有持久统计时合并统计读取 1 次，无持久统计时为 0；独立统计与 catalog 读取均为 0。 |
+| Shuffle 写和读 | 每个已验证写窗口在 1 批、32 批及 128 片时均为 8 条总 SQL。已准入的帧检查、manifest 页和 payload 读取合计 0 条。读窗口续租 2 条，精确读窗口关闭 1 条。 |
+
+复验入口为 `ReadCompletionDatabaseBudgetE2ETest`、`PersistentTenantOverloadE2ETest`、
+`query-peer-http.log`、`shuffle-rejection-verified.log` 和同机对照 CSV。
+模块清单、328 个公共 SPI 类型与 365 个文档类引用、Protobuf golden 和 244 个
+仓库工具用例已复验。Worker、Worker Server 和 Standalone 的静态检查通过。
+Paimon 最新定向 32 项通过，其中枚举预算 11 项，分布式删除与 staged identity 21 项。
+见 `delivery-repository-gates.log`、`delivery-worker-static.log` 和
+`delivery-paimon-scan-and-write.log`。
+
+### 2026-11-29 CDC 与写入接管
+
+- 用 `fe98b8565` 的角色包跑 `IndependentCdcProcessesE2ETest`，7 项中 6 项通过，
+  包括两个连接器的 Worker 丢失与重新派发、Iceberg 已发布快照、maintenance 接管和
+  offset 恢复。Paimon 原夹具在已提交发布声明后使 SDK 无法创建 snapshot 临时文件，
+  随后进程退出。恢复隔离了无法确认结果的 fingerprint 并保留原 offset。
+  见 `delivery-process-matrix.log` 中的 CDC 测试日志。
+- `e72ef2d0f` 将可自动恢复的故障注入到真实 PostgreSQL 发布声明提交之前。测试锁住
+  该事务，检查原 fingerprint 与未提交的发布声明，终止 Coordinator，再确保旧事务回滚。
+  重启复用 fingerprint，发布一个快照后才推进 offset，随后验证暂停/恢复和空闲计数。
+  以相同角色包用 JUnit launcher 各复跑该 Paimon 用例与共用屏障检查的 Iceberg 用例，
+  各通过 1 项。见 `cdc-paimon-before-publication-direct.log` 和
+  `cdc-iceberg-publication-barrier-direct.log`。Paimon 的未知发布隔离仍有连接器专测。
+- 同一角色包的独立关系写入恢复 6 项、双 Worker SQL 与优雅重启 1 项通过。
+  Coordinator orphan 接管在 PostgreSQL 定向夹具通过 3 项。见
+  `delivery-process-matrix.log`。基线与候选角色各 1,180 个 manifest 路径均通过 SHA 校验。
+
 Java 定向测试使用下面的命令结构，日志保留各批传入的选择器和 Maven reactor。
 Paimon、Shuffle 与 journal 的复现命令如下。
 
@@ -292,7 +329,7 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
 | A9 · WP4 跨 Stage 动态过滤 | Iceberg/Paimon 同宽 TINYINT、SMALLINT、INTEGER、BIGINT 及多独立组合已实现，摘要有界。独立双 Worker 已确认晚到过滤的精确 attempt、Native ACK、输出行和实际释放 | 覆盖共享 Stage、其他键、连接器及并行组合。按 split、row group 和字节校准等待成本和晚到对已发 I/O 的影响，保持缺证、NULL、版本不匹配时的结果正确 |
 | A10 · WP5 AQE 与持久读取布局 | 单输入和对齐双输入已有真实 SQL 合并证据，持久单/双侧拆分、接管与最终发布有 PostgreSQL 回归 | 复跑同源部署的 Shuffle → JNI → Flight 混合范围和偏斜用例。验证更复杂输入、Join 类型、NULL、重复键、投机获胜、原有 epoch、重试、durable replay、读取覆盖、最终 producer cohort 和复制上界。用混合负载校准阈值与尾 task。见 B5 |
 | A11 · WP6 Shuffle 撤权、producer 停止与回收 | 已有读写 lease/window、终态封口、实际晚到对象清扫。单次 PUT 确切拒绝时结清本次预留 | 补远端响应未知且对象未出现时的止写证明，覆盖丢 ACK、迟到 PUT、清扫跨页、旧 owner、替换实例和并发 reader。撤销后阻止新的读取/发帧，在途 I/O 与实际退出有证据才删除或交还。本机多实例复跑 SQL 计数、热点并发与故障回归。见 B7 |
-| A12 · WP8 写入日志与 CDC 回执 | 二进制 journal、精确回执、CDC 领导任期和 PostgreSQL 变更订阅已接入，本地写入 journal 有定向验证 | 验证各来源重放窗口、回执回收、提交 ACK 丢失、CDC 断线重连与跨 Coordinator 暂停/恢复。复跑空闲数据库计数，覆盖并发/故障与锁等待。只有目录提交可见且精确发布证明成立才确认成功或前进 offset。见 B8 |
+| A12 · WP8 写入日志与 CDC 回执 | PostgreSQL、Kafka、Paimon/Iceberg 已验证 Worker 丢失重派、Coordinator 接管、可见快照后确认、暂停/恢复和空闲计数 | 补各来源重放窗口和回执回收，组合断线重连、并发和锁等待。目录提交可见且精确发布证明成立后才确认成功或前进 offset。见 B8 |
 | A13 · WP8 暂存文件与 fenced commit | 已接入 Paimon SDK 已上报文件的同 Linux 存储命名空间清理及独立租约回收 | 补未上报文件、Native 物理写出、外部根/对象存储的存储权威。用本地分离存储根和 MinIO 测试，注入部分删除、未知提交、受保护存储身份变化、租约变化和重复清理，验证匹配指纹、实际止写、回收与发布 fencing。覆盖成功快照及遗留孤儿对象，核验保留集合。见 B8 |
 
 ## B 单机联合验收 {#production-acceptance}
