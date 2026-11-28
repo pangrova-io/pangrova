@@ -300,6 +300,20 @@ Paimon 最新定向 32 项通过，其中枚举预算 11 项，分布式删除�
 - 同一角色包的独立关系写入恢复 6 项、双 Worker SQL 与优雅重启 1 项通过。
   Coordinator orphan 接管在 PostgreSQL 定向夹具通过 3 项。见
   `delivery-process-matrix.log`。基线与候选角色各 1,180 个 manifest 路径均通过 SHA 校验。
+- 同一角色包独立 Clustering 2 项、远端 Shuffle 4 项、COPY 5 项、Paimon DELETE
+  16 项、Iceberg V3 deletion vector 12 项通过。远端合并含分组、保留 NULL 与重复的
+  双输入 Join 和选择性交换，实际 Shuffle Service、Coordinator、Worker 与客户端分进程。
+- 双 Worker 夹具首次 19 项通过，1 项 SQL 预算断言要求 5 次。冻结基线和候选
+  都观测到 4 次。定向 Java 调用栈验证快照绑定两次校验、split 枚举前和枚举后各一次。
+  `6bb46994e` 更新对应断言，完整双 Worker 复跑 20 项通过。DECIMAL 扫描 800 行，
+  输出 16 行局部聚合状态，Shuffle payload 9,816 字节。见
+  `baseline-two-worker-decimal-sql-retry.log`、`candidate-decimal-fence-trace-retry.log`
+  和 `delivery-two-worker-fences-rechecked.log`。
+- 按构建规则分别启动 8 个 Native runtime owner JVM。WorkerBootstrap 5 项、
+  NativeExchangeTransportExternal 6 项、WorkerShuffleChannelAdmission 1 项、
+  NativeShuffleEgressContract 1 项、NativeAiFailureProjectionRegistration 1 项、
+  WorkerMembershipAdmission 1 项、COPY 指定版本重启 1 项、本地 governed FILE SQL
+  4 项全部通过。见 `delivery-isolated-native-owners.log`。
 
 Java 定向测试使用下面的命令结构，日志保留各批传入的选择器和 Maven reactor。
 Paimon、Shuffle 与 journal 的复现命令如下。
@@ -339,7 +353,7 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
 | B1 | 48 项 PostgreSQL journal 回归 | 双 Coordinator 并发、未知提交、旧实例与 Worker 故障组合，证明恢复与退役的原子性 |
 | B2 | 已测独立进程签名转发、认证重连与 Flight 取消，普通查询和诊断路径零 journal SELECT，显式历史查找一次 | 把停机、取消和重连放入同一压力用例，核对尾延迟、准确终态与实际排空 |
 | B3 | 双 Coordinator 固定到达率 122 次排空，85 次配额拒绝，阻塞提交与 fenced commit 期间独立查询可推进 | 在固定到达率中叠加阻塞目录、慢对象存储、JNI 和大请求，核对故障超时和实际归还 |
-| B4 | 6 项 Planner 回归，已有局部归约实现和历史双 Worker 对照 | 在同源真实 SQL 量化 identity projection、局部聚合的 CPU、首批/完成时延、实际交换量和跨 Worker 影响 |
+| B4 | 6 项 Planner 和最新双 Worker 20 项通过。DECIMAL 800 行局部归约为 16 行状态，交换 payload 9,816 字节 | 用对照负载量化 identity projection 和局部聚合的 CPU、首批/完成时延与跨 Worker 影响 |
 | B5 | 43 项 PostgreSQL 持久交换回归，已有单/双输入合并对照 | 结合 A10 验证更多输入、 Join/NULL/重复/重试/不同代次、倾斜、混合负载、阈值与尾时延 |
 | B6 | 66 项 Java Profile 与 Native 回报合同回归，已有本地中途断连证据 | 在最新部署产物跑实际 Flight、慢读/断连、失败 EOF 和同机长稳。验证独立客户端阶段、各层内存上界与全资源实际释放。对涉及 Native 所有权或并发的改动，使用当前主机和工具链支持的 sanitizer 跑受影响路径 |
 | B7 | 40 项本地 PostgreSQL/MinIO 回归 | 本机多实例复跑热点并发、慢消费者、并发读写、租约切换、物理清理和每流/每窗口 SQL。覆盖已关闭窗口及保护时间内在途 I/O |
