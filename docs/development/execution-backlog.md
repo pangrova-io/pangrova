@@ -411,7 +411,7 @@ TLS Flight。两段各发出 40 次请求，间隔 125 毫秒，并发上限 4�
 
 ### 2026-11-29 角色包阶段采样
 
-在基线 `b63549583` 和候选角色包 `fdf533c39` 各启动一个 Coordinator、两个 Worker
+在冻结基线 `2225d2d53` 和候选角色包 `fdf533c39` 各启动一个 Coordinator、两个 Worker
 和独立 CLI。按相同次序各运行 7 轮常量、三文件求和、排序取前二。42 次实际结果与
 预期 42、42、[5, 5] 一致，普通查询状态及授权 Profile 访问的 journal SELECT 总计 0。
 常量的阶段数为 1，求和及排序为 2；三个固定文件每次实际 Native 读量为 1,464 字节。
@@ -472,6 +472,13 @@ Iceberg 动态过滤在控制查询先行时曾把两份选中文件读入缓存
 控制查询为 29,913 字节和 40 个 split，结果逐行一致。见
 `final-delivery-physical-two-worker-r2.log`、`final-delivery-physical-two-worker-r3.log`。
 
+`d538a6a64` 在同源角色运行位置删除测量，2 项通过，40.317 秒。小文件有 4,096 行，
+删除文件为 1,779 字节。单分片与 10 个范围逐行一致，Native 记录的读取量为
+99,588 和 414,639 字节。大文件有 32,768 行、402 个 row group 和 16,384 个删除
+位置，未压缩删除文件为 133,199 字节。单分片与 101 个范围同样逐行一致，记录的读取
+量分别为 507,881 和 11,997,921 字节。当前本地删除文件走独立读取入口，以上 Native
+计数不能归因到删除文件本身。见 `final-delivery-physical-delete-cost-r2.log`。
+
 `8705d3835` 的 `RemoteShuffleSqlCoalescingE2ETest#threeInputJoinRetainsOuterRowsAndDuplicatesAcrossRemoteStages`
 使用同源独立 Coordinator、双 Worker、Shuffle Service、PostgreSQL、MinIO 和 Flight。
 FULL JOIN 后接 LEFT JOIN，逐行验证 NULL、未匹配和重复项共 12 行，检查三个精确数据
@@ -497,6 +504,13 @@ FULL JOIN 后接 LEFT JOIN，逐行验证 NULL、未匹配和重复项共 12 行
   上的 1 与 128 chunk 场景均使用 8 条窗口 SQL，读窗口续租 2 条、关闭 1 条，批次
   和块均无同步授权 SQL。两个服务引擎共享权威库，测试覆盖持锁续租、阻塞对象列表时
   其他读/RPC、晚到对象回收和相邻前缀隔离。见 `final-delivery-r2-shuffle-windows.log`。
+- `afb8538d9` 的 `IndependentShuffleServicePressureE2ETest` 在两个独立 Shuffle Service
+  JVM、共用 PostgreSQL/MinIO、独立 Coordinator 和两个 Worker 上通过 1 项，耗时
+  112.858 秒。客户端暂停宽结果消费，转发夹具暂扣该结果原始 Native 退出回执。期间
+  两个 Shuffle 路由共 20 次实际 SQL 完成并排空，宽结果保留槽位和对象。恢复消费后
+  精确读回 8,192 行和 75,497,472 字节字段值，转发退出回执后 21 次查询均排空，
+  租户槽位归零且 MinIO 没有遗留对象。结合窗口 SQL、慢读和租约回归，B7 已关闭。
+  见 `final-delivery-shuffle-service-pressure-r4.log`。
 
 ### 2026-11-29 Paimon 枚举验收
 
@@ -556,13 +570,13 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
 |---|---|---|
 | A4 · WP2 关键路径归因与容量 | 已有准备排队/执行、Worker 回报、胜出超时和全局物理排空等观测，本地真实 PostgreSQL 已验证排空计数不重复 | 跑同机固定到达率矩阵，覆盖短长查询、租户过载、目录阻塞、终态报告压力和 durable commit。关联真实提交、规划、ACK、JNI 创建、首末批、终态和排空，分离连接池、锁和实际执行时间。按 B3 证明饱和时独立查询与取消仍能推进 |
 | A6 · WP3.3 分片工作量与 Worker 放置 | 窗口合并持久认领，已纳入冻结 split、交换字节和精确在途计数。已区分本地预留与进入派发的 attempt | 补多 Coordinator 样本传播和并发放置验证。核对 Worker incarnation、样本新鲜度、ACK、派发前回滚、在途与心跳重叠以及实际释放。按格式、冷热、删除文件和并发校准打包/放置，测分配等待和最长任务。共享样本不可扩大查询授权 |
-| A7 · WP3.4 物理读取覆盖 | 独立 Native/MinIO 验证精确 GET 范围和长度提示消除 HEAD。双 Worker 全读/合法分片对照覆盖位置删除，另有 V3 deletion vector 和 COW 删除读回 | 补受保护产物实际读取的版本失配和大删除文件成本，按投影与压缩校准读放大。见 A8 |
+| A7 · WP3.4 物理读取覆盖 | 已验证版本化 COPY 失配、精确 GET、V3 deletion vector、COW、双 Worker 投影，以及 101 个范围对 16,384 个位置删除的逐行结果 | 将本机位置删除纳入同一读预算，消除同一数据对象相邻范围的重复删除读取。用固定快照对照分片、准确度和读取量。见 A8 |
 | A8 · WP3.1 物理 I/O 和权限 | 真实 MinIO 记录 GET/HEAD、两个冷缓存范围和实际响应字节。热页按租户、目录版本及凭证隔离 | 补标准 SQL 与其他 SDK 的请求、重试和字节归因，以及已发布目录变更后的活跃查询行为。量化冷读重叠在不同文件规模的影响，单列传输帧 |
 | A9 · WP4 跨 Stage 动态过滤 | Iceberg/Paimon 同宽 TINYINT、SMALLINT、INTEGER、BIGINT 及多独立组合已实现，摘要有界。独立双 Worker 已确认晚到过滤的精确 attempt、Native ACK、输出行和实际释放 | 覆盖共享 Stage、其他键、连接器及并行组合。按 split、row group 和字节校准等待成本和晚到对已发 I/O 的影响，保持缺证、NULL、版本不匹配时的结果正确 |
 | A10 · WP5 AQE 与持久读取布局 | 单输入和对齐双输入已有真实 SQL 合并证据，持久单/双侧拆分、接管与最终发布有 PostgreSQL 回归 | 复跑同源部署的 Shuffle → JNI → Flight 混合范围和偏斜用例。验证更复杂输入、Join 类型、NULL、重复键、投机获胜、原有 epoch、重试、durable replay、读取覆盖、最终 producer cohort 和复制上界。用混合负载校准阈值与尾 task。见 B5 |
-| A11 · WP6 Shuffle 撤权、producer 停止与回收 | 已有读写 lease/window、终态封口、实际晚到对象清扫。单次 PUT 确切拒绝时结清本次预留 | 补远端响应未知且对象未出现时的止写证明，覆盖丢 ACK、迟到 PUT、清扫跨页、旧 owner、替换实例和并发 reader。撤销后阻止新的读取/发帧，在途 I/O 与实际退出有证据才删除或交还。本机多实例复跑 SQL 计数、热点并发与故障回归。见 B7 |
-| A12 · WP8 写入日志与 CDC 回执 | PostgreSQL、Kafka、Paimon/Iceberg 已验证 Worker 丢失重派、Coordinator 接管、可见快照后确认、暂停/恢复和空闲计数 | 补各来源重放窗口和回执回收，组合断线重连、并发和锁等待。目录提交可见且精确发布证明成立后才确认成功或前进 offset。见 B8 |
-| A13 · WP8 暂存文件与 fenced commit | 已接入 Paimon SDK 已上报文件的同 Linux 存储命名空间清理及独立租约回收 | 补未上报文件、Native 物理写出、外部根/对象存储的存储权威。用本地分离存储根和 MinIO 测试，注入部分删除、未知提交、受保护存储身份变化、租约变化和重复清理，验证匹配指纹、实际止写、回收与发布 fencing。覆盖成功快照及遗留孤儿对象，核验保留集合。见 B8 |
+| A11 · WP6 Shuffle 撤权、producer 停止与回收 | 已有读写 lease/window、终态封口、实际晚到对象清扫、双独立服务压力与逐窗口 SQL。单次 PUT 确切拒绝时结清本次预留 | 补远端响应未知、对象未出现时的存储权威止写证明。仅在确切在途 I/O 和退出证据齐备时交还 |
+| A12 · WP8 写入日志与 CDC 回执 | PostgreSQL、Kafka、Paimon/Iceberg 已验证 Worker 丢失重派、Coordinator 接管、可见快照后确认、暂停、恢复和空闲计数 | 补来源重放窗口与紧凑回执回收。复核宽批在 Native 到 JVM 之间按行拆分的实际写入与恢复 |
+| A13 · WP8 暂存文件与 fenced commit | 已接入 Paimon SDK 已上报文件的同 Linux 存储命名空间清理及独立租约回收 | 补未上报文件、Native 物理写出、外部根/对象存储的存储权威。用本地分离存储根和 MinIO 测试，注入部分删除、未知提交、受保护存储身份变化、租约变化和重复清理，验证匹配指纹、实际止写、回收与发布 fencing。核验成功快照和遗留对象的保留集合 |
 
 ## B 单机联合验收 {#production-acceptance}
 
@@ -571,14 +585,13 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
 | B3 | 双 Coordinator 的固定到达率覆盖过载、阻塞提交、fenced commit、阻塞目录和 1 MiB 大请求；独立 Native/MinIO 已验证慢读及取消后的归还 | 在同一个固定到达率部署窗口中叠加慢对象输入、目录压力和大请求，核对超时及实际归还 |
 | B5 | 43 项 PostgreSQL 持久交换回归。同源角色覆盖单/双输入合并和三个输入的 FULL/LEFT JOIN，逐行验证 NULL 和重复值 | 结合 A10 验证跨代次重试、倾斜及混合负载的阈值与尾时延 |
 | B6 | 66 项 Java Profile 与 Native 回报合同回归，同源 JNI 上慢读、结果取消和首批后断连 3 项通过。已完成 300 次同机长稳和独立客户端阶段测量 | 在最终部署包复核慢读与故障 EOF 路径。对涉及 Native 所有权或并发的改动，使用当前主机和工具链支持的 sanitizer 跑受影响路径 |
-| B7 | 40 项本地 PostgreSQL/MinIO 回归 | 本机多实例复跑热点并发、慢消费者、并发读写、租约切换、物理清理和每流/每窗口 SQL。覆盖已关闭窗口及保护时间内在途 I/O |
 
 ## 仍需跑通的专项与设计门槛 {#focused-probes}
 
 - **A4/A6 控制面与目录。** 复查跨表初始读准入、目录指针和大小写回退。分别计量授权、命名空间/表枚举、统计 SQL 和 manifest I/O。覆盖别名、CTE、视图、歧义、其他连接器具名快照、移动引用、到期、同名表重建、撤权与目录变化。两个独立 Coordinator 对照物化对象发布、暂停、删除、名字复用、重连和缓存淘汰，核对租户、发布代次与快照 pin。短查询采样 singleton 退化、冷启动、早期 ACK 和 Native 创建，依据实际路径评估安全的阶段合并。测潜在的锁内 future 回调、全局任务身份锁、并发大计划/票据扇出和 JNI 编解码。仅在 JFR 或流量证据表明跨查询阻塞、重复传输或持锁成本显著后，才调整锁、回调或票据布局。
 - **A6–A9 扫描。** 验证 split 枚举、索引过滤的位置、文件打开、字节布局、实际解码和读取放大。按固定快照、约束、schema、授权和读版本对照 row group/page、冷热、宽窄、随机和删除文件。只有并发重复发现相同 manifest 成本明确时，才评估按身份共享加载，保持请求各自的 pin 和取消语义。缓存亲和依据实际命中与驻留，预取受字节预算限制。
 - **A10 统计、Join 与聚合。** 给 EXPLAIN 和执行 Profile 对照每算子的实际行/字节、估计误差、统计来源、物理分布及 singleton 原因。核对高频值、NDV、相关性和选择性导致的真实误判，再扩展统计或 Join 选择。广播计入每 Worker 内存与复制成本。验证分组 DECIMAL、混合可分解函数、DISTINCT 和 GROUPING SETS，区分语义证明、成本门槛与实测收益。Storage Partition Join 只有在两侧分区 spec、变换、键类型、哈希和 NULL 语义有兼容证据时才评估。
-- **A11/B6/B7 数据面。** 区分建流、首包、队列、每次 push、实际关闭与跨流饥饿。若慢 reader 持有线程成为主因，评估有界预留、分帧或就绪回调。若对象次数或锁等待主导，才以相同总字节对照有界 segment。若出口带宽饱和、消费持有资源主导或单出口是显著瓶颈，再评估并行 endpoint、范围有序合并或 spooling。验证 ORDER BY/LIMIT、重复/遗漏、EOF、取消、撤权、内存/苏醒和存储回收。现有代码先分别归因对象 I/O、解码、Velox CPU、缓存、reclaim 和 spill。
+- **A11/B6 数据面。** 区分 Native 出口首包、队列、每次 push、实际关闭与跨流饥饿。若出口带宽饱和、消费持有资源主导或单出口是显著瓶颈，再评估并行 endpoint、范围有序合并或 spooling。复核 ORDER BY/LIMIT、EOF、取消和实际释放。分别归因对象 I/O、解码、Velox CPU、缓存、reclaim 和 spill。
 - **A12/A13 写入和混合负载。** 计量本地与对象存储的文件尺寸、文件数、写放大和 catalog/commit/journal 锁等待。验证来源重放窗口和受保护对象的清理边界。单列后台 compaction、索引、检索和物化刷新对前台 P95 的影响，检索需保留 recall/Top-K 正确性。
 - **A4/B3–B8 单机计量。** 用固定本机资源、同一数据快照和相同 SQL 对照基线与候选。可用 SF1 或现有固定规模夹具，覆盖点查、扫描、Join、聚合、排序、宽结果、写入和故障。记录客户端完整消费、P50/P95、吞吐、拒绝/超时、CPU、读写量、峰值内存和从 EOF 到物理退出。阶段百分位分开量测，样本足够时报告 P99。
 
