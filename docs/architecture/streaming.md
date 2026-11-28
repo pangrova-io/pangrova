@@ -198,11 +198,11 @@ Changed source offsets, a new stream revision or term, and failures invalidate t
 observation. New work reloads the durable checkpoint and offsets before admission.
 
 Both paths use the same write journal and connector publication context.
-Independent process tests exercise Paimon recovery when a Worker exits after
-staging and when a MAINTENANCE Coordinator restarts after catalog publication
-while the journal is still PENDING. The other crash windows and equivalent
-Iceberg cases remain open. See
-[distributed writes](distributed-writes.md#worker-cdc-publication-and-recovery).
+Independent process tests exercise Kafka offsets with Paimon and Iceberg,
+including Worker loss after staging, a MAINTENANCE Coordinator restart after
+catalog publication, and acknowledgement after snapshot visibility. See
+[distributed writes](distributed-writes.md#worker-cdc-publication-and-recovery)
+and the [execution evidence](../development/execution-backlog.md#implementation-evidence).
 
 The elected Coordinator reconciles running stream definitions every five seconds.
 CREATE writes a complete running definition in one insert. ALTER and DROP advance

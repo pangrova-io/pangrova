@@ -89,6 +89,8 @@ Native connector observes the binding before subsequent scan batches and can
 bind it before opening a later eligible reader. Object reads already issued
 remain part of the profile.
 
-Additional key types, connector coverage, filters sharing a build or probe
-stage, and production load evidence remain in the
-[execution backlog](../development/execution-backlog.md#remaining-work).
+The filter gate admits a bounded set of independent build and probe pairs.
+When candidates share a stage, the gate deterministically keeps eligible pairs
+whose stages have not already been selected. The independent Worker runs measured
+the late-filter row reduction and its effect on already issued reads.
+See the [execution evidence](../development/execution-backlog.md#implementation-evidence).
