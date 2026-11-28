@@ -298,6 +298,19 @@ Paimon 最新定向 32 项通过，其中枚举预算 11 项，分布式删除�
   WorkerMembershipAdmission 1 项、COPY 指定版本重启 1 项、本地 governed FILE SQL
   4 项全部通过。见 `delivery-isolated-native-owners.log`。
 
+### 2026-11-29 发布候选同源复跑
+
+`abfff3259` 用隔离的 Maven 缓存重做 `mvn -B -DskipTests -Pnative-runtime clean install`，
+153 个 reactor 项目成功。Coordinator、Worker、Native、Shuffle Service 和 CLI 的 1,180 个产物
+文件通过独立 SHA-256 清单校验。清单 SHA-256 为
+`d263b90e6eca175a214a9925979e85204f93fc58da6422b2f4f388c2ff83a491`。
+同源 Activation Smoke 3 项通过。见 `final-delivery-stage.log`、`final-delivery-smoke.log`。
+
+同一版本的 Native JNI 独立进程与真实 MinIO 复跑对象长度和缓存。固定长度由 2 次请求减为 1 次，
+两种读取都返回 639 字节。启用缓存后，首次读取 2 次，热读 0 次。切换租户或目录 revision 各需
+2 次实际请求，错误凭证发送 2 次请求后失败。成功读取均回报 128 行，并释放各自的 Native owner。
+见 `final-delivery-native-s3.log`、`final-delivery-native-cache-probe-r3.log`。
+
 ### 2026-11-29 生产 Linux 镜像进程恢复
 
 用 JUnit launcher 执行 `CoordinatorRestartChaosTest`，Docker 运行 CI 生成的 Linux amd64 镜像，
@@ -387,7 +400,7 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
 | A4 · WP2 关键路径归因与容量 | 已有准备排队/执行、Worker 回报、胜出超时和全局物理排空等观测，本地真实 PostgreSQL 已验证排空计数不重复 | 跑同机固定到达率矩阵，覆盖短长查询、租户过载、目录阻塞、终态报告压力和 durable commit。关联真实提交、规划、ACK、JNI 创建、首末批、终态和排空，分离连接池、锁和实际执行时间。按 B3 证明饱和时独立查询与取消仍能推进 |
 | A6 · WP3.3 分片工作量与 Worker 放置 | 窗口合并持久认领，已纳入冻结 split、交换字节和精确在途计数。已区分本地预留与进入派发的 attempt | 补多 Coordinator 样本传播和并发放置验证。核对 Worker incarnation、样本新鲜度、ACK、派发前回滚、在途与心跳重叠以及实际释放。按格式、冷热、删除文件和并发校准打包/放置，测分配等待和最长任务。共享样本不可扩大查询授权 |
 | A7 · WP3.4 物理读取覆盖 | Parquet/Iceberg 支持基于合法范围读取并共享对象长度，Lance/Paimon 已有各自的整文件或范围约束 | 验证受保护产物贯穿授权与读取的整对象身份、本地对象存储的 GET/HEAD 次数，以及删除文件较大时的成本与位置正确性。范围不得重叠或缺失，需核对整文件对照、删除语义、投影、压缩和对象版本不匹配。见 A8 |
-| A8 · WP3.1 物理 I/O 和权限 | 独立 Native 与真实 MinIO 已验证固定 Iceberg 对象长度消除 1 次请求，相同凭证读取字节一致，错误凭证拒绝并正常退出 | 按标准 SQL 路径及其他 SDK 实测逻辑请求、实际请求/重试、返回字节、缓存与异常。验证目录变更、撤权及缓存隔离。HTTP header/传输帧如未实测标为不可用 |
+| A8 · WP3.1 物理 I/O 和权限 | 独立 Native 与真实 MinIO 验证对象长度减少 1 次请求，热页按租户、目录版本及凭证隔离 | 补标准 SQL 与其他 SDK 的请求、重试和字节归因，以及已发布目录变更后的活跃查询行为。缺少实测的 HTTP header 与传输帧单列 |
 | A9 · WP4 跨 Stage 动态过滤 | Iceberg/Paimon 同宽 TINYINT、SMALLINT、INTEGER、BIGINT 及多独立组合已实现，摘要有界。独立双 Worker 已确认晚到过滤的精确 attempt、Native ACK、输出行和实际释放 | 覆盖共享 Stage、其他键、连接器及并行组合。按 split、row group 和字节校准等待成本和晚到对已发 I/O 的影响，保持缺证、NULL、版本不匹配时的结果正确 |
 | A10 · WP5 AQE 与持久读取布局 | 单输入和对齐双输入已有真实 SQL 合并证据，持久单/双侧拆分、接管与最终发布有 PostgreSQL 回归 | 复跑同源部署的 Shuffle → JNI → Flight 混合范围和偏斜用例。验证更复杂输入、Join 类型、NULL、重复键、投机获胜、原有 epoch、重试、durable replay、读取覆盖、最终 producer cohort 和复制上界。用混合负载校准阈值与尾 task。见 B5 |
 | A11 · WP6 Shuffle 撤权、producer 停止与回收 | 已有读写 lease/window、终态封口、实际晚到对象清扫。单次 PUT 确切拒绝时结清本次预留 | 补远端响应未知且对象未出现时的止写证明，覆盖丢 ACK、迟到 PUT、清扫跨页、旧 owner、替换实例和并发 reader。撤销后阻止新的读取/发帧，在途 I/O 与实际退出有证据才删除或交还。本机多实例复跑 SQL 计数、热点并发与故障回归。见 B7 |
@@ -426,7 +439,7 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
 ## N4 发布集成与外部插件 {#java-naming}
 
 - 发布回归使用同一版本的 Coordinator、Worker、Native、Shuffle Service 和客户端。完成全 reactor、
-  Activation Smoke、生产镜像全链路回归和适用的 Native sanitizer。
+  生产镜像全链路回归和适用的 Native sanitizer。
 - 外部 Java 插件使用新全限定名重编译，与 Coordinator、Worker 同版本部署，并实际验证加载和关键调用。
   待提供外部插件源码及发布产物。本仓独立消费者已通过 ServiceLoader 和真实部署入口。
   [已验收的 61 个类型、22 个包与 11 处保留声明](https://github.com/pangrova-io/pangrova/blob/62eb27a06f4839783a953fcf75c5a70f2fc2e01b/docs/development/execution-backlog.md#java-naming)

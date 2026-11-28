@@ -90,6 +90,20 @@ class NativeS3ReadEvidenceE2ETest extends ContainerTestBase {
             var rejected = TaskReport.parseFrom(Files.readAllBytes(directory.resolve("rejected.report")));
             assertThat(rejected.getState()).isEqualTo(TaskState.TASK_STATE_FAILED);
             assertThat(rejected.getNativeObjectReads().getS3SdkAttempts()).isPositive();
+            var cacheFill = report("cache-fill");
+            var warm = report("warm");
+            var differentTenant = report("different-tenant");
+            var differentRevision = report("different-revision");
+            var rejectedWithCache = TaskReport.parseFrom(
+                    Files.readAllBytes(directory.resolve("rejected-with-cache.report")));
+            assertThat(warm.getS3SdkAttempts()).isLessThan(cacheFill.getS3SdkAttempts());
+            assertThat(differentTenant.getS3SdkAttempts()).isEqualTo(cacheFill.getS3SdkAttempts());
+            assertThat(differentRevision.getS3SdkAttempts()).isEqualTo(cacheFill.getS3SdkAttempts());
+            assertThat(rejectedWithCache.getState()).isEqualTo(TaskState.TASK_STATE_FAILED);
+            assertThat(rejectedWithCache.getNativeObjectReads().getS3SdkAttempts()).isPositive();
+            LOG.info("event=native_s3_cache_authority fill={} warm={} otherTenant={} otherRevision={} rejected={}",
+                    cacheFill.getS3SdkAttempts(), warm.getS3SdkAttempts(), differentTenant.getS3SdkAttempts(),
+                    differentRevision.getS3SdkAttempts(), rejectedWithCache.getNativeObjectReads().getS3SdkAttempts());
             LOG.info("event=native_s3_read_evidence measuredAttempts={} pinnedAttempts={} returnedBytes={} "
                             + "responseBodyBytes={} rejectedAttempts={}",
                     measured.getS3SdkAttempts(), pinned.getS3SdkAttempts(), pinned.getReturnedBytes(),
@@ -158,6 +172,17 @@ class NativeS3ReadEvidenceE2ETest extends ContainerTestBase {
                 startRuntime(configuration);
                 scan(directory.resolve("pinned.report"), bytes, bytes, args[1], ACCESS_KEY);
                 scan(directory.resolve("rejected.report"), bytes, bytes, args[1], "denied-native-fixture");
+                NativeRuntime.shutdownNativeRuntime();
+
+                startRuntime(configuration.toBuilder().setCacheEnabled(true).setRamCacheBytes(64L * 1024 * 1024)
+                        .setSsdCacheBytes(32L * 1024 * 1024)
+                        .setArtifactCachePath(directory.resolve("artifact-cache").toString())
+                        .setArtifactCacheBytes(64L * 1024 * 1024).setArtifactIndexMemoryBytes(8L * 1024 * 1024).build());
+                scan(directory.resolve("cache-fill.report"), bytes, bytes, args[1], ACCESS_KEY);
+                scan(directory.resolve("warm.report"), bytes, bytes, args[1], ACCESS_KEY);
+                scan(directory.resolve("different-tenant.report"), bytes, bytes, args[1], ACCESS_KEY, "peer", 1);
+                scan(directory.resolve("different-revision.report"), bytes, bytes, args[1], ACCESS_KEY, "e2e", 2);
+                scan(directory.resolve("rejected-with-cache.report"), bytes, bytes, args[1], "denied-native-fixture");
             } finally {
                 NativeRuntime.shutdownNativeRuntime();
                 NativeRuntime.finalizeNativeProcess();
@@ -175,6 +200,11 @@ class NativeS3ReadEvidenceE2ETest extends ContainerTestBase {
 
         private static void scan(Path receipt, long bytes, long pinnedBytes, String endpoint, String accessKey)
                 throws Exception {
+            scan(receipt, bytes, pinnedBytes, endpoint, accessKey, "e2e", 1);
+        }
+
+        private static void scan(Path receipt, long bytes, long pinnedBytes, String endpoint, String accessKey,
+                String tenantId, long catalogRevision) throws Exception {
             var plan = Plan.newBuilder();
             org.pangrova.protocol.substrait.SubstraitProtocolVersion.stamp(plan);
             var read = plan.addRelationsBuilder().getRootBuilder().addNames("id").getInputBuilder().getReadBuilder();
@@ -184,14 +214,14 @@ class NativeS3ReadEvidenceE2ETest extends ContainerTestBase {
             byte[] substrait = plan.build().toByteArray();
             var uri = "s3://" + BUCKET + "/" + OBJECT;
             var catalog = CatalogExecutionBinding.newBuilder().setCatalogName("lake").setCatalogIncarnationId("s3-test")
-                    .setCatalogRevision(1).setConnectorProvider("iceberg")
+                    .setCatalogRevision(catalogRevision).setConnectorProvider("iceberg")
                     .setConfigurationFingerprint(ProtocolChecksums.sha256(endpoint.getBytes(StandardCharsets.UTF_8)))
                     .build();
             var request = TaskRequest.parseFrom(CanonicalNativeTask.valuesRequest()).toBuilder()
                     .setSubstraitPlan(ByteString.copyFrom(substrait))
                     .setSubstraitPlanChecksum(ProtocolChecksums.sha256(substrait))
                     .addWorkerLocalStorageBindings(ObjectStoreExecutionBinding.newBuilder().setCatalog(catalog)
-                            .setTenantId("e2e").setWarehouseUri("s3://" + BUCKET + "/snapshot-1")
+                            .setTenantId(tenantId).setWarehouseUri("s3://" + BUCKET + "/snapshot-1")
                             .setS3(S3ExecutionSettings.newBuilder().setEndpoint(endpoint).setRegion(Region.US_EAST_1.id())
                                     .setAccessKey(accessKey).setSecretKey(SECRET_KEY).setPathStyleAccess(true)))
                     .addSplits(DataSplit.newBuilder().setSplitId(receipt.getFileName().toString())
@@ -201,6 +231,7 @@ class NativeS3ReadEvidenceE2ETest extends ContainerTestBase {
                                     .setIceberg(IcebergSplitDetail.newBuilder().setSnapshotId(1)
                                             .setReadMode(IcebergReadMode.ICEBERG_READ_MODE_SNAPSHOT)
                                             .setDataFileSizeBytes(pinnedBytes))));
+            request.getSecurityBuilder().setTenantId(tenantId);
             request.getResourceGrantBuilder().setObjectStoreReadBytes(16 * bytes);
             long handle = NativeRuntime.nativeCreateTaskExecutor(request.build().toByteArray());
             byte[] report;
