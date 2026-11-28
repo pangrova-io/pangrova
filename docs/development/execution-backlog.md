@@ -647,11 +647,27 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
   新代次返回 42。另行验证版本化 MinIO 的 COPY 已受理读与撤权。
   见 `final-delivery-directory-revocation-r3.log` 和 `final-delivery-r2-copy.log`。
 
+### 2026-11-29 连接池、目录锁与 JNI 创建归因
+
+- A4 已验收。以 `952c6527a` 的独立 Coordinator、双 Worker、PostgreSQL、LDAP、
+  Iceberg 和 TLS Flight 重跑 `ExecutionPhaseProbe`。21 次常量、三文件求和与排序前二
+  全部核对结果、EOF 和排空，正常状态及 Profile 的 journal SELECT 共 0。
+  另注入一次 PostgreSQL 目录表真实锁，`pg_stat_activity` 确认为 Lock。
+- 单独在本机探测类上叠加 JFR 计时，匹配 Profile 的 63 个精确 task ID。常量、求和和
+  排序的 JNI 创建 P50/P95 分别为 0.457/1.111、0.525/2.407、0.510/2.294 毫秒。
+  Coordinator Hikari checkout 分别为 0.006/3.625、0.005/3.447、0.005/1.219 毫秒。
+  对受阻查询的 11 次 checkout，P50/P95 为 0.005/5.872 毫秒。该查询 Iceberg 命名空间
+  检查的 PostgreSQL socket 等待为 922.973 毫秒。锁解除后读回 42，
+  从发起计的 EOF 和排空分别为 3.586 与 3.622 秒。
+- 一并保留 split 枚举、序列化、绑定、派发和完整 Worker ACK 数据。
+  本次细粒度归因与其他构建及回归并行，延迟版本比较使用上方独立窗口的交错对照。
+  已量到的连接池与 JNI 创建开销未触发改造门槛。见 `delivery-phase-attribution-r3b.log`、
+  `delivery-phase-attribution-summary.txt`、对应的三份 JFR、Profile 和探测源码 SHA。
+
 ## A 实现工作包与单项验证 {#remaining-work}
 
 | ID | 当前证据 | 剩余工作和关闭条件 |
 |---|---|---|
-| A4 · WP2 关键路径归因与容量 | 固定到达率已覆盖租户过载、目录锁、终态报告及 durable commit；已有同机 JFR 和 42 条执行阶段记录 | 对连接池、锁及 JNI 创建做同机独占采样，关联目录、ACK、首末批、终态和排空 |
 | A10 · WP5 AQE 与持久读取布局 | 单输入和对齐双输入已有真实 SQL 合并证据，持久单/双侧拆分、接管与最终发布有 PostgreSQL 回归 | 复跑同源部署的 Shuffle → JNI → Flight 混合范围和偏斜用例。验证更复杂输入、Join 类型、NULL、重复键、投机获胜、原有 epoch、重试、durable replay、读取覆盖、最终 producer cohort 和复制上界。用混合负载校准阈值与尾 task。见 B5 |
 | A11 · WP6 Shuffle 撤权、producer 停止与回收 | 已有读写 lease/window、终态封口、实际晚到对象清扫、双独立服务压力与逐窗口 SQL。存储明确返回 `NoSuchBucket` 时结清该次 PUT 预留 | 远端 PUT 响应未知且对象缺失时，仍需存储权威提供精确请求的终止或拒绝后续写入的证据。当前对象缺失时继续保留预留，等待确切退出 |
 | A12 · WP8 写入日志与 CDC 回执 | PostgreSQL、Kafka、Paimon/Iceberg 已验证 Worker 丢失重派、Coordinator 接管、可见快照后确认，宽批已验证实际写入和回读 | `V143` 已退役 redo 的旧回执仅有 CDC 标记，缺少来源代次和区间。需要来源权威提供可核验的重放下界，按精确来源代次和区间回收后续回执。旧回执保留 |
@@ -666,11 +682,10 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
 
 ## 仍需跑通的专项与设计门槛 {#focused-probes}
 
-- **A4 控制面与目录。** 分别计量授权、命名空间/表枚举、统计 SQL 和 manifest I/O。短查询采样 singleton 退化、冷启动、早期 ACK 和 Native 创建，依据实际路径评估安全的阶段合并。测潜在的锁内 future 回调、全局任务身份锁、并发大计划/票据扇出和 JNI 编解码。仅在 JFR 或流量证据表明跨查询阻塞、重复传输或持锁成本显著后，才调整锁、回调或票据布局。
 - **A10 统计、Join 与聚合。** 给 EXPLAIN 和执行 Profile 对照每算子的实际行/字节、估计误差、统计来源、物理分布及 singleton 原因。核对高频值、NDV、相关性和选择性导致的真实误判，再扩展统计或 Join 选择。广播计入每 Worker 内存与复制成本。验证分组 DECIMAL、混合可分解函数、DISTINCT 和 GROUPING SETS，区分语义证明、成本门槛与实测收益。Storage Partition Join 只有在两侧分区 spec、变换、键类型、哈希和 NULL 语义有兼容证据时才评估。
 - **A11/B6 数据面。** 区分 Native 出口首包、队列、每次 push、实际关闭与跨流饥饿。若出口带宽饱和、消费持有资源主导或单出口是显著瓶颈，再评估并行 endpoint、范围有序合并或 spooling。复核 ORDER BY/LIMIT、EOF、取消和实际释放。分别归因对象 I/O、解码、Velox CPU、缓存、reclaim 和 spill。
 - **A12/A13 写入和混合负载。** 计量本地与对象存储的文件尺寸、文件数、写放大和 catalog/commit/journal 锁等待。验证来源重放窗口和受保护对象的清理边界。单列后台 compaction、索引、检索和物化刷新对前台 P95 的影响，检索需保留 recall/Top-K 正确性。
-- **A4/B5/B6 单机计量。** 用固定本机资源、同一数据快照和相同 SQL 对照基线与候选。
+- **B5/B6 单机计量。** 用固定本机资源、同一数据快照和相同 SQL 对照基线与候选。
   补倾斜 Join 的尾 task、实际读/写量，以及最终角色包的运行与排空。阶段百分位分开
   量测，样本足够时报告 P99。
 
