@@ -653,9 +653,9 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
 |---|---|---|
 | A4 · WP2 关键路径归因与容量 | 固定到达率已覆盖租户过载、目录锁、终态报告及 durable commit；已有同机 JFR 和 42 条执行阶段记录 | 对连接池、锁及 JNI 创建做同机独占采样，关联目录、ACK、首末批、终态和排空 |
 | A10 · WP5 AQE 与持久读取布局 | 单输入和对齐双输入已有真实 SQL 合并证据，持久单/双侧拆分、接管与最终发布有 PostgreSQL 回归 | 复跑同源部署的 Shuffle → JNI → Flight 混合范围和偏斜用例。验证更复杂输入、Join 类型、NULL、重复键、投机获胜、原有 epoch、重试、durable replay、读取覆盖、最终 producer cohort 和复制上界。用混合负载校准阈值与尾 task。见 B5 |
-| A11 · WP6 Shuffle 撤权、producer 停止与回收 | 已有读写 lease/window、终态封口、实际晚到对象清扫、双独立服务压力与逐窗口 SQL。单次 PUT 确切拒绝时结清本次预留 | 补远端响应未知、对象未出现时的存储权威止写证明。仅在确切在途 I/O 和退出证据齐备时交还 |
-| A12 · WP8 写入日志与 CDC 回执 | PostgreSQL、Kafka、Paimon/Iceberg 已验证 Worker 丢失重派、Coordinator 接管、可见快照后确认，宽批已验证实际写入和回读 | 补来源重放窗口与紧凑回执回收 |
-| A13 · WP8 暂存文件与 fenced commit | 已接入 Paimon SDK 已上报文件的同 Linux 存储命名空间清理及独立租约回收 | 补未上报文件、Native 物理写出、外部根/对象存储的存储权威。用本地分离存储根和 MinIO 测试，注入部分删除、未知提交、受保护存储身份变化、租约变化和重复清理，验证匹配指纹、实际止写、回收与发布 fencing。核验成功快照和遗留对象的保留集合 |
+| A11 · WP6 Shuffle 撤权、producer 停止与回收 | 已有读写 lease/window、终态封口、实际晚到对象清扫、双独立服务压力与逐窗口 SQL。存储明确返回 `NoSuchBucket` 时结清该次 PUT 预留 | 远端 PUT 响应未知且对象缺失时，仍需存储权威提供精确请求的终止或拒绝后续写入的证据。当前对象缺失时继续保留预留，等待确切退出 |
+| A12 · WP8 写入日志与 CDC 回执 | PostgreSQL、Kafka、Paimon/Iceberg 已验证 Worker 丢失重派、Coordinator 接管、可见快照后确认，宽批已验证实际写入和回读 | `V143` 已退役 redo 的旧回执仅有 CDC 标记，缺少来源代次和区间。需要来源权威提供可核验的重放下界，按精确来源代次和区间回收后续回执。旧回执保留 |
+| A13 · WP8 暂存文件与 fenced commit | Paimon SDK 已上报文件在同一 Linux 存储命名空间按精确文件指纹回收，并使用独立租约 | 未上报文件、Native 物理写出和外部根尚缺可验证的写入所有权、实际止写与已发布对象引用证据。验证分离存储根、MinIO、部分删除、未知提交、身份替换、租约接管和重复清理。按精确保留集合验收 |
 
 ## B 单机联合验收 {#production-acceptance}
 
