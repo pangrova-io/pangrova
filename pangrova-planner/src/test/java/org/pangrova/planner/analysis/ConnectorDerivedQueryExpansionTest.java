@@ -16,6 +16,7 @@ import org.apache.calcite.rel.RelVisitor;
 import org.apache.calcite.rel.core.TableScan;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
+import org.apache.calcite.schema.impl.AbstractSchema;
 import org.apache.calcite.schema.impl.AbstractTable;
 import org.junit.jupiter.api.Test;
 import org.pangrova.planner.type.ConnectorColumnTypeMapper;
@@ -74,8 +75,11 @@ class ConnectorDerivedQueryExpansionTest {
         var types = new org.apache.calcite.jdbc.JavaTypeFactoryImpl();
         var cluster = org.apache.calcite.plan.RelOptCluster.create(new org.apache.calcite.plan.volcano.VolcanoPlanner(),
                 new org.apache.calcite.rex.RexBuilder(types));
-        var schema = com.google.common.collect.ImmutableList.of("catalog", "schema", "orders");
-        var first = org.apache.calcite.prepare.RelOptTableImpl.create(null, table.getRowType(types), table, schema);
+        var root = CalciteSchema.createRootSchema(false);
+        var catalog = root.add("catalog", new AbstractSchema());
+        var schema = catalog.add("schema", new AbstractSchema());
+        var entry = schema.add("orders", table);
+        var first = org.apache.calcite.prepare.RelOptTableImpl.create(null, table.getRowType(types), entry, null);
         var second = first.copy(first.getRowType());
         assertThat(second).isNotSameAs(first);
         var left = org.apache.calcite.rel.logical.LogicalTableScan.create(cluster, first, List.of());
