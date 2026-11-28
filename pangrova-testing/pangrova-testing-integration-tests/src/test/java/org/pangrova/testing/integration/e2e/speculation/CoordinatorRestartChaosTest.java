@@ -14,13 +14,13 @@ import org.pangrova.common.client.query.QueryOwnerEndpoint;
 import org.pangrova.common.client.query.QueryStatusResponse;
 import org.pangrova.common.client.query.SubmitQueryResponse;
 import org.pangrova.common.client.result.ResultEndpoint;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.QueryWaitTarget;
 import org.pangrova.common.enums.ResultDisposition;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.persistence.coordination.postgresql.admission.JdbcClusterConcurrencySlots;
 import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.protocol.v2.TaskState;
-import org.pangrova.server.coordinator.http.request.QueryRequestFingerprint;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.E2ETest;
 import org.pangrova.testing.testkit.PangrovaClusterContainer;
@@ -336,7 +336,7 @@ class CoordinatorRestartChaosTest extends ContainerTestBase {
                      WHERE principal = ? AND idempotency_key_digest = ?
                      """)) {
             query.setString(1, ProcessSecurityAuthority.USER);
-            query.setString(2, QueryRequestFingerprint.keyDigest(key));
+            query.setString(2, Sha256Digests.sha256Hex(key));
             try (var row = query.executeQuery()) {
                 assertThat(row.next()).isTrue();
                 assertThat(row.getString(1)).isEqualTo(id);
