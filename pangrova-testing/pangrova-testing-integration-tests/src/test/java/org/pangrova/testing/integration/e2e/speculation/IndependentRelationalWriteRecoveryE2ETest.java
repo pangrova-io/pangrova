@@ -5,6 +5,7 @@ import org.apache.paimon.catalog.CatalogFactory;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.table.FileStoreTable;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.pangrova.common.client.enums.ResultProtocol;
@@ -33,6 +34,39 @@ import static org.awaitility.Awaitility.await;
 
 @E2ETest
 class IndependentRelationalWriteRecoveryE2ETest extends ContainerTestBase {
+
+    @Test
+    void wideInsertSelectFitsTheJvmArrowDecodeBudgetAndPublishesAllRows() throws Exception {
+        try (var processes = new IndependentLocalProcesses()) {
+            try {
+                configureTarget(processes, Target.ICEBERG);
+                String table = Target.ICEBERG.catalog() + ".default.wide_stream_write";
+                var protocol = ResultProtocol.GRPC_TLS;
+                processes.command("CREATE TABLE " + table + " (id BIGINT, payload VARCHAR)", protocol);
+                String payload = "x".repeat(9216);
+                var write = processes.command("INSERT INTO " + table + " SELECT n, '" + payload
+                        + "' FROM GENERATE_SERIES(1, 2048) AS s(n)", protocol);
+                assertThat(new JdbcWriteCommitJournal(processes.metadataDataSource()).getReceipt(write.queryId()))
+                        .hasValueSatisfying(receipt -> {
+                            assertThat(receipt.state()).isEqualTo(WriteCommitState.COMMITTED);
+                            assertThat(receipt.commitFingerprint()).isNotBlank();
+                        });
+                String sql = "SELECT id FROM " + table + " WHERE payload = '" + payload + "' ORDER BY id";
+                try (var client = processes.coordinatorClientBuilder().retryPolicy(RetryPolicy.NONE).build()) {
+                    var read = client.beginQuery(sql, Map.of());
+                    long deadline = System.currentTimeMillis() + Duration.ofSeconds(60).toMillis();
+                    ProcessQueryResults.consumeAndDrain(client, read, ProcessQueryResults.awaitResult(read, deadline),
+                            java.util.stream.LongStream.rangeClosed(1, 2048).boxed().toList(), deadline);
+                }
+                assertThat(processes.status(write.queryId()).drained()).isTrue();
+                assertThat(processes.activeTenantReservations()).isZero();
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException(
+                        "Wide write diagnostics retained at " + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
 
     @ParameterizedTest
     @EnumSource(Target.class)
