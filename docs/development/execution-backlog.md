@@ -43,7 +43,6 @@ description: "Pangrova 查询与写入优化、Java 类型和包更名及单机�
 
 | 范围 | 生产路径与回归入口 |
 |---|---|
-| B1 | `QueryAdmission` 与 PostgreSQL query journal。以 `QueryManagerDurableAcceptanceTest`、`JdbcQueryStateJournalIntegrationTest` 为定向入口。 |
 | A2/B2 | `QueryTerminalCleanup`、`QueryOwnershipTracker`、Native owner 释放和租约退役。以 `CoordinatorFailoverOrphanE2ETest`、`IndependentClientCancellationE2ETest` 和 `ReadCompletionDatabaseBudgetE2ETest` 复核。 |
 | A4/B3 | `PersistentTenantOverloadE2ETest` 已有独立双 Coordinator 固定到达率路径，`AsyncSubmitSaturationE2ETest` 覆盖提交压力。需要同机当前版本的数据与阶段归因。 |
 | A6 | `WorkerHeartbeatBootstrap` 发布全 Worker 在途总量，`WorkerPlacementWork` 对该总量与本 Coordinator 本地计数取最大值。两者的重叠与外部负荷需要分别核对。参考 `SplitPlacementWeightTest` 和 `WorkerHeartbeatIdentityTest`。 |
@@ -342,6 +341,14 @@ principal 使用同一键、SQL 或会话属性冲突的 409、未认证的 401�
 INSERT。见 `final-delivery-auth-replay.log`、`delivery-production-image-chaos-r7.log` 和
 `delivery-full-gate-recovery-r4.log`。
 
+`7f04613a0` 用 `PersistentTenantOverloadE2ETest#reconcilesTheSameDurableAcceptanceAcrossCoordinatorsAfterLosingTheCommitResponse`
+验证两个独立 Coordinator/Worker 的联合故障路径。局部 PostgreSQL wire relay 只截断目标
+受理事务的真实 COMMIT 确认，另一 Coordinator 用同一键重放。从独立数据库连接核对受理
+行号、event ID 与 query ID 前后一致；两个 HTTP 入口返回同一签名回执。经另一 Coordinator
+消费 TLS Flight 的 4242 和 EOF，原 Worker 报告实际释放，租户槽位从 1 变为 0。候选
+`abfff3259` 角色包、JDK 17 和容器 PostgreSQL/LDAP 上 1 项通过，耗时 92.634 秒。
+见 `final-delivery-tenant-commit-response.log`。
+
 ### 2026-11-29 独立 Flight 结果状态
 
 `0ac6f74ad` 的 `IndependentLocalProcessesE2ETest` 通过独立 JUnit launcher 运行，实际加载
@@ -408,7 +415,7 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
 
 | ID | 当前证据 | 剩余工作和关闭条件 |
 |---|---|---|
-| A2 · WP1.2 查询所有权与物理排空 | Linux 生产镜像验证 Worker 失联、进程退出、同名替换、签名回执恢复及实际 Native 任务与槽位释放 | 在同一故障路径核对 Shuffle、快照 pin、无运行所有者的回收与对外 DRAINED 发布时间。覆盖已发布写入的成功保留。见 B1/B2/B6/B7 |
+| A2 · WP1.2 查询所有权与物理排空 | Linux 生产镜像验证 Worker 失联、进程退出、同名替换、签名回执恢复及实际 Native 任务与槽位释放 | 在同一故障路径核对 Shuffle、快照 pin、无运行所有者的回收与对外 DRAINED 发布时间。覆盖已发布写入的成功保留。见 B2/B6/B7 |
 | A4 · WP2 关键路径归因与容量 | 已有准备排队/执行、Worker 回报、胜出超时和全局物理排空等观测，本地真实 PostgreSQL 已验证排空计数不重复 | 跑同机固定到达率矩阵，覆盖短长查询、租户过载、目录阻塞、终态报告压力和 durable commit。关联真实提交、规划、ACK、JNI 创建、首末批、终态和排空，分离连接池、锁和实际执行时间。按 B3 证明饱和时独立查询与取消仍能推进 |
 | A6 · WP3.3 分片工作量与 Worker 放置 | 窗口合并持久认领，已纳入冻结 split、交换字节和精确在途计数。已区分本地预留与进入派发的 attempt | 补多 Coordinator 样本传播和并发放置验证。核对 Worker incarnation、样本新鲜度、ACK、派发前回滚、在途与心跳重叠以及实际释放。按格式、冷热、删除文件和并发校准打包/放置，测分配等待和最长任务。共享样本不可扩大查询授权 |
 | A7 · WP3.4 物理读取覆盖 | Parquet/Iceberg 支持基于合法范围读取并共享对象长度，Lance/Paimon 已有各自的整文件或范围约束 | 验证受保护产物贯穿授权与读取的整对象身份、本地对象存储的 GET/HEAD 次数，以及删除文件较大时的成本与位置正确性。范围不得重叠或缺失，需核对整文件对照、删除语义、投影、压缩和对象版本不匹配。见 A8 |
@@ -423,7 +430,6 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
 
 | ID | 现有本地证据 | 仍需交付 |
 |---|---|---|
-| B1 | 48 项 PostgreSQL journal 回归含 COMMIT 响应丢失。双 Coordinator 已验并发幂等，Linux 镜像已验 HTTP 响应丢失后 Worker 与 Coordinator 故障 | 在同一双 Coordinator 故障窗口注入 PostgreSQL 提交响应丢失，复核原子恢复和退役 |
 | B2 | 独立 Flight 已验取消，生产镜像已验停机、认证重连、精确终态和实际排空。普通查询与诊断零 journal SELECT，显式历史查找一次 | 把故障与取消叠加到同一固定负载，核对尾延迟与混合资源排空 |
 | B3 | 双 Coordinator 固定到达率 122 次排空，85 次配额拒绝，阻塞提交与 fenced commit 期间独立查询可推进 | 在固定到达率中叠加阻塞目录、慢对象存储、JNI 和大请求，核对故障超时和实际归还 |
 | B4 | 6 项 Planner 和最新双 Worker 20 项通过。DECIMAL 800 行局部归约为 16 行状态，交换 payload 9,816 字节 | 用对照负载量化 identity projection 和局部聚合的 CPU、首批/完成时延与跨 Worker 影响 |
@@ -434,7 +440,7 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
 
 ## 仍需跑通的专项与设计门槛 {#focused-probes}
 
-- **A1/A4/A6 控制面与目录。** 复查跨表初始读准入、目录指针和大小写回退。分别计量授权、命名空间/表枚举、统计 SQL 和 manifest I/O。覆盖别名、CTE、视图、歧义、其他连接器具名快照、移动引用、到期、同名表重建、撤权与目录变化。两个独立 Coordinator 对照物化对象发布、暂停、删除、名字复用、重连和缓存淘汰，核对租户、发布代次与快照 pin。短查询采样 singleton 退化、冷启动、早期 ACK 和 Native 创建，依据实际路径评估安全的阶段合并。测潜在的锁内 future 回调、全局任务身份锁、并发大计划/票据扇出和 JNI 编解码。仅在 JFR 或流量证据表明跨查询阻塞、重复传输或持锁成本显著后，才调整锁、回调或票据布局。
+- **A4/A6 控制面与目录。** 复查跨表初始读准入、目录指针和大小写回退。分别计量授权、命名空间/表枚举、统计 SQL 和 manifest I/O。覆盖别名、CTE、视图、歧义、其他连接器具名快照、移动引用、到期、同名表重建、撤权与目录变化。两个独立 Coordinator 对照物化对象发布、暂停、删除、名字复用、重连和缓存淘汰，核对租户、发布代次与快照 pin。短查询采样 singleton 退化、冷启动、早期 ACK 和 Native 创建，依据实际路径评估安全的阶段合并。测潜在的锁内 future 回调、全局任务身份锁、并发大计划/票据扇出和 JNI 编解码。仅在 JFR 或流量证据表明跨查询阻塞、重复传输或持锁成本显著后，才调整锁、回调或票据布局。
 - **A6–A9 扫描。** 验证 split 枚举、索引过滤的位置、文件打开、字节布局、实际解码和读取放大。按固定快照、约束、schema、授权和读版本对照 row group/page、冷热、宽窄、随机和删除文件。只有并发重复发现相同 manifest 成本明确时，才评估按身份共享加载，保持请求各自的 pin 和取消语义。缓存亲和依据实际命中与驻留，预取受字节预算限制。
 - **A10/B4 统计、Join 与聚合。** 给 EXPLAIN 和执行 Profile 对照每算子的实际行/字节、估计误差、统计来源、物理分布及 singleton 原因。核对高频值、NDV、相关性和选择性导致的真实误判，再扩展统计或 Join 选择。广播计入每 Worker 内存与复制成本。验证分组 DECIMAL、混合可分解函数、DISTINCT 和 GROUPING SETS，区分语义证明、成本门槛与实测收益。Storage Partition Join 只有在两侧分区 spec、变换、键类型、哈希和 NULL 语义有兼容证据时才评估。
 - **A11/B6/B7 数据面。** 区分建流、首包、队列、每次 push、实际关闭与跨流饥饿。若慢 reader 持有线程成为主因，评估有界预留、分帧或就绪回调。若对象次数或锁等待主导，才以相同总字节对照有界 segment。若出口带宽饱和、消费持有资源主导或单出口是显著瓶颈，再评估并行 endpoint、范围有序合并或 spooling。验证 ORDER BY/LIMIT、重复/遗漏、EOF、取消、撤权、内存/苏醒和存储回收。现有代码先分别归因对象 I/O、解码、Velox CPU、缓存、reclaim 和 spill。
