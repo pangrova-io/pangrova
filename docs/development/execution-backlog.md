@@ -309,6 +309,13 @@ Paimon 最新定向 32 项通过，其中枚举预算 11 项，分布式删除�
 2 次实际请求，错误凭证发送 2 次请求后失败。成功读取均回报 128 行，并释放各自的 Native owner。
 见 `final-delivery-native-s3.log`、`final-delivery-native-cache-probe-r3.log`。
 
+用只转发并记录字段的 loopback HTTP relay 重跑 Native/MinIO 测试，1 项通过。无长度提示为
+一次 HEAD 200 和一次 GET 206，已知长度只发同一 GET，范围为 `bytes=0-638`。缓存冷读
+另发 `bytes=4-252`，两次共 888 字节，其中 249 字节与整文件预读重叠。热读无请求，
+切换租户或目录版本重新走两个范围。错误凭证得到实际 403。所记录的正常 HEAD/GET 请求
+header 序列化长度为 738/763 字节，TCP/TLS 和 Arrow 帧分别留给传输测量。
+见 `final-delivery-native-s3-wire.log` 和探针目录的 `http.ndjson`。
+
 ### 2026-11-29 生产 Linux 镜像进程恢复
 
 用 JUnit launcher 执行 `CoordinatorRestartChaosTest`，Docker 运行 CI 生成的 Linux amd64 镜像，
@@ -484,8 +491,8 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
 |---|---|---|
 | A4 · WP2 关键路径归因与容量 | 已有准备排队/执行、Worker 回报、胜出超时和全局物理排空等观测，本地真实 PostgreSQL 已验证排空计数不重复 | 跑同机固定到达率矩阵，覆盖短长查询、租户过载、目录阻塞、终态报告压力和 durable commit。关联真实提交、规划、ACK、JNI 创建、首末批、终态和排空，分离连接池、锁和实际执行时间。按 B3 证明饱和时独立查询与取消仍能推进 |
 | A6 · WP3.3 分片工作量与 Worker 放置 | 窗口合并持久认领，已纳入冻结 split、交换字节和精确在途计数。已区分本地预留与进入派发的 attempt | 补多 Coordinator 样本传播和并发放置验证。核对 Worker incarnation、样本新鲜度、ACK、派发前回滚、在途与心跳重叠以及实际释放。按格式、冷热、删除文件和并发校准打包/放置，测分配等待和最长任务。共享样本不可扩大查询授权 |
-| A7 · WP3.4 物理读取覆盖 | Parquet/Iceberg 支持基于合法范围读取并共享对象长度，Lance/Paimon 已有各自的整文件或范围约束 | 验证受保护产物贯穿授权与读取的整对象身份、本地对象存储的 GET/HEAD 次数，以及删除文件较大时的成本与位置正确性。范围不得重叠或缺失，需核对整文件对照、删除语义、投影、压缩和对象版本不匹配。见 A8 |
-| A8 · WP3.1 物理 I/O 和权限 | 独立 Native 与真实 MinIO 验证对象长度减少 1 次请求，热页按租户、目录版本及凭证隔离 | 补标准 SQL 与其他 SDK 的请求、重试和字节归因，以及已发布目录变更后的活跃查询行为。缺少实测的 HTTP header 与传输帧单列 |
+| A7 · WP3.4 物理读取覆盖 | 独立 Native/MinIO 验证精确 GET 范围和长度提示消除 HEAD。双 Worker 全读/合法分片对照覆盖位置删除，另有 V3 deletion vector 和 COW 删除读回 | 补受保护产物实际读取的版本失配和大删除文件成本，按投影与压缩校准读放大。见 A8 |
+| A8 · WP3.1 物理 I/O 和权限 | 真实 MinIO 记录 GET/HEAD、两个冷缓存范围和实际响应字节。热页按租户、目录版本及凭证隔离 | 补标准 SQL 与其他 SDK 的请求、重试和字节归因，以及已发布目录变更后的活跃查询行为。量化冷读重叠在不同文件规模的影响，单列传输帧 |
 | A9 · WP4 跨 Stage 动态过滤 | Iceberg/Paimon 同宽 TINYINT、SMALLINT、INTEGER、BIGINT 及多独立组合已实现，摘要有界。独立双 Worker 已确认晚到过滤的精确 attempt、Native ACK、输出行和实际释放 | 覆盖共享 Stage、其他键、连接器及并行组合。按 split、row group 和字节校准等待成本和晚到对已发 I/O 的影响，保持缺证、NULL、版本不匹配时的结果正确 |
 | A10 · WP5 AQE 与持久读取布局 | 单输入和对齐双输入已有真实 SQL 合并证据，持久单/双侧拆分、接管与最终发布有 PostgreSQL 回归 | 复跑同源部署的 Shuffle → JNI → Flight 混合范围和偏斜用例。验证更复杂输入、Join 类型、NULL、重复键、投机获胜、原有 epoch、重试、durable replay、读取覆盖、最终 producer cohort 和复制上界。用混合负载校准阈值与尾 task。见 B5 |
 | A11 · WP6 Shuffle 撤权、producer 停止与回收 | 已有读写 lease/window、终态封口、实际晚到对象清扫。单次 PUT 确切拒绝时结清本次预留 | 补远端响应未知且对象未出现时的止写证明，覆盖丢 ACK、迟到 PUT、清扫跨页、旧 owner、替换实例和并发 reader。撤销后阻止新的读取/发帧，在途 I/O 与实际退出有证据才删除或交还。本机多实例复跑 SQL 计数、热点并发与故障回归。见 B7 |
