@@ -1,6 +1,5 @@
 package org.pangrova.testing.integration.e2e.speculation;
 
-import org.pangrova.common.enums.ResultDisposition;
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.CatalogFactory;
 import org.apache.paimon.catalog.Identifier;
@@ -9,6 +8,10 @@ import org.apache.paimon.table.FileStoreTable;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.pangrova.common.client.enums.ResultProtocol;
+import org.pangrova.common.client.session.RetryPolicy;
+import org.pangrova.common.concurrency.ExecutorDrain;
+import org.pangrova.common.concurrency.ManagedExecutorFactory;
+import org.pangrova.common.enums.QueryWaitTarget;
 import org.pangrova.common.enums.ResultDisposition;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
@@ -19,6 +22,10 @@ import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.E2ETest;
 
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -57,18 +64,104 @@ class IndependentRelationalWriteRecoveryE2ETest extends ContainerTestBase {
         }
     }
 
+    @ParameterizedTest
+    @EnumSource(Target.class)
+    void concurrentWritesPublishOnlyTheirFencedReceipts(Target target) throws Exception {
+        try (var processes = new IndependentLocalProcesses()) {
+            try {
+                verifyConcurrentWrites(processes, target);
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException(
+                        "Concurrent write diagnostics retained at " + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
+    private static void verifyConcurrentWrites(IndependentLocalProcesses processes, Target target) throws Exception {
+        configureTarget(processes, target);
+        String first = target.catalog() + ".default.concurrent_first";
+        String second = target.catalog() + ".default.concurrent_second";
+        for (String table : List.of(first, second)) {
+            processes.command("CREATE TABLE " + table + " (id BIGINT)", ResultProtocol.GRPC_TLS);
+        }
+        processes.startSecondWorker();
+
+        var shared = runWritePair(processes, new Write(first, 11), new Write(first, 12));
+        assertThat(shared).isNotEmpty();
+        verifyCommittedRows(processes, first, shared);
+        var separate = runWritePair(processes, new Write(first, 21), new Write(second, 22));
+        assertThat(separate).containsExactly(21L, 22L);
+        var expected = new ArrayList<>(shared);
+        expected.add(21L);
+        verifyCommittedRows(processes, first, expected);
+        verifyCommittedRows(processes, second, List.of(22L));
+        assertThat(processes.activeTenantReservations()).isZero();
+        org.slf4j.LoggerFactory.getLogger(IndependentRelationalWriteRecoveryE2ETest.class).info(
+                "event=concurrent_fenced_write_receipts connector={} shared={} separate={}", target, shared, separate);
+    }
+
+    private static List<Long> runWritePair(IndependentLocalProcesses processes, Write first, Write second)
+            throws Exception {
+        var starts = new CountDownLatch(1);
+        var clients = ManagedExecutorFactory.newBoundedThreadPool("parallel-native-writes", 2, 2);
+        try {
+            var results = List.of(first, second).stream().map(write -> clients.submit(() -> {
+                assertThat(starts.await(30, TimeUnit.SECONDS)).isTrue();
+                return writeAndDrain(processes, write);
+            })).toList();
+            starts.countDown();
+            var published = new ArrayList<Long>();
+            for (var result : results) {
+                var row = result.get(90, TimeUnit.SECONDS);
+                if (row != null) published.add(row);
+            }
+            assertThat(processes.activeTenantReservations()).isZero();
+            return published;
+        } finally {
+            ExecutorDrain.shutdownAndAwait(clients, 30_000);
+        }
+    }
+
+    private static Long writeAndDrain(IndependentLocalProcesses processes, Write write) {
+        try (var client = processes.coordinatorClientBuilder().retryPolicy(RetryPolicy.NONE).build()) {
+            var query = client.beginQuery("INSERT INTO " + write.table() + " VALUES (" + write.id() + ")", Map.of());
+            long deadline = System.currentTimeMillis() + Duration.ofSeconds(75).toMillis();
+            var status = query.awaitStatus(QueryWaitTarget.DRAINED, deadline);
+            while (!Boolean.TRUE.equals(status.drained())) {
+                status = query.awaitStatus(QueryWaitTarget.DRAINED, deadline);
+            }
+            var receipt = new JdbcWriteCommitJournal(processes.metadataDataSource()).getReceipt(status.queryId());
+            if ("FINISHED".equals(status.state())) {
+                assertThat(status.resultDisposition()).isEqualTo(ResultDisposition.NONE);
+                assertThat(receipt).hasValueSatisfying(value -> {
+                    assertThat(value.state()).isEqualTo(WriteCommitState.COMMITTED);
+                    assertThat(value.commitFingerprint()).isNotBlank();
+                });
+                return write.id();
+            }
+            assertThat(status.state()).isEqualTo("FAILED");
+            assertThat(status.error()).isNotNull();
+            receipt.ifPresent(value -> assertThat(value.state()).isEqualTo(WriteCommitState.ABORTED));
+            return null;
+        }
+    }
+
+    private static void verifyCommittedRows(IndependentLocalProcesses processes, String table, List<Long> expected) {
+        try (var client = processes.coordinatorClientBuilder().retryPolicy(RetryPolicy.NONE).build()) {
+            var read = client.beginQuery("SELECT id FROM " + table + " ORDER BY id", Map.of());
+            long deadline = System.currentTimeMillis() + Duration.ofSeconds(60).toMillis();
+            ProcessQueryResults.consumeAndDrain(client, read, ProcessQueryResults.awaitResult(read, deadline),
+                    expected, deadline);
+        }
+    }
+
+    private record Write(String table, long id) {}
+
     private static void verifyPublishedWriteRecovery(IndependentLocalProcesses processes, Target target)
             throws Exception {
-        processes.allowCatalog(target.catalog());
-        processes.startCoordinatorAndFirstWorker();
-        String catalog = target.catalog();
-        if (target == Target.ICEBERG) {
-            processes.createSourceCatalog();
-        } else {
-            processes.command(target.createCatalog(processes.warehouse()), ResultProtocol.GRPC_TLS);
-        }
-        processes.command("CREATE SCHEMA IF NOT EXISTS " + catalog + ".default", ResultProtocol.GRPC_TLS);
-        String table = catalog + ".default.recovery_after_publication";
+        configureTarget(processes, target);
+        String table = target.catalog() + ".default.recovery_after_publication";
         processes.command("CREATE TABLE " + table + " (id BIGINT, payload VARCHAR)", ResultProtocol.GRPC_TLS);
         rejectCompletion(processes);
         var attempt = processes.executeSql("INSERT INTO " + table + " VALUES (42, 'exact-publication')",
@@ -110,6 +203,17 @@ class IndependentRelationalWriteRecoveryE2ETest extends ContainerTestBase {
                     assertThat(receipt.commitFingerprint()).isEqualTo(pending.fingerprint());
                 }));
         requireRows(processes, table, true);
+    }
+
+    private static void configureTarget(IndependentLocalProcesses processes, Target target) throws Exception {
+        processes.allowCatalog(target.catalog());
+        processes.startCoordinatorAndFirstWorker();
+        if (target == Target.ICEBERG) {
+            processes.createSourceCatalog();
+        } else {
+            processes.command(target.createCatalog(processes.warehouse()), ResultProtocol.GRPC_TLS);
+        }
+        processes.command("CREATE SCHEMA IF NOT EXISTS " + target.catalog() + ".default", ResultProtocol.GRPC_TLS);
     }
 
     private static void requireRows(IndependentLocalProcesses processes, String table, boolean published)
