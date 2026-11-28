@@ -42,23 +42,23 @@ final class ProcessRemoteShuffle implements AutoCloseable {
     private final GenericContainer<?> minio;
     private final S3Client objects;
     private final String bucket;
-    private final int port;
+    private final String endpoints;
     private final String previousAccess;
     private final String previousSecret;
 
     private ProcessRemoteShuffle(AutoCloseable runtime, GenericContainer<?> minio,
-            S3Client objects, String bucket, int port, String previousAccess, String previousSecret) {
+            S3Client objects, String bucket, String endpoints, String previousAccess, String previousSecret) {
         this.runtime = runtime;
         this.minio = minio;
         this.objects = objects;
         this.bucket = bucket;
-        this.port = port;
+        this.endpoints = endpoints;
         this.previousAccess = previousAccess;
         this.previousSecret = previousSecret;
     }
 
     static ProcessRemoteShuffle start(Path directory, ProcessSecurityAuthority authority,
-            TestTlsAuthority tls, int port, Path java, LocalRuntimeArtifacts artifacts) throws Exception {
+            TestTlsAuthority tls, int port, int secondPort, Path java, LocalRuntimeArtifacts artifacts) throws Exception {
         String access = "shuffle-" + UUID.randomUUID().toString().substring(0, 12);
         String secret = UUID.randomUUID().toString();
         String previousAccess = System.getProperty(ACCESS_PROPERTY);
@@ -79,13 +79,19 @@ final class ProcessRemoteShuffle implements AutoCloseable {
             var config = config(directory, authority, tls, port, endpoint, bucket);
             AutoCloseable runtime;
             if (artifacts.shuffleExecutable().isPresent()) {
-                runtime = startProcess(directory, config, java, artifacts, access, secret);
+                runtime = startProcesses(directory, config, secondPort, java, artifacts, access, secret);
+            } else if (secondPort != 0) {
+                throw new IllegalStateException("Two independent services require the staged Shuffle executable");
             } else {
                 System.setProperty(ACCESS_PROPERTY, access);
                 System.setProperty(SECRET_PROPERTY, secret);
                 runtime = ShuffleServerRuntime.start(config);
             }
-            return new ProcessRemoteShuffle(runtime, minio, objects, bucket, port, previousAccess, previousSecret);
+            String endpoints = HOST + ":" + port;
+            if (secondPort != 0) {
+                endpoints += "," + HOST + ":" + secondPort;
+            }
+            return new ProcessRemoteShuffle(runtime, minio, objects, bucket, endpoints, previousAccess, previousSecret);
         } catch (Exception | Error failure) {
             try (var failedMinio = minio; var failedObjects = objects) {
                 // Close the partially initialized fixture in dependency order.
@@ -94,6 +100,30 @@ final class ProcessRemoteShuffle implements AutoCloseable {
             } finally {
                 restoreCredentials(previousAccess, previousSecret);
             }
+            throw failure;
+        }
+    }
+
+    private static AutoCloseable startProcesses(Path directory, ShuffleServiceConfig primary,
+            int secondPort, Path java, LocalRuntimeArtifacts artifacts, String access, String secret) throws Exception {
+        AutoCloseable first = startProcess(directory, primary, java, artifacts, access, secret);
+        if (secondPort == 0) {
+            return first;
+        }
+        try {
+            var route = new ShuffleServiceConfig.Endpoint(HOST, secondPort, HOST, 0, -1);
+            var server = new ShuffleServiceConfig.Server(secondPort, HOST, HOST, List.of(route));
+            var sibling = new ShuffleServiceConfig(server, primary.database(), primary.objectStorage(),
+                    primary.security(), primary.limits());
+            AutoCloseable second = startProcess(Files.createDirectory(directory.resolve("shuffle-peer")),
+                    sibling, java, artifacts, access, secret);
+            return () -> {
+                try (first; second) {
+                    // Stop both services before releasing their shared authorities.
+                }
+            };
+        } catch (Exception | Error failure) {
+            org.pangrova.common.lifecycle.ResourceCloser.closeOnFailure(failure, first);
             throw failure;
         }
     }
@@ -108,8 +138,8 @@ final class ProcessRemoteShuffle implements AutoCloseable {
         builder.environment().put("AWS_ACCESS_KEY_ID", access);
         builder.environment().put("AWS_SECRET_ACCESS_KEY", secret);
         Process child = builder.start();
-        LOG.info("event=local_process_spawn role=shuffle-service pid={} manifest={} manifestSha256={} log={}",
-                child.pid(), artifacts.manifestPath(), artifacts.manifestSha256(), log);
+        LOG.info("event=local_process_spawn role=shuffle-service pid={} port={} manifest={} manifestSha256={} log={}",
+                child.pid(), config.server().port(), artifacts.manifestPath(), artifacts.manifestSha256(), log);
         try {
             await("separate Shuffle process accepts connections").atMost(Duration.ofSeconds(30)).until(() -> {
                 if (!child.isAlive()) throw new IllegalStateException("Shuffle process exited; log=" + log);
@@ -189,7 +219,7 @@ final class ProcessRemoteShuffle implements AutoCloseable {
     }
 
     String endpoint() {
-        return HOST + ":" + port;
+        return endpoints;
     }
 
     boolean objectsReleased() {

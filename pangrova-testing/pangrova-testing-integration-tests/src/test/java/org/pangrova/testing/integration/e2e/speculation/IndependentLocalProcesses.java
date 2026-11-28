@@ -76,6 +76,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private int coordinatorDatabaseRelayPort;
     private URI lineageCollector;
     private ProcessRemoteShuffle remoteShuffle;
+    private boolean pairedShuffleServices;
     private final int coordinatorPort;
     private boolean closed;
     private boolean preserveDiagnostics;
@@ -108,6 +109,12 @@ final class IndependentLocalProcesses implements AutoCloseable {
     static IndependentLocalProcesses remoteShuffle() throws Exception {
         return new IndependentLocalProcesses(
                 org.pangrova.worker.function.NativeFunctionConfig.DEFAULT, false, ShuffleMode.REMOTE);
+    }
+
+    static IndependentLocalProcesses pairedRemoteShuffle() throws Exception {
+        var processes = remoteShuffle();
+        processes.pairedShuffleServices = true;
+        return processes;
     }
 
     private IndependentLocalProcesses(org.pangrova.worker.function.NativeFunctionConfig functions,
@@ -211,6 +218,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
         if (ownsSecurity) security.start();
         if (shuffleMode == ShuffleMode.REMOTE) {
             remoteShuffle = ProcessRemoteShuffle.start(workspace, security, tls, availablePort(),
+                    pairedShuffleServices ? availablePort() : 0,
                     javaExecutable, artifacts);
         }
         reports.connect(URI.create("http://127.0.0.1:" + coordinatorPort));
@@ -457,6 +465,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
     int coordinatorPort() { return coordinatorPort; }
     String coordinatorLog() throws IOException { return Files.readString(coordinator.log()); }
     boolean remoteShuffleObjectsReleased() { return remoteShuffle.objectsReleased(); }
+
     HttpResponse<byte[]> replayReport(ProcessStatusReportRelay.Delivery actual) throws Exception {
         var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + coordinatorPort
                         + "/v1/task/status-report"))
