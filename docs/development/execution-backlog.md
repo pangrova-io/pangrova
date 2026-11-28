@@ -591,7 +591,7 @@ FULL JOIN 后接 LEFT JOIN，逐行验证 NULL、未匹配和重复项共 12 行
   见 `delivery-full-regression-r10-file-s3.log` 和 `delivery-full-regression-r11-file-local.log`。
 
 - 联合 Java 续跑的 Kafka CDC、发布目录与关系写入恢复采用独立进程、实际 PostgreSQL
-  和对象存储。三类共 19 项通过，分别为 7、2、10 项；耗时分别为 1,431、215.7、
+  和对象存储。三类分别通过 7、2、10 项，耗时依次为 1,431、215.7、
   729.3 s。包含复跑时丢失 Worker、可见快照以及 fenced 回执。见
   `delivery-full-regression-r9-integration.log`。
 
@@ -722,6 +722,14 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
   见 `delivery-comparison-qualified-r4-summary.txt`，含首批、EOF、CPU 和内存原始汇总。
 - 同一角色包复跑宽批写入用例，核对 2,048 行、精确 fenced receipt、回读及排空，
   1 项通过，56.707 s。见 `final-delivery-wide-write-qualified-r4.log`。
+- 同一角色包用 `sql_process_comparison.py` 的独立 JVM 启动器执行本地 Iceberg 文件探针。
+  固定输入为 2,048 行，每行含 9,216 字节重复字符串。INSERT 新增 1 个 Parquet 文件
+  （6,180 字节）和 3 个元数据文件（13,959 字节）。启用 COW 后删除单行，
+  新增 1 个 Parquet 文件（6,261 字节）和 4 个元数据文件（22,655 字节）。
+  观察到重写的数据文件字节为原文件的 1.013 倍。两次操作核对精确提交回执、实际排空
+  和零租户槽位。JDBC 精确读回 2,047 个存活行，ID 求和 2,097,152。
+  文件计数来自操作排空后仓库目录的新增持久文件。见 `delivery-r4-write-file-io.log` 和
+  `write-io-r4/iceberg-copy-on-write.csv`。
 - 同一角色包复跑 `PersistentTenantOverloadE2ETest` 的真实 COMMIT 确认丢失与即时
   Worker 替换，2 项通过，135.130 s。核对签名回执、旧 Flight 路由和物理排空。
   见 `final-delivery-acceptance-and-replacement-r4.log`。
@@ -765,7 +773,7 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
 ## 仍需跑通的专项与设计门槛 {#focused-probes}
 
 - **A11 数据面。** 在远端响应未知时，分别记录实际在途 I/O、对象可见性、写入关闭与存储权威证据。
-- **A12/A13 写入和混合负载。** 计量本地与对象存储的文件尺寸、文件数、写放大和 catalog/commit/journal 锁等待。验证来源重放窗口和受保护对象的清理边界。单列后台 compaction、索引、检索和物化刷新对前台 P95 的影响，检索需保留 recall/Top-K 正确性。
+- **A12/A13 写入和混合负载。** 本地 Iceberg 宽写和 COW 的新增文件体积见实施记录。继续计量对象存储文件、物理写放大和 catalog/commit/journal 锁等待。验证来源重放窗口和受保护对象的清理边界。单列后台 compaction、索引、检索和物化刷新对前台 P95 的影响，检索需保留 recall/Top-K 正确性。
 
 ## 运行合同与关闭门槛 {#hard-gates}
 
