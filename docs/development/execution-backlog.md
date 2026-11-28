@@ -5,16 +5,10 @@ description: "Pangrova 查询与写入优化、Java 类型和包更名及单机�
 
 # Pangrova 执行链路与代码命名实施计划
 
-执行链路优化的历史交付基线是 [PR #112](https://github.com/pangrova-io/pangrova/pull/112) 合入后的 `904eeba54`。现有证据包括 230 项专项回归，以及 A9 之后的 70 项 Java 和 12 项重新链接的 Native 定向回归。原执行清单的 C1–C9 文档勘误已完成。类型和包的原审计基线是 `aed718692`，本次以 `main` 的 `b63549583` 核对现存声明、包和测试入口。实施时同步最新 `origin/main`，逐项重核状态。
-
-本轮包含 A1–A13 实现与专项验证、B1–B8 单机联合验收，以及 N1–N4 命名实施批次，覆盖 61 处 Java 类型更名、22 个待迁移的旧包和 11 处需保留的声明。两个方向共用同一提交的最终验收产物。Coordinator、Worker、Shuffle Service、客户端、PostgreSQL 和 MinIO 可在同一主机用独立进程或容器启动。故障注入、性能和资源释放证据均按同机拓扑记录。
-
-## 实施顺序与并行边界 {#implementation-order}
-
-1. **冻结基线。** 从包含本计划的提交接续并同步最新主线。记录同机拓扑、版本、SQL、快照、资源、测试状态、各阶段时延和实际 SQL/I/O 次数。核对调用方、服务注册与旧名的新旧状态。以真实观察确认每项性能缺口。
-2. **基础更名和性能取证并行。** 先收口 N1 的 Common、JDBC 和策略持久化。同步准备 A4 的负载与阶段计量，以及 A2、A8、A11、A13 的故障和物理资源证据。共用模块由同一批次负责，性能取证可使用冻结的基线。
-3. **开发并分批集成。** N2、N3 的更名先于涉及同一文件的行为修改合入，N4 汇总模块完整性。执行链路收口受理、所有权和终态（A1–A4），推进枚举、放置和读取（A5–A8），随后以实际读取证据校准动态过滤和自适应执行（A9–A10）。Shuffle 止写与回收（A11）和写入日志、CDC、fenced commit（A12–A13）由独立批次并行，同一持久化或协议权威由单一批次更新。更名与行为修复各有可审查提交。
-4. **统一验收和交付。** 每批推进时先跑最贴近的检查，全部开发集成后按 B1–B8 和更名验收矩阵，以同一提交重建并跑单机全链路。按实际通过范围关闭任务，记录尚缺的证据和可复现命令。
+本清单跟踪 A1–A13 执行链路、B1–B8 同机生产验收和 N4 发布交付中的未关闭事项。
+工程实施统一归入 [PR #127](https://github.com/pangrova-io/pangrova/pull/127)。
+独立回归、故障注入、性能测量和 Native 构建并行。同一协议、持久化权威或部署包的变更按依赖集成。
+每项达到关闭条件后即移出待办，相关提交、命令和结果通过实施记录和 PR 复核。
 
 ## 实施记录 {#implementation-evidence}
 
@@ -74,10 +68,6 @@ description: "Pangrova 查询与写入优化、Java 类型和包更名及单机�
 
 | 批次 | 提交和实际结果 |
 |---|---|
-| N1 | `a11cb8f53` 完成 Common、JDBC、策略持久化和精确类加载白名单的切换。`n1-selected.log` 为 229 项通过，零失败、错误或跳过。扩大范围的首轮测试在旧 Native capability fixture 的 descriptor 身份校验处失败，见 `n1-focused.log`。 |
-| N2 | `6e270165c` 完成 Parser、Planner、Protocol Java、Indexing、生成与 Connector 更名。`n2-selected-corrected.log` 为 380 项通过。扩大编译范围时发现 Apache Commons Codec 的同名引用，已恢复该外部 SDK 引用。 |
-| N3 | `c70789b84` 完成启停、观测、AI、运维与测试夹具迁移。`n3-selected-independent.log` 记录 107 项，1 项 SPI 可达性失败。`baseline-spi-wiring-with-source.log` 在冻结基线复现相同四个独立库组件。加入显式消费者合同后，`57d6f3d37` 对应的 `reachability-final.log` 中 18 项通过，覆盖 SPI、ServiceLoader、Bootstrap 和 SQL 编译会话。同源 Native 上复跑 Worker 和维护启停共 46 项通过，见 `n3-final-bootstrap-and-maintenance.log`。 |
-| N4 | 声明与路径扫描确认 61 个目标声明各唯一、22 个旧包无源码声明、11 个保留声明均在。JDBC Maven 模块名继续为 `org.pangrova.persistence.jdbc.support`。模块基线、SPI 注解、365 项文档类引用、Protobuf descriptor golden 和 244 项仓库工具回归通过。SpotBugs 过滤器的 JVM 类型路径和两处已有的精确 SQL 分类检查已同步，见 `spotbugs-filter-final.log`。 |
 | A4/B6 | `471cb357a` 扩展同一条 SQL 夹具的 PostgreSQL 计数、Native 文件读取和 Flight 阶段采样。以冻结基线的 Java 测试类路径执行 `javac --release 17` 通过。运行结果等待同源 Native。 |
 | A6 | `8490621ce` 在 Worker 注册表恢复时采纳同 incarnation 的较新负载样本，并保留本地退役状态。定向回归在构造 Worker 的旧 capability fixture 时被 descriptor 校验阻止，见 `a6-registry.log`。多 Coordinator 并发派发以及心跳与本地在途计数的重叠仍待验证。 |
 | A1/A11/A12/A13 | `56dc818b2` 对缺少对象回执的 Paimon 暂存保留回收义务。定向 reactor 共 104 项通过，包含 PostgreSQL query journal 48 项、journal SQL 1 项、write journal 2 项、PostgreSQL/MinIO Shuffle 33 项和 Paimon 20 项，零失败、错误或跳过。见 `write-shuffle-journals.log`。Shuffle 在 32 批次共享一个写窗口的场景断言 8 条总 SQL，独立测试断言读窗口续租 2 条、关闭 1 条。完整进程路径的 SQL 和排空仍待测。 |
@@ -315,6 +305,20 @@ Paimon 最新定向 32 项通过，其中枚举预算 11 项，分布式删除�
   WorkerMembershipAdmission 1 项、COPY 指定版本重启 1 项、本地 governed FILE SQL
   4 项全部通过。见 `delivery-isolated-native-owners.log`。
 
+### 2026-11-29 仓库发布门禁
+
+- Java 命名迁移已关闭。Common、JDBC、策略、解析、计划、协议、连接器和运行角色的分批验收及完整
+  对照表随 `62eb27a06` 保留。原清单中 61 个目标声明各唯一、22 个旧包无源码声明，11 处保留
+  声明仍在。JDBC Maven 模块名继续为 `org.pangrova.persistence.jdbc.support`。
+  [迁移清单和分批结果](https://github.com/pangrova-io/pangrova/blob/62eb27a06f4839783a953fcf75c5a70f2fc2e01b/docs/development/execution-backlog.md#java-naming)
+- 全量 reactor 首轮触发了包所有权、空目录、版本清单和两处旧合同断言。修订见
+  `62eb27a06`、`1fb5097da` 和 `f722669da`。迁移清单加入 V144–V155 的实际资源与 SHA-256，
+  146 个 SQL 资源全部有对应条目，并保留原有迁移字节。
+- 修订后用 `mvn -B -Pnative-runtime,full-regression --fail-at-end -pl … -am -Dtest=… test`
+  定向重跑。20 个套件共 207 项通过，零失败、错误或跳过。包括 41 项架构、迁移和镜像契约门禁、
+  48 项 PostgreSQL 查询 journal、23 项写入 journal、36 项 PostgreSQL/MinIO Shuffle、
+  11 项 Paimon 枚举以及查询指标、HTTP 转发和等待。见 `delivery-full-gate-recovery-r4.log`。
+
 Java 定向测试使用下面的命令结构，日志保留各批传入的选择器和 Maven reactor。
 Paimon、Shuffle 与 journal 的复现命令如下。
 
@@ -355,7 +359,7 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
 | B3 | 双 Coordinator 固定到达率 122 次排空，85 次配额拒绝，阻塞提交与 fenced commit 期间独立查询可推进 | 在固定到达率中叠加阻塞目录、慢对象存储、JNI 和大请求，核对故障超时和实际归还 |
 | B4 | 6 项 Planner 和最新双 Worker 20 项通过。DECIMAL 800 行局部归约为 16 行状态，交换 payload 9,816 字节 | 用对照负载量化 identity projection 和局部聚合的 CPU、首批/完成时延与跨 Worker 影响 |
 | B5 | 43 项 PostgreSQL 持久交换回归，已有单/双输入合并对照 | 结合 A10 验证更多输入、 Join/NULL/重复/重试/不同代次、倾斜、混合负载、阈值与尾时延 |
-| B6 | 66 项 Java Profile 与 Native 回报合同回归，已有本地中途断连证据 | 在最新部署产物跑实际 Flight、慢读/断连、失败 EOF 和同机长稳。验证独立客户端阶段、各层内存上界与全资源实际释放。对涉及 Native 所有权或并发的改动，使用当前主机和工具链支持的 sanitizer 跑受影响路径 |
+| B6 | 66 项 Java Profile 与 Native 回报合同回归，已有本地中途断连证据 | 在最终部署产物补慢读、故障 EOF 与资源释放组合回归。已完成 300 次同机长稳和独立客户端阶段测量。对涉及 Native 所有权或并发的改动，使用当前主机和工具链支持的 sanitizer 跑受影响路径 |
 | B7 | 40 项本地 PostgreSQL/MinIO 回归 | 本机多实例复跑热点并发、慢消费者、并发读写、租约切换、物理清理和每流/每窗口 SQL。覆盖已关闭窗口及保护时间内在途 I/O |
 | B8 | 23 项 PostgreSQL 写入回归 | Iceberg/Paimon/Lance/COPY/CDC 的同表与异表高并发、未知提交、崩溃与接管、重放及实际资源归还。用本地夹具的期望结果或连接器 SDK 读回核对已提交数据 |
 
@@ -375,194 +379,13 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
 3. 从入口到结果区分 ACK、Ready、首末批、EOF、逻辑终态和物理排空。每项发布和实际清理都需要精确身份与证据。旧 owner 不得确认新代次状态，未知目录提交不能推定成功或提前删除。
 4. 同一版本交付 Coordinator、Worker、Native、Shuffle Service、CLI、JDBC 和 benchmark。候选使用独立测试 schema 和对象前缀。每条生产路径保留唯一权威入口，删除退役调用、配置和注册后用实际入口复测。协议、JNI、descriptor golden 和模块规则按仓库要求验证。把复测命令、commit、运行环境、原始日志和结果摘要写入此文件或链接到可复核产物。按实际覆盖关闭并移出对应待办。纯更名批次记录声明、运行注册和合同等价证据。
 
-## N Java 类型与包更名 {#java-naming}
+## N4 发布集成与外部插件 {#java-naming}
 
-Java API 和 SPI 在同一版本统一切换，仓内声明、实现、消费者、资源和测试随所属批次一起更新，外部 Java 插件使用新的全限定名重新编译并与 Coordinator、Worker 同批部署。纯更名以模块归属、Maven 坐标、`Automatic-Module-Name`、SQL、HTTP、Protobuf、JNI 和持久化行为等价为验收基准。
-
-原清单的 `protocol.rest.task.convert` 已随 `83a27ff60` 删除，其转换器和测试由 canonical `SubmitTaskRequest` 及现有对称性测试承接。该条纳入回归覆盖，其他 22 个源包逐项实施。
-
-### 已实施的批次 {#java-naming-batches}
-
-| 批次 | 变更范围与定向验收 |
-|---|---|
-| N1 · Common、JDBC 与策略持久化 | 按下方分包和类型映射替换基础声明及直接调用方。更新 `SharedPackagePolicy` 中 `ThreadSafe` 和 `NotThreadSafe` 的精确白名单，验证 `PluginClassLoaderTest` 测到应用类路径真实存在的 `common.validation.Preconditions`。验证 JDBC 回滚、时间绑定、schema 初始化和策略隔离。 |
-| N2 · Parser、Planner、Protocol Java、Indexing、生成与 Connector | 按映射移动声明、测试和真实消费者。用生产入口验证 `StatementParser`、`SqlParser`、`ConnectorIndexCapabilities`、`SourceSnapshotPinner` 等涉及的解析诊断、计划、读取绑定、物化快照固定和写入回执。同步切换 SPI 文件路径、文件内容和反射入口。 |
-| N3 · 启停、观测、AI、运维与测试夹具 | 更新 `TaskWrapper`、`MaintenanceLeadershipListener` 和各注册组件的实际调用链。按映射迁移夹具与选择器，保留包私有访问、断言和测试标签。验证 Worker 启停、维护领导权切换、Shuffle Producer 注册及资源归还。 |
-| N4 · 模块契约与交付核对 | 每批同步调整同一 artifact 在 `.pangrova/modules.yaml` 的包根和导出，使用 `.pangrova/scripts/generate-module-baseline.py` 更新基线。逐项盘点 61 处声明、22 个旧包和 11 处保留声明。核对唯一全限定名、真实 SPI 加载和包权限。更新受影响文档和 `CHANGELOG.md` 的 `Unreleased`，记录插件同版本重编译。Maven 模块标识 `org.pangrova.persistence.jdbc.support` 继续有效。 |
-
-同批更新文件路径、声明、构造器、导入、嵌套类型、调用方、反射和类加载字符串、`META-INF/services`、Maven 测试选择器、Checkstyle、SpotBugs、示例和文档。按旧全限定名和声明范围逐项核对，区分外部 SDK、协议名称和 Maven 模块标识。
-
-全量门禁还核对了随执行链路纳入的 Java 声明。Query persistence 的容量拒绝和恢复排空结果分别迁至
-`exception.TenantCapacityExceededException` 和 `enums.RecoveredTaskDrainOutcome`。
-连接器 split 计划的 `FileGranularity` 迁至 `connector.api.enums`。查询受理指标、HTTP 等待和转发、
-Iceberg 提交结果、Generation 输入及 Shuffle 存储拒绝类型归入各自的 `enums` 或 `exception` 包。
-同版本切换直接调用方，保留 wire 枚举取值、指标标签和持久化值。原清单继续按 61 个目标声明核对。
-
-### 类型更名清单 {#java-type-renames}
-
-表中的目标名为新的 Java 简单名。类型保留在原包，涉及包迁移时以[目标包清单](#java-package-moves)为准。声明、构造器、嵌套类型的所属路径、调用方和直接以该类型命名的测试在同批更新。
-
-#### 首批确认的 17 项
-
-| 旧名 | 新名 |
-| --- | --- |
-| `EndpointRouting` | `EndpointSelector` |
-| `TaskWrapping` | `TaskWrapper` |
-| `MdcTaskWrapping` | `MdcTaskWrapper` |
-| `SourcePinning` | `SourceSnapshotPinner` |
-| `CoordinatorSourcePinning` | `CoordinatorSourceSnapshotPinner` |
-| `MaterializationDefinitionPlanning` | `MaterializationDefinitionPlanner` |
-| `PredictiveScaling` | `PredictiveScalingPolicy` |
-| `WorkerObservabilitySetup` | `WorkerTelemetryInitializer` |
-| `MaintenanceLeaderAware` | `MaintenanceLeadershipListener` |
-| `MaterializationDdlRegistration` | `MaterializationDdlRegistrar` |
-| `EmbeddingModelTaskRegistration` | `EmbeddingModelTaskRegistrar` |
-| `NativeShuffleProducerRegistration` | `NativeShuffleProducerRegistrar` |
-| `JdbcSourceObjectRegistration` | `JdbcSourceObjectRegistrar` |
-| `StandardMetricsRegistration` | `StandardMetricsCollectors` |
-| `NativeObjectStoreBindings` | `NativeObjectStoreBindingFactory` |
-| `CatalogExecutionBindings` | `CatalogExecutionBindingFactory` |
-| `TestDataSetup` | `TestDatasetLoader` |
-
-#### 扩大范围后确认的 44 项
-
-| 所属职责 | 旧名 | 新名 |
-| --- | --- | --- |
-| Common | `DigestUtils` | `Sha256Digests` |
-| Common | `ThreadUtils` | `ThreadSleeper` |
-| 类型转换 | `PangrovaTypeMapping` | `PangrovaTypeConverter` |
-| AI | `AiEmbeddingInvocationSupport` | `AiEmbeddingInvoker` |
-| AI | `AiInvocationResultSupport` | `AiInvocationResultNormalizer` |
-| AI | `GovernedAiBindings` | `GovernedAiBindingProjector` |
-| Protocol Java | `GovernedScalarEncoding` | `GovernedScalarDecoder` |
-| 治理 | `ColumnTagBindings` | `ColumnTagAuthority` |
-| 文件任务 | `FileSpaceTaskSupport` | `FileSpaceTaskAuthority` |
-| Planner | `AuthorizedStageExchangeBindings` | `AuthorizedStageExchangeBinder` |
-| Planner | `DecorrelationSupport` | `PlannerDecorrelator` |
-| Planner | `DmlMergeJoinSupport` | `DmlMergeJoinRewriter` |
-| Planner | `DynamicTablePlanningSupport` | `DynamicTablePlanRewriter` |
-| Planner | `PlanningReadBindings` | `PlanningReadBindingResolver` |
-| 生成执行 | `FrozenStageBindings` | `GenerationStageTemplateCodec` |
-| 生成执行 | `GenerationPartitionBindings` | `GenerationPartitionBinder` |
-| Protocol Java | `DeclaredSqlBindings` | `DeclaredSqlBindingIndex` |
-| Protocol Java | `NativeWriteBindings` | `NativeWriteBinder` |
-| Protocol Java | `PhysicalFileWriteBindings` | `PhysicalFileWriteBindingFactory` |
-| Protocol Java | `SourceSnapshotBindings` | `SourceSnapshotCodec` |
-| Iceberg | `IcebergReadBindings` | `IcebergReadBinder` |
-| Iceberg | `IcebergFileReadBindings` | `IcebergFileReadSelector` |
-| Iceberg | `IcebergManifestReadBindings` | `IcebergManifestReadSelector` |
-| Iceberg | `IcebergPartitionReadBindings` | `IcebergPartitionReadSelector` |
-| Paimon | `PaimonReadBindings` | `PaimonReadBinder` |
-| Paimon | `PaimonBranchReadBindings` | `PaimonBranchReadBinder` |
-| Paimon | `PaimonFilesReadBindings` | `PaimonFilesReadBinder` |
-| Paimon | `PaimonSystemReadBindings` | `PaimonSystemReadBinder` |
-| Connector SPI | `ConnectorIndexSupport` | `ConnectorIndexCapabilities` |
-| Paimon | `PaimonConnectorIndexSupport` | `PaimonIndexCapabilities` |
-| JDBC | `JdbcSupport` | `JdbcOperations` |
-| 索引持久化 | `JdbcStoreSupport` | `JdbcIndexMetadataStoreBase` |
-| 策略持久化 | `JdbcPolicyStoreSupport` | `JdbcPolicyStoreBase` |
-| Catalog 持久化 | `PostgresCatalogPersistenceSupport` | `PostgresCatalogPersistenceBase` |
-| 生成任务持久化 | `PostgresGenerationJobStoreSupport` | `PostgresGenerationJobStoreTransitions` |
-| 授权持久化 | `PrivilegeMutationEncoding` | `PrivilegeMutationEncoder` |
-| 测试 | `FragmentTestSupport` | `PlanFragmentFixture` |
-| 测试 | `VectorIndexResilienceE2ETest.MultiMetricSupport` | `MultiMetricIndexCases` |
-| 测试 | `PaimonCommitTestSupport` | `PaimonCommitFixture` |
-| 测试 | `PaimonDeleteTestSupport` | `PaimonDeleteFixture` |
-| 测试 | `PlanExecutionFactoryDeleteTestSupport` | `DeleteDispatchFixture` |
-| 测试 | `RegistryTestSchemaHelper` | `RegistryPostgresFixture` |
-| 测试 | `TpcHTestSupport` | `TpcHResultAssertions` |
-| 测试 | `WriteTestHelper` | `SqlTestRowWriter` |
-
-#### 保留的 11 处声明
-
-- 数据映射和领域绑定保留 `BuildFileMapping`、`ColumnKeyMapping`、Java 和 Protobuf 各一处 `ColumnMapping`、`GroupRoleMapping`、`IndexFileMapping`、`FunctionSignatureBindings`、`TablePolicyBindings`。
-- 编码契约保留 `GeneratedColumnSourceEncoding` 和 `ValueEncoding`。
-- 现有测试场景保留 `PartitionKeyMapping`。
-
-### 包迁移清单 {#java-package-moves}
-
-以下包名均省略 `org.pangrova.`。整包迁移时保持生产源码与对应测试的包归属，同步应用到既有子包。Common、JDBC 和 E2E 夹具的分包位置见下方分配表。
-
-| 旧包 | 目标包 |
-| --- | --- |
-| `parser.api.parse` | `parser.api.syntax` |
-| `parser.parse` | `parser.syntax` |
-| `planner.parse` | `planner.sqlnode` |
-| `indexing.strategies.normalize` | `indexing.strategies.normalization` |
-| `common.concurrent` | `common.concurrency` |
-| `common.property.concurrent` | `common.property.concurrency` |
-| `ai.worker.provider.governed` | `ai.worker.provider.governance` |
-| `persistence.generation.api.generated` | `persistence.generation.api.generatedvalue` |
-| `persistence.ai.postgresql.assembly` | `persistence.ai.postgresql.controlplane` |
-| `persistence.security.postgresql.support` | `JdbcPolicyStoreBase` 及其测试到 `persistence.security.postgresql.store`，`CanonicalSecuritySchemaTest` 到 `persistence.security.postgresql.schema` |
-| `coordinator.query.execution.dispatch.adaptive` | `coordinator.query.execution.dispatch.adaptivequery` |
-| `planner.adaptive` | `planner.adaptivequery` |
-| `planner.api.adaptive` | `planner.api.adaptivequery` |
-| `planner.property.adaptive` | `planner.property.adaptivequery` |
-| `testing.integration.e2e.adaptive` | `testing.integration.e2e.adaptivequery` |
-| `coordinator.query.execution.dispatch.task.semantic` | `coordinator.query.execution.dispatch.task.semanticview` |
-| `coordinator.semantic` | `coordinator.semanticview` |
-| `planner.incremental` | `planner.incrementalquery` |
-| `common.util` | 按 Common 职责拆分 |
-| `common.property.util` | `common.property.<对应职责>` |
-| `persistence.jdbc.support` | 按 JDBC 职责拆分 |
-| `testing.integration.e2e.setup` | 按 E2E 夹具职责拆分 |
-
-#### Common 分包
-
-| 类型 | 目标包 |
-| --- | --- |
-| `DataSize` | `common.units` |
-| `Sha256Digests` | `common.crypto` |
-| `NumberConversions` | `common.numeric` |
-| `OrderedMaps` | `common.collection` |
-| `Preconditions` | `common.validation` |
-| `SqlText`、`Utf8Order` | `common.text` |
-| `Stopwatch` | `common.time` |
-| `UriComponents` | `common.net` |
-
-普通测试与被测类型同包。属性测试进入 `common.property.units`、`common.property.crypto` 或 `common.property.validation` 等对应职责包。
-
-#### JDBC 分包
-
-| 类型 | 目标包 |
-| --- | --- |
-| `DriverManagerDataSource`、`PooledDataSourceFactory` | `persistence.jdbc.datasource` |
-| `JdbcOperations`、`JdbcRollbackTest` | `persistence.jdbc.operation` |
-| `SchemaMigrationRunner` | `persistence.jdbc.migration` |
-
-#### E2E 夹具分包
-
-| 类型 | 目标包 |
-| --- | --- |
-| `TestDatasetLoader`、`TestDatasetLoaderTest` | `testing.integration.e2e.fixture.dataset` |
-| `MetadataSchemaInitializer`、`MetadataSchemaInitializerTest` | `testing.integration.e2e.fixture.schema` |
-| `TestCatalogRegistrar`、`TestConnectorHandleFactory`、`IcebergCatalogFactory`、`TestConnectorFactory`、`TestDatasetLoaderIcebergTest` | `testing.integration.e2e.fixture.catalog` |
-
-让 `TestDatasetLoaderIcebergTest` 和 `IcebergCatalogFactory` 保持同包，以保留工厂的包私有可见性。
-
-## 更名验收与统一验证 {#local-naming-validation}
-
-| 层级 | 验证要求 |
-|---|---|
-| 每批验证 | 使用 JDK 17、Maven 3.9+ 和 Docker。先跑 `mvn -q -pl <受影响模块> -am test`，再覆盖直接消费模块。记录测试数量、失败、错误、跳过及对应提交。 |
-| 基础行为与隔离 | 覆盖摘要字节、任务上下文、并发、JDBC 回滚、已有数据的 schema 初始化、权限策略和插件隔离。运行 `PluginClassLoaderTest`、`ServiceLoaderReachabilityTest` 及相关属性测试。 |
-| SQL、协议与启动 | 运行 `SqlCompilerSessionIntegrationTest`、`SubmitTaskRequestSymmetryTest`、`SpiWiringVerificationTest`、`BootstrapReachabilityTest`、`AdaptiveQueryExecutionE2ETest` 和 `ClusteringE2ETest`。覆盖解析、任务契约、Coordinator 启动、计划执行和真实 Worker 暂存。 |
-| Worker 与跨语言 | 使用同一提交构建并打包的 Native 库，运行 `NativeCapabilityHandshakeE2ETest`、Shuffle Producer 注册测试及适用的 Native owner 独立 JVM 用例。验证能力握手、写入绑定、注册和释放。 |
-| 集成与验收 | 清理旧 Java `target` 后重建。运行全 reactor 日常测试和 `mvn -q -DskipTests verify -Pstatic-analysis`。按 `.pangrova/rules/build-pipeline.md` 执行本地生产回归、Activation Smoke 及独立 Native owner 用例。使用同一构建验证 B1–B8，复用范围一致的测试证据。 |
-| 仓库检查 | 验证模块基线、SPI、文档类引用、Protobuf descriptor 和开发产物。逐项扫描旧全限定名及其路径、导入、类名字符串、服务资源和测试选择器。 |
-
-```bash
-bash .pangrova/scripts/check-module-manifest.sh
-bash .pangrova/scripts/check-spi-annotations.sh
-bash .pangrova/scripts/check-doc-class-refs.sh
-bash .pangrova/scripts/proto-descriptor-diff.sh
-git diff --check
-bash .pangrova/scripts/clean-dev-artifacts.sh
-bash .pangrova/scripts/check-dev-artifacts.sh --strict
-```
-
-用相同 SQL、快照和本机条件区分基线失败、重命名回归与行为回归。测试结果按实际情况记录通过、失败、跳过或阻塞及原因。
+- 发布回归使用同一版本的 Coordinator、Worker、Native、Shuffle Service 和客户端。完成全 reactor、
+  Activation Smoke、生产镜像全链路回归和适用的 Native sanitizer。
+- 外部 Java 插件使用新全限定名重编译，与 Coordinator、Worker 同版本部署，并实际验证加载和关键调用。
+  待提供外部插件源码及发布产物。本仓独立消费者已通过 ServiceLoader 和真实部署入口。
+  [已验收的 61 个类型、22 个包与 11 处保留声明](https://github.com/pangrova-io/pangrova/blob/62eb27a06f4839783a953fcf75c5a70f2fc2e01b/docs/development/execution-backlog.md#java-naming)
 
 ## 交付与回退 {#delivery}
 
@@ -597,16 +420,3 @@ Native configure 显式传入该 Folly prefix 和匹配插桩的 Protobuf/Abseil
 - 在 `detect_leaks=1:halt_on_error=1` 下，用 `DarwinTlsRuntimeControls.cpp` 验证真实 TLS 根、清除根后可检出的 193 字节泄漏、use-after-free 和 heap overflow。模式 0/1 必须正常清理，模式 2–4 必须得到对应诊断，机器的 pthread 最末 key 与校准预期匹配。
 - 用 `RuntimeErrorDiagnostic.cpp` 对照异常创建、复制、抛出、重抛和自然退出的线程，在 1、32、4096 次迭代运行模式 0、1、2、3、4、8。留存原 runtime 的对照结果。
 - 先通过完整 23 项校准控制，再以该 runtime SHA 和相同源码/依赖完整跑 Native CTest。分别保留 macOS 常规 gate 和额外 LeakSanitizer 运行证据。源码、Lance、ANN 或函数组合变化后重新核验受影响的产物。
-
-## 新开任务 Prompt {#continuation-prompt}
-
-```text
-在 Pangrova 仓库实施 docs/development/execution-backlog.md 的全部剩余工作并完成验收。当前文档在 codex/consolidate-execution-backlog。先在当前 worktree 检查分支和本地改动，从包含此文档的提交接续并同步最新 origin/main。使用一个实施分支和一组可独立审查的提交。读取 AGENTS.md 和 .pangrova/rules/ 中与变更范围有关的规则。
-
-1. 冻结同机基线并更新实施清单。逐项核对 A1–A13、B1–B8、N1–N4，检查源码、生产入口、调用方、测试和已有证据。核对 61 处类型、22 个待迁移的旧包和 11 处保留声明。对上游已实现的条目复核证据后关闭。记录起始 commit、部署拓扑、SQL、数据快照、资源、基线时延、SQL 次数和 I/O 观测。
-2. 按依赖并行推进，先完成代码再做统一验收。先收口 Common、JDBC、策略持久化，同时进行性能取证。命名迁移与行为修复分提交，同一模块、协议或持久化权威的改动按依赖串行集成。更名批次同步更新声明、路径、真实消费者、SPI 注册、类加载器、模块包根、测试选择器和文档。仓内 Java API/SPI 按同版本直接切换，外部插件同步重编译。
-3. 从客户端提交到资源实际释放逐段验证。覆盖 HTTP 鉴权、幂等、租户准入、语法/目录/快照/策略/优化、Substrait、split 枚举与放置、Worker ACK、JNI/Velox 任务与文件读写、Shuffle、OUTPUT、Native Flight、客户端末批和 EOF、逻辑终态、实际物理排空。写入继续覆盖文件片段、journal、fenced commit、快照可见、CDC 回执与 offset。先用计时、JFR、数据库计数和 I/O 归因，再定位重复编解码、复制、过渡层与重复读库，按清单门槛实施并清理退役路径。
-4. 守住权威边界。正常状态等待、重连和诊断零 journal SELECT，新 journal 持久事件单条 INSERT，Shuffle batch/chunk 零同步授权 SQL。按路径记录授权、目录、统计、回收和异常恢复所需 SQL。保留精确授权、快照、owner/epoch、attempt、fencing、背压边界和释放证据。使用真实调用方验证协议和 JNI，从两端一起处理有依据的变更。核对 descriptor、SQL、HTTP 和持久化合同。
-5. 批次内先跑定向回归，所有代码收齐后统一验收。使用同一提交构建 Coordinator、Worker、Native、Shuffle Service 和客户端，以同机独立进程或容器使用 PostgreSQL、MinIO 和 Flight。跑 B1–B8、命名验收矩阵、长稳、适用的 sanitizer、实际物理排空和全链路回归。固定本机资源、数据与负载，对比首批、完成、排空时延、P50/P95、吞吐、拒绝、SQL/I/O、CPU 和内存。对照最新版本的结果正确性与故障恢复。
-6. 每批记录实际运行的命令、commit、环境、数量、状态、产物和日志。对未通过项重现并修复，满足对应验收标准后关闭，在计划中记录证据并移出待办。定期清理可再生的开发产物。把同一提交集合整理为一个 PR，按仓库规则完成发布所需验证和交付。持续推进到所有本地验收项关闭，遇到具体外部依赖或授权阻塞时记录边界并继续独立工作。
-```
