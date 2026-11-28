@@ -708,6 +708,12 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
 | A12 · WP8 写入日志与 CDC 回执 | PostgreSQL、Kafka、Paimon/Iceberg 已验证 Worker 丢失重派、Coordinator 接管、可见快照后确认，宽批已验证实际写入和回读 | `V143` 已退役 redo 的旧回执仅有 CDC 标记，缺少来源代次和区间。需要来源权威提供可核验的重放下界，按精确来源代次和区间回收后续回执。旧回执保留 |
 | A13 · WP8 暂存文件与 fenced commit | Paimon SDK 已上报文件在同一 Linux 存储命名空间按精确文件指纹回收，并使用独立租约 | 未上报文件、Native 物理写出和外部根尚缺可验证的写入所有权、实际止写与已发布对象引用证据。验证分离存储根、MinIO、部分删除、未知提交、身份替换、租约接管和重复清理。按精确保留集合验收 |
 
+合格角色包的 Maven 定向回归复核了现有边界。PostgreSQL/MinIO 的三个
+`DurableShuffleIntegrationTest` 用例验证明确拒绝和跨重启的晚到对象。两个
+`JdbcWriteCommitJournalPostgresTest` 用例验证 redo 退役后回执仍阻止重受理和旧 owner 写入。
+`PaimonDistributedDeleteCommitTest#missingStagedObjectReceiptsLeaveCleanupPending` 验证缺少
+对象回执时保留回收义务。共 6 项通过，见 `delivery-qualified-authority-boundaries.log`。
+
 ## B 单机联合验收 {#production-acceptance}
 
 | ID | 现有本地证据 | 仍需交付 |
