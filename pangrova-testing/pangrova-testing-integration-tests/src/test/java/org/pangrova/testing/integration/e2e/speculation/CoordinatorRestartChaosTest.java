@@ -9,7 +9,9 @@ import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.client.http.PangrovaRestClient;
 import org.pangrova.client.http.authentication.ClientAuthentication;
 import org.pangrova.common.client.enums.ResultProtocol;
+import org.pangrova.common.client.query.QueryOwnerEndpoint;
 import org.pangrova.common.client.query.QueryStatusResponse;
+import org.pangrova.common.client.query.SubmitQueryResponse;
 import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.enums.QueryWaitTarget;
 import org.pangrova.common.enums.ResultDisposition;
@@ -88,8 +90,9 @@ class CoordinatorRestartChaosTest extends ContainerTestBase {
             var workerIdentity = tls.issueForMappedEndpoint(WORKER_HOST, WORKER_HOST, mappedResultAddress);
             var clientIdentity = tls.issue("result-client", "result-client", false);
             String secret = UUID.randomUUID().toString();
+            String peerKey = UUID.randomUUID().toString();
             cluster.configureCoordinator(container -> configure(container, "coordinator",
-                    coordinatorConfig(security.processJdbcUrl(), secret), tls, coordinatorIdentity));
+                    coordinatorConfig(security.processJdbcUrl(), secret, peerKey), tls, coordinatorIdentity));
             cluster.configureWorkers((number, container) -> {
                 reports.connect(coordinatorEndpoint(cluster.getCoordinator()));
                 container.withEnv("PANGROVA_COORDINATOR_URL", WORKER_CONTROL_URL);
@@ -110,7 +113,7 @@ class CoordinatorRestartChaosTest extends ContainerTestBase {
             var observer = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
             try (var client = coordinatorClient(base, auth, resultSecurity)) {
                 awaitWorker(observer, workersRequest, true);
-                String completed = nativeQuery(client, mappedResult, reports, security);
+                var completed = nativeQuery(client, mappedResult, reports, security);
                 awaitTenantSlots(slots, 0);
                 link.disable();
                 try {
@@ -123,7 +126,7 @@ class CoordinatorRestartChaosTest extends ContainerTestBase {
                 // Hold the actual terminal task report before its delivery. The coordinator must still own RUNNING.
                 String lost;
                 try (var held = reports.holdReports(report -> "FINISHED".equals(report.state()))) {
-                    lost = drainNativeQuery(client, mappedResult);
+                    lost = drainNativeQuery(client, mappedResult).queryId();
                     awaitNativeReport(reports, lost, false);
                     await("active query before Worker loss").atMost(TIMEOUT)
                             .untilAsserted(() -> assertState(client, lost, "RUNNING"));
@@ -153,27 +156,37 @@ class CoordinatorRestartChaosTest extends ContainerTestBase {
                 awaitTenantSlots(slots, 0);
 
                 URI restartedBase;
+                SubmitQueryResponse interrupted;
                 try (var held = reports.holdReports(report -> "FINISHED".equals(report.state()))) {
-                    String active = drainNativeQuery(client, mappedResult);
-                    awaitNativeReport(reports, active, false);
-                    await("RUNNING is durable before Coordinator loss").atMost(TIMEOUT).untilAsserted(() -> {
-                        assertState(client, active, "RUNNING");
-                        assertThat(journalState(security, active)).isEqualTo("RUNNING");
-                    });
-                    restartedBase = restartCoordinator(coordinator, observer, reports);
-                    try (var recovered = coordinatorClient(restartedBase, auth, resultSecurity)) {
-                        assertState(recovered, completed, "FINISHED");
-                        assertThat(journalState(security, completed)).isEqualTo("FINISHED");
-                        // A non-HA restart serves the last journal fact even without the old in-memory task.
-                        assertState(recovered, active, "RUNNING");
-                        assertThat(journalState(security, active)).isEqualTo("RUNNING");
+                    interrupted = drainNativeQuery(client, mappedResult);
+                    String active = interrupted.queryId();
+                    var report = awaitNativeReport(reports, active, false);
+                    assertState(client, active, "RUNNING");
+                    assertThat(journalState(security, active)).isEqualTo("QUEUED");
+                    assertIssuedTask(security, active, report.getAttempt().getTaskId());
+                    awaitTenantSlots(slots, 1);
+
+                    // The restarted Coordinator cannot prove the old Worker attempt exited while it is paused.
+                    docker.pauseContainerCmd(worker.getContainerId()).exec();
+                    try {
+                        restartedBase = restartCoordinator(coordinator, observer, reports);
+                        assertRecoveryPending(observer, restartedBase, auth, interrupted);
+                        assertThat(journalState(security, active)).isEqualTo("QUEUED");
                         assertThat(slots.active(ProcessSecurityAuthority.TENANT)).isOne();
+                    } finally {
+                        docker.unpauseContainerCmd(worker.getContainerId()).exec();
                     }
                 }
                 try (var recovered = coordinatorClient(restartedBase, auth, resultSecurity)) {
+                    assertRecovered(recovered, completed, "FINISHED", ResultDisposition.UNAVAILABLE);
+                    assertThat(journalState(security, completed.queryId())).isEqualTo("FINISHED");
                     awaitWorker(observer, workerListRequest(restartedBase, auth), true);
+                    var status = assertRecovered(recovered, interrupted, "FAILED", ResultDisposition.NONE);
+                    assertThat(status.error()).isNotNull();
+                    assertThat(journalState(security, interrupted.queryId())).isEqualTo("FAILED");
+                    awaitTenantSlots(slots, 0);
                     nativeQuery(recovered, mappedResult, reports, security);
-                    awaitTenantSlots(slots, 1);
+                    awaitTenantSlots(slots, 0);
                 }
             }
         }
@@ -213,7 +226,8 @@ class CoordinatorRestartChaosTest extends ContainerTestBase {
         var health = HttpRequest.newBuilder(base.resolve("/v1/health")).timeout(Duration.ofSeconds(3)).GET().build();
         await("new Coordinator process serves the control plane").atMost(TIMEOUT).until(() -> {
             var state = docker.inspectContainerCmd(id).exec().getState();
-            assertThat(state.getRunning()).isTrue();
+            assertThat(state.getRunning()).as("Coordinator exit code %s, error %s",
+                    state.getExitCodeLong(), state.getError()).isTrue();
             assertThat(state.getStartedAt()).isNotEqualTo(previousStart);
             HttpResponse<String> response;
             try {
@@ -230,18 +244,19 @@ class CoordinatorRestartChaosTest extends ContainerTestBase {
         return base;
     }
 
-    private static String nativeQuery(PangrovaRestClient client, InetSocketAddress mappedResult,
+    private static SubmitQueryResponse nativeQuery(PangrovaRestClient client, InetSocketAddress mappedResult,
             ProcessStatusReportRelay reports, ProcessSecurityAuthority security) {
-        String id = drainNativeQuery(client, mappedResult);
+        var receipt = drainNativeQuery(client, mappedResult);
+        String id = receipt.queryId();
         awaitNativeReport(reports, id, true);
         await("committed query " + id).atMost(TIMEOUT).untilAsserted(() -> {
             assertState(client, id, "FINISHED");
             assertThat(journalState(security, id)).isEqualTo("FINISHED");
         });
-        return id;
+        return receipt;
     }
 
-    private static String drainNativeQuery(PangrovaRestClient client, InetSocketAddress mappedResult) {
+    private static SubmitQueryResponse drainNativeQuery(PangrovaRestClient client, InetSocketAddress mappedResult) {
         long deadline = System.currentTimeMillis() + TIMEOUT.toMillis();
         var query = client.beginQuery("SELECT 21 + 21", Map.of("catalog", "spec_catalog"));
         String id = query.submission().queryId();
@@ -268,7 +283,49 @@ class CoordinatorRestartChaosTest extends ContainerTestBase {
             assertThat(cursor.value(0)).isEqualTo(42);
             assertThat(cursor.next()).isFalse();
         }
-        return id;
+        assertThat(query.submission().ownerEndpoint().routeTicket()).isNotBlank();
+        return query.submission();
+    }
+
+    private static QueryStatusResponse assertRecovered(PangrovaRestClient client, SubmitQueryResponse receipt,
+            String state, ResultDisposition disposition) {
+        var status = client.resumeQuery(receipt)
+                .awaitStatus(QueryWaitTarget.TERMINAL, System.currentTimeMillis() + TIMEOUT.toMillis());
+        assertThat(status.queryId()).isEqualTo(receipt.queryId());
+        assertThat(status.state()).isEqualTo(state);
+        assertThat(status.recovered()).isTrue();
+        assertThat(status.resultDisposition()).isEqualTo(disposition);
+        assertThat(status.resultEndpoint()).isNull();
+        return status;
+    }
+
+    private static void assertRecoveryPending(HttpClient http, URI endpoint, ClientAuthentication authentication,
+            SubmitQueryResponse receipt) throws Exception {
+        var request = HttpRequest.newBuilder(endpoint.resolve("/v1/query/" + receipt.queryId() + "/receipt-recovery"))
+                .header("Authorization", authentication.authorizationHeader())
+                .header(QueryOwnerEndpoint.ROUTE_HEADER, receipt.ownerEndpoint().routeTicket())
+                .timeout(Duration.ofSeconds(5)).GET().build();
+        var response = http.send(request, HttpResponse.BodyHandlers.ofString());
+        assertThat(response.statusCode()).as(response.body()).isEqualTo(503);
+        assertThat(JsonMapperFactory.shared().readTree(response.body()).path("error_code").asText())
+                .isEqualTo("QUERY_RECOVERY_PENDING");
+    }
+
+    private static void assertIssuedTask(ProcessSecurityAuthority security, String id, String taskId) throws Exception {
+        try (var connection = security.dataSource().getConnection();
+             var query = connection.prepareStatement("""
+                     SELECT count(*) FROM task_state_journal t JOIN execution_anchor a
+                          ON t.query_id = a.execution_id AND t.owner_incarnation = a.owner_incarnation
+                         AND t.owner_fencing_token = a.fencing_token
+                     WHERE t.query_id = ? AND t.task_id = ? AND t.admission_seal IS NOT NULL
+                     """)) {
+            query.setString(1, id);
+            query.setString(2, taskId);
+            try (var row = query.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                assertThat(row.getInt(1)).as("issued task for %s", id).isOne();
+            }
+        }
     }
 
     private static void assertState(PangrovaRestClient client, String id, String state) {
@@ -277,8 +334,8 @@ class CoordinatorRestartChaosTest extends ContainerTestBase {
         assertThat(status.state()).isEqualTo(state);
     }
 
-    private static void awaitNativeReport(ProcessStatusReportRelay relay, String id, boolean acknowledged) {
-        await("exact Native task receipt for " + id).atMost(TIMEOUT).until(() -> {
+    private static TaskReport awaitNativeReport(ProcessStatusReportRelay relay, String id, boolean acknowledged) {
+        return await("exact Native task receipt for " + id).atMost(TIMEOUT).until(() -> {
             for (var observed : relay.deliveries()) {
                 var report = observed.report();
                 if (!id.equals(report.queryId()) || !WORKER.equals(report.workerId())
@@ -287,11 +344,13 @@ class CoordinatorRestartChaosTest extends ContainerTestBase {
                 assertThat(nativeReport.getAttempt().getTaskId()).isEqualTo(report.taskId());
                 assertThat(nativeReport.getAttempt().getQueryOrJobId()).isEqualTo(id);
                 assertThat(nativeReport.getState()).isEqualTo(TaskState.TASK_STATE_FINISHED);
-                if (!acknowledged) return observed.response().get() == null;
-                if (observed.response().get() != null && observed.response().get().statusCode() == 200) return true;
+                var response = observed.response().get();
+                if (acknowledged ? response != null && response.statusCode() == 200 : response == null) {
+                    return nativeReport;
+                }
             }
-            return false;
-        });
+            return null;
+        }, java.util.Objects::nonNull);
     }
 
     private static String journalState(ProcessSecurityAuthority security, String id) throws Exception {
@@ -358,7 +417,7 @@ class CoordinatorRestartChaosTest extends ContainerTestBase {
                 .withCopyToContainer(MountableFile.forHostPath(identity.privateKey(), 0400), CONFIG + "role-key.pem");
     }
 
-    private static String coordinatorConfig(String jdbc, String secret) {
+    private static String coordinatorConfig(String jdbc, String secret, String peerKey) {
         return """
                 coordinator:
                   id: e2e-coordinator
@@ -366,8 +425,11 @@ class CoordinatorRestartChaosTest extends ContainerTestBase {
                   port: %d
                   role: QUERY
                   internal-auth-secret: "%s"
+                  query-peer-key: "%s"
                   ha:
                     enabled: false
+                  admission:
+                    state-directory: /opt/pangrova/data/coordinator-admission
                   transport:
                     advertised-host: coordinator
                     tls:
@@ -393,7 +455,7 @@ class CoordinatorRestartChaosTest extends ContainerTestBase {
                       user-dn-pattern: uid={0},dc=pangrova,dc=org
                 tenant:
                   enabled: true
-                """.formatted(COORDINATOR_HTTP_PORT, secret, jdbc);
+                """.formatted(COORDINATOR_HTTP_PORT, secret, peerKey, jdbc);
     }
 
     private static String workerConfig(String secret) {

@@ -34,7 +34,8 @@ import java.util.function.ToIntFunction;
 final class ProcessStatusReportRelay implements AutoCloseable {
     private static final Set<String> HOP_HEADERS = Set.of("connection", "content-length", "expect", "host",
             "upgrade", "transfer-encoding", "http2-settings", "te", "trailer", "keep-alive");
-    private final HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
+    private final HttpClient client = HttpClient.newBuilder()
+            .version(HttpClient.Version.HTTP_1_1).connectTimeout(Duration.ofSeconds(5)).build();
     private final ExecutorService threads = ManagedExecutorFactory.newFixedThreadPool("process-report-relay", 8);
     private final HttpServer server;
     private final CopyOnWriteArrayList<Delivery> deliveries = new CopyOnWriteArrayList<>();
