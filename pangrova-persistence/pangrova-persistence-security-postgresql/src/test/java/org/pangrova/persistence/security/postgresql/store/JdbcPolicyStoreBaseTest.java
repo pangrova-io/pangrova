@@ -1,4 +1,4 @@
-package org.pangrova.persistence.security.postgresql.policy;
+package org.pangrova.persistence.security.postgresql.store;
 
 import static org.assertj.core.api.Assertions.assertThat;
 

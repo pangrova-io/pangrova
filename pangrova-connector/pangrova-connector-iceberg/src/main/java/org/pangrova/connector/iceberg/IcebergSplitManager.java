@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg;
 
+import org.pangrova.connector.api.enums.FileGranularity;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandle;
@@ -209,7 +210,7 @@ public class IcebergSplitManager implements ConnectorSplitManager {
     }
 
     private static long rangeTargetSize(IcebergTableHandle handle, SplitPlanningBudget budget) {
-        return budget != null && budget.fileGranularity() == SplitPlanningBudget.FileGranularity.BYTE_RANGES
+        return budget != null && budget.fileGranularity() == FileGranularity.BYTE_RANGES
                 ? handle.targetScanRangeBytes() : 0;
     }
 

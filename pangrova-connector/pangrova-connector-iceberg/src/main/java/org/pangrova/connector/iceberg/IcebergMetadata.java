@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg;
 
+import org.pangrova.connector.iceberg.enums.IcebergCommitCompletion;
 import org.pangrova.connector.iceberg.handle.IcebergOutputTableHandle;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandle;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandleFactory;
@@ -261,7 +262,7 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
         String tenant = tenantId(session);
         var table = requireDistributedWriteTarget(tenant, handle, fragments, context);
         var completion = writeCommitter.finishDistributedWrite(table, handle, fragments, tenant, context);
-        if (completion.completion() == IcebergCommitExecutor.Completion.VERIFIED_AFTER_TIMEOUT) {
+        if (completion.completion() == IcebergCommitCompletion.VERIFIED_AFTER_TIMEOUT) {
             // The cancelled task may still use its SDK table after external verification.
             table = IcebergCatalogTables.resolveTable(catalog,
                     TableIdentifier.of(handle.schemaName(), handle.tableName()));

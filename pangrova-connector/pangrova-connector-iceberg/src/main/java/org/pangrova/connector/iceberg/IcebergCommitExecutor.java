@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg;
 
+import org.pangrova.connector.iceberg.enums.IcebergCommitCompletion;
 import org.pangrova.connector.iceberg.exception.CommitTimeoutException;
 
 import org.apache.iceberg.Snapshot;
@@ -49,11 +50,6 @@ final class IcebergCommitExecutor {
     private final long inFlightGraceMs;
     private final CommitVerifier verifier;
     private final ExecutorService executor;
-
-    enum Completion {
-        TASK_COMPLETED,
-        VERIFIED_AFTER_TIMEOUT
-    }
 
     /** Verifies the catalog state of a commit that exceeded its timeout. */
     @FunctionalInterface
@@ -106,7 +102,7 @@ final class IcebergCommitExecutor {
      * @param table   the table being committed, or null when the caller supplies no state
      * @param context durable commit context used to prove our snapshot when available
      */
-    Completion execute(Table table, DistributedWriteCommitContext context,
+    IcebergCommitCompletion execute(Table table, DistributedWriteCommitContext context,
             Runnable action, String tableId) {
         long startMs = System.nanoTime() / NANOS_PER_MILLISECOND;
         long preCommitSnapshotId = currentSnapshotId(table);
@@ -119,7 +115,7 @@ final class IcebergCommitExecutor {
         }
         try {
             task.get(timeoutMs, TimeUnit.MILLISECONDS);
-            return Completion.TASK_COMPLETED;
+            return IcebergCommitCompletion.TASK_COMPLETED;
         } catch (TimeoutException e) {
             long elapsed = elapsedMs(startMs);
             return awaitInFlightCompletionBeforeVerification(task, table, context,
@@ -137,18 +133,18 @@ final class IcebergCommitExecutor {
      * commit that completes just after the deadline is reported as success instead of
      * an ambiguous failure, then cancel and verify the catalog.
      */
-    private Completion awaitInFlightCompletionBeforeVerification(FutureTask<Void> task,
+    private IcebergCommitCompletion awaitInFlightCompletionBeforeVerification(FutureTask<Void> task,
             Table table, DistributedWriteCommitContext context, long preCommitSnapshotId,
             String tableId, long elapsedMs, TimeoutException cause) {
         try {
             task.get(inFlightGraceMs, TimeUnit.MILLISECONDS);
             LOG.info("event=commit_completed_after_timeout table={} elapsedMs={} timeoutMs={}",
                     tableId, elapsedMs, timeoutMs);
-            return Completion.TASK_COMPLETED;
+            return IcebergCommitCompletion.TASK_COMPLETED;
         } catch (TimeoutException stillRunning) {
             task.cancel(true);
             resolveTimedOutCommit(table, context, preCommitSnapshotId, tableId, elapsedMs, cause);
-            return Completion.VERIFIED_AFTER_TIMEOUT;
+            return IcebergCommitCompletion.VERIFIED_AFTER_TIMEOUT;
         } catch (ExecutionException completedWithFailure) {
             throw classifyExecutionFailure(completedWithFailure, tableId);
         } catch (InterruptedException interrupted) {

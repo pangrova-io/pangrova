@@ -37,7 +37,7 @@ import org.pangrova.common.client.query.SubmitQueryRequest;
 import org.pangrova.security.api.exception.AuthenticationRequiredException;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.server.coordinator.http.endpoint.QueryPeerRouting.Observation;
-import org.pangrova.server.coordinator.http.endpoint.QueryPeerRouting.Operation;
+import org.pangrova.server.coordinator.http.enums.QueryPeerOperation;
 
 import java.util.concurrent.CompletionException;
 import java.util.function.Supplier;
@@ -143,7 +143,7 @@ public final class QueryResource {
                     ? queryNotFound(queryId) : historicalStatus(queryId, principal));
             return;
         }
-        if (owner == null && relay(queryId, principal, Operation.STATE, observation, requestContext, response)) {
+        if (owner == null && relay(queryId, principal, QueryPeerOperation.STATE, observation, requestContext, response)) {
             return;
         }
         observe(queryId, principal, observation, owner, response);
@@ -213,7 +213,7 @@ public final class QueryResource {
                 status -> statusResponse(queryId, status));
     }
 
-    boolean relay(String queryId, String principal, Operation operation, Observation observation,
+    boolean relay(String queryId, String principal, QueryPeerOperation operation, Observation observation,
             ContainerRequestContext requestContext, AsyncResponse response) {
         if (queryPeers == null || extractUserIdentity(requestContext) == null) return false;
         String ticket = requestContext.getHeaderString(QueryOwnerEndpoint.ROUTE_HEADER);
@@ -253,7 +253,7 @@ public final class QueryResource {
             @Context ContainerRequestContext requestContext, @Suspended AsyncResponse response) {
         String principal = AuthenticationFilter.queryPrincipal(requestContext);
         var owner = queryManager.getStateMachine(queryId);
-        if (owner == null && relay(queryId, principal, Operation.CANCEL, null, requestContext, response)) return;
+        if (owner == null && relay(queryId, principal, QueryPeerOperation.CANCEL, null, requestContext, response)) return;
         response.resume(cancelLocal(queryId, principal, owner));
     }
 
@@ -290,7 +290,7 @@ public final class QueryResource {
         String principal = AuthenticationFilter.queryPrincipal(requestContext);
         var owner = queryManager.getStateMachine(queryId);
         if (owner == null
-                && relay(queryId, principal, Operation.FLAME_GRAPH, null, requestContext, response)) {
+                && relay(queryId, principal, QueryPeerOperation.FLAME_GRAPH, null, requestContext, response)) {
             return;
         }
         response.resume(flameGraph(queryId, principal, owner));
@@ -336,7 +336,7 @@ public final class QueryResource {
         String principal = AuthenticationFilter.queryPrincipal(requestContext);
         var owner = queryManager.getStateMachine(queryId);
         if (!history && owner == null
-                && relay(queryId, principal, Operation.PROFILE, null, requestContext, response)) {
+                && relay(queryId, principal, QueryPeerOperation.PROFILE, null, requestContext, response)) {
             return;
         }
         response.resume(jsonProfile(queryId, principal, history, owner));

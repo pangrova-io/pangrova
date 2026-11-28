@@ -1,5 +1,6 @@
 package org.pangrova.shuffle.server;
 
+import org.pangrova.shuffle.server.exception.RejectedPutException;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 
 import org.pangrova.shuffle.checksum.ShuffleChecksums;
@@ -670,7 +671,7 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
                     .setExpectedProducerSetChecksum(registrationRequest.getExpectedProducerSetChecksum())
                     .setAccessCapability(registered.getFinalizeCapability()).build();
             assertThatThrownBy(() -> unavailable.finalizeShuffle(finalize))
-                    .isInstanceOf(ShuffleObjectStorage.RejectedPutException.class)
+                    .isInstanceOf(RejectedPutException.class)
                     .hasMessage("Shuffle object bucket does not exist");
             assertThat(putAttempts.get()).isEqualTo(2);
             assertThat(writeReservations(shuffle)).isZero();

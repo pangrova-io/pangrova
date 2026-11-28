@@ -9,6 +9,7 @@ import org.pangrova.connector.api.metadata.ConnectorMetadataScope;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
+import org.pangrova.persistence.query.api.exception.TenantCapacityExceededException;
 import org.pangrova.persistence.query.api.lifecycle.ShuffleCleanupIntentStore;
 import java.util.concurrent.ConcurrentHashMap;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
@@ -110,7 +111,7 @@ public final class QueryOwnershipTracker {
             }
             var grant = acquired.orElseThrow();
             return new Ownership(true, grant.publicationRevision(), grant.anchor());
-        } catch (org.pangrova.persistence.query.api.coordination.ExecutionAnchorStore.TenantCapacityExceeded denied) {
+        } catch (TenantCapacityExceededException denied) {
             throw new org.pangrova.security.exception.TenantQuotaExceededException(denied.getMessage());
         } catch (RuntimeException failure) {
             LOG.warn("event=query_ownership_acquire_failed queryId={} coordinatorId={} error={}",

@@ -12,7 +12,7 @@ import org.pangrova.connector.api.enums.FieldIdStability;
 import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.connector.api.enums.TableDeclarationEvidence;
 import org.pangrova.connector.api.metadata.Domain;
-import org.pangrova.connector.api.metadata.SplitPlanningBudget.FileGranularity;
+import org.pangrova.connector.api.enums.FileGranularity;
 import org.pangrova.connector.api.metadata.table.ConnectorReadBinding;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSchemaIdentity;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;

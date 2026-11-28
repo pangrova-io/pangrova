@@ -1,5 +1,6 @@
 package org.pangrova.shuffle.server;
 
+import org.pangrova.shuffle.server.exception.RejectedPutException;
 import org.pangrova.shuffle.checksum.ShuffleChecksums;
 
 import java.io.ByteArrayInputStream;

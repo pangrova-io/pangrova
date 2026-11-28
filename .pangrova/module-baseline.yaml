@@ -2688,6 +2688,7 @@ artifacts:
   pangrova-persistence-generation-postgresql:
     path: pangrova-persistence/pangrova-persistence-generation-postgresql
     mainPackages:
+      - org.pangrova.persistence.generation.postgresql.enums
       - org.pangrova.persistence.generation.postgresql.exchange
       - org.pangrova.persistence.generation.postgresql.execution
       - org.pangrova.persistence.generation.postgresql.job
@@ -3139,6 +3140,7 @@ artifacts:
       - org.pangrova.persistence.security.postgresql.mask
       - org.pangrova.persistence.security.postgresql.policy
       - org.pangrova.persistence.security.postgresql.rowfilter
+      - org.pangrova.persistence.security.postgresql.store
       - org.pangrova.persistence.security.postgresql.tenant
       - org.pangrova.persistence.security.postgresql.transaction
     pomDependencies:
@@ -3167,6 +3169,7 @@ artifacts:
       - org.pangrova.persistence.security.postgresql.mask
       - org.pangrova.persistence.security.postgresql.policy
       - org.pangrova.persistence.security.postgresql.rowfilter
+      - org.pangrova.persistence.security.postgresql.store
       - org.pangrova.persistence.security.postgresql.tenant
       - org.pangrova.persistence.security.postgresql.transaction
     providers:
@@ -4158,6 +4161,7 @@ artifacts:
       - org.pangrova.server.coordinator.http.endpoint.catalog
       - org.pangrova.server.coordinator.http.endpoint.copy
       - org.pangrova.server.coordinator.http.endpoint.file
+      - org.pangrova.server.coordinator.http.enums
       - org.pangrova.server.coordinator.http.request
       - org.pangrova.server.coordinator.lifecycle
       - org.pangrova.server.coordinator.sql.security

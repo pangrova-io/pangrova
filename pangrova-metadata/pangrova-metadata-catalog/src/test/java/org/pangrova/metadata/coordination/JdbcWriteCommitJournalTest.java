@@ -21,7 +21,7 @@ import java.sql.SQLException;
 import java.time.Duration;
 
 import org.pangrova.persistence.query.api.state.StateJournalConfig;
-import org.pangrova.persistence.query.api.state.RecoveredTaskDrainJournal.DrainOutcome;
+import org.pangrova.persistence.query.api.enums.RecoveredTaskDrainOutcome;
 import org.pangrova.persistence.query.api.state.RecoveredTaskDrainJournal.DrainReceipt;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal;
@@ -288,7 +288,7 @@ class JdbcWriteCommitJournalTest extends ContainerTestBase {
             var issued = facts.pendingTaskDrains(successor, 0).get(0);
             assertThat(facts.retainTaskDrains(successor, List.of(new DrainReceipt(issued.rowId(), new byte[] {2}))))
                     .isTrue();
-            assertThat(facts.confirmRecoveredTaskDrains(successor)).isEqualTo(DrainOutcome.PENDING_WRITE);
+            assertThat(facts.confirmRecoveredTaskDrains(successor)).isEqualTo(RecoveredTaskDrainOutcome.PENDING_WRITE);
             assertThat(facts.latestQueryEvent(intent.queryId()).orElseThrow().state()).isEqualTo("RUNNING");
 
             assertThat(journal.recordTerminalOutcome(intent, successor.fencingToken(), WriteCommitState.COMMITTED))
@@ -296,7 +296,7 @@ class JdbcWriteCommitJournalTest extends ContainerTestBase {
             journal.acknowledgeNoDeferredWork(intent.commitFingerprint());
             journal.purge(intent.queryId());
             assertThat(journal.getEntry(intent.queryId())).isPresent();
-            assertThat(facts.confirmRecoveredTaskDrains(successor)).isEqualTo(DrainOutcome.CONFIRMED);
+            assertThat(facts.confirmRecoveredTaskDrains(successor)).isEqualTo(RecoveredTaskDrainOutcome.CONFIRMED);
             var terminal = facts.latestQueryEvent(intent.queryId()).orElseThrow();
             assertThat(terminal.state()).isEqualTo("FINISHED");
             assertThat(terminal.terminalOutcome().resultDisposition())
@@ -329,8 +329,8 @@ class JdbcWriteCommitJournalTest extends ContainerTestBase {
             assertThat(anchors.yield(prior)).isTrue();
             var successor = anchors.tryAcquire(intent.queryId(), "successor", "successor-boot", lease).orElseThrow();
             assertThat(journal.abortBeforePublication(intent, successor.fencingToken())).isTrue();
-            assertThat(facts.confirmRecoveredTaskDrains(prior)).isEqualTo(DrainOutcome.LOST_CLAIM);
-            assertThat(facts.confirmRecoveredTaskDrains(successor)).isEqualTo(DrainOutcome.PENDING_RECEIPTS);
+            assertThat(facts.confirmRecoveredTaskDrains(prior)).isEqualTo(RecoveredTaskDrainOutcome.LOST_CLAIM);
+            assertThat(facts.confirmRecoveredTaskDrains(successor)).isEqualTo(RecoveredTaskDrainOutcome.PENDING_RECEIPTS);
             assertThat(stagingDrainToken(intent)).isZero();
             assertThat(staging.claim("first-cleaner").claim()).isNull();
             assertThat(anchors.releaseDrainedQuery(successor, false)).isFalse();
@@ -338,7 +338,7 @@ class JdbcWriteCommitJournalTest extends ContainerTestBase {
             var issued = facts.pendingTaskDrains(successor, 0).get(0);
             assertThat(facts.retainTaskDrains(successor, List.of(new DrainReceipt(issued.rowId(), new byte[] {2}))))
                     .isTrue();
-            assertThat(facts.confirmRecoveredTaskDrains(successor)).isEqualTo(DrainOutcome.CONFIRMED);
+            assertThat(facts.confirmRecoveredTaskDrains(successor)).isEqualTo(RecoveredTaskDrainOutcome.CONFIRMED);
             assertThat(subscription.getNotifications(1_000)).hasSize(1);
             assertThat(stagingDrainToken(intent)).isEqualTo(successor.fencingToken());
             assertThat(journal.abortBeforePublication(intent, successor.fencingToken())).isTrue();

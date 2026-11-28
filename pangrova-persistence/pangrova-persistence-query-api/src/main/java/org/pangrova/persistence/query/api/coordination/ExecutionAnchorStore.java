@@ -3,6 +3,7 @@ package org.pangrova.persistence.query.api.coordination;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 
 import org.pangrova.common.api.annotation.Stable;
+import org.pangrova.persistence.query.api.exception.TenantCapacityExceededException;
 
 import java.time.Duration;
 import java.util.List;
@@ -52,20 +53,11 @@ public interface ExecutionAnchorStore {
 
     /**
      * Acquires a fresh query, reserves its tenant slot, and samples publication visibility in one transaction.
-     * @throws TenantCapacityExceeded if the tenant has no available query slot
+     * @throws TenantCapacityExceededException if the tenant has no available query slot
      */
     default Optional<QueryAcquisition> tryAcquireLimitedQuery(String executionId, String ownerId,
             String ownerIncarnation, Duration leaseDuration, String tenantId, int maxConcurrentQueries) {
         throw new UnsupportedOperationException("Atomic durable query admission is unavailable");
-    }
-
-    /** The durable tenant capacity gate denied the candidate. */
-    final class TenantCapacityExceeded extends RuntimeException {
-        private static final long serialVersionUID = 1L;
-
-        public TenantCapacityExceeded(String tenantId, int capacity) {
-            super("concurrent query limit reached for tenant " + tenantId + " (capacity " + capacity + ")");
-        }
     }
 
     /**

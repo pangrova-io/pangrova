@@ -1,6 +1,6 @@
 package org.pangrova.persistence.workflow.postgresql.security;
 
-import org.pangrova.persistence.security.postgresql.policy.JdbcPolicyStoreBase;
+import org.pangrova.persistence.security.postgresql.store.JdbcPolicyStoreBase;
 import org.pangrova.persistence.table.postgresql.policy.PostgresTablePolicyRepository;
 import org.pangrova.security.api.authorization.TableReadPolicySource.Target;
 import org.pangrova.security.api.mask.ColumnMask;

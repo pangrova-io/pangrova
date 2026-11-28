@@ -1,6 +1,6 @@
 package org.pangrova.persistence.security.postgresql.rowfilter;
 
-import org.pangrova.persistence.security.postgresql.policy.JdbcPolicyStoreBase;
+import org.pangrova.persistence.security.postgresql.store.JdbcPolicyStoreBase;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;

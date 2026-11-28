@@ -1,6 +1,6 @@
 package org.pangrova.persistence.security.postgresql.mask;
 
-import org.pangrova.persistence.security.postgresql.policy.JdbcPolicyStoreBase;
+import org.pangrova.persistence.security.postgresql.store.JdbcPolicyStoreBase;
 
 import java.sql.Array;
 import java.sql.Connection;

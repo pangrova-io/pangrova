@@ -392,6 +392,12 @@ Java API 和 SPI 在同一版本统一切换，仓内声明、实现、消费者
 
 同批更新文件路径、声明、构造器、导入、嵌套类型、调用方、反射和类加载字符串、`META-INF/services`、Maven 测试选择器、Checkstyle、SpotBugs、示例和文档。按旧全限定名和声明范围逐项核对，区分外部 SDK、协议名称和 Maven 模块标识。
 
+全量门禁还核对了随执行链路纳入的 Java 声明。Query persistence 的容量拒绝和恢复排空结果分别迁至
+`exception.TenantCapacityExceededException` 和 `enums.RecoveredTaskDrainOutcome`。
+连接器 split 计划的 `FileGranularity` 迁至 `connector.api.enums`。查询受理指标、HTTP 等待和转发、
+Iceberg 提交结果、Generation 输入及 Shuffle 存储拒绝类型归入各自的 `enums` 或 `exception` 包。
+同版本切换直接调用方，保留 wire 枚举取值、指标标签和持久化值。原清单继续按 61 个目标声明核对。
+
 ### 类型更名清单 {#java-type-renames}
 
 表中的目标名为新的 Java 简单名。类型保留在原包，涉及包迁移时以[目标包清单](#java-package-moves)为准。声明、构造器、嵌套类型的所属路径、调用方和直接以该类型命名的测试在同批更新。
@@ -488,7 +494,7 @@ Java API 和 SPI 在同一版本统一切换，仓内声明、实现、消费者
 | `ai.worker.provider.governed` | `ai.worker.provider.governance` |
 | `persistence.generation.api.generated` | `persistence.generation.api.generatedvalue` |
 | `persistence.ai.postgresql.assembly` | `persistence.ai.postgresql.controlplane` |
-| `persistence.security.postgresql.support` | `JdbcPolicyStoreBase` 及其测试到 `persistence.security.postgresql.policy`，`CanonicalSecuritySchemaTest` 到 `persistence.security.postgresql.schema` |
+| `persistence.security.postgresql.support` | `JdbcPolicyStoreBase` 及其测试到 `persistence.security.postgresql.store`，`CanonicalSecuritySchemaTest` 到 `persistence.security.postgresql.schema` |
 | `coordinator.query.execution.dispatch.adaptive` | `coordinator.query.execution.dispatch.adaptivequery` |
 | `planner.adaptive` | `planner.adaptivequery` |
 | `planner.api.adaptive` | `planner.api.adaptivequery` |

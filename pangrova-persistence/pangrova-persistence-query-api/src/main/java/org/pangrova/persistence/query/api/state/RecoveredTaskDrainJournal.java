@@ -6,6 +6,7 @@ import java.util.Set;
 
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.persistence.query.api.enums.RecoveredTaskDrainOutcome;
 import org.pangrova.query.api.journal.TaskStateEvent;
 
 /** Bounded issued-attempt recovery under an exact PostgreSQL execution claim. */
@@ -24,13 +25,7 @@ public interface RecoveredTaskDrainJournal {
     boolean retainTaskDrains(ExecutionAnchor claim, List<DrainReceipt> receipts);
 
     /** Ends a SQL predecessor and closes its issuance after exact drain coverage is proven. */
-    DrainOutcome confirmRecoveredTaskDrains(ExecutionAnchor claim);
-
-    /** Outcomes of an authoritative drain check under the current execution fence. */
-    enum DrainOutcome {
-        LOST_CLAIM, NO_SQL_EVIDENCE, MISSING_ISSUANCE, PENDING_COORDINATOR_STATEMENT,
-        PENDING_RECEIPTS, PENDING_WRITE, CONFIRMED
-    }
+    RecoveredTaskDrainOutcome confirmRecoveredTaskDrains(ExecutionAnchor claim);
 
     /** Original immutable task issuance and its opaque paging key. */
     record IssuedAttempt(long rowId, TaskStateEvent event) { }

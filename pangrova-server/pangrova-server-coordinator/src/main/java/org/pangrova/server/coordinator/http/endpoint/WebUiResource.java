@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.http.endpoint;
 
+import org.pangrova.server.coordinator.http.enums.QueryPeerOperation;
 import static org.pangrova.common.validation.Preconditions.checkNotNull;
 
 import jakarta.ws.rs.GET;
@@ -81,7 +82,7 @@ public final class WebUiResource {
         String principal = AuthenticationFilter.queryPrincipal(requestContext);
         var owner = queryManager.getStateMachine(queryId);
         if (!history && owner == null && queries != null && queries.relay(queryId, principal,
-                QueryPeerRouting.Operation.PROFILE, null, requestContext, response)) {
+                QueryPeerOperation.PROFILE, null, requestContext, response)) {
             return;
         }
         response.resume(queryProfileService.getVisibleProfile(queryId, principal, owner, history)

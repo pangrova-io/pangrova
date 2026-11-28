@@ -16,7 +16,7 @@ import org.pangrova.planner.analysis.SplitSourceDescriptor;
 import org.pangrova.indexing.api.pruning.IndexHint;
 import org.pangrova.indexing.pruning.IndexPredicateAnalyzer;
 import org.pangrova.connector.api.metadata.ConnectorSplit;
-import org.pangrova.connector.api.metadata.SplitPlanningBudget.FileGranularity;
+import org.pangrova.connector.api.enums.FileGranularity;
 import org.pangrova.indexing.api.evaluation.IndexEvaluatedSplit;
 import org.pangrova.protocol.source.CanonicalConnectorSplit;
 import org.pangrova.connector.api.index.statistics.DataFileStatistics;

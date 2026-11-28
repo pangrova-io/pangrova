@@ -15,6 +15,7 @@ import org.pangrova.generation.api.enums.GenerationJobState;
 import org.pangrova.generation.api.enums.GenerationPageKind;
 import org.pangrova.generation.api.graph.GenerationStageGraph.StagePlan;
 import org.pangrova.generation.api.graph.template.GenerationStageTemplate.PublicationRead;
+import org.pangrova.persistence.generation.postgresql.enums.StageInputs;
 import org.pangrova.persistence.generation.postgresql.execution.PostgresCurrentGenerationAuthority;
 import org.pangrova.persistence.generation.postgresql.exchange.PostgresGenerationStageExchangeStore;
 import org.pangrova.persistence.generation.postgresql.query.PostgresGenerationQueries.PageInputs;
@@ -328,8 +329,6 @@ public final class PostgresGenerationStageExecutionStore extends PostgresGenerat
             throw new IllegalStateException("Durable partition lease expired before dispatch");
         }
     }
-
-    private enum StageInputs { SOURCE, FINALIZED, BLOCKED }
 
     private static StageInputs stageInputs(PostgresCurrentGenerationAuthority authority, int stage,
             List<ExchangeEvidence> exchanges) {

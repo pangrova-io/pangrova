@@ -2,7 +2,7 @@ package org.pangrova.coordinator.query.execution.split;
 
 import java.util.List;
 import java.util.Map;
-import org.pangrova.connector.api.metadata.SplitPlanningBudget.FileGranularity;
+import org.pangrova.connector.api.enums.FileGranularity;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.planner.analysis.PlanFragment;
 import org.pangrova.planner.analysis.SplitSourceDescriptor;

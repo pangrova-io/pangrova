@@ -1,4 +1,4 @@
-package org.pangrova.persistence.security.postgresql.policy;
+package org.pangrova.persistence.security.postgresql.store;
 
 import org.pangrova.persistence.security.postgresql.codec.PolicyRoleCodec;
 import org.pangrova.security.api.mask.ColumnMask;

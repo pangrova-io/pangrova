@@ -1,5 +1,6 @@
 package org.pangrova.shuffle.server;
 
+import org.pangrova.shuffle.server.exception.RejectedPutException;
 import java.security.MessageDigest;
 import java.time.Clock;
 import java.util.ArrayList;
@@ -75,7 +76,7 @@ final class ShuffleWriteSession implements AutoCloseable {
         uncertain = true;
         try {
             objects.putImmutable(next.objectKey(), batch::openCanonicalStream, next.sizeBytes(), next.checksum());
-        } catch (ShuffleObjectStorage.RejectedPutException stopped) {
+        } catch (RejectedPutException stopped) {
             uncertain = false;
             throw stopped;
         }

@@ -1,5 +1,6 @@
 package org.pangrova.persistence.query.postgresql.state;
 
+import org.pangrova.persistence.query.api.enums.RecoveredTaskDrainOutcome;
 import java.util.function.Predicate;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -181,7 +182,7 @@ public final class JdbcQueryStateJournal implements QueryStateJournal, Recovered
         }
     }
 
-    @Override public DrainOutcome confirmRecoveredTaskDrains(ExecutionAnchor claim) {
+    @Override public RecoveredTaskDrainOutcome confirmRecoveredTaskDrains(ExecutionAnchor claim) {
         try {
             return pending.enterSql().perform(dataSource, connection -> JournalTaskDrainSql.confirm(connection, claim));
         } catch (SQLException failure) {

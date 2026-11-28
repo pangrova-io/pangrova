@@ -372,7 +372,7 @@ class PlanningReadBindingResolverIntegrationTest extends ContainerTestBase {
                     binding.declaration().metadata().columns(), java.util.Optional.of(binding))).toList();
             assertThatThrownBy(() -> org.pangrova.coordinator.query.execution.split.SplitFetcher.fetchRawConnectorSplits(
                     sources, fixture.bootstrap.catalogRegistry(), Map.of(), List.of("id"), fixture.context,
-                    org.pangrova.connector.api.metadata.SplitPlanningBudget.FileGranularity.WHOLE_OBJECT))
+                    org.pangrova.connector.api.enums.FileGranularity.WHOLE_OBJECT))
                     .isInstanceOf(org.pangrova.common.exception.PangrovaException.class)
                     .hasMessageContaining("Conflicting read bindings");
         }

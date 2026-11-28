@@ -36,6 +36,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **BREAKING** Java parser contracts now live in `org.pangrova.parser.api.syntax`,
   and the connector index capability interface is `ConnectorIndexCapabilities`.
   Update Java imports before recompiling extensions for this release.
+- **BREAKING** Query persistence exposes `TenantCapacityExceededException` in
+  its `exception` package and `RecoveredTaskDrainOutcome` in its `enums` package.
+- **BREAKING** Connector split planning uses `org.pangrova.connector.api.enums.FileGranularity`.
 - Generated-value sidecars now use one nullable segment-v2 contract and matching
   Java/Native build/overlay capability version 2.0.0. Readers reject old formats;
   sidecars must be rebuilt, not silently reinterpreted. Final SQL/distributed

@@ -7,7 +7,7 @@ import org.pangrova.execution.stage.QueryExecutionScope;
 import org.pangrova.coordinator.query.execution.split.QuerySplit;
 import org.pangrova.query.api.enums.StageState;
 import org.pangrova.query.api.stage.StageCompletionCallback;
-import org.pangrova.connector.api.metadata.SplitPlanningBudget.FileGranularity;
+import org.pangrova.connector.api.enums.FileGranularity;
 
 import java.util.List;
 import java.util.Map;

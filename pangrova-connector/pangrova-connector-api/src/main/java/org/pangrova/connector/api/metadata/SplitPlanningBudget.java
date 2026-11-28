@@ -1,5 +1,6 @@
 package org.pangrova.connector.api.metadata;
 
+import org.pangrova.connector.api.enums.FileGranularity;
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.connector.api.exception.ConnectorException;
@@ -11,9 +12,6 @@ import java.util.concurrent.atomic.AtomicLong;
 @Experimental
 public record SplitPlanningBudget(long deadlineNanos, int remainingSplits, FileGranularity fileGranularity,
                                   EncodedMetadataBudget encodedMetadata) {
-    /** Whether the consumer can execute byte ranges independently within one data object. */
-    public enum FileGranularity { WHOLE_OBJECT, BYTE_RANGES }
-
     public static final long DEFAULT_TIMEOUT_MS = 30_000;
     public static final int DEFAULT_MAX_SPLITS = 100_000;
     public static final long DEFAULT_MAX_ENCODED_METADATA_BYTES = 256L * 1024 * 1024;

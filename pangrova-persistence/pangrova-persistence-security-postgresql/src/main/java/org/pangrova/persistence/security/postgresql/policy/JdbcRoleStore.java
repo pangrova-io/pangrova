@@ -1,5 +1,7 @@
 package org.pangrova.persistence.security.postgresql.policy;
 
+import org.pangrova.persistence.security.postgresql.store.JdbcPolicyStoreBase;
+
 import static org.pangrova.persistence.jdbc.operation.JdbcOperations.rollbackAfterFailure;
 
 import org.pangrova.security.api.authorization.ReadAuthorizationSubjectSource;

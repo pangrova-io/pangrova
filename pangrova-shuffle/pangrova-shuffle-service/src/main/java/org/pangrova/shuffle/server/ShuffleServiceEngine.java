@@ -36,6 +36,7 @@ import org.pangrova.shuffle.security.ShuffleCapabilityAuthority;
 import org.pangrova.shuffle.security.enums.CapabilityOperation;
 import org.pangrova.shuffle.server.enums.FailureKind;
 import org.pangrova.shuffle.server.enums.ShuffleAllocationState;
+import org.pangrova.shuffle.server.exception.RejectedPutException;
 import org.pangrova.shuffle.server.exception.ShuffleServiceException;
 
 import static org.pangrova.shuffle.server.ShuffleServiceModel.Allocation;
@@ -347,7 +348,7 @@ final class ShuffleServiceEngine implements AutoCloseable {
         String reservation = lifecycle.beginManifestWrite(allocation, key, recoveryDelayMillis());
         try {
             objects.putManifestNode(key, bytes, digest, UUID.fromString(reservation));
-        } catch (ShuffleObjectStorage.RejectedPutException stopped) {
+        } catch (RejectedPutException stopped) {
             lifecycle.settleRejectedManifestWrite(reservation, shuffleId, key);
             throw stopped;
         }

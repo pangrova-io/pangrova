@@ -61,7 +61,7 @@ import static org.pangrova.common.validation.Preconditions.checkNotNull;
 
 import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.observability.logging.LogContext;
-import org.pangrova.query.runtime.QueryLifecycleMetrics.AdmissionRejection;
+import org.pangrova.query.runtime.enums.AdmissionRejection;
 
 @ThreadSafe
 public final class QueryManager implements org.pangrova.query.api.lifecycle.QueryTimeoutHandler {
