@@ -489,6 +489,16 @@ Iceberg 动态过滤在控制查询先行时曾把两份选中文件读入缓存
 量分别为 507,881 和 11,997,921 字节。当前本地删除文件走独立读取入口，以上 Native
 计数不能归因到删除文件本身。见 `final-delivery-physical-delete-cost-r2.log`。
 
+`952c6527a` 将本地删除文件纳入实际任务读预算，并在同一 driver 的相邻范围之间，
+按精确快照、data object、序列、存储绑定及删除文件描述复用位置删除。Release Native
+的写入、位置删除和删除向量共 80 项通过。同源双 Worker 大小两组再通过 2 项，
+58.502 秒，所有幸存行一致。小文件的单分片与 10 个范围分别计量 101,365 和
+428,855 字节。大文件分别为 641,075 和 14,129,025 字节。对照未计量删除文件的
+读量，大文件新增 133,194 和 2,131,104 字节，分别等于 1 和 16 次该删除文件长度；
+大文件仍由 101 个数据范围处理。结合已验证的精确版本、投影、压缩和 V3 删除，
+A7 已关闭。见 `delivery-native-release-r4-targeted.log`、
+`final-delivery-physical-delete-cost-r4.log`。
+
 `8705d3835` 的 `RemoteShuffleSqlCoalescingE2ETest#threeInputJoinRetainsOuterRowsAndDuplicatesAcrossRemoteStages`
 使用同源独立 Coordinator、双 Worker、Shuffle Service、PostgreSQL、MinIO 和 Flight。
 FULL JOIN 后接 LEFT JOIN，逐行验证 NULL、未匹配和重复项共 12 行，检查三个精确数据
@@ -521,6 +531,16 @@ FULL JOIN 后接 LEFT JOIN，逐行验证 NULL、未匹配和重复项共 12 行
   精确读回 8,192 行和 75,497,472 字节字段值，转发退出回执后 21 次查询均排空，
   租户槽位归零且 MinIO 没有遗留对象。结合窗口 SQL、慢读和租约回归，B7 已关闭。
   见 `final-delivery-shuffle-service-pressure-r4.log`。
+- 较宽 `INSERT SELECT` 首轮实际生成 18,899,376 字节 Arrow IPC，超过 JVM child
+  allocator。按 16 MiB 切分的第一次修订仍遇到 Arrow Java 把约 9 MiB body 向上取整为
+  16 MiB，与现有 4 字节 framing 分配冲突。`51d659713` 将 Native 单流上限设为 8 MiB，
+  保留 16 MiB JVM 解码预算。`0134a7b68` 经同源角色验证实际写入 2,048 行、精确内容
+  回读、fenced committed receipt 和槽位归零。1 项通过，82.739 秒。见
+  `final-delivery-wide-write.log`、`final-delivery-wide-write-r2.log`。
+
+新的角色包由 `952c6527a` 同源构建，1,180 项清单校验通过，清单 SHA-256 为
+`e8fd437458454d4f9d4d42bbbb23336a6418977f6c1c6f6dea825fec824750f5`。
+见 `final-delivery-stage-r3.log`。
 
 ### 2026-11-29 Paimon 枚举验收
 
@@ -580,12 +600,11 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
 |---|---|---|
 | A4 · WP2 关键路径归因与容量 | 固定到达率已覆盖租户过载、目录锁、终态报告及 durable commit；已有同机 JFR 和 42 条执行阶段记录 | 对连接池、锁及 JNI 创建做同机独占采样，关联目录、ACK、首末批、终态和排空 |
 | A6 · WP3.3 分片工作量与 Worker 放置 | 窗口合并持久认领，已纳入冻结 split、交换字节和精确在途计数。已区分本地预留与进入派发的 attempt | 补多 Coordinator 样本传播和并发放置验证。核对 Worker incarnation、样本新鲜度、ACK、派发前回滚、在途与心跳重叠以及实际释放。按格式、冷热、删除文件和并发校准打包/放置，测分配等待和最长任务。共享样本不可扩大查询授权 |
-| A7 · WP3.4 物理读取覆盖 | 已验证版本化 COPY 失配、精确 GET、V3 deletion vector、COW、双 Worker 投影，以及 101 个范围对 16,384 个位置删除的逐行结果 | 将本机位置删除纳入同一读预算，消除同一数据对象相邻范围的重复删除读取。用固定快照对照分片、准确度和读取量。见 A8 |
 | A8 · WP3.1 物理 I/O 和权限 | 真实 MinIO 记录 GET/HEAD、两个冷缓存范围和实际响应字节。热页按租户、目录版本及凭证隔离 | 补标准 SQL 与其他 SDK 的请求、重试和字节归因，以及已发布目录变更后的活跃查询行为。量化冷读重叠在不同文件规模的影响，单列传输帧 |
 | A9 · WP4 跨 Stage 动态过滤 | Iceberg/Paimon 同宽 TINYINT、SMALLINT、INTEGER、BIGINT 及多独立组合已实现，摘要有界。独立双 Worker 已确认晚到过滤的精确 attempt、Native ACK、输出行和实际释放 | 覆盖共享 Stage、其他键、连接器及并行组合。按 split、row group 和字节校准等待成本和晚到对已发 I/O 的影响，保持缺证、NULL、版本不匹配时的结果正确 |
 | A10 · WP5 AQE 与持久读取布局 | 单输入和对齐双输入已有真实 SQL 合并证据，持久单/双侧拆分、接管与最终发布有 PostgreSQL 回归 | 复跑同源部署的 Shuffle → JNI → Flight 混合范围和偏斜用例。验证更复杂输入、Join 类型、NULL、重复键、投机获胜、原有 epoch、重试、durable replay、读取覆盖、最终 producer cohort 和复制上界。用混合负载校准阈值与尾 task。见 B5 |
 | A11 · WP6 Shuffle 撤权、producer 停止与回收 | 已有读写 lease/window、终态封口、实际晚到对象清扫、双独立服务压力与逐窗口 SQL。单次 PUT 确切拒绝时结清本次预留 | 补远端响应未知、对象未出现时的存储权威止写证明。仅在确切在途 I/O 和退出证据齐备时交还 |
-| A12 · WP8 写入日志与 CDC 回执 | PostgreSQL、Kafka、Paimon/Iceberg 已验证 Worker 丢失重派、Coordinator 接管、可见快照后确认、暂停、恢复和空闲计数 | 补来源重放窗口与紧凑回执回收。复核宽批在 Native 到 JVM 之间按行拆分的实际写入与恢复 |
+| A12 · WP8 写入日志与 CDC 回执 | PostgreSQL、Kafka、Paimon/Iceberg 已验证 Worker 丢失重派、Coordinator 接管、可见快照后确认，宽批已验证实际写入和回读 | 补来源重放窗口与紧凑回执回收 |
 | A13 · WP8 暂存文件与 fenced commit | 已接入 Paimon SDK 已上报文件的同 Linux 存储命名空间清理及独立租约回收 | 补未上报文件、Native 物理写出、外部根/对象存储的存储权威。用本地分离存储根和 MinIO 测试，注入部分删除、未知提交、受保护存储身份变化、租约变化和重复清理，验证匹配指纹、实际止写、回收与发布 fencing。核验成功快照和遗留对象的保留集合 |
 
 ## B 单机联合验收 {#production-acceptance}
