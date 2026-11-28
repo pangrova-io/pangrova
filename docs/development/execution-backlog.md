@@ -328,6 +328,10 @@ image ID 为 `sha256:627500f80d3e3cf81f84de46e78cba089299d6ee7881ee7a03197ba0581
 - 用例 1 项通过，零失败或跳过，包含 amd64 emulation 启动及故障注入共 428.155 秒。
   前几轮定位了旧状态断言、签名配置、HTTP 转发与夹具在重启期间持有的数据库锁。
   见 `delivery-production-image-chaos-r6.log`。
+- 用同一生产镜像加测受理响应在客户端被丢弃。真实服务已返回 HTTP 200；恢复同一幂等键后，
+  PostgreSQL 中该 principal 与键只有一个受理记录。不同 SQL 返回 409；Worker 死亡并被同名实例
+  替换后重放仍得到原回执，保持 0 槽位。完整故障用例再通过 1 项，见
+  `delivery-production-image-chaos-r7.log`。
 
 ### 2026-11-29 独立 Flight 结果状态
 
@@ -411,11 +415,11 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
 
 | ID | 现有本地证据 | 仍需交付 |
 |---|---|---|
-| B1 | 48 项 PostgreSQL journal 回归 | 双 Coordinator 并发、未知提交、旧实例与 Worker 故障组合，证明恢复与退役的原子性 |
+| B1 | 48 项 PostgreSQL journal 回归含 COMMIT 响应丢失。双 Coordinator 已验并发幂等，Linux 镜像已验 HTTP 响应丢失后 Worker 与 Coordinator 故障 | 在同一双 Coordinator 故障窗口注入 PostgreSQL 提交响应丢失，复核原子恢复和退役 |
 | B2 | 独立 Flight 已验取消，生产镜像已验停机、认证重连、精确终态和实际排空。普通查询与诊断零 journal SELECT，显式历史查找一次 | 把故障与取消叠加到同一固定负载，核对尾延迟与混合资源排空 |
 | B3 | 双 Coordinator 固定到达率 122 次排空，85 次配额拒绝，阻塞提交与 fenced commit 期间独立查询可推进 | 在固定到达率中叠加阻塞目录、慢对象存储、JNI 和大请求，核对故障超时和实际归还 |
 | B4 | 6 项 Planner 和最新双 Worker 20 项通过。DECIMAL 800 行局部归约为 16 行状态，交换 payload 9,816 字节 | 用对照负载量化 identity projection 和局部聚合的 CPU、首批/完成时延与跨 Worker 影响 |
-| B5 | 43 项 PostgreSQL 持久交换回归，已有单/双输入合并对照 | 结合 A10 验证更多输入、 Join/NULL/重复/重试/不同代次、倾斜、混合负载、阈值与尾时延 |
+| B5 | 43 项 PostgreSQL 持久交换回归。同源角色的 4 项远端 Shuffle SQL 复跑通过，覆盖单/双输入合并、Full Join 的 NULL 与重复值 | 结合 A10 验证更多输入和 Join 类型、跨代次重试、倾斜及混合负载的阈值与尾时延 |
 | B6 | 66 项 Java Profile 与 Native 回报合同回归，已有本地中途断连证据 | 在最终部署产物补慢读、故障 EOF 与资源释放组合回归。已完成 300 次同机长稳和独立客户端阶段测量。对涉及 Native 所有权或并发的改动，使用当前主机和工具链支持的 sanitizer 跑受影响路径 |
 | B7 | 40 项本地 PostgreSQL/MinIO 回归 | 本机多实例复跑热点并发、慢消费者、并发读写、租约切换、物理清理和每流/每窗口 SQL。覆盖已关闭窗口及保护时间内在途 I/O |
 | B8 | 23 项 PostgreSQL 写入回归 | Iceberg/Paimon/Lance/COPY/CDC 的同表与异表高并发、未知提交、崩溃与接管、重放及实际资源归还。用本地夹具的期望结果或连接器 SDK 读回核对已提交数据 |

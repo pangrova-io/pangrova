@@ -7,6 +7,7 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.client.http.PangrovaRestClient;
+import org.pangrova.client.http.QueryExecution;
 import org.pangrova.client.http.authentication.ClientAuthentication;
 import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.common.client.query.QueryOwnerEndpoint;
@@ -19,6 +20,7 @@ import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.persistence.coordination.postgresql.admission.JdbcClusterConcurrencySlots;
 import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.protocol.v2.TaskState;
+import org.pangrova.server.coordinator.http.request.QueryRequestFingerprint;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.E2ETest;
 import org.pangrova.testing.testkit.PangrovaClusterContainer;
@@ -33,6 +35,8 @@ import org.testcontainers.images.builder.Transferable;
 import org.testcontainers.utility.DockerImageName;
 import org.testcontainers.utility.MountableFile;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.URI;
@@ -45,6 +49,7 @@ import java.util.Map;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 
 /** Real service containers, with a durable journal and pass-through observation of actual task reports. */
@@ -124,9 +129,22 @@ class CoordinatorRestartChaosTest extends ContainerTestBase {
                 awaitWorker(observer, workersRequest, true);
 
                 // Hold the actual terminal task report before its delivery. The coordinator must still own RUNNING.
+                String retryKey = UUID.randomUUID().toString();
+                var keyed = keyedSubmission(base, auth, retryKey, "SELECT 21 + 21");
+                SubmitQueryResponse workerLossReceipt;
                 String lost;
                 try (var held = reports.holdReports(report -> "FINISHED".equals(report.state()))) {
-                    lost = drainNativeQuery(client, mappedResult).queryId();
+                    assertThatThrownBy(() -> observer.send(keyed, response -> {
+                        assertThat(response.statusCode()).isEqualTo(200);
+                        throw new UncheckedIOException(new IOException("fixture withheld accepted HTTP receipt"));
+                    })).hasStackTraceContaining("fixture withheld accepted HTTP receipt");
+                    workerLossReceipt = replaySubmission(observer, keyed);
+                    lost = drainNativeQuery(client, mappedResult, client.resumeQuery(workerLossReceipt)).queryId();
+                    assertAcceptedOnce(security, retryKey, lost);
+                    var changed = observer.send(keyedSubmission(base, auth, retryKey, "SELECT 23"),
+                            HttpResponse.BodyHandlers.ofString());
+                    assertThat(changed.statusCode()).isEqualTo(409);
+                    assertThat(changed.body()).doesNotContain(lost);
                     awaitNativeReport(reports, lost, false);
                     await("active query before Worker loss").atMost(TIMEOUT)
                             .untilAsserted(() -> assertState(client, lost, "RUNNING"));
@@ -151,6 +169,9 @@ class CoordinatorRestartChaosTest extends ContainerTestBase {
                             assertThat(failure.drained()).isTrue();
                             assertThat(slots.active(ProcessSecurityAuthority.TENANT)).isZero();
                         });
+                assertThat(replaySubmission(observer, keyed)).isEqualTo(workerLossReceipt);
+                assertAcceptedOnce(security, retryKey, lost);
+                assertThat(slots.active(ProcessSecurityAuthority.TENANT)).isZero();
                 mappedResult = new InetSocketAddress(mappedResultAddress, mappedPort(worker, WORKER_RESULT_PORT));
                 nativeQuery(client, mappedResult, reports, security);
                 awaitTenantSlots(slots, 0);
@@ -257,8 +278,13 @@ class CoordinatorRestartChaosTest extends ContainerTestBase {
     }
 
     private static SubmitQueryResponse drainNativeQuery(PangrovaRestClient client, InetSocketAddress mappedResult) {
+        return drainNativeQuery(client, mappedResult,
+                client.beginQuery("SELECT 21 + 21", Map.of("catalog", "spec_catalog")));
+    }
+
+    private static SubmitQueryResponse drainNativeQuery(PangrovaRestClient client, InetSocketAddress mappedResult,
+            QueryExecution query) {
         long deadline = System.currentTimeMillis() + TIMEOUT.toMillis();
-        var query = client.beginQuery("SELECT 21 + 21", Map.of("catalog", "spec_catalog"));
         String id = query.submission().queryId();
         assertThat(id).isNotBlank();
         assertThat(UUID.fromString(id).toString()).isEqualTo(id);
@@ -285,6 +311,38 @@ class CoordinatorRestartChaosTest extends ContainerTestBase {
         }
         assertThat(query.submission().ownerEndpoint().routeTicket()).isNotBlank();
         return query.submission();
+    }
+
+    private static HttpRequest keyedSubmission(URI endpoint, ClientAuthentication authentication, String key,
+            String sql) throws IOException {
+        var body = JsonMapperFactory.shared().writeValueAsString(
+                Map.of("query", sql, "session_properties", Map.of("catalog", "spec_catalog")));
+        return HttpRequest.newBuilder(endpoint.resolve("/v1/query/submit"))
+                .header("Authorization", authentication.authorizationHeader())
+                .header("Idempotency-Key", key).header("Content-Type", "application/json")
+                .timeout(TIMEOUT).POST(HttpRequest.BodyPublishers.ofString(body)).build();
+    }
+
+    private static SubmitQueryResponse replaySubmission(HttpClient client, HttpRequest request) throws Exception {
+        var response = client.send(request, HttpResponse.BodyHandlers.ofString());
+        assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
+        return JsonMapperFactory.shared().readValue(response.body(), SubmitQueryResponse.class);
+    }
+
+    private static void assertAcceptedOnce(ProcessSecurityAuthority security, String key, String id) throws Exception {
+        try (var connection = security.dataSource().getConnection();
+             var query = connection.prepareStatement("""
+                     SELECT query_id FROM query_state_journal
+                     WHERE principal = ? AND idempotency_key_digest = ?
+                     """)) {
+            query.setString(1, ProcessSecurityAuthority.USER);
+            query.setString(2, QueryRequestFingerprint.keyDigest(key));
+            try (var row = query.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                assertThat(row.getString(1)).isEqualTo(id);
+                assertThat(row.next()).isFalse();
+            }
+        }
     }
 
     private static QueryStatusResponse assertRecovered(PangrovaRestClient client, SubmitQueryResponse receipt,
