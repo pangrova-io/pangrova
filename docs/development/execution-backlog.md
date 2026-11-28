@@ -699,6 +699,13 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
   529 ms。真实客户端中断在失败终态后 42 ms 内排空。双进程 Shuffle Service 两个端点
   继续服务，21 条查询全部排空并释放 MinIO 对象和租户槽位。
   见 `final-delivery-backpressure-r5.log`。
+- 用最终角色包复跑相同 SQL 的四段交错窗口。96 条结果、EOF 和排空均正确，
+  journal SELECT 为 0、每条查询 journal INSERT 为 2。求和的 Native 读量继续为
+  1,464 字节、3 次 payload、6 次 metadata。窗口与构建和全量回归同时运行。
+  常量 CLI 完成 P50/P95 从 1,892/2,750 ms 到 2,183/2,987 ms，求和从
+  1,980/2,396 ms 到 2,139/3,330 ms。求和排空观测 P95 从 132 ms 到 173 ms，
+  常量从 103 ms 到 89 ms。此处记录当前运行下的差异。独立基线窗口列于上方。
+  见 `delivery-comparison-qualified-r4-summary.txt`，含首批、EOF、CPU 和内存原始汇总。
 
 ## A 实现工作包与单项验证 {#remaining-work}
 
@@ -718,7 +725,7 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
 
 | ID | 现有本地证据 | 仍需交付 |
 |---|---|---|
-| B6 | 66 项 Java Profile 与 Native 回报合同回归，300 次同机长稳。最终同源包通过 4 项 Flight 与双 Shuffle Service 定向验证，以及 4,392 项 Release CTest | 跑完本机受影响 Native 所有权与并发路径的 sanitizer。核对最终角色包的同机交错对照 |
+| B6 | 66 项 Java Profile 与 Native 回报合同回归，300 次同机长稳。最终同源包通过 4 项 Flight 与双 Shuffle Service 定向验证、4,392 项 Release CTest 和 96 条交错对照 | 跑完本机受影响 Native 所有权与并发路径的 sanitizer |
 
 ## 仍需跑通的专项与设计门槛 {#focused-probes}
 
