@@ -35,6 +35,8 @@ import org.pangrova.security.api.audit.AuditEvent;
 import org.pangrova.security.audit.AuditEventEmitter;
 import org.pangrova.security.api.enums.AuditEventType;
 import org.pangrova.persistence.coordination.memory.membership.InMemoryWorkerRegistry;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.testing.testkit.constants.TestObservability;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -48,6 +50,8 @@ final class QueryTerminalNativeFixture implements AutoCloseable {
     private final ExecutorService submissions = Executors.newSingleThreadExecutor();
     private final AuditEventEmitter audit = new AuditEventEmitter(events::add);
     private final CoordinatorTaskTracker tracker = new CoordinatorTaskTracker();
+    private final JdbcExecutionAnchorStore anchors;
+    private ExecutionAnchor anchor;
     private SourceFreeNativeWorkerFixture worker;
     private RemoteTaskDispatcher transport;
     private org.pangrova.query.api.lifecycle.QueryOperation operation;
@@ -56,6 +60,7 @@ final class QueryTerminalNativeFixture implements AutoCloseable {
 
     QueryTerminalNativeFixture(Path directory) throws Exception {
         store = new QueryTerminalJournalFixture();
+        anchors = new JdbcExecutionAnchorStore(store.administrator());
         try { initialize(directory); }
         catch (Exception | Error failure) {
             try { close(); } catch (Exception cleanup) { failure.addSuppressed(cleanup); }
@@ -64,13 +69,15 @@ final class QueryTerminalNativeFixture implements AutoCloseable {
     }
 
     private void initialize(Path directory) throws Exception {
+        anchor = anchors.tryAcquire(queryId, "terminal-coordinator", "terminal-coordinator-incarnation",
+                Duration.ofMinutes(5)).orElseThrow();
         worker = new SourceFreeNativeWorkerFixture("terminal-worker", directory);
         var workers = new WorkerManager(20_000, 60_000, new InMemoryWorkerRegistry());
         workers.registerWorker(worker.workerInfo());
         transport = new RemoteTaskDispatcher(CircuitBreakerPolicy.noOp(), TestObservability.TRACING);
         transport.setControlEpochSupplier(() -> 1L);
-        transport.setExecutionOwnerResolver(ignored -> new ExecutionOwnerIdentity("terminal-coordinator",
-                "terminal-coordinator-incarnation", 1L));
+        transport.setExecutionOwnerResolver(ignored ->
+                new ExecutionOwnerIdentity(anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken()));
         var context = QueryDispatcherContext.withDefaults(new SqlCompiler(), null, null, null, transport,
                 new TaskScheduler(new LoadBalancedStrategy(), ignoredTenantForPlacement -> java.util.Optional.empty()), workers, tracker, null, null, null, 30L);
         var dispatcher = new QueryDispatcher(SourceFreeQueryFixture.withPolicies(context), null, null);
@@ -229,12 +236,18 @@ final class QueryTerminalNativeFixture implements AutoCloseable {
     }
 
     private Throwable closeOwners(Throwable failure) {
-        for (AutoCloseable owner : new AutoCloseable[]{worker, transport, audit::close, store}) {
+        for (AutoCloseable owner : new AutoCloseable[]{worker, transport, audit::close, this::releaseAnchor, store}) {
             if (owner == null) continue;
             try { owner.close(); }
             catch (Exception | Error cleanup) { failure = combine(failure, cleanup); }
         }
         return failure;
+    }
+
+    private void releaseAnchor() {
+        if (anchor != null) {
+            assertThat(anchors.release(anchor)).isTrue();
+        }
     }
 
     private void joinSubmissions() throws InterruptedException {

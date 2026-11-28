@@ -146,7 +146,8 @@ final class QueryTerminalJournalFixture implements AutoCloseable {
         try (var connection = administrator.getConnection();
                 var statement = connection.prepareStatement("SELECT EXISTS (SELECT 1 FROM pg_stat_activity "
                         + "WHERE application_name = ? AND wait_event_type = 'Lock' "
-                        + "AND query LIKE 'DELETE FROM query_state_journal%')")) {
+                        + "AND query LIKE 'WITH target(query_id)%DELETE FROM query_state_journal q "
+                        + "USING target target_query%')")) {
             statement.setString(1, role);
             try (var rows = statement.executeQuery()) { rows.next(); return rows.getBoolean(1); }
         }

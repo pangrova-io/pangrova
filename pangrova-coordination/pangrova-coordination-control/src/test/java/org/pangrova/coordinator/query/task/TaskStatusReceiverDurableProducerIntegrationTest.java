@@ -100,6 +100,7 @@ import org.pangrova.persistence.coordination.memory.membership.InMemoryWorkerReg
 
 import javax.sql.DataSource;
 import java.io.ByteArrayOutputStream;
+import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -223,6 +224,10 @@ class TaskStatusReceiverDurableProducerIntegrationTest {
         assertThat(producer.stateMachine().getState()).isEqualTo(StageState.FINISHED);
         assertThat(queries.getQueryState(KEY.executionId())).isEmpty();
         assertThat(stages.preparePartition(claim(0, 1), value -> value.lease())).isEmpty();
+        assertStoredReport(original);
+    }
+
+    private void assertStoredReport(byte[] original) throws SQLException {
         try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement(
                 "SELECT report_bytes,report_sha256 FROM artifact_build_pages WHERE tenant_id=? AND job_id=? AND page_id=?")) {
             statement.setString(1, KEY.tenantId());
@@ -287,7 +292,7 @@ class TaskStatusReceiverDurableProducerIntegrationTest {
         assertThatThrownBy(() -> prepareRootWindow(key, owner, 0, window + 1))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("partition window");
         assertThatThrownBy(() -> prepareRootWindow(key, owner, partitions - 1, 2))
-                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("relational stage cohort");
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("physical stage cohort");
         try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement(
                 "DELETE FROM artifact_build_pages WHERE tenant_id=? AND job_id=? AND stage_id=1 AND partition_id=6")) {
             statement.setString(1, key.tenantId());
@@ -686,7 +691,8 @@ class TaskStatusReceiverDurableProducerIntegrationTest {
         var replacement = executions.takeOwnership(KEY.tenantId(), KEY.jobId(), "replacement-coordinator", 9);
         var runtime = runtime(replacement);
         var restored = restoreProducer(runtime);
-        assertThat(restored.toByteArray()).isEqualTo(original);
+        assertThat(restored).isEqualTo(TaskReport.parseFrom(original));
+        assertStoredReport(original);
         assertThat(restored.getAttempt()).isEqualTo(request.taskRequest().getAttempt());
         assertThat(restored.getAttempt().getExecutionOwner().getOwnerId()).isEqualTo(anchor.ownerId());
         assertThat(runtime.control().authority().executionAnchor().ownerId()).isEqualTo(replacement.ownerId());
