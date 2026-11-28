@@ -268,6 +268,20 @@ class BuildFilterGateTest {
     }
 
     @Test
+    void aSharedBuildDoesNotGateASecondProbe() {
+        var independent = dag(2);
+        var first = independent.runtimeFilters().get(0);
+        var second = independent.runtimeFilters().get(1);
+        var shared = new StageRuntimeFilter(first.buildStageId(), first.buildExchangeId(),
+                second.probeStageId(), second.probeRead(), second.keys());
+        var graph = StageDAG.fromNodes(independent.stages(), independent.edges(),
+                independent.stageEdges(), List.of(shared, first, second)).withStages("query");
+
+        assertThat(BuildFilterGate.forLiveQuery(graph))
+                .extracting(BuildFilterGate::plan).containsExactly(first, second);
+    }
+
+    @Test
     void boundsTheNumberOfActivePairsAndBreaksTiesByProbeStage() {
         var gates = BuildFilterGate.forLiveQuery(dag(6));
         assertThat(gates).hasSize(BuildFilterGate.MAX_FILTERS_PER_QUERY)
