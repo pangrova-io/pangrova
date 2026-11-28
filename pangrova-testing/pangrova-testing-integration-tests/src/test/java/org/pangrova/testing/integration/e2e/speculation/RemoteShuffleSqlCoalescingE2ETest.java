@@ -4,7 +4,7 @@ import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.protocol.v2.ExecutionDrainState;
 import org.pangrova.protocol.v2.SourceSnapshotReport;
@@ -12,6 +12,8 @@ import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.protocol.v2.TaskState;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.E2ETest;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
 import java.util.Arrays;
@@ -28,6 +30,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 @E2ETest
 @ResourceLock("pangrova-shuffle-acceptance-aws-properties")
 class RemoteShuffleSqlCoalescingE2ETest extends ContainerTestBase {
+    private static final Logger LOG = LoggerFactory.getLogger(RemoteShuffleSqlCoalescingE2ETest.class);
+
     @Test
     void groupedSqlCoalescesFourCommittedPartitionsAndDrainsTheQuery() throws Exception {
         try (var processes = IndependentLocalProcesses.remoteShuffle()) {
@@ -134,11 +138,12 @@ class RemoteShuffleSqlCoalescingE2ETest extends ContainerTestBase {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"BIGINT", "INTEGER"})
-    void selectiveBuildUsesHashExchangeWithRemoteShuffle(String keyType) throws Exception {
+    @CsvSource({"iceberg,BIGINT", "iceberg,INTEGER",
+            "paimon,BIGINT", "paimon,INTEGER", "paimon,SMALLINT", "paimon,TINYINT"})
+    void selectiveBuildUsesHashExchangeWithRemoteShuffle(String connector, String keyType) throws Exception {
         try (var processes = IndependentLocalProcesses.remoteShuffle()) {
             try {
-                verifySelectiveBuild(processes, keyType);
+                verifySelectiveBuild(processes, connector, keyType);
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException(
                         "Local process diagnostics retained at " + processes.retainDiagnostics()));
@@ -147,21 +152,46 @@ class RemoteShuffleSqlCoalescingE2ETest extends ContainerTestBase {
         }
     }
 
-    private static void verifySelectiveBuild(IndependentLocalProcesses processes, String keyType) throws Exception {
+    private static void verifySelectiveBuild(IndependentLocalProcesses processes, String connector, String keyType)
+            throws Exception {
+        String catalog = "iceberg".equals(connector) ? "spec_catalog" : "filter_paimon";
+        processes.allowCatalog(catalog);
         processes.startCoordinatorAndFirstWorker();
-        processes.createSourceCatalog();
-        String probe = "spec_catalog.default.remote_selective_probe";
-        String build = "spec_catalog.default.remote_selective_build";
         var protocol = ResultProtocol.GRPC_TLS;
+        processes.createSourceCatalog();
+        if ("paimon".equals(connector)) {
+            String warehouse = processes.warehouse().resolve(connector).toString().replace("'", "''");
+            processes.command("CREATE CATALOG " + catalog + " USING " + connector
+                    + " WITH ('warehouse'='" + warehouse + "')", protocol);
+            processes.command("CREATE SCHEMA IF NOT EXISTS " + catalog + ".default", protocol);
+        }
+        String probe = catalog + ".default.remote_selective_probe";
+        String build = "spec_catalog.default.remote_selective_build";
         processes.command("CREATE TABLE " + probe + " (id " + keyType + ", payload BIGINT) PARTITIONED BY (id)", protocol);
         processes.command("CREATE TABLE " + build + " (id " + keyType + ")", protocol);
         var rows = IntStream.range(-20, 20).mapToObj(id -> "(" + id + "," + (100 + id) + ")")
                 .collect(Collectors.joining(","));
         processes.command("INSERT INTO " + probe + " VALUES " + rows, protocol);
-        processes.command("INSERT INTO " + build + " VALUES (-19),(-19),(15),(NULL)", protocol);
+        if ("paimon".equals(connector)) {
+            // Paimon exposes snapshot record count and keeps physical size and unit count unknown at bind time.
+            processes.command("INSERT INTO " + probe + " SELECT CAST(-20 AS " + keyType
+                    + "), n FROM GENERATE_SERIES(1000, 1000999) AS filler(n)", protocol);
+        }
+        if ("paimon".equals(connector)) {
+            // The remote hash path needs more than one independently scannable unit.
+            for (String key : List.of("-19", "-19", "15", "NULL")) {
+                processes.command("INSERT INTO " + build + " VALUES (" + key + ")", protocol);
+            }
+        } else {
+            processes.command("INSERT INTO " + build + " VALUES (-19),(-19),(15),(NULL)", protocol);
+        }
         processes.startSecondWorker();
 
-        var result = processes.query("SELECT p.id, p.payload FROM " + probe + " p JOIN " + build
+        // Iceberg stores narrow declared integers as INTEGER. Bind the produced
+        // key to the real Paimon width before using its summary as a scan filter.
+        String buildInput = "paimon".equals(connector)
+                ? "(SELECT CAST(id AS " + keyType + ") AS id FROM " + build + ")" : build;
+        var result = processes.query("SELECT p.id, p.payload FROM " + probe + " p JOIN " + buildInput
                 + " b ON p.id = b.id ORDER BY p.id", protocol);
         assertThat(resultRows(result.output())).containsExactly(List.of("-19", "81"), List.of("-19", "81"),
                 List.of("15", "115"));
@@ -180,6 +210,9 @@ class RemoteShuffleSqlCoalescingE2ETest extends ContainerTestBase {
                 .distinct().toList();
         assertThat(ranges).hasSize(2).allMatch(range -> range.getMinimum() == range.getMaximum());
         assertThat(ranges).extracting(range -> range.getMinimum()).containsExactlyInAnyOrder(-19L, 15L);
+        LOG.info(
+                "event=selective_remote_shuffle connector={} keyType={} rows={} exactRanges={}",
+                connector, keyType, resultRows(result.output()).size(), ranges);
         assertThat(processes.reports().forwardingFailures()).isEmpty();
     }
 
