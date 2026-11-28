@@ -594,6 +594,23 @@ mvn -B -pl pangrova-testing/pangrova-testing-integration-tests -am \
 python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
 ```
 
+### 2026-11-29 跨 Stage 动态过滤
+
+- A9 已验收。独立 Coordinator、双 Worker、双 Shuffle Service、PostgreSQL、MinIO 与 TLS Flight
+  使用 `952c6527a` 的同源角色包。测试执行
+  `RunFrozenTest org.pangrova.testing.integration.e2e.speculation.RemoteShuffleSqlCoalescingE2ETest`，
+  6 项通过，656.584 s。按真实存储类型验证 Iceberg INTEGER/BIGINT 与 Paimon
+  BIGINT/INTEGER/SMALLINT/TINYINT，核对重复值、NULL、跨连接器类型转换和收尾。
+  Iceberg 不同宽度的对照保持原结果。见 `final-delivery-remote-filter-matrix-r3.log` 和
+  `final-delivery-remote-filter-matrix-r4.log`。
+- 同源运行 `IndependentLateRuntimeFilterE2ETest` 通过，213.755 s。确认晚到过滤由精确 attempt
+  的 Native ACK 接受。输出与排空均正确。实际 probe 行由 10,485,760 降至 8,380,416，
+  已发及完成的物理读取均为 15,951,120 字节。该结果仅用于继续运行时接纳过滤，等待门槛沿用有界调度。
+  见 `final-delivery-late-runtime-filter-r3.log`。
+- `BuildFilterGateTest` 和 `RuntimeFilterRpcIntegrationTest` 共 13 项通过，核对共享 build、
+  多个独立组合及真实控制 RPC。另有 21 项双 Worker 物理定向回归验证多键、缺证和晚到路径。
+  见 `7e51e135a`、`delivery-filter-shared-stage-r2.log` 和双 Worker 物理计划记录。
+
 ## A 实现工作包与单项验证 {#remaining-work}
 
 | ID | 当前证据 | 剩余工作和关闭条件 |
@@ -601,7 +618,6 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
 | A4 · WP2 关键路径归因与容量 | 固定到达率已覆盖租户过载、目录锁、终态报告及 durable commit；已有同机 JFR 和 42 条执行阶段记录 | 对连接池、锁及 JNI 创建做同机独占采样，关联目录、ACK、首末批、终态和排空 |
 | A6 · WP3.3 分片工作量与 Worker 放置 | 窗口合并持久认领，已纳入冻结 split、交换字节和精确在途计数。已区分本地预留与进入派发的 attempt | 补多 Coordinator 样本传播和并发放置验证。核对 Worker incarnation、样本新鲜度、ACK、派发前回滚、在途与心跳重叠以及实际释放。按格式、冷热、删除文件和并发校准打包/放置，测分配等待和最长任务。共享样本不可扩大查询授权 |
 | A8 · WP3.1 物理 I/O 和权限 | 真实 MinIO 记录 GET/HEAD、两个冷缓存范围和实际响应字节。热页按租户、目录版本及凭证隔离 | 补标准 SQL 与其他 SDK 的请求、重试和字节归因，以及已发布目录变更后的活跃查询行为。量化冷读重叠在不同文件规模的影响，单列传输帧 |
-| A9 · WP4 跨 Stage 动态过滤 | Iceberg/Paimon 同宽 TINYINT、SMALLINT、INTEGER、BIGINT 及多独立组合已实现，摘要有界。独立双 Worker 已确认晚到过滤的精确 attempt、Native ACK、输出行和实际释放 | 覆盖共享 Stage、其他键、连接器及并行组合。按 split、row group 和字节校准等待成本和晚到对已发 I/O 的影响，保持缺证、NULL、版本不匹配时的结果正确 |
 | A10 · WP5 AQE 与持久读取布局 | 单输入和对齐双输入已有真实 SQL 合并证据，持久单/双侧拆分、接管与最终发布有 PostgreSQL 回归 | 复跑同源部署的 Shuffle → JNI → Flight 混合范围和偏斜用例。验证更复杂输入、Join 类型、NULL、重复键、投机获胜、原有 epoch、重试、durable replay、读取覆盖、最终 producer cohort 和复制上界。用混合负载校准阈值与尾 task。见 B5 |
 | A11 · WP6 Shuffle 撤权、producer 停止与回收 | 已有读写 lease/window、终态封口、实际晚到对象清扫、双独立服务压力与逐窗口 SQL。单次 PUT 确切拒绝时结清本次预留 | 补远端响应未知、对象未出现时的存储权威止写证明。仅在确切在途 I/O 和退出证据齐备时交还 |
 | A12 · WP8 写入日志与 CDC 回执 | PostgreSQL、Kafka、Paimon/Iceberg 已验证 Worker 丢失重派、Coordinator 接管、可见快照后确认，宽批已验证实际写入和回读 | 补来源重放窗口与紧凑回执回收 |
@@ -617,7 +633,7 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
 ## 仍需跑通的专项与设计门槛 {#focused-probes}
 
 - **A4/A6 控制面与目录。** 复查跨表初始读准入、目录指针和大小写回退。分别计量授权、命名空间/表枚举、统计 SQL 和 manifest I/O。覆盖别名、CTE、视图、歧义、其他连接器具名快照、移动引用、到期、同名表重建、撤权与目录变化。两个独立 Coordinator 对照物化对象发布、暂停、删除、名字复用、重连和缓存淘汰，核对租户、发布代次与快照 pin。短查询采样 singleton 退化、冷启动、早期 ACK 和 Native 创建，依据实际路径评估安全的阶段合并。测潜在的锁内 future 回调、全局任务身份锁、并发大计划/票据扇出和 JNI 编解码。仅在 JFR 或流量证据表明跨查询阻塞、重复传输或持锁成本显著后，才调整锁、回调或票据布局。
-- **A6–A9 扫描。** 验证 split 枚举、索引过滤的位置、文件打开、字节布局、实际解码和读取放大。按固定快照、约束、schema、授权和读版本对照 row group/page、冷热、宽窄、随机和删除文件。只有并发重复发现相同 manifest 成本明确时，才评估按身份共享加载，保持请求各自的 pin 和取消语义。缓存亲和依据实际命中与驻留，预取受字节预算限制。
+- **A6/A8 扫描。** 验证 split 枚举、索引过滤的位置、文件打开、字节布局、实际解码和读取放大。按固定快照、约束、schema、授权和读版本对照 row group/page、冷热、宽窄、随机和删除文件。只有并发重复发现相同 manifest 成本明确时，才评估按身份共享加载，保持请求各自的 pin 和取消语义。缓存亲和依据实际命中与驻留，预取受字节预算限制。
 - **A10 统计、Join 与聚合。** 给 EXPLAIN 和执行 Profile 对照每算子的实际行/字节、估计误差、统计来源、物理分布及 singleton 原因。核对高频值、NDV、相关性和选择性导致的真实误判，再扩展统计或 Join 选择。广播计入每 Worker 内存与复制成本。验证分组 DECIMAL、混合可分解函数、DISTINCT 和 GROUPING SETS，区分语义证明、成本门槛与实测收益。Storage Partition Join 只有在两侧分区 spec、变换、键类型、哈希和 NULL 语义有兼容证据时才评估。
 - **A11/B6 数据面。** 区分 Native 出口首包、队列、每次 push、实际关闭与跨流饥饿。若出口带宽饱和、消费持有资源主导或单出口是显著瓶颈，再评估并行 endpoint、范围有序合并或 spooling。复核 ORDER BY/LIMIT、EOF、取消和实际释放。分别归因对象 I/O、解码、Velox CPU、缓存、reclaim 和 spill。
 - **A12/A13 写入和混合负载。** 计量本地与对象存储的文件尺寸、文件数、写放大和 catalog/commit/journal 锁等待。验证来源重放窗口和受保护对象的清理边界。单列后台 compaction、索引、检索和物化刷新对前台 P95 的影响，检索需保留 recall/Top-K 正确性。
