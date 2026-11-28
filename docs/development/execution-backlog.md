@@ -730,6 +730,11 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
   和零租户槽位。JDBC 精确读回 2,047 个存活行，ID 求和 2,097,152。
   文件计数来自操作排空后仓库目录的新增持久文件。见 `delivery-r4-write-file-io.log` 和
   `write-io-r4/iceberg-copy-on-write.csv`。
+- MinIO 对象单独用同源角色包的 Paimon SDK 与已核验的可选 `paimon-s3:1.4.1` 探测。
+  6 次独立 SDK 提交后逐个盘点新增对象。共 6 个 Parquet 对象（1,950 字节）和
+  26 个元数据对象（29,029 字节），完整回读 `[0, 1, 2, 3, 4, 5]`。
+  此探针覆盖 SDK 真实 S3 文件和快照，外部暂存回收仍要求实际止写证据。
+  见 `delivery-r4-minio-write-inventory.log` 和 `write-io-r4/paimon-minio-objects.csv`。
 - 同一角色包复跑 `PersistentTenantOverloadE2ETest` 的真实 COMMIT 确认丢失与即时
   Worker 替换，2 项通过，135.130 s。核对签名回执、旧 Flight 路由和物理排空。
   见 `final-delivery-acceptance-and-replacement-r4.log`。
@@ -773,7 +778,7 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
 ## 仍需跑通的专项与设计门槛 {#focused-probes}
 
 - **A11 数据面。** 在远端响应未知时，分别记录实际在途 I/O、对象可见性、写入关闭与存储权威证据。
-- **A12/A13 写入和混合负载。** 本地 Iceberg 宽写和 COW 的新增文件体积见实施记录。继续计量对象存储文件、物理写放大和 catalog/commit/journal 锁等待。验证来源重放窗口和受保护对象的清理边界。单列后台 compaction、索引、检索和物化刷新对前台 P95 的影响，检索需保留 recall/Top-K 正确性。
+- **A12/A13 写入和混合负载。** 本地 Iceberg 宽写、COW 和独立 Paimon SDK 在 MinIO 的新增文件见实施记录。继续计量外部根全链路物理写放大和 catalog/commit/journal 锁等待。验证来源重放窗口和受保护对象的清理边界。单列后台 compaction、索引、检索和物化刷新对前台 P95 的影响，检索需保留 recall/Top-K 正确性。
 
 ## 运行合同与关闭门槛 {#hard-gates}
 
