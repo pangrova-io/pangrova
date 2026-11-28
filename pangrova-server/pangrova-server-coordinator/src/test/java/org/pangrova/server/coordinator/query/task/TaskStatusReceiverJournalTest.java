@@ -65,8 +65,9 @@ class TaskStatusReceiverJournalTest extends ContainerTestBase {
                     .allMatch(state -> state.equals("SCHEDULED") || state.equals("FINISHED"));
             assertThat(store.statementCalls(SEPARATE_PURGE_FENCE) - previousPurgeFences)
                     .as("separate journal purge fence reads").isZero();
-            assertThat(store.statementCalls(ATOMIC_RETIREMENT) - previousAtomicRetirements)
-                    .as("atomic journal and execution retirements").isOne();
+            await("atomic journal and execution retirement visible in pg_stat_statements")
+                    .atMost(Duration.ofSeconds(5)).untilAsserted(() ->
+                            assertThat(store.statementCalls(ATOMIC_RETIREMENT) - previousAtomicRetirements).isOne());
         }
     }
 
