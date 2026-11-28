@@ -43,7 +43,6 @@ description: "Pangrova 查询与写入优化、Java 类型和包更名及单机�
 
 | 范围 | 生产路径与回归入口 |
 |---|---|
-| A2/B2 | `QueryTerminalCleanup`、`QueryOwnershipTracker`、Native owner 释放和租约退役。以 `CoordinatorFailoverOrphanE2ETest`、`IndependentClientCancellationE2ETest` 和 `ReadCompletionDatabaseBudgetE2ETest` 复核。 |
 | A4/B3 | `PersistentTenantOverloadE2ETest` 已有独立双 Coordinator 固定到达率路径，`AsyncSubmitSaturationE2ETest` 覆盖提交压力。需要同机当前版本的数据与阶段归因。 |
 | A6 | `WorkerHeartbeatBootstrap` 发布全 Worker 在途总量，`WorkerPlacementWork` 对该总量与本 Coordinator 本地计数取最大值。两者的重叠与外部负荷需要分别核对。参考 `SplitPlacementWeightTest` 和 `WorkerHeartbeatIdentityTest`。 |
 | A7/A8 | `NativeS3ReadEvidenceE2ETest` 是对象存储 I/O 与读取身份定向入口。验收聚焦受支持格式、精确对象身份与删除语义。 |
@@ -381,7 +380,7 @@ TLS Flight。两段各发出 40 次请求，间隔 125 毫秒，并发上限 4�
 
 百分位采用 nearest rank，统计各窗口正常排空的请求。这是同一次故障验收的样本；
 主机同时运行全量 reactor 和插桩构建。用例 1 项通过，耗时 183.249 秒。第一轮在
-失联判定前启动替代 Worker，旧结果查询等待超时，保留在 A2 快速替换路径。第二轮发现
+失联判定前启动替代 Worker，旧结果查询等待超时。第二轮发现
 单次长轮询允许返回 RUNNING，第三轮遍历到真实终态。见 `final-delivery-tenant-mixed-fault-r3.log`。
 
 `BackpressureE2ETest` 在同源 JNI 上通过 3 项，宽结果准确读回 8,192 行和
@@ -389,6 +388,30 @@ TLS Flight。两段各发出 40 次请求，间隔 125 毫秒，并发上限 4�
 独立 Flight 客户端进程收到首批后被杀死，服务报告 FAILED 并于 35 毫秒排空。
 独立 JDBC 取消和 CLI 超时也通过。见 `final-delivery-backpressure.log`、
 `final-delivery-cancel.log`。
+
+### 2026-11-29 快速 Worker 替换与查询资源退役
+
+`fdf533c39` 在现有任务存活检查中识别已经进入派发、尚无排空回执的 OUTPUT。
+同名且同一 admission domain 的唯一新 incarnation 可以使原 Flight 路由失败。
+检查使用本地注册表和精确请求，退出及槽位交还继续等待 canonical drain receipt。
+
+从 `fdf533c39` 重新构建 153 个项目，校验同源 Coordinator、Worker、Native、Shuffle
+Service 和客户端的全部 1,180 个文件。SHA-256 清单为
+`c7a16b350ff344a2d26fd0d092e594f40682e8b074e0bc2157fb3dbd4dd5715d`。
+`mvn -B -Pnative-runtime,static-analysis` 的定向 31 项通过，包括 Calcite 查询绑定、
+Worker 注册隔离、旧 Worker 任务重试和精确排空。见 `final-delivery-stage-r2.log` 与
+`final-delivery-worker-replacement-gates.log`。
+
+- `PersistentTenantOverloadE2ETest#immediateWorkerReplacementFailsAndDrainsTheAlreadyPublishedFlightRoute`
+  1 项通过，66.707 秒。真实 Worker 被杀死后旧 TLS Flight 无法读取，公开状态仍为 RUNNING，
+  槽位为 1。替换后明确报告旧 Flight 路由丢失，随后 FAILED、物理排空、槽位归零。
+  见 `final-delivery-fast-worker-replacement.log`。
+- `8aa941ee3` 以 `IndependentPublicationDirectoryE2ETest#replacingTheResultWorkerReleasesTheGenerationPinAndRemoteShuffleTogether`
+  在同源且独立的 Coordinator、双 Worker、Shuffle Service 上通过 1 项。查询持有已发布
+  generation pin、PostgreSQL Shuffle allocation、实际 MinIO 对象和租户槽位。旧 Flight 因
+  Worker 退出而报错时仍保留 pin 和槽位。同域 Worker 替换并实际排空后，pin、allocation、
+  对象和槽位同时清退，generation 保持发布，重跑读完 1 至 4。见
+  `final-delivery-replace-output-shuffle-pin.log`。
 
 ### 2026-11-29 双 Worker 物理计划对照
 
@@ -459,7 +482,6 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
 
 | ID | 当前证据 | 剩余工作和关闭条件 |
 |---|---|---|
-| A2 · WP1.2 查询所有权与物理排空 | Linux 生产镜像和固定到达率验证 Worker 失联、进程退出、同名替换、签名回执恢复及实际 Native 任务与槽位释放 | 修复同域 Worker 在失联检测前替换时旧 Flight 查询无法终结。在同一故障路径核对 Shuffle、快照 pin、无运行所有者的回收与对外 DRAINED 发布时间。覆盖已发布写入的成功保留。见 B6/B7 |
 | A4 · WP2 关键路径归因与容量 | 已有准备排队/执行、Worker 回报、胜出超时和全局物理排空等观测，本地真实 PostgreSQL 已验证排空计数不重复 | 跑同机固定到达率矩阵，覆盖短长查询、租户过载、目录阻塞、终态报告压力和 durable commit。关联真实提交、规划、ACK、JNI 创建、首末批、终态和排空，分离连接池、锁和实际执行时间。按 B3 证明饱和时独立查询与取消仍能推进 |
 | A6 · WP3.3 分片工作量与 Worker 放置 | 窗口合并持久认领，已纳入冻结 split、交换字节和精确在途计数。已区分本地预留与进入派发的 attempt | 补多 Coordinator 样本传播和并发放置验证。核对 Worker incarnation、样本新鲜度、ACK、派发前回滚、在途与心跳重叠以及实际释放。按格式、冷热、删除文件和并发校准打包/放置，测分配等待和最长任务。共享样本不可扩大查询授权 |
 | A7 · WP3.4 物理读取覆盖 | Parquet/Iceberg 支持基于合法范围读取并共享对象长度，Lance/Paimon 已有各自的整文件或范围约束 | 验证受保护产物贯穿授权与读取的整对象身份、本地对象存储的 GET/HEAD 次数，以及删除文件较大时的成本与位置正确性。范围不得重叠或缺失，需核对整文件对照、删除语义、投影、压缩和对象版本不匹配。见 A8 |
