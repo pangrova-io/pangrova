@@ -820,8 +820,9 @@ class PhysicalTwoWorkerShuffleE2ETest extends SqlE2ETestBase {
         }
     }
 
-    @Test
-    void oneIcebergParquetObjectUsesBothScanWorkersAndKeepsFileGlobalDeletes(TestReporter metrics)
+    @ParameterizedTest
+    @ValueSource(ints = {4096, 32768})
+    void oneIcebergParquetObjectUsesBothScanWorkersAndKeepsFileGlobalDeletes(int rowCount, TestReporter metrics)
             throws Exception {
         String name = "iceberg_ranges_" + Long.toHexString(System.nanoTime());
         String source = CATALOG + "." + SCHEMA + "." + name;
@@ -839,7 +840,6 @@ class PhysicalTwoWorkerShuffleE2ETest extends SqlE2ETestBase {
                     .set(TableProperties.PARQUET_ROW_GROUP_CHECK_MIN_RECORD_COUNT, "1")
                     .set(TableProperties.PARQUET_ROW_GROUP_CHECK_MAX_RECORD_COUNT, "1")
                     .<Record>build();
-            int rowCount = 4096;
             try (writer) {
                 for (long id = 0; id < rowCount; id++) {
                     var row = GenericRecord.create(table.schema());
@@ -852,7 +852,16 @@ class PhysicalTwoWorkerShuffleE2ETest extends SqlE2ETestBase {
             table.newAppend().appendFile(data).commit();
             assertThat(data.splitOffsets()).hasSizeGreaterThan(3);
             assertThat(data.fileSizeInBytes()).isGreaterThan(96 * 1024L);
-            var deletes = IcebergDeleteWriter.buildPositionDeleteFile(table, data.location(), List.of(5L, 3000L));
+            var positions = rowCount == 4096 ? List.of(5L, 3000L) : LongStream.range(0, rowCount)
+                    .filter(id -> (id & 1) == 1).boxed().toList();
+            if (rowCount > 4096) {
+                table.updateProperties().set(TableProperties.DELETE_PARQUET_COMPRESSION, "uncompressed").commit();
+            }
+            var deletes = IcebergDeleteWriter.buildPositionDeleteFile(table, data.location(), positions);
+            assertThat(deletes.recordCount()).isEqualTo(positions.size());
+            if (rowCount > 4096) {
+                assertThat(deletes.fileSizeInBytes()).isGreaterThan(32 * 1024L);
+            }
             table.newRowDelta().addDeletes(deletes).commit();
             try (var files = table.newScan().planFiles()) {
                 assertThat(files).singleElement().satisfies(file -> {
@@ -908,13 +917,20 @@ class PhysicalTwoWorkerShuffleE2ETest extends SqlE2ETestBase {
                 assertThat(read.getS3SdkRetries()).isZero();
                 assertThat(read.getS3ResponseBodyBytes()).isZero();
             });
-            var expected = LongStream.range(0, rowCount).filter(id -> id != 5 && id != 3000).boxed().toList();
+            var removed = new HashSet<>(positions);
+            var expected = LongStream.range(0, rowCount).filter(id -> !removed.contains(id)).boxed().toList();
             assertThat(whole.rows()).extracting(row -> row.getLong("id")).containsExactlyElementsOf(expected);
             assertThat(ranged.rows()).extracting(row -> row.getLong("id")).containsExactlyElementsOf(expected);
             metrics.publishEntry(Map.of("manifest_row_groups", Integer.toString(data.splitOffsets().size()),
                     "range_splits", Long.toString(ranged.sourceSplits(source)),
+                    "delete_file_bytes", Long.toString(deletes.fileSizeInBytes()),
                     "whole_file_requested_bytes", Long.toString(whole.sourceReadBytes(source)),
                     "range_requested_bytes", Long.toString(ranged.sourceReadBytes(source))));
+            org.slf4j.LoggerFactory.getLogger(PhysicalTwoWorkerShuffleE2ETest.class).info(
+                    "event=iceberg_position_delete_scan dataRows={} deletes={} deleteBytes={} rowGroups={} "
+                            + "splits={} fullReadBytes={} rangeReadBytes={}",
+                    rowCount, positions.size(), deletes.fileSizeInBytes(), data.splitOffsets().size(),
+                    ranged.sourceSplits(source), whole.sourceReadBytes(source), ranged.sourceReadBytes(source));
         } finally {
             sqlRunner.executeDdl("DROP TABLE " + source);
         }
