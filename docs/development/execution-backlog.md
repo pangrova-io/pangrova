@@ -664,11 +664,29 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
   已量到的连接池与 JNI 创建开销未触发改造门槛。见 `delivery-phase-attribution-r3b.log`、
   `delivery-phase-attribution-summary.txt`、对应的三份 JFR、Profile 和探测源码 SHA。
 
+### 2026-11-29 自适应 Shuffle 偏斜与混合负载
+
+- A10 与 B5 已验收。43 项真实 PostgreSQL 持久交换回归覆盖单侧与双侧拆分、接管、
+  精确 producer cohort、已持久化布局回放和复制上界。上方独立 Worker SQL 对照
+  覆盖单输入、对齐双输入与三输入连接，核对 FULL/LEFT JOIN、NULL、重复项、精确快照和 EOF。
+- `RunFrozenTest org.pangrova.testing.integration.e2e.speculation.RemoteSqlSkewProbe` 在
+  `952c6527a` 同源独立 Coordinator、双 Worker、Shuffle Service、PostgreSQL、MinIO
+  和 TLS Flight 上通过 1 项，202.446 s。固定 16 个 Parquet 文件、100,000 行，
+  99% 同一哈希键，采用默认 256 MiB 阈值。总计实际交换 410,221,440 字节，
+  八个 source partition 放置七个下游 task，其中六个来自偏斜拆分。
+  读回聚合值 409,700,000。20 个精确 attempt 都有已确认的 Native 退出回执，
+  同时发出的四次计数均正确并在偏斜查询排空前完成。全部对象、槽位和查询已排空。
+- 该窗口最长 Join task 为 7.271 s，首批、EOF、实际排空分别为 27.334、27.353、
+  27.763 s。四个重叠计数的完成区间为 0.423–20.246 s。小载荷先观测到普通合并。
+  大载荷在原有 8 通道上限下实际拒绝，复跑为此部署分配每 Worker 3 GiB Native，
+  Shuffle Service 384 MiB 在途预算以及每端点 32 个通道。保留原有生产默认值。
+  见 `final-delivery-remote-skew-r2.log`、`final-delivery-remote-skew-r8.log` 和
+  `final-delivery-remote-skew-r10.log`。
+
 ## A 实现工作包与单项验证 {#remaining-work}
 
 | ID | 当前证据 | 剩余工作和关闭条件 |
 |---|---|---|
-| A10 · WP5 AQE 与持久读取布局 | 单输入和对齐双输入已有真实 SQL 合并证据，持久单/双侧拆分、接管与最终发布有 PostgreSQL 回归 | 复跑同源部署的 Shuffle → JNI → Flight 混合范围和偏斜用例。验证更复杂输入、Join 类型、NULL、重复键、投机获胜、原有 epoch、重试、durable replay、读取覆盖、最终 producer cohort 和复制上界。用混合负载校准阈值与尾 task。见 B5 |
 | A11 · WP6 Shuffle 撤权、producer 停止与回收 | 已有读写 lease/window、终态封口、实际晚到对象清扫、双独立服务压力与逐窗口 SQL。存储明确返回 `NoSuchBucket` 时结清该次 PUT 预留 | 远端 PUT 响应未知且对象缺失时，仍需存储权威提供精确请求的终止或拒绝后续写入的证据。当前对象缺失时继续保留预留，等待确切退出 |
 | A12 · WP8 写入日志与 CDC 回执 | PostgreSQL、Kafka、Paimon/Iceberg 已验证 Worker 丢失重派、Coordinator 接管、可见快照后确认，宽批已验证实际写入和回读 | `V143` 已退役 redo 的旧回执仅有 CDC 标记，缺少来源代次和区间。需要来源权威提供可核验的重放下界，按精确来源代次和区间回收后续回执。旧回执保留 |
 | A13 · WP8 暂存文件与 fenced commit | Paimon SDK 已上报文件在同一 Linux 存储命名空间按精确文件指纹回收，并使用独立租约 | 未上报文件、Native 物理写出和外部根尚缺可验证的写入所有权、实际止写与已发布对象引用证据。验证分离存储根、MinIO、部分删除、未知提交、身份替换、租约接管和重复清理。按精确保留集合验收 |
@@ -677,17 +695,14 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
 
 | ID | 现有本地证据 | 仍需交付 |
 |---|---|---|
-| B5 | 43 项 PostgreSQL 持久交换回归。同源角色覆盖单/双输入合并和三个输入的 FULL/LEFT JOIN，逐行验证 NULL 和重复值 | 结合 A10 验证跨代次重试、倾斜及混合负载的阈值与尾时延 |
 | B6 | 66 项 Java Profile 与 Native 回报合同回归，同源 JNI 上慢读、结果取消和首批后断连 3 项通过。已完成 300 次同机长稳和独立客户端阶段测量 | 在最终部署包复核慢读与故障 EOF 路径。对涉及 Native 所有权或并发的改动，使用当前主机和工具链支持的 sanitizer 跑受影响路径 |
 
 ## 仍需跑通的专项与设计门槛 {#focused-probes}
 
-- **A10 统计、Join 与聚合。** 给 EXPLAIN 和执行 Profile 对照每算子的实际行/字节、估计误差、统计来源、物理分布及 singleton 原因。核对高频值、NDV、相关性和选择性导致的真实误判，再扩展统计或 Join 选择。广播计入每 Worker 内存与复制成本。验证分组 DECIMAL、混合可分解函数、DISTINCT 和 GROUPING SETS，区分语义证明、成本门槛与实测收益。Storage Partition Join 只有在两侧分区 spec、变换、键类型、哈希和 NULL 语义有兼容证据时才评估。
 - **A11/B6 数据面。** 区分 Native 出口首包、队列、每次 push、实际关闭与跨流饥饿。若出口带宽饱和、消费持有资源主导或单出口是显著瓶颈，再评估并行 endpoint、范围有序合并或 spooling。复核 ORDER BY/LIMIT、EOF、取消和实际释放。分别归因对象 I/O、解码、Velox CPU、缓存、reclaim 和 spill。
 - **A12/A13 写入和混合负载。** 计量本地与对象存储的文件尺寸、文件数、写放大和 catalog/commit/journal 锁等待。验证来源重放窗口和受保护对象的清理边界。单列后台 compaction、索引、检索和物化刷新对前台 P95 的影响，检索需保留 recall/Top-K 正确性。
-- **B5/B6 单机计量。** 用固定本机资源、同一数据快照和相同 SQL 对照基线与候选。
-  补倾斜 Join 的尾 task、实际读/写量，以及最终角色包的运行与排空。阶段百分位分开
-  量测，样本足够时报告 P99。
+- **B6 单机计量。** 最终角色包复核 Flight 运行与实际排空。阶段百分位分开量测，
+  样本足够时报告 P99。
 
 ## 运行合同与关闭门槛 {#hard-gates}
 
