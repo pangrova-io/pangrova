@@ -409,6 +409,16 @@ TLS Flight。两段各发出 40 次请求，间隔 125 毫秒，并发上限 4�
 `TASK_STATE_CANCELLED` 和 `NATIVE_OWNER_RELEASED`。1 项通过，15.119 秒。见
 `final-delivery-native-s3-slow.log` 和原始 HTTP 记录 `native-s3-slow-root.txt`。
 
+同一个部署窗口复核目录锁、慢对象输入和大请求。两个独立 Coordinator、两个 Worker
+及 Shuffle Service 使用 `fdf533c39` 同源角色，PostgreSQL 和 MinIO 使用独立测试数据。
+HTTP relay 实际暂停 448 字节 Shuffle 批次 GET 的剩余 447 字节，PostgreSQL 有该查询的
+精确读 pin。目录锁和真实 Shuffle GET 同时在途时，24 次固定到达的独立查询全部完成，
+普通 journal SELECT 为 0，超大请求仍为 413。目录查询取消、释放锁后，慢读查询继续
+占用唯一剩余槽位。取消后槽位保持，放行真实响应才取得物理排空，MinIO 对象清空。
+1 项通过，111.693 秒。结合前述配额拒绝、JNI 对象慢读和取消回归，B3 已关闭。
+见 `final-delivery-mixed-s3-catalog-r2.log`、`mixed-s3-catalog-root.txt` 和
+`observe-shuffle-store.py`。
+
 ### 2026-11-29 角色包阶段采样
 
 在冻结基线 `2225d2d53` 和候选角色包 `fdf533c39` 各启动一个 Coordinator、两个 Worker
@@ -568,7 +578,7 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
 
 | ID | 当前证据 | 剩余工作和关闭条件 |
 |---|---|---|
-| A4 · WP2 关键路径归因与容量 | 已有准备排队/执行、Worker 回报、胜出超时和全局物理排空等观测，本地真实 PostgreSQL 已验证排空计数不重复 | 跑同机固定到达率矩阵，覆盖短长查询、租户过载、目录阻塞、终态报告压力和 durable commit。关联真实提交、规划、ACK、JNI 创建、首末批、终态和排空，分离连接池、锁和实际执行时间。按 B3 证明饱和时独立查询与取消仍能推进 |
+| A4 · WP2 关键路径归因与容量 | 固定到达率已覆盖租户过载、目录锁、终态报告及 durable commit；已有同机 JFR 和 42 条执行阶段记录 | 对连接池、锁及 JNI 创建做同机独占采样，关联目录、ACK、首末批、终态和排空 |
 | A6 · WP3.3 分片工作量与 Worker 放置 | 窗口合并持久认领，已纳入冻结 split、交换字节和精确在途计数。已区分本地预留与进入派发的 attempt | 补多 Coordinator 样本传播和并发放置验证。核对 Worker incarnation、样本新鲜度、ACK、派发前回滚、在途与心跳重叠以及实际释放。按格式、冷热、删除文件和并发校准打包/放置，测分配等待和最长任务。共享样本不可扩大查询授权 |
 | A7 · WP3.4 物理读取覆盖 | 已验证版本化 COPY 失配、精确 GET、V3 deletion vector、COW、双 Worker 投影，以及 101 个范围对 16,384 个位置删除的逐行结果 | 将本机位置删除纳入同一读预算，消除同一数据对象相邻范围的重复删除读取。用固定快照对照分片、准确度和读取量。见 A8 |
 | A8 · WP3.1 物理 I/O 和权限 | 真实 MinIO 记录 GET/HEAD、两个冷缓存范围和实际响应字节。热页按租户、目录版本及凭证隔离 | 补标准 SQL 与其他 SDK 的请求、重试和字节归因，以及已发布目录变更后的活跃查询行为。量化冷读重叠在不同文件规模的影响，单列传输帧 |
@@ -582,7 +592,6 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
 
 | ID | 现有本地证据 | 仍需交付 |
 |---|---|---|
-| B3 | 双 Coordinator 的固定到达率覆盖过载、阻塞提交、fenced commit、阻塞目录和 1 MiB 大请求；独立 Native/MinIO 已验证慢读及取消后的归还 | 在同一个固定到达率部署窗口中叠加慢对象输入、目录压力和大请求，核对超时及实际归还 |
 | B5 | 43 项 PostgreSQL 持久交换回归。同源角色覆盖单/双输入合并和三个输入的 FULL/LEFT JOIN，逐行验证 NULL 和重复值 | 结合 A10 验证跨代次重试、倾斜及混合负载的阈值与尾时延 |
 | B6 | 66 项 Java Profile 与 Native 回报合同回归，同源 JNI 上慢读、结果取消和首批后断连 3 项通过。已完成 300 次同机长稳和独立客户端阶段测量 | 在最终部署包复核慢读与故障 EOF 路径。对涉及 Native 所有权或并发的改动，使用当前主机和工具链支持的 sanitizer 跑受影响路径 |
 
@@ -593,7 +602,9 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
 - **A10 统计、Join 与聚合。** 给 EXPLAIN 和执行 Profile 对照每算子的实际行/字节、估计误差、统计来源、物理分布及 singleton 原因。核对高频值、NDV、相关性和选择性导致的真实误判，再扩展统计或 Join 选择。广播计入每 Worker 内存与复制成本。验证分组 DECIMAL、混合可分解函数、DISTINCT 和 GROUPING SETS，区分语义证明、成本门槛与实测收益。Storage Partition Join 只有在两侧分区 spec、变换、键类型、哈希和 NULL 语义有兼容证据时才评估。
 - **A11/B6 数据面。** 区分 Native 出口首包、队列、每次 push、实际关闭与跨流饥饿。若出口带宽饱和、消费持有资源主导或单出口是显著瓶颈，再评估并行 endpoint、范围有序合并或 spooling。复核 ORDER BY/LIMIT、EOF、取消和实际释放。分别归因对象 I/O、解码、Velox CPU、缓存、reclaim 和 spill。
 - **A12/A13 写入和混合负载。** 计量本地与对象存储的文件尺寸、文件数、写放大和 catalog/commit/journal 锁等待。验证来源重放窗口和受保护对象的清理边界。单列后台 compaction、索引、检索和物化刷新对前台 P95 的影响，检索需保留 recall/Top-K 正确性。
-- **A4/B3–B8 单机计量。** 用固定本机资源、同一数据快照和相同 SQL 对照基线与候选。可用 SF1 或现有固定规模夹具，覆盖点查、扫描、Join、聚合、排序、宽结果、写入和故障。记录客户端完整消费、P50/P95、吞吐、拒绝/超时、CPU、读写量、峰值内存和从 EOF 到物理退出。阶段百分位分开量测，样本足够时报告 P99。
+- **A4/B5/B6 单机计量。** 用固定本机资源、同一数据快照和相同 SQL 对照基线与候选。
+  补倾斜 Join 的尾 task、实际读/写量，以及最终角色包的运行与排空。阶段百分位分开
+  量测，样本足够时报告 P99。
 
 ## 运行合同与关闭门槛 {#hard-gates}
 
