@@ -43,7 +43,7 @@ description: "Pangrova 查询与写入优化、Java 类型和包更名及单机�
 
 | 范围 | 生产路径与回归入口 |
 |---|---|
-| A1/B1 | `QueryAdmission` 与 PostgreSQL query journal。以 `QueryManagerDurableAcceptanceTest`、`JdbcQueryStateJournalIntegrationTest` 为定向入口。 |
+| B1 | `QueryAdmission` 与 PostgreSQL query journal。以 `QueryManagerDurableAcceptanceTest`、`JdbcQueryStateJournalIntegrationTest` 为定向入口。 |
 | A2/B2 | `QueryTerminalCleanup`、`QueryOwnershipTracker`、Native owner 释放和租约退役。以 `CoordinatorFailoverOrphanE2ETest`、`IndependentClientCancellationE2ETest` 和 `ReadCompletionDatabaseBudgetE2ETest` 复核。 |
 | A4/B3 | `PersistentTenantOverloadE2ETest` 已有独立双 Coordinator 固定到达率路径，`AsyncSubmitSaturationE2ETest` 覆盖提交压力。需要同机当前版本的数据与阶段归因。 |
 | A6 | `WorkerHeartbeatBootstrap` 发布全 Worker 在途总量，`WorkerPlacementWork` 对该总量与本 Coordinator 本地计数取最大值。两者的重叠与外部负荷需要分别核对。参考 `SplitPlacementWeightTest` 和 `WorkerHeartbeatIdentityTest`。 |
@@ -333,6 +333,15 @@ image ID 为 `sha256:627500f80d3e3cf81f84de46e78cba089299d6ee7881ee7a03197ba0581
   替换后重放仍得到原回执，保持 0 槽位。完整故障用例再通过 1 项，见
   `delivery-production-image-chaos-r7.log`。
 
+### 2026-11-29 HTTP 受理与签名回执
+
+`QuerySubmissionIdempotencyE2ETest` 在同源候选角色上复跑 3 项通过。覆盖认证请求、不同
+principal 使用同一键、SQL 或会话属性冲突的 409、未认证的 401，以及无键提交和失败状态。
+真实双 Coordinator 的四路并发重放只受理一次，生产镜像丢失 HTTP 响应后能跨 Worker 替换
+取回同一回执。独立 PostgreSQL 测试查验 COMMIT 确认丢失后的原子恢复，正常受理为单条
+INSERT。见 `final-delivery-auth-replay.log`、`delivery-production-image-chaos-r7.log` 和
+`delivery-full-gate-recovery-r4.log`。
+
 ### 2026-11-29 独立 Flight 结果状态
 
 `0ac6f74ad` 的 `IndependentLocalProcessesE2ETest` 通过独立 JUnit launcher 运行，实际加载
@@ -399,7 +408,6 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
 
 | ID | 当前证据 | 剩余工作和关闭条件 |
 |---|---|---|
-| A1 · WP1.1 HTTP 受理、幂等与准入 | 普通新受理单条 INSERT，真实双 Coordinator 并发重放取回同一签名回执并实际释放 | 在组合故障中覆盖 Worker 退出、响应丢失、未知提交及 principal 隔离。核对正常路径 SQL 计数。见 B1/B3 |
 | A2 · WP1.2 查询所有权与物理排空 | Linux 生产镜像验证 Worker 失联、进程退出、同名替换、签名回执恢复及实际 Native 任务与槽位释放 | 在同一故障路径核对 Shuffle、快照 pin、无运行所有者的回收与对外 DRAINED 发布时间。覆盖已发布写入的成功保留。见 B1/B2/B6/B7 |
 | A4 · WP2 关键路径归因与容量 | 已有准备排队/执行、Worker 回报、胜出超时和全局物理排空等观测，本地真实 PostgreSQL 已验证排空计数不重复 | 跑同机固定到达率矩阵，覆盖短长查询、租户过载、目录阻塞、终态报告压力和 durable commit。关联真实提交、规划、ACK、JNI 创建、首末批、终态和排空，分离连接池、锁和实际执行时间。按 B3 证明饱和时独立查询与取消仍能推进 |
 | A6 · WP3.3 分片工作量与 Worker 放置 | 窗口合并持久认领，已纳入冻结 split、交换字节和精确在途计数。已区分本地预留与进入派发的 attempt | 补多 Coordinator 样本传播和并发放置验证。核对 Worker incarnation、样本新鲜度、ACK、派发前回滚、在途与心跳重叠以及实际释放。按格式、冷热、删除文件和并发校准打包/放置，测分配等待和最长任务。共享样本不可扩大查询授权 |
