@@ -9,6 +9,7 @@ import org.pangrova.common.client.enums.CancelOutcome;
 import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.common.client.exception.PangrovaClientException;
 import org.pangrova.common.client.exception.PangrovaServerException;
+import org.pangrova.common.client.query.QueryStatusResponse;
 import org.pangrova.common.client.query.SubmitQueryResponse;
 import org.pangrova.common.client.session.RetryPolicy;
 import org.pangrova.common.concurrency.ExecutorDrain;
@@ -186,6 +187,38 @@ class PersistentTenantOverloadE2ETest extends ContainerTestBase {
         }
     }
 
+    @Test
+    void immediateWorkerReplacementFailsAndDrainsTheAlreadyPublishedFlightRoute() throws Exception {
+        try (var primary = new IndependentLocalProcesses()) {
+            primary.startCoordinatorAndFirstWorker();
+            try (var client = primary.coordinatorClientBuilder().retryPolicy(RetryPolicy.NONE).build()) {
+                var lost = client.beginQuery("SELECT CAST(85 AS BIGINT)", Map.of());
+                long deadline = System.currentTimeMillis() + TIMEOUT.toMillis();
+                var endpoint = awaitResult(lost, deadline);
+                primary.crashWorker("local-worker-1");
+                assertThatThrownBy(() -> client.openResult(endpoint, deadline).close())
+                        .isInstanceOf(TransportException.class);
+                var pending = primary.status(lost.submission().queryId());
+                assertThat(pending.state()).isEqualTo("RUNNING");
+                assertThat(pending.drained()).isFalse();
+                assertThat(primary.activeTenantReservations()).isOne();
+
+                primary.replaceExitedWorker("local-worker-1");
+                long drainDeadline = System.currentTimeMillis() + TIMEOUT.toMillis();
+                var failure = assertDrained(lost, "FAILED", drainDeadline);
+                assertThat(failure.error()).isNotNull();
+                assertThat(failure.error().message()).contains("Flight result was replaced");
+                assertThat(primary.activeTenantReservations()).isZero();
+                complete(client, WORKLOADS.get(0), System.nanoTime());
+                assertThat(primary.activeTenantReservations()).isZero();
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException(
+                        "Replacement diagnostics retained at " + primary.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
     private static void verifyMixedFaultArrivals(IndependentLocalProcesses primary, IndependentLocalProcesses peer)
             throws Exception {
         try (var first = primary.coordinatorClientBuilder().retryPolicy(RetryPolicy.NONE).build();
@@ -268,12 +301,13 @@ class PersistentTenantOverloadE2ETest extends ContainerTestBase {
         }
     }
 
-    private static void assertDrained(QueryExecution query, String expectedState, long deadline) {
+    private static QueryStatusResponse assertDrained(QueryExecution query, String expectedState, long deadline) {
         var status = query.awaitStatus(QueryWaitTarget.DRAINED, deadline);
         while (!Boolean.TRUE.equals(status.drained())) {
             status = query.awaitStatus(QueryWaitTarget.DRAINED, deadline);
         }
         assertThat(status.state()).isEqualTo(expectedState);
+        return status;
     }
 
     @Test

@@ -501,6 +501,13 @@ public class CoordinatorTaskTracker {
         return taskIdentityStore.placementLoad(worker.workerExecutionIdentity(), worker.inFlightTaskCount());
     }
 
+    /** Finds only issued direct result streams whose Worker domain has an exclusive successor. */
+    public Set<UnavailableOutput> pendingOutputsOnSupersededWorkers(List<WorkerInfo> currentWorkers) {
+        return taskIdentityStore.pendingOutputsOnSupersededWorkers(currentWorkers);
+    }
+
+    public record UnavailableOutput(String queryId, String host, int port) {}
+
     /** Captures the actual target before transport admission, never a later WorkerId lookup. */
     public void bindDispatchTarget(SubmitTaskRequest request, org.pangrova.coordinator.worker.WorkerInfo worker) {
         taskIdentityStore.bindTarget(request, worker);

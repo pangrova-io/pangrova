@@ -162,6 +162,13 @@ pre-send fence for their newly bound attempt. Failure to persist that fence
 prevents transport entry. An attempt that may have crossed the HTTP boundary
 still needs its exact drain receipt.
 
+The Coordinator checks retained OUTPUT attempts against its in-memory Worker
+view on the task liveness interval. If a same-name, exclusive successor
+registers in the original admission domain before heartbeat expiry, a still
+active query with the predecessor's published Flight endpoint receives
+`WORKER_LOST`. The terminal cleanup path retains the tenant slot until it
+receives the exact attempt drain receipt.
+
 An acquired recovery claim starts an off-path scan of up to 16 outstanding
 predecessor seals at a time, including terminal and orphaned executions. The
 Coordinator sends the compact seals concurrently. It routes to the Worker that

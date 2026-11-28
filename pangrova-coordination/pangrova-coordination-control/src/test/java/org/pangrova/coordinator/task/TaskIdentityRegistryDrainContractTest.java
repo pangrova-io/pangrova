@@ -175,6 +175,41 @@ class TaskIdentityRegistryDrainContractTest {
     }
 
     @Test
+    void replacementSelectsOnlyTheEnteredResultOfItsExactPredecessor() {
+        var registry = new TaskIdentityRegistry();
+        var first = TestWorkerInfoBuilder.withResultServerPort("worker", "first-host", 8001, 8002, 8003);
+        var before = first.workerExecutionIdentity();
+        var successor = new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
+                before.admissionDomainId(), java.util.UUID.randomUUID().toString());
+        var replacement = TestWorkerInfoBuilder.active("worker", "new-host", 8001, 8002, successor);
+        var unrelatedDomain = TestWorkerInfoBuilder.active("worker", "unrelated-host", 8001, 8002,
+                new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
+                        java.util.UUID.randomUUID().toString(), java.util.UUID.randomUUID().toString()));
+        var alias = TestWorkerInfoBuilder.active("other-worker", "alias-host", 8001, 8002, successor);
+        var output = request().taskRequest().toBuilder();
+        output.getExecutionOptionsBuilder().setDirectResultOutput(true);
+        output.getAttemptBuilder().setWorkerExecutionIdentity(before.toProto());
+        var request = SubmitTaskRequest.from(output.build());
+        registry.openQuery("query");
+        registry.registerRequest("task", request);
+        registry.bindTarget(request, first);
+        assertThat(registry.pendingOutputsOnSupersededWorkers(java.util.List.of(replacement))).isEmpty();
+        registry.enterDispatch(request);
+        assertThat(registry.pendingOutputsOnSupersededWorkers(java.util.List.of(first))).isEmpty();
+        assertThat(registry.pendingOutputsOnSupersededWorkers(java.util.List.of(unrelatedDomain))).isEmpty();
+        assertThat(registry.pendingOutputsOnSupersededWorkers(java.util.List.of(alias))).isEmpty();
+        assertThat(registry.pendingOutputsOnSupersededWorkers(java.util.List.of(replacement, alias))).isEmpty();
+        assertThat(registry.pendingOutputsOnSupersededWorkers(java.util.List.of(replacement)))
+                .containsExactly(new CoordinatorTaskTracker.UnavailableOutput("query", "first-host", 8003));
+
+        registry.sealQuery("query");
+        assertThat(registry.tryClaimQueryCleanup("query")).isFalse();
+        registry.recordExecutionDrain(request, receipt(request));
+        assertThat(registry.pendingOutputsOnSupersededWorkers(java.util.List.of(replacement))).isEmpty();
+        assertThat(registry.tryClaimQueryCleanup("query")).isTrue();
+    }
+
+    @Test
     void placementLoadReturnsWhenPreparedTaskIsDiscardedBeforeTransport() {
         var registry = new TaskIdentityRegistry();
         var request = request();

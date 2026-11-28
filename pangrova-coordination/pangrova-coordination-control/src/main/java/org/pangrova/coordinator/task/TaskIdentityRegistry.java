@@ -280,6 +280,44 @@ final class TaskIdentityRegistry {
         return (int) Math.min(estimated, Integer.MAX_VALUE);
     }
 
+    Set<CoordinatorTaskTracker.UnavailableOutput> pendingOutputsOnSupersededWorkers(List<WorkerInfo> currentWorkers) {
+        if (workerLoads.isEmpty()) return Set.of();
+        var domainOwners = new HashMap<String, WorkerInfo>();
+        var ambiguousDomains = new HashSet<String>();
+        for (var worker : currentWorkers) {
+            String domain = worker.workerExecutionIdentity().admissionDomainId();
+            if (domainOwners.putIfAbsent(domain, worker) != null) ambiguousDomains.add(domain);
+        }
+        var superseded = new HashSet<WorkerExecutionIdentity>();
+        workerLoads.forEach((identity, load) -> {
+            String domain = identity.admissionDomainId();
+            var successor = domainOwners.get(domain);
+            if (load.entered() > 0 && successor != null && !ambiguousDomains.contains(domain)
+                    && !identity.equals(successor.workerExecutionIdentity())) {
+                superseded.add(identity);
+            }
+        });
+        if (superseded.isEmpty()) return Set.of();
+
+        var outputs = new HashSet<CoordinatorTaskTracker.UnavailableOutput>();
+        for (var identity : identities.values()) {
+            if (!identity.entered() || identity.drainReceipt() != null || identity.worker() == null
+                    || identity.request() == null) continue;
+            var former = identity.worker().workerExecutionIdentity();
+            if (!superseded.contains(former)
+                    || !identity.workerId().equals(domainOwners.get(former.admissionDomainId()).workerId())) continue;
+            var request = identity.request().taskRequest();
+            if (request.getExecutionOptions().getDirectResultOutput()
+                    && request.getAttempt().getWorkerExecutionIdentity().equals(former.toProto())) {
+                // The established Flight route belongs to the former process.
+                // Its exit still requires a receipt for this specific issued attempt.
+                outputs.add(new CoordinatorTaskTracker.UnavailableOutput(request.getAttempt().getQueryOrJobId(),
+                        identity.worker().host(), identity.worker().resultServerPort()));
+            }
+        }
+        return outputs;
+    }
+
     private void releaseWorkerLoad(Identity identity) {
         if (identity.worker() == null) return;
         var target = identity.worker().workerExecutionIdentity();
