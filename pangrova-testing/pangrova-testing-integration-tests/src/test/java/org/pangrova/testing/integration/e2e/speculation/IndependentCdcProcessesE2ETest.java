@@ -30,11 +30,9 @@ import java.io.UncheckedIOException;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.attribute.PosixFilePermission;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -49,6 +47,7 @@ import static org.awaitility.Awaitility.await;
 class IndependentCdcProcessesE2ETest extends ContainerTestBase {
 
     private static final int ICEBERG_CATALOG_BARRIER = 716_241;
+    private static final int PAIMON_PUBLICATION_BARRIER = 716_242;
     private static final String EXECUTION_OWNER_LOOKUP =
             "SELECT owner_id, owner_incarnation, fencing_token,%FROM execution_anchor WHERE execution_id = %"
                     + "AND expires_at > clock_timestamp()";
@@ -223,7 +222,7 @@ class IndependentCdcProcessesE2ETest extends ContainerTestBase {
             producer.send(new ProducerRecord<>(topic, null,
                     "{\"op\":\"c\",\"after\":{\"id\":42,\"payload\":\"cdc-visible\"}}")).get(30, TimeUnit.SECONDS);
             await("Iceberg metadata update is blocked while its CDC intent is pending")
-                    .atMost(Duration.ofSeconds(45)).until(() -> icebergCommitBlocked(processes));
+                    .atMost(Duration.ofSeconds(45)).until(() -> publicationBlocked(processes, ICEBERG_CATALOG_BARRIER));
             fingerprint = pendingCdcFingerprint(processes);
             assertThat(icebergSnapshotCount(processes)).isEqualTo(1);
             assertThat(confirmed(processes, 1)).isFalse();
@@ -261,13 +260,13 @@ class IndependentCdcProcessesE2ETest extends ContainerTestBase {
         }
     }
 
-    private static boolean icebergCommitBlocked(IndependentLocalProcesses processes) throws SQLException {
+    private static boolean publicationBlocked(IndependentLocalProcesses processes, int barrier) throws SQLException {
         try (var connection = processes.metadataDataSource().getConnection();
                 var statement = connection.prepareStatement("""
                         SELECT 1 FROM pg_locks
                         WHERE locktype='advisory' AND classid=0 AND objid=CAST(? AS oid) AND NOT granted
                         """)) {
-            statement.setInt(1, ICEBERG_CATALOG_BARRIER);
+            statement.setInt(1, barrier);
             try (var rows = statement.executeQuery()) {
                 return rows.next();
             }
@@ -278,11 +277,12 @@ class IndependentCdcProcessesE2ETest extends ContainerTestBase {
         try (var connection = processes.metadataDataSource().getConnection();
                 var statement = connection.createStatement();
                 var rows = statement.executeQuery("""
-                        SELECT commit_fingerprint FROM write_commit_journal
+                        SELECT commit_fingerprint, publication_started FROM write_commit_journal
                         WHERE cdc_stream_id='orders_stream' AND state='PENDING'
                         """)) {
             assertThat(rows.next()).isTrue();
             String fingerprint = rows.getString(1);
+            assertThat(rows.getBoolean(2)).as("durable external publication claim").isFalse();
             assertThat(rows.next()).isFalse();
             return fingerprint;
         }
@@ -626,36 +626,63 @@ class IndependentCdcProcessesE2ETest extends ContainerTestBase {
 
     private static void verifyPaimonCommitInterruption(IndependentLocalProcesses processes,
             KafkaProducer<String, String> producer, ProducerRecord<String, String> insert) throws Exception {
-        Path snapshotDirectory;
-        var options = new Options();
-        options.setString("warehouse", processes.warehouse().toUri().toString());
-        try (var catalog = CatalogFactory.createCatalog(CatalogContext.create(options))) {
-            var table = (FileStoreTable) catalog.getTable(Identifier.create("default", "orders"));
-            snapshotDirectory = Path.of(table.snapshotManager().snapshotDirectory().toUri());
-        }
-        Files.createDirectories(snapshotDirectory);
-        var original = Files.getPosixFilePermissions(snapshotDirectory);
-        var held = EnumSet.copyOf(original);
-        held.removeAll(EnumSet.of(PosixFilePermission.OWNER_WRITE, PosixFilePermission.GROUP_WRITE,
-                PosixFilePermission.OTHERS_WRITE));
         String fingerprint;
-        try {
-            Files.setPosixFilePermissions(snapshotDirectory, held);
-            assertThat(Files.isWritable(snapshotDirectory)).isFalse();
-            producer.send(insert).get(30, TimeUnit.SECONDS);
-            await("Paimon SDK fails while publishing the staged CDC snapshot").atMost(Duration.ofSeconds(45))
-                    .until(() -> processes.coordinatorLogged("Failed to commit Paimon distributed write"));
-            fingerprint = pendingCdcFingerprint(processes);
-            assertThat(paimonPayloads(processes)).isEmpty();
-            assertThat(confirmed(processes, 1)).isFalse();
-            processes.restartQueryCoordinatorAfterCrash(() -> Files.setPosixFilePermissions(snapshotDirectory, original));
-        } finally {
-            Files.setPosixFilePermissions(snapshotDirectory, original);
+        installPaimonPublicationBarrier(processes);
+        try (var blocker = processes.metadataDataSource().getConnection();
+             var lock = blocker.prepareStatement("SELECT pg_advisory_xact_lock(?)")) {
+            blocker.setAutoCommit(false);
+            lock.setLong(1, PAIMON_PUBLICATION_BARRIER);
+            lock.execute();
+            try {
+                producer.send(insert).get(30, TimeUnit.SECONDS);
+                await("durable CDC intent reaches the publication gate").atMost(Duration.ofSeconds(45))
+                        .until(() -> publicationBlocked(processes, PAIMON_PUBLICATION_BARRIER));
+                fingerprint = pendingCdcFingerprint(processes);
+                assertThat(paimonPayloads(processes)).isEmpty();
+                assertThat(confirmed(processes, 1)).isFalse();
+                processes.restartQueryCoordinatorAfterCrash(() -> {
+                    // Releasing the lock lets an orphaned PostgreSQL statement finish. The
+                    // trigger rejects it before the publication claim can become durable.
+                    blocker.rollback();
+                    removePaimonPublicationBarrier(processes);
+                    assertThat(pendingCdcFingerprint(processes)).isEqualTo(fingerprint);
+                });
+            } finally {
+                blocker.rollback();
+            }
         }
         await("Paimon recovers the interrupted CDC snapshot").atMost(Duration.ofMinutes(2))
                 .until(() -> confirmed(processes, 1));
         assertThat(journalFingerprint(processes, "COMMITTED", 1)).isEqualTo(fingerprint);
         assertThat(paimonSnapshot(processes)).isEqualTo(1);
+    }
+
+    private static void installPaimonPublicationBarrier(IndependentLocalProcesses processes) throws SQLException {
+        try (var connection = processes.metadataDataSource().getConnection();
+             var statement = connection.createStatement()) {
+            statement.execute("""
+                    CREATE FUNCTION reject_cdc_publication_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        PERFORM pg_advisory_xact_lock(%d);
+                        RAISE EXCEPTION 'injected rejection before Paimon publication';
+                    END;
+                    $$
+                    """.formatted(PAIMON_PUBLICATION_BARRIER));
+            statement.execute("""
+                    CREATE TRIGGER reject_cdc_publication_claim BEFORE UPDATE OF publication_started
+                    ON write_commit_journal FOR EACH ROW
+                    WHEN (NEW.cdc_stream_id = 'orders_stream' AND NOT OLD.publication_started
+                          AND NEW.publication_started)
+                    EXECUTE FUNCTION reject_cdc_publication_claim()
+                    """);
+        }
+    }
+
+    private static void removePaimonPublicationBarrier(IndependentLocalProcesses processes) throws SQLException {
+        try (var connection = processes.metadataDataSource().getConnection();
+             var statement = connection.createStatement()) {
+            statement.execute("DROP TRIGGER reject_cdc_publication_claim ON write_commit_journal");
+        }
     }
 
     private static void verifyWorkerExit(IndependentLocalProcesses processes, KafkaProducer<String, String> producer,
