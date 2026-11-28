@@ -683,6 +683,23 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
   见 `final-delivery-remote-skew-r2.log`、`final-delivery-remote-skew-r8.log` 和
   `final-delivery-remote-skew-r10.log`。
 
+### 2026-11-29 同源 Release Native 与 Flight 复核
+
+- `952c6527a` 以合格的 macOS Arrow Flight 依赖重建。Native SHA-256 为
+  `f6528fdafe9737b97b5bdb730cb0601ad71d37de2799106d0a65f6c1871d5747`，1,180 个角色文件
+  全部校验通过，包清单 SHA-256 为
+  `cc0f138246287ecb786b07eaa333ff9af3b566b05fc38f9e7d42cc31be87c56d`。
+  首次 Release 检查中的 Arrow 私有符号来自旧本地依赖。按合格 Flight prefix 重新构建后，
+  `python3 pangrova-worker-native/bin/run-native-tests.py --build-dir <qualified-build> -- --parallel 3`
+  全部 4,392 项通过，包括 `canonical_flight_package`，444.46 s。
+  见 `delivery-native-release-r3-full.log`、`delivery-native-qualified-r4-full.log`、
+  `native-qualified-r4-full.xml` 和 `final-delivery-r4-runtime-verification.log`。
+- 同一角色包的 `BackpressureE2ETest` 和 `IndependentShuffleServicePressureE2ETest` 共
+  4 项通过。8,192 行宽结果实测 75,497,472 字节，首批、EOF、排空分别为 178、517、
+  529 ms。真实客户端中断在失败终态后 42 ms 内排空。双进程 Shuffle Service 两个端点
+  继续服务，21 条查询全部排空并释放 MinIO 对象和租户槽位。
+  见 `final-delivery-backpressure-r5.log`。
+
 ## A 实现工作包与单项验证 {#remaining-work}
 
 | ID | 当前证据 | 剩余工作和关闭条件 |
@@ -695,7 +712,7 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
 
 | ID | 现有本地证据 | 仍需交付 |
 |---|---|---|
-| B6 | 66 项 Java Profile 与 Native 回报合同回归，同源 JNI 上慢读、结果取消和首批后断连 3 项通过。已完成 300 次同机长稳和独立客户端阶段测量 | 在最终部署包复核慢读与故障 EOF 路径。对涉及 Native 所有权或并发的改动，使用当前主机和工具链支持的 sanitizer 跑受影响路径 |
+| B6 | 66 项 Java Profile 与 Native 回报合同回归，300 次同机长稳。最终同源包通过 4 项 Flight 与双 Shuffle Service 定向验证，以及 4,392 项 Release CTest | 跑完本机受影响 Native 所有权与并发路径的 sanitizer。核对最终角色包的同机交错对照 |
 
 ## 仍需跑通的专项与设计门槛 {#focused-probes}
 
