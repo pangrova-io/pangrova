@@ -238,7 +238,7 @@ TEST(WriteBatchStreamTest, EmitsUncompressedRecordBatchBody) {
 
 TEST(WriteBatchStreamTest, CapsEncodedStreamAtTheJvmDecodeBudget) {
   arrow::StringBuilder builder;
-  const std::string payload(9 * 1024 * 1024, 'x');
+  const std::string payload(5 * 1024 * 1024, 'x');
   ASSERT_TRUE(builder.Append(payload).ok());
   ASSERT_TRUE(builder.Append(payload).ok());
   const auto values = builder.Finish();

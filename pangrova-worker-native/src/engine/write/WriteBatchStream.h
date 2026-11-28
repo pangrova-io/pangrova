@@ -4,8 +4,9 @@
 
 namespace pangrova::write {
 
-// A complete write upcall must fit the JVM's per-batch Arrow decode allocator.
-inline constexpr int64_t kWriteBatchDecodeBytes = 16LL * 1024 * 1024;
+// Arrow Java rounds a body above 8 MiB to a 16 MiB buffer. Keep room in the
+// 16 MiB decode grant for framing and the remaining stream reader allocations.
+inline constexpr int64_t kWriteBatchWireBytes = 8LL * 1024 * 1024;
 
 // Applies the synchronous JNI write boundary's dimensions/plain-vector
 // contract, then uses the sole canonical Arrow stream codec and task allocator.

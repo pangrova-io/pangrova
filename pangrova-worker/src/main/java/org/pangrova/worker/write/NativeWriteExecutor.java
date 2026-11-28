@@ -64,7 +64,7 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
      */
     static final int BATCH_LOG_INTERVAL = 1000;
 
-    /** Matched by the Native write stream ceiling, including IPC framing. */
+    /** Leaves space for IPC framing beyond the Native wire limit after Arrow buffer rounding. */
     private static final long BATCH_DECODE_MEMORY_BYTES = 16L * 1024 * 1024;
 
     /** Nanoseconds per millisecond, for elapsed-time conversion. */

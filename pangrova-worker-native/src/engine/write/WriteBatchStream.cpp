@@ -39,7 +39,7 @@ arrow::Result<std::shared_ptr<arrow::Buffer>> encodeWriteBatch(
   // Rebuild only RecordBatch metadata; column buffers retain their actual owners.
   auto record = arrow::RecordBatch::Make(batch.schema(), batch.num_rows(), batch.columns());
   return columnar::encodeBatchStream({std::move(record)}, pool,
-      columnar::BatchStreamOptions{.maximum_bytes = kWriteBatchDecodeBytes});
+      columnar::BatchStreamOptions{.maximum_bytes = kWriteBatchWireBytes});
 }
 
 }  // namespace pangrova::write
