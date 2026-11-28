@@ -201,6 +201,69 @@ description: "Pangrova 查询与写入优化、Java 类型和包更名及单机�
   网络超时和未收到回执的远端退出仍保留补偿义务。
 - 同版本交付提交集中到 [PR #127](https://github.com/pangrova-io/pangrova/pull/127)。
 
+### 2026-11-28 同机交错对照
+
+候选 `fe98b8565` 再次从同一提交构建并暂存全部角色，manifest SHA-256 为
+`8dea97ea5cfdb3547abf57a133366eda1e5a93ace46a3820de309de00f01b315`。固化基线仍是
+`2225d2d53`。基线与候选各自使用合格的 Release Native，保留各自的二进制 SHA 和
+编译缓存。独立启动两个 Worker、一个 Coordinator 和 CLI，使用真实 PostgreSQL 目录与
+LDAP 鉴权、本地 Iceberg 数据和 TLS Flight。两条 SQL 分别为常量 `21 + 21` 和在三次
+独立写入的 `(4),(5),(5)` 文件上执行 `SUM(id)`，两条都必须回读 42。
+
+按基线、候选、候选、基线顺序各独立启动，先每条预热 3 次并确认排空，再每条取 12 次。
+每个版本共 48 条有效样本。所有样本读到 EOF、完整的精确 task 释放凭据、公开
+`DRAINED` 与零租户槽位。每条正常查询观测 0 次 journal SELECT、2 次 INSERT
+（受理与派发）、1 次原子 journal 与 execution 退役、0 次额外 catalog 定义 SELECT。
+两边 Iceberg 样本各实际读取文件 1,464 字节，含 3 次 payload 读取和 6 次元数据读取。
+这组负载使用本地数据文件，MinIO 的实测在独立探针和 Shuffle 回归记录。
+
+| 版本和负载 | CLI 完成 P50/P95（ms） | Native Flight 首批 P50/P95（ms） | Native Flight EOF P50/P95（ms） | CLI 退出后排空观测 P50/P95（ms） |
+|---|---:|---:|---:|---:|
+| 基线常量 | 1352.276/1508.436 | 0.085/0.133 | 0.133/0.218 | 47.554/57.988 |
+| 候选常量 | 1350.067/1429.537 | 0.086/0.110 | 0.140/0.158 | 48.443/58.339 |
+| 基线 Iceberg | 1353.158/1407.432 | 0.086/0.191 | 0.137/0.296 | 47.376/56.365 |
+| 候选 Iceberg | 1361.472/1452.907 | 0.082/0.160 | 0.132/0.293 | 45.588/56.155 |
+
+CLI 完成包含每次新的客户端 JVM。Flight 首批和 EOF 从绑定 stream 开始测量，
+排空列从 CLI 退出后观测，覆盖公开状态和租户槽位的读取。按 CLI 和排空合计时长计算，
+串行吞吐两边均为 0.708 条/秒。按同一采样边界汇总，基线 Coordinator 每轮耗 CPU
+2.36–2.43 秒，峰值 RSS 428.28–429.72 MiB。候选为 2.68–2.81 秒和
+420.98–491.92 MiB。基线单 Worker CPU 0.58–0.67 秒，峰值 RSS 236.67–341.44 MiB，
+候选为 0.56–0.86 秒和 286.20–316.02 MiB。常量 CLI 尾延迟下降，Iceberg CLI
+尾延迟和 Coordinator CPU 上升。这两条 SQL 的对照用于定位差异，宽结果、并发写、
+慢消费者和远端 Shuffle 的性能门槛继续用各自的负载。
+
+`delivery-comparison-latency.log` 指向四份 CSV、进程资源采样和运行日志，
+`delivery-comparison-summary.txt` 汇总同一批样本。命令入口为
+`pangrova-testing/pangrova-testing-benchmark/scripts/sql_process_comparison.py`，
+每轮参数为 `--warmup 3 --iterations 12`。
+
+另以每条 SQL 预热 1 次、计量 3 次运行独立 JFR 对照。两轮各在 Coordinator 和两个
+Worker 进程启动 `jcmd <pid> JFR.start settings=profile disk=true dumponexit=true`。
+六份 JFR 均已落盘。Coordinator 的 Java 执行采样从 107 到 90，SocketRead 事件两边
+均为 44。候选出现 1 次 Java monitor 事件。Native 方法样本主要是网络等待，Java 栈
+出现函数目录与 Substrait 编码以及 JNI task 状态读取。录制覆盖启动和短查询，
+目前未把热路径 CPU 差异归因到某一编码或锁。见 `delivery-comparison-jfr.log`、
+`delivery-jfr-summary.log` 和 JFR 原始文件。
+
+候选长稳以每条预热 3 次后各运行 150 次，角色进程持续约 487 秒采样。300 条结果
+全部正确并实际排空，常量每条 1 个释放 task，Iceberg 每条 4 个。每条均有 1 次原子
+退役、0 条普通 journal SELECT 和 0 个剩余租户槽位。CLI 完成 P50/P95 分别为
+1340.763/1408.284 和 1345.896/1415.802 毫秒，排空观测为 49.529/56.076 和
+50.534/57.282 毫秒，串行吞吐 0.713 条/秒。
+Coordinator、Worker 1、Worker 2 峰值 RSS 依次为 471.75、314.94、339.33 MiB，
+计量区间 CPU 依次为 24.30、7.89、6.88 秒。首尾可见的打开描述符计数分别为
+494/494、404/405 和 402/360。见 `delivery-comparison-soak.log` 和
+`delivery-soak-summary.txt`。
+
+本机 `dev-asan` 配置停在 Velox 与 Abseil 包身份校验。现存的 Velox Release archive
+选用普通 Abseil，ASan 前缀用于另一批依赖。见 `native-asan-qualification.log`。
+原生完整 ASan/LSan 验收继续依赖同源且同样插桩的 Velox 包；此前定向生成值
+sanitizer 结果仍只覆盖该目标。
+
+当前可见的 Pangrova GitHub 组织仓库只包含本项目。仓内插件随 reactor 构建，
+同版本部署时需要用各外部插件的源码重新构建。
+
 Java 定向测试使用下面的命令结构，日志保留各批传入的选择器和 Maven reactor。
 Paimon、Shuffle 与 journal 的复现命令如下。
 
@@ -226,7 +289,7 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
 | A6 · WP3.3 分片工作量与 Worker 放置 | 窗口合并持久认领，已纳入冻结 split、交换字节和精确在途计数。已区分本地预留与进入派发的 attempt | 补多 Coordinator 样本传播和并发放置验证。核对 Worker incarnation、样本新鲜度、ACK、派发前回滚、在途与心跳重叠以及实际释放。按格式、冷热、删除文件和并发校准打包/放置，测分配等待和最长任务。共享样本不可扩大查询授权 |
 | A7 · WP3.4 物理读取覆盖 | Parquet/Iceberg 支持基于合法范围读取并共享对象长度，Lance/Paimon 已有各自的整文件或范围约束 | 验证受保护产物贯穿授权与读取的整对象身份、本地对象存储的 GET/HEAD 次数，以及删除文件较大时的成本与位置正确性。范围不得重叠或缺失，需核对整文件对照、删除语义、投影、压缩和对象版本不匹配。见 A8 |
 | A8 · WP3.1 物理 I/O 和权限 | 独立 Native 与真实 MinIO 已验证固定 Iceberg 对象长度消除 1 次请求，相同凭证读取字节一致，错误凭证拒绝并正常退出 | 按标准 SQL 路径及其他 SDK 实测逻辑请求、实际请求/重试、返回字节、缓存与异常。验证目录变更、撤权及缓存隔离。HTTP header/传输帧如未实测标为不可用 |
-| A9 · WP4 跨 Stage 动态过滤 | Iceberg/Paimon 同宽 TINYINT、SMALLINT、INTEGER、BIGINT 及多独立组合已实现，摘要有界。A9 已有定向 Java 和 Native 交换回归 | 以独立双 Worker 同源部署包验证晚到过滤、被接纳 attempt、Native 确认、split/row group/读取字节、结果与实际释放。覆盖共享 Stage、其他键、连接器及并行组合。按负载校准等待成本和晚到对已发 I/O 的影响，保持缺证、NULL、版本不匹配时的结果正确 |
+| A9 · WP4 跨 Stage 动态过滤 | Iceberg/Paimon 同宽 TINYINT、SMALLINT、INTEGER、BIGINT 及多独立组合已实现，摘要有界。独立双 Worker 已确认晚到过滤的精确 attempt、Native ACK、输出行和实际释放 | 覆盖共享 Stage、其他键、连接器及并行组合。按 split、row group 和字节校准等待成本和晚到对已发 I/O 的影响，保持缺证、NULL、版本不匹配时的结果正确 |
 | A10 · WP5 AQE 与持久读取布局 | 单输入和对齐双输入已有真实 SQL 合并证据，持久单/双侧拆分、接管与最终发布有 PostgreSQL 回归 | 复跑同源部署的 Shuffle → JNI → Flight 混合范围和偏斜用例。验证更复杂输入、Join 类型、NULL、重复键、投机获胜、原有 epoch、重试、durable replay、读取覆盖、最终 producer cohort 和复制上界。用混合负载校准阈值与尾 task。见 B5 |
 | A11 · WP6 Shuffle 撤权、producer 停止与回收 | 已有读写 lease/window、终态封口、实际晚到对象清扫。单次 PUT 确切拒绝时结清本次预留 | 补远端响应未知且对象未出现时的止写证明，覆盖丢 ACK、迟到 PUT、清扫跨页、旧 owner、替换实例和并发 reader。撤销后阻止新的读取/发帧，在途 I/O 与实际退出有证据才删除或交还。本机多实例复跑 SQL 计数、热点并发与故障回归。见 B7 |
 | A12 · WP8 写入日志与 CDC 回执 | 二进制 journal、精确回执、CDC 领导任期和 PostgreSQL 变更订阅已接入，本地写入 journal 有定向验证 | 验证各来源重放窗口、回执回收、提交 ACK 丢失、CDC 断线重连与跨 Coordinator 暂停/恢复。复跑空闲数据库计数，覆盖并发/故障与锁等待。只有目录提交可见且精确发布证明成立才确认成功或前进 offset。见 B8 |
@@ -237,8 +300,8 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
 | ID | 现有本地证据 | 仍需交付 |
 |---|---|---|
 | B1 | 48 项 PostgreSQL journal 回归 | 双 Coordinator 并发、未知提交、旧实例与 Worker 故障组合，证明恢复与退役的原子性 |
-| B2 | 4 项 HTTP/PostgreSQL 回归，正常状态及等待零次 journal 借用，显式历史单次 | 跨进程等待、认证转发、断连/重连、停机和取消压力，验证尾延迟、准确终态与实际排空 |
-| B3 | 已覆盖阻塞提交时的容量占用与恢复 | 同机多进程固定到达率测试，叠加阻塞目录、慢对象存储、JNI/大请求和终态报告压力。报告排队、拒绝、超时和实际归还 |
+| B2 | 已测独立进程签名转发、认证重连与 Flight 取消，普通查询和诊断路径零 journal SELECT，显式历史查找一次 | 把停机、取消和重连放入同一压力用例，核对尾延迟、准确终态与实际排空 |
+| B3 | 双 Coordinator 固定到达率 122 次排空，85 次配额拒绝，阻塞提交与 fenced commit 期间独立查询可推进 | 在固定到达率中叠加阻塞目录、慢对象存储、JNI 和大请求，核对故障超时和实际归还 |
 | B4 | 6 项 Planner 回归，已有局部归约实现和历史双 Worker 对照 | 在同源真实 SQL 量化 identity projection、局部聚合的 CPU、首批/完成时延、实际交换量和跨 Worker 影响 |
 | B5 | 43 项 PostgreSQL 持久交换回归，已有单/双输入合并对照 | 结合 A10 验证更多输入、 Join/NULL/重复/重试/不同代次、倾斜、混合负载、阈值与尾时延 |
 | B6 | 66 项 Java Profile 与 Native 回报合同回归，已有本地中途断连证据 | 在最新部署产物跑实际 Flight、慢读/断连、失败 EOF 和同机长稳。验证独立客户端阶段、各层内存上界与全资源实际释放。对涉及 Native 所有权或并发的改动，使用当前主机和工具链支持的 sanitizer 跑受影响路径 |
