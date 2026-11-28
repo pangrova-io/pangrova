@@ -81,7 +81,8 @@ public final class QueryStatusWaits {
         };
         try {
             response.register(
-                    (CompletionCallback) error -> detach.test(error == null ? QueryWaitOutcome.CLOSED : QueryWaitOutcome.FAILED),
+                    (CompletionCallback) error ->
+                            detach.test(error == null ? QueryWaitOutcome.CLOSED : QueryWaitOutcome.FAILED),
                     (ConnectionCallback) disconnected -> detach.test(QueryWaitOutcome.DISCONNECTED));
             response.setTimeoutHandler(expired -> {
                 if (detach.test(QueryWaitOutcome.TIMEOUT)) resume(expired, render, query.status());
@@ -122,7 +123,8 @@ public final class QueryStatusWaits {
         response.resume(rendered);
     }
 
-    private void finish(Observer observer, String tenant, QueryWaitTarget target, QueryWaitOutcome outcome, long started) {
+    private void finish(Observer observer, String tenant, QueryWaitTarget target,
+            QueryWaitOutcome outcome, long started) {
         release(observer, tenant);
         if (metrics != null) {
             metrics.active().add(-1);

@@ -143,7 +143,8 @@ public final class QueryResource {
                     ? queryNotFound(queryId) : historicalStatus(queryId, principal));
             return;
         }
-        if (owner == null && relay(queryId, principal, QueryPeerOperation.STATE, observation, requestContext, response)) {
+        if (owner == null
+                && relay(queryId, principal, QueryPeerOperation.STATE, observation, requestContext, response)) {
             return;
         }
         observe(queryId, principal, observation, owner, response);
@@ -253,7 +254,9 @@ public final class QueryResource {
             @Context ContainerRequestContext requestContext, @Suspended AsyncResponse response) {
         String principal = AuthenticationFilter.queryPrincipal(requestContext);
         var owner = queryManager.getStateMachine(queryId);
-        if (owner == null && relay(queryId, principal, QueryPeerOperation.CANCEL, null, requestContext, response)) return;
+        if (owner == null && relay(queryId, principal, QueryPeerOperation.CANCEL, null, requestContext, response)) {
+            return;
+        }
         response.resume(cancelLocal(queryId, principal, owner));
     }
 
