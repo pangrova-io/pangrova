@@ -52,7 +52,7 @@ description: "Pangrova 查询与写入优化、Java 类型和包更名及单机�
 | A11/B7 | `PostgresShuffleWindowPublication` 发布 producer window，`DurableShuffleIntegrationTest` 与 `PhysicalTwoWorkerShuffleE2ETest` 覆盖持久状态和数据面。未出现对象的止写证明仍开放。 |
 | A12/B8 | 生产入口 `JournaledCdcRuntime` 由写入 journal 查询 checkpoint，`CdcWriteCommitCoordinator` 处理 fenced 发布。`IndependentCdcProcessesE2ETest` 和 `IndependentRelationalWriteRecoveryE2ETest` 提供重放、接管与回读入口。 |
 | A13 | `ObservedWriteStagingRecovery` 和 `JdbcObservedWriteStaging` 驱动观测文件回收。现有回收作用域覆盖已报告的本地 Paimon SDK 文件。 |
-| B4/B6 | 复用 `RemoteShuffleSqlCoalescingE2ETest` 的真实 SQL 入口与独立进程基准。以 `NativeCapabilityHandshakeE2ETest` 和物理排空夹具核对同源部署及所有权。 |
+| B6 | 以 `NativeCapabilityHandshakeE2ETest` 和物理排空夹具核对同源部署及所有权。 |
 
 ### 2026-11-28 分批回归
 
@@ -390,6 +390,24 @@ TLS Flight。两段各发出 40 次请求，间隔 125 毫秒，并发上限 4�
 独立 JDBC 取消和 CLI 超时也通过。见 `final-delivery-backpressure.log`、
 `final-delivery-cancel.log`。
 
+### 2026-11-29 双 Worker 物理计划对照
+
+`189ca3eb5` 用同源 JNI 和不同 Worker 进程复跑 `PhysicalTwoWorkerShuffleE2ETest`，
+21 项全部通过。固定 800 行的排序查询在直读列与仅改列名时回读完全一致；
+两边均有两个 Worker 扫描且 Native Project 数量和 CPU 为 0。Native 算子 CPU 合计为
+2.571 与 2.927 毫秒，Flight 首批为 0.160 与 4.437 毫秒，客户端全消费为
+75.432 与 135.779 毫秒。
+
+同一 192 行快照的分组 SQL 独立取得 NDV 后，局部聚合使 Shuffle 从 192 行、6,816 字节
+缩至 16 行、3,744 字节，四组结果完全一致。Native 算子 CPU 合计从 3.400 到 5.730
+毫秒，Flight 首批从 0.183 到 0.137 毫秒，客户端全消费从 145.790 到 147.982
+毫秒。首批从 Native reader 打开计算，两条对照为实际单次采样。
+
+Iceberg 动态过滤在控制查询先行时曾把两份选中文件读入缓存，过滤查询实际读取 0 字节，
+触发冷读断言。调换顺序后仍保留正读量断言，首次过滤实际读取 1,398 字节和 2 个 split，
+控制查询为 29,913 字节和 40 个 split，结果逐行一致。见
+`final-delivery-physical-two-worker-r2.log`、`final-delivery-physical-two-worker-r3.log`。
+
 ### 2026-11-29 Paimon 枚举验收
 
 `2d0521a79` 的同源角色包通过 1,180 个文件的 SHA-256 校验，清单 SHA-256 为
@@ -457,7 +475,6 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
 | ID | 现有本地证据 | 仍需交付 |
 |---|---|---|
 | B3 | 双 Coordinator 固定到达率 122 次排空，85 次配额拒绝，阻塞提交与 fenced commit 期间独立查询可推进 | 在固定到达率中叠加阻塞目录、慢对象存储、JNI 和大请求，核对故障超时和实际归还 |
-| B4 | 6 项 Planner 和最新双 Worker 20 项通过。DECIMAL 800 行局部归约为 16 行状态，交换 payload 9,816 字节 | 用对照负载量化 identity projection 和局部聚合的 CPU、首批/完成时延与跨 Worker 影响 |
 | B5 | 43 项 PostgreSQL 持久交换回归。同源角色的 4 项远端 Shuffle SQL 复跑通过，覆盖单/双输入合并、Full Join 的 NULL 与重复值 | 结合 A10 验证更多输入和 Join 类型、跨代次重试、倾斜及混合负载的阈值与尾时延 |
 | B6 | 66 项 Java Profile 与 Native 回报合同回归，同源 JNI 上慢读、结果取消和首批后断连 3 项通过。已完成 300 次同机长稳和独立客户端阶段测量 | 在最终部署包复核慢读与故障 EOF 路径。对涉及 Native 所有权或并发的改动，使用当前主机和工具链支持的 sanitizer 跑受影响路径 |
 | B7 | 40 项本地 PostgreSQL/MinIO 回归 | 本机多实例复跑热点并发、慢消费者、并发读写、租约切换、物理清理和每流/每窗口 SQL。覆盖已关闭窗口及保护时间内在途 I/O |
@@ -467,7 +484,7 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
 
 - **A4/A6 控制面与目录。** 复查跨表初始读准入、目录指针和大小写回退。分别计量授权、命名空间/表枚举、统计 SQL 和 manifest I/O。覆盖别名、CTE、视图、歧义、其他连接器具名快照、移动引用、到期、同名表重建、撤权与目录变化。两个独立 Coordinator 对照物化对象发布、暂停、删除、名字复用、重连和缓存淘汰，核对租户、发布代次与快照 pin。短查询采样 singleton 退化、冷启动、早期 ACK 和 Native 创建，依据实际路径评估安全的阶段合并。测潜在的锁内 future 回调、全局任务身份锁、并发大计划/票据扇出和 JNI 编解码。仅在 JFR 或流量证据表明跨查询阻塞、重复传输或持锁成本显著后，才调整锁、回调或票据布局。
 - **A6–A9 扫描。** 验证 split 枚举、索引过滤的位置、文件打开、字节布局、实际解码和读取放大。按固定快照、约束、schema、授权和读版本对照 row group/page、冷热、宽窄、随机和删除文件。只有并发重复发现相同 manifest 成本明确时，才评估按身份共享加载，保持请求各自的 pin 和取消语义。缓存亲和依据实际命中与驻留，预取受字节预算限制。
-- **A10/B4 统计、Join 与聚合。** 给 EXPLAIN 和执行 Profile 对照每算子的实际行/字节、估计误差、统计来源、物理分布及 singleton 原因。核对高频值、NDV、相关性和选择性导致的真实误判，再扩展统计或 Join 选择。广播计入每 Worker 内存与复制成本。验证分组 DECIMAL、混合可分解函数、DISTINCT 和 GROUPING SETS，区分语义证明、成本门槛与实测收益。Storage Partition Join 只有在两侧分区 spec、变换、键类型、哈希和 NULL 语义有兼容证据时才评估。
+- **A10 统计、Join 与聚合。** 给 EXPLAIN 和执行 Profile 对照每算子的实际行/字节、估计误差、统计来源、物理分布及 singleton 原因。核对高频值、NDV、相关性和选择性导致的真实误判，再扩展统计或 Join 选择。广播计入每 Worker 内存与复制成本。验证分组 DECIMAL、混合可分解函数、DISTINCT 和 GROUPING SETS，区分语义证明、成本门槛与实测收益。Storage Partition Join 只有在两侧分区 spec、变换、键类型、哈希和 NULL 语义有兼容证据时才评估。
 - **A11/B6/B7 数据面。** 区分建流、首包、队列、每次 push、实际关闭与跨流饥饿。若慢 reader 持有线程成为主因，评估有界预留、分帧或就绪回调。若对象次数或锁等待主导，才以相同总字节对照有界 segment。若出口带宽饱和、消费持有资源主导或单出口是显著瓶颈，再评估并行 endpoint、范围有序合并或 spooling。验证 ORDER BY/LIMIT、重复/遗漏、EOF、取消、撤权、内存/苏醒和存储回收。现有代码先分别归因对象 I/O、解码、Velox CPU、缓存、reclaim 和 spill。
 - **A12/A13/B8 写入和混合负载。** 测 COPY 固定版本暂存、COW 命中与幸存行、同表热点、实际文件尺寸/数、写放大、catalog/commit/journal 锁等待、CDC source lag/offset 确认。单列后台 compaction、索引、检索和物化刷新对前台 P95 的影响，检索需保留 recall/Top-K 正确性。
 - **A4/B3–B8 单机计量。** 用固定本机资源、同一数据快照和相同 SQL 对照基线与候选。可用 SF1 或现有固定规模夹具，覆盖点查、扫描、Join、聚合、排序、宽结果、写入和故障。记录客户端完整消费、P50/P95、吞吐、拒绝/超时、CPU、读写量、峰值内存和从 EOF 到物理退出。阶段百分位分开量测，样本足够时报告 P99。
