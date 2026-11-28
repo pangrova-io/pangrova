@@ -705,7 +705,7 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
   `native-qualified-r4-full.xml` 和 `final-delivery-r4-runtime-verification.log`。
 - 同一角色包的 `BackpressureE2ETest` 和 `IndependentShuffleServicePressureE2ETest` 共
   4 项通过。8,192 行宽结果实测 75,497,472 字节，首批、EOF、排空分别为 178、517、
-  529 ms。真实客户端中断在失败终态后 42 ms 内排空。双进程 Shuffle Service 两个端点
+  529 ms。真实客户端中断后 42 ms 观测到失败终态和实际排空。双进程 Shuffle Service 两个端点
   继续服务，21 条查询全部排空并释放 MinIO 对象和租户槽位。
   见 `final-delivery-backpressure-r5.log`。
 - 用最终角色包复跑相同 SQL 的四段交错窗口。96 条结果、EOF 和排空均正确，
@@ -715,6 +715,19 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
   1,980/2,396 ms 到 2,139/3,330 ms。求和排空观测 P95 从 132 ms 到 173 ms，
   常量从 103 ms 到 89 ms。此处记录当前运行下的差异。独立基线窗口列于上方。
   见 `delivery-comparison-qualified-r4-summary.txt`，含首批、EOF、CPU 和内存原始汇总。
+- 同一角色包复跑宽批写入用例，核对 2,048 行、精确 fenced receipt、回读及排空，
+  1 项通过，56.707 s。见 `final-delivery-wide-write-qualified-r4.log`。
+- 同机加载 GitHub Actions 产出的 Linux amd64 生产镜像。镜像源码
+  `3674f983c2accd41f6e35eb2e4d93c175cea10bf` 与 PR 头 `be00d3e55` 的 Git 树一致，
+  镜像 ID 为 `sha256:e0e1c599a58b39c7dbee21409fd124d89c80f1e2ae16292b5a81ce7d6f4f7563`。
+  `CoordinatorRestartChaosTest` 通过，403.987 s，覆盖真实网络断开、Worker 替换、
+  恢复与 TLS Flight。见 `delivery-production-image-chaos-r8.log`。
+  [Linux 镜像构建](https://github.com/pangrova-io/pangrova/actions/runs/46184789023)
+- 本机插桩首次运行 4,392 项，4,391 项通过。路径别名导致 Abseil 包合同测试失败，
+  `29ad2992a` 对实际文件路径作归一化后，Release 和 ASan 中均复跑通过。
+  严格日志扫描另发现依赖包中 Folly 和 libc++ 的整数诊断，继续通过仓库的
+  `build-darwin-asan-folly.py` 资格化依赖后复跑。见 `delivery-native-asan-qualified-sources.log`、
+  原始 `ctest.log` 和 `delivery-native-asan-abseil-recheck.log`。
 
 ## A 实现工作包与单项验证 {#remaining-work}
 
