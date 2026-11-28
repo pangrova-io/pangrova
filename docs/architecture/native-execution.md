@@ -385,6 +385,11 @@ publication identity. Each durable replay input binds one original partition.
 
 ## 12. Delete and Merge Semantics
 
+Native reads Iceberg delete files under the task's object read budget, including
+local files. A scan driver can reuse position deletes between adjacent ranges
+of the same pinned data object when the snapshot, sequence, delete descriptors,
+and Worker storage binding match. Every range checks the live read owner.
+
 Iceberg/Paimon row-level semantics depend on the bound connector operation,
 snapshot, file/delete metadata and Native reader. No generic delete/merge
 pseudocode in this document overrides those connector implementations.

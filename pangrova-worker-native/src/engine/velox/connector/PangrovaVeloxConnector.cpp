@@ -422,17 +422,7 @@ void PangrovaVeloxDataSource::prepareSplitState(
         "Materialized retrieval scores require an enabled score contract");
   }
 
-  // Build Iceberg delete filter if applicable.
-  // Clear any filters from a previous split first.
-  delete_filters_.clear();
-  if (config.iceberg.has_value()) {
-    std::optional<MetadataReadContext> deleteReads;
-    if (config.file_system_config && !config.iceberg->delete_files.empty()) {
-      deleteReads.emplace(read_budget_, cancellation_token_, config.file_system_config);
-    }
-    delete_filters_ = delete_filter::RowDeleteFilterFactory::create(
-        config.iceberg.value(), config.file_path, deleteReads ? &*deleteReads : nullptr);
-  }
+  prepareSplitDeletes(config);
   // Paimon changelog mode: when changelog_mode=true, the split's
   // Parquet file contains a _row_kind column (TINYINT: 0=+I, 1=-U,
   // 2=+U, 3=-D). The Velox reader reads _row_kind as a regular column
@@ -463,6 +453,36 @@ void PangrovaVeloxDataSource::prepareSplitState(
     delete_filters_.push_back(std::make_unique<delete_filter::PaimonSnapshotDeletionFilter>(
         *config.deletion_vector, config.storage_binding));
   }
+}
+
+void PangrovaVeloxDataSource::prepareSplitDeletes(const split::SplitConfig& config) {
+  std::optional<IcebergDeleteIdentity> identity;
+  if (config.iceberg && !config.iceberg->delete_files.empty() && read_budget_
+      && !config.source_snapshot.empty() && !config.data_object_id.empty()
+      && !config.deletion_vector && std::ranges::all_of(config.iceberg->delete_files,
+          [](const auto& deletion) { return deletion.delete_type == "position"; })) {
+    const auto& iceberg = *config.iceberg;
+    identity.emplace(IcebergDeleteIdentity{
+        config.table_name, config.source_snapshot, config.data_object_id, config.file_path,
+        iceberg.snapshot_id, iceberg.data_sequence_number, iceberg.data_file_size_bytes,
+        config.file_system_config, iceberg.delete_files});
+  }
+  if (identity && identity == iceberg_delete_identity_) {
+    // Check the same task's read owner even when no backend call is needed.
+    const auto admitted = read_budget_->begin(0, resource::TaskObjectReadBudget::Operation::METADATA);
+    return;
+  }
+
+  iceberg_delete_identity_.reset();
+  delete_filters_.clear();
+  if (!config.iceberg || config.iceberg->delete_files.empty()) return;
+  std::optional<MetadataReadContext> reads;
+  if (read_budget_ || config.file_system_config) {
+    reads.emplace(read_budget_, cancellation_token_, config.file_system_config);
+  }
+  delete_filters_ = delete_filter::RowDeleteFilterFactory::create(
+      *config.iceberg, config.file_path, reads ? &*reads : nullptr);
+  iceberg_delete_identity_ = std::move(identity);
 }
 
 void PangrovaVeloxDataSource::createReaderPair(
