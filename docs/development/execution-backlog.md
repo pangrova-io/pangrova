@@ -5,7 +5,7 @@ description: "Pangrova 查询与写入优化、Java 类型和包更名及单机�
 
 # Pangrova 执行链路与代码命名实施计划
 
-本清单跟踪 A1–A13 执行链路、B1–B8 同机生产验收和 N4 发布交付中的未关闭事项。
+当前待办为 A11–A13 的存储与重放权威，以及 N4 发布集成。
 工程实施统一归入 [PR #127](https://github.com/pangrova-io/pangrova/pull/127)。
 独立回归、故障注入、性能测量和 Native 构建并行。同一协议、持久化权威或部署包的变更按依赖集成。
 每项达到关闭条件后即移出待办，相关提交、命令和结果通过实施记录和 PR 复核。
@@ -590,6 +590,11 @@ FULL JOIN 后接 LEFT JOIN，逐行验证 NULL、未匹配和重复项共 12 行
   通过 6 和 4 项。前一次联合运行缺少 S3 用例所需密钥，本地套件按仓库配置独立运行。
   见 `delivery-full-regression-r10-file-s3.log` 和 `delivery-full-regression-r11-file-local.log`。
 
+- 联合 Java 续跑的 Kafka CDC、发布目录与关系写入恢复采用独立进程、实际 PostgreSQL
+  和对象存储。三类共 19 项通过，分别为 7、2、10 项；耗时分别为 1,431、215.7、
+  729.3 s。包含复跑时丢失 Worker、可见快照以及 fenced 回执。见
+  `delivery-full-regression-r9-integration.log`。
+
 Java 定向测试使用下面的命令结构，日志保留各批传入的选择器和 Maven reactor。
 Paimon、Shuffle 与 journal 的复现命令如下。
 
@@ -717,6 +722,9 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
   见 `delivery-comparison-qualified-r4-summary.txt`，含首批、EOF、CPU 和内存原始汇总。
 - 同一角色包复跑宽批写入用例，核对 2,048 行、精确 fenced receipt、回读及排空，
   1 项通过，56.707 s。见 `final-delivery-wide-write-qualified-r4.log`。
+- 同一角色包复跑 `PersistentTenantOverloadE2ETest` 的真实 COMMIT 确认丢失与即时
+  Worker 替换，2 项通过，135.130 s。核对签名回执、旧 Flight 路由和物理排空。
+  见 `final-delivery-acceptance-and-replacement-r4.log`。
 - 同机加载 GitHub Actions 产出的 Linux amd64 生产镜像。镜像源码
   `3674f983c2accd41f6e35eb2e4d93c175cea10bf` 与 PR 头 `be00d3e55` 的 Git 树一致，
   镜像 ID 为 `sha256:e0e1c599a58b39c7dbee21409fd124d89c80f1e2ae16292b5a81ce7d6f4f7563`。
@@ -768,8 +776,8 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
 
 ## N4 发布集成与外部插件 {#java-naming}
 
-- 发布回归使用同一版本的 Coordinator、Worker、Native、Shuffle Service 和客户端。完成全 reactor、
-  生产镜像全链路回归和适用的 Native sanitizer。
+- 同源 Coordinator、Worker、Native、Shuffle Service 和客户端的包与 Native sanitizer 已复核，
+  Linux 生产镜像已通过本机重启回归。收齐 Java 全量续跑和当前 PR 的发布门禁。
 - 外部 Java 插件使用新全限定名重编译，与 Coordinator、Worker 同版本部署，并实际验证加载和关键调用。
   待提供外部插件源码及发布产物。本仓独立消费者已通过 ServiceLoader 和真实部署入口。
   [已验收的 61 个类型、22 个包与 11 处保留声明](https://github.com/pangrova-io/pangrova/blob/62eb27a06f4839783a953fcf75c5a70f2fc2e01b/docs/development/execution-backlog.md#java-naming)
