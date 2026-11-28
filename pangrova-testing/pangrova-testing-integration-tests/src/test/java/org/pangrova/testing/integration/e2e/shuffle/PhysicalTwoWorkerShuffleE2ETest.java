@@ -298,7 +298,7 @@ class PhysicalTwoWorkerShuffleE2ETest extends SqlE2ETestBase {
         assertThat(statementCalls(fullOwnerTemplate) - fullOwnerBefore)
                 .as("complete table control records used for current owner checks").isZero();
         assertThat(statementCalls(compactOwnerTemplate) - compactOwnerBefore)
-                .as("snapshot and split fences, including post-enumeration stage binding").isEqualTo(5);
+                .as("two snapshot binding checks and checks before and after split enumeration").isEqualTo(4);
         assertThat(statementCalls(roleTemplate) - rolesBefore)
                 .as("separate effective role reads during protected query planning").isZero();
         assertThat(statementCalls(grantTemplate) - grantsBefore)
