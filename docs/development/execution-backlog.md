@@ -35,11 +35,6 @@ description: "Pangrova 查询与写入优化、Java 类型和包更名及单机�
   `SELECT SUM(id) AS answer FROM <table>`，每种查询 3 次预热、12 次采样，结果均应为
   `42`。此负载与 MinIO、独立 Shuffle、CDC 和更大的容量矩阵分别取证。
 
-### 范围决定
-
-2026-11-28 从 A7 移除 Apache ORC reader 的实现与验收。A7 的 Parquet、Iceberg、Lance
-和 Paimon 仍按下方的格式、范围和对象身份合同验收。
-
 ### 基线源码复核
 
 逐项扫描声明与包路径。61 个旧类型各有一处声明，22 个旧包合计 162 个带包声明的源码文件
@@ -52,7 +47,6 @@ description: "Pangrova 查询与写入优化、Java 类型和包更名及单机�
 | A2/B2 | `QueryTerminalCleanup`、`QueryOwnershipTracker`、Native owner 释放和租约退役。以 `CoordinatorFailoverOrphanE2ETest`、`IndependentClientCancellationE2ETest` 和 `ReadCompletionDatabaseBudgetE2ETest` 复核。 |
 | A3 | `ResultDisposition` 贯通 HTTP、CLI 与 Flight。独立进程夹具覆盖 STREAM 和 NONE，另需核对迟到 Ready、失败 EOF 与取消交错。 |
 | A4/B3 | `PersistentTenantOverloadE2ETest` 已有独立双 Coordinator 固定到达率路径，`AsyncSubmitSaturationE2ETest` 覆盖提交压力。需要同机当前版本的数据与阶段归因。 |
-| A5 | `PaimonAppendRangeScan` 和 `SplitPlanningBudget` 控制增量枚举，`PaimonScopedSplitExecutionTest` 覆盖固定上下文。需补对象存储故障与 I/O 关闭证据。 |
 | A6 | `WorkerHeartbeatBootstrap` 发布全 Worker 在途总量，`WorkerPlacementWork` 对该总量与本 Coordinator 本地计数取最大值。两者的重叠与外部负荷需要分别核对。参考 `SplitPlacementWeightTest` 和 `WorkerHeartbeatIdentityTest`。 |
 | A7/A8 | `NativeS3ReadEvidenceE2ETest` 是对象存储 I/O 与读取身份定向入口。验收聚焦受支持格式、精确对象身份与删除语义。 |
 | A9 | `TaskRuntimeFilterWire` 与 `RuntimeFilterRpcIntegrationTest` 覆盖控制面，`IndependentLateRuntimeFilterE2ETest` 覆盖真实晚到过滤。主线已包含 build-key range 不可变快照修复 `b325de4c4`。 |
@@ -305,6 +299,26 @@ Paimon 最新定向 32 项通过，其中枚举预算 11 项，分布式删除�
   WorkerMembershipAdmission 1 项、COPY 指定版本重启 1 项、本地 governed FILE SQL
   4 项全部通过。见 `delivery-isolated-native-owners.log`。
 
+### 2026-11-29 Paimon 枚举验收
+
+`2d0521a79` 的同源角色包通过 1,180 个文件的 SHA-256 校验，清单 SHA-256 为
+`e8a72241b64f1ca325920b4436945e258f7c33c94af674210f7c33f7b7403816`。
+定向 Maven 通过 11 个本地 SDK 枚举用例。未带文件系统插件的角色包在 MinIO 健康检查通过后仍无法打开
+`s3://`；附加同版本 Apache Paimon `paimon-s3:1.4.1` 到独立探测进程的 classpath 后通过。
+插件从 Maven Central 获取，SHA-256 为 `ed85d571ef375e79618eebf99e093f45b7b89b90e85264981a5b5b85500ce188`。
+[Apache Paimon 文件系统插件](https://paimon.apache.org/docs/1.4/maintenance/filesystems/)
+
+用 `javac --release 17` 编译 `PaimonRemoteManifestProbe.java`，使用 `java -cp` 启动，
+加载同源 Coordinator 的生产 `PaimonScanBudget`、SDK 插件和独立 Testcontainers MinIO。
+`paimon_manifest_proxy.py` 转发实际已签名的 Range GET，并在返回第一个字节后控制响应。
+
+- 在写入快照 7 后读取已固定的快照 6，六个文件回读为 `[0, 1, 2, 3, 4, 5]`。
+  阶段编码预算扣除 29,650 字节。超出 manifest 元素上限时拒绝整个计划。
+- 取消与期限用例各观测到两个实际并发 manifest GET。两种情况下均保留正在读的物理资源，
+  释放实际响应后各归还一次 permit，并分别返回取消与超时错误。
+- 截断用例观测到两个对象共 38 次真实 HTTP 206 尝试，到阶段期限后失败，无部分计划，permit
+  归还一次。见 `delivery-paimon-remote-manifests-r3.log` 和 `http.ndjson`。
+
 ### 2026-11-29 仓库发布门禁
 
 - Java 命名迁移已关闭。Common、JDBC、策略、解析、计划、协议、连接器和运行角色的分批验收及完整
@@ -340,7 +354,6 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
 | A2 · WP1.2 查询所有权与物理排空 | 已有签名回执定向转发、精确派发和退出凭证、租约与槽位同事务退还、本地 Flight 排空与持久接管 | 验证同机独立进程退出、旧实例迟到报告、租约过期、同名实例替换、接管与客户端重连。分别证明 Native 任务与结果、Shuffle、快照 pin 和槽位退役，并检查对外 DRAINED 的发布时间。覆盖已发布写入的成功保留和无运行所有者的回收。见 B1/B2/B6/B7 |
 | A3 · WP1.3 结果状态 | `PENDING`、`STREAM`、`NONE` 已贯通客户端与服务端，本地双 Worker 和独立 CLI 已有覆盖 | 在独立进程上验证空结果、无结果集、延迟 Ready、结果读完后写提交失败、取消恢复。不允许端点 Ready 与逻辑终态互相替代。见 B2/B6/B8 |
 | A4 · WP2 关键路径归因与容量 | 已有准备排队/执行、Worker 回报、胜出超时和全局物理排空等观测，本地真实 PostgreSQL 已验证排空计数不重复 | 跑同机固定到达率矩阵，覆盖短长查询、租户过载、目录阻塞、终态报告压力和 durable commit。关联真实提交、规划、ACK、JNI 创建、首末批、终态和排空，分离连接池、锁和实际执行时间。按 B3 证明饱和时独立查询与取消仍能推进 |
-| A5 · WP3.2 Paimon 枚举 | 普通读取、内部增量和直接追加共用阶段上限，已加入跨窗口删除合并与受阻读取用例 | 在最新候选统一复跑并加入对象存储流中断、超时、取消和 manifest 压力。核对固定快照、完整结果、I/O 实际关闭和元素/字节/并发额度，校准阶段预算 |
 | A6 · WP3.3 分片工作量与 Worker 放置 | 窗口合并持久认领，已纳入冻结 split、交换字节和精确在途计数。已区分本地预留与进入派发的 attempt | 补多 Coordinator 样本传播和并发放置验证。核对 Worker incarnation、样本新鲜度、ACK、派发前回滚、在途与心跳重叠以及实际释放。按格式、冷热、删除文件和并发校准打包/放置，测分配等待和最长任务。共享样本不可扩大查询授权 |
 | A7 · WP3.4 物理读取覆盖 | Parquet/Iceberg 支持基于合法范围读取并共享对象长度，Lance/Paimon 已有各自的整文件或范围约束 | 验证受保护产物贯穿授权与读取的整对象身份、本地对象存储的 GET/HEAD 次数，以及删除文件较大时的成本与位置正确性。范围不得重叠或缺失，需核对整文件对照、删除语义、投影、压缩和对象版本不匹配。见 A8 |
 | A8 · WP3.1 物理 I/O 和权限 | 独立 Native 与真实 MinIO 已验证固定 Iceberg 对象长度消除 1 次请求，相同凭证读取字节一致，错误凭证拒绝并正常退出 | 按标准 SQL 路径及其他 SDK 实测逻辑请求、实际请求/重试、返回字节、缓存与异常。验证目录变更、撤权及缓存隔离。HTTP header/传输帧如未实测标为不可用 |
@@ -366,7 +379,7 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
 ## 仍需跑通的专项与设计门槛 {#focused-probes}
 
 - **A1/A4/A6 控制面与目录。** 复查跨表初始读准入、目录指针和大小写回退。分别计量授权、命名空间/表枚举、统计 SQL 和 manifest I/O。覆盖别名、CTE、视图、歧义、其他连接器具名快照、移动引用、到期、同名表重建、撤权与目录变化。两个独立 Coordinator 对照物化对象发布、暂停、删除、名字复用、重连和缓存淘汰，核对租户、发布代次与快照 pin。短查询采样 singleton 退化、冷启动、早期 ACK 和 Native 创建，依据实际路径评估安全的阶段合并。测潜在的锁内 future 回调、全局任务身份锁、并发大计划/票据扇出和 JNI 编解码。仅在 JFR 或流量证据表明跨查询阻塞、重复传输或持锁成本显著后，才调整锁、回调或票据布局。
-- **A5–A9 扫描。** 验证 split 枚举、索引过滤的位置、文件打开、字节布局、实际解码和读取放大。按固定快照、约束、schema、授权和读版本对照 row group/page、冷热、宽窄、随机和删除文件。只有并发重复发现相同 manifest 成本明确时，才评估按身份共享加载，保持请求各自的 pin 和取消语义。缓存亲和依据实际命中与驻留，预取受字节预算限制。
+- **A6–A9 扫描。** 验证 split 枚举、索引过滤的位置、文件打开、字节布局、实际解码和读取放大。按固定快照、约束、schema、授权和读版本对照 row group/page、冷热、宽窄、随机和删除文件。只有并发重复发现相同 manifest 成本明确时，才评估按身份共享加载，保持请求各自的 pin 和取消语义。缓存亲和依据实际命中与驻留，预取受字节预算限制。
 - **A10/B4 统计、Join 与聚合。** 给 EXPLAIN 和执行 Profile 对照每算子的实际行/字节、估计误差、统计来源、物理分布及 singleton 原因。核对高频值、NDV、相关性和选择性导致的真实误判，再扩展统计或 Join 选择。广播计入每 Worker 内存与复制成本。验证分组 DECIMAL、混合可分解函数、DISTINCT 和 GROUPING SETS，区分语义证明、成本门槛与实测收益。Storage Partition Join 只有在两侧分区 spec、变换、键类型、哈希和 NULL 语义有兼容证据时才评估。
 - **A11/B6/B7 数据面。** 区分建流、首包、队列、每次 push、实际关闭与跨流饥饿。若慢 reader 持有线程成为主因，评估有界预留、分帧或就绪回调。若对象次数或锁等待主导，才以相同总字节对照有界 segment。若出口带宽饱和、消费持有资源主导或单出口是显著瓶颈，再评估并行 endpoint、范围有序合并或 spooling。验证 ORDER BY/LIMIT、重复/遗漏、EOF、取消、撤权、内存/苏醒和存储回收。现有代码先分别归因对象 I/O、解码、Velox CPU、缓存、reclaim 和 spill。
 - **A12/A13/B8 写入和混合负载。** 测 COPY 固定版本暂存、COW 命中与幸存行、同表热点、实际文件尺寸/数、写放大、catalog/commit/journal 锁等待、CDC source lag/offset 确认。单列后台 compaction、索引、检索和物化刷新对前台 P95 的影响，检索需保留 recall/Top-K 正确性。
