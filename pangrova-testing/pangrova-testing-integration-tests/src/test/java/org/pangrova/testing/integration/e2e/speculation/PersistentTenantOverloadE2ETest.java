@@ -38,9 +38,11 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -262,11 +264,23 @@ class PersistentTenantOverloadE2ETest extends ContainerTestBase {
                 long journalBefore = primary.metadataStatementCalls(journalSelect);
                 long keyedBefore = primary.metadataStatementCalls(keyedLookup);
                 var successes = new AtomicInteger();
+                var http = HttpClient.newHttpClient();
+                String largeSql = "SELECT 42 /*" + "x".repeat(1024 * 1024) + "*/";
+                String body = JsonMapperFactory.shared().writeValueAsString(Map.of("query", largeSql));
+                var oversized = authorizedSubmission(peer, UUID.randomUUID().toString(), body);
+                var reply = new AtomicReference<CompletableFuture<HttpResponse<String>>>();
+                var sent = new AtomicBoolean();
                 LOG.info("event=blocked_catalog_arrival_window count=24 intervalMs=125 concurrency=4");
                 offer(List.of(second), 24, Duration.ofMillis(125), 4, List.of(WORKLOADS.get(0)),
                         (client, workload, scheduled) -> {
+                            if (sent.compareAndSet(false, true)) {
+                                reply.set(http.sendAsync(oversized, HttpResponse.BodyHandlers.ofString()));
+                            }
                             if (complete(client, workload, scheduled, true)) successes.incrementAndGet();
                         });
+                var largeReply = reply.get().get(TIMEOUT.toSeconds(), TimeUnit.SECONDS);
+                assertThat(largeReply.statusCode()).isEqualTo(413);
+                assertThat(largeReply.body()).contains("PAYLOAD_TOO_LARGE");
                 assertThat(successes.get()).isPositive();
                 int rejected = 24 - successes.get();
                 long journalReads = primary.metadataStatementCalls(journalSelect) - journalBefore;
