@@ -580,6 +580,15 @@ FULL JOIN 后接 LEFT JOIN，逐行验证 NULL、未匹配和重复项共 12 行
   `a3bffe39e` 后定向 29 项全部通过，含真实 PostgreSQL journal、Native 资源释放、
   物化交换窗口和 AQE 装配。见 `delivery-full-regression-r4-resume.log` 和
   `delivery-r5-control-targeted-r2.log`。
+- 最终同源角色包的 Coordinator 模块 `mvn -B -Pnative-runtime,full-regression
+  -pl :pangrova-server-coordinator verify` 全部 687 项通过。`e32c32740` 从实际
+  PostgreSQL DELETE 的事务中观察组合退役 SQL，断言依赖同一 schema 的已提交记录。
+  大注册请求通过 Expect 检查在读取上传前得到 HTTP 413，兼容版本用生产 HTTP 客户端。
+  对应三组静态分析与回归共 28 项通过。见 `delivery-full-regression-r10-server.log`
+  和 `delivery-r11-server-static.log`。
+- 用隔离 JVM 注入临时 FILE 能力密钥，最终包在真实 S3 和本地受治理文件后端分别
+  通过 6 和 4 项。前一次联合运行缺少 S3 用例所需密钥，本地套件按仓库配置独立运行。
+  见 `delivery-full-regression-r10-file-s3.log` 和 `delivery-full-regression-r11-file-local.log`。
 
 Java 定向测试使用下面的命令结构，日志保留各批传入的选择器和 Maven reactor。
 Paimon、Shuffle 与 journal 的复现命令如下。
