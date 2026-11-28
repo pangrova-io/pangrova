@@ -388,18 +388,28 @@ final class IndependentLocalProcesses implements AutoCloseable {
 
     void stopAndRestartFirstWorker(WhileFirstWorkerStopped whileStopped) throws Exception {
         OwnedProcess old = workers.get(workerId(1));
-        long oldPid = old.process().pid();
-        RegisteredWorker previous = acceptedWorkers.get(workerId(1));
         terminateGracefully(old, Duration.ofSeconds(60));
-        workers.remove(workerId(1));
-        acceptedWorkers.remove(workerId(1));
-        query("SELECT 42", ResultProtocol.GRPC_TLS); // second Worker serves a public query alone
+        replaceExitedWorker(workerId(1), () -> {
+            query("SELECT 42", ResultProtocol.GRPC_TLS); // second Worker serves a public query alone
+            whileStopped.run();
+        });
+    }
+
+    void replaceExitedWorker(String id) throws Exception {
+        replaceExitedWorker(id, () -> {});
+    }
+
+    private void replaceExitedWorker(String id, WhileFirstWorkerStopped whileStopped) throws Exception {
+        var old = Objects.requireNonNull(workers.get(id), "owned Worker process");
+        if (old.process().isAlive()) throw new IllegalStateException("Worker is still live: " + id);
+        var previous = Objects.requireNonNull(acceptedWorkers.remove(id), "previous Worker registration");
+        workers.remove(id);
         whileStopped.run();
-        startWorker(workerId(1));
-        if (workers.get(workerId(1)).process().pid() == oldPid) {
+        startWorker(id);
+        if (workers.get(id).process().pid() == old.process().pid()) {
             throw new IllegalStateException("Restart reused the old Worker process");
         }
-        RegisteredWorker replacement = acceptedWorkers.get(workerId(1));
+        RegisteredWorker replacement = acceptedWorkers.get(id);
         if (replacement.receivedNanos() <= previous.receivedNanos()
                 || replacement.coordinatorEpoch() < previous.coordinatorEpoch()) {
             throw new IllegalStateException("Restart did not publish a fresh, fenced registration");

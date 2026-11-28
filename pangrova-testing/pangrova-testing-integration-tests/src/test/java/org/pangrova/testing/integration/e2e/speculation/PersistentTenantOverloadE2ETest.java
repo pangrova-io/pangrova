@@ -5,6 +5,7 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.pangrova.client.http.PangrovaRestClient;
 import org.pangrova.client.http.QueryExecution;
+import org.pangrova.common.client.enums.CancelOutcome;
 import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.common.client.exception.PangrovaClientException;
 import org.pangrova.common.client.exception.PangrovaServerException;
@@ -13,11 +14,13 @@ import org.pangrova.common.client.session.RetryPolicy;
 import org.pangrova.common.concurrency.ExecutorDrain;
 import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.pangrova.common.enums.PangrovaErrorCode;
+import org.pangrova.common.enums.QueryWaitTarget;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.testing.integration.e2e.SharedTestContainers;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.E2ETest;
 import org.pangrova.testing.testkit.PostgresCommitWireFault;
+import org.pangrova.transport.client.exception.TransportException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -30,13 +33,17 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowableOfType;
 import static org.awaitility.Awaitility.await;
 import static org.pangrova.testing.integration.e2e.speculation.ProcessQueryResults.awaitResult;
@@ -159,6 +166,114 @@ class PersistentTenantOverloadE2ETest extends ContainerTestBase {
                 }
             }
         }
+    }
+
+    @Test
+    void fixedArrivalsContinueAcrossCancellationAndLossOfAResultWorker() throws Exception {
+        try (var primary = new IndependentLocalProcesses()) {
+            primary.startCoordinatorAndFirstWorker();
+            seedArrivalTable(primary);
+            try (var peer = primary.startPeer()) {
+                try {
+                    verifyMixedFaultArrivals(primary, peer);
+                } catch (Exception | Error failure) {
+                    failure.addSuppressed(new IllegalStateException(
+                            "Fixed arrival diagnostics retained at " + primary.retainDiagnostics()
+                                    + " and " + peer.retainDiagnostics()));
+                    throw failure;
+                }
+            }
+        }
+    }
+
+    private static void verifyMixedFaultArrivals(IndependentLocalProcesses primary, IndependentLocalProcesses peer)
+            throws Exception {
+        try (var first = primary.coordinatorClientBuilder().retryPolicy(RetryPolicy.NONE).build();
+                var second = peer.coordinatorClientBuilder().retryPolicy(RetryPolicy.NONE).build()) {
+            for (var workload : WORKLOADS) complete(second, workload, System.nanoTime());
+            LOG.info("event=fault_arrival_window phase=control count=40 intervalMs=125 concurrency=4");
+            offer(List.of(second), 40, Duration.ofMillis(125), 4,
+                    (client, workload, scheduled) -> complete(client, workload, scheduled, true));
+            assertThat(primary.activeTenantReservations()).isZero();
+
+            var lostId = new AtomicReference<String>();
+            var cancelledId = new AtomicReference<String>();
+            try (var lostHold = holdNextFinishedReport(primary, lostId);
+                    var cancelHold = holdNextFinishedReport(peer, cancelledId)) {
+                var lost = first.beginQuery("SELECT CAST(83 AS BIGINT)", Map.of());
+                lostId.set(lost.submission().queryId());
+                var cancelled = second.beginQuery("SELECT CAST(84 AS BIGINT)", Map.of());
+                cancelledId.set(cancelled.submission().queryId());
+                long deadline = System.currentTimeMillis() + TIMEOUT.toMillis();
+                var lostEndpoint = awaitResult(lost, deadline);
+                awaitResult(cancelled, deadline);
+                assertThat(primary.activeTenantReservations()).isEqualTo(2);
+                assertThat(primary.status(lostId.get()).state()).isEqualTo("RUNNING");
+                assertThat(peer.status(cancelledId.get()).state()).isEqualTo("RUNNING");
+                runFaultWindow(primary, second, cancelled, cancelHold);
+                assertThatThrownBy(() -> first.openResult(lostEndpoint, deadline).close())
+                        .isInstanceOf(TransportException.class);
+                long detectionDeadline = System.currentTimeMillis() + Duration.ofSeconds(90).toMillis();
+                var failure = lost.awaitStatus(QueryWaitTarget.TERMINAL, detectionDeadline);
+                while (!List.of("FAILED", "FINISHED", "CANCELLED").contains(failure.state())) {
+                    failure = lost.awaitStatus(QueryWaitTarget.TERMINAL, detectionDeadline);
+                }
+                assertThat(failure.state()).isEqualTo("FAILED");
+                assertThat(failure.drained()).isFalse();
+                assertThat(primary.activeTenantReservations()).isOne();
+                lostHold.close();
+                primary.replaceExitedWorker("local-worker-1");
+                long drainDeadline = System.currentTimeMillis() + TIMEOUT.toMillis();
+                assertDrained(lost, "FAILED", drainDeadline);
+                assertDrained(cancelled, "CANCELLED", drainDeadline);
+                assertThat(primary.activeTenantReservations()).isZero();
+                complete(first, WORKLOADS.get(1), System.nanoTime());
+                assertThat(primary.activeTenantReservations()).isZero();
+            }
+        }
+    }
+
+    private static ProcessStatusReportRelay.ReportHold holdNextFinishedReport(IndependentLocalProcesses process,
+            AtomicReference<String> selected) {
+        var previous = new HashSet<String>();
+        process.reports().deliveries().forEach(delivery -> previous.add(delivery.report().queryId()));
+        return process.reports().holdReports(report -> "FINISHED".equals(report.state())
+                && !previous.contains(report.queryId())
+                && (selected.get() == null || selected.get().equals(report.queryId())));
+    }
+
+    private static void runFaultWindow(IndependentLocalProcesses primary, PangrovaRestClient second,
+            QueryExecution cancelled, ProcessStatusReportRelay.ReportHold hold)
+            throws Exception {
+        var firstRejection = new CountDownLatch(1);
+        var injected = ManagedExecutorFactory.newSingleThreadExecutor("tenant-fixed-arrival-fault");
+        var fault = injected.submit(() -> {
+            assertThat(firstRejection.await(TIMEOUT.toSeconds(), TimeUnit.SECONDS)).isTrue();
+            long started = System.nanoTime();
+            primary.crashWorker("local-worker-1");
+            assertThat(cancelled.cancel()).isEqualTo(CancelOutcome.CANCEL_ACCEPTED);
+            hold.close();
+            LOG.info("event=fault_arrival_injection workerExited=true cancellationAccepted=true elapsedUs={}",
+                    micros(System.nanoTime(), started));
+            return null;
+        });
+        try {
+            LOG.info("event=fault_arrival_window phase=fault count=40 intervalMs=125 concurrency=4");
+            offer(List.of(second), 40, Duration.ofMillis(125), 4, (client, workload, scheduled) -> {
+                if (!complete(client, workload, scheduled, true)) firstRejection.countDown();
+            });
+            fault.get(TIMEOUT.toSeconds(), TimeUnit.SECONDS);
+        } finally {
+            ExecutorDrain.shutdownAndAwait(injected, TIMEOUT.toMillis());
+        }
+    }
+
+    private static void assertDrained(QueryExecution query, String expectedState, long deadline) {
+        var status = query.awaitStatus(QueryWaitTarget.DRAINED, deadline);
+        while (!Boolean.TRUE.equals(status.drained())) {
+            status = query.awaitStatus(QueryWaitTarget.DRAINED, deadline);
+        }
+        assertThat(status.state()).isEqualTo(expectedState);
     }
 
     @Test
@@ -479,9 +594,23 @@ class PersistentTenantOverloadE2ETest extends ContainerTestBase {
     }
 
     private static void complete(PangrovaRestClient client, Workload workload, long scheduled) {
+        complete(client, workload, scheduled, false);
+    }
+
+    private static boolean complete(PangrovaRestClient client, Workload workload, long scheduled,
+            boolean allowQuotaRejection) {
         long started = System.nanoTime();
         long deadline = System.currentTimeMillis() + TIMEOUT.toMillis();
-        var query = client.beginQuery(workload.sql(), Map.of());
+        QueryExecution query;
+        try {
+            query = client.beginQuery(workload.sql(), Map.of());
+        } catch (PangrovaClientException failure) {
+            if (!allowQuotaRejection || failure instanceof PangrovaServerException
+                    || !PangrovaErrorCode.TENANT_QUOTA_EXCEEDED.getCode().equals(failure.errorCode())) throw failure;
+            LOG.info("event=tenant_arrival result=quota_rejection workload={} submitUs={} queueUs={}",
+                    workload.name(), micros(System.nanoTime(), scheduled), micros(started, scheduled));
+            return false;
+        }
         long submitted = System.nanoTime();
         var endpoint = awaitResult(query, deadline);
         long ready = System.nanoTime();
@@ -491,6 +620,7 @@ class PersistentTenantOverloadE2ETest extends ContainerTestBase {
                 workload.name(), micros(submitted, scheduled), micros(started, scheduled),
                 micros(ready, scheduled), micros(timing.firstRow(), scheduled),
                 micros(timing.eof(), scheduled), micros(System.nanoTime(), scheduled));
+        return true;
     }
 
     private static long micros(long timestamp, long origin) {
