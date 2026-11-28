@@ -9,7 +9,6 @@ import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec;
 import org.pangrova.common.client.query.QueryStatusResponse;
 import org.pangrova.common.client.enums.ResultProtocol;
-import org.pangrova.common.enums.ResultDisposition;
 import org.pangrova.config.enums.ShuffleMode;
 import org.pangrova.protocol.rest.worker.WorkerRegistrationRequest;
 import org.pangrova.protocol.rest.worker.WorkerControlResponse;
@@ -74,6 +73,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private final HttpClient http = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(2)).build();
     private OwnedProcess coordinator;
+    private int coordinatorDatabaseRelayPort;
     private URI lineageCollector;
     private ProcessRemoteShuffle remoteShuffle;
     private final int coordinatorPort;
@@ -248,6 +248,11 @@ final class IndependentLocalProcesses implements AutoCloseable {
     void configureDurableLineage(URI collector) {
         if (coordinator != null) throw new IllegalStateException("Configure lineage before starting Coordinator");
         lineageCollector = java.util.Objects.requireNonNull(collector, "collector");
+    }
+
+    void routeCoordinatorDatabaseThrough(int relayPort) {
+        if (coordinator != null) throw new IllegalStateException("Configure the database relay before starting");
+        coordinatorDatabaseRelayPort = relayPort;
     }
 
     private void startQueryControlPlane() throws Exception {
@@ -798,8 +803,17 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 speculation, COORDINATOR_HOST,
                 coordinatorIdentity.certificateChain(), coordinatorIdentity.privateKey(),
                 tls.root(), shuffleMode, remoteShuffle == null ? advertisedAddress.getHostAddress() : "localhost",
-                security.hostJdbcUrl(), security.hostLdapUrl(), indexing)
+                coordinatorJdbcUrl(), security.hostLdapUrl(), indexing)
                 + (remoteShuffle == null ? "" : "coordinator.shuffle.endpoints: " + remoteShuffle.endpoint() + "\n");
+    }
+
+    private String coordinatorJdbcUrl() {
+        String direct = security.hostJdbcUrl();
+        if (coordinatorDatabaseRelayPort == 0) return direct;
+        URI upstream = URI.create(direct.substring("jdbc:".length()));
+        String parameters = upstream.getRawQuery() == null ? "" : upstream.getRawQuery() + "&";
+        return "jdbc:postgresql://127.0.0.1:" + coordinatorDatabaseRelayPort + upstream.getRawPath()
+                + "?" + parameters + "sslmode=disable&gssEncMode=disable";
     }
 
     private String workerYaml(String id, Path spill, Path shuffleSpill) throws IOException {

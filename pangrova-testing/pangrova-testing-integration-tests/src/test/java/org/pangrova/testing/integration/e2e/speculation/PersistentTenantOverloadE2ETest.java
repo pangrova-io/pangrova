@@ -14,8 +14,10 @@ import org.pangrova.common.concurrency.ExecutorDrain;
 import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.testing.integration.e2e.SharedTestContainers;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.E2ETest;
+import org.pangrova.testing.testkit.PostgresCommitWireFault;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -176,6 +178,119 @@ class PersistentTenantOverloadE2ETest extends ContainerTestBase {
         }
     }
 
+    @Test
+    void reconcilesTheSameDurableAcceptanceAcrossCoordinatorsAfterLosingTheCommitResponse() throws Exception {
+        var postgres = SharedTestContainers.POSTGRES;
+        try (var wire = new PostgresCommitWireFault(postgres.getHost(), postgres.getMappedPort(5432));
+                var primary = new IndependentLocalProcesses()) {
+            primary.routeCoordinatorDatabaseThrough(wire.port());
+            primary.startCoordinatorAndFirstWorker();
+            try (var peer = primary.startPeer()) {
+                try {
+                    verifyCommitResponseLoss(primary, peer, wire);
+                } catch (Exception | Error failure) {
+                    failure.addSuppressed(new IllegalStateException(
+                            "Commit replay diagnostics retained at " + primary.retainDiagnostics()
+                                    + " and " + peer.retainDiagnostics()));
+                    throw failure;
+                } finally {
+                    wire.allowReconciliation();
+                }
+            }
+        }
+    }
+
+    private static void verifyCommitResponseLoss(IndependentLocalProcesses primary, IndependentLocalProcesses peer,
+            PostgresCommitWireFault wire) throws Exception {
+        String sql = "SELECT CAST(4242 AS BIGINT)";
+        installAcceptanceMarker(primary);
+        var mapper = JsonMapperFactory.shared();
+        String body = mapper.writeValueAsString(Map.of("query", sql));
+        String key = UUID.randomUUID().toString();
+        var http = HttpClient.newHttpClient();
+        wire.armCommitResponseLoss("test targeted query acceptance");
+        var original = http.sendAsync(authorizedSubmission(primary, key, body), HttpResponse.BodyHandlers.ofString());
+        assertThat(wire.awaitActualCommit()).as("PostgreSQL committed and JDBC received no acknowledgement").isTrue();
+        var frozen = durableAcceptance(primary, sql);
+        var replay = http.sendAsync(authorizedSubmission(peer, key, body), HttpResponse.BodyHandlers.ofString());
+        wire.allowReconciliation();
+
+        var originalResponse = original.get(TIMEOUT.toSeconds(), TimeUnit.SECONDS);
+        assertThat(originalResponse.statusCode()).as("%s", originalResponse.body()).isEqualTo(200);
+        var replayResponse = replay.get(TIMEOUT.toSeconds(), TimeUnit.SECONDS);
+        assertThat(replayResponse.statusCode()).as("%s", replayResponse.body()).isEqualTo(200);
+        var receipt = mapper.readValue(replayResponse.body(), SubmitQueryResponse.class);
+        assertThat(receipt).isEqualTo(mapper.readValue(originalResponse.body(), SubmitQueryResponse.class));
+        assertThat(receipt.queryId()).isEqualTo(frozen.queryId());
+        assertThat(receipt.ownerEndpoint().coordinatorId()).isEqualTo(primary.coordinatorId());
+        assertThat(receipt.ownerEndpoint().routeTicket()).isNotBlank();
+        assertThat(primary.activeTenantReservations()).isOne();
+
+        try (var client = peer.coordinatorClientBuilder().retryPolicy(RetryPolicy.NONE).build()) {
+            var query = client.resumeQuery(receipt);
+            long deadline = System.currentTimeMillis() + TIMEOUT.toMillis();
+            consumeAndDrain(client, query, awaitResult(query, deadline), List.of(4242L), deadline);
+            requireReportsFromOwner(primary, query);
+        }
+        assertThat(peer.reports().deliveries()).noneMatch(delivery ->
+                receipt.queryId().equals(delivery.report().queryId()));
+        assertThat(durableAcceptance(primary, sql)).isEqualTo(frozen);
+        assertThat(primary.activeTenantReservations()).isZero();
+    }
+
+    private static void installAcceptanceMarker(IndependentLocalProcesses primary) throws java.sql.SQLException {
+        try (var connection = primary.metadataDataSource().getConnection();
+                var statement = connection.createStatement()) {
+            statement.execute("""
+                    CREATE FUNCTION mark_targeted_acceptance() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                      RAISE NOTICE 'test targeted query acceptance';
+                      RETURN NEW;
+                    END
+                    $$
+                    """);
+            statement.execute("""
+                    CREATE TRIGGER mark_targeted_acceptance AFTER INSERT ON query_state_journal
+                    FOR EACH ROW WHEN (NEW.idempotency_key_digest IS NOT NULL
+                        AND NEW.sql_text = 'SELECT CAST(4242 AS BIGINT)')
+                    EXECUTE FUNCTION mark_targeted_acceptance()
+                    """);
+        }
+    }
+
+    private record DurableAcceptanceRow(long order, UUID eventId, String queryId) {}
+
+    private static DurableAcceptanceRow durableAcceptance(IndependentLocalProcesses process, String sql)
+            throws java.sql.SQLException {
+        try (var connection = process.metadataDataSource().getConnection();
+                var statement = connection.prepareStatement("""
+                        SELECT id, event_id, query_id FROM query_state_journal
+                        WHERE sql_text = ? AND idempotency_key_digest IS NOT NULL
+                        """)) {
+            statement.setString(1, sql);
+            try (var rows = statement.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                var accepted = new DurableAcceptanceRow(rows.getLong(1), rows.getObject(2, UUID.class),
+                        rows.getString(3));
+                assertThat(rows.next()).isFalse();
+                return accepted;
+            }
+        }
+    }
+
+    private static HttpRequest authorizedSubmission(IndependentLocalProcesses process, String key, String body) {
+        String credentials = ProcessSecurityAuthority.USER + ":" + ProcessSecurityAuthority.PASSWORD;
+        String authorization = "Basic " + Base64.getEncoder()
+                .encodeToString(credentials.getBytes(StandardCharsets.UTF_8));
+        return HttpRequest.newBuilder(
+                        URI.create("http://127.0.0.1:" + process.coordinatorPort() + "/v1/query/submit"))
+                .timeout(TIMEOUT)
+                .header("Authorization", authorization)
+                .header("Idempotency-Key", key)
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(body)).build();
+    }
+
     private static void verifyConcurrentReplay(IndependentLocalProcesses primary, IndependentLocalProcesses peer)
             throws Exception {
         var http = HttpClient.newHttpClient();
@@ -183,17 +298,8 @@ class PersistentTenantOverloadE2ETest extends ContainerTestBase {
         var workload = WORKLOADS.get(0);
         String body = mapper.writeValueAsString(Map.of("query", workload.sql()));
         String key = UUID.randomUUID().toString();
-        String credentials = ProcessSecurityAuthority.USER + ":" + ProcessSecurityAuthority.PASSWORD;
-        String authorization = "Basic " + Base64.getEncoder()
-                .encodeToString(credentials.getBytes(StandardCharsets.UTF_8));
         var replies = List.of(primary, peer, peer, primary).stream()
-                .map(process -> HttpRequest.newBuilder(
-                                URI.create("http://127.0.0.1:" + process.coordinatorPort() + "/v1/query/submit"))
-                        .timeout(TIMEOUT)
-                        .header("Authorization", authorization)
-                        .header("Idempotency-Key", key)
-                        .header("Content-Type", "application/json")
-                        .POST(HttpRequest.BodyPublishers.ofString(body)).build())
+                .map(process -> authorizedSubmission(process, key, body))
                 .map(request -> http.sendAsync(request, HttpResponse.BodyHandlers.ofString()))
                 .toList();
 
