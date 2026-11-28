@@ -364,6 +364,32 @@ INSERT。见 `final-delivery-auth-replay.log`、`delivery-production-image-chaos
 写入保留原 fingerprint 和 `PENDING`。Coordinator 重启后确认原写入并读回精确行。
 见 `delivery-independent-failed-write-disposition.log`。
 
+### 2026-11-29 固定到达率故障与 Flight 背压
+
+`f00256a11` 用 `PersistentTenantOverloadE2ETest#fixedArrivalsContinueAcrossCancellationAndLossOfAResultWorker`
+在两个 Coordinator 和两个独立 Worker 上运行，使用同一个 PostgreSQL 租户、Iceberg 数据和
+TLS Flight。两段各发出 40 次请求，间隔 125 毫秒，并发上限 4，依次重复常量、点查、扫描、
+计数和分组。对照 40 次全部正常排空，故障段 38 次排空、2 次明确配额拒绝。故障段杀死一个
+持结果的 Worker，同时取消另一 Coordinator 的活跃查询。旧 Flight 返回连接错误，Worker
+失联后查询为 FAILED 并保留一个槽位。同域替代 Worker 报告精确退役后，失败和取消的查询均
+已物理排空，租户槽位归零。新 SQL 正常完成。
+
+| 窗口 | 首行 P50/P95（ms） | EOF P50/P95（ms） | 排空 P50/P95（ms） |
+|---|---:|---:|---:|
+| 对照 | 90.559/130.584 | 90.907/130.931 | 118.263/161.939 |
+| 故障 | 72.543/112.589 | 73.127/113.559 | 92.708/139.703 |
+
+百分位采用 nearest rank，统计各窗口正常排空的请求。这是同一次故障验收的样本；
+主机同时运行全量 reactor 和插桩构建。用例 1 项通过，耗时 183.249 秒。第一轮在
+失联判定前启动替代 Worker，旧结果查询等待超时，保留在 A2 快速替换路径。第二轮发现
+单次长轮询允许返回 RUNNING，第三轮遍历到真实终态。见 `final-delivery-tenant-mixed-fault-r3.log`。
+
+`BackpressureE2ETest` 在同源 JNI 上通过 3 项，宽结果准确读回 8,192 行和
+75,497,472 字节字段值。首行、EOF、物理排空分别为 130、408、411 毫秒。
+独立 Flight 客户端进程收到首批后被杀死，服务报告 FAILED 并于 35 毫秒排空。
+独立 JDBC 取消和 CLI 超时也通过。见 `final-delivery-backpressure.log`、
+`final-delivery-cancel.log`。
+
 ### 2026-11-29 Paimon 枚举验收
 
 `2d0521a79` 的同源角色包通过 1,180 个文件的 SHA-256 校验，清单 SHA-256 为
@@ -415,7 +441,7 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
 
 | ID | 当前证据 | 剩余工作和关闭条件 |
 |---|---|---|
-| A2 · WP1.2 查询所有权与物理排空 | Linux 生产镜像验证 Worker 失联、进程退出、同名替换、签名回执恢复及实际 Native 任务与槽位释放 | 在同一故障路径核对 Shuffle、快照 pin、无运行所有者的回收与对外 DRAINED 发布时间。覆盖已发布写入的成功保留。见 B2/B6/B7 |
+| A2 · WP1.2 查询所有权与物理排空 | Linux 生产镜像和固定到达率验证 Worker 失联、进程退出、同名替换、签名回执恢复及实际 Native 任务与槽位释放 | 修复同域 Worker 在失联检测前替换时旧 Flight 查询无法终结。在同一故障路径核对 Shuffle、快照 pin、无运行所有者的回收与对外 DRAINED 发布时间。覆盖已发布写入的成功保留。见 B6/B7 |
 | A4 · WP2 关键路径归因与容量 | 已有准备排队/执行、Worker 回报、胜出超时和全局物理排空等观测，本地真实 PostgreSQL 已验证排空计数不重复 | 跑同机固定到达率矩阵，覆盖短长查询、租户过载、目录阻塞、终态报告压力和 durable commit。关联真实提交、规划、ACK、JNI 创建、首末批、终态和排空，分离连接池、锁和实际执行时间。按 B3 证明饱和时独立查询与取消仍能推进 |
 | A6 · WP3.3 分片工作量与 Worker 放置 | 窗口合并持久认领，已纳入冻结 split、交换字节和精确在途计数。已区分本地预留与进入派发的 attempt | 补多 Coordinator 样本传播和并发放置验证。核对 Worker incarnation、样本新鲜度、ACK、派发前回滚、在途与心跳重叠以及实际释放。按格式、冷热、删除文件和并发校准打包/放置，测分配等待和最长任务。共享样本不可扩大查询授权 |
 | A7 · WP3.4 物理读取覆盖 | Parquet/Iceberg 支持基于合法范围读取并共享对象长度，Lance/Paimon 已有各自的整文件或范围约束 | 验证受保护产物贯穿授权与读取的整对象身份、本地对象存储的 GET/HEAD 次数，以及删除文件较大时的成本与位置正确性。范围不得重叠或缺失，需核对整文件对照、删除语义、投影、压缩和对象版本不匹配。见 A8 |
@@ -430,11 +456,10 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
 
 | ID | 现有本地证据 | 仍需交付 |
 |---|---|---|
-| B2 | 独立 Flight 已验取消，生产镜像已验停机、认证重连、精确终态和实际排空。普通查询与诊断零 journal SELECT，显式历史查找一次 | 把故障与取消叠加到同一固定负载，核对尾延迟与混合资源排空 |
 | B3 | 双 Coordinator 固定到达率 122 次排空，85 次配额拒绝，阻塞提交与 fenced commit 期间独立查询可推进 | 在固定到达率中叠加阻塞目录、慢对象存储、JNI 和大请求，核对故障超时和实际归还 |
 | B4 | 6 项 Planner 和最新双 Worker 20 项通过。DECIMAL 800 行局部归约为 16 行状态，交换 payload 9,816 字节 | 用对照负载量化 identity projection 和局部聚合的 CPU、首批/完成时延与跨 Worker 影响 |
 | B5 | 43 项 PostgreSQL 持久交换回归。同源角色的 4 项远端 Shuffle SQL 复跑通过，覆盖单/双输入合并、Full Join 的 NULL 与重复值 | 结合 A10 验证更多输入和 Join 类型、跨代次重试、倾斜及混合负载的阈值与尾时延 |
-| B6 | 66 项 Java Profile 与 Native 回报合同回归，已有本地中途断连证据 | 在最终部署产物补慢读、故障 EOF 与资源释放组合回归。已完成 300 次同机长稳和独立客户端阶段测量。对涉及 Native 所有权或并发的改动，使用当前主机和工具链支持的 sanitizer 跑受影响路径 |
+| B6 | 66 项 Java Profile 与 Native 回报合同回归，同源 JNI 上慢读、结果取消和首批后断连 3 项通过。已完成 300 次同机长稳和独立客户端阶段测量 | 在最终部署包复核慢读与故障 EOF 路径。对涉及 Native 所有权或并发的改动，使用当前主机和工具链支持的 sanitizer 跑受影响路径 |
 | B7 | 40 项本地 PostgreSQL/MinIO 回归 | 本机多实例复跑热点并发、慢消费者、并发读写、租约切换、物理清理和每流/每窗口 SQL。覆盖已关闭窗口及保护时间内在途 I/O |
 | B8 | 23 项 PostgreSQL 写入回归 | Iceberg/Paimon/Lance/COPY/CDC 的同表与异表高并发、未知提交、崩溃与接管、重放及实际资源归还。用本地夹具的期望结果或连接器 SDK 读回核对已提交数据 |
 
