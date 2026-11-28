@@ -41,6 +41,7 @@ import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -216,6 +217,90 @@ class PersistentTenantOverloadE2ETest extends ContainerTestBase {
                         "Replacement diagnostics retained at " + primary.retainDiagnostics()));
                 throw failure;
             }
+        }
+    }
+
+    @Test
+    void fixedArrivalsAndCancellationProceedWhileIcebergCatalogSqlIsBlocked() throws Exception {
+        try (var primary = new IndependentLocalProcesses()) {
+            primary.startCoordinatorAndFirstWorker();
+            seedArrivalTable(primary);
+            try (var peer = primary.startPeer()) {
+                try {
+                    verifyBlockedCatalogWindow(primary, peer);
+                } catch (Exception | Error failure) {
+                    failure.addSuppressed(new IllegalStateException(
+                            "Catalog contention diagnostics retained at " + primary.retainDiagnostics()
+                                    + " and " + peer.retainDiagnostics()));
+                    throw failure;
+                }
+            }
+        }
+    }
+
+    private static void verifyBlockedCatalogWindow(IndependentLocalProcesses primary, IndependentLocalProcesses peer)
+            throws Exception {
+        try (var first = primary.coordinatorClientBuilder().retryPolicy(RetryPolicy.NONE).build();
+                var second = peer.coordinatorClientBuilder().retryPolicy(RetryPolicy.NONE).build();
+                var blocker = primary.metadataDataSource().getConnection();
+                var statement = blocker.createStatement()) {
+            complete(second, WORKLOADS.get(0), System.nanoTime());
+            primary.enableMetadataStatementCounters();
+            blocker.setAutoCommit(false);
+            statement.execute("LOCK TABLE iceberg_tables IN ACCESS EXCLUSIVE MODE");
+            var stalled = first.beginQuery(WORKLOADS.get(1).sql(), Map.of());
+            try {
+                await("Iceberg catalog read waits on a real PostgreSQL relation lock")
+                        .atMost(TIMEOUT).until(() -> waitsForIcebergCatalog(primary));
+                var before = primary.status(stalled.submission().queryId());
+                assertThat(before.resultEndpoint()).isNull();
+                assertThat(before.drained()).isFalse();
+                assertThat(primary.activeTenantReservations()).isOne();
+                String journalSelect = "SELECT%FROM query_state_journal%";
+                String keyedLookup = "SELECT%FROM query_state_journal accepted%"
+                        + "WHERE principal = $1 AND idempotency_key_digest = $2%";
+                long journalBefore = primary.metadataStatementCalls(journalSelect);
+                long keyedBefore = primary.metadataStatementCalls(keyedLookup);
+                var successes = new AtomicInteger();
+                LOG.info("event=blocked_catalog_arrival_window count=24 intervalMs=125 concurrency=4");
+                offer(List.of(second), 24, Duration.ofMillis(125), 4, List.of(WORKLOADS.get(0)),
+                        (client, workload, scheduled) -> {
+                            if (complete(client, workload, scheduled, true)) successes.incrementAndGet();
+                        });
+                assertThat(successes.get()).isPositive();
+                int rejected = 24 - successes.get();
+                long journalReads = primary.metadataStatementCalls(journalSelect) - journalBefore;
+                long keyedReads = primary.metadataStatementCalls(keyedLookup) - keyedBefore;
+                assertThat(keyedReads).isEqualTo(rejected);
+                assertThat(journalReads).isEqualTo(keyedReads);
+                LOG.info("event=blocked_catalog_journal_reads drained={} rejected={} keyedReads={} otherReads={}",
+                        successes.get(), rejected, keyedReads, journalReads - keyedReads);
+                assertThat(waitsForIcebergCatalog(primary)).isTrue();
+                assertThat(stalled.cancel()).isEqualTo(CancelOutcome.CANCEL_ACCEPTED);
+                assertThat(primary.status(stalled.submission().queryId()).state()).isEqualTo("CANCELLED");
+            } finally {
+                blocker.rollback();
+            }
+            long recoveryDeadline = System.currentTimeMillis() + TIMEOUT.toMillis();
+            assertDrained(stalled, "CANCELLED", recoveryDeadline);
+            assertThat(waitsForIcebergCatalog(primary)).isFalse();
+            assertThat(primary.activeTenantReservations()).isZero();
+            complete(first, WORKLOADS.get(1), System.nanoTime());
+        }
+    }
+
+    private static boolean waitsForIcebergCatalog(IndependentLocalProcesses primary) throws java.sql.SQLException {
+        try (var connection = primary.metadataDataSource().getConnection();
+                var statement = connection.createStatement();
+                var rows = statement.executeQuery("""
+                        SELECT EXISTS (
+                          SELECT 1 FROM pg_stat_activity
+                          WHERE datname = current_database() AND wait_event_type = 'Lock'
+                            AND query LIKE '%iceberg_tables%'
+                        )
+                        """)) {
+            if (!rows.next()) throw new AssertionError("PostgreSQL did not return its lock observation");
+            return rows.getBoolean(1);
         }
     }
 
@@ -599,13 +684,18 @@ class PersistentTenantOverloadE2ETest extends ContainerTestBase {
 
     private static void offer(List<PangrovaRestClient> clients, int count, Duration interval, int concurrency,
                               Arrival operation) throws Exception {
+        offer(clients, count, interval, concurrency, WORKLOADS, operation);
+    }
+
+    private static void offer(List<PangrovaRestClient> clients, int count, Duration interval, int concurrency,
+            List<Workload> workloads, Arrival operation) throws Exception {
         var pool = ManagedExecutorFactory.newScheduledThreadPool("tenant-overload-arrivals", concurrency);
         var jobs = new ArrayList<Future<?>>(count);
         long first = System.nanoTime() + interval.toNanos();
         try {
             for (int index = 0; index < count; index++) {
                 long scheduled = first + index * interval.toNanos();
-                var workload = WORKLOADS.get(index % WORKLOADS.size());
+                var workload = workloads.get(index % workloads.size());
                 var client = clients.get(index % clients.size());
                 jobs.add(pool.schedule(() -> operation.run(client, workload, scheduled),
                         Math.max(0, scheduled - System.nanoTime()), TimeUnit.NANOSECONDS));
