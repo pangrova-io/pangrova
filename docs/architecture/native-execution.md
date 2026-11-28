@@ -230,6 +230,10 @@ through Java JNI. Read-dependent table writes use a synchronous Native-to-Java
 `NativeWriteExecutor` callback carrying Arrow IPC bytes to a connector
 `ConnectorPageSink`; the Worker returns a staged commit fragment, and the
 Coordinator performs the final connector catalog commit.
+Each synchronous write callback carries one complete uncompressed Arrow stream
+within the JVM's 16 MiB decode budget. Native splits larger record batches at
+row boundaries after export and sends each resulting stream in order. A single
+row exceeding the budget fails the write before catalog publication.
 
 ### 5.5 Native Shuffle and Result Lifetime
 

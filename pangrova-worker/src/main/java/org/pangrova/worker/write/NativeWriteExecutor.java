@@ -64,6 +64,9 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
      */
     static final int BATCH_LOG_INTERVAL = 1000;
 
+    /** Matched by the Native write stream ceiling, including IPC framing. */
+    private static final long BATCH_DECODE_MEMORY_BYTES = 16L * 1024 * 1024;
+
     /** Nanoseconds per millisecond, for elapsed-time conversion. */
     private static final long NANOS_PER_MILLI = 1_000_000;
 
@@ -253,7 +256,7 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
             NativeWriteSession ws) {
         try (BufferAllocator allocator =
                         sharedAllocator.newChildAllocator(
-                                "batch-decode-" + writeHandle, 0, 16L * 1024 * 1024);
+                                "batch-decode-" + writeHandle, 0, BATCH_DECODE_MEMORY_BYTES);
                 ColumnarBatch decoded = ColumnarBatch.open(data, allocator, rowCount, columnCount);
                 ReadableBatch projected =
                         WritePageProjector.projectToWriteSchema(

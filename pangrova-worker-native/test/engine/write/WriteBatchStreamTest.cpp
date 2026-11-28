@@ -236,6 +236,23 @@ TEST(WriteBatchStreamTest, EmitsUncompressedRecordBatchBody) {
   EXPECT_TRUE((*body)->Equals(**expected));
 }
 
+TEST(WriteBatchStreamTest, CapsEncodedStreamAtTheJvmDecodeBudget) {
+  arrow::StringBuilder builder;
+  const std::string payload(9 * 1024 * 1024, 'x');
+  ASSERT_TRUE(builder.Append(payload).ok());
+  ASSERT_TRUE(builder.Append(payload).ok());
+  const auto values = builder.Finish();
+  ASSERT_TRUE(values.ok()) << values.status();
+  const auto batch = arrow::RecordBatch::Make(
+      arrow::schema({arrow::field("wide", arrow::utf8())}), 2, {*values});
+
+  const auto overflow = encodeActualWriteBatch(*batch);
+  ASSERT_FALSE(overflow.ok());
+  EXPECT_TRUE(overflow.status().IsCapacityError()) << overflow.status();
+  assertRoundTrip(*batch->Slice(0, 1));
+  assertRoundTrip(*batch->Slice(1, 1));
+}
+
 TEST(WriteBatchStreamTest, StreamReaderIndependentlyRejectsBareRecordBatch) {
   const auto batch = makeSourceBatch();
   ASSERT_TRUE(batch.ok()) << batch.status();
