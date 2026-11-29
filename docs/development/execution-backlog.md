@@ -796,13 +796,25 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
   交错对照基线和候选吞吐为 0.6845 和 0.6849 条/秒。见
   `delivery-r5-isolated-soak-summary.txt` 和 `delivery-r5-audit.txt`。
 
+### 2026-11-29 Paimon 暂存目录移动与不完整文件清单
+
+- `790e3885e` 使用 fragment v4，在同一打开的目录中采集已关闭文件和包含目录的身份。
+  移走整表或 bucket 目录后，原路径缺失或被另一个目录替换时均保留回收义务。
+  恢复原目录后 Linux 实际删除匹配文件。v2 和 v3 可解码，v3 中缺失的路径继续待核实。
+- `e1126cc74` 对整批 SDK commit message 的发布文件逐个核对。两个真实 SDK 文件中
+  一个缺少观测回执时，两个文件都保留。原有部分删除、重复清理、等长替换和未知提交用例同时运行。
+- 在 Darwin arm64、JDK 17 以 `mvn -B -pl :pangrova-connector-paimon -Pstatic-analysis verify`
+  验证 372 项，全部通过。Checkstyle 和 SpotBugs 均为零。在 Linux arm64 的
+  `eclipse-temurin:17-jre` 容器中，用同一组 Java 类运行 `PaimonDistributedDeleteCommitTest`，
+  24 项全部通过。见 `delivery-r6-paimon-full-static.log` 和 `delivery-r6-staging-coverage-linux.log`。
+
 ## A 实现工作包与单项验证 {#remaining-work}
 
 | ID | 当前证据 | 剩余工作和关闭条件 |
 |---|---|---|
 | A11 · WP6 Shuffle 撤权、producer 停止与回收 | 已有读写 lease/window、终态封口、实际晚到对象清扫、双独立服务压力与逐窗口 SQL。存储明确返回 `NoSuchBucket` 时结清该次 PUT 预留 | 远端 PUT 响应未知且对象缺失时，仍需存储权威提供精确请求的终止或拒绝后续写入的证据。当前对象缺失时继续保留预留，等待确切退出 |
 | A12 · WP8 写入日志与 CDC 回执 | PostgreSQL、Kafka、Paimon/Iceberg 已验证 Worker 丢失重派、Coordinator 接管、可见快照后确认，宽批已验证实际写入和回读 | `V143` 已退役 redo 的旧回执仅有 CDC 标记，缺少来源代次和区间。需要来源权威提供可核验的重放下界，按精确来源代次和区间回收后续回执。旧回执保留 |
-| A13 · WP8 暂存文件与 fenced commit | Paimon SDK 已上报文件在同一 Linux 存储命名空间按精确文件指纹回收，并使用独立租约 | 未上报文件、Native 物理写出和外部根尚缺可验证的写入所有权、实际止写与已发布对象引用证据。验证分离存储根、MinIO、部分删除、未知提交、身份替换、租约接管和重复清理。按精确保留集合验收 |
+| A13 · WP8 暂存文件与 fenced commit | 同一 Linux 命名空间使用独立租约及 v4 文件和目录身份。目录分离、路径替换、部分删除、重复清理及不完整 SDK 文件清单已验证 | 未上报文件、Native 物理写出和外部根尚缺可验证的写入所有权、实际止写与已发布对象引用证据。仍需在外部存储验证 MinIO 写入退出、未知提交及租约接管后的精确保留集合 |
 
 合格角色包的 Maven 定向回归复核了现有边界。PostgreSQL/MinIO 的三个
 `DurableShuffleIntegrationTest` 用例验证明确拒绝和跨重启的晚到对象。两个
