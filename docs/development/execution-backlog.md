@@ -14,15 +14,16 @@ description: "Pangrova 查询与写入优化、Java 类型和包更名及单机�
 
 | ID | 当前证据 | 剩余工作和关闭条件 |
 |---|---|---|
-| A11 · WP6 Shuffle 撤权、producer 停止与回收 | 已有读写 lease/window、终态封口、实际晚到对象清扫、双独立服务压力与逐窗口 SQL。存储明确返回 `NoSuchBucket` 或 `412 PreconditionFailed` 时结清该次 PUT 预留，重放需核对已有内容 | 远端 PUT 响应未知且对象缺失时，仍需存储权威提供精确请求的终止或拒绝后续写入的证据。当前对象缺失时继续保留预留，等待确切退出 |
+| A11 · WP6 Shuffle 撤权、producer 停止与回收 | 已有读写 lease/window、终态封口、实际晚到对象清扫、双独立服务压力与逐窗口 SQL。存储明确返回 `NoSuchBucket` 或 `412 PreconditionFailed` 时结清该次 PUT 预留，重放需核对已有内容 | 部署只提供标准 S3 数据面。单次 PUT 回复丢失且对象缺失时保留该 UUID 的预留；空 LIST 或进程退出无法证明远端请求已终止。存储晚到的对象可在精确比对后清扫，永久缺失的结果仍无法证明物理排空 |
 | A12 · WP8 写入日志与 CDC 回执 | PostgreSQL、Kafka、Paimon/Iceberg 已验证 Worker 丢失重派、Coordinator 接管、可见快照后确认，宽批已验证实际写入和回读。V157 精简回执在 redo 退役后仍可恢复已提交区间 | `V143` 已退役 redo 的旧回执仅有 CDC 标记，缺少来源代次和区间。需要来源权威提供可核验的重放下界，按精确来源代次和区间回收后续回执。旧回执保留 |
 | A13 · WP8 暂存文件与 fenced commit | 同一 Linux 命名空间使用独立租约及 v4 文件和目录身份。目录分离、路径替换、部分删除、重复清理及不完整 SDK 文件清单已验证。V156 在派发前登记精确物理文件分配，两次 attempt 的记录均跨任务退役存续 | 对未上报 PUT 和外部根，仍需存储端证明实际对象代次、写入归属及止写，并在清理租约接管时由目录权威核验受保护版本 |
 
 ## N4 发布集成与外部插件 {#java-naming}
 
-- 收齐最终候选的 Java 全量回归、八个独立 Native owner JVM 和 PR 发布门禁。全量架构测试发现 Shuffle 条件写结果枚举需要迁入所属模块的枚举包。
+- 收齐最终候选的 Java 全量回归、其余七个独立 Native owner JVM 和 PR 发布门禁。
+- 同一 artifact 的 R12 Linux 生产镜像重启回归待完成。首次加载时 Docker VM 的 EXT4 日志中止；一次保数据重启后，已核对原卷、容器、关键镜像及真实跨容器读写。
 - 外部 Java 插件使用新全限定名重编译，与 Coordinator、Worker 同版本部署，并实际验证加载和关键调用。
-  待提供外部插件源码及发布产物。本仓独立消费者已通过 ServiceLoader 和真实部署入口。
+  待提供外部插件源码及发布产物。
 
 ## 实施记录 {#implementation-evidence}
 
@@ -34,15 +35,20 @@ JDK 17、Docker、PostgreSQL 16 和 MinIO。历次命令、日志名、数据快
 - [61 个类型、22 个旧包和 11 处保留声明的逐项矩阵](https://github.com/pangrova-io/pangrova/blob/62eb27a06f4839783a953fcf75c5a70f2fc2e01b/docs/development/execution-backlog.md#L378)
 - [混合负载、Kafka 重放下界、写放大及 SDK 索引回归](https://github.com/pangrova-io/pangrova/blob/a0e4990ace754aecee77758ee5918add55ef84a7/docs/development/execution-backlog.md#L13-L79)
 
-以下记录按验证所用的源码提交区分。以下统一验收使用 `99a38cdb5`。与 `712c6eb0d` 相比，变更限于 Native 测试临时目录及实施记录。
+以下记录按验证所用的源码提交区分。角色包与同机回归冻结在 `79c839d88`。版本化 Shuffle 修复见后续独立提交。同机时延与长稳记录按各行所列候选区分。
 
 | 验收 | 实测 |
 |---|---|
-| 当前候选 Native 与角色包 | `99a38cdb5` 同源构建 153 个 Maven 项目，1,180 个部署文件的 SHA-256 均匹配清单 `603999c99858c5215bb41f500458b081448dd7ad69650eba67d753fcf86692bc`。Release 和 ASan 各通过 4,392/4,392 项，分别用时 235.22 秒和 685.90 秒。ASan 在同一个完整测试程序中运行 4,386 项 GTest，另有 6 项仓库控制，通过逐例严格扫描。跨进程临时目录争用复现通过 120/120。详见 `delivery-r11-native-{release,asan-full}-scan.log` 和 `delivery-r11-native-asan-full-link-inputs.tsv`。 |
-| Linux 生产镜像重启 | CI run `46226387592` 生成的 amd64 镜像 `sha256:5b8b7df962a7b4bfba39485b679283ddcf47d6e796da4df29cab941854f5d135` 与本地候选源码树一致。运行 `CoordinatorRestartChaosTest`，实际完成 1/1 项，用时 324.762 秒，跳过、中止和失败均为零。见 `delivery-production-image-chaos-r19.log`。 |
-| 交错基线对照 | 同一主机按基线、候选、候选、基线运行 96 条查询。Iceberg 求和的 CLI 完成 P50/P95 从 1,461.633/1,527.073 ms 变为 1,446.717/1,513.957 ms；Flight 首批 P95 从 0.138 ms 变为 0.362 ms，EOF P95 从 0.274 ms 变为 0.462 ms，CLI 退出后的排空观测 P95 从 59.090 ms 变为 56.216 ms。两版每次均有 2 次 journal INSERT、0 次普通 journal SELECT。见 `delivery-r11-isolated-summary.txt` 和 `delivery-r11-jfr-summary.txt`。 |
-| 长稳与物理排空 | 候选连续运行常量和 Iceberg 求和各 150 次。300 个查询均交付最后一批和 EOF，完成原子退役，最终租户槽位归零。每次 0 次普通 journal SELECT、2 次 INSERT。实测吞吐 0.6631 条/秒，Coordinator 与两台 Worker 峰值 RSS 分别为 437.67、264.92、290.83 MiB。见 `delivery-r11-{audit,isolated-soak-summary}.txt`。 |
-| B1–B8 补充负载 | 八个补充场景全部通过。真实倾斜 Shuffle 传输 410,222,016 字节、释放 20 个任务。8 次索引构建后的 24 次精确前五名与顺序一致。压实、物化视图刷新各有 24 次前台查询与后台操作实际重叠。Paimon 外部根宽写删除后回读 2,047 行、SUM 为 2,097,152，646 次数据库采样未见锁等待。见 `r11-b-matrix/summary.tsv`。 |
+| Shuffle 枚举归属 | `99a38cdb5` 的全量 Java 门禁发现条件写结果枚举位于存储接口内部。`79c839d88` 将该声明及全部消费者迁入 Shuffle Service 的 `server.enums` 包。相同架构门禁由失败变为通过，Shuffle Service 13 个测试类共 88 项全部通过。见 `r12-shuffle-enum/{original,fixed,shuffle}.log`。 |
+| 版本化 Shuffle 物理回收 | `636975f57` 修复版本化和暂停版本控制的桶中，按 key 删除后仍遗留旧版本的问题。真实 PostgreSQL 与 MinIO 验证同 key 跨页、带保留锁的单项失败、释放后重试及隐藏 manifest 的精确版本回执。只处理已封口且授权独占的前缀。未知 PUT 保留自己的预留。见 `a11-version-drain/{red,first-green,exact-version-green}.log`。 |
+| R12 无容器模块回归 | 13 个模块用 `-Pfull-regression verify` 实际运行 2,516 项，失败、错误、跳过均为零，覆盖 Common、协议、解析器、查询、HTTP/CLI/JDBC 客户端、Scheduler API、安全和 CDC。原始报告共 357 份。另跑 Scheduler policy 65 项、内建策略 3 项、Coordinator control 2,311 项。这 2,379 项零跳过，与前 13 模块无重复；依赖真实容器的 58 个测试类保留待验。见 `r12-offline-units-summary.tsv` 及 `r12-offline-owning/{summary,suites}.tsv`。 |
+| R12 仓内 SPI 消费者 | 独立消费者只依赖 3 个发布 JAR，以 JDK 17 重新编译。Coordinator、Worker 两个独立 JVM 通过插件目录及 ServiceLoader 各加载 3 个 API v2 工厂。Coordinator 使用真实 Paimon SDK 创建命名空间，Worker 重开相同仓库验证可见，另有 4 条缺配置或 provider 的失败诊断。见 `r12-n4-downstream/{identity.txt,artifacts.tsv,coordinator.log,worker.log}`。 |
+| R12 独立 Native AI JVM | `NativeAiFailureProjectionRegistrationTest` 在独立 Maven checkout 实际运行 Worker JNI 的 AI 回调注册与退出，1/1 通过。见 `r12-isolated-owners/xml/owners/NativeAiFailureProjectionRegistrationTest/`。 |
+| R12 Native 与角色包 | `79c839d88` 同源构建 153 个项目，1,180 个部署文件全部匹配 SHA-256 清单 `d5ee159b1026f40b90f76000403a091fa2ec60751d267321e06220781f44c31f`。Native 源、工具链、依赖和 JNI 与 R11 相同。用 R12 角色包、148 项迁移和独立夹具重跑 Release 与 ASan，各通过 4,392/4,392，分别用时 243.84 秒和 693.19 秒。两套逐例日志均通过严格扫描。见 `delivery-r12-native/{release,asan}/accepted.txt`。 |
+| R11 Linux 生产镜像重启 | CI run `46226387592` 生成的 amd64 镜像 `sha256:5b8b7df962a7b4bfba39485b679283ddcf47d6e796da4df29cab941854f5d135` 与本地候选源码树一致。运行 `CoordinatorRestartChaosTest`，实际完成 1/1 项，用时 324.762 秒，跳过、中止和失败均为零。见 `delivery-production-image-chaos-r19.log`。 |
+| R12 交错基线对照 | 同一主机按基线、候选、候选、基线运行 96 条查询。常量 CLI 完成 P95 从 1,517.920 ms 变为 1,534.812 ms；Iceberg 求和 CLI 完成 P50/P95 从 1,478.467/1,540.068 ms 变为 1,455.722/1,514.876 ms。求和 Flight 首批 P95 从 0.127 ms 变为 0.100 ms，EOF P95 从 0.223 ms 变为 0.161 ms，CLI 退出后的排空观测 P95 从 58.501 ms 变为 56.741 ms。两版每次均有 2 次 journal INSERT、0 次普通 journal SELECT。见 `delivery-r12-isolated-summary.txt` 和 `delivery-r12-jfr-summary.txt`。 |
+| R12 长稳与物理排空 | 候选连续运行常量和 Iceberg 求和各 150 次。300 个查询均交付最后一批和 EOF，完成原子退役，最终租户槽位归零。每次 0 次普通 journal SELECT、2 次 INSERT。实测吞吐 0.6602 条/秒。Coordinator 与两个 Worker 的峰值 RSS 分别为 438.28、279.28、296.70 MiB，进程 CPU 时间增量为 21.33、8.03、6.78 秒。见 `delivery-r12-{audit,isolated-soak-summary}.txt`。 |
+| R12 B1–B8 补充负载 | 八项均通过。目录锁与慢读重叠时，24/24 前台查询排空，普通 journal SELECT 为零。真实倾斜 Shuffle 传输 410,219,424 字节，20 个 attempt 均释放。8 次索引构建后的 24 次查询与精确前五名和顺序一致。压实、物化视图刷新各有 24 次前台查询与后台操作实际重叠。Paimon 外部根宽写删除后回读 2,047 行、SUM 为 2,097,152，633 次数据库采样未见锁等待。见 `r12-b-matrix/summary.tsv`。 |
 
 早期候选的暂存文件、Shuffle 在途写、CDC 回执、Worker 重派、物理分配跨退役和 Native 验收数据，见[逐批命令和实测结果](https://github.com/pangrova-io/pangrova/blob/99a38cdb56370c683cc5c1df83e33ac019a01fb9/docs/development/execution-backlog.md#implementation-evidence)。
 
