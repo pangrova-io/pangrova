@@ -73,6 +73,13 @@ public interface QueryStateJournal extends QueryStateJournalReader, AutoCloseabl
      */
     void appendTaskIssuancesSync(List<TaskStateEvent> events);
 
+    /** Physical allocation authority may only be written through pre-dispatch cohort admission. */
+    static void requireOrdinaryTaskEvent(TaskStateEvent event) {
+        if (event.issuance() != null && event.issuance().physicalWrite() != null) {
+            throw new IllegalArgumentException("Physical write allocation requires fenced task issuance");
+        }
+    }
+
     /** Validates the shared execution fence before any backend accepts a cohort. */
     static List<TaskStateEvent> requireTaskIssuanceCohort(List<TaskStateEvent> events) {
         var cohort = List.copyOf(events);

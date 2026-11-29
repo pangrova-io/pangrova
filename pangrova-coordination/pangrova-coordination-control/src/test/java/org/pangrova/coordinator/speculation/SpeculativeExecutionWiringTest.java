@@ -116,9 +116,16 @@ class SpeculativeExecutionWiringTest {
     @Test void speculativePhysicalWriteUsesTheQueryAllocationAndNewWorkerIdentity() {
         var session = org.pangrova.coordinator.query.statement.StatementTestSessions.connector("catalog", "default");
         var template = WriteOutputBinding.newBuilder().setPhysical(PhysicalFileWriteBinding.newBuilder()
-                .setAllocationPrefix("objects/bucket-0").setBaseSnapshotId(7)
+                .setAllocationPrefix("s3://warehouse/objects/bucket-0").setBaseSnapshotId(7)
                 .addFiles(PhysicalFileWriteBindingFactory.sealed(PhysicalFileAllocation.newBuilder()
-                        .setFileName("data.lance").setOpaqueLocation("objects/bucket-0/data.lance")))).build();
+                        .setFileName("data.lance")
+                        .setOpaqueLocation("s3://warehouse/objects/bucket-0/data.lance")))).build();
+        var catalog = org.pangrova.protocol.v2.CatalogExecutionBinding.newBuilder().setCatalogName("catalog")
+                .setConnectorProvider("paimon").setCatalogIncarnationId("catalog-generation").setCatalogRevision(2);
+        template = template.toBuilder().setPhysical(template.getPhysical().toBuilder().setCatalog(catalog)
+                .setWriteId("write").setGeneration("generation").setOutputHandle(
+                        org.pangrova.protocol.v2.SerializedConnectorOutputHandle.newBuilder().setPayloadChecksum(
+                                org.pangrova.protocol.checksum.ProtocolChecksums.sha256(new byte[] {42})))).build();
         var writes = new NativeWriteCommitTracker();
         writes.registerWriteContext(QID, "catalog", new org.pangrova.connector.api.metadata.ConnectorOutputTableHandle() {},
                 session, template.toByteArray(), org.pangrova.coordinator.testinfra.CoordinatorWriteReceiptFixtures.receipt(),
@@ -134,13 +141,13 @@ class SpeculativeExecutionWiringTest {
         var request = org.pangrova.coordinator.CanonicalTaskRequestTestFixture.builder("physical", QID, 1, 0,
                 org.pangrova.protocol.v2.TaskKind.TASK_KIND_WRITE, new byte[] {1});
         request.getSecurityBuilder().setPrincipal(session.getUser()).setTenantId(session.getProperties().get("tenant_id"));
-        request.getExecutionOptionsBuilder().getWriteBuilder().setOutputBinding(template);
+        request.getExecutionOptionsBuilder().getWriteBuilder().setTargetTable("default.target")
+                .setOutputBinding(template);
         request.getResourceGrantBuilder().setGrantId("physical:grant").setCpuSlots(1).setNativeMemoryBytes(1_048_576);
         var issued = transport.bindControlIdentity(transport.bindWorkerIdentity(
                 SubmitTaskRequest.from(request.build()), w(WA, "ha")));
-        tracker.registerTask(QID, "physical");
-        tracker.registerTaskRequest("physical", issued);
-        tracker.assignWorker("physical", WA);
+        tracker.prepareTaskDispatch(issued, w(WA, "ha"));
+        tracker.enterTaskDispatch(issued);
         String copyId = launcher.launchSpeculative("physical", WA, QID);
         assertThat(copyId).isNotNull();
         var copy = tracker.getTaskRequest(copyId).taskRequest();
@@ -149,6 +156,15 @@ class SpeculativeExecutionWiringTest {
         assertThat(copy.getExecutionOptions().getWrite().getOutputBinding().getPhysical())
                 .isEqualTo(NativeWriteBinder.bindPhysical(template.getPhysical(), copy.getAttempt()));
         var original = issued.taskRequest();
+        var firstAllocation = tracker.issuanceFact(issued, w(WA, "ha")).issuance().physicalWrite();
+        var replacementAllocation = tracker.issuanceFact(tracker.getTaskRequest(copyId), w(WB, "hb")).issuance()
+                .physicalWrite();
+        assertThat(firstAllocation.objectLocation()).isEqualTo(original.getExecutionOptions().getWrite()
+                .getOutputBinding().getPhysical().getFiles(0).getOpaqueLocation());
+        assertThat(replacementAllocation.objectLocation()).isEqualTo(copy.getExecutionOptions().getWrite()
+                .getOutputBinding().getPhysical().getFiles(0).getOpaqueLocation());
+        assertThat(replacementAllocation.allocationSha256()).isNotEqualTo(firstAllocation.allocationSha256());
+        assertThat(replacementAllocation.outputHandleSha256()).isEqualTo(firstAllocation.outputHandleSha256());
         assertThat(copy.getExecutionOptions().getWrite().getOutputBinding().getPhysical().getFiles(0).getOpaqueLocation())
                 .isNotEqualTo(original.getExecutionOptions().getWrite().getOutputBinding().getPhysical()
                         .getFiles(0).getOpaqueLocation());

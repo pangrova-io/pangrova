@@ -117,7 +117,7 @@ public final class InMemoryQueryStateJournal implements QueryStateJournal {
     }
 
     @Override public synchronized void appendTaskEvent(TaskStateEvent event) {
-        Objects.requireNonNull(event, "event");
+        QueryStateJournal.requireOrdinaryTaskEvent(Objects.requireNonNull(event, "event"));
         requireOpen();
         UUID id = event.context().eventId();
         TaskStateEvent old = tasks.get(id);

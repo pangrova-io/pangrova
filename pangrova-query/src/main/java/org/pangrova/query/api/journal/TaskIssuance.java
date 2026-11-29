@@ -10,9 +10,14 @@ import static org.pangrova.common.validation.Preconditions.requireText;
 /** Exact Worker control address, issuing fence and canonical binary admission seal for one attempt. */
 @Experimental
 public record TaskIssuance(String workerHost, int workerHttpPort, String ownerIncarnation,
-        long fencingToken, byte[] admissionSeal) {
+        long fencingToken, byte[] admissionSeal, PhysicalWriteIssuance physicalWrite) {
     private static final int MAX_SEAL_BYTES = 65_536;
     private static final int MAX_TCP_PORT = 65_535;
+
+    public TaskIssuance(String workerHost, int workerHttpPort, String ownerIncarnation,
+            long fencingToken, byte[] admissionSeal) {
+        this(workerHost, workerHttpPort, ownerIncarnation, fencingToken, admissionSeal, null);
+    }
 
     public TaskIssuance {
         requireText(workerHost, "workerHost");
@@ -32,12 +37,13 @@ public record TaskIssuance(String workerHost, int workerHttpPort, String ownerIn
         return other == this || other instanceof TaskIssuance issuance
                 && workerHttpPort == issuance.workerHttpPort && fencingToken == issuance.fencingToken
                 && workerHost.equals(issuance.workerHost) && ownerIncarnation.equals(issuance.ownerIncarnation)
-                && Arrays.equals(admissionSeal, issuance.admissionSeal);
+                && Arrays.equals(admissionSeal, issuance.admissionSeal)
+                && Objects.equals(physicalWrite, issuance.physicalWrite);
     }
 
     @Override
     public int hashCode() {
-        return 31 * Objects.hash(workerHost, workerHttpPort, ownerIncarnation, fencingToken)
+        return 31 * Objects.hash(workerHost, workerHttpPort, ownerIncarnation, fencingToken, physicalWrite)
                 + Arrays.hashCode(admissionSeal);
     }
 }

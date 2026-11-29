@@ -302,6 +302,7 @@ final class JournalPendingWrites {
             this.owner = Objects.requireNonNull(owner, "owner");
             query = null;
             task = Objects.requireNonNull(event);
+            org.pangrova.persistence.query.api.state.QueryStateJournal.requireOrdinaryTaskEvent(event);
             admissionGrant = null;
             key = new JournalEventKey(false, event.context().eventId());
         }

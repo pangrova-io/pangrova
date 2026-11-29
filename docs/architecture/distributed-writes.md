@@ -162,6 +162,33 @@ publication share the same observed snapshot marker. Verified closed-file receip
 SDK commit messages directly. The existing Worker SDK fragment format is
 decoded at its original boundary.
 
+Before HTTP dispatch, each Native physical attempt records its tenant, catalog
+incarnation and revision, target table, allocation and output-handle digests,
+write generation, base snapshot and exact file location on the fenced task
+issuance. PostgreSQL retains these fields and the original admission seal across
+task journal retirement. Operators can inspect both live and retired allocations
+for a specific query without resolving its table name against the current catalog.
+
+```sql
+SELECT task_id, worker_id, coordinator_id, owner_incarnation, owner_fencing_token,
+       physical_write_allocation, retired
+FROM physical_write_issuance_inventory
+WHERE query_id = $1
+ORDER BY task_id;
+```
+
+Each physical attempt contributes one row, including attempts whose files were
+published. The issuance transaction checks the indexed retired identities for
+a conflicting attempt. Routine query-status reads do not visit the inventory.
+Operators can count rows by tenant or query and measure archived bytes with
+`pg_total_relation_size('retired_physical_write_issuance')`. Match the sealed
+file location and allocation digest to the winning fragment and check the
+connector's published snapshot. An inventory row proves the allocation only.
+Retirement of its evidence requires provider proof of the actual object version
+and writer exit, plus reconciliation of the catalog publication and every
+protected reference. No age-based expiry applies. Older issued tasks lack this
+inventory. An empty result for those tasks leaves file ownership unknown.
+
 Paimon output handle version 5 binds a distinct SDK staging allocation. The
 handle preserves the catalog's data and changelog filename prefixes with an
 allocation-specific suffix. Each INSERT, OVERWRITE, DELETE, and CDC SDK

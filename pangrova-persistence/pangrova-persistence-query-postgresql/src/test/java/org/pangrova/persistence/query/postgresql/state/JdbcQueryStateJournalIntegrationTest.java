@@ -28,6 +28,7 @@ import org.pangrova.common.lifecycle.ProcessIncarnationStore;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcCoordinatorWorkRecovery;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.query.api.journal.TaskIssuance;
+import org.pangrova.query.api.journal.PhysicalWriteIssuance;
 import org.pangrova.query.api.journal.TaskStateEvent;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -629,6 +630,79 @@ class JdbcQueryStateJournalIntegrationTest {
                 .orElseThrow().receipt().queryId());
         assertEquals(0, countQueryRows("task_state_journal", prior.executionId()));
         assertEquals(Set.of(prior.executionId()), journal.observedRecoveryExecutions(Set.of(prior.executionId())));
+    }
+
+    @Test
+    void physicalWriteInventorySurvivesTakeoverAndRejectsReissuedFilesAfterRetirement() throws Exception {
+        var store = new JdbcExecutionAnchorStore(dataSource);
+        var lease = Duration.ofMinutes(1);
+        var prior = store.tryAcquire("physical-allocation", "coordinator", "boot-a", lease).orElseThrow();
+        journal.acceptFencedQuerySync(acceptanceEvent(prior.executionId(), "alice", "c", "d",
+                QueryAcceptance.DEFAULT_RETENTION_MS), prior);
+        var rows = recoveryIssuances(prior, 0, 3);
+        var first = physicalFile(rows.get(0), "first");
+        var replacement = physicalFile(rows.get(1), "replacement");
+        var legacy = rows.get(2);
+        assertThrows(IllegalArgumentException.class, () -> journal.appendTaskEventSync(first));
+        journal.appendTaskIssuancesSync(List.of(first, replacement, legacy));
+        journal.appendTaskIssuancesSync(List.of(first));
+        assertThat(storedTasks(prior.executionId())).containsExactlyInAnyOrder(first, replacement, legacy);
+        assertThrows(JournalWriteException.class, () -> journal.appendTaskIssuancesSync(
+                List.of(physicalFile(rows.get(0), "changed"))));
+        assertThrows(SQLException.class, () -> executeSql(
+                "UPDATE task_state_journal SET physical_write_allocation = NULL "
+                        + "WHERE physical_write_allocation IS NOT NULL"));
+        assertThrows(SQLException.class, () -> executeSql("TRUNCATE task_state_journal"));
+        assertInventory(prior.executionId(), false);
+
+        assertTrue(store.yield(prior));
+        var successor = store.tryAcquire(prior.executionId(), "successor", "boot-b", lease).orElseThrow();
+        assertThrows(JournalWriteException.class, () -> journal.appendTaskIssuancesSync(List.of(first)));
+        var pending = journal.pendingTaskDrains(successor, 0);
+        assertEquals(3, pending.size());
+        assertTrue(journal.retainTaskDrains(successor,
+                pending.stream().map(task -> new DrainReceipt(task.rowId(), new byte[] {1})).toList()));
+        assertEquals(RecoveredTaskDrainOutcome.CONFIRMED, journal.confirmRecoveredTaskDrains(successor));
+        assertTrue(store.releaseDrainedQuery(successor, false));
+        assertEquals(0, countQueryRows("task_state_journal", prior.executionId()));
+        assertThrows(SQLException.class, () -> executeSql("DELETE FROM retired_physical_write_issuance"));
+        assertThrows(SQLException.class, () -> executeSql("TRUNCATE retired_physical_write_issuance"));
+        assertInventory(prior.executionId(), true);
+
+        var next = store.tryAcquire(prior.executionId(), "new-owner", "boot-c", lease).orElseThrow();
+        var reusedTask = physicalFile(recoveryIssuances(next, 0, 1).get(0), "other-allocation");
+        assertThrows(JournalWriteException.class, () -> journal.appendTaskIssuancesSync(List.of(reusedTask)));
+        assertInventory(prior.executionId(), true);
+    }
+
+    private static TaskStateEvent physicalFile(TaskStateEvent task, String filename) {
+        var issuance = task.issuance();
+        var allocation = new PhysicalWriteIssuance("tenant", "paimon", "catalog", "catalog-generation", 3,
+                "default.target", "f".repeat(64), 10, "write", "generation",
+                "s3://warehouse/db/bucket-0/" + filename + ".lance", "a".repeat(64));
+        return new TaskStateEvent(task.context(), task.queryId(), task.taskId(), task.workerId(), task.state(),
+                task.stageId(), task.reportSequence(), new TaskIssuance(issuance.workerHost(),
+                        issuance.workerHttpPort(), issuance.ownerIncarnation(), issuance.fencingToken(),
+                        issuance.admissionSeal(), allocation));
+    }
+
+    private void assertInventory(String queryId, boolean retired) throws SQLException {
+        try (var connection = dataSource.getConnection(); var select = connection.prepareStatement("""
+                SELECT physical_write_allocation ->> 'objectLocation', admission_seal, owner_incarnation, retired
+                FROM physical_write_issuance_inventory WHERE query_id = ? ORDER BY task_id
+                """)) {
+            select.setString(1, queryId);
+            try (var result = select.executeQuery()) {
+                for (String file : List.of("first", "replacement")) {
+                    assertTrue(result.next());
+                    assertEquals("s3://warehouse/db/bucket-0/" + file + ".lance", result.getString(1));
+                    assertArrayEquals(new byte[] {1, 2, 3}, result.getBytes(2));
+                    assertEquals("boot-a", result.getString(3));
+                    assertEquals(retired, result.getBoolean(4));
+                }
+                assertFalse(result.next());
+            }
+        }
     }
 
     private List<TaskStateEvent> recoveryIssuances(

@@ -2,6 +2,7 @@ package org.pangrova.coordinator.task;
 
 import org.pangrova.coordinator.enums.ScheduledTaskState;
 import org.pangrova.coordinator.worker.WorkerInfo;
+import org.pangrova.query.api.journal.PhysicalWriteIssuance;
 import org.pangrova.query.api.journal.TaskStateEvent;
 import org.pangrova.query.api.journal.TaskIssuance;
 import org.pangrova.query.api.lifecycle.QueryOperation;
@@ -491,9 +492,27 @@ public class CoordinatorTaskTracker {
         var owner = seal.getAttempt().getExecutionOwner();
         var fact = taskIdentityStore.scheduledEvent(seal.getAttempt().getTaskId());
         var issuance = new TaskIssuance(worker.host(), worker.httpPort(), owner.getOwnerIncarnation(),
-                owner.getFencingToken(), seal.toByteArray());
+                owner.getFencingToken(), seal.toByteArray(), physicalWrite(request.taskRequest()));
         return new TaskStateEvent(fact.context(), fact.queryId(), fact.taskId(), fact.workerId(),
                 fact.state(), fact.stageId(), fact.reportSequence(), issuance);
+    }
+
+    private static PhysicalWriteIssuance physicalWrite(org.pangrova.protocol.v2.TaskRequest request) {
+        var write = request.getExecutionOptions().getWrite();
+        if (!write.getOutputBinding().hasPhysical()) return null;
+        var allocation = write.getOutputBinding().getPhysical();
+        if (allocation.getFilesCount() != 1 || !allocation.getFiles(0).getTaskAttempt().equals(request.getAttempt())) {
+            throw new IllegalArgumentException("Physical issuance requires the exact attempt-bound file");
+        }
+        var file = allocation.getFiles(0);
+        var catalog = allocation.getCatalog();
+        var hex = java.util.HexFormat.of();
+        return new PhysicalWriteIssuance(request.getSecurity().getTenantId(), catalog.getConnectorProvider(),
+                catalog.getCatalogName(), catalog.getCatalogIncarnationId(), catalog.getCatalogRevision(),
+                write.getTargetTable(), hex.formatHex(allocation.getOutputHandle().getPayloadChecksum()
+                        .getDigest().toByteArray()), allocation.getBaseSnapshotId(), allocation.getWriteId(),
+                allocation.getGeneration(), file.getOpaqueLocation(),
+                hex.formatHex(file.getAllocationChecksum().getDigest().toByteArray()));
     }
 
     /** Combines the Worker sample with locally assigned attempts held until exact release. */
