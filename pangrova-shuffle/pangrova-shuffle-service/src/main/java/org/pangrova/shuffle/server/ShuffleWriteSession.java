@@ -76,7 +76,8 @@ final class ShuffleWriteSession implements AutoCloseable {
         uncertain = true;
         ShuffleObjectStorage.PutResult result;
         try {
-            result = objects.putImmutable(next.objectKey(), batch::openCanonicalStream, next.sizeBytes(), next.checksum());
+            result = objects.putImmutable(
+                    next.objectKey(), batch::openCanonicalStream, next.sizeBytes(), next.checksum());
         } catch (RejectedPutException stopped) {
             uncertain = false;
             throw stopped;
