@@ -16,11 +16,11 @@ description: "Pangrova 查询与写入优化、Java 类型和包更名及单机�
 |---|---|---|
 | A11 · WP6 Shuffle 撤权、producer 停止与回收 | 已有读写 lease/window、终态封口、实际晚到对象清扫、双独立服务压力与逐窗口 SQL。存储明确返回 `NoSuchBucket`、`412 PreconditionFailed` 或 `409 ConditionalRequestConflict` 时结清该次 PUT 预留，重放需核对已有内容 | 部署只提供标准 S3 数据面。单次 PUT 回复丢失且对象缺失时保留该 UUID 的预留；空 LIST 或进程退出无法证明远端请求已终止。存储晚到的对象可在精确比对后清扫，永久缺失的结果仍无法证明物理排空 |
 | A12 · WP8 写入日志与 CDC 回执 | PostgreSQL、Kafka、Paimon/Iceberg 已验证 Worker 丢失重派、Coordinator 接管、可见快照后确认，宽批已验证实际写入和回读。V157 精简回执在 redo 退役后仍可恢复已提交区间 | `V143` 已退役 redo 的旧回执仅有 CDC 标记，缺少来源代次和区间。需要来源权威提供可核验的重放下界，按精确来源代次和区间回收后续回执。旧回执保留 |
-| A13 · WP8 暂存文件与 fenced commit | 同一 Linux 命名空间使用独立租约及 v4 文件和目录身份。目录分离、路径替换、部分删除、重复清理及不完整 SDK 文件清单已验证。V156 在派发前登记精确物理文件分配，两次 attempt 的记录均跨任务退役存续 | 对未上报 PUT 和外部根，需存储端证明对象代次、写入归属及止写，并在租约接管时核验受保护版本。managed-source Lance 的 path/size 回执还需修正：R12 Native 在同长本地替换后删除了替换文件并返回已释放 |
+| A13 · WP8 暂存文件与 fenced commit | 同一 Linux 命名空间使用独立租约及 v4 文件和目录身份。目录分离、路径替换、部分删除、重复清理及不完整 SDK 文件清单已验证。V156 在派发前登记精确物理文件分配，两次 attempt 的记录均跨任务退役存续 | 对未上报 PUT 和外部根，需存储端证明对象代次、写入归属及止写，并在租约接管时核验受保护版本。managed-source Lance 的新写入需将原 PUT 的精确版本贯穿登记、准备与删除，并实测替换版本及删除标记仍保留 |
 
 ## N4 发布集成与外部插件 {#java-naming}
 
-- 收齐最终候选的 Java 全量回归、其余七个独立 Native owner JVM 和 PR 发布门禁。
+- 在最终源码提交上复跑 Java 全量、八个独立 Native owner JVM 及 PR 发布门禁。
 - 外部 Java 插件使用新全限定名重编译，与 Coordinator、Worker 同版本部署，并实际验证加载和关键调用。
   待提供外部插件源码及发布产物。
 
@@ -44,7 +44,8 @@ JDK 17、Docker、PostgreSQL 16 和 MinIO。历次命令、日志名、数据快
 | R12 无容器模块回归 | 13 个模块用 `-Pfull-regression verify` 实际运行 2,516 项，失败、错误、跳过均为零，覆盖 Common、协议、解析器、查询、HTTP/CLI/JDBC 客户端、Scheduler API、安全和 CDC。原始报告共 357 份。另跑 Scheduler policy 65 项、内建策略 3 项、Coordinator control 2,311 项。这 2,379 项零跳过，与前 13 模块无重复；依赖真实容器的 58 个测试类保留待验。见 `r12-offline-units-summary.tsv` 及 `r12-offline-owning/{summary,suites}.tsv`。 |
 | R12 其余生产模块单测 | 审计另外 109 个模块，在 99 个模块执行 Maven 验证。966 个已选测试类共 7,014 项，其中 7,013 项在标准选择中通过；TPC-DS 生成用例使用仓内开关单独实跑，31 份计划与仓内文件逐字节相同。另有 301 个测试类依赖容器、Native 或专属验收配置。见 `r12-offline-production/{result.md,summary.tsv,classes.tsv}`。 |
 | R12 仓内 SPI 消费者 | 独立消费者只依赖 3 个发布 JAR，以 JDK 17 重新编译。Coordinator、Worker 两个独立 JVM 通过插件目录及 ServiceLoader 各加载 3 个 API v2 工厂。Coordinator 使用真实 Paimon SDK 创建命名空间，Worker 重开相同仓库验证可见，另有 4 条缺配置或 provider 的失败诊断。见 `r12-n4-downstream/{identity.txt,artifacts.tsv,coordinator.log,worker.log}`。 |
-| R12 独立 Native AI JVM | `NativeAiFailureProjectionRegistrationTest` 在独立 Maven checkout 实际运行 Worker JNI 的 AI 回调注册与退出，1/1 通过。见 `r12-isolated-owners/xml/owners/NativeAiFailureProjectionRegistrationTest/`。 |
+| R12 独立 Native JVM | Native AI 在独立 Maven checkout 运行 1/1；Docker 恢复后，另外七组分别在新 JVM 运行，共 19/19，零跳过、终止和失败。涵盖 Worker 启动、真实 Shuffle、集群成员、版本化 COPY 和本地文件。见 `r12-isolated-owners/xml/owners/NativeAiFailureProjectionRegistrationTest/` 与 `probe-r12-isolated-owners.py`、`r12-targeted-owner-dir.txt` 指向的逐组记录。 |
+| Lance 旧清理回执 | R12 的实际 Native 工具删除了大小相同、inode 已替换的文件。`ef22ed0f9` 保留缺写入代次的旧条目，并阻止旧 DELETING 回执登记物理释放。使用新链接的 Native 工具、实际 PostgreSQL、Worker 和 Coordinator 运行 8/8 项，零跳过。见 `a13-lance-generations/{frozen-local-swap,build-native,link-fixture,pg-worker-focus}.log`。 |
 | R12 Native 与角色包 | `79c839d88` 同源构建 153 个项目，1,180 个部署文件全部匹配 SHA-256 清单 `d5ee159b1026f40b90f76000403a091fa2ec60751d267321e06220781f44c31f`。Native 源、工具链、依赖和 JNI 与 R11 相同。用 R12 角色包、148 项迁移和独立夹具重跑 Release 与 ASan，各通过 4,392/4,392，分别用时 243.84 秒和 693.19 秒。两套逐例日志均通过严格扫描。见 `delivery-r12-native/{release,asan}/accepted.txt`。 |
 | R12 Linux 生产镜像重启 | CI run `46232025402` 的 amd64 镜像与 R12 源码树一致。首次加载时 Docker 数据盘转为只读，随后确认本机镜像缓存中的 JDK 模块文件缺少 2,019,756 字节。按双层摘要重新加载同一官方镜像后，原入口的 `CoordinatorRestartChaosTest` 在 338.101 秒内实际通过 1/1，无跳过。40 个镜像身份、20 个卷和 3 个已有容器在恢复前后逐项一致。见 `ci-production-image-79c8/jre-diagnosis-1/{result.md,canonical-restart-r12-repaired.log}`。 |
 | R12 交错基线对照 | 同一主机按基线、候选、候选、基线运行 96 条查询。常量 CLI 完成 P95 从 1,517.920 ms 变为 1,534.812 ms；Iceberg 求和 CLI 完成 P50/P95 从 1,478.467/1,540.068 ms 变为 1,455.722/1,514.876 ms。求和 Flight 首批 P95 从 0.127 ms 变为 0.100 ms，EOF P95 从 0.223 ms 变为 0.161 ms，CLI 退出后的排空观测 P95 从 58.501 ms 变为 56.741 ms。两版每次均有 2 次 journal INSERT、0 次普通 journal SELECT。见 `delivery-r12-isolated-summary.txt` 和 `delivery-r12-jfr-summary.txt`。 |
