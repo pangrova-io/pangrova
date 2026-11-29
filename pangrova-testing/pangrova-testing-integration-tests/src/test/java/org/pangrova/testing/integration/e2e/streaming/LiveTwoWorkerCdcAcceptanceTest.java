@@ -91,9 +91,11 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
 
 /**
  * Live acceptance for two Worker CDC execution.
@@ -151,7 +153,7 @@ class LiveTwoWorkerCdcAcceptanceTest extends ContainerTestBase {
             firstAttempt = failingFleet;
             retry = retryFleet;
 
-            CdcTaskPlanner.CdcTaskPlan firstPlan = plan(sources, writePlan, output, "attempt-a");
+            CdcTaskPlanner.CdcTaskPlan firstPlan = plan(sources, writePlan, output, "attempt-a", Map.of());
             assertThatThrownBy(() -> execution(failingFleet, metadata, output,
                     journal, published, acknowledged, Duration.ofSeconds(5))
                     .execute(firstPlan, writePlan, stream(), SESSION,
@@ -166,7 +168,7 @@ class LiveTwoWorkerCdcAcceptanceTest extends ContainerTestBase {
             assertThat(readRows(catalog)).isEmpty();
             assertThat(firstAttempt.executedTasks()).isGreaterThan(0);
 
-            CdcTaskPlanner.CdcTaskPlan retryPlan = plan(sources, writePlan, output, "attempt-b");
+            CdcTaskPlanner.CdcTaskPlan retryPlan = plan(sources, writePlan, output, "attempt-b", Map.of());
             WriteCommitEntry committed = execution(retryFleet, metadata, output,
                     journal, published, acknowledged, Duration.ofSeconds(30))
                     .execute(retryPlan, writePlan, stream(), SESSION,
@@ -180,6 +182,24 @@ class LiveTwoWorkerCdcAcceptanceTest extends ContainerTestBase {
             assertThat(readRows(catalog)).hasSize(12)
                     .containsEntry(1L, "value-1")
                     .containsEntry(12L, "value-12");
+
+            appendRecords(2);
+            var nextOutput = (PaimonOutputTableHandle) metadata.beginMerge(
+                    SESSION, metadata.getTableHandle(SESSION, new SchemaTableName(DATABASE, TABLE)));
+            var nextWrite = writePlan(nextOutput);
+            var nextPlan = plan(sources, nextWrite, nextOutput, "attempt-c", retryPlan.endOffsets());
+            assertThat(nextPlan.endOffsets().values()).containsExactly(7L, 7L);
+            recreateEmptyTopic();
+            assertThatThrownBy(() -> execution(retryFleet, metadata, nextOutput, journal,
+                    published, acknowledged, Duration.ofSeconds(30))
+                    .execute(nextPlan, nextWrite, stream(), SESSION, source(nextPlan),
+                            nextOutput.baseSnapshotId(), 3_000L, "coordinator", "process", 9L))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("state=FAILED");
+            assertThat(retryFleet.lastFailure.get()).contains("source end 0", "admitted end 7");
+            assertThat(journal.getEntry(nextPlan.tasks().get(0).getAttempt().getQueryOrJobId())).isEmpty();
+            assertThat(published).containsExactly(committed);
+            assertThat(acknowledged).containsExactly(retryPlan.endOffsets());
+            assertThat(readRows(catalog)).hasSize(12);
         } finally {
             if (firstAttempt != null) {
                 firstAttempt.close();
@@ -219,10 +239,10 @@ class LiveTwoWorkerCdcAcceptanceTest extends ContainerTestBase {
             CdcSourceRegistry sources,
             CdcWriteAuthority.CdcWritePlan writePlan,
             PaimonOutputTableHandle output,
-            String attempt) {
+            String attempt, Map<TopicPartitionOffset, Long> committedOffsets) {
         try (CdcSourceReader reader = sources.open("kafka", attempt,
                 sourceProperties("plan-" + attempt))) {
-            return CdcTaskPlanner.plan(stream(), CdcTaskPlanner.SourceOffsets.observe(reader), writePlan, Map.of(),
+            return CdcTaskPlanner.plan(stream(), CdcTaskPlanner.SourceOffsets.observe(reader), writePlan, committedOffsets,
                     2L, Long.MAX_VALUE, 1, attempt("cdc-" + attempt), security(), grant(),
                     System.currentTimeMillis() + 120_000L,
                     output.tableUuid(), output.baseSnapshotId());
@@ -305,6 +325,23 @@ class LiveTwoWorkerCdcAcceptanceTest extends ContainerTestBase {
                 Thread.sleep(500L);
             }
         }
+        appendRecords(count);
+    }
+
+    private void recreateEmptyTopic() throws Exception {
+        try (var admin = AdminClient.create(Map.of("bootstrap.servers", KAFKA.getBootstrapServers()))) {
+            var previous = admin.describeTopics(List.of(TOPIC)).allTopicNames()
+                    .get(10, TimeUnit.SECONDS).get(TOPIC).topicId();
+            admin.deleteTopics(List.of(TOPIC)).all().get(30, TimeUnit.SECONDS);
+            await().atMost(Duration.ofSeconds(30))
+                    .until(() -> !admin.listTopics().names().get(10, TimeUnit.SECONDS).contains(TOPIC));
+            admin.createTopics(List.of(new NewTopic(TOPIC, 2, (short) 1))).all().get(30, TimeUnit.SECONDS);
+            assertThat(admin.describeTopics(List.of(TOPIC)).allTopicNames()
+                    .get(10, TimeUnit.SECONDS).get(TOPIC).topicId()).isNotEqualTo(previous);
+        }
+    }
+
+    private void appendRecords(int count) throws Exception {
         try (KafkaProducer<byte[], byte[]> producer = new KafkaProducer<>(Map.of(
                 "bootstrap.servers", KAFKA.getBootstrapServers(),
                 "key.serializer", ByteArraySerializer.class.getName(),
@@ -371,6 +408,7 @@ class LiveTwoWorkerCdcAcceptanceTest extends ContainerTestBase {
         private final CdcWorkerTaskBackend workerB;
         private final AtomicInteger nextWorker = new AtomicInteger();
         private final AtomicInteger executedTasks = new AtomicInteger();
+        private final AtomicReference<String> lastFailure = new AtomicReference<>();
 
         private WorkerFleet(
                 CdcSourceRegistry sources,
@@ -463,6 +501,9 @@ class LiveTwoWorkerCdcAcceptanceTest extends ContainerTestBase {
                 }
                 TaskReport canonical = TaskReport.parseFrom(backend.getTaskStatus(handle));
                 boolean finished = canonical.getState() == TaskState.TASK_STATE_FINISHED;
+                if (canonical.getState() == TaskState.TASK_STATE_FAILED) {
+                    lastFailure.set(canonical.getError().getMessage());
+                }
                 WriteResultDescriptor write = finished
                         ? new WriteResultDescriptor(List.of(), 0, 0, new byte[0],
                                 backend.getCommitFragments(handle))
