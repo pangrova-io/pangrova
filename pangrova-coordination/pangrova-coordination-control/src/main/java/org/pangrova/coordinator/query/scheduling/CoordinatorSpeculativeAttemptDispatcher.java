@@ -27,7 +27,7 @@ public final class CoordinatorSpeculativeAttemptDispatcher implements Speculativ
     }
 
     @Override
-    public TaskRequest replacementTemplate(TaskRequest issued) {
+    public TaskRequest allocationTemplateForReplacement(TaskRequest issued) {
         var options = issued.getExecutionOptions();
         var output = options.getWrite().getOutputBinding();
         if (!output.hasPhysical()) {

@@ -372,7 +372,7 @@ public class SpeculativeTaskLauncher {
     private SubmitTaskRequest bindReplacement(SubmitTaskRequest original, String replacementId,
             PlacementWorker target) {
         var targeted = taskDispatcher.bindWorkerIdentity(cloneWithNewTaskId(
-                taskDispatcher.replacementTemplate(original.taskRequest()), replacementId), target);
+                taskDispatcher.allocationTemplateForReplacement(original.taskRequest()), replacementId), target);
         return taskDispatcher.bindSourceInput(taskDispatcher.bindControlIdentity(targeted));
     }
 

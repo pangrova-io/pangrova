@@ -160,7 +160,7 @@ class SpeculativeExecutionWiringTest {
         var otherOwner = original.toBuilder();
         otherOwner.getAttemptBuilder().getExecutionOwnerBuilder().setOwnerIncarnation("another-incarnation");
         for (TaskRequest invalid : List.of(changedSnapshot.build(), otherTenant.build(), otherOwner.build())) {
-            assertThatThrownBy(() -> adapter.replacementTemplate(invalid)).isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(() -> adapter.allocationTemplateForReplacement(invalid)).isInstanceOf(IllegalStateException.class);
         }
     }
 

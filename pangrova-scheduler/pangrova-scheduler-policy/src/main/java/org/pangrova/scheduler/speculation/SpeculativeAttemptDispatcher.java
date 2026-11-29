@@ -14,7 +14,7 @@ import org.pangrova.scheduler.api.placement.PlacementWorker;
 public interface SpeculativeAttemptDispatcher {
 
     /** Restores the admitted output allocation before assigning a replacement identity. */
-    TaskRequest replacementTemplate(TaskRequest issued);
+    TaskRequest allocationTemplateForReplacement(TaskRequest issued);
 
     SubmitTaskRequest bindWorkerIdentity(SubmitTaskRequest request, PlacementWorker worker);
 
