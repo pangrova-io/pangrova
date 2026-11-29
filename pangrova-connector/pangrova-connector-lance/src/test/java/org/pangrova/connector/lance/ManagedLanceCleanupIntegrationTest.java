@@ -1,11 +1,13 @@
 package org.pangrova.connector.lance;
 
+import org.pangrova.connector.api.enums.SourceObjectPurpose;
+import org.pangrova.connector.api.metadata.SourceCleanupBatch;
+import org.pangrova.connector.api.metadata.SourceObjectPage;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 
 import org.apache.arrow.memory.RootAllocator;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.pangrova.protocol.v2.SourceObjectPurpose;
 import org.pangrova.protocol.v2.LanceWriteOperation;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import java.nio.file.Files;
@@ -15,23 +17,23 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Actual PG issuance/drain/deletion receipts and official SDK object operations, never inferred from task status. */
+/** Actual PG issuance and drain receipts, including historical cleanup batches without object generations. */
 class ManagedLanceCleanupIntegrationTest extends ContainerTestBase {
     @TempDir Path directory;
 
     @Test
-    void committedCleanupDeletesOnlyJoinedWinnerSidecarsAndPreservesSdkHistory() throws Exception {
+    void committedPathInventoriesRetainSidecarsAndReadableSdkHistory() throws Exception {
         var fixture = fixture();
         var first = write(fixture, "create", 0, 7, 9); var accepted = first.accept();
         assertInvocationState(fixture, accepted.getMembershipId(), "DRAINED", 1);
         first.sdk().cleanup(first.allocation().executionId());
-        assertRoles(first, true);
-        assertDeletedCount(fixture, accepted.getMembershipId(), 1);
+        assertRoles(first);
+        assertDeletedCount(fixture, accepted.getMembershipId(), 0);
         first.sdk().cleanup(first.allocation().executionId());
-        assertDeletedCount(fixture, accepted.getMembershipId(), 1);
+        assertDeletedCount(fixture, accepted.getMembershipId(), 0);
         var appended = write(fixture, "append", 1, 11); var second = appended.accept();
         appended.sdk().cleanup(appended.allocation().executionId());
-        assertRoles(appended, true); assertRoles(first, true);
+        assertRoles(appended); assertRoles(first);
         try (var allocator = new RootAllocator()) {
             assertThat(first.sdk().read(accepted, allocator)).containsExactly(List.of(7), List.of(9));
             assertThat(appended.sdk().read(second, allocator)).containsExactly(List.of(7), List.of(9), List.of(11));
@@ -41,7 +43,7 @@ class ManagedLanceCleanupIntegrationTest extends ContainerTestBase {
     }
 
     @Test
-    void sealedAbortedCandidateDeletesAllUnreferencedObjectsOnlyAfterActualJoinReceipts() throws Exception {
+    void abortedPathInventoryRetainsUnreferencedObjectsEvenAfterSdkJoins() throws Exception {
         var fixture = fixture(); var prepared = write(fixture, "aborted", 0, 17);
         for (var page : prepared.pages()) fixture.registerObjects(prepared.allocation().executionId(), page);
         var candidate = prepared.pages().get(0).getPublication().getCandidate();
@@ -50,11 +52,11 @@ class ManagedLanceCleanupIntegrationTest extends ContainerTestBase {
         assertInvocationState(fixture, candidate.getMembershipId(), "DRAINED", 1);
         prepared.sdk().cleanup(prepared.allocation().executionId());
         for (var page : prepared.pages()) for (var object : page.getObjectPage().getObjectsList()) {
-            assertThat(Files.exists(Path.of(candidate.getDatasetUri()).resolve(object.getRelativePath()))).isFalse();
+            assertThat(Files.size(Path.of(candidate.getDatasetUri()).resolve(object.getRelativePath()))).isEqualTo(object.getSizeBytes());
         }
-        assertDeletedCount(fixture, candidate.getMembershipId(), candidateCount(prepared));
+        assertDeletedCount(fixture, candidate.getMembershipId(), 0);
         prepared.sdk().cleanup(prepared.allocation().executionId());
-        assertDeletedCount(fixture, candidate.getMembershipId(), candidateCount(prepared));
+        assertDeletedCount(fixture, candidate.getMembershipId(), 0);
         assertThat(fixture.journal().getEntry(prepared.allocation().executionId()).orElseThrow().state()).isEqualTo(WriteCommitState.ABORTED);
         assertThatThrownBy(() -> fixture.reference(candidate.getDatasetUri(), 0)).hasMessageContaining("No accepted source");
         assertThatThrownBy(() -> prepared.accept()).isInstanceOf(IllegalStateException.class);
@@ -75,7 +77,7 @@ class ManagedLanceCleanupIntegrationTest extends ContainerTestBase {
                     .isEqualTo(object.getSizeBytes());
         }
         prepared.accept(); assertInvocationState(fixture, page.getCommitFingerprint(), "DRAINED", 1);
-        prepared.sdk().cleanup(execution); assertRoles(prepared, true);
+        prepared.sdk().cleanup(execution); assertRoles(prepared);
     }
 
     @Test
@@ -94,24 +96,64 @@ class ManagedLanceCleanupIntegrationTest extends ContainerTestBase {
     }
 
     @Test
-    void lostDeleteReplyReconcilesSameMarkedBatchAndActualIdempotentSdkDeletion() throws Exception {
-        var fixture = fixture(); var prepared = write(fixture, "delete-unknown", 0, 29); var accepted = prepared.accept();
-        var request = fixture.cleanupRequest(prepared.allocation().executionId()).orElseThrow();
-        var unobserved = prepared.sdk().cleanupPage(request);
-        assertThat(unobserved.getSdkJoined()).isTrue();
+    void historicalDeletingBatchCannotRemoveASameLengthReplacementOrRecordDeletion() throws Exception {
+        var fixture = fixture();
+        var prepared = write(fixture, "old-delete", 0, 29);
+        var accepted = prepared.accept();
+        String execution = prepared.allocation().executionId();
+        var sidecar = prepared.pages().stream().flatMap(page -> page.getObjectPage().getObjectsList().stream())
+                .filter(object -> object.getPurpose() == org.pangrova.protocol.v2.SourceObjectPurpose.SOURCE_OBJECT_PURPOSE_WINNER_SIDECAR)
+                .findFirst().orElseThrow();
+        var references = List.of(new SourceObjectPage.ObjectReference(
+                sidecar.getRelativePath(), sidecar.getSizeBytes(), SourceObjectPurpose.WINNER_SIDECAR));
+        var batch = new SourceCleanupBatch(execution, accepted.getMembershipId(), "a".repeat(32),
+                accepted.getDatasetUri(), references, SourceObjectPage.digest(references));
+        try (var connection = fixture.dataSource().getConnection()) {
+            connection.setAutoCommit(false);
+            try (var insert = connection.prepareStatement("INSERT INTO managed_source_cleanup_batches "
+                    + "(cleanup_id,fingerprint,objects_sha256,object_count,state,reserved_at)"
+                    + " VALUES (?,?,?,1,'DELETING',clock_timestamp())");
+                 var mark = connection.prepareStatement("UPDATE managed_source_objects SET cleanup_id=? "
+                    + "WHERE fingerprint=? AND relative_path=?")) {
+                insert.setString(1, batch.cleanupId());
+                insert.setString(2, batch.fingerprint());
+                insert.setBytes(3, batch.sha256());
+                assertThat(insert.executeUpdate()).isOne();
+                mark.setString(1, batch.cleanupId());
+                mark.setString(2, batch.fingerprint());
+                mark.setString(3, sidecar.getRelativePath());
+                assertThat(mark.executeUpdate()).isOne();
+            }
+            connection.commit();
+        }
+        Path path = Path.of(accepted.getDatasetUri()).resolve(sidecar.getRelativePath());
+        byte[] replacement = Files.readAllBytes(path);
+        replacement[0] ^= 1;
+        Path swapped = Files.createTempFile(path.getParent(), "replacement", ".pb");
+        Files.write(swapped, replacement);
+        Files.move(swapped, path, java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        assertThat(fixture.cleanupRequest(execution)).isEmpty();
+        var request = fixture.legacyCleanupRequest(batch);
+        assertThatThrownBy(() -> prepared.sdk().cleanupPage(request)).hasMessageContaining("storage generation");
+        assertThatThrownBy(() -> fixture.authority().completeCleanup(fixture.reservation(execution), batch))
+                .hasMessageContaining("storage generation");
+        assertThat(Files.readAllBytes(path)).isEqualTo(replacement);
         assertDeletedCount(fixture, accepted.getMembershipId(), 0);
-        var replay = fixture.cleanupRequest(prepared.allocation().executionId()).orElseThrow();
-        assertThat(replay.getCleanupId()).isEqualTo(request.getCleanupId());
-        assertThat(replay.getObjectsList()).isEqualTo(request.getObjectsList());
-        assertThat(replay.getObjectsSha256()).isEqualTo(request.getObjectsSha256());
-        var result = prepared.sdk().cleanupPage(replay); assertThat(result).isEqualTo(unobserved);
-        assertThatThrownBy(() -> fixture.completeCleanup(prepared.allocation().executionId(), result.toBuilder().setDeletedCount(0).build()))
-                .isInstanceOf(IllegalArgumentException.class);
-        assertDeletedCount(fixture, accepted.getMembershipId(), 0);
-        fixture.completeCleanup(prepared.allocation().executionId(), result);
-        fixture.completeCleanup(prepared.allocation().executionId(), result);
-        assertDeletedCount(fixture, accepted.getMembershipId(), 1);
-        try (var allocator = new RootAllocator()) { assertThat(prepared.sdk().read(accepted, allocator)).containsExactly(List.of(29)); }
+        try (var connection = fixture.dataSource().getConnection();
+             var check = connection.prepareStatement("SELECT b.state,b.deleted_at,h.reason FROM managed_source_cleanup_batches b "
+                    + "JOIN managed_source_cleanup_holds h USING(cleanup_id) WHERE b.cleanup_id=?")) {
+            check.setString(1, batch.cleanupId());
+            try (var result = check.executeQuery()) {
+                assertThat(result.next()).isTrue();
+                assertThat(result.getString(1)).isEqualTo("DELETING");
+                assertThat(result.getTimestamp(2)).isNull();
+                assertThat(result.getString(3)).isEqualTo("MISSING_STORAGE_GENERATION");
+            }
+        }
+        try (var allocator = new RootAllocator()) {
+            assertThat(prepared.sdk().read(accepted, allocator)).containsExactly(List.of(29));
+        }
     }
 
     @Test
@@ -123,7 +165,7 @@ class ManagedLanceCleanupIntegrationTest extends ContainerTestBase {
         assertInvocationState(fixture, accepted.getMembershipId(), "ISSUED", 1);
         assertInvocationState(fixture, accepted.getMembershipId(), "DRAINED", 1);
         prepared.sdk().cleanup(prepared.allocation().executionId()); assertDeletedCount(fixture, accepted.getMembershipId(), 0);
-        assertRoles(prepared, false);
+        assertRoles(prepared);
         try (var allocator = new RootAllocator()) { assertThat(prepared.sdk().read(accepted, allocator)).containsExactly(List.of(31)); }
     }
 
@@ -132,17 +174,14 @@ class ManagedLanceCleanupIntegrationTest extends ContainerTestBase {
         return LancePgSdkTestInputs.write(fixture, directory, directory.resolve("table.lance").toString(), name,
                 base == 0 ? LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE : LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND, base, values);
     }
-    private static long candidateCount(LancePgSdkTestInputs.Prepared prepared) {
-        return prepared.pages().stream().mapToLong(page -> page.getObjectPage().getObjectsCount()).sum();
-    }
-    private static void assertRoles(LancePgSdkTestInputs.Prepared prepared, boolean deleted) throws Exception {
+    private static void assertRoles(LancePgSdkTestInputs.Prepared prepared) throws Exception {
         int sidecars = 0; int sources = 0;
         for (var page : prepared.pages()) for (var object : page.getObjectPage().getObjectsList()) {
             var path = Path.of(page.getPublication().getCandidate().getDatasetUri()).resolve(object.getRelativePath());
-            if (object.getPurpose() == SourceObjectPurpose.SOURCE_OBJECT_PURPOSE_WINNER_SIDECAR) {
-                sidecars++; assertThat(Files.exists(path)).isEqualTo(!deleted);
+            if (object.getPurpose() == org.pangrova.protocol.v2.SourceObjectPurpose.SOURCE_OBJECT_PURPOSE_WINNER_SIDECAR) {
+                sidecars++; assertThat(Files.exists(path)).isTrue();
             } else {
-                assertThat(object.getPurpose()).isEqualTo(SourceObjectPurpose.SOURCE_OBJECT_PURPOSE_SOURCE);
+                assertThat(object.getPurpose()).isEqualTo(org.pangrova.protocol.v2.SourceObjectPurpose.SOURCE_OBJECT_PURPOSE_SOURCE);
                 sources++; assertThat(Files.size(path)).isEqualTo(object.getSizeBytes());
             }
         }

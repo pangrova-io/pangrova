@@ -15,6 +15,15 @@ authority. The connector never opens its own JDBC connection.
 > version. Row-level `UPDATE`/`DELETE`/`MERGE`, column DDL, views, system tables, and table
 > maintenance are not supported by this adapter.
 
+### Physical cleanup after commit or abort
+
+PostgreSQL retains cleanup candidates whose registration records only the path, byte length,
+and purpose. This includes unpublished objects after abort and transaction sidecars after
+publication. A replacement can have the same length, and an S3 delete marker can conceal a
+live version. Operators can query `managed_source_cleanup_holds` by execution or fingerprint
+for the retained paths and the reason `MISSING_STORAGE_GENERATION`. Published snapshots,
+including inherited files, remain readable under their original membership.
+
 ## Prerequisites
 
 - A Native runtime with Lance FFI support. Build it with

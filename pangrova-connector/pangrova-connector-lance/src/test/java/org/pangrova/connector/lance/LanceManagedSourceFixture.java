@@ -392,21 +392,27 @@ public final class LanceManagedSourceFixture {
         var reservation = Optional.ofNullable(reservations.get(execution)).orElseThrow();
         return authority.reserveCleanup(reservation).map(batch -> {
             cleanupBatches.put(batch.cleanupId(), batch);
-            var request = org.pangrova.protocol.v2.CleanupSourceObjectsRequest.newBuilder().setCatalog(catalog)
-                    .setSecurity(SecurityContext.newBuilder().setTenantId(TENANT).setPrincipal(PRINCIPAL))
-                    .setExecutionId(execution).setCommitFingerprint(batch.fingerprint()).setExecutionOwner(owner(owned.get(execution)))
-                    .setControlEpoch(1).setDeadlineEpochMs(Instant.now().plusSeconds(30).toEpochMilli())
-                    .setCleanupId(batch.cleanupId()).setDatasetUri(batch.datasetUri())
-                    .setObjectsSha256(org.pangrova.protocol.v2.Checksum.newBuilder()
-                            .setAlgorithm(org.pangrova.protocol.v2.Checksum.Algorithm.ALGORITHM_SHA256)
-                            .setDigest(ByteString.copyFrom(batch.sha256())));
-            for (var object : batch.objects()) request.addObjects(org.pangrova.protocol.v2.PreparedSourceObject.newBuilder()
-                    .setRelativePath(object.relativePath()).setSizeBytes(object.sizeBytes())
-                    .setPurpose(object.purpose() == SourceObjectPurpose.SOURCE
-                            ? org.pangrova.protocol.v2.SourceObjectPurpose.SOURCE_OBJECT_PURPOSE_SOURCE
-                            : org.pangrova.protocol.v2.SourceObjectPurpose.SOURCE_OBJECT_PURPOSE_WINNER_SIDECAR));
-            return request.build();
+            return legacyCleanupRequest(batch);
         });
+    }
+
+    org.pangrova.protocol.v2.CleanupSourceObjectsRequest legacyCleanupRequest(
+            org.pangrova.connector.api.metadata.SourceCleanupBatch batch) {
+        String execution = batch.executionId();
+        var request = org.pangrova.protocol.v2.CleanupSourceObjectsRequest.newBuilder().setCatalog(catalog)
+                .setSecurity(SecurityContext.newBuilder().setTenantId(TENANT).setPrincipal(PRINCIPAL))
+                .setExecutionId(execution).setCommitFingerprint(batch.fingerprint()).setExecutionOwner(owner(owned.get(execution)))
+                .setControlEpoch(1).setDeadlineEpochMs(Instant.now().plusSeconds(30).toEpochMilli())
+                .setCleanupId(batch.cleanupId()).setDatasetUri(batch.datasetUri())
+                .setObjectsSha256(org.pangrova.protocol.v2.Checksum.newBuilder()
+                        .setAlgorithm(org.pangrova.protocol.v2.Checksum.Algorithm.ALGORITHM_SHA256)
+                        .setDigest(ByteString.copyFrom(batch.sha256())));
+        for (var object : batch.objects()) request.addObjects(org.pangrova.protocol.v2.PreparedSourceObject.newBuilder()
+                .setRelativePath(object.relativePath()).setSizeBytes(object.sizeBytes())
+                .setPurpose(object.purpose() == SourceObjectPurpose.SOURCE
+                        ? org.pangrova.protocol.v2.SourceObjectPurpose.SOURCE_OBJECT_PURPOSE_SOURCE
+                        : org.pangrova.protocol.v2.SourceObjectPurpose.SOURCE_OBJECT_PURPOSE_WINNER_SIDECAR));
+        return request.build();
     }
 
     public void completeCleanup(String execution, org.pangrova.protocol.v2.CleanupSourceObjectsResult result) {

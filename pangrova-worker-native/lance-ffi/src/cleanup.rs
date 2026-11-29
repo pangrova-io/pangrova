@@ -1,10 +1,8 @@
 //! Deletes only an exact bounded authority reservation; never discovers storage objects.
-use std::sync::Arc;
-use lance_io::object_store::{ObjectStore, ObjectStoreRegistry};
 use prost::Message;
 use sha2::{Digest, Sha256};
 use crate::canonical::pangrova::protocol::v2 as wire;
-use crate::{AtomicCommitStore, StorageContext};
+use crate::StorageContext;
 
 pub(crate) async fn cleanup(storage: &StorageContext, request: wire::CleanupSourceObjectsRequest)
         -> Result<wire::CleanupSourceObjectsResult, String> {
@@ -41,23 +39,6 @@ pub(crate) async fn cleanup(storage: &StorageContext, request: wire::CleanupSour
     if expected.algorithm != wire::checksum::Algorithm::Sha256 as i32 || expected.digest != digest.finalize().to_vec() {
         return Err("Cleanup object proof differs from the authority reservation".into());
     }
-    let params = storage.params(AtomicCommitStore::for_uri(&request.dataset_uri)?.store_params());
-    let (store, base) = ObjectStore::from_uri_and_params(Arc::new(ObjectStoreRegistry::default()),
-        &request.dataset_uri, &params).await.map_err(|error| error.to_string())?;
-    // Every SDK call is awaited. A deadline/HTTP cancellation cannot manufacture a joined receipt.
-    for object in &request.objects {
-        let path = crate::object_path(&base, &object.relative_path)?;
-        match store.inner.head(&path).await {
-            Ok(metadata) if metadata.size as u64 != object.size_bytes => return Err("Cleanup object size changed".into()),
-            Ok(_) => {},
-            Err(object_store::Error::NotFound { .. }) => continue,
-            Err(error) => return Err(format!("Cleanup HEAD outcome unknown: {error}")),
-        }
-        match store.inner.delete(&path).await {
-            Ok(()) | Err(object_store::Error::NotFound { .. }) => {},
-            Err(error) => return Err(format!("Cleanup DELETE outcome unknown: {error}")),
-        }
-    }
-    Ok(wire::CleanupSourceObjectsResult { cleanup_id: request.cleanup_id,
-        objects_sha256: request.objects_sha256, deleted_count: request.objects.len() as u32, sdk_joined: true })
+    // A matching HEAD length (or a missing key) cannot attest to the original PUT.
+    Err("Object cleanup lacks a write-time storage generation".into())
 }
