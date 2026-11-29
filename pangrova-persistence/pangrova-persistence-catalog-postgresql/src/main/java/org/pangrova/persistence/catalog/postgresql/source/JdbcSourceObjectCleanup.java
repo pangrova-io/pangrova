@@ -48,7 +48,8 @@ final class JdbcSourceObjectCleanup {
         }
         List<SourceObjectPage.ObjectReference> objects = new ArrayList<>();
         try (var statement = connection
-            .prepareStatement("SELECT o.relative_path,o.size_bytes,o.purpose FROM managed_source_objects o "
+            .prepareStatement("SELECT o.relative_path,o.size_bytes,o.purpose,o.s3_version_id "
+            + "FROM managed_source_objects o "
             + "WHERE o.fingerprint=? AND o.cleanup_id IS NULL AND o.deleted_at IS NULL AND o.s3_version_id IS NOT NULL "
             + (accepted ? "AND o.purpose='WINNER_SIDECAR' " : "")
             + "AND NOT EXISTS (SELECT 1 FROM managed_source_objects other JOIN managed_source_publications p "
@@ -60,7 +61,7 @@ final class JdbcSourceObjectCleanup {
             try (var result = statement.executeQuery()) {
                 while (result.next()) objects.add(new SourceObjectPage.ObjectReference(result.getString(1), result
                     .getLong(2),
-                    SourceObjectPurpose.valueOf(result.getString(3))));
+                    SourceObjectPurpose.valueOf(result.getString(3)), result.getString(4)));
             }
         }
         if (objects.isEmpty()) return Optional.empty();
@@ -97,15 +98,8 @@ final class JdbcSourceObjectCleanup {
             || !Arrays.equals(actual.sha256(), expected.sha256())) {
             throw new IllegalArgumentException("Object deletion receipt differs from its authoritative reservation");
         }
-        try (var statement = connection.prepareStatement("SELECT 1 FROM managed_source_objects "
-            + "WHERE fingerprint=? AND cleanup_id=? AND s3_version_id IS NULL LIMIT 1")) {
-            statement.setString(1, reservation.fingerprint());
-            statement.setString(2, expected.cleanupId());
-            try (var result = statement.executeQuery()) {
-                if (result.next()) {
-                    throw new IllegalStateException("Object cleanup lacks a write-time storage generation");
-                }
-            }
+        if (actual.objects().stream().anyMatch(object -> object.s3VersionId().isEmpty())) {
+            throw new IllegalStateException("Object cleanup lacks a write-time storage generation");
         }
         try (var statement = connection
             .prepareStatement("UPDATE managed_source_objects SET deleted_at=COALESCE(deleted_at,clock_timestamp()) "
@@ -144,14 +138,15 @@ final class JdbcSourceObjectCleanup {
             }
         }
         try (var statement = connection
-            .prepareStatement("SELECT relative_path,size_bytes,purpose FROM managed_source_objects "
+            .prepareStatement("SELECT relative_path,size_bytes,purpose,COALESCE(s3_version_id,'') "
+            + "FROM managed_source_objects "
             + "WHERE fingerprint=? AND cleanup_id=? ORDER BY relative_path COLLATE \"C\" FOR UPDATE")) {
             statement.setString(1, reservation.fingerprint());
             statement.setString(2, id);
             try (var result = statement.executeQuery()) {
                 while (result.next()) objects.add(new SourceObjectPage.ObjectReference(result.getString(1), result
                     .getLong(2),
-                    SourceObjectPurpose.valueOf(result.getString(3))));
+                    SourceObjectPurpose.valueOf(result.getString(3)), result.getString(4)));
             }
         }
         if (objects.size() != count) throw new IllegalStateException("Cleanup batch membership changed");

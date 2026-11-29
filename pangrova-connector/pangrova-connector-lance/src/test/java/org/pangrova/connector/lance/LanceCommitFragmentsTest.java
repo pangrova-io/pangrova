@@ -43,6 +43,10 @@ class LanceCommitFragmentsTest {
         assertRejected(fragment.toBuilder().setTransaction(fragment.getTransaction().toBuilder()
                 .setRelativeObjectKey("../../transaction.pb")).build());
         assertRejected(fragment.toBuilder().setTransaction(fragment.getTransaction().toBuilder()
+                .setS3VersionId("null")).build());
+        assertRejected(fragment.toBuilder().setTransaction(fragment.getTransaction().toBuilder()
+                .setS3VersionId("v".repeat(1025))).build());
+        assertRejected(fragment.toBuilder().setTransaction(fragment.getTransaction().toBuilder()
                 .setTenantId("other-tenant")).build());
         assertRejected(fragment.toBuilder().setTransaction(fragment.getTransaction().toBuilder()
                 .setGeneration("other-generation")).build());

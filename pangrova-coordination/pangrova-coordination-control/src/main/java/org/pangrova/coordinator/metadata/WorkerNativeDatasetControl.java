@@ -160,6 +160,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             for (var object : batch.objects()) {
                 request.addObjects(org.pangrova.protocol.v2.PreparedSourceObject.newBuilder()
                         .setRelativePath(object.relativePath()).setSizeBytes(object.sizeBytes())
+                        .setS3VersionId(object.s3VersionId())
                         .setPurpose(object.purpose() == SourceObjectPurpose.SOURCE
                                 ? org.pangrova.protocol.v2.SourceObjectPurpose.SOURCE_OBJECT_PURPOSE_SOURCE
                                 : org.pangrova.protocol.v2.SourceObjectPurpose.SOURCE_OBJECT_PURPOSE_WINNER_SIDECAR));
@@ -446,7 +447,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                     page.getObjectsList().stream()
                             .map(object -> new SourceObjectPage.ObjectReference(
                                     object.getRelativePath(), object.getSizeBytes(),
-                                    objectPurpose(object.getPurpose())))
+                                    objectPurpose(object.getPurpose()), object.getS3VersionId()))
                             .toList(),
                     page.getSha256().getDigest().toByteArray(), page.getIsLast());
             return new PreparationPage(publication, objects);

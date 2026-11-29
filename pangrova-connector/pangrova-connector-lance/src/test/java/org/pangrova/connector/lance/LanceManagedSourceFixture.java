@@ -102,6 +102,14 @@ public final class LanceManagedSourceFixture {
     private final Map<String, org.pangrova.connector.api.metadata.SourcePublicationReservation> reservations
             = new ConcurrentHashMap<>();
 
+    @FunctionalInterface
+    interface SidecarReader {
+        byte[] read(String uri, org.pangrova.protocol.v2.LanceTransactionReference reference)
+                throws java.io.IOException;
+    }
+
+    private final SidecarReader sidecarReader;
+
     public LanceManagedSourceFixture() {
         this("test-lance", java.nio.file.Path.of(System.getProperty("java.io.tmpdir")));
     }
@@ -113,6 +121,19 @@ public final class LanceManagedSourceFixture {
 
     LanceManagedSourceFixture(String catalogName, java.nio.file.Path warehouse,
             CurrentModelAuthority models, ExecutionTransactionFence executionFence) {
+        this(catalogName, warehouse.toAbsolutePath().normalize().toString(), models, executionFence,
+                LanceManagedSourceFixture::readLocalSidecar);
+    }
+
+    LanceManagedSourceFixture(String catalogName, String warehouse, SidecarReader sidecarReader) {
+        this(catalogName, warehouse, GenerationAuthorityFixtures.modelAuthority(),
+                new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence(),
+                sidecarReader);
+    }
+
+    private LanceManagedSourceFixture(String catalogName, String warehouse, CurrentModelAuthority models,
+            ExecutionTransactionFence executionFence, SidecarReader sidecarReader) {
+        this.sidecarReader = sidecarReader;
         var postgres = LanceCatalogTestDatabase.instance();
         dataSource.setURL(postgres.getJdbcUrl());
         dataSource.setUser(postgres.getUsername());
@@ -121,7 +142,7 @@ public final class LanceManagedSourceFixture {
         var metadata = new PostgresCatalogDeploymentRepository(dataSource);
         var descriptor = metadata.getCatalogDescriptor(catalogName).orElseGet(() -> {
             var created = new CatalogDescriptor(catalogName, CatalogType.CONNECTOR, "lance", CatalogState.ACTIVE,
-                    Map.of("warehouse", warehouse.toAbsolutePath().normalize().toString()),
+                    Map.of("warehouse", warehouse),
                     "Real PG authority for SDK fixtures", Set.of(), UUID.randomUUID().toString(), 1);
             metadata.saveCatalogDescriptor(created);
             return created;
@@ -339,7 +360,8 @@ public final class LanceManagedSourceFixture {
                 sha(header.getObjectsSha256()), header.getInheritedMembership());
         authority.registerObjects(reservation, publication, new SourceObjectPage(page.getPageIndex(), page.getAfterPath(),
                 page.getObjectsList().stream().map(object -> new SourceObjectPage.ObjectReference(
-                        object.getRelativePath(), object.getSizeBytes(), objectPurpose(object.getPurpose()))).toList(), sha(page.getSha256()), page.getIsLast()));
+                        object.getRelativePath(), object.getSizeBytes(), objectPurpose(object.getPurpose()),
+                        object.getS3VersionId())).toList(), sha(page.getSha256()), page.getIsLast()));
         return publication;
     }
 
@@ -409,6 +431,7 @@ public final class LanceManagedSourceFixture {
                         .setDigest(ByteString.copyFrom(batch.sha256())));
         for (var object : batch.objects()) request.addObjects(org.pangrova.protocol.v2.PreparedSourceObject.newBuilder()
                 .setRelativePath(object.relativePath()).setSizeBytes(object.sizeBytes())
+                .setS3VersionId(object.s3VersionId())
                 .setPurpose(object.purpose() == SourceObjectPurpose.SOURCE
                         ? org.pangrova.protocol.v2.SourceObjectPurpose.SOURCE_OBJECT_PURPOSE_SOURCE
                         : org.pangrova.protocol.v2.SourceObjectPurpose.SOURCE_OBJECT_PURPOSE_WINNER_SIDECAR));
@@ -457,11 +480,10 @@ public final class LanceManagedSourceFixture {
                 if (reference.getSizeBytes() <= 0 || reference.getSizeBytes() > 64L * 1024 * 1024) {
                     throw new IllegalArgumentException("Fixture sidecar is unbounded");
                 }
-                var path = java.nio.file.Path.of(nativeOutput.datasetUri()).resolve(reference.getRelativeObjectKey());
-                if (java.nio.file.Files.size(path) != reference.getSizeBytes()) {
+                byte[] actual = sidecarReader.read(nativeOutput.datasetUri(), reference);
+                if (actual.length != reference.getSizeBytes()) {
                     throw new IllegalArgumentException("Actual fixture sidecar size differs from its receipt");
                 }
-                byte[] actual = java.nio.file.Files.readAllBytes(path);
                 if (!ProtocolChecksums.sha256(actual).equals(reference.getSha256())) {
                     throw new IllegalArgumentException("Actual fixture sidecar SHA-256 differs from its receipt");
                 }
@@ -469,6 +491,15 @@ public final class LanceManagedSourceFixture {
                 throw new IllegalArgumentException("Fixture winner does not name an actual Native sidecar", failure);
             }
         }
+    }
+
+    private static byte[] readLocalSidecar(String uri, org.pangrova.protocol.v2.LanceTransactionReference reference)
+            throws java.io.IOException {
+        var path = java.nio.file.Path.of(uri).resolve(reference.getRelativeObjectKey());
+        if (java.nio.file.Files.size(path) != reference.getSizeBytes()) {
+            throw new IllegalArgumentException("Actual fixture sidecar size differs from its receipt");
+        }
+        return java.nio.file.Files.readAllBytes(path);
     }
 
     public WriteOutputBinding allocatedBinding(String execution) { return allocation(execution).binding(); }

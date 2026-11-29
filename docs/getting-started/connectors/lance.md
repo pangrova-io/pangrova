@@ -17,6 +17,16 @@ authority. The connector never opens its own JDBC connection.
 
 ### Physical cleanup after commit or abort
 
+For a transaction sidecar on versioned S3, the Worker records the version ID returned by its
+successful PUT. Preparation reads that version and verifies the winning bytes. After the
+publication or abort barrier, cleanup can delete that exact version once all prepare calls
+have drained and the catalog releases the object. The Worker confirms the version is absent
+before PostgreSQL records deletion of that version. The receipt covers only the recorded
+version ID. If S3 accepted an earlier PUT whose reply was lost, a transport retry can create
+another version. Cleanup retains every unreported generation. Newer replacements and delete
+markers remain in place.
+A denied or unconfirmed request leaves its batch in `DELETING` for replay.
+
 PostgreSQL retains cleanup candidates whose registration records only the path, byte length,
 and purpose. This includes unpublished objects after abort and transaction sidecars after
 publication. A replacement can have the same length, and an S3 delete marker can conceal a

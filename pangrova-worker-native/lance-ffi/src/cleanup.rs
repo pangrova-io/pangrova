@@ -1,4 +1,5 @@
 //! Deletes only an exact bounded authority reservation; never discovers storage objects.
+use object_store::{aws::AmazonS3, path::Path, GetOptions, ObjectStore};
 use prost::Message;
 use sha2::{Digest, Sha256};
 use crate::canonical::pangrova::protocol::v2 as wire;
@@ -25,20 +26,38 @@ pub(crate) async fn cleanup(storage: &StorageContext, request: wire::CleanupSour
     let mut digest = Sha256::new();
     let mut previous = "";
     for object in &request.objects {
-        crate::validate_relative_object_key(&object.relative_path, "authoritative cleanup object")?;
-        if !object.relative_path.is_ascii() || object.relative_path.as_str() <= previous
-            || (object.purpose != wire::SourceObjectPurpose::Source as i32
-                && object.purpose != wire::SourceObjectPurpose::WinnerSidecar as i32) {
-            return Err("Cleanup objects have unknown purpose or conflicting order".into());
-        }
-        digest.update((object.relative_path.len() as u32).to_be_bytes()); digest.update(object.relative_path.as_bytes());
-        digest.update(object.size_bytes.to_be_bytes()); digest.update((object.purpose as u32).to_be_bytes());
+        if object.relative_path.as_str() <= previous { return Err("Cleanup objects are unordered".into()); }
+        crate::preparation::proof(object, &mut digest)?;
         previous = &object.relative_path;
     }
     let expected = request.objects_sha256.as_ref().ok_or("Missing cleanup SHA-256")?;
     if expected.algorithm != wire::checksum::Algorithm::Sha256 as i32 || expected.digest != digest.finalize().to_vec() {
         return Err("Cleanup object proof differs from the authority reservation".into());
     }
-    // A matching HEAD length (or a missing key) cannot attest to the original PUT.
-    Err("Object cleanup lacks a write-time storage generation".into())
+    if request.objects.iter().any(|object| object.s3_version_id.is_empty()) {
+        return Err("Object cleanup lacks a write-time storage generation".into());
+    }
+    let (store, base) = storage.versioned_s3(&request.dataset_uri, &security.tenant_id)?;
+    for object in &request.objects {
+        let path = crate::object_path(&base, &object.relative_path)?;
+        if version_exists(&store, &path, object).await? {
+            store.delete_version(&path, &object.s3_version_id).await.map_err(|e| format!("Exact S3 DELETE: {e}"))?;
+            if version_exists(&store, &path, object).await? {
+                return Err("The original S3 version remains after deletion".into());
+            }
+        }
+    }
+    Ok(wire::CleanupSourceObjectsResult { cleanup_id: request.cleanup_id,
+        objects_sha256: request.objects_sha256, deleted_count: request.objects.len() as u32, sdk_joined: true })
+}
+
+async fn version_exists(store: &AmazonS3, path: &Path, object: &wire::PreparedSourceObject) -> Result<bool, String> {
+    let options = GetOptions { head: true, version: Some(object.s3_version_id.clone()), ..Default::default() };
+    match store.get_opts(path, options).await {
+        Ok(response) if response.meta.version.as_deref() == Some(object.s3_version_id.as_str())
+            && response.meta.size as u64 == object.size_bytes => Ok(true),
+        Ok(_) => Err("Exact S3 HEAD differs from the winning version and size".into()),
+        Err(object_store::Error::NotFound { .. }) => Ok(false),
+        Err(error) => Err(format!("Exact S3 HEAD unconfirmed: {error}")),
+    }
 }

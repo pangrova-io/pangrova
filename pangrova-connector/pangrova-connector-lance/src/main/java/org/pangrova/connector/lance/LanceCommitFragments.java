@@ -120,6 +120,8 @@ final class LanceCommitFragments {
         if (reference.getSizeBytes() <= 0 || reference.getSizeBytes() > 64 * 1024 * 1024
                 || reference.getSha256().getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256
                 || reference.getSha256().getDigest().size() != 32
+                || (!reference.getS3VersionId().isEmpty() && (!allocation.datasetUri().startsWith("s3://")
+                        || reference.getS3VersionId().equals("null") || reference.getS3VersionIdBytes().size() > 1024))
                 || !reference.getRelativeObjectKey().equals(expected)) {
             throw new IllegalArgumentException("Lance fragment reference location or bounds are invalid");
         }

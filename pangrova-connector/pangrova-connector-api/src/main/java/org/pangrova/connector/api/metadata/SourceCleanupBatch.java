@@ -6,7 +6,7 @@ import org.pangrova.common.api.annotation.Experimental;
 import java.security.MessageDigest;
 import java.util.List;
 
-/** Exact immutable object deletion set already marked by the sole catalog authority. */
+/** Exact registered object generations marked by the catalog; other versions of a key remain outside the batch. */
 @Experimental
 public record SourceCleanupBatch(String executionId, String fingerprint, String cleanupId,
         String datasetUri, List<SourceObjectPage.ObjectReference> objects, byte[] sha256) {

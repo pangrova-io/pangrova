@@ -40,14 +40,19 @@ final class JdbcSourceObjectRegistrar {
         }
         if (page.index() > 0) requirePreviousCursor(connection, reservation.fingerprint(), page);
         for (var object : page.objects()) {
+            if (!object.s3VersionId().isEmpty() && !reservation.base().datasetUri().startsWith("s3://")) {
+                throw new IllegalArgumentException("S3 version supplied for a different storage authority");
+            }
             requireUnaccepted(connection, deployment, reservation, object.relativePath());
             try (var statement = connection
                 .prepareStatement("INSERT INTO "
-                + "managed_source_objects(fingerprint,relative_path,size_bytes,purpose) VALUES(?,?,?,?)")) {
+                + "managed_source_objects(fingerprint,relative_path,size_bytes,purpose,s3_version_id) "
+                + "VALUES(?,?,?,?,NULLIF(?,''))")) {
                 statement.setString(1, reservation.fingerprint());
                 statement.setString(2, object.relativePath());
                 statement.setLong(3, object.sizeBytes());
                 statement.setString(4, object.purpose().name());
+                statement.setString(5, object.s3VersionId());
                 statement.executeUpdate();
             }
         }
@@ -170,14 +175,15 @@ final class JdbcSourceObjectRegistrar {
         long count = 0;
         boolean manifest = false;
         try (var statement = connection
-            .prepareStatement("SELECT relative_path,size_bytes,purpose FROM managed_source_objects "
+            .prepareStatement("SELECT relative_path,size_bytes,purpose,COALESCE(s3_version_id,'') "
+            + "FROM managed_source_objects "
             + "WHERE fingerprint=? ORDER BY relative_path COLLATE \"C\"")) {
             statement.setString(1, reservation.fingerprint());
             statement.setFetchSize(SourceObjectPage.MAX_PAGE_OBJECTS);
             try (var result = statement.executeQuery()) {
                 while (result.next()) {
                     var object = new SourceObjectPage.ObjectReference(result.getString(1), result.getLong(2),
-                        SourceObjectPurpose.valueOf(result.getString(3)));
+                        SourceObjectPurpose.valueOf(result.getString(3)), result.getString(4));
                     digest.update(SourceObjectPage.proof(object));
                     count = Math.addExact(count, 1);
                     manifest |= object.purpose() == SourceObjectPurpose.SOURCE && object.relativePath()
