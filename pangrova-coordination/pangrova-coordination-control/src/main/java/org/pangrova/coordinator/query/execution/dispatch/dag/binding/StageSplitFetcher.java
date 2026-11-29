@@ -2,7 +2,7 @@ package org.pangrova.coordinator.query.execution.dispatch.dag.binding;
 
 import org.pangrova.planner.enums.StagePlanMode;
 import org.pangrova.coordinator.query.execution.split.QuerySplit;
-import org.pangrova.connector.api.metadata.SplitPlanningBudget.FileGranularity;
+import org.pangrova.connector.api.enums.FileGranularity;
 
 import java.util.List;
 import java.util.Map;

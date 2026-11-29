@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg;
 
+import org.pangrova.connector.iceberg.enums.IcebergCommitCompletion;
 import org.pangrova.connector.iceberg.enums.IcebergCommitOutcome;
 
 import org.apache.iceberg.exceptions.CommitStateUnknownException;
@@ -103,7 +104,7 @@ class IcebergCommitExecutorTest {
                 awaitUninterruptibly(release);
             }, "lake.orders");
 
-            assertThat(completion).isEqualTo(IcebergCommitExecutor.Completion.VERIFIED_AFTER_TIMEOUT);
+            assertThat(completion).isEqualTo(IcebergCommitCompletion.VERIFIED_AFTER_TIMEOUT);
             assertThat(commitRan).isTrue();
         } finally {
             release.countDown();

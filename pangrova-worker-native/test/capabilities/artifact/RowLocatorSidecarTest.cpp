@@ -3,62 +3,48 @@
 
 #include <gtest/gtest.h>
 
-#include <chrono>
 #include <filesystem>
 #include <string>
 #include <vector>
 
+#include "TestTempDirectory.h"
 #include "capabilities/artifact/RowLocatorSidecar.h"
 
 namespace pangrova::artifact::test {
 namespace {
 
-class TestFile final {
- public:
-  TestFile() {
-    path_ = std::filesystem::temp_directory_path() /
-        ("pangrova-row-locators-" + std::to_string(
-            std::chrono::steady_clock::now().time_since_epoch().count()));
-  }
-  ~TestFile() {
-    std::error_code ignored;
-    std::filesystem::remove(path_, ignored);
-  }
-  const std::string path() const { return path_.string(); }
-
- private:
-  std::filesystem::path path_;
-};
-
 TEST(RowLocatorSidecarTest, RoundTripsUnsignedPhysicalPositions) {
-  TestFile file;
+  pangrova::test::TestTempDirectory directory;
+  const auto file = (directory.path() / "locators").string();
   const std::vector<uint64_t> positions{0, 7, 4'294'967'297ULL};
-  RowLocatorSidecar::writePhysicalRowPositions(file.path(), positions);
+  RowLocatorSidecar::writePhysicalRowPositions(file, positions);
 
   EXPECT_EQ(
-      RowLocatorSidecar::readPhysicalRowPositions(file.path(), 3),
+      RowLocatorSidecar::readPhysicalRowPositions(file, 3),
       positions);
 }
 
 TEST(RowLocatorSidecarTest, RejectsConfiguredEntryBound) {
-  TestFile file;
+  pangrova::test::TestTempDirectory directory;
+  const auto file = (directory.path() / "locators").string();
   const std::vector<uint64_t> positions{0, 1, 2};
-  RowLocatorSidecar::writePhysicalRowPositions(file.path(), positions);
+  RowLocatorSidecar::writePhysicalRowPositions(file, positions);
 
   EXPECT_THROW(
-      RowLocatorSidecar::readPhysicalRowPositions(file.path(), 2),
+      RowLocatorSidecar::readPhysicalRowPositions(file, 2),
       std::runtime_error);
 }
 
 TEST(RowLocatorSidecarTest, RejectsTrailingOrTruncatedBytes) {
-  TestFile file;
+  pangrova::test::TestTempDirectory directory;
+  const auto file = (directory.path() / "locators").string();
   const std::vector<uint64_t> positions{0, 1};
-  RowLocatorSidecar::writePhysicalRowPositions(file.path(), positions);
+  RowLocatorSidecar::writePhysicalRowPositions(file, positions);
   std::filesystem::resize_file(
-      file.path(), std::filesystem::file_size(file.path()) - 1);
+      file, std::filesystem::file_size(file) - 1);
 
   EXPECT_THROW(
-      RowLocatorSidecar::readPhysicalRowPositions(file.path(), 2),
+      RowLocatorSidecar::readPhysicalRowPositions(file, 2),
       std::runtime_error);
 }
 

@@ -10,6 +10,27 @@ exporter catalogue used by function-contract tests.
 
 ## Current capture
 
+On 2026-11-29 the macOS arm64 capture used the Lance sidecar version protocol
+at `ce361ffa4`. The current protobuf descriptors, capability handlers, JNI entry
+points and Lance control consumers were compiled and linked into the native
+library and function exporter. The packaged Worker handshake passed with
+PostgreSQL and both configured models. Each inventory reports the normalized
+descriptor SHA-256 `0672722c56d4b1bd764220db7a87554a2d00c335a527152896cfb971ab495974`.
+
+| Artifact | Bytes | SHA-256 | Capabilities / functions / models |
+| --- | ---: | --- | ---: |
+| Native library | 324794405 | `5a84ac44dacaf623c79b21fb410f9ecd402b5340c2b820d8035223d143ba0ad5` |  |
+| Worker inventory | 796871 | `7ab0c7b1b3ddb5f14a4b497cad9ab34162b16088cc9c183943ca67eee2e178c3` | 19 / 108 / 2 |
+| Function exporter catalogue | 784252 | `9f0f03f8fdd6a99d1821e52b71f32558e7dd216550d7e788bb0f51f5667a4cc3` | 9 / 92 / 0 |
+
+The Worker fixture preserves both model declarations exactly as advertised.
+Their deployment signatures include the normalized provider endpoint, which
+the test obtains from a mapped container port. A new provider can therefore
+produce different model and binding signatures. The function exporter has no
+configured model declarations.
+
+## Earlier November 28 cleanup receipt capture
+
 On 2026-11-28 the packaged macOS arm64 Worker handshake and the matching Native
 exporter captured the remote Shuffle cleanup receipt protocol. Java and Native
 protoc agree on all 20 normalized descriptors, with SHA-256

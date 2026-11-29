@@ -153,10 +153,41 @@ receipt establishes the logical outcome and leaves physical object cleanup to
 its own authority.
 
 For a Native physical Paimon append, the Coordinator resolves the table and
-durable binding once. Physical receipt validation and publication share the
-same observed snapshot marker. Verified closed-file receipts become Paimon
+durable binding once. Before a replacement attempt is issued, the Coordinator
+checks the original principal and tenant, and binds the admitted allocation to
+the original attempt to verify its issued file names and snapshot. It then
+uses the admitted allocation with the new attempt and Worker identity, giving
+the replacement its own sealed output path. Physical receipt validation and
+publication share the same observed snapshot marker. Verified closed-file receipts become Paimon
 SDK commit messages directly. The existing Worker SDK fragment format is
 decoded at its original boundary.
+
+Before HTTP dispatch, each Native physical attempt records its tenant, catalog
+incarnation and revision, target table, allocation and output-handle digests,
+write generation, base snapshot and exact file location on the fenced task
+issuance. PostgreSQL retains these fields and the original admission seal across
+task journal retirement. Operators can inspect both live and retired allocations
+for a specific query without resolving its table name against the current catalog.
+
+```sql
+SELECT task_id, worker_id, coordinator_id, owner_incarnation, owner_fencing_token,
+       physical_write_allocation, retired
+FROM physical_write_issuance_inventory
+WHERE query_id = $1
+ORDER BY task_id;
+```
+
+Each physical attempt contributes one row, including attempts whose files were
+published. The issuance transaction checks the indexed retired identities for
+a conflicting attempt. Routine query-status reads do not visit the inventory.
+Operators can count rows by tenant or query and measure archived bytes with
+`pg_total_relation_size('retired_physical_write_issuance')`. Match the sealed
+file location and allocation digest to the winning fragment and check the
+connector's published snapshot. An inventory row proves the allocation only.
+Retirement of its evidence requires provider proof of the actual object version
+and writer exit, plus reconciliation of the catalog publication and every
+protected reference. No age-based expiry applies. Older issued tasks lack this
+inventory. An empty result for those tasks leaves file ownership unknown.
 
 Paimon output handle version 5 binds a distinct SDK staging allocation. The
 handle preserves the catalog's data and changelog filename prefixes with an
@@ -168,7 +199,17 @@ and byte length of each reported allocated file that the SDK resolved under
 the original table root. Recovery can validate the recorded objects against
 the allocation and SDK messages without opening the table. Physical deletion
 still requires a durable absence decision, writer exit evidence, and
-authority to delete the exact object set.
+authority to delete the exact object set. On Linux, SDK fragment version 4
+records the containing directory identity and the closed file fingerprint from
+the same open directory. Recovery defers when a table or bucket directory has
+moved or been replaced. A missing filename can settle its receipt in the
+verified original directory. Recovery checks all SDK publication filenames against the
+observation inventory across the fragment set before deleting the first file.
+An incomplete inventory keeps the cleanup pending. Fragment versions 2 through 4
+record identities for data and changelog files. If an SDK message also publishes a
+separate index or a data-file sidecar, recovery retains the entire set, including the
+observed data files. Version 3 can verify and remove a present matching file and
+defers for an absent file.
 
 ### Problem Statement
 
@@ -193,7 +234,7 @@ statement's snapshot is resolved through a fresh read of the exact proof.
 
 | Scenario | Data State | Coordinator State | User Impact |
 |----------|-----------|-------------------|-------------|
-| Worker crash before commit fragment report | Staged files only | FAILED | Unreferenced files are eligible for delayed orphan cleanup |
+| Worker exits before reporting a commit fragment | The storage service may have accepted unpublished files | Task recovery may dispatch another attempt | Unreported files remain in storage. Deletion requires proof of writer exit, ownership of the exact objects and absence from protected publications. |
 | Coordinator crash before catalog commit | Durable PENDING intent | Unknown | New owner replays the exact intent under its execution fence |
 | Coordinator crash after catalog commit | Snapshot may be published; journal remains PENDING | Unknown | Recovery finds the fingerprint in Iceberg or Paimon snapshot history, skips physical append and retries index-event publication |
 | Catalog commit timeout | Outcome verified before failure: commit-marker proof, definite failure, or UNKNOWN | PENDING unless proven committed | Staged files and redo record are retained; recovery proves the result |

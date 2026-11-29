@@ -139,6 +139,7 @@ class PangrovaVeloxDataSource : public facebook::velox::connector::DataSource {
 
  private:
   void checkCancelled() const;
+  void prepareSplitDeletes(const split::SplitConfig& config);
   folly::CancellationSource cancellation_source_;
   folly::CancellationToken cancellation_token_{cancellation_source_.getToken()};
   std::shared_ptr<resource::TaskObjectReadBudget> read_budget_;
@@ -255,7 +256,21 @@ class PangrovaVeloxDataSource : public facebook::velox::connector::DataSource {
   std::unique_ptr<ParquetUuidReadPlan> parquet_uuid_read_plan_;
   bool reader_exhausted_ = false;
 
-  // Iceberg delete filter (operates directly on RowVector).
+  struct IcebergDeleteIdentity {
+    std::string source;
+    std::string snapshot;
+    std::string dataObject;
+    std::string file;
+    int64_t snapshotId;
+    int64_t dataSequence;
+    int64_t fileBytes;
+    std::shared_ptr<const facebook::velox::config::ConfigBase> storage;
+    std::vector<split::DeleteFileConfig> deletes;
+
+    bool operator==(const IcebergDeleteIdentity&) const = default;
+  };
+  // The current driver's filters can cover adjacent ranges of the same admitted object.
+  std::optional<IcebergDeleteIdentity> iceberg_delete_identity_;
   std::vector<std::unique_ptr<delete_filter::RowDeleteFilter>> delete_filters_;
 
   bool artifact_candidate_filter_enabled_ = false;

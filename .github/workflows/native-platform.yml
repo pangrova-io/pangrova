@@ -314,6 +314,8 @@ jobs:
 
       - name: Install and verify the native toolchain
         uses: ./.github/actions/setup-native-build
+        with:
+          recover-noble-gflags: ${{ fromJSON(inputs.platform).name == 'linux-x86_64' }}
 
       - name: Install macOS compiler cache and link prerequisites
         if: runner.os == 'macOS'

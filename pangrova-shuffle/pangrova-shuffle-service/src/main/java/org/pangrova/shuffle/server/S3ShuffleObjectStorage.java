@@ -1,17 +1,21 @@
 package org.pangrova.shuffle.server;
 
-import org.pangrova.shuffle.checksum.ShuffleChecksums;
+import org.pangrova.shuffle.server.exception.RejectedPutException;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
 import java.util.function.Supplier;
 
 import org.pangrova.shuffle.config.ShuffleServiceConfig;
 import org.pangrova.shuffle.server.enums.FailureKind;
+import org.pangrova.shuffle.server.enums.PutResult;
 import org.pangrova.shuffle.server.exception.ShuffleServiceException;
 
 import software.amazon.awssdk.awscore.AwsRequestOverrideConfiguration;
@@ -29,7 +33,7 @@ import software.amazon.awssdk.services.s3.model.DeleteObjectsRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
 import software.amazon.awssdk.services.s3.model.HeadObjectRequest;
-import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
+import software.amazon.awssdk.services.s3.model.ListObjectVersionsRequest;
 import software.amazon.awssdk.services.s3.model.ObjectIdentifier;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 import software.amazon.awssdk.services.s3.model.S3Exception;
@@ -40,6 +44,8 @@ final class S3ShuffleObjectStorage implements ShuffleObjectStorage {
     private static final int MAX_DELETE_OBJECTS = 1000;
     private static final int HTTP_CONFLICT = 409;
     private static final int HTTP_PRECONDITION_FAILED = 412;
+    private static final int HTTP_NOT_FOUND = 404;
+    private static final String MANIFEST_RESERVATION = "pangrova-manifest-reservation";
 
     private final S3Client client;
     private final String bucket;
@@ -92,30 +98,64 @@ final class S3ShuffleObjectStorage implements ShuffleObjectStorage {
     }
 
     @Override
-    public void putImmutable(
+    public PutResult putImmutable(
             String key, Supplier<InputStream> data, long sizeBytes, byte[] sha256) {
-        String objectKey = objectKey(key);
-        PutObjectRequest request = PutObjectRequest.builder()
+        return putImmutable(putRequest(key, sha256).build(), data, sizeBytes);
+    }
+
+    @Override
+    public PutResult putManifestNode(String key, byte[] bytes, byte[] sha256, UUID reservationId) {
+        var request = putRequest(key, sha256).metadata(Map.of(MANIFEST_RESERVATION, reservationId.toString())).build();
+        return putImmutable(request, () -> new ByteArrayInputStream(bytes), bytes.length);
+    }
+
+    private PutObjectRequest.Builder putRequest(String key, byte[] sha256) {
+        return PutObjectRequest.builder()
                 .bucket(bucket)
-                .key(objectKey)
+                .key(objectKey(key))
                 .checksumSHA256(Base64.getEncoder().encodeToString(sha256))
                 .overrideConfiguration(AwsRequestOverrideConfiguration.builder()
                         .putHeader("If-None-Match", "*")
-                        .build())
-                .build();
+                        .build());
+    }
+
+    private PutResult putImmutable(PutObjectRequest request, Supplier<InputStream> data, long sizeBytes) {
         try {
             client.putObject(request, RequestBody.fromContentProvider(
                     data::get, sizeBytes, "application/octet-stream"));
-        } catch (S3Exception conflict) {
-            if (conflict.statusCode() != HTTP_CONFLICT
-                    && conflict.statusCode() != HTTP_PRECONDITION_FAILED) {
-                throw conflict;
+        } catch (S3Exception rejection) {
+            String code = rejection.awsErrorDetails() == null ? null : rejection.awsErrorDetails().errorCode();
+            int status = rejection.statusCode();
+            if (status == HTTP_NOT_FOUND && "NoSuchBucket".equals(code)) {
+                throw new RejectedPutException("Shuffle object bucket does not exist", rejection);
             }
-            byte[] existing = get(key, sizeBytes);
-            if (!MessageDigest.isEqual(sha256, ShuffleChecksums.sha256(existing))) {
-                throw new IllegalStateException(
-                        "immutable shuffle object conflicts with existing content", conflict);
+            if ((status == HTTP_PRECONDITION_FAILED && "PreconditionFailed".equals(code))
+                    || (status == HTTP_CONFLICT && "ConditionalRequestConflict".equals(code))) {
+                return PutResult.CONDITIONAL_WRITE_REJECTED;
             }
+            throw rejection;
+        }
+        return PutResult.CONFIRMED;
+    }
+
+    @Override
+    public Optional<ManifestWriteReceipt> manifestWriteReceipt(StoredVersion version) {
+        String reservation;
+        try {
+            var response = client.headObject(HeadObjectRequest.builder().bucket(bucket)
+                    .key(objectKey(version.key())).versionId(version.versionId()).build());
+            reservation = response.metadata().get(MANIFEST_RESERVATION);
+        } catch (S3Exception failure) {
+            if (failure.statusCode() == HTTP_NOT_FOUND) return Optional.empty();
+            throw failure;
+        }
+        if (reservation == null) return Optional.empty();
+        try {
+            UUID id = UUID.fromString(reservation);
+            return id.toString().equals(reservation)
+                    ? Optional.of(new ManifestWriteReceipt(version.key(), id)) : Optional.empty();
+        } catch (IllegalArgumentException invalidReservation) {
+            return Optional.empty();
         }
     }
 
@@ -162,45 +202,46 @@ final class S3ShuffleObjectStorage implements ShuffleObjectStorage {
     }
 
     @Override
-    public void delete(List<String> keys) {
-        for (int offset = 0; offset < keys.size(); offset += MAX_DELETE_OBJECTS) {
-            int end = Math.min(offset + MAX_DELETE_OBJECTS, keys.size());
-            List<ObjectIdentifier> objects = new ArrayList<>(end - offset);
-            for (String key : keys.subList(offset, end)) {
-                objects.add(ObjectIdentifier.builder().key(objectKey(key)).build());
-            }
-            var response = client.deleteObjects(DeleteObjectsRequest.builder()
-                    .bucket(bucket)
-                    .delete(Delete.builder().objects(objects).quiet(true).build())
-                    .build());
-            if (!response.errors().isEmpty()) {
-                var first = response.errors().get(0);
-                throw new IllegalStateException("shuffle object cleanup failed for "
-                        + response.errors().size() + " object(s): key=" + first.key()
-                        + " code=" + first.code());
-            }
+    public void deleteVersions(List<StoredVersion> versions) {
+        if (versions.isEmpty()) return;
+        var objects = versions.stream().map(version -> ObjectIdentifier.builder()
+                .key(objectKey(version.key())).versionId(version.versionId()).build()).toList();
+        var response = client.deleteObjects(DeleteObjectsRequest.builder()
+                .bucket(bucket).delete(Delete.builder().objects(objects).quiet(true).build()).build());
+        if (!response.errors().isEmpty()) {
+            var first = response.errors().get(0);
+            throw new IllegalStateException("shuffle object cleanup failed for "
+                    + response.errors().size() + " version(s): key=" + first.key()
+                    + " version=" + first.versionId() + " code=" + first.code());
         }
     }
 
     @Override
-    public ObjectPage listPrefixPage(String keyPrefix, String after, int limit) {
+    public VersionPage listVersions(String keyPrefix, int limit) {
         if (limit <= 0 || limit > MAX_DELETE_OBJECTS) {
             throw new IllegalArgumentException("object cleanup page limit is invalid");
         }
-        ListObjectsV2Request.Builder request = ListObjectsV2Request.builder()
-                .bucket(bucket).prefix(objectKey(keyPrefix)).maxKeys(limit);
-        if (after != null) {
-            request.startAfter(objectKey(after));
-        }
-        var response = client.listObjectsV2(request.build());
-        List<String> keys = response.contents().stream()
-                .map(object -> stripPrefix(object.key())).toList();
+        String fullPrefix = objectKey(keyPrefix);
+        var response = client.listObjectVersions(ListObjectVersionsRequest.builder()
+                .bucket(bucket).prefix(fullPrefix).maxKeys(limit).build());
+        List<StoredVersion> versions = new ArrayList<>();
+        response.versions().forEach(version -> versions.add(storedVersion(
+                fullPrefix, version.key(), version.versionId(), false)));
+        response.deleteMarkers().forEach(marker -> versions.add(storedVersion(
+                fullPrefix, marker.key(), marker.versionId(), true)));
         Boolean truncated = response.isTruncated();
-        if (truncated == null || (truncated && keys.isEmpty())
-                || keys.stream().anyMatch(key -> !key.startsWith(keyPrefix))) {
+        if (truncated == null || (truncated && versions.isEmpty()) || versions.size() > limit) {
             throw new IllegalStateException("Object storage returned an invalid shuffle cleanup page");
         }
-        return new ObjectPage(keys, truncated ? keys.get(keys.size() - 1) : null);
+        return new VersionPage(versions, truncated);
+    }
+
+    private StoredVersion storedVersion(String fullPrefix, String key, String versionId, boolean deleteMarker) {
+        // The literal "null" version is addressable even after bucket versioning is suspended.
+        if (key == null || !key.startsWith(fullPrefix) || versionId == null || versionId.isEmpty()) {
+            throw new IllegalStateException("Object storage returned an invalid shuffle object version");
+        }
+        return new StoredVersion(key.substring(prefix.length() + 1), versionId, deleteMarker);
     }
 
     @Override
@@ -212,7 +253,4 @@ final class S3ShuffleObjectStorage implements ShuffleObjectStorage {
         return prefix + "/" + key;
     }
 
-    private String stripPrefix(String key) {
-        return key.substring(prefix.length() + 1);
-    }
 }

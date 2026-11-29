@@ -1,13 +1,12 @@
 package org.pangrova.testing.integration.e2e.speculation;
 
-import org.pangrova.common.enums.ResultDisposition;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtensionContext;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.api.extension.TestWatcher;
-import org.pangrova.common.concurrent.ManagedExecutorFactory;
+import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.pangrova.common.enums.ResultDisposition;
 import org.pangrova.coordinator.query.task.report.CanonicalTaskReportValidator;
 import org.pangrova.testing.testkit.ContainerTestBase;
@@ -15,6 +14,7 @@ import org.pangrova.testing.testkit.E2ETest;
 
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -42,6 +42,48 @@ class IndependentSpeculativeExecutionE2ETest extends ContainerTestBase {
     @AfterAll
     static void closeActualProcesses() throws Exception {
         if (processes != null) processes.close();
+    }
+
+    @Test
+    void aHeldWorkerSubmissionStaysPendingUntilNativeFlightIsReady() throws Exception {
+        var dispatch = new CompletableFuture<String>();
+        var release = new CountDownLatch(1);
+        for (var worker : processes.workers()) {
+            worker.http().beforeDelivery(transfer -> {
+                if (!transfer.isTaskSubmission()) return;
+                try {
+                    String id = transfer.submittedTask().taskRequest().getAttempt().getQueryOrJobId();
+                    dispatch.complete(id);
+                    if (!release.await(10, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException("The Worker dispatch fixture was not released");
+                    }
+                } catch (java.io.IOException failure) {
+                    throw new java.io.UncheckedIOException(failure);
+                } catch (InterruptedException failure) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException("Holding the Worker dispatch was interrupted", failure);
+                }
+            });
+        }
+        try {
+            var client = processes.execute("SELECT CAST(42 AS BIGINT) AS answer", ResultDisposition.STREAM);
+            String queryId = dispatch.get(30, TimeUnit.SECONDS);
+            var pending = processes.queryStatus(queryId);
+            assertThat(pending.resultDisposition()).isEqualTo(ResultDisposition.PENDING);
+            assertThat(pending.resultEndpoint()).isNull();
+            assertThat(pending.drained()).isFalse();
+            assertThat(client).isNotDone();
+
+            release.countDown();
+            var result = client.get(60, TimeUnit.SECONDS);
+            assertThat(result.succeeded()).as(result.errors()).isTrue();
+            assertThat(result.output()).contains("42");
+            assertThat(processes.queryStatus(queryId).state()).isEqualTo("FINISHED");
+            assertThat(processes.activeTenantReservations()).isZero();
+        } finally {
+            release.countDown();
+            processes.workers().forEach(worker -> worker.http().beforeDelivery(ignored -> {}));
+        }
     }
 
     @Test

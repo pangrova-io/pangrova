@@ -158,26 +158,42 @@ TEST_F(LanceCommitExecutionTest, AtomicCommitMergesWorkersAndIsIdempotent) {
       std::make_pair(uint64_t{1}, firstConfig.schemaFenceSha256));
   const auto firstMetadata = parseFragment(firstFragment);
   const auto secondMetadata = parseFragment(secondFragment);
-  discardFragments(
-      firstConfig,
-      {firstFragment, secondFragment},
-      {firstConfig.transactionStagingPrefix,
-       secondConfig.transactionStagingPrefix});
-  EXPECT_FALSE(std::filesystem::exists(
-      std::filesystem::path(path) /
-      firstMetadata.transaction().relative_object_key()));
-  EXPECT_FALSE(std::filesystem::exists(
-      std::filesystem::path(path) /
-      secondMetadata.transaction().relative_object_key()));
-  // Cleanup is idempotent and recovery checks the durable committed version
-  // before attempting to read sidecars that were already reclaimed.
-  discardFragments(
-      firstConfig,
-      {firstFragment, secondFragment},
-      {firstConfig.transactionStagingPrefix,
-       secondConfig.transactionStagingPrefix});
-  // Recovery uses the connector's durable commit-journal version and checks
-  // exactly that manifest instead of scanning table history.
+  ASSERT_NE(firstMetadata.transaction().relative_object_key(),
+            secondMetadata.transaction().relative_object_key());
+  // Local PUTs supply no immutable storage generation. Both winners must
+  // retain their original bytes through cleanup and its replay.
+  for (int pass = 0; pass < 2; ++pass) {
+    discardFragments(
+        firstConfig, {firstFragment, secondFragment},
+        {firstConfig.transactionStagingPrefix,
+         secondConfig.transactionStagingPrefix});
+    for (const auto* winner : {&firstMetadata, &secondMetadata}) {
+      const auto& reference = winner->transaction();
+      SCOPED_TRACE(reference.relative_object_key());
+      ASSERT_TRUE(reference.s3_version_id().empty());
+      std::ifstream input(
+          std::filesystem::path(path) / reference.relative_object_key(),
+          std::ios::binary);
+      ASSERT_TRUE(input.is_open());
+      const std::string bytes((std::istreambuf_iterator<char>(input)), {});
+      ASSERT_FALSE(input.bad());
+      ASSERT_EQ(bytes.size(), reference.size_bytes());
+      std::array<unsigned char, 32> digest{};
+      unsigned int length = 0;
+      ASSERT_EQ(EVP_Digest(bytes.data(), bytes.size(), digest.data(), &length,
+                           EVP_sha256(), nullptr), 1);
+      ASSERT_EQ(length, digest.size());
+      EXPECT_EQ(std::string(reinterpret_cast<const char*>(digest.data()), length),
+                reference.sha256().digest());
+    }
+  }
+  // Make the sidecars unavailable independently of cleanup. Recovery must
+  // still read the exact manifest recorded by the commit journal.
+  for (const auto* winner : {&firstMetadata, &secondMetadata}) {
+    const auto sidecar =
+        std::filesystem::path(path) / winner->transaction().relative_object_key();
+    std::filesystem::rename(sidecar, sidecar.string() + ".offline");
+  }
   EXPECT_EQ(
       commitFragments(
           firstConfig, {firstFragment, secondFragment}, true, 1,

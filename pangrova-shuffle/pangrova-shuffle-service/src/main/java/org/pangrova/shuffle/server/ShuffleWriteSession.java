@@ -1,5 +1,7 @@
 package org.pangrova.shuffle.server;
 
+import org.pangrova.shuffle.server.enums.PutResult;
+import org.pangrova.shuffle.server.exception.RejectedPutException;
 import java.security.MessageDigest;
 import java.time.Clock;
 import java.util.ArrayList;
@@ -9,7 +11,7 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 
-import org.pangrova.common.concurrent.NotThreadSafe;
+import org.pangrova.common.concurrency.NotThreadSafe;
 import org.pangrova.protocol.v2.ShuffleAccessCapability;
 import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.shuffle.security.enums.CapabilityOperation;
@@ -73,8 +75,16 @@ final class ShuffleWriteSession implements AutoCloseable {
         // Only a confirmed immutable PUT may enter the inventory. On a transport failure
         // the write reservation remains durable for late object compensation.
         uncertain = true;
-        objects.putImmutable(next.objectKey(), batch::openCanonicalStream, next.sizeBytes(), next.checksum());
+        PutResult result;
+        try {
+            result = objects.putImmutable(
+                    next.objectKey(), batch::openCanonicalStream, next.sizeBytes(), next.checksum());
+        } catch (RejectedPutException stopped) {
+            uncertain = false;
+            throw stopped;
+        }
         uncertain = false;
+        objects.verifyReplay(result, next.objectKey(), next.sizeBytes(), next.checksum());
         pending.put(identity, next);
         return next;
     }

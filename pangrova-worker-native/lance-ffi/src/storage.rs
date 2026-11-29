@@ -115,6 +115,20 @@ impl StorageContext {
         Ok(())
     }
 
+    pub(crate) fn versioned_s3(&self, dataset_uri: &str, tenant: &str)
+            -> Result<(object_store::aws::AmazonS3, object_store::path::Path), String> {
+        self.require_uri(dataset_uri, Some(tenant))?;
+        let uri = url::Url::parse(dataset_uri).map_err(|_| "Invalid versioned S3 dataset URI")?;
+        if uri.scheme() != "s3" { return Err("Storage generations require the bound S3 backend".into()); }
+        let (_, base) = object_store::ObjectStoreScheme::parse(&uri).map_err(|e| e.to_string())?;
+        let mut builder = object_store::aws::AmazonS3Builder::new()
+            .with_bucket_name(uri.host_str().ok_or("Missing versioned S3 bucket")?);
+        for (key, value) in &self.options {
+            builder = builder.with_config(key.parse().map_err(|_| "Invalid Worker S3 option")?, value);
+        }
+        Ok((builder.build().map_err(|e| e.to_string())?, base))
+    }
+
     pub(crate) fn params(&self, mut params: ObjectStoreParams) -> ObjectStoreParams {
         params
             .storage_options

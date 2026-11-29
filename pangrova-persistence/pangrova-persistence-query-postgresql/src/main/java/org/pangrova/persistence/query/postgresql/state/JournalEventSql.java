@@ -11,6 +11,7 @@ import org.pangrova.query.api.journal.QueryAcceptanceAdmission;
 import org.pangrova.query.api.journal.QueryStateEvent;
 import org.pangrova.query.api.journal.QueryTerminalOutcome;
 import org.pangrova.query.api.journal.TaskIssuance;
+import org.pangrova.query.api.journal.PhysicalWriteIssuance;
 import org.pangrova.query.api.journal.TaskStateEvent;
 import org.pangrova.query.api.submission.QuerySubmissionResult;
 import org.pangrova.persistence.query.postgresql.lineage.QueryLineageFactSql;
@@ -33,8 +34,10 @@ final class JournalEventSql {
                     + "retention_ms, terminal_outcome";
     static final String TASK_COLUMNS =
             "event_id, query_id, task_id, worker_id, state, stage_id, report_sequence, timestamp_ms, coordinator_id, "
-                    + "worker_host, worker_http_port, owner_incarnation, owner_fencing_token, admission_seal";
-    static final int TASK_PARAMETERS = 14;
+                    + "worker_host, worker_http_port, owner_incarnation, owner_fencing_token, admission_seal, "
+                    + "physical_write_allocation";
+    static final int TASK_PARAMETERS = 15;
+    private static final int ADMISSION_SEAL_PARAMETER = 14;
     private static final int WORKER_HTTP_PORT_PARAMETER = 11;
     private static final int TASK_OWNER_INCARNATION_PARAMETER = 12;
     private static final int TASK_OWNER_FENCING_TOKEN_PARAMETER = 13;
@@ -64,13 +67,13 @@ final class JournalEventSql {
             """ + FENCED_INSERT_OUTCOME;
     private static final int FENCE_PARAMETERS = 4;
     private static final String TASK_INSERT = "INSERT INTO task_state_journal (" + TASK_COLUMNS
-            + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (event_id) DO NOTHING";
+            + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb) ON CONFLICT (event_id) DO NOTHING";
     private static final String FENCED_TASK_REPORT_INSERT = LOCK_ACTIVE_GRANT + """
             , inserted AS (
                 INSERT INTO task_state_journal (
             """ + TASK_COLUMNS + """
                 )
-                SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? FROM authorized
+                SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb FROM authorized
                 ON CONFLICT (event_id) DO NOTHING RETURNING 1
             )
             """ + FENCED_INSERT_OUTCOME;
@@ -362,7 +365,9 @@ final class JournalEventSql {
         }
         statement.setString(offset + TASK_OWNER_INCARNATION_PARAMETER, incarnation);
         statement.setObject(offset + TASK_OWNER_FENCING_TOKEN_PARAMETER, token, java.sql.Types.BIGINT);
-        statement.setBytes(offset + TASK_PARAMETERS, issuance == null ? null : issuance.admissionSeal());
+        statement.setBytes(offset + ADMISSION_SEAL_PARAMETER, issuance == null ? null : issuance.admissionSeal());
+        statement.setString(offset + TASK_PARAMETERS, issuance == null || issuance.physicalWrite() == null ? null
+                : CanonicalJsonMapper.writeValueAsStringUnchecked(issuance.physicalWrite()));
     }
 
     static QueryStateEvent readQuery(ResultSet rows) throws SQLException {
@@ -403,13 +408,24 @@ final class JournalEventSql {
         byte[] seal = rows.getBytes("admission_seal");
         TaskIssuance issuance = seal == null ? null
                 : new TaskIssuance(rows.getString("worker_host"), rows.getInt("worker_http_port"),
-                        rows.getString("owner_incarnation"), rows.getLong("owner_fencing_token"), seal);
+                        rows.getString("owner_incarnation"), rows.getLong("owner_fencing_token"), seal,
+                        readPhysicalWrite(rows));
         String incarnation = rows.getString("owner_incarnation");
         var report = seal == null && incarnation != null
                 ? new TaskStateEvent.ReportAuthority(incarnation, rows.getLong("owner_fencing_token")) : null;
         return new TaskStateEvent(context(rows), rows.getString("query_id"), rows.getString("task_id"),
                 rows.getString("worker_id"), rows.getString("state"), rows.getInt("stage_id"),
                 rows.getLong("report_sequence"), issuance, report);
+    }
+
+    private static PhysicalWriteIssuance readPhysicalWrite(ResultSet rows) throws SQLException {
+        byte[] json = rows.getBytes("physical_write_allocation");
+        if (json == null) return null;
+        try {
+            return CanonicalJsonMapper.readValue(json, PhysicalWriteIssuance.class);
+        } catch (IOException failure) {
+            throw new SQLException("Invalid journaled physical allocation", failure);
+        }
     }
 
     private static JournalEventContext context(ResultSet rows) throws SQLException {

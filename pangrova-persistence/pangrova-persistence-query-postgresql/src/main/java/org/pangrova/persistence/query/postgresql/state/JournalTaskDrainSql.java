@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.Set;
 
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.persistence.query.api.enums.RecoveredTaskDrainOutcome;
 import org.pangrova.persistence.query.api.state.RecoveredTaskDrainJournal;
 
 import static org.pangrova.persistence.query.api.state.RecoveredTaskDrainJournal.PAGE_SIZE;
@@ -225,7 +226,7 @@ final class JournalTaskDrainSql {
         }
     }
 
-    static RecoveredTaskDrainJournal.DrainOutcome confirm(Connection connection, ExecutionAnchor claim)
+    static RecoveredTaskDrainOutcome confirm(Connection connection, ExecutionAnchor claim)
             throws SQLException {
         connection.setAutoCommit(false);
         try (var lock = connection.prepareStatement(LOCK_CLAIM)) {
@@ -233,14 +234,14 @@ final class JournalTaskDrainSql {
             try (var rows = lock.executeQuery()) {
                 if (!rows.next()) {
                     connection.rollback();
-                    return RecoveredTaskDrainJournal.DrainOutcome.LOST_CLAIM;
+                    return RecoveredTaskDrainOutcome.LOST_CLAIM;
                 }
             }
             try (var statement = connection.prepareStatement(CONFIRM)) {
                 bindClaim(statement, claim);
                 try (var rows = statement.executeQuery()) {
                     if (!rows.next()) throw new SQLException("Task drain proof returned no outcome");
-                    var outcome = RecoveredTaskDrainJournal.DrainOutcome.valueOf(rows.getString(1));
+                    var outcome = RecoveredTaskDrainOutcome.valueOf(rows.getString(1));
                     connection.commit();
                     return outcome;
                 }

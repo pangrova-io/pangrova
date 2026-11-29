@@ -16,7 +16,7 @@ import org.pangrova.protocol.index.IndexEvalHintProtoCodec;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.transaction.ConnectorTransactionHandle;
 import org.pangrova.connector.api.metadata.SplitPlanningBudget;
-import org.pangrova.connector.api.metadata.SplitPlanningBudget.FileGranularity;
+import org.pangrova.connector.api.enums.FileGranularity;
 import org.pangrova.generation.codec.column.GeneratedColumnMetadataCodec;
 import org.pangrova.connector.api.metadata.ConnectorSplit;
 import org.pangrova.connector.api.metadata.ConnectorSplitSource;

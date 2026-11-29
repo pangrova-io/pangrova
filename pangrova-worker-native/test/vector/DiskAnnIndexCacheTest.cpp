@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <array>
 #include <barrier>
-#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -11,6 +10,7 @@
 #include <thread>
 #include <vector>
 
+#include "TestTempDirectory.h"
 #include "vector/diskann/DiskAnnBuilder.h"
 #include "vector/diskann/DiskAnnIndexCache.h"
 #include "vector/diskann/VamanaGraph.h"
@@ -24,18 +24,12 @@ class DiskAnnIndexCacheTest : public ::testing::Test {
     if (DiskAnnIndexCache::instance().enabled()) {
       DiskAnnIndexCache::instance().shutdown();
     }
-    directory_ = std::filesystem::temp_directory_path() /
-        ("pangrova-diskann-cache-" + std::to_string(
-            std::chrono::steady_clock::now().time_since_epoch().count()));
-    std::filesystem::create_directories(directory_);
   }
 
   void TearDown() override {
     if (DiskAnnIndexCache::instance().enabled()) {
       DiskAnnIndexCache::instance().shutdown();
     }
-    std::error_code ignored;
-    std::filesystem::remove_all(directory_, ignored);
   }
 
   std::filesystem::path buildGraph(const std::string& name, float offset = 0) {
@@ -50,7 +44,7 @@ class DiskAnnIndexCacheTest : public ::testing::Test {
     config.pqSubvectors = 2;
     config.pqBitsPerCode = 2;
     config.beamWidth = 2;
-    auto path = directory_ / name;
+    auto path = directory_.path() / name;
     DiskAnnBuilder(config).buildFromVectors(
         vectors.data(), 4, 4, path.string());
     return path;
@@ -62,7 +56,7 @@ class DiskAnnIndexCacheTest : public ::testing::Test {
     return bytes.value_or(0);
   }
 
-  std::filesystem::path directory_;
+  pangrova::test::TestTempDirectory directory_;
 };
 
 TEST_F(DiskAnnIndexCacheTest, RejectsGraphBeforeLoadWhenResidentQuotaIsTooSmall) {

@@ -1,6 +1,6 @@
 package org.pangrova.connector.iceberg;
 
-import org.pangrova.connector.iceberg.IcebergCommitExecutor.Completion;
+import org.pangrova.connector.iceberg.enums.IcebergCommitCompletion;
 import org.pangrova.connector.iceberg.exception.CommitNotificationException;
 
 import org.pangrova.connector.iceberg.handle.IcebergOutputTableHandle;
@@ -81,7 +81,7 @@ final class IcebergWriteCommitter {
             return new DistributedWriteCompletion(handleEmptyFragments(icebergTable, handle, tenantId, context),
                     emptyInsert);
         }
-        Completion completion;
+        IcebergCommitCompletion completion;
         try {
             completion = commitCollectedFragments(icebergTable, handle, collected, tenantId, context);
         } catch (RuntimeException e) {
@@ -92,7 +92,7 @@ final class IcebergWriteCommitter {
         return new DistributedWriteCompletion(completion, emptyInsert);
     }
 
-    record DistributedWriteCompletion(Completion completion, boolean emptyInsert) {}
+    record DistributedWriteCompletion(IcebergCommitCompletion completion, boolean emptyInsert) {}
 
     /** An explicitly required empty INSERT still needs its own fenced, marker-bearing catalog snapshot. */
     Snapshot publishedSnapshotOrCommitEmptyInsert(Table table, IcebergOutputTableHandle handle, boolean emptyInsert,
@@ -118,7 +118,7 @@ final class IcebergWriteCommitter {
         return notifyAfterCommit(table, handle, List.of(), CommitEventType.APPEND, tenant, context);
     }
 
-    private Completion handleEmptyFragments(
+    private IcebergCommitCompletion handleEmptyFragments(
             Table icebergTable,
             IcebergOutputTableHandle handle,
             String tenantId,
@@ -140,7 +140,7 @@ final class IcebergWriteCommitter {
             LOG.info("event=distributed_write_noop table={}.{} reason=no_fragments",
                     handle.schemaName(), handle.tableName());
         }
-        return Completion.TASK_COMPLETED;
+        return IcebergCommitCompletion.TASK_COMPLETED;
     }
 
     /**
@@ -217,7 +217,7 @@ final class IcebergWriteCommitter {
      * Executes a single atomic commit for all collected files based on the
      * resolved operation type. Produces exactly one Iceberg snapshot.
      */
-    private Completion commitCollectedFragments(Table icebergTable,
+    private IcebergCommitCompletion commitCollectedFragments(Table icebergTable,
                                           IcebergOutputTableHandle handle,
                                           IcebergCollectedFragments collected,
                                           String tenantId,

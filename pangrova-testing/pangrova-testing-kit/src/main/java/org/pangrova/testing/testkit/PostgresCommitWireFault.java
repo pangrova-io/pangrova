@@ -8,6 +8,7 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -24,7 +25,7 @@ public final class PostgresCommitWireFault implements AutoCloseable {
     private final Thread acceptor;
     private final List<Thread> pumps = new CopyOnWriteArrayList<>();
     private final Set<Socket> sockets = ConcurrentHashMap.newKeySet();
-    private final AtomicBoolean armed = new AtomicBoolean();
+    private final AtomicReference<String> armedNotice = new AtomicReference<>();
     private final AtomicBoolean closed = new AtomicBoolean();
     private final AtomicReference<Throwable> pumpFailure = new AtomicReference<>();
     private final CountDownLatch actualCommit = new CountDownLatch(1);
@@ -49,7 +50,12 @@ public final class PostgresCommitWireFault implements AutoCloseable {
 
     public int port() { return listener.getLocalPort(); }
 
-    public void armCommitResponseLoss() { armed.set(true); }
+    public void armCommitResponseLoss() { armCommitResponseLoss(""); }
+
+    /** Selects the commit on the connection that received this transaction's PostgreSQL notice. */
+    public void armCommitResponseLoss(String notice) {
+        armedNotice.set(Objects.requireNonNull(notice, "notice"));
+    }
 
     public boolean awaitActualCommit() throws InterruptedException {
         return actualCommit.await(5, TimeUnit.SECONDS);
@@ -119,6 +125,7 @@ public final class PostgresCommitWireFault implements AutoCloseable {
     private void serverToClient(Socket client, Socket server) throws IOException {
         var input = new DataInputStream(server.getInputStream());
         var output = new DataOutputStream(client.getOutputStream());
+        boolean selectedTransaction = false;
         while (true) {
             int kind = input.read();
             if (kind < 0) return;
@@ -126,12 +133,19 @@ public final class PostgresCommitWireFault implements AutoCloseable {
             if (size < 4 || size > 16 * 1024 * 1024) throw new IOException("Invalid test PostgreSQL frame size");
             byte[] body = input.readNBytes(size - 4);
             if (body.length != size - 4) throw new IOException("Truncated actual PostgreSQL message");
-            if (kind == 'C' && "COMMIT\0".equals(new String(body, StandardCharsets.UTF_8))
-                    && armed.compareAndSet(true, false)) {
+            String notice = armedNotice.get();
+            if (kind == 'N' && notice != null && !notice.isEmpty()
+                    && ("\0" + new String(body, StandardCharsets.UTF_8)).contains("\0M" + notice + "\0")) {
+                selectedTransaction = true;
+            }
+            if (kind == 'C' && notice != null && (selectedTransaction || notice.isEmpty())
+                    && "COMMIT\0".equals(new String(body, StandardCharsets.UTF_8))
+                    && armedNotice.compareAndSet(notice, null)) {
                 // PostgreSQL's actual CommandComplete has arrived; none of its bytes are sent to the JDBC client.
                 actualCommit.countDown();
                 return;
             }
+            if (kind == 'Z' && body.length == 1 && body[0] == 'I') selectedTransaction = false;
             output.writeByte(kind);
             output.writeInt(size);
             output.write(body);

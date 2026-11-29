@@ -7,6 +7,10 @@ description: >-
   the exact name instead of midway through the Velox build.
 
 inputs:
+  recover-noble-gflags:
+    description: Recover Noble amd64 gflags archive transport failures from the Ubuntu Azure mirror
+    required: false
+    default: 'false'
   rust-cache-key:
     description: Extra cache key component; defaults to the pinned Lance FFI toolchain
     required: false
@@ -67,6 +71,8 @@ runs:
 
     - name: Install build tools (Linux)
       if: runner.os == 'Linux'
+      env:
+        RECOVER_NOBLE_GFLAGS: ${{ inputs.recover-noble-gflags }}
       shell: bash
       run: |
         sudo apt-get update
@@ -75,7 +81,14 @@ runs:
         # unzip and xz for dependency archives. OpenSSL and zlib headers are
         # required by the gRPC build that runs before Velox's setup-ubuntu.sh.
         # gflags is also installed early to verify the system C++ ABI.
-        sudo apt-get install -y --no-install-recommends \
+        apt=(sudo apt-get)
+        if [[ "${RECOVER_NOBLE_GFLAGS:-false}" == true ]]; then
+          source /etc/os-release
+          if [[ "$ID:${VERSION_CODENAME:-}" == ubuntu:noble && $(dpkg --print-architecture) == amd64 ]]; then
+            apt=(sudo bash "$GITHUB_ACTION_PATH/install-noble-tools.sh")
+          fi
+        fi
+        "${apt[@]}" install -y --no-install-recommends \
           build-essential gcc-13 g++-13 cmake ninja-build autoconf automake libtool \
           pkg-config curl ca-certificates xz-utils unzip zip patch patchelf ripgrep \
           libssl-dev zlib1g-dev libgflags-dev ccache lld

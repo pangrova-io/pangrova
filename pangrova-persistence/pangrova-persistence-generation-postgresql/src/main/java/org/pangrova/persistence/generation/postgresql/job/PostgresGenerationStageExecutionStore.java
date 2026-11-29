@@ -15,6 +15,7 @@ import org.pangrova.generation.api.enums.GenerationJobState;
 import org.pangrova.generation.api.enums.GenerationPageKind;
 import org.pangrova.generation.api.graph.GenerationStageGraph.StagePlan;
 import org.pangrova.generation.api.graph.template.GenerationStageTemplate.PublicationRead;
+import org.pangrova.persistence.generation.postgresql.enums.StageInputs;
 import org.pangrova.persistence.generation.postgresql.execution.PostgresCurrentGenerationAuthority;
 import org.pangrova.persistence.generation.postgresql.exchange.PostgresGenerationStageExchangeStore;
 import org.pangrova.persistence.generation.postgresql.query.PostgresGenerationQueries.PageInputs;
@@ -32,7 +33,7 @@ import java.util.function.Function;
 
 /** Same-authority transaction boundary for preparing exact partitions in the shared stage engine. */
 @Internal
-public final class PostgresGenerationStageExecutionStore extends PostgresGenerationJobStoreSupport
+public final class PostgresGenerationStageExecutionStore extends PostgresGenerationJobStoreTransitions
         implements GenerationStageExecutionStore {
     private final GenerationTransactionAuthority transactionAuthority;
     private final GenerationExecutionTransactionFence executionFence;
@@ -94,7 +95,8 @@ public final class PostgresGenerationStageExecutionStore extends PostgresGenerat
             byte[] bytes = completion.originalWireBytes();
             var report = new GenerationPageCompletion(key.tenantId(), key.jobId(), page.pageId(),
                     completion.fencingToken(),
-                    completion.controlTerm(), bytes, org.pangrova.common.util.DigestUtils.sha256Hex(bytes), List.of(),
+                    completion.controlTerm(), bytes, org.pangrova.common.crypto.Sha256Digests.sha256Hex(bytes),
+                List.of(),
                     completion.completedAt(), completion.executionOwner());
             return PostgresGenerationCompletion.completeLockedProducer(
                     executionFence, connection, report, job, page);
@@ -327,8 +329,6 @@ public final class PostgresGenerationStageExecutionStore extends PostgresGenerat
             throw new IllegalStateException("Durable partition lease expired before dispatch");
         }
     }
-
-    private enum StageInputs { SOURCE, FINALIZED, BLOCKED }
 
     private static StageInputs stageInputs(PostgresCurrentGenerationAuthority authority, int stage,
             List<ExchangeEvidence> exchanges) {

@@ -6,6 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 import sys
+import tempfile
 
 
 def digest(path):
@@ -22,7 +23,8 @@ def inputs(root):
     files = [crate / name for name in ("Cargo.toml", "Cargo.lock", "build.rs", "rust-toolchain.toml",
                                       ".cargo/config.toml", ".cargo/owned-lance-sdk.toml")]
     files += [native / "bin/build-lance-ffi.sh", native / "bin/prepare-lance-sdk.sh",
-              native / "patches/lance-writer-drain.patch"]
+              native / "bin/lance-ffi-provenance.py",
+              native / "patches/lance-writer-drain.patch", native / "patches/object-store-s3-delete-version.patch"]
     for directory in (crate / "src", crate / "include",
                       root / "pangrova-protocol/src/main/proto",
                       root / "pangrova-protocol/src/main/proto-imports"):
@@ -56,6 +58,23 @@ def verify(root, archive, header, target):
         raise ValueError("Lance archive/header/source provenance differs; rebuild with build-lance-ffi.sh")
 
 
+def prepare_sdk_lock(root):
+    native = root / "pangrova-worker-native"
+    published = (native / "lance-ffi/Cargo.lock").read_text()
+    package = '[[package]]\nname = "object_store"\nversion = "0.10.2"\n'
+    origin = ('source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+              'checksum = "e6da452820c715ce78221e8202ccc599b4a52f3e1eb3eedb487b680c81a8e3f3"\n')
+    if published.count(package + origin) != 1:
+        raise ValueError("Expected the published, pinned object_store 0.10.2 package in Cargo.lock")
+    content = published.replace(package + origin, package)
+    destination = native / "deps-download/object-store-owned/Cargo.lock"
+    if destination.is_file() and destination.read_text() == content:
+        return
+    with tempfile.NamedTemporaryFile(mode="w", dir=destination.parent, delete=False) as output:
+        output.write(content)
+    Path(output.name).replace(destination)
+
+
 def verify_sdk_resolution(root, metadata):
     sdk = root / "pangrova-worker-native/deps-download/lance-sdk-owned"
     for name in ("lance", "lance-encoding", "lance-file", "lance-io"):
@@ -68,10 +87,21 @@ def verify_sdk_resolution(root, metadata):
                 or Path(package["manifest_path"]).resolve() != expected):
             raise ValueError(f"Expected Cargo to resolve {name} to the verified SDK source")
 
+    objects = [p for p in metadata["packages"] if p["name"] == "object_store"]
+    if len(objects) != 2 or {p["version"] for p in objects} != {"0.10.2", "0.11.2"}:
+        raise ValueError("Expected both locked object_store versions")
+    for package in objects:
+        if package["version"] == "0.10.2":
+            expected = sdk.parent / "object-store-owned/object_store-0.10.2/Cargo.toml"
+            if package["source"] is not None or Path(package["manifest_path"]).resolve() != expected.resolve():
+                raise ValueError("Expected the verified object_store 0.10.2 source")
+        elif package["source"] != "registry+https://github.com/rust-lang/crates.io-index":
+            raise ValueError("Expected the published object_store 0.11.2 source")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("capture", "seal", "verify", "verify-sdk-resolution"))
+    parser.add_argument("mode", choices=("capture", "seal", "verify", "prepare-sdk-lock", "verify-sdk-resolution"))
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--capture", type=Path)
     parser.add_argument("--archive", type=Path)
@@ -79,7 +109,9 @@ def main():
     parser.add_argument("--target")
     args = parser.parse_args()
     try:
-        if args.mode == "capture":
+        if args.mode == "prepare-sdk-lock":
+            prepare_sdk_lock(args.root)
+        elif args.mode == "capture":
             args.capture.write_text(json.dumps(inputs(args.root), sort_keys=True))
         elif args.mode == "seal":
             seal(args.root, args.archive, args.header, args.target, args.capture)

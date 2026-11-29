@@ -22,7 +22,7 @@ fn checksum(bytes: Vec<u8>) -> wire::Checksum {
     wire::Checksum { algorithm: wire::checksum::Algorithm::Sha256 as i32, digest: bytes }
 }
 
-fn proof(object: &wire::PreparedSourceObject, digest: &mut Sha256) -> Result<usize, String> {
+pub(crate) fn proof(object: &wire::PreparedSourceObject, digest: &mut Sha256) -> Result<usize, String> {
     crate::validate_relative_object_key(&object.relative_path, "prepared source object")?;
     if !object.relative_path.is_ascii() { return Err("Source object paths must be ASCII".into()); }
     let len = u32::try_from(object.relative_path.len()).map_err(|_| "Source object path exceeds u32")?;
@@ -31,8 +31,20 @@ fn proof(object: &wire::PreparedSourceObject, digest: &mut Sha256) -> Result<usi
     digest.update(object.size_bytes.to_be_bytes());
     if object.purpose != wire::SourceObjectPurpose::Source as i32
         && object.purpose != wire::SourceObjectPurpose::WinnerSidecar as i32 { return Err("Invalid source object purpose".into()); }
-    digest.update((object.purpose as u32).to_be_bytes());
-    Ok(object.relative_path.len() + 16)
+    let mut size = object.relative_path.len() + 16;
+    if object.s3_version_id.is_empty() {
+        digest.update((object.purpose as u32).to_be_bytes());
+    } else {
+        if object.purpose != wire::SourceObjectPurpose::WinnerSidecar as i32
+            || object.s3_version_id == "null" || object.s3_version_id.len() > 1024 {
+            return Err("Invalid write-time S3 sidecar version".into());
+        }
+        digest.update((object.purpose as u32 | (1 << 31)).to_be_bytes());
+        digest.update((object.s3_version_id.len() as u32).to_be_bytes());
+        digest.update(object.s3_version_id.as_bytes());
+        size += 4 + object.s3_version_id.len();
+    }
+    Ok(size)
 }
 
 struct Inputs {
@@ -147,7 +159,8 @@ async fn aggregate(storage: &StorageContext, inputs: &Inputs, fingerprint: &str)
     let mut owned = HashSet::new();
     for reference in &inputs.references {
         let bytes = crate::read_transaction_sidecar(storage, &inputs.binding.dataset_uri,
-            &reference.relative_object_key, reference.transaction_size).await?;
+            &reference.relative_object_key, reference.transaction_size,
+            &reference.s3_version_id).await?;
         if sha256(&bytes) != reference.transaction_digest { return Err("Sidecar SHA-256 differs from winner receipt".into()); }
         let transaction = decode_transaction(&bytes)?;
         if transaction.read_version != inputs.binding.expected_read_version || transaction.blobs_op.is_some()
@@ -261,13 +274,20 @@ pub(crate) async fn prepare(storage: &StorageContext, request: wire::PrepareDist
     if owned.len() > PAGE_SIZE * MAX_PAGES { return Err("New source object membership exceeds its total bound".into()); }
     let mut objects = BTreeMap::new();
     for path in owned {
-        let object_path = crate::object_path(&base, &path)?;
-        let metadata = store.inner.head(&object_path).await.map_err(|e| format!("Source object HEAD: {e}"))?;
-        let purpose = if inputs.references.iter().any(|reference| reference.relative_object_key == path) {
-            wire::SourceObjectPurpose::WinnerSidecar
-        } else { wire::SourceObjectPurpose::Source };
-        objects.insert(path.clone(), wire::PreparedSourceObject { relative_path: path,
-            size_bytes: metadata.size as u64, purpose: purpose as i32 });
+        let (purpose, size_bytes, s3_version_id) = match inputs.references.iter()
+            .find(|reference| reference.relative_object_key == path) {
+            Some(winner) => {
+                // aggregate() has read and verified the exact winning bytes, including their version when supplied.
+                (wire::SourceObjectPurpose::WinnerSidecar, winner.transaction_size as u64, winner.s3_version_id.clone())
+            },
+            None => {
+                let object_path = crate::object_path(&base, &path)?;
+                let metadata = store.inner.head(&object_path).await.map_err(|e| format!("Source object HEAD: {e}"))?;
+                (wire::SourceObjectPurpose::Source, metadata.size as u64, String::new())
+            }
+        };
+        objects.insert(path.clone(), wire::PreparedSourceObject { relative_path: path, size_bytes,
+            purpose: purpose as i32, s3_version_id });
     }
     let objects: Vec<_> = objects.into_values().collect();
     let mut total_digest = Sha256::new();
@@ -295,4 +315,23 @@ pub(crate) async fn prepare(storage: &StorageContext, request: wire::PrepareDist
         }), object_page: Some(wire::PreparedSourceObjectPage { page_index: request.object_page_index,
             after_path: request.after_object_path, objects: page, sha256: Some(checksum(page_digest.finalize().to_vec())), is_last: end == objects.len() }),
         invocation_id: request.invocation_id, sdk_joined: true })
+}
+
+#[cfg(test)]
+mod generation_tests {
+    use super::*;
+
+    #[test]
+    fn sdk_membership_proof_matches_the_catalog_for_legacy_and_versioned_sidecars() {
+        for (version, expected) in [
+            ("", "7d34ba084b04a1ee4f084966a6d9a9892e7eec816ace5952d17aa7baa9a36505"),
+            ("v1+/=", "164f99f47048f38576617cf171f53d6bdf61d2c06ef5003ef028aa33d3ebd7fd"),
+        ] {
+            let object = wire::PreparedSourceObject { relative_path: "attempt/sidecar.pb".into(), size_bytes: 23,
+                purpose: wire::SourceObjectPurpose::WinnerSidecar as i32, s3_version_id: version.into() };
+            let mut digest = Sha256::new();
+            proof(&object, &mut digest).unwrap();
+            assert_eq!(format!("{:x}", digest.finalize()), expected);
+        }
+    }
 }

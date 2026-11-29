@@ -155,19 +155,58 @@ class TaskIdentityRegistryDrainContractTest {
         registry.registerRequest("task", request);
         registry.bindTarget(request, worker);
         registry.bindTarget(request, worker);
-        assertThat(registry.workerLoad(worker.workerExecutionIdentity())).isOne();
-        assertThat(registry.workerLoad(replacement)).isZero();
+        var target = worker.workerExecutionIdentity();
+        assertThat(registry.placementLoad(target, 0)).isOne();
+        assertThat(registry.placementLoad(target, 7)).isEqualTo(8);
+        assertThat(registry.placementLoad(target, Integer.MAX_VALUE)).isEqualTo(Integer.MAX_VALUE);
+        assertThat(registry.placementLoad(replacement, 7)).isEqualTo(7);
 
         registry.enterDispatch(request);
         registry.sealQuery("query");
         assertThatThrownBy(() -> registry.remove("task"))
                 .hasMessageContaining("without actual drain evidence");
-        assertThat(registry.workerLoad(worker.workerExecutionIdentity())).isOne();
+        assertThat(registry.placementLoad(target, 0)).isOne();
+        assertThat(registry.placementLoad(target, 7)).isEqualTo(7);
         var drained = receipt(request);
         registry.recordExecutionDrain(request, drained);
         registry.recordExecutionDrain(request, drained);
         registry.retireQuery("query");
-        assertThat(registry.workerLoad(worker.workerExecutionIdentity())).isZero();
+        assertThat(registry.placementLoad(target, 0)).isZero();
+    }
+
+    @Test
+    void replacementSelectsOnlyTheEnteredResultOfItsExactPredecessor() {
+        var registry = new TaskIdentityRegistry();
+        var first = TestWorkerInfoBuilder.withResultServerPort("worker", "first-host", 8001, 8002, 8003);
+        var before = first.workerExecutionIdentity();
+        var successor = new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
+                before.admissionDomainId(), java.util.UUID.randomUUID().toString());
+        var replacement = TestWorkerInfoBuilder.active("worker", "new-host", 8001, 8002, successor);
+        var unrelatedDomain = TestWorkerInfoBuilder.active("worker", "unrelated-host", 8001, 8002,
+                new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
+                        java.util.UUID.randomUUID().toString(), java.util.UUID.randomUUID().toString()));
+        var alias = TestWorkerInfoBuilder.active("other-worker", "alias-host", 8001, 8002, successor);
+        var output = request().taskRequest().toBuilder();
+        output.getExecutionOptionsBuilder().setDirectResultOutput(true);
+        output.getAttemptBuilder().setWorkerExecutionIdentity(before.toProto());
+        var request = SubmitTaskRequest.from(output.build());
+        registry.openQuery("query");
+        registry.registerRequest("task", request);
+        registry.bindTarget(request, first);
+        assertThat(registry.pendingOutputsOnSupersededWorkers(java.util.List.of(replacement))).isEmpty();
+        registry.enterDispatch(request);
+        assertThat(registry.pendingOutputsOnSupersededWorkers(java.util.List.of(first))).isEmpty();
+        assertThat(registry.pendingOutputsOnSupersededWorkers(java.util.List.of(unrelatedDomain))).isEmpty();
+        assertThat(registry.pendingOutputsOnSupersededWorkers(java.util.List.of(alias))).isEmpty();
+        assertThat(registry.pendingOutputsOnSupersededWorkers(java.util.List.of(replacement, alias))).isEmpty();
+        assertThat(registry.pendingOutputsOnSupersededWorkers(java.util.List.of(replacement)))
+                .containsExactly(new CoordinatorTaskTracker.UnavailableOutput("query", "first-host", 8003));
+
+        registry.sealQuery("query");
+        assertThat(registry.tryClaimQueryCleanup("query")).isFalse();
+        registry.recordExecutionDrain(request, receipt(request));
+        assertThat(registry.pendingOutputsOnSupersededWorkers(java.util.List.of(replacement))).isEmpty();
+        assertThat(registry.tryClaimQueryCleanup("query")).isTrue();
     }
 
     @Test
@@ -177,11 +216,11 @@ class TaskIdentityRegistryDrainContractTest {
         var target = TestWorkerInfoBuilder.executionIdentity("worker");
         issue(registry, request);
         assertThat(registry.removeRequest("task", request)).isTrue();
-        assertThat(registry.workerLoad(target)).isZero();
+        assertThat(registry.placementLoad(target, 7)).isEqualTo(7);
         issue(registry, request);
-        assertThat(registry.workerLoad(target)).isOne();
+        assertThat(registry.placementLoad(target, 7)).isEqualTo(8);
         registry.remove("task");
-        assertThat(registry.workerLoad(target)).isZero();
+        assertThat(registry.placementLoad(target, 7)).isEqualTo(7);
     }
 
     @Test

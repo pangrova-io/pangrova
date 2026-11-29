@@ -574,7 +574,7 @@ async fn write_transaction_sidecar(
     dataset_uri: &str,
     relative_key: &str,
     transaction: &[u8],
-) -> Result<(), String> {
+) -> Result<String, String> {
     let (store, base) = ObjectStore::from_uri_and_params(
         Arc::new(ObjectStoreRegistry::default()),
         dataset_uri,
@@ -583,10 +583,18 @@ async fn write_transaction_sidecar(
     .await
     .map_err(|error| format!("failed to open Lance transaction object store: {error}"))?;
     let path = object_path(&base, relative_key)?;
-    store
-        .put(&path, transaction)
-        .await
-        .map_err(|error| format!("failed to write Lance transaction sidecar: {error}"))
+    let result = store.inner.put(&path, bytes::Bytes::copy_from_slice(transaction).into()).await
+        .map_err(|error| format!("failed to write Lance transaction sidecar: {error}"))?;
+    let version = result.version.filter(|value| !value.is_empty() && value != "null").unwrap_or_default();
+    validate_sidecar_version(dataset_uri, &version)?;
+    Ok(version)
+}
+
+fn validate_sidecar_version(uri: &str, version: &str) -> Result<(), String> {
+    if !version.is_empty() && (!uri.starts_with("s3://") || version == "null" || version.len() > 1024) {
+        return Err("Invalid write-time S3 sidecar version".into());
+    }
+    Ok(())
 }
 
 async fn read_transaction_sidecar(
@@ -594,6 +602,7 @@ async fn read_transaction_sidecar(
     dataset_uri: &str,
     relative_key: &str,
     expected_size: usize,
+    version: &str,
 ) -> Result<Vec<u8>, String> {
     if expected_size == 0 || expected_size > MAX_TRANSACTION_SIDECAR_BYTES {
         return Err("Lance transaction sidecar size violates the hard limit".to_owned());
@@ -606,6 +615,19 @@ async fn read_transaction_sidecar(
     .await
     .map_err(|error| format!("failed to open Lance transaction object store: {error}"))?;
     let path = object_path(&base, relative_key)?;
+    validate_sidecar_version(dataset_uri, version)?;
+    if !version.is_empty() {
+        let options = object_store::GetOptions {
+            version: Some(version.to_owned()), range: Some((0..expected_size).into()), ..Default::default()
+        };
+        let response = store.inner.get_opts(&path, options).await.map_err(|error| format!("Versioned sidecar GET: {error}"))?;
+        if response.meta.version.as_deref() != Some(version) || response.meta.size != expected_size {
+            return Err("Versioned sidecar identity or size differs from the winning PUT".into());
+        }
+        let bytes = response.bytes().await.map_err(|error| format!("Versioned sidecar payload: {error}"))?;
+        if bytes.len() != expected_size { return Err("Versioned sidecar range differs from receipt".into()); }
+        return Ok(bytes.to_vec());
+    }
     let reader = store
         .open(&path)
         .await
@@ -877,6 +899,7 @@ fn remaining_commit_time(deadline_epoch_ms: u64) -> Result<Duration, String> {
 struct ValidatedFragmentReference {
     fragment: LanceWriteFragment,
     transaction_digest: Vec<u8>,
+    s3_version_id: String,
     relative_object_key: String,
     transaction_size: usize,
 }
@@ -932,6 +955,7 @@ fn validate_fragment_reference(
     {
         return Err("Lance transaction reference has an invalid SHA-256".to_owned());
     }
+    validate_sidecar_version(&fragment.dataset_uri, &reference.s3_version_id)?;
     let expected_key = transaction_object_key(expected_staging_prefix, &checksum.digest)?;
     if reference.tenant_id != tenant_id
         || reference.write_id != write_id
@@ -949,9 +973,11 @@ fn validate_fragment_reference(
         return Err("Lance transaction sidecar size violates the 64 MiB hard limit".to_owned());
     }
     let transaction_digest = checksum.digest.clone();
+    let s3_version_id = reference.s3_version_id.clone();
     Ok(ValidatedFragmentReference {
         fragment,
         transaction_digest,
+        s3_version_id,
         relative_object_key: expected_key,
         transaction_size,
     })
@@ -1801,6 +1827,7 @@ pub extern "C" fn lance_ffi_writer_finish(
                 };
                 let transaction_reference = LanceTransactionReference {
                     relative_object_key: relative_object_key.clone(),
+                    s3_version_id: String::new(),
                     generation: writer.generation.clone(),
                     size_bytes: lance_transaction.len() as u64,
                     sha256: Some(CanonicalChecksum {
@@ -1811,7 +1838,7 @@ pub extern "C" fn lance_ffi_writer_finish(
                     write_id: writer.write_id.clone(),
                     task_attempt: Some(writer.task_attempt.clone()),
                 };
-                let fragment = LanceWriteFragment {
+                let mut fragment = LanceWriteFragment {
                     contract_version: LANCE_WRITE_FRAGMENT_VERSION,
                     dataset_uri: writer.uri.clone(),
                     write_id: writer.write_id.clone(),
@@ -1823,18 +1850,22 @@ pub extern "C" fn lance_ffi_writer_finish(
                     rows_written: writer.rows_written,
                     input_bytes: writer.input_bytes,
                 };
-                let encoded = fragment.encode_to_vec();
-                if encoded.len() > MAX_INLINE_FRAGMENT_BYTES {
+                if fragment.encoded_len() > MAX_INLINE_FRAGMENT_BYTES {
                     set_last_error("Lance write fragment exceeds the 64 KiB control-plane limit");
                     return -1;
                 }
-                if let Err(error) = writer.runtime.block_on(write_transaction_sidecar(
-                    &writer.storage,
-                    &writer.uri,
-                    &relative_object_key,
-                    &lance_transaction,
+                let version = match writer.runtime.block_on(write_transaction_sidecar(
+                    &writer.storage, &writer.uri, &relative_object_key, &lance_transaction,
                 )) {
-                    set_last_error(&error);
+                    Ok(version) => version,
+                    Err(error) => { set_last_error(&error); return -1; }
+                };
+                if let Some(reference) = &mut fragment.transaction {
+                    reference.s3_version_id = version;
+                }
+                let encoded = fragment.encode_to_vec();
+                if encoded.len() > MAX_INLINE_FRAGMENT_BYTES {
+                    set_last_error("Versioned Lance fragment exceeds the 64 KiB control-plane limit");
                     return -1;
                 }
                 unsafe {
@@ -2230,7 +2261,7 @@ mod tests {
             let path = object_path(&base, sidecar).unwrap();
             assert_eq!(path.as_ref(), format!("{base}/{sidecar}"));
             assert_eq!(store.inner.head(&path).await.unwrap().size, 13);
-            assert_eq!(read_transaction_sidecar(&storage, uri, sidecar, 13).await.unwrap(), b"exact-sidecar");
+            assert_eq!(read_transaction_sidecar(&storage, uri, sidecar, 13, "").await.unwrap(), b"exact-sidecar");
             assert!(matches!(store.inner.head(&base.child(sidecar)).await,
                 Err(ObjectStoreError::NotFound { .. })));
             assert!(object_path(&base, "../transaction-test.pb").is_err());
@@ -2351,7 +2382,7 @@ mod tests {
                 &StorageContext::test_local(root.to_str().unwrap()),
                 root.to_str().unwrap(),
                 relative_key,
-                4,
+                4, "",
             ))
             .unwrap_err();
 
@@ -2377,7 +2408,7 @@ mod tests {
                 &StorageContext::test_local(root.to_str().unwrap()),
                 root.to_str().unwrap(),
                 relative_key,
-                13,
+                13, "",
             ))
             .unwrap();
 

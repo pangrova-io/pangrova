@@ -136,6 +136,15 @@ using the window 50 ms early for clock uncertainty. Object PUTs run outside
 transactions. One publication transaction rechecks the live fences, publishes
 the ordered inventory as a group and consumes the reservation. The stream
 flushes its last group before acknowledging the producer's half-close.
+For unexpected stream failures, Worker logs record
+`remote_shuffle_producer_failed` with the shuffle ID, task ID and gRPC status
+before the error crosses the JNI boundary.
+
+The PostgreSQL/MinIO regression verifies the same eight authorization and
+inventory statements for one batch, 32 batches and 128 chunks within a single
+write window. The read regression observes zero Shuffle SQL statements while
+checking admitted frames and reading the finalized manifest page and payload.
+Window opening, renewal, close and recovery have separate database accounting.
 
 An unconfirmed object PUT surfaces immediately to the write stream when the SDK
 reports failure. The SDK performs a single attempt for each PUT. Its reservation
@@ -143,7 +152,20 @@ protects the object prefix through the configured call deadline plus 60 seconds
 for drain. Cleanup closes new admission, waits for protected writes and records
 the prefix for compensation before deleting objects. Exact expired reservations
 survive allocation removal. A confirmed late PUT settles its reservation
-without restoring publication authority. The service retires the periodic
+without restoring publication authority. An explicit S3 `NoSuchBucket`
+response to the single PUT attempt proves that write stopped. The service
+settles its exact manifest reservation or closes the producer window after
+the worker handling the write exits. An S3 `412 PreconditionFailed` or
+`409 ConditionalRequestConflict` response also confirms the conditional PUT
+stopped. Other conflict codes and lost responses keep the reservation pending.
+Before publishing a replay, the
+service reads the existing object and verifies its length and SHA-256. A
+failed read or content mismatch prevents publication and retains the existing
+object. New manifest objects carry their
+write reservation UUID in S3 user metadata. The cleanup service reads that
+metadata on the listed object version before deleting it and settles only the matching reservation
+for that object key. An older object without this metadata leaves the reservation
+pending until the writer acknowledges its own PUT. The service retires the periodic
 sweep after a complete sweep claimed with all reservations settled. Any PUT
 with an unknown outcome keeps the prefix scheduled for compensation. Writers
 for different stages of the same query share the scope lock. Each allocation
@@ -178,14 +200,22 @@ The Coordinator holds allocation and publication state per query and drops that 
 | `object-storage.api-call-timeout-seconds` | int | `120` | Total per-call timeout; must be positive |
 | `object-storage.api-call-attempt-timeout-seconds` | int | `45` | Per-attempt timeout; must be positive and no greater than the total timeout |
 
-The Shuffle bucket must provide strongly consistent prefix listing. A LIST
-issued after a successful PUT must include the new key, and a LIST issued
-after a successful delete must reflect the deletion. Cleanup uses this property
-to enumerate and delete the sealed shuffle prefix directly, including
-unpublished uploads and manifest nodes. PostgreSQL supplies the authorized
-prefixes and cleanup lease. Its batch inventory stays off the cleanup read
-path. Pagination uses lexicographic `StartAfter` on S3 general purpose buckets
-and compatible deployments. [ListObjectsV2](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html) · [Amazon S3 consistency model](https://docs.aws.amazon.com/AmazonS3/latest/userguide/Welcome.html#ConsistencyModel)
+The Shuffle Service requires a general purpose S3 bucket or compatible storage
+with strongly consistent version listing. PostgreSQL authorizes the exact sealed
+shuffle prefix and the cleanup lease. Within that prefix, cleanup lists object
+versions and delete markers, including hidden versions of unpublished uploads
+and manifest nodes. It deletes each entry by its key and version ID, including
+the literal `null` version in unversioned and suspended buckets. After deleting
+a truncated page, cleanup renews the lease and lists from the start of the
+prefix. A per-version deletion error, including a retention hold, keeps cleanup
+pending for recovery. The batch inventory stays off the cleanup read path.
+[ListObjectVersions](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectVersions.html) · [DeleteObjects](https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html)
+
+Grant the Shuffle Service principal `s3:ListBucketVersions` on the bucket ARN,
+restricted by `s3:prefix` to the configured Shuffle namespace. Grant
+`s3:GetObjectVersion` and `s3:DeleteObjectVersion` on object ARNs in that
+namespace in addition to its ordinary read and write permissions. Catalog and
+query principals use their own permissions.
 
 Enabling replication does not by itself establish a recovery guarantee; the deployment must
 verify that required objects are readable from the surviving location.

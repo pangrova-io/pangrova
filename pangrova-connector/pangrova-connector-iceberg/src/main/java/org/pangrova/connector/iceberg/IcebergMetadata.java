@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg;
 
+import org.pangrova.connector.iceberg.enums.IcebergCommitCompletion;
 import org.pangrova.connector.iceberg.handle.IcebergOutputTableHandle;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandle;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandleFactory;
@@ -8,7 +9,7 @@ import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.types.enums.PangrovaType;
 import org.pangrova.connector.api.index.ColumnValueReader;
 import org.pangrova.connector.api.index.CommitListener;
-import org.pangrova.connector.api.index.ConnectorIndexSupport;
+import org.pangrova.connector.api.index.ConnectorIndexCapabilities;
 import org.pangrova.connector.api.index.FileSystemAccessor;
 import org.pangrova.connector.api.index.NativeIndexCapability;
 import org.pangrova.connector.api.index.NativeIndexEvaluator;
@@ -261,7 +262,7 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
         String tenant = tenantId(session);
         var table = requireDistributedWriteTarget(tenant, handle, fragments, context);
         var completion = writeCommitter.finishDistributedWrite(table, handle, fragments, tenant, context);
-        if (completion.completion() == IcebergCommitExecutor.Completion.VERIFIED_AFTER_TIMEOUT) {
+        if (completion.completion() == IcebergCommitCompletion.VERIFIED_AFTER_TIMEOUT) {
             // The cancelled task may still use its SDK table after external verification.
             table = IcebergCatalogTables.resolveTable(catalog,
                     TableIdentifier.of(handle.schemaName(), handle.tableName()));
@@ -276,7 +277,7 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
         }
         var manifest = table.io().newInputFile(snapshot.manifestListLocation());
         byte[] checksum = java.util.HexFormat.of().parseHex(
-                IcebergManifestReadBindings.digest(manifest, manifest.getLength()));
+                IcebergManifestReadSelector.digest(manifest, manifest.getLength()));
         return new org.pangrova.connector.api.commit.NativeWriteFinalization(
                 org.pangrova.connector.api.enums.NativeWriteCommitOutcome.COMMITTED,
                 snapshot.snapshotId(), checksum);
@@ -443,7 +444,7 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     }
 
     @Override
-    public Optional<ConnectorIndexSupport> getIndexSupport() {
+    public Optional<ConnectorIndexCapabilities> getIndexSupport() {
         return Optional.of(indexAccessors);
     }
 

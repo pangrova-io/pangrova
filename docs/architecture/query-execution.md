@@ -162,6 +162,13 @@ pre-send fence for their newly bound attempt. Failure to persist that fence
 prevents transport entry. An attempt that may have crossed the HTTP boundary
 still needs its exact drain receipt.
 
+The Coordinator checks retained OUTPUT attempts against its in-memory Worker
+view on the task liveness interval. If a same-name, exclusive successor
+registers in the original admission domain before heartbeat expiry, a still
+active query with the predecessor's published Flight endpoint receives
+`WORKER_LOST`. The terminal cleanup path retains the tenant slot until it
+receives the exact attempt drain receipt.
+
 An acquired recovery claim starts an off-path scan of up to 16 outstanding
 predecessor seals at a time, including terminal and orphaned executions. The
 Coordinator sends the compact seals concurrently. It routes to the Worker that
@@ -286,10 +293,15 @@ lease expires, including after retirement of the execution anchor.
 For observed SDK files in the same Linux local storage namespace, the cleanup
 holder verifies identity before unlinking.
 The worker receipt binds the namespace to the kernel boot identity and the
-database directory inode. Recovery verifies that binding before treating any
+database directory inode. The local file fingerprint also binds its inode and
+creation and modification timestamps. Recovery checks that fingerprint and
+length before unlinking. Older fragments without a file fingerprint can still
+be published through the fenced commit journal. They leave reclamation pending.
+Recovery verifies the namespace itself before treating any
 missing path as absent, and uses directory-relative operations that do not
 follow links beneath the database directory. A successor can repeat a partial
 deletion under its new claim. The completion record covers only reported files.
+An empty object receipt leaves the cleanup obligation pending.
 Native physical output, external roots, unreported files, and an unavailable
 original storage namespace retain the staging obligation.
 
@@ -534,7 +546,7 @@ metadata scope. When Calcite requests the declaration, the same metadata provide
 can bind the discovered selector. Subsequent lookups of a bound table share the
 selected snapshot. Explicit enumeration lists tables. Catalog failures propagate as
 metadata errors.
-Each compilation owns one `PlanningReadBindings` instance shared by Calcite table
+Each compilation owns one `PlanningReadBindingResolver` instance shared by Calcite table
 declarations and cost statistics. It verifies table identity, the selected snapshot
 or incremental range, and retained query authority. Calcite's row types and row-count
 estimates use the same immutable binding. Requests that unwrap a connector declaration
@@ -2444,8 +2456,9 @@ IDs. Each input binding carries its own allocation epoch, publication proofs,
 and read access. A live retry uses the frozen mapping for that stage. Durable
 replay uses the original persisted partition allocation.
 
-The implementation and verification requirements are tracked in the
-[query performance plan](../development/query-performance-parity-plan.md#q3-让-cbo聚合和-aqe-缩减跨节点工作).
+The [execution evidence](../development/execution-backlog.md#implementation-evidence)
+records the measured partition split, deployed resource limits, and physical
+release for a skewed remote Shuffle query under mixed load.
 
 ---
 

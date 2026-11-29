@@ -111,7 +111,8 @@ public interface WriteCommitJournal extends WriteCommitOutbox {
      * Finds a batch awaiting publication or the most recently confirmed checkpoint for
      * one exact CDC source generation. An unresolved batch takes priority over confirmed
      * history so another batch cannot bypass it after leadership transfer. The checkpoint
-     * carries source ranges and journal identity. Fenced replay reads the redo separately.
+     * retains known source ranges after redo retirement. A legacy receipt with no ranges
+     * provides no checkpoint. Fenced replay of a pending intent reads the redo separately.
      */
     Optional<CdcWriteCheckpoint> findCdcCheckpoint(String tenantId, String streamId, String sourceEpoch);
 

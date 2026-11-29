@@ -73,9 +73,11 @@ build whose inputs remained unchanged.
 
 The checked-in Lance FFI Cargo manifest and lockfile use the published crate
 identities so Dependabot can resolve them from a clean checkout. The Native build
-prepares the reviewed Lance SDK and makes Cargo resolve the same locked graph
-with all four patched crates from those verified local paths. Build the archive
-through `build-lance-ffi.sh` so the build verifies the selected SDK sources.
+prepares the four reviewed Lance crates and the `object_store` 0.10.2 extension
+for deleting an exact S3 version. It derives a build-only Cargo lockfile from
+the published lockfile and verifies both the patched 0.10.2 source and the
+published 0.11.2 source used by DataFusion. Build the archive through
+`build-lance-ffi.sh` to verify the selected SDK sources.
 
 The Lance FFI manifest tests use temporary local datasets. They check that two
 writers produce one immutable manifest and that a store which ignores
@@ -105,6 +107,13 @@ test binary and its Java fixture broker run on the macOS host. The host verifies
 the pinned Docker Engine archive before starting the guest and installs it after
 the guest boots. If startup fails, the job prints Lima and guest boot logs and
 the Engine journal when SSH is available.
+
+The Ubuntu 24.04 amd64 Native and ASan CI jobs install gflags through APT.
+If the configured Ubuntu archives return HTTP 503 or a connection failure for
+a gflags package, the toolchain action downloads that exact archive from Ubuntu's
+Azure mirror. It verifies the SHA-256 from APT's signed index, package name,
+architecture and version before repeating the original install. The job log
+records the original APT error and the mirror URL.
 
 ### 1.3 Matching AddressSanitizer Dependencies
 

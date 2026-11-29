@@ -196,7 +196,8 @@ class DiskAnnDistributedE2ETest extends VectorIndexE2ETestBase {
                 "SELECT id FROM " + fqn
                         + " ORDER BY l2_distance(embedding, " + queryVec + ") ASC"
                         + " LIMIT 3", publication);
-        assertThat(rows).isNotEmpty();
+        assertThat(rows).hasSize(3).allSatisfy(row -> assertThat(row.columnNames()).containsExactly("id"));
+        assertThat(rows.get(0).getLong("id")).isEqualTo(1L);
 
         // Successful rows alone are insufficient; executeAnn verifies the issued binding
         // and bytes in the runtime-owned content-addressed cache.

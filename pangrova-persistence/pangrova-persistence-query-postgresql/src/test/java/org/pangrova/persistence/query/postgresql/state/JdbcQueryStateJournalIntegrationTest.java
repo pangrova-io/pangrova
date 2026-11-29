@@ -28,13 +28,14 @@ import org.pangrova.common.lifecycle.ProcessIncarnationStore;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcCoordinatorWorkRecovery;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.query.api.journal.TaskIssuance;
+import org.pangrova.query.api.journal.PhysicalWriteIssuance;
 import org.pangrova.query.api.journal.TaskStateEvent;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
-import org.pangrova.persistence.query.api.state.RecoveredTaskDrainJournal.DrainOutcome;
+import org.pangrova.persistence.query.api.enums.RecoveredTaskDrainOutcome;
 import org.pangrova.persistence.query.api.state.RecoveredTaskDrainJournal.DrainReceipt;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
@@ -326,9 +327,9 @@ class JdbcQueryStateJournalIntegrationTest {
         var claim = store.tryAcquire(original.executionId(), "successor", "next-boot", lease).orElseThrow();
         var missingClaim = store.tryAcquire(missing.executionId(), "successor", "next-boot", lease).orElseThrow();
         var activeClaim = store.tryAcquire(active.executionId(), "successor", "next-boot", lease).orElseThrow();
-        assertEquals(DrainOutcome.LOST_CLAIM, journal.confirmRecoveredTaskDrains(original));
-        assertEquals(DrainOutcome.PENDING_RECEIPTS, journal.confirmRecoveredTaskDrains(claim));
-        assertEquals(DrainOutcome.PENDING_RECEIPTS, journal.confirmRecoveredTaskDrains(activeClaim));
+        assertEquals(RecoveredTaskDrainOutcome.LOST_CLAIM, journal.confirmRecoveredTaskDrains(original));
+        assertEquals(RecoveredTaskDrainOutcome.PENDING_RECEIPTS, journal.confirmRecoveredTaskDrains(claim));
+        assertEquals(RecoveredTaskDrainOutcome.PENDING_RECEIPTS, journal.confirmRecoveredTaskDrains(activeClaim));
         assertEquals("RUNNING", journal.latestQueryEvent(active.executionId()).orElseThrow().state());
         assertEquals(Set.of(original.executionId(), missing.executionId(), active.executionId()),
                 journal.observedRecoveryExecutions(Set.of(
@@ -341,15 +342,15 @@ class JdbcQueryStateJournalIntegrationTest {
                 original.executionId(), "task-0", "worker-id", "FINISHED", 1, 1));
         journal.appendTaskEventSync(new TaskStateEvent(JournalEventContext.create(106, "prior"),
                 missing.executionId(), "unbound-report", "worker-id", "FINISHED", 1, 1));
-        assertEquals(DrainOutcome.CONFIRMED, journal.confirmRecoveredTaskDrains(claim));
-        assertEquals(DrainOutcome.MISSING_ISSUANCE, journal.confirmRecoveredTaskDrains(missingClaim));
-        assertEquals(DrainOutcome.CONFIRMED, journal.confirmRecoveredTaskDrains(activeClaim));
+        assertEquals(RecoveredTaskDrainOutcome.CONFIRMED, journal.confirmRecoveredTaskDrains(claim));
+        assertEquals(RecoveredTaskDrainOutcome.MISSING_ISSUANCE, journal.confirmRecoveredTaskDrains(missingClaim));
+        assertEquals(RecoveredTaskDrainOutcome.CONFIRMED, journal.confirmRecoveredTaskDrains(activeClaim));
         var recoveredTerminal = journal.latestQueryEvent(active.executionId()).orElseThrow();
         assertEquals("FAILED", recoveredTerminal.state());
         assertEquals("successor", recoveredTerminal.context().coordinatorId());
         assertThat(recoveredTerminal.terminalOutcome().resultDisposition()).isEqualTo(ResultDisposition.NONE);
         assertThat(recoveredTerminal.terminalOutcome().error().errorCode()).isEqualTo("QUERY_OWNER_LOST");
-        assertEquals(DrainOutcome.CONFIRMED, journal.confirmRecoveredTaskDrains(activeClaim));
+        assertEquals(RecoveredTaskDrainOutcome.CONFIRMED, journal.confirmRecoveredTaskDrains(activeClaim));
         assertEquals(recoveredTerminal, journal.latestQueryEvent(active.executionId()).orElseThrow());
         assertTrue(store.releaseDrainedQuery(activeClaim, false));
         org.assertj.core.api.Assertions.assertThatThrownBy(() ->
@@ -357,7 +358,7 @@ class JdbcQueryStateJournalIntegrationTest {
                 .isInstanceOf(org.pangrova.persistence.query.api.exception.JournalWriteException.class);
         assertFalse(store.releaseDrainedQuery(missingClaim, false));
         assertTrue(store.releaseDrainedQuery(claim, false));
-        assertEquals(DrainOutcome.LOST_CLAIM, journal.confirmRecoveredTaskDrains(claim));
+        assertEquals(RecoveredTaskDrainOutcome.LOST_CLAIM, journal.confirmRecoveredTaskDrains(claim));
     }
 
     @Test
@@ -383,9 +384,9 @@ class JdbcQueryStateJournalIntegrationTest {
         assertThat(store.claimExpired("successor", "next-boot", lease, 1)).isEmpty();
         assertFalse(journal.reserveCoordinatorStatement(planning));
         assertFalse(journal.reserveCoordinatorStatement(planningClaim));
-        assertEquals(DrainOutcome.LOST_CLAIM, journal.confirmRecoveredTaskDrains(local));
+        assertEquals(RecoveredTaskDrainOutcome.LOST_CLAIM, journal.confirmRecoveredTaskDrains(local));
         assertFalse(store.releaseDrainedQuery(local, false));
-        assertEquals(DrainOutcome.CONFIRMED, journal.confirmRecoveredTaskDrains(planningClaim));
+        assertEquals(RecoveredTaskDrainOutcome.CONFIRMED, journal.confirmRecoveredTaskDrains(planningClaim));
         var outcome = journal.latestQueryEvent(planning.executionId()).orElseThrow();
         assertThat(outcome.state()).isEqualTo("FAILED");
         assertThat(outcome.terminalOutcome().error().errorCode()).isEqualTo("QUERY_OWNER_LOST");
@@ -399,7 +400,7 @@ class JdbcQueryStateJournalIntegrationTest {
         assertFalse(store.isQueryRetired(local.executionId()));
         var localClaim = store.tryAcquire(local.executionId(), "successor", "next-boot", lease).orElseThrow();
         assertFalse(store.releaseLocallyDrainedQuery(local));
-        assertEquals(DrainOutcome.CONFIRMED, journal.confirmRecoveredTaskDrains(localClaim));
+        assertEquals(RecoveredTaskDrainOutcome.CONFIRMED, journal.confirmRecoveredTaskDrains(localClaim));
         assertTrue(store.releaseDrainedQuery(localClaim, false));
         assertTrue(store.isQueryRetired(local.executionId()));
     }
@@ -423,7 +424,7 @@ class JdbcQueryStateJournalIntegrationTest {
         var recovery = store.tryAcquire(original.executionId(), "successor", "next-boot", lease).orElseThrow();
         assertThat(journal.observedRecoveryExecutions(Set.of(recovery.executionId())))
                 .containsExactly(recovery.executionId());
-        assertEquals(DrainOutcome.CONFIRMED, journal.confirmRecoveredTaskDrains(recovery));
+        assertEquals(RecoveredTaskDrainOutcome.CONFIRMED, journal.confirmRecoveredTaskDrains(recovery));
         assertThat(journal.latestQueryEvent(original.executionId())).hasValueSatisfying(
                 event -> assertThat(event.state()).isEqualTo("FAILED"));
         assertTrue(store.releaseDrainedQuery(recovery, false));
@@ -463,7 +464,7 @@ class JdbcQueryStateJournalIntegrationTest {
             assertFalse(store.isQueryRetired(query));
             assertThat(journal.latestQueryEvent(query)).isPresent();
             var recovery = store.tryAcquire(query, "successor", "next-boot", lease).orElseThrow();
-            assertEquals(DrainOutcome.PENDING_WRITE, journal.confirmRecoveredTaskDrains(recovery));
+            assertEquals(RecoveredTaskDrainOutcome.PENDING_WRITE, journal.confirmRecoveredTaskDrains(recovery));
         } finally {
             try (var connection = dataSource.getConnection();
                  var statement = connection.prepareStatement("DELETE FROM write_commit_journal WHERE query_id=?")) {
@@ -472,7 +473,7 @@ class JdbcQueryStateJournalIntegrationTest {
             }
         }
         var successor = store.current(query).orElseThrow();
-        assertEquals(DrainOutcome.CONFIRMED, journal.confirmRecoveredTaskDrains(successor));
+        assertEquals(RecoveredTaskDrainOutcome.CONFIRMED, journal.confirmRecoveredTaskDrains(successor));
         assertTrue(store.releaseDrainedQuery(successor, false));
         assertTrue(store.isQueryRetired(query));
     }
@@ -570,7 +571,7 @@ class JdbcQueryStateJournalIntegrationTest {
                 }
                 var claim = anchors.tryAcquire(owner.executionId(), "replacement",
                         replacement.identity().incarnationId(), lease).orElseThrow();
-                assertEquals(DrainOutcome.CONFIRMED, journal.confirmRecoveredTaskDrains(claim));
+                assertEquals(RecoveredTaskDrainOutcome.CONFIRMED, journal.confirmRecoveredTaskDrains(claim));
                 assertTrue(anchors.releaseDrainedQuery(claim, false));
             } finally {
                 replacement.closeAfterDrain(() -> {});
@@ -613,7 +614,7 @@ class JdbcQueryStateJournalIntegrationTest {
         assertEquals(current, storedTaskEvent(current.context().eventId()));
         var attempt = journal.pendingTaskDrains(successor, 0).get(0);
         assertTrue(journal.retainTaskDrains(successor, List.of(new DrainReceipt(attempt.rowId(), new byte[] {1}))));
-        assertEquals(DrainOutcome.CONFIRMED, journal.confirmRecoveredTaskDrains(successor));
+        assertEquals(RecoveredTaskDrainOutcome.CONFIRMED, journal.confirmRecoveredTaskDrains(successor));
         assertTrue(store.releaseDrainedQuery(successor, false));
 
         journal.appendTaskEvent(new TaskStateEvent(JournalEventContext.create(112, prior.ownerId()),
@@ -629,6 +630,79 @@ class JdbcQueryStateJournalIntegrationTest {
                 .orElseThrow().receipt().queryId());
         assertEquals(0, countQueryRows("task_state_journal", prior.executionId()));
         assertEquals(Set.of(prior.executionId()), journal.observedRecoveryExecutions(Set.of(prior.executionId())));
+    }
+
+    @Test
+    void physicalWriteInventorySurvivesTakeoverAndRejectsReissuedFilesAfterRetirement() throws Exception {
+        var store = new JdbcExecutionAnchorStore(dataSource);
+        var lease = Duration.ofMinutes(1);
+        var prior = store.tryAcquire("physical-allocation", "coordinator", "boot-a", lease).orElseThrow();
+        journal.acceptFencedQuerySync(acceptanceEvent(prior.executionId(), "alice", "c", "d",
+                QueryAcceptance.DEFAULT_RETENTION_MS), prior);
+        var rows = recoveryIssuances(prior, 0, 3);
+        var first = physicalFile(rows.get(0), "first");
+        var replacement = physicalFile(rows.get(1), "replacement");
+        var legacy = rows.get(2);
+        assertThrows(IllegalArgumentException.class, () -> journal.appendTaskEventSync(first));
+        journal.appendTaskIssuancesSync(List.of(first, replacement, legacy));
+        journal.appendTaskIssuancesSync(List.of(first));
+        assertThat(storedTasks(prior.executionId())).containsExactlyInAnyOrder(first, replacement, legacy);
+        assertThrows(JournalWriteException.class, () -> journal.appendTaskIssuancesSync(
+                List.of(physicalFile(rows.get(0), "changed"))));
+        assertThrows(SQLException.class, () -> executeSql(
+                "UPDATE task_state_journal SET physical_write_allocation = NULL "
+                        + "WHERE physical_write_allocation IS NOT NULL"));
+        assertThrows(SQLException.class, () -> executeSql("TRUNCATE task_state_journal"));
+        assertInventory(prior.executionId(), false);
+
+        assertTrue(store.yield(prior));
+        var successor = store.tryAcquire(prior.executionId(), "successor", "boot-b", lease).orElseThrow();
+        assertThrows(JournalWriteException.class, () -> journal.appendTaskIssuancesSync(List.of(first)));
+        var pending = journal.pendingTaskDrains(successor, 0);
+        assertEquals(3, pending.size());
+        assertTrue(journal.retainTaskDrains(successor,
+                pending.stream().map(task -> new DrainReceipt(task.rowId(), new byte[] {1})).toList()));
+        assertEquals(RecoveredTaskDrainOutcome.CONFIRMED, journal.confirmRecoveredTaskDrains(successor));
+        assertTrue(store.releaseDrainedQuery(successor, false));
+        assertEquals(0, countQueryRows("task_state_journal", prior.executionId()));
+        assertThrows(SQLException.class, () -> executeSql("DELETE FROM retired_physical_write_issuance"));
+        assertThrows(SQLException.class, () -> executeSql("TRUNCATE retired_physical_write_issuance"));
+        assertInventory(prior.executionId(), true);
+
+        var next = store.tryAcquire(prior.executionId(), "new-owner", "boot-c", lease).orElseThrow();
+        var reusedTask = physicalFile(recoveryIssuances(next, 0, 1).get(0), "other-allocation");
+        assertThrows(JournalWriteException.class, () -> journal.appendTaskIssuancesSync(List.of(reusedTask)));
+        assertInventory(prior.executionId(), true);
+    }
+
+    private static TaskStateEvent physicalFile(TaskStateEvent task, String filename) {
+        var issuance = task.issuance();
+        var allocation = new PhysicalWriteIssuance("tenant", "paimon", "catalog", "catalog-generation", 3,
+                "default.target", "f".repeat(64), 10, "write", "generation",
+                "s3://warehouse/db/bucket-0/" + filename + ".lance", "a".repeat(64));
+        return new TaskStateEvent(task.context(), task.queryId(), task.taskId(), task.workerId(), task.state(),
+                task.stageId(), task.reportSequence(), new TaskIssuance(issuance.workerHost(),
+                        issuance.workerHttpPort(), issuance.ownerIncarnation(), issuance.fencingToken(),
+                        issuance.admissionSeal(), allocation));
+    }
+
+    private void assertInventory(String queryId, boolean retired) throws SQLException {
+        try (var connection = dataSource.getConnection(); var select = connection.prepareStatement("""
+                SELECT physical_write_allocation ->> 'objectLocation', admission_seal, owner_incarnation, retired
+                FROM physical_write_issuance_inventory WHERE query_id = ? ORDER BY task_id
+                """)) {
+            select.setString(1, queryId);
+            try (var result = select.executeQuery()) {
+                for (String file : List.of("first", "replacement")) {
+                    assertTrue(result.next());
+                    assertEquals("s3://warehouse/db/bucket-0/" + file + ".lance", result.getString(1));
+                    assertArrayEquals(new byte[] {1, 2, 3}, result.getBytes(2));
+                    assertEquals("boot-a", result.getString(3));
+                    assertEquals(retired, result.getBoolean(4));
+                }
+                assertFalse(result.next());
+            }
+        }
     }
 
     private List<TaskStateEvent> recoveryIssuances(
@@ -1038,6 +1112,7 @@ class JdbcQueryStateJournalIntegrationTest {
                 "q-old", null, null, "FINISHED"));
         assertThat(journal.acceptQuerySync(original).acceptance()).isEqualTo(original.acceptance());
         executeSql("UPDATE query_state_journal SET timestamp_ms = timestamp_ms - 120000 WHERE query_id = 'q-old'");
+        assertThat(journal.findAcceptance("alice", "a".repeat(64))).isEmpty();
         assertThrows(org.pangrova.persistence.query.api.exception.JournalWriteException.class,
                 () -> journal.acceptQuerySync(acceptanceEvent("q-old", "alice", "a", "c", 60_000)));
         var replacement = acceptanceEvent("q-new", "alice", "a", "c", 60_000);

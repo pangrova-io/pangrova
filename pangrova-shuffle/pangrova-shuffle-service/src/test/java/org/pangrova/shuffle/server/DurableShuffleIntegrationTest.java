@@ -1,5 +1,6 @@
 package org.pangrova.shuffle.server;
 
+import org.pangrova.shuffle.server.exception.RejectedPutException;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 
 import org.pangrova.shuffle.checksum.ShuffleChecksums;
@@ -22,6 +23,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import com.google.protobuf.ByteString;
 import io.grpc.ManagedChannel;
@@ -37,6 +39,7 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.pangrova.protocol.v2.BatchChunk;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
@@ -64,6 +67,7 @@ import org.testcontainers.utility.DockerImageName;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.core.interceptor.Context.BeforeExecution;
+import software.amazon.awssdk.core.interceptor.Context.BeforeTransmission;
 import software.amazon.awssdk.core.interceptor.ExecutionAttributes;
 import software.amazon.awssdk.core.interceptor.ExecutionInterceptor;
 import software.amazon.awssdk.core.sync.RequestBody;
@@ -71,8 +75,12 @@ import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.S3ClientBuilder;
 import software.amazon.awssdk.services.s3.S3Configuration;
+import software.amazon.awssdk.services.s3.model.BucketVersioningStatus;
 import software.amazon.awssdk.services.s3.model.CreateBucketRequest;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
+import software.amazon.awssdk.services.s3.model.S3Exception;
+import software.amazon.awssdk.services.s3.model.ListObjectVersionsRequest;
+import software.amazon.awssdk.services.s3.model.ObjectLockLegalHoldStatus;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -208,13 +216,15 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
         assertThat(read.committedProducerCount()).isEqualTo(1);
         assertThat(read.planEpoch()).isEqualTo(2);
         assertThat(read.producerSetChecksum()).isEqualTo(producerChecksum());
+        var dataPlaneBefore = shuffleStatements();
         for (int frame = 0; frame < 128; frame++) restarted.engine.requireReadAuthority(read);
-        assertThat(performedReadWindows()).isEqualTo(grantsBefore + 1);
-        assertThat(protectedReaders("query-1")).isEqualTo(1);
-
         var page = restarted.engine.readPage(read, 0);
         assertThat(page).hasSize(1);
         assertThat(restarted.engine.readPayload(read, page.get(0))).isEqualTo(winnerPayload);
+        assertShuffleStatementCount(dataPlaneBefore, 0);
+
+        assertThat(performedReadWindows()).isEqualTo(grantsBefore + 1);
+        assertThat(protectedReaders("query-1")).isEqualTo(1);
 
         try (S3Client client = s3Client()) {
             String key = "integration/" + shuffleId
@@ -387,8 +397,141 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void cleanupRemovesHiddenVersionsAndMarkersInsideOnlyTheSealedPrefix(boolean suspend) throws Exception {
+        String bucket = "versions-" + UUID.randomUUID();
+        String query = "versions-" + UUID.randomUUID();
+        String shuffle = "shuffle-" + query;
+        String key = "integration/" + shuffle + "/batch";
+        String neighbor = "integration/" + shuffle + "-other/batch";
+        seedAnchor(query, owner());
+        try (var client = s3Client(); var store = PostgresShuffleStore.create(config().database())) {
+            store.register(registerCommand(query, shuffle, 1, System.currentTimeMillis() + 300_000));
+            client.createBucket(request -> request.bucket(bucket));
+            client.putBucketVersioning(request -> request.bucket(bucket)
+                    .versioningConfiguration(config -> config.status(BucketVersioningStatus.ENABLED)));
+            for (String value : List.of("first", "second")) {
+                client.putObject(request -> request.bucket(bucket).key(key), RequestBody.fromString(value));
+            }
+            client.deleteObject(request -> request.bucket(bucket).key(key));
+            var hidden = client.listObjectVersions(request -> request.bucket(bucket).prefix(key));
+            assertThat(hidden.versions()).hasSize(2);
+            assertThat(hidden.deleteMarkers()).hasSize(1);
+            assertThat(client.listObjectsV2(request -> request.bucket(bucket).prefix(key)).contents()).isEmpty();
+            if (suspend) {
+                client.putBucketVersioning(request -> request.bucket(bucket)
+                        .versioningConfiguration(config -> config.status(BucketVersioningStatus.SUSPENDED)));
+                client.putObject(request -> request.bucket(bucket).key(key + "-null"), RequestBody.fromString("null"));
+            }
+            client.putObject(request -> request.bucket(bucket).key(neighbor), RequestBody.fromString("neighbor"));
+
+            var storage = S3ShuffleObjectStorage.testing(client, bucket, "integration");
+            var cleanup = new ShuffleCleanupCoordinator(store, storage, Clock.systemUTC());
+            assertThat(cleanup.cleanup(new CleanupCommand(query, owner())).uncertainWriteHandoff()).isFalse();
+
+            var remaining = client.listObjectVersions(request -> request.bucket(bucket)
+                    .prefix("integration/" + shuffle + "/"));
+            assertThat(remaining.versions()).isEmpty();
+            assertThat(remaining.deleteMarkers()).isEmpty();
+            assertThat(client.getObjectAsBytes(request -> request.bucket(bucket).key(neighbor)).asUtf8String())
+                    .isEqualTo("neighbor");
+        }
+    }
+
     @Test
-    void listsPastDeletedKeysAndKeepsAnAdjacentPrefix() {
+    void deletesBoundedPagesOfVersionsOfTheSameKey() {
+        String bucket = "paged-" + UUID.randomUUID();
+        String key = "integration/one/key";
+        try (var client = s3Client()) {
+            client.createBucket(request -> request.bucket(bucket));
+            client.putBucketVersioning(request -> request.bucket(bucket)
+                    .versioningConfiguration(config -> config.status(BucketVersioningStatus.ENABLED)));
+            for (int index = 0; index < 5; index++) {
+                client.putObject(request -> request.bucket(bucket).key(key), RequestBody.fromString("version-" + index));
+            }
+            client.deleteObject(request -> request.bucket(bucket).key(key));
+            var storage = S3ShuffleObjectStorage.testing(client, bucket, "integration");
+            for (int index = 0; index < 3; index++) {
+                var page = storage.listVersions("one/", 2);
+                assertThat(page.versions()).hasSize(2);
+                if (index < 2) assertThat(page.truncated()).isTrue();
+                storage.deleteVersions(page.versions());
+            }
+            var empty = client.listObjectVersions(request -> request.bucket(bucket).prefix(key));
+            assertThat(empty.versions()).isEmpty();
+            assertThat(empty.deleteMarkers()).isEmpty();
+        }
+    }
+
+    @Test
+    void partialVersionDeleteKeepsCleanupPendingUntilTheRetainedVersionCanBeRemoved() throws Exception {
+        String bucket = "hold-" + UUID.randomUUID();
+        String query = "hold-" + UUID.randomUUID();
+        String shuffle = "shuffle-" + query;
+        String prefix = "integration/" + shuffle + "/";
+        seedAnchor(query, owner());
+        try (var client = s3Client(); var store = PostgresShuffleStore.create(config().database())) {
+            store.register(registerCommand(query, shuffle, 1, System.currentTimeMillis() + 300_000));
+            client.createBucket(request -> request.bucket(bucket).objectLockEnabledForBucket(true));
+            String held = client.putObject(request -> request.bucket(bucket).key(prefix + "held")
+                    .objectLockLegalHoldStatus(ObjectLockLegalHoldStatus.ON), RequestBody.fromString("held")).versionId();
+            client.putObject(request -> request.bucket(bucket).key(prefix + "released"), RequestBody.fromString("free"));
+            var storage = S3ShuffleObjectStorage.testing(client, bucket, "integration");
+            var cleanup = new ShuffleCleanupCoordinator(store, storage, Clock.systemUTC());
+
+            assertThatThrownBy(() -> cleanup.cleanup(new CleanupCommand(query, owner())))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining(held);
+            assertThat(cleanupConvergedAt(query)).isNull();
+            assertThat(client.listObjectVersions(request -> request.bucket(bucket).prefix(prefix)).versions())
+                    .singleElement().satisfies(version -> assertThat(version.versionId()).isEqualTo(held));
+
+            client.putObjectLegalHold(request -> request.bucket(bucket).key(prefix + "held").versionId(held)
+                    .legalHold(hold -> hold.status(ObjectLockLegalHoldStatus.OFF)));
+            var recovered = new ShuffleCleanupCoordinator(store, storage,
+                    Clock.offset(Clock.systemUTC(), Duration.ofHours(1)));
+            assertThat(recovered.recoverInterrupted(1)).isOne();
+            assertThat(cleanupConvergedAt(query)).isNotNull();
+            var empty = client.listObjectVersions(request -> request.bucket(bucket).prefix(prefix));
+            assertThat(empty.versions()).isEmpty();
+            assertThat(empty.deleteMarkers()).isEmpty();
+        }
+    }
+
+    @Test
+    void reconcilesOnlyTheReservationRecordedOnAHiddenManifestVersion() throws Exception {
+        String bucket = "manifest-" + UUID.randomUUID();
+        String query = "version-receipt-" + UUID.randomUUID();
+        String shuffle = "shuffle-" + query;
+        byte[] bytes = {7};
+        byte[] digest = ShuffleChecksums.sha256(bytes);
+        String key = ShufflePartitionManifest.objectKey(shuffle, digest);
+        seedAnchor(query, owner());
+        try (var client = s3Client(); var store = PostgresShuffleStore.create(config().database())) {
+            var allocation = store.register(registerCommand(query, shuffle, 1, System.currentTimeMillis() + 300_000));
+            UUID written = UUID.fromString(store.beginManifestWrite(allocation, key, 300_000));
+            store.beginManifestWrite(allocation, key, 300_000);
+            client.createBucket(request -> request.bucket(bucket));
+            client.putBucketVersioning(request -> request.bucket(bucket)
+                    .versioningConfiguration(config -> config.status(BucketVersioningStatus.ENABLED)));
+            var storage = S3ShuffleObjectStorage.testing(client, bucket, "integration");
+            storage.putManifestNode(key, bytes, digest, written);
+            client.deleteObject(request -> request.bucket(bucket).key("integration/" + key));
+            expireWriteReservations(shuffle, 2);
+            var cleanup = new ShuffleCleanupCoordinator(store, storage, Clock.systemUTC());
+            assertThat(cleanup.cleanup(new CleanupCommand(query, owner())).uncertainWriteHandoff()).isTrue();
+            assertThat(writeReservations(shuffle)).isOne();
+            assertThat(cleanup.sweepUncertainPrefixes(1)).isOne();
+            assertThat(writeReservations(shuffle)).isOne();
+            assertThat(isUncertainSweepScheduled(shuffle)).isTrue();
+            assertThat(storage.listVersions(shuffle + "/", 10).versions()).isEmpty();
+        } finally {
+            deleteTombstone(shuffle);
+        }
+    }
+
+    @Test
+    void drainsUnversionedPagesAndKeepsAnAdjacentPrefix() {
         String prefix = "paged-cleanup-" + UUID.randomUUID();
         var payload = RequestBody.fromBytes(new byte[] {1});
         try (S3Client client = s3Client()) {
@@ -401,19 +544,19 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
             String other = prefix + "-other/0/part/0";
             client.putObject(PutObjectRequest.builder().bucket(BUCKET).key("integration/" + other).build(), payload);
 
-            var first = storage.listPrefixPage(prefix + "/", null, 2);
-            assertThat(first.next()).isEqualTo(prefix + "/0/part/1");
-            storage.delete(first.keys());
-            var second = storage.listPrefixPage(prefix + "/", first.next(), 2);
-            assertThat(second.next()).isEqualTo(prefix + "/manifest/a");
-            storage.delete(second.keys());
-            var last = storage.listPrefixPage(prefix + "/", second.next(), 2);
-            assertThat(last.next()).isNull();
-            storage.delete(last.keys());
+            var first = storage.listVersions(prefix + "/", 2);
+            assertThat(first.truncated()).isTrue();
+            storage.deleteVersions(first.versions());
+            var second = storage.listVersions(prefix + "/", 2);
+            assertThat(second.truncated()).isTrue();
+            storage.deleteVersions(second.versions());
+            var last = storage.listVersions(prefix + "/", 2);
+            assertThat(last.truncated()).isFalse();
+            storage.deleteVersions(last.versions());
             assertThat(client.listObjectsV2(ListObjectsV2Request.builder().bucket(BUCKET)
                     .prefix("integration/" + prefix).build()).contents())
                     .singleElement().satisfies(object -> assertThat(object.key()).isEqualTo("integration/" + other));
-            storage.delete(List.of(other));
+            client.deleteObject(request -> request.bucket(BUCKET).key("integration/" + other));
         }
     }
 
@@ -609,6 +752,188 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
             store.completeCleanup(claimCleanup(store, command, lease));
             assertThat(store.findAllocation(shuffle)).isEmpty();
         }
+    }
+
+    @Test
+    void rejectedConditionalPutReleasesTheWindowWhenExistingBytesDiffer() throws Exception {
+        String query = "conditional-rejection-" + UUID.randomUUID();
+        String shuffle = "shuffle-" + query;
+        seedAnchor(query, owner());
+        var harness = openHarness();
+        var producer = attempt(0, 1).toBuilder().setQueryOrJobId(query).build();
+        byte[] original = {4, 3, 2, 1};
+        var key = "integration/" + new BatchIdentity(shuffle, 0, producer.getAttemptId(), 0, 0).objectKey();
+        try (var engine = harness.engine; var client = s3Client();
+                var store = PostgresShuffleStore.create(config().database())) {
+            var registration = engine.register(registrationFor(query));
+            client.putObject(PutObjectRequest.builder().bucket(BUCKET).key(key).build(),
+                    RequestBody.fromBytes(original));
+            assertThatThrownBy(() -> accept(harness, registration, producer, new byte[] {1, 2, 3, 4}))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("conflicts with existing content");
+            assertThat(store.batchStore().readAttemptPage(shuffle, producer, 0, -1, 4)).isEmpty();
+            assertThat(client.getObjectAsBytes(request -> request.bucket(BUCKET).key(key)).asByteArray())
+                    .containsExactly(original);
+            assertThat(writeReservations(shuffle)).isZero();
+            accept(harness, registration, producer, original);
+            assertThat(store.batchStore().readAttemptPage(shuffle, producer, 0, -1, 4)).hasSize(1);
+            assertThat(writeReservations(shuffle)).isZero();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "409, ConditionalRequestConflict, missing",
+        "409, ConditionalRequestConflict, different",
+        "409, ConditionalRequestConflict, exact",
+        "409, OtherConflict, exact",
+        "412, OtherPrecondition, exact",
+        "400, ConditionalRequestConflict, exact"
+    })
+    void settlesOnlyExplicitConditionalConflictsBeforeVerifyingTheExistingBatch(
+            int status, String code, String existing) throws Exception {
+        String query = "conditional-conflict-" + UUID.randomUUID();
+        String shuffle = "shuffle-" + query;
+        byte[] original = {1, 2, 3, 4};
+        byte[] stored = switch (existing) {
+            case "missing" -> null;
+            case "different" -> new byte[] {4, 3, 2, 1};
+            case "exact" -> original;
+            default -> throw new AssertionError(existing);
+        };
+        seedAnchor(query, owner());
+        try (var response = new ConditionalPutResponseServer(status, code, stored);
+                var store = PostgresShuffleStore.create(config().database());
+                var engine = engineWithConditionalResponse(store, response)) {
+            var harness = new Harness(engine);
+            var registration = engine.register(registrationFor(query));
+            var producer = attempt(0, 1).toBuilder().setQueryOrJobId(query).build();
+            boolean rejected = status == 409 && code.equals("ConditionalRequestConflict");
+            boolean published = rejected && existing.equals("exact");
+            if (published) {
+                accept(harness, registration, producer, original);
+            } else if (rejected && existing.equals("different")) {
+                assertThatThrownBy(() -> accept(harness, registration, producer, original))
+                        .isInstanceOf(IllegalStateException.class).hasMessageContaining("conflicts with existing content");
+            } else {
+                assertThatThrownBy(() -> accept(harness, registration, producer, original))
+                        .isInstanceOfSatisfying(S3Exception.class, failure -> assertThat(failure.awsErrorDetails().errorCode())
+                                .isEqualTo(rejected ? "NoSuchKey" : code));
+            }
+            assertThat(response.puts()).isOne();
+            assertThat(response.reads()).isEqualTo(rejected ? 1 : 0);
+            assertThat(writeReservations(shuffle)).isEqualTo(rejected ? 0 : 1);
+            assertThat(store.batchStore().readAttemptPage(shuffle, producer, 0, -1, 4)).hasSize(published ? 1 : 0);
+        }
+    }
+
+    private static ShuffleServiceEngine engineWithConditionalResponse(
+            PostgresShuffleStore store, ConditionalPutResponseServer response) {
+        var client = s3ClientBuilder().endpointOverride(response.endpoint())
+                .overrideConfiguration(configuration -> configuration.retryPolicy(S3ShuffleObjectStorage.requestSafeRetries())).build();
+        return new ShuffleServiceEngine(config(), store, store.batchStore(),
+                S3ShuffleObjectStorage.testing(client, BUCKET, "integration"),
+                ShuffleCapabilityAuthority.testing(SECRET), Clock.systemUTC());
+    }
+
+    @Test
+    void missingBucketRejectionSettlesTheProducerWindowAndManifestPut() throws Exception {
+        String query = "rejected-put-" + UUID.randomUUID();
+        String shuffle = "shuffle-" + query;
+        seedAnchor(query, owner());
+        var healthy = openHarness();
+        var store = PostgresShuffleStore.create(config().database());
+        var putAttempts = new AtomicInteger();
+        var client = s3ClientBuilder().overrideConfiguration(configuration ->
+                configuration.retryPolicy(S3ShuffleObjectStorage.requestSafeRetries())
+                        .addExecutionInterceptor(new ExecutionInterceptor() {
+                            @Override
+                            public void beforeTransmission(BeforeTransmission context, ExecutionAttributes attributes) {
+                                if (context.request() instanceof PutObjectRequest) putAttempts.incrementAndGet();
+                            }
+                        })).build();
+        var missing = S3ShuffleObjectStorage.testing(client, "missing-" + UUID.randomUUID(), "integration");
+        try (var engine = healthy.engine;
+             var unavailable = new ShuffleServiceEngine(config(), store, store.batchStore(), missing,
+                     ShuffleCapabilityAuthority.testing(SECRET), Clock.systemUTC());
+             var rpc = WriteRpc.open(unavailable)) {
+            var registrationRequest = registrationFor(query);
+            var registered = engine.register(registrationRequest);
+            var producer = attempt(0, 1).toBuilder().setQueryOrJobId(query).build();
+            var grant = taskGrant(healthy, registered, producer, org.pangrova.protocol.v2.shuffle
+                    .ShuffleAccessOperation.SHUFFLE_ACCESS_OPERATION_WRITE);
+            ByteString payload = ByteString.copyFrom(new byte[] {1, 2, 3, 4});
+            byte[] digest = ShuffleChecksums.sha256(payload.toByteArray());
+            rpc.send(new CompleteWriteBatch(shuffle, 0, 0, 1, producer, grant, payload, digest));
+            assertThatThrownBy(rpc::finish).hasRootCauseMessage("INTERNAL: Shuffle object bucket does not exist");
+            assertThat(putAttempts.get()).isOne();
+            awaitCondition(() -> writeReservations(shuffle) == 0);
+            assertThat(store.batchStore().readAttemptPage(shuffle, producer, 0, -1, 4)).isEmpty();
+
+            var finalize = prepareExternalManifest(healthy, registered, producer);
+            assertThatThrownBy(() -> unavailable.finalizeShuffle(finalize))
+                    .isInstanceOf(RejectedPutException.class)
+                    .hasMessage("Shuffle object bucket does not exist");
+            assertThat(putAttempts.get()).isEqualTo(2);
+            assertThat(writeReservations(shuffle)).isZero();
+            assertThat(store.findAllocation(shuffle).orElseThrow().state()).isEqualTo(ShuffleAllocationState.REGISTERED);
+            assertThat(engine.finalizeShuffle(finalize).getTotalRows()).isEqualTo(ShufflePartitionManifest.INLINE_BATCHES + 1);
+
+            var receipt = engine.cleanup(CleanupRequest.newBuilder().setQueryId(query).setExecutionOwner(owner())
+                    .setAccessCapability(registered.getCleanupCapability()).build());
+            assertThat(receipt.getUncertainWriteHandoff()).isFalse();
+            assertThat(writeReservations(shuffle)).isZero();
+            assertThat(hasTombstone(shuffle)).isFalse();
+        }
+    }
+
+    @Test
+    void settlesAnExplicitlyRejectedManifestWhenTheConflictingObjectIsGone() throws Exception {
+        String query = "manifest-conflict-" + UUID.randomUUID();
+        seedAnchor(query, owner());
+        var healthy = openHarness();
+        try (var coordinator = healthy.engine;
+                var response = new ConditionalPutResponseServer(409, "ConditionalRequestConflict", null);
+                var store = PostgresShuffleStore.create(config().database());
+                var conflicting = engineWithConditionalResponse(store, response)) {
+            var registration = coordinator.register(registrationFor(query));
+            var producer = attempt(0, 1).toBuilder().setQueryOrJobId(query).build();
+            var finalize = prepareExternalManifest(healthy, registration, producer);
+            assertThatThrownBy(() -> conflicting.finalizeShuffle(finalize))
+                    .isInstanceOfSatisfying(S3Exception.class, failure ->
+                            assertThat(failure.awsErrorDetails().errorCode()).isEqualTo("NoSuchKey"));
+            assertThat(response.puts()).isOne();
+            assertThat(response.reads()).isOne();
+            assertThat(writeReservations(registration.getShuffleId())).isZero();
+            assertThat(coordinator.finalizeShuffle(finalize).getTotalRows()).isEqualTo(ShufflePartitionManifest.INLINE_BATCHES + 1);
+        }
+    }
+
+    private static FinalizeShuffleRequest prepareExternalManifest(Harness healthy,
+            org.pangrova.protocol.v2.shuffle.RegisterShuffleResponse registered, TaskAttemptId producer) {
+        String shuffle = registered.getShuffleId();
+        var grant = taskGrant(healthy, registered, producer,
+                org.pangrova.protocol.v2.shuffle.ShuffleAccessOperation.SHUFFLE_ACCESS_OPERATION_WRITE);
+        ByteString payload = ByteString.copyFrom(new byte[] {1, 2, 3, 4});
+        byte[] digest = ShuffleChecksums.sha256(payload.toByteArray());
+        int batches = ShufflePartitionManifest.INLINE_BATCHES + 1;
+        var checksum = ShufflePartitionManifestChecksum.accumulator();
+        try (var writer = healthy.engine.writeSession(() -> false)) {
+            for (long sequence = 0; sequence < batches; sequence++) {
+                writer.accept(new CompleteWriteBatch(shuffle, 0, sequence, 1, producer, grant, payload, digest));
+                checksum.add(sequence, payload.size(), 1, digest);
+            }
+            writer.finish();
+        }
+        healthy.engine.commit(CommitProducerAttemptRequest.newBuilder().setShuffleId(shuffle)
+                .setProducerAttempt(producer).setAccessCapability(grant)
+                .addPartitions(PartitionCommitSummary.newBuilder().setPartitionId(0)
+                        .setExpectedLastSequence(batches - 1L).setTotalRows(batches)
+                        .setTotalBytes((long) batches * payload.size()).setTotalBatches(batches)
+                        .setOutputChecksum(ShuffleChecksums.protocol(checksum.finishNonEmpty()))).build());
+        return FinalizeShuffleRequest.newBuilder().setShuffleId(shuffle).setPlanEpoch(2)
+                .setExecutionOwner(owner()).setExpectedProducerPartitions(1)
+                .setExpectedProducerSetChecksum(registrationFor(producer.getQueryOrJobId()).getExpectedProducerSetChecksum())
+                .setAccessCapability(registered.getFinalizeCapability()).build();
     }
 
     @Test
@@ -918,8 +1243,9 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
                 .mapToLong(Map.Entry::getValue).sum()).isOne();
     }
 
-    @Test
-    void acknowledgesOneWriteWindowForThirtyTwoUploadedBatches() throws Exception {
+    @ParameterizedTest
+    @CsvSource({"1,1", "32,1", "32,4"})
+    void writeWindowSqlDoesNotGrowWithBatchesOrChunks(int batchCount, int chunkCount) throws Exception {
         String query = "batch-statements-" + UUID.randomUUID();
         String shuffle = "shuffle-" + query;
         seedAnchor(query, owner());
@@ -935,11 +1261,11 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
             byte[] payload = {1, 2, 3, 4};
             byte[] checksum = ShuffleChecksums.sha256(payload);
             ByteString canonical = ByteString.copyFrom(payload);
-            int batchCount = 32;
             var before = shuffleStatements();
             try (var rpc = WriteRpc.open(engine)) {
                 for (int sequence = 0; sequence < batchCount; sequence++) {
-                    rpc.send(new CompleteWriteBatch(shuffle, 0, sequence, 1, producer, grant, canonical, checksum));
+                    rpc.send(new CompleteWriteBatch(shuffle, 0, sequence, 1, producer, grant, canonical, checksum),
+                            chunkCount);
                 }
                 var acknowledgement = rpc.finish();
                 assertThat(acknowledgement.getTotalBatchesAccepted()).isEqualTo(batchCount);
@@ -1175,7 +1501,7 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
                 new ExecutionInterceptor() {
                     @Override
                     public void beforeExecution(BeforeExecution context, ExecutionAttributes attributes) {
-                        if (context.request() instanceof ListObjectsV2Request request
+                        if (context.request() instanceof ListObjectVersionsRequest request
                                 && ("integration/" + held.getShuffleId() + "/").equals(request.prefix())) {
                             listStarted.countDown();
                             try {
@@ -1464,7 +1790,9 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
         String queryId = "uncertain-write-query";
         String shuffleId = "uncertain-write-shuffle";
         String objectKey = shuffleId + "/late.bin";
-        String manifestKey = ShufflePartitionManifest.objectKey(shuffleId, new byte[32]);
+        byte[] late = "late".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] manifestDigest = ShuffleChecksums.sha256(late);
+        String manifestKey = ShufflePartitionManifest.objectKey(shuffleId, manifestDigest);
         seedAnchor(queryId, owner());
         Harness first = openHarness();
         var registration = first.engine.register(RegisterShuffleRequest.newBuilder()
@@ -1482,9 +1810,11 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
                 .setExecutionOwner(owner()).setWorkerExecutionIdentity(org.pangrova.protocol.v2.WorkerExecutionIdentity.newBuilder()
                         .setAdmissionDomainId("00000000-0000-0000-0000-000000000001")
                         .setIncarnationId("00000000-0000-0000-0000-000000000002")).build();
+        UUID manifestReservation;
         try (PostgresShuffleStore store = PostgresShuffleStore.create(config().database())) {
             store.batchStore().openWriteWindow(shuffleId, producer, 300_000);
-            store.beginManifestWrite(store.findAllocation(shuffleId).orElseThrow(), manifestKey, 300_000);
+            manifestReservation = UUID.fromString(store.beginManifestWrite(
+                    store.findAllocation(shuffleId).orElseThrow(), manifestKey, 300_000));
             assertThatThrownBy(() -> first.engine.cleanup(CleanupRequest.newBuilder()
                     .setQueryId(queryId).setExecutionOwner(owner())
                     .setAccessCapability(registration.getCleanupCapability()).build()))
@@ -1505,10 +1835,10 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
         assertThat(restarted.engine.cleanup(cleanupRequest)).isEqualTo(receipt);
         assertThat(restarted.engine.sweepUncertainWritePrefixes(1)).isEqualTo(1);
         try (S3Client client = s3Client()) {
-            for (String key : List.of(objectKey, manifestKey)) {
-                client.putObject(PutObjectRequest.builder().bucket(BUCKET).key("integration/" + key).build(),
-                        RequestBody.fromBytes("late".getBytes(java.nio.charset.StandardCharsets.UTF_8)));
-            }
+            client.putObject(PutObjectRequest.builder().bucket(BUCKET).key("integration/" + objectKey).build(),
+                    RequestBody.fromBytes(late));
+            S3ShuffleObjectStorage.testing(client, BUCKET, "integration")
+                    .putManifestNode(manifestKey, late, manifestDigest, manifestReservation);
             assertThat(client.listObjectsV2(ListObjectsV2Request.builder().bucket(BUCKET)
                     .prefix("integration/" + shuffleId + "/").build()).contents()).hasSize(2);
         }
@@ -1561,9 +1891,9 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
             assertThat(store.claimUncertainSweep(sweeper, 300_000)).contains(shuffleId);
             assertShuffleStatementCount(beforeClaim, 1);
             var objectStorage = S3ShuffleObjectStorage.testing(client, BUCKET, "integration");
-            var page = objectStorage.listPrefixPage(shuffleId + "/", null, 100);
-            assertThat(page.next()).isNull();
-            assertThat(page.keys()).isEmpty();
+            var page = objectStorage.listVersions(shuffleId + "/", 100);
+            assertThat(page.truncated()).isFalse();
+            assertThat(page.versions()).isEmpty();
             String batchKey = new BatchIdentity(shuffleId, 0, producer.getAttemptId(), 0, 0).objectKey();
             for (String key : List.of(batchKey, manifestKey)) {
                 client.putObject(PutObjectRequest.builder().bucket(BUCKET).key("integration/" + key).build(),
@@ -1600,7 +1930,7 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
 
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
-    void visibleManifestWriteSettlesWithoutTheWriterAcknowledgement(boolean beforeScopeRemoval) throws Exception {
+    void visibleManifestWriteSettlesOnlyItsOwnReservation(boolean beforeScopeRemoval) throws Exception {
         String queryId = "visible-manifest-" + UUID.randomUUID();
         String shuffleId = "shuffle-" + queryId;
         byte[] content = queryId.getBytes(java.nio.charset.StandardCharsets.UTF_8);
@@ -1614,24 +1944,34 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
                     .setQueryId(queryId).setShuffleId(shuffleId)
                     .setExpectedProducerSetChecksum(ShuffleChecksums.protocol(
                             ShuffleProducerSetChecksum.forContiguousPartitions(queryId, 1, 2, 1))).build());
-            store.beginManifestWrite(store.findAllocation(shuffleId).orElseThrow(), key, 300_000);
-            expireWriteReservations(shuffleId, 1);
+            var allocation = store.findAllocation(shuffleId).orElseThrow();
+            UUID first = UUID.fromString(store.beginManifestWrite(allocation, key, 300_000));
+            UUID second = UUID.fromString(store.beginManifestWrite(allocation, key, 300_000));
+            expireWriteReservations(shuffleId, 2);
             var objects = S3ShuffleObjectStorage.testing(client, BUCKET, "integration");
             if (beforeScopeRemoval) {
-                objects.putImmutable(key, () -> new java.io.ByteArrayInputStream(content), content.length, digest);
+                objects.putManifestNode(key, content, digest, first);
             }
             var receipt = engine.cleanup(CleanupRequest.newBuilder().setQueryId(queryId)
                     .setExecutionOwner(owner()).setAccessCapability(registered.getCleanupCapability()).build());
             assertThat(receipt.getUncertainWriteHandoff()).isTrue();
             if (!beforeScopeRemoval) {
-                assertThat(writeReservations(shuffleId)).isOne();
-                objects.putImmutable(key, () -> new java.io.ByteArrayInputStream(content), content.length, digest);
+                assertThat(writeReservations(shuffleId)).isEqualTo(2);
+                objects.putManifestNode(key, content, digest, first);
                 assertThat(engine.sweepUncertainWritePrefixes(1)).isOne();
-                makeUncertainSweepDue(shuffleId);
             }
-            assertThat(writeReservations(shuffleId)).isZero();
-            assertThat(objects.listPrefixPage(shuffleId + "/", null, 10).keys()).isEmpty();
+            assertThat(writeReservations(shuffleId)).isOne();
+            assertThat(objects.listVersions(shuffleId + "/", 10).versions()).isEmpty();
             assertThat(isUncertainSweepScheduled(shuffleId)).isTrue();
+
+            // A second PUT for the same content-addressed key can arrive after the first version was deleted.
+            objects.putManifestNode(key, content, digest, second);
+            makeUncertainSweepDue(shuffleId);
+            assertThat(engine.sweepUncertainWritePrefixes(1)).isOne();
+            assertThat(writeReservations(shuffleId)).isZero();
+            assertThat(objects.listVersions(shuffleId + "/", 10).versions()).isEmpty();
+            assertThat(isUncertainSweepScheduled(shuffleId)).isTrue();
+            makeUncertainSweepDue(shuffleId);
             assertThat(engine.sweepUncertainWritePrefixes(1)).isOne();
             assertThat(isUncertainSweepScheduled(shuffleId)).isFalse();
         } finally {
@@ -2238,15 +2578,24 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
         }
 
         void send(CompleteWriteBatch batch) {
-            var checksum = ShuffleChecksums.protocol(batch.checksum());
-            requests.onNext(WriteBatchRequest.newBuilder().setShuffleId(batch.shuffleId())
-                    .setProducerAttempt(batch.attempt()).setPartitionId(batch.outputPartitionId())
-                    .setStreamSequence(nextSequence++).setRowCount(batch.rowCount())
-                    .setCodec(CompressionCodec.COMPRESSION_CODEC_NONE).setUncompressedSize(batch.canonicalSize())
-                    .setAccessCapability(batch.capability())
-                    .setChunk(BatchChunk.newBuilder().setBatchSequence(batch.batchSequence()).setChunkCount(1)
-                            .setBatchSizeBytes(batch.canonicalSize()).setData(batch.canonicalBytes())
-                            .setBatchChecksum(checksum).setChunkChecksum(checksum)).build());
+            send(batch, 1);
+        }
+
+        void send(CompleteWriteBatch batch, int chunkCount) {
+            var batchChecksum = ShuffleChecksums.protocol(batch.checksum());
+            var bytes = batch.canonicalBytes();
+            for (int index = 0; index < chunkCount; index++) {
+                var chunk = bytes.substring(bytes.size() * index / chunkCount, bytes.size() * (index + 1) / chunkCount);
+                var chunkChecksum = ShuffleChecksums.protocol(ShuffleChecksums.sha256(chunk.toByteArray()));
+                requests.onNext(WriteBatchRequest.newBuilder().setShuffleId(batch.shuffleId())
+                        .setProducerAttempt(batch.attempt()).setPartitionId(batch.outputPartitionId())
+                        .setStreamSequence(nextSequence++).setRowCount(batch.rowCount())
+                        .setCodec(CompressionCodec.COMPRESSION_CODEC_NONE).setUncompressedSize(batch.canonicalSize())
+                        .setAccessCapability(batch.capability())
+                        .setChunk(BatchChunk.newBuilder().setBatchSequence(batch.batchSequence()).setChunkIndex(index)
+                                .setChunkCount(chunkCount).setBatchSizeBytes(batch.canonicalSize()).setData(chunk)
+                                .setBatchChecksum(batchChecksum).setChunkChecksum(chunkChecksum)).build());
+            }
         }
 
         WriteBatchResponse finish() throws Exception {

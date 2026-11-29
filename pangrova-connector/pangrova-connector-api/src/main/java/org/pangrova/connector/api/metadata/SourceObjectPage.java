@@ -1,7 +1,7 @@
 package org.pangrova.connector.api.metadata;
 
 import org.pangrova.connector.api.enums.SourceObjectPurpose;
-import org.pangrova.common.util.DigestUtils;
+import org.pangrova.common.crypto.Sha256Digests;
 
 import org.pangrova.common.api.annotation.Experimental;
 import java.io.ByteArrayOutputStream;
@@ -22,11 +22,20 @@ public record SourceObjectPage(int index, String afterPath, List<ObjectReference
     private static final int MAX_OBJECT_PATH_LENGTH = 2048;
 
     @Experimental
-    public record ObjectReference(String relativePath, long sizeBytes, SourceObjectPurpose purpose) {
+    public record ObjectReference(String relativePath, long sizeBytes, SourceObjectPurpose purpose,
+            String s3VersionId) {
+        public ObjectReference(String relativePath, long sizeBytes, SourceObjectPurpose purpose) {
+            this(relativePath, sizeBytes, purpose, "");
+        }
         public ObjectReference {
             AcceptedSourceSnapshot.requireRelativePath(relativePath);
             if (relativePath.length() > MAX_OBJECT_PATH_LENGTH || !relativePath.matches("[A-Za-z0-9/_.=\\-]+")) {
                 throw new IllegalArgumentException("SDK object path exceeds the canonical ASCII key bound");
+            }
+            if (s3VersionId == null || (!s3VersionId.isEmpty()
+                    && (purpose != SourceObjectPurpose.WINNER_SIDECAR || s3VersionId.equals("null")
+                    || s3VersionId.getBytes(StandardCharsets.UTF_8).length > 1024))) {
+                throw new IllegalArgumentException("Invalid write-time S3 sidecar version");
             }
             if (sizeBytes < 0 || purpose == null) {
                 throw new IllegalArgumentException("Invalid source object size or purpose");
@@ -57,10 +66,11 @@ public record SourceObjectPage(int index, String afterPath, List<ObjectReference
 
     /**
      * Canonical object proof: unsigned 32-bit UTF-8 length, path bytes, unsigned 64-bit size,
-     * unsigned 32-bit purpose (1/2), all big endian.
+     * unsigned 32-bit purpose (1/2), all big endian. With a version present, the high bit of
+     * purpose is set and a u32 length plus the exact UTF-8 version ID follows.
      */
     public static byte[] digest(List<ObjectReference> objects) {
-        var digest = DigestUtils.sha256();
+        var digest = Sha256Digests.sha256();
         int size = 0;
         for (var object : objects) {
             byte[] proof = proof(object);
@@ -79,7 +89,15 @@ public record SourceObjectPage(int index, String afterPath, List<ObjectReference
             output.writeInt(path.length);
             output.write(path);
             output.writeLong(object.sizeBytes());
-            output.writeInt(object.purpose() == SourceObjectPurpose.SOURCE ? 1 : 2);
+            int purpose = object.purpose() == SourceObjectPurpose.SOURCE ? 1 : 2;
+            if (object.s3VersionId().isEmpty()) {
+                output.writeInt(purpose);
+            } else {
+                output.writeInt(purpose | Integer.MIN_VALUE);
+                byte[] version = object.s3VersionId().getBytes(StandardCharsets.UTF_8);
+                output.writeInt(version.length);
+                output.write(version);
+            }
             return bytes.toByteArray();
         } catch (IOException impossible) {
             throw new IllegalStateException(impossible);

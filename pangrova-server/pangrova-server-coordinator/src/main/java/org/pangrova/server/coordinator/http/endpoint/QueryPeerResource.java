@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.http.endpoint;
 
+import org.pangrova.server.coordinator.http.enums.QueryPeerOperation;
 import jakarta.ws.rs.Consumes;
 import jakarta.ws.rs.HeaderParam;
 import jakarta.ws.rs.POST;
@@ -78,6 +79,6 @@ public final class QueryPeerResource {
                 peers.responseSignature(reply.requestSignature(), status, body));
     }
 
-    private record Reply(String requestSignature, QueryPeerRouting.Operation operation) {
+    private record Reply(String requestSignature, QueryPeerOperation operation) {
     }
 }

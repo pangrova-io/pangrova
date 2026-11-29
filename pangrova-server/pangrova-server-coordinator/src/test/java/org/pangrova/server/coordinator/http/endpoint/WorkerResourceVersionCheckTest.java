@@ -1,6 +1,7 @@
 package org.pangrova.server.coordinator.http.endpoint;
 
 import org.pangrova.transport.http.EmbeddedHttpServerFactory;
+import org.pangrova.transport.http.client.HttpClientFactory;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.server.coordinator.http.request.RequestLimitConfig;
 import org.pangrova.security.authentication.AuthenticationManager;
@@ -20,7 +21,6 @@ import org.junit.jupiter.api.Test;
 
 import java.util.List;
 import java.net.URI;
-import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
@@ -79,11 +79,12 @@ class WorkerResourceVersionCheckTest {
         for (String provider : new String[] {"different", null, "pangrova"}) {
             var request = new WorkerRegistrationRequest(worker, "host-2", 8080, 9090, 0,
                     2, null, List.of(), "REMOTE", canonicalInventory(), 0, identity, provider);
+            var response = registerOverHttp(request, INTERNAL_SECRET);
             if ("pangrova".equals(provider)) {
-                assertThat(registerOverHttp(request, INTERNAL_SECRET).statusCode()).isEqualTo(200);
+                assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
                 assertThat(workerManager.getWorker(worker)).isNotNull();
             } else {
-                assertThat(registerOverHttp(request, INTERNAL_SECRET).statusCode()).isEqualTo(409);
+                assertThat(response.statusCode()).as(response.body()).isEqualTo(409);
                 assertThat(workerManager.getWorker(worker)).isNull();
             }
         }
@@ -125,7 +126,8 @@ class WorkerResourceVersionCheckTest {
     }
 
     private HttpResponse<String> requestOverHttp(String method, String path, Object request, String secret) throws Exception {
-        try (var authentication = new AuthenticationManager(List.of())) {
+        try (var authentication = new AuthenticationManager(List.of());
+                var client = HttpClientFactory.createDefault()) {
             var config = new ResourceConfig().register(resource).register(JacksonFeature.class)
                     .register(new RequestLimitFilter(RequestLimitConfig.defaults()))
                     .register(new AuthenticationFilter(authentication, INTERNAL_SECRET));
@@ -142,7 +144,7 @@ class WorkerResourceVersionCheckTest {
                         .header("Authorization", "Bearer " + secret)
                         .method(method, HttpRequest.BodyPublishers.ofString(
                                 JsonMapperFactory.writer().writeValueAsString(request))).build();
-                return HttpClient.newHttpClient().send(httpRequest, HttpResponse.BodyHandlers.ofString());
+                return client.httpClient().send(httpRequest, HttpResponse.BodyHandlers.ofString());
             } finally {
                 server.stop();
             }

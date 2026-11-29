@@ -1,11 +1,13 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.persistence.workflow.postgresql.generation.PostgresGenerationStores;
 import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
 
 import org.pangrova.server.coordinator.lifecycle.PangrovaCoordinator;
 import org.pangrova.coordinator.coordination.CoordinatorExecutionAuthority;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
+import org.pangrova.query.api.error.QueryFailure;
 import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
 import org.pangrova.coordinator.worker.WorkerHealthScheduler;
@@ -155,7 +157,7 @@ final class HighAvailabilityBootstrap {
         haService.start(config.coordinatorId());
         if (durableExecutionAnchors) {
             recoveryFuture = schedulerExecutor.scheduleWithFixedDelay(
-                    () -> org.pangrova.common.concurrent.ExecutorDrain.runOwned(
+                    () -> org.pangrova.common.concurrency.ExecutorDrain.runOwned(
                             schedulerExecutor, this::recoverExecutionsIfControlLeader),
                     config.workerHealthCheckIntervalMs(),
                     config.workerHealthCheckIntervalMs(),
@@ -282,11 +284,27 @@ final class HighAvailabilityBootstrap {
     private void startTaskTimeoutChecker() {
         long intervalMs = config.workerHealthCheckIntervalMs();
         taskTimeoutFuture = schedulerExecutor.scheduleAtFixedRate(
-                () -> org.pangrova.common.concurrent.ExecutorDrain.runOwned(schedulerExecutor,
-                        () -> CoordinatorShutdownSequence.checkTaskTimeouts(taskTracker, queryManager)),
+                () -> org.pangrova.common.concurrency.ExecutorDrain.runOwned(
+                        schedulerExecutor, this::checkTaskLiveness),
                 intervalMs, intervalMs, TimeUnit.MILLISECONDS);
         LOG.info("Phase: TaskTimeoutChecker -- started (taskTimeout={}s)",
                 config.effectiveTaskTimeoutSeconds());
+    }
+
+    private void checkTaskLiveness() {
+        CoordinatorShutdownSequence.checkTaskTimeouts(taskTracker, queryManager);
+        // A healthy replacement can arrive before the predecessor's heartbeat times out.
+        var lost = taskTracker.pendingOutputsOnSupersededWorkers(workerManager.getAllWorkers());
+        for (var output : lost) {
+            var state = queryManager.getStateMachine(output.queryId());
+            if (state == null || state.isTerminal()) continue;
+            var endpoint = state.status().endpoint();
+            if (endpoint != null && endpoint.host().equals(output.host()) && endpoint.port() == output.port()) {
+                queryManager.onTaskFailed(output.queryId(), new QueryFailure(
+                        PangrovaErrorCode.WORKER_LOST.getCode(), "WORKER_LOST",
+                        "The Worker serving this query's Flight result was replaced"));
+            }
+        }
     }
 
     private void onDeadWorker(String workerId) {

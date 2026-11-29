@@ -30,7 +30,7 @@ import org.pangrova.query.lifecycle.QueryExecutionPort;
 import org.pangrova.query.lifecycle.QueryDispatchOutcome;
 import org.pangrova.query.api.error.QueryFailure;
 import org.pangrova.query.api.submission.QuerySubmissionResult;
-import org.pangrova.query.runtime.QueryLifecycleMetrics.AdmissionRejection;
+import org.pangrova.query.runtime.enums.AdmissionRejection;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 

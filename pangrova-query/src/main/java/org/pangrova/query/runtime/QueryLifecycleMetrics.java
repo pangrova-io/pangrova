@@ -1,8 +1,8 @@
 package org.pangrova.query.runtime;
 
+import org.pangrova.query.runtime.enums.AdmissionRejection;
 import org.pangrova.observability.api.metrics.DoubleHistogram;
 import org.pangrova.observability.api.metrics.LongCounter;
-import org.pangrova.observability.api.metrics.MetricAttributes;
 import org.pangrova.observability.api.metrics.MetricsProvider;
 
 import java.util.List;
@@ -64,7 +64,7 @@ final class QueryLifecycleMetrics {
     void recordRejection(AdmissionRejection reason) {
         if (admissionRejections == null) return;
         try {
-            admissionRejections.add(1, reason.attributes);
+            admissionRejections.add(1, reason.attributes());
         } catch (RuntimeException failure) {
             warnOnce(admissionMetricFailed, failure);
         }
@@ -81,18 +81,6 @@ final class QueryLifecycleMetrics {
         } catch (RuntimeException failure) {
             warnOnce(dispatchMetricFailed, failure);
         }
-    }
-
-    enum AdmissionRejection {
-        ADMISSION_CLOSED,
-        TENANT_LIMIT,
-        THROTTLED,
-        HEALTH_PROBE,
-        EXECUTION_OWNERSHIP_UNAVAILABLE,
-        QUEUE_FULL,
-        EXECUTOR_STOPPING;
-
-        private final MetricAttributes attributes = MetricAttributes.of("reason", name());
     }
 
     private static void warnOnce(AtomicBoolean reported, RuntimeException failure) {

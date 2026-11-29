@@ -3,7 +3,7 @@ package org.pangrova.persistence.query.postgresql.transaction;
 import org.pangrova.connector.api.enums.NativeWriteCommitOutcome;
 import org.pangrova.persistence.query.api.enums.JournalAdmissionOutcome;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
-import org.pangrova.common.concurrent.ThreadSafe;
+import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.persistence.query.api.exception.JournalWriteException;
 import org.pangrova.persistence.query.api.commit.CdcSourceIdentity;
 import org.pangrova.persistence.query.api.commit.CdcWriteCheckpoint;
@@ -171,9 +171,9 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
 
     private static final String SELECT_CDC_CHECKPOINT = """
             SELECT query_id, commit_fingerprint, state, cdc_stream_id, cdc_source_epoch, cdc_offset_ranges::text
-            FROM write_commit_journal
+            FROM write_commit_receipts
             WHERE tenant_id = ? AND cdc_stream_id = ? AND cdc_source_epoch = ? AND state IN ('PENDING', 'COMMITTED')
-            ORDER BY (state = 'PENDING') DESC, timestamp_ms DESC, query_id DESC LIMIT 1
+            ORDER BY (state = 'PENDING') DESC, cdc_checkpoint_timestamp_ms DESC, query_id DESC LIMIT 1
             """;
 
     /** Predicate shared by journal and execution retirement for the write row aliased as w. */
@@ -592,9 +592,17 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
 
     @Override
     public boolean isCommitted(String queryId) {
-        return getReceipt(queryId)
-                .map(e -> e.state() == WriteCommitState.COMMITTED)
-                .orElse(false);
+        Objects.requireNonNull(queryId, "queryId");
+        try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement(
+                "SELECT 1 FROM write_commit_receipts WHERE query_id=? AND state='COMMITTED'")) {
+            statement.setString(1, queryId);
+            try (var row = statement.executeQuery()) {
+                return row.next();
+            }
+        } catch (SQLException failure) {
+            throw new JournalWriteException("Cannot resolve committed write state", failure,
+                    JournalAdmissionOutcome.ACCEPTED_UNESTABLISHED);
+        }
     }
 
     @Override
@@ -609,7 +617,8 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
                         row.getString("catalog_name"), row.getString("table_name"), row.getString("write_mode"),
                         row.getLong("base_snapshot_id"), row.getString("commit_fingerprint"),
                         WriteCommitState.valueOf(row.getString("state")), row.getLong("finalized_at_ms"),
-                        row.getBoolean("copy_write"), row.getBoolean("cdc_write"), readPublication(row)));
+                        row.getBoolean("copy_write"), row.getBoolean("cdc_write"),
+                        readCdcSource(row), readPublication(row)));
             }
         } catch (SQLException failure) {
             throw new JournalWriteException("Cannot resolve terminal write receipt", failure,

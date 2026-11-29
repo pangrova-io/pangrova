@@ -1,7 +1,7 @@
 package org.pangrova.persistence.generation.api;
 
 import org.junit.jupiter.api.Test;
-import org.pangrova.common.util.DigestUtils;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.shuffle.api.descriptor.ShuffleProviderDescriptor;
 import org.pangrova.generation.api.enums.GenerationGraphPurpose;
@@ -28,7 +28,7 @@ class GenerationStorageContractIsolationTest {
     void graphEvidenceAndDispatchValuesDoNotLinkSerializationOrStoreImplementations() throws Exception {
         URL[] locations = {
                 GenerationDispatchSpec.class.getProtectionDomain().getCodeSource().getLocation(),
-                DigestUtils.class.getProtectionDomain().getCodeSource().getLocation(),
+                Sha256Digests.class.getProtectionDomain().getCodeSource().getLocation(),
                 org.pangrova.persistence.generation.api.job.GenerationJobStore.class
                         .getProtectionDomain().getCodeSource().getLocation(),
                 ShuffleProviderDescriptor.class.getProtectionDomain().getCodeSource().getLocation(),
@@ -81,8 +81,8 @@ class GenerationStorageContractIsolationTest {
                             template, List.of(), List.of(), true);
             Class<?> purposeType = loader.loadClass(GenerationGraphPurpose.class.getName());
             Object graph = graphType.getConstructor(int.class, purposeType, List.class, List.class, List.class)
-                    .newInstance(2, purposeType.getField("ARTIFACT_GENERATION").get(null),
-                            List.of(stage), List.of(), List.of());
+                    .newInstance(graphType.getField("FORMAT_VERSION").getInt(null),
+                            purposeType.getField("ARTIFACT_GENERATION").get(null), List.of(stage), List.of(), List.of());
             Class<?> scopeType = loader.loadClass(DeferredAuthorizationScope.class.getName());
             Class<?> tableType = loader.loadClass(QualifiedTableName.class.getName());
             Object table = tableType.getConstructor(String.class, String.class, String.class)
@@ -146,8 +146,27 @@ class GenerationStorageContractIsolationTest {
         for (Class<?> record : records) {
             assertThat(record.isRecord()).isTrue();
             assertThat(record.getClassLoader()).isSameAs(loader);
-            assertThat(record.getConstructors()).hasSize(1);
-            for (var component : record.getRecordComponents()) {
+            var components = record.getRecordComponents();
+            var canonicalTypes = java.util.Arrays.stream(components)
+                    .map(java.lang.reflect.RecordComponent::getType).toArray(Class<?>[]::new);
+            var canonical = record.getConstructor(canonicalTypes);
+            switch (record.getSimpleName()) {
+                case "PreparedPartition" -> {
+                    assertThat(components[components.length - 1].getName()).isEqualTo("inputRange");
+                    var compatibility = record.getConstructor(
+                            java.util.Arrays.copyOf(canonicalTypes, components.length - 1));
+                    assertThat(record.getConstructors()).containsExactlyInAnyOrder(canonical, compatibility);
+                }
+                case "InputRange" -> assertThat(record.getConstructors())
+                        .containsExactlyInAnyOrder(canonical, record.getConstructor(int.class, int.class));
+                default -> assertThat(record.getConstructors()).containsExactly(canonical);
+            }
+            for (var constructor : record.getConstructors()) {
+                for (var parameter : constructor.getGenericParameterTypes()) {
+                    requireStorageSignatureWithoutJdbc(parameter);
+                }
+            }
+            for (var component : components) {
                 requireStorageSignatureWithoutJdbc(component.getGenericType());
             }
         }
@@ -195,7 +214,7 @@ class GenerationStorageContractIsolationTest {
         byte[] wire = {1, 2, 3};
         Object winner = winnerType.getConstructor(String.class, int.class, long.class, long.class, ownerType,
                 byte[].class, String.class).newInstance("page", 0, 1L, 1L, owner, wire,
-                        DigestUtils.sha256Hex(wire));
+                        Sha256Digests.sha256Hex(wire));
         wire[0] = 9;
         byte[] returned = (byte[]) winnerType.getMethod("originalWireBytes").invoke(winner);
         assertThat(returned).containsExactly(1, 2, 3);

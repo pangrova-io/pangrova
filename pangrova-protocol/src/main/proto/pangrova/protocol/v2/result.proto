@@ -35,6 +35,8 @@ message LanceTransactionReference {
   string tenant_id = 5;
   string write_id = 6;
   TaskAttemptId task_attempt = 7;
+  // Immutable S3 version returned by the original sidecar PUT. Empty when unavailable.
+  string s3_version_id = 8;
 }
 
 // Task-attempt-private Lance transaction reference returned as commit_metadata

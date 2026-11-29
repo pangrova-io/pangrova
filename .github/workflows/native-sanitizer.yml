@@ -50,6 +50,8 @@ jobs:
 
       - name: Install and verify the native toolchain
         uses: ./.github/actions/setup-native-build
+        with:
+          recover-noble-gflags: ${{ inputs.name == 'asan' }}
 
       - name: Record the start of the Velox installation
         run: touch "$RUNNER_TEMP/asan-before-dependencies"
@@ -135,6 +137,8 @@ jobs:
 
       - name: Install and verify the native toolchain
         uses: ./.github/actions/setup-native-build
+        with:
+          recover-noble-gflags: ${{ inputs.name == 'asan' }}
 
       - name: Setup native build environment
         if: inputs.name == 'ubsan'

@@ -94,8 +94,8 @@ and snapshot commit. This is distinct from a Lance Dataset directory and its
 version manifests. See the [released plugin dependency contract](https://github.com/apache/paimon/blob/release-1.4.1/paimon-lance/pom.xml)
 and [physical file writer](https://github.com/apache/paimon/blob/release-1.4.1/paimon-lance/src/main/java/org/apache/paimon/format/lance/jni/LanceWriter.java).
 
-The SDK plugin is a test-only dependency, not a second production execution
-runtime. The current source connects the generic `physical_file_scan` read unit
+The default role packages omit the optional Lance format plugin. The Native
+scan connects the generic `physical_file_scan` read unit
 to the repository-pinned Native reader ABI and public Rust SDK decoder. It retains the original
 footer (SDK 0.39 defaults to the SDK-defined 0.3 spelling of the 2.0 encoding),
 checks snapshot byte/row bounds, and preserves physical row positions. Worker
@@ -135,9 +135,22 @@ product, non-numeric min/max, and defaults for fields absent from an old file.
 Those options are not completed support; rejecting them prevents incorrect
 Native results. The production SDK plugin is not used as a second reader.
 
-Source implementations and SDK-to-public-SQL fixtures are not a completed
-production support claim. Consult the current packaged Native and Java integration
-results for the exact ABI and platform; earlier ABI-specific notes are historical.
-Overall production qualification remains open.
-A successful direct Lance Dataset test does not establish Paimon physical-file
-support, and this reader work does not establish a Native physical-file writer.
+### Appending physical Lance files
+
+The Native writer supports an unpartitioned, one-bucket append table with
+`file.format=lance`, a positive `lance.native.encoder-cache-bytes` and no primary
+key. Make the matching Paimon Lance format plugin and its Lance Java dependency
+available to the Coordinator and Worker. For S3 storage, both Java roles also
+need the Paimon S3 provider. Configure the SDK and Native storage bindings for
+the same catalog and warehouse.
+
+Set `coordinator.task.spill.max-bytes` to a positive per-task budget and configure
+`worker.spill.directory` on each executing Worker. The distributed Coordinator
+configuration sets the spill budget to zero by default. The task's spill and
+object-write grants must both cover the write.
+
+The MinIO qualification used Paimon 1.4.1, Lance Java 0.39.0 and a 64 MiB task
+budget. SQL INSERT wrote an attempt-specific Lance file. Its byte count and
+SHA-256 matched the Worker fragment, and the published Paimon snapshot named
+that file. After a journal confirmation failure, a new Coordinator confirmed
+the original fingerprint and the same row remained readable.
