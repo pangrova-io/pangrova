@@ -16,7 +16,7 @@ description: "Pangrova 查询与写入优化、Java 类型和包更名及单机�
 |---|---|---|
 | A11 · WP6 Shuffle 撤权、producer 停止与回收 | 已有读写 lease/window、终态封口、实际晚到对象清扫、双独立服务压力与逐窗口 SQL。存储明确返回 `NoSuchBucket` 或 `412 PreconditionFailed` 时结清该次 PUT 预留，重放需核对已有内容 | 远端 PUT 响应未知且对象缺失时，仍需存储权威提供精确请求的终止或拒绝后续写入的证据。当前对象缺失时继续保留预留，等待确切退出 |
 | A12 · WP8 写入日志与 CDC 回执 | PostgreSQL、Kafka、Paimon/Iceberg 已验证 Worker 丢失重派、Coordinator 接管、可见快照后确认，宽批已验证实际写入和回读。V157 精简回执在 redo 退役后仍可恢复已提交区间 | `V143` 已退役 redo 的旧回执仅有 CDC 标记，缺少来源代次和区间。需要来源权威提供可核验的重放下界，按精确来源代次和区间回收后续回执。旧回执保留 |
-| A13 · WP8 暂存文件与 fenced commit | 同一 Linux 命名空间使用独立租约及 v4 文件和目录身份。目录分离、路径替换、部分删除、重复清理及不完整 SDK 文件清单已验证 | 未上报文件、Native 物理写出和外部根尚缺可验证的写入所有权、实际止写与已发布对象引用证据。还需持久记录未上报 PUT 的归属，证明存储端已止写，并在清理租约接管时核验受保护版本 |
+| A13 · WP8 暂存文件与 fenced commit | 同一 Linux 命名空间使用独立租约及 v4 文件和目录身份。目录分离、路径替换、部分删除、重复清理及不完整 SDK 文件清单已验证。V156 在派发前登记精确物理文件分配，两次 attempt 的记录均跨任务退役存续 | 对未上报 PUT 和外部根，仍需存储端证明实际对象代次、写入归属及止写，并在清理租约接管时由目录权威核验受保护版本 |
 
 ## N4 发布集成与外部插件 {#java-naming}
 
@@ -52,6 +52,7 @@ JDK 17、Docker、PostgreSQL 16 和 MinIO。历次命令、日志名、数据快
 | 重派上下文 | Scheduler 与 Coordinator 的 owning suite 通过 76 + 2,460 项。初次静态扫描发现可变 tracker 引用，`64ab65c5a` 只保留只读查询函数。两个模块复扫 Checkstyle、SpotBugs 均为零，重派定向再过 44/44。见 `owners-static-{final,readonly}.log`。 |
 | CDC 删除回执与 offset | `712c6eb0d` 的 153 个项目构建完成，角色包 1,180 项全部匹配清单 `908a431bc92c8776afff30d381cd88ea1c72d2df4907c4c4a318a62702ec7834`。V157 的 PostgreSQL 23 项、内存 5 项通过。独立 MAINTENANCE、Kafka、PostgreSQL、Paimon 运行 105 秒：DELETE 已提交、offset 仍为 2 时显式清理 redo，重启后从精简回执推进到 3。指纹和 DELETE 快照一致，Paimon 表为空且只新增一次快照。在 384 条回执、32 个流的样本中，checkpoint 查找使用新索引，读取 4 个缓存页。见 `a12-v157/{postgres-final,memory,index,maintenance-r10}.log`。 |
 | Shuffle 丢失拒绝回复 | `ddef3c6f2` 对真实 MinIO 发出一次 PUT（131,248 个线上字节），中继扣住远端 `404 NoSuchBucket` 回包。调用方仅收到连接失败。新 Shuffle Service 的三个空对象清单和三次清扫均保留原 UUID 对应的一条预留。结合晚到写入，普通数据面无法凭空清单判定终局。见 `r9-shuffle-lost-rejection/run.KWA5vVo2/{storage.json,test.log}`。 |
+| 物理分配跨退役核对 | `712c6eb0d` 同源角色加可选插件的 1,186 项清单摘要为 `b3e24beb2a6575cf4e54c57e83bf7ee5ba7bf77358b211cbc77b292239de89a0`。持住 FINISHED，杀原 Worker，替补写入；快照 1 仅读取替补的 81 行。两个 3,591 字节对象均与实际派发匹配，原 task journal 从 2 行退役至 0，两个精确分配仍可读。`pg_stat_statements.track=all` 分开记录 2 次 fenced SCHEDULED INSERT、2 次内部历史查验、2 次退役归档和 0 次顶层业务 journal SELECT，观察者单列。见 `r10-native-worker-replacement/{io-remote.csv,task-journal-retired-counts.txt,after-retirement-sql-counts.txt,probe-and-results.sha256}`。 |
 
 ## 运行合同与关闭门槛 {#hard-gates}
 
