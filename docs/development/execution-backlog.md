@@ -772,6 +772,23 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
   584.07 s。仓库 runner 对全量保存的日志扫描通过。见
   `delivery-native-asan-qualified-full.log` 和 `native-asan-qualified-full.xml`。
 
+### 2026-11-29 修复隐藏距离列后的统一包
+
+- `55c5b4c24` 在独立检出中执行 `mvn -B -DskipTests -Pnative-runtime clean install`，
+  153 个项目通过。Coordinator、Worker、Native、Shuffle Service 和 CLI 共 1,180 个清单项
+  通过 `shasum -a 256 -c runtime.sha256`。清单 SHA-256 为
+  `7c3612cc2f4551d34ac9d6b539628a5b928ec24dbee06f0946d814d5c3b1ca60`。
+  JNI SHA-256 为 `f6528fdafe9737b97b5bdb730cb0601ad71d37de2799106d0a65f6c1871d5747`。
+  见 `delivery-final-r5-build.log`、`delivery-r5-manifest-verified.log`。
+- 在 8 核、16 GiB 的同一主机上停止本地构建及集成回归后进行四轮交错对照，每个版本
+  各 48 次，两条 SQL 各占一半。常量 CLI 完成 P50/P95 从 1,388/1,479 ms 到
+  1,395/1,478 ms，Iceberg 求和从 1,409/1,468 ms 到 1,403/1,530 ms。
+  求和的 Flight 首批 P95 从 1.005 ms 到 0.185 ms，EOF 从 1.431 ms 到
+  0.285 ms，CLI 退出后的排空观测 P95 从 53.638 ms 到 53.718 ms。
+  96 次读取均完成且排空，普通 journal SELECT 为 0，每次查询有两次持久事件 INSERT。
+  求和的 Native 读取为 1,464 字节。见 `delivery-r5-isolated-summary.txt` 和
+  `delivery-r5-isolated-host.txt`。
+
 ## A 实现工作包与单项验证 {#remaining-work}
 
 | ID | 当前证据 | 剩余工作和关闭条件 |
