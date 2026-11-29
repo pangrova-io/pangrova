@@ -12,7 +12,7 @@ description: "Pangrova 查询与写入优化、Java 类型和包更名及单机�
 
 ## 实施记录 {#implementation-evidence}
 
-基线为 `2225d2d53`，包含主线 `b63549583`。生产候选为 `e1126cc74`。
+基线为 `2225d2d53`，包含主线 `b63549583`。生产候选为 `009dbf934`；上一轮统一部署使用 `e1126cc74`。
 同机测试使用 macOS arm64、8 核、16 GiB 内存、JDK 17 和 Docker，角色分别部署。
 逐批命令、数据快照、SQL/I/O 计数、故障条件、通过数量与原始日志名保存在
 [基线及历次验收记录](https://github.com/pangrova-io/pangrova/blob/0a1679677d1b58ce7a8a17fb6287803b47bf9783/docs/development/execution-backlog.md#L13-L810)。
@@ -65,13 +65,25 @@ description: "Pangrova 查询与写入优化、Java 类型和包更名及单机�
   见 `r6-write-locks/paimon/try3/{run.sh,io-remote.csv,minio-summary.txt,pg-summary.txt}`。
   原包中使用 Iceberg `S3FileIO` 建目录时报告类缺失，见 `r6-write-locks/run-remote.log`。
 
+- MinIO 的 Paimon 快照 1 已发布后，故障注入拒绝 PostgreSQL 的 COMMITTED 确认。
+  同 bucket 的另一个 SDK writer 已准备文件且仍打开。Coordinator 重启并取得新执行任期后
+  确认原 fingerprint，JDBC 只读到已发布行。11 个对象的键、长度及 SHA-256 逐一相同，
+  包括独立 writer 的未发布文件。见 `r6-write-locks/paimon/recovery-r2/{run.sh,io-remote.csv,before-restart.txt,after-restart.txt}`。
+  相同发布包的 `IndependentRelationalWriteRecoveryE2ETest` 10 项全部通过，
+  耗时 784.3 秒。见 `delivery-r6-independent-write-recovery.log`。
+- `009dbf934` 修复 SDK 另写索引时的回收判断。旧包在 Linux 删除主数据文件后错误返回
+  回收完成，两项新增回归均重现。修复后保留整批，真实 Bloom 索引和动态桶索引仍可发布和
+  回读。在 macOS 运行 `mvn -B -pl :pangrova-connector-paimon -Pstatic-analysis verify`，
+  374 项全部通过，Checkstyle 和 SpotBugs 均为零。Linux arm64 的暂存和删除套件 26/26。
+  见 `a13-sidecars/{pre-fix-both-linux.log,fixed-final-mac.log,fixed-linux.log}`。
+
 ## A 实现工作包与单项验证 {#remaining-work}
 
 | ID | 当前证据 | 剩余工作和关闭条件 |
 |---|---|---|
 | A11 · WP6 Shuffle 撤权、producer 停止与回收 | 已有读写 lease/window、终态封口、实际晚到对象清扫、双独立服务压力与逐窗口 SQL。存储明确返回 `NoSuchBucket` 时结清该次 PUT 预留 | 远端 PUT 响应未知且对象缺失时，仍需存储权威提供精确请求的终止或拒绝后续写入的证据。当前对象缺失时继续保留预留，等待确切退出 |
 | A12 · WP8 写入日志与 CDC 回执 | PostgreSQL、Kafka、Paimon/Iceberg 已验证 Worker 丢失重派、Coordinator 接管、可见快照后确认，宽批已验证实际写入和回读 | `V143` 已退役 redo 的旧回执仅有 CDC 标记，缺少来源代次和区间。需要来源权威提供可核验的重放下界，按精确来源代次和区间回收后续回执。旧回执保留 |
-| A13 · WP8 暂存文件与 fenced commit | 同一 Linux 命名空间使用独立租约及 v4 文件和目录身份。目录分离、路径替换、部分删除、重复清理及不完整 SDK 文件清单已验证 | 未上报文件、Native 物理写出和外部根尚缺可验证的写入所有权、实际止写与已发布对象引用证据。仍需在外部存储验证 MinIO 写入退出、未知提交及租约接管后的精确保留集合 |
+| A13 · WP8 暂存文件与 fenced commit | 同一 Linux 命名空间使用独立租约及 v4 文件和目录身份。目录分离、路径替换、部分删除、重复清理及不完整 SDK 文件清单已验证 | 未上报文件、Native 物理写出和外部根尚缺可验证的写入所有权、实际止写与已发布对象引用证据。仍需核验未上报的 MinIO PUT、存储端永久止写及清理租约接管后的受保护对象集合 |
 
 合格角色包的 Maven 定向回归复核了现有边界。PostgreSQL/MinIO 的三个
 `DurableShuffleIntegrationTest` 用例验证明确拒绝和跨重启的晚到对象。两个
