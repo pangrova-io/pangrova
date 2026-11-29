@@ -100,13 +100,13 @@ final class S3ShuffleObjectStorage implements ShuffleObjectStorage {
     @Override
     public PutResult putImmutable(
             String key, Supplier<InputStream> data, long sizeBytes, byte[] sha256) {
-        return putImmutable(putRequest(key, sha256).build(), key, data, sizeBytes, sha256);
+        return putImmutable(putRequest(key, sha256).build(), data, sizeBytes);
     }
 
     @Override
     public PutResult putManifestNode(String key, byte[] bytes, byte[] sha256, UUID reservationId) {
         var request = putRequest(key, sha256).metadata(Map.of(MANIFEST_RESERVATION, reservationId.toString())).build();
-        return putImmutable(request, key, () -> new ByteArrayInputStream(bytes), bytes.length, sha256);
+        return putImmutable(request, () -> new ByteArrayInputStream(bytes), bytes.length);
     }
 
     private PutObjectRequest.Builder putRequest(String key, byte[] sha256) {
@@ -119,25 +119,21 @@ final class S3ShuffleObjectStorage implements ShuffleObjectStorage {
                         .build());
     }
 
-    private PutResult putImmutable(PutObjectRequest request, String key, Supplier<InputStream> data,
-            long sizeBytes, byte[] sha256) {
+    private PutResult putImmutable(PutObjectRequest request, Supplier<InputStream> data, long sizeBytes) {
         try {
             client.putObject(request, RequestBody.fromContentProvider(
                     data::get, sizeBytes, "application/octet-stream"));
         } catch (S3Exception rejection) {
-            if (rejection.statusCode() == HTTP_NOT_FOUND && rejection.awsErrorDetails() != null
-                    && "NoSuchBucket".equals(rejection.awsErrorDetails().errorCode())) {
+            String code = rejection.awsErrorDetails() == null ? null : rejection.awsErrorDetails().errorCode();
+            int status = rejection.statusCode();
+            if (status == HTTP_NOT_FOUND && "NoSuchBucket".equals(code)) {
                 throw new RejectedPutException("Shuffle object bucket does not exist", rejection);
             }
-            if (rejection.statusCode() == HTTP_PRECONDITION_FAILED && rejection.awsErrorDetails() != null
-                    && "PreconditionFailed".equals(rejection.awsErrorDetails().errorCode())) {
-                return PutResult.PRECONDITION_FAILED;
+            if ((status == HTTP_PRECONDITION_FAILED && "PreconditionFailed".equals(code))
+                    || (status == HTTP_CONFLICT && "ConditionalRequestConflict".equals(code))) {
+                return PutResult.CONDITIONAL_WRITE_REJECTED;
             }
-            if (rejection.statusCode() != HTTP_CONFLICT
-                    && rejection.statusCode() != HTTP_PRECONDITION_FAILED) {
-                throw rejection;
-            }
-            verifyReplay(PutResult.PRECONDITION_FAILED, key, sizeBytes, sha256);
+            throw rejection;
         }
         return PutResult.CONFIRMED;
     }

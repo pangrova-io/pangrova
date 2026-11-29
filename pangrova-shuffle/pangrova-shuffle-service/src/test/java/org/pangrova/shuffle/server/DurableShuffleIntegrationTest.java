@@ -78,6 +78,7 @@ import software.amazon.awssdk.services.s3.S3Configuration;
 import software.amazon.awssdk.services.s3.model.BucketVersioningStatus;
 import software.amazon.awssdk.services.s3.model.CreateBucketRequest;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
+import software.amazon.awssdk.services.s3.model.S3Exception;
 import software.amazon.awssdk.services.s3.model.ListObjectVersionsRequest;
 import software.amazon.awssdk.services.s3.model.ObjectLockLegalHoldStatus;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
@@ -779,6 +780,61 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
         }
     }
 
+    @ParameterizedTest
+    @CsvSource({
+        "409, ConditionalRequestConflict, missing",
+        "409, ConditionalRequestConflict, different",
+        "409, ConditionalRequestConflict, exact",
+        "409, OtherConflict, exact",
+        "412, OtherPrecondition, exact",
+        "400, ConditionalRequestConflict, exact"
+    })
+    void settlesOnlyExplicitConditionalConflictsBeforeVerifyingTheExistingBatch(
+            int status, String code, String existing) throws Exception {
+        String query = "conditional-conflict-" + UUID.randomUUID();
+        String shuffle = "shuffle-" + query;
+        byte[] original = {1, 2, 3, 4};
+        byte[] stored = switch (existing) {
+            case "missing" -> null;
+            case "different" -> new byte[] {4, 3, 2, 1};
+            case "exact" -> original;
+            default -> throw new AssertionError(existing);
+        };
+        seedAnchor(query, owner());
+        try (var response = new ConditionalPutResponseServer(status, code, stored);
+                var store = PostgresShuffleStore.create(config().database());
+                var engine = engineWithConditionalResponse(store, response)) {
+            var harness = new Harness(engine);
+            var registration = engine.register(registrationFor(query));
+            var producer = attempt(0, 1).toBuilder().setQueryOrJobId(query).build();
+            boolean rejected = status == 409 && code.equals("ConditionalRequestConflict");
+            boolean published = rejected && existing.equals("exact");
+            if (published) {
+                accept(harness, registration, producer, original);
+            } else if (rejected && existing.equals("different")) {
+                assertThatThrownBy(() -> accept(harness, registration, producer, original))
+                        .isInstanceOf(IllegalStateException.class).hasMessageContaining("conflicts with existing content");
+            } else {
+                assertThatThrownBy(() -> accept(harness, registration, producer, original))
+                        .isInstanceOfSatisfying(S3Exception.class, failure -> assertThat(failure.awsErrorDetails().errorCode())
+                                .isEqualTo(rejected ? "NoSuchKey" : code));
+            }
+            assertThat(response.puts()).isOne();
+            assertThat(response.reads()).isEqualTo(rejected ? 1 : 0);
+            assertThat(writeReservations(shuffle)).isEqualTo(rejected ? 0 : 1);
+            assertThat(store.batchStore().readAttemptPage(shuffle, producer, 0, -1, 4)).hasSize(published ? 1 : 0);
+        }
+    }
+
+    private static ShuffleServiceEngine engineWithConditionalResponse(
+            PostgresShuffleStore store, ConditionalPutResponseServer response) {
+        var client = s3ClientBuilder().endpointOverride(response.endpoint())
+                .overrideConfiguration(configuration -> configuration.retryPolicy(S3ShuffleObjectStorage.requestSafeRetries())).build();
+        return new ShuffleServiceEngine(config(), store, store.batchStore(),
+                S3ShuffleObjectStorage.testing(client, BUCKET, "integration"),
+                ShuffleCapabilityAuthority.testing(SECRET), Clock.systemUTC());
+    }
+
     @Test
     void missingBucketRejectionSettlesTheProducerWindowAndManifestPut() throws Exception {
         String query = "rejected-put-" + UUID.randomUUID();
@@ -813,32 +869,14 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
             awaitCondition(() -> writeReservations(shuffle) == 0);
             assertThat(store.batchStore().readAttemptPage(shuffle, producer, 0, -1, 4)).isEmpty();
 
-            int batches = ShufflePartitionManifest.INLINE_BATCHES + 1;
-            var checksum = ShufflePartitionManifestChecksum.accumulator();
-            try (var writer = engine.writeSession(() -> false)) {
-                for (long sequence = 0; sequence < batches; sequence++) {
-                    writer.accept(new CompleteWriteBatch(shuffle, 0, sequence, 1, producer, grant, payload, digest));
-                    checksum.add(sequence, payload.size(), 1, digest);
-                }
-                writer.finish();
-            }
-            engine.commit(CommitProducerAttemptRequest.newBuilder().setShuffleId(shuffle)
-                    .setProducerAttempt(producer).setAccessCapability(grant)
-                    .addPartitions(PartitionCommitSummary.newBuilder().setPartitionId(0)
-                            .setExpectedLastSequence(batches - 1L).setTotalRows(batches)
-                            .setTotalBytes((long) batches * payload.size()).setTotalBatches(batches)
-                            .setOutputChecksum(ShuffleChecksums.protocol(checksum.finishNonEmpty()))).build());
-            var finalize = FinalizeShuffleRequest.newBuilder().setShuffleId(shuffle).setPlanEpoch(2)
-                    .setExecutionOwner(owner()).setExpectedProducerPartitions(1)
-                    .setExpectedProducerSetChecksum(registrationRequest.getExpectedProducerSetChecksum())
-                    .setAccessCapability(registered.getFinalizeCapability()).build();
+            var finalize = prepareExternalManifest(healthy, registered, producer);
             assertThatThrownBy(() -> unavailable.finalizeShuffle(finalize))
                     .isInstanceOf(RejectedPutException.class)
                     .hasMessage("Shuffle object bucket does not exist");
             assertThat(putAttempts.get()).isEqualTo(2);
             assertThat(writeReservations(shuffle)).isZero();
             assertThat(store.findAllocation(shuffle).orElseThrow().state()).isEqualTo(ShuffleAllocationState.REGISTERED);
-            assertThat(engine.finalizeShuffle(finalize).getTotalRows()).isEqualTo(batches);
+            assertThat(engine.finalizeShuffle(finalize).getTotalRows()).isEqualTo(ShufflePartitionManifest.INLINE_BATCHES + 1);
 
             var receipt = engine.cleanup(CleanupRequest.newBuilder().setQueryId(query).setExecutionOwner(owner())
                     .setAccessCapability(registered.getCleanupCapability()).build());
@@ -846,6 +884,56 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
             assertThat(writeReservations(shuffle)).isZero();
             assertThat(hasTombstone(shuffle)).isFalse();
         }
+    }
+
+    @Test
+    void settlesAnExplicitlyRejectedManifestWhenTheConflictingObjectIsGone() throws Exception {
+        String query = "manifest-conflict-" + UUID.randomUUID();
+        seedAnchor(query, owner());
+        var healthy = openHarness();
+        try (var coordinator = healthy.engine;
+                var response = new ConditionalPutResponseServer(409, "ConditionalRequestConflict", null);
+                var store = PostgresShuffleStore.create(config().database());
+                var conflicting = engineWithConditionalResponse(store, response)) {
+            var registration = coordinator.register(registrationFor(query));
+            var producer = attempt(0, 1).toBuilder().setQueryOrJobId(query).build();
+            var finalize = prepareExternalManifest(healthy, registration, producer);
+            assertThatThrownBy(() -> conflicting.finalizeShuffle(finalize))
+                    .isInstanceOfSatisfying(S3Exception.class, failure ->
+                            assertThat(failure.awsErrorDetails().errorCode()).isEqualTo("NoSuchKey"));
+            assertThat(response.puts()).isOne();
+            assertThat(response.reads()).isOne();
+            assertThat(writeReservations(registration.getShuffleId())).isZero();
+            assertThat(coordinator.finalizeShuffle(finalize).getTotalRows()).isEqualTo(ShufflePartitionManifest.INLINE_BATCHES + 1);
+        }
+    }
+
+    private static FinalizeShuffleRequest prepareExternalManifest(Harness healthy,
+            org.pangrova.protocol.v2.shuffle.RegisterShuffleResponse registered, TaskAttemptId producer) {
+        String shuffle = registered.getShuffleId();
+        var grant = taskGrant(healthy, registered, producer,
+                org.pangrova.protocol.v2.shuffle.ShuffleAccessOperation.SHUFFLE_ACCESS_OPERATION_WRITE);
+        ByteString payload = ByteString.copyFrom(new byte[] {1, 2, 3, 4});
+        byte[] digest = ShuffleChecksums.sha256(payload.toByteArray());
+        int batches = ShufflePartitionManifest.INLINE_BATCHES + 1;
+        var checksum = ShufflePartitionManifestChecksum.accumulator();
+        try (var writer = healthy.engine.writeSession(() -> false)) {
+            for (long sequence = 0; sequence < batches; sequence++) {
+                writer.accept(new CompleteWriteBatch(shuffle, 0, sequence, 1, producer, grant, payload, digest));
+                checksum.add(sequence, payload.size(), 1, digest);
+            }
+            writer.finish();
+        }
+        healthy.engine.commit(CommitProducerAttemptRequest.newBuilder().setShuffleId(shuffle)
+                .setProducerAttempt(producer).setAccessCapability(grant)
+                .addPartitions(PartitionCommitSummary.newBuilder().setPartitionId(0)
+                        .setExpectedLastSequence(batches - 1L).setTotalRows(batches)
+                        .setTotalBytes((long) batches * payload.size()).setTotalBatches(batches)
+                        .setOutputChecksum(ShuffleChecksums.protocol(checksum.finishNonEmpty()))).build());
+        return FinalizeShuffleRequest.newBuilder().setShuffleId(shuffle).setPlanEpoch(2)
+                .setExecutionOwner(owner()).setExpectedProducerPartitions(1)
+                .setExpectedProducerSetChecksum(registrationFor(producer.getQueryOrJobId()).getExpectedProducerSetChecksum())
+                .setAccessCapability(registered.getFinalizeCapability()).build();
     }
 
     @Test

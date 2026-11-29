@@ -19,7 +19,7 @@ interface ShuffleObjectStorage extends AutoCloseable {
 
     /** A rejected conditional create can be an exact replay. Only matching bytes may be published. */
     default void verifyReplay(PutResult result, String key, long sizeBytes, byte[] sha256) {
-        if (result == PutResult.PRECONDITION_FAILED
+        if (result == PutResult.CONDITIONAL_WRITE_REJECTED
                 && !MessageDigest.isEqual(sha256, ShuffleChecksums.sha256(get(key, sizeBytes)))) {
             throw new IllegalStateException("immutable shuffle object conflicts with existing content");
         }

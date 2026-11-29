@@ -155,8 +155,10 @@ survive allocation removal. A confirmed late PUT settles its reservation
 without restoring publication authority. An explicit S3 `NoSuchBucket`
 response to the single PUT attempt proves that write stopped. The service
 settles its exact manifest reservation or closes the producer window after
-the worker handling the write exits. An S3 `412 PreconditionFailed` response
-also confirms the conditional PUT stopped. Before publishing a replay, the
+the worker handling the write exits. An S3 `412 PreconditionFailed` or
+`409 ConditionalRequestConflict` response also confirms the conditional PUT
+stopped. Other conflict codes and lost responses keep the reservation pending.
+Before publishing a replay, the
 service reads the existing object and verifies its length and SHA-256. A
 failed read or content mismatch prevents publication and retains the existing
 object. New manifest objects carry their
