@@ -39,11 +39,17 @@ description: "Pangrova 查询与写入优化、Java 类型和包更名及单机�
   对照、后台建索引、后台 Native 检索分别采集 28、104、48 个前台样本，P95 为
   247.95、243.73、259.60 ms。8 次索引构建均已发布。24 次检索的前五个 ID 及其顺序
   全部与独立精确计算吻合。此期间同机另有回归作业运行。见 `mixed-index-r6/summary.txt`。
-- `mixed-maintenance-r6/run.sh` 交替运行三种负载 24 轮。前台 SUM 完成 P95 在对照、
-  后台 compaction、后台物化刷新下分别为 151.91、141.22、147.01 ms。两类后台操作均在
-  服务端与前台重叠 24/24 次。每次 compaction 将 6 个 Parquet 文件合为 1 个，核对
-  3,072 行、求和及快照父子关系。每次刷新均发布新物理代次并返回预期的三行。
-  同机另有回归运行。见 `mixed-maintenance-r6/{summary.txt,samples.csv}`。
+- `mixed-maintenance-r6/run.sh` 做了两轮前台 SUM 对照，共 144 次。无后台任务时
+  两轮 P95 分别为 151.91/145.82 ms，后台 compaction 时为 141.22/172.15 ms，
+  后台物化刷新时为 147.01/198.92 ms。48 次 compaction 与 48 次刷新均和前台执行重叠。
+  每次均核对合并后的文件数（6 变 1）、3,072 行与快照，或核对新发布的物化代次及三行结果。
+  共享主机上两轮变化方向相反。第二轮 558 个 PostgreSQL 快照未观察到锁等待，采样周期
+  50 ms。见 `mixed-maintenance-r6/{summary.txt,summary-run3.txt,lock-summary.txt}`。
+- `cdc-horizon-r6/run.sh` 在独立的 `cp-kafka:7.6.0` 容器中验证可读区间。消费组从
+  offset 10 回退到 3 后能重读。截去 7 之前的记录后同一 topic UUID 的区间为
+  `[7,12)`，3 被拒绝，7 可读。同名重建后 UUID 改变，offset 从 0 开始。
+  生产 `sourceEpoch` 标识流创建实例；V143 回执缺少 broker cluster、topic UUID 和区间。
+  见 `cdc-horizon-r6/{observations.txt,findings.txt}`。
 - `r6-write-locks/run.sh local` 通过公开 CLI 写入本地 Iceberg。2,048 行宽写新增
   6,180 字节数据、13,955 字节元数据。单行 COW 删除新增 6,261 字节数据、
   22,656 字节元数据。JDBC 回读 2,047 行，SUM 为 2,097,152。
@@ -67,7 +73,7 @@ description: "Pangrova 查询与写入优化、Java 类型和包更名及单机�
 
 ## 仍需跑通的专项与设计门槛 {#focused-probes}
 
-- **A12/A13 外部写入。** 从生产入口计量 MinIO 外部根全链路写放大及 catalog/commit/journal 锁等待，验证来源重放窗口和已发布对象保留集合。冻结 Iceberg 角色通过 CLI 创建使用 `S3FileIO` 的目录时报告类缺失，见 `r6-write-locks/run-remote.log`。
+- **A12/A13 外部写入。** 从生产入口计量 MinIO 外部根全链路写放大及 catalog/commit/journal 锁等待，验证已发布对象保留集合。冻结 Iceberg 角色通过 CLI 创建使用 `S3FileIO` 的目录时报告类缺失，见 `r6-write-locks/run-remote.log`。
 
 ## 运行合同与关闭门槛 {#hard-gates}
 
