@@ -14,9 +14,9 @@ description: "Pangrova 查询与写入优化、Java 类型和包更名及单机�
 
 | ID | 当前证据 | 剩余工作和关闭条件 |
 |---|---|---|
-| A11 · WP6 Shuffle 撤权、producer 停止与回收 | 已有读写 lease/window、终态封口、实际晚到对象清扫、双独立服务压力与逐窗口 SQL。存储明确返回 `NoSuchBucket` 或 `412 PreconditionFailed` 时结清该次 PUT 预留，重放需核对已有内容 | 部署只提供标准 S3 数据面。单次 PUT 回复丢失且对象缺失时保留该 UUID 的预留；空 LIST 或进程退出无法证明远端请求已终止。存储晚到的对象可在精确比对后清扫，永久缺失的结果仍无法证明物理排空 |
+| A11 · WP6 Shuffle 撤权、producer 停止与回收 | 已有读写 lease/window、终态封口、实际晚到对象清扫、双独立服务压力与逐窗口 SQL。存储明确返回 `NoSuchBucket`、`412 PreconditionFailed` 或 `409 ConditionalRequestConflict` 时结清该次 PUT 预留，重放需核对已有内容 | 部署只提供标准 S3 数据面。单次 PUT 回复丢失且对象缺失时保留该 UUID 的预留；空 LIST 或进程退出无法证明远端请求已终止。存储晚到的对象可在精确比对后清扫，永久缺失的结果仍无法证明物理排空 |
 | A12 · WP8 写入日志与 CDC 回执 | PostgreSQL、Kafka、Paimon/Iceberg 已验证 Worker 丢失重派、Coordinator 接管、可见快照后确认，宽批已验证实际写入和回读。V157 精简回执在 redo 退役后仍可恢复已提交区间 | `V143` 已退役 redo 的旧回执仅有 CDC 标记，缺少来源代次和区间。需要来源权威提供可核验的重放下界，按精确来源代次和区间回收后续回执。旧回执保留 |
-| A13 · WP8 暂存文件与 fenced commit | 同一 Linux 命名空间使用独立租约及 v4 文件和目录身份。目录分离、路径替换、部分删除、重复清理及不完整 SDK 文件清单已验证。V156 在派发前登记精确物理文件分配，两次 attempt 的记录均跨任务退役存续 | 对未上报 PUT 和外部根，仍需存储端证明实际对象代次、写入归属及止写，并在清理租约接管时由目录权威核验受保护版本 |
+| A13 · WP8 暂存文件与 fenced commit | 同一 Linux 命名空间使用独立租约及 v4 文件和目录身份。目录分离、路径替换、部分删除、重复清理及不完整 SDK 文件清单已验证。V156 在派发前登记精确物理文件分配，两次 attempt 的记录均跨任务退役存续 | 对未上报 PUT 和外部根，需存储端证明对象代次、写入归属及止写，并在租约接管时核验受保护版本。managed-source Lance 的 path/size 回执还需修正：R12 Native 在同长本地替换后删除了替换文件并返回已释放 |
 
 ## N4 发布集成与外部插件 {#java-naming}
 
@@ -40,6 +40,7 @@ JDK 17、Docker、PostgreSQL 16 和 MinIO。历次命令、日志名、数据快
 | 验收 | 实测 |
 |---|---|
 | Shuffle 枚举归属 | `99a38cdb5` 的全量 Java 门禁发现条件写结果枚举位于存储接口内部。`79c839d88` 将该声明及全部消费者迁入 Shuffle Service 的 `server.enums` 包。相同架构门禁由失败变为通过，Shuffle Service 13 个测试类共 88 项全部通过。见 `r12-shuffle-enum/{original,fixed,shuffle}.log`。 |
+| Shuffle 精确条件冲突 | `a61bd36aa` 只把具有匹配 S3 错误码的拒绝视为该次 PUT 已终止，未知 409/412 保留预留。真实 AWS SDK 与 HTTP 协议夹具的原版有 5 项失败，修复后定向 9/9 通过。真实 MinIO 覆盖 412 和缺桶。整个 Shuffle Service 共 100/100 项通过，Checkstyle、SpotBugs 均为零。见 `a11-conditional-conflict/{red,green,module-full-static}.log`。 |
 | 版本化 Shuffle 物理回收 | `636975f57` 修复版本化和暂停版本控制的桶中，按 key 删除后仍遗留旧版本的问题。真实 PostgreSQL 与 MinIO 验证同 key 跨页、带保留锁的单项失败、释放后重试及隐藏 manifest 的精确版本回执。只处理已封口且授权独占的前缀。未知 PUT 保留自己的预留。见 `a11-version-drain/{red,first-green,exact-version-green}.log`。 |
 | R12 无容器模块回归 | 13 个模块用 `-Pfull-regression verify` 实际运行 2,516 项，失败、错误、跳过均为零，覆盖 Common、协议、解析器、查询、HTTP/CLI/JDBC 客户端、Scheduler API、安全和 CDC。原始报告共 357 份。另跑 Scheduler policy 65 项、内建策略 3 项、Coordinator control 2,311 项。这 2,379 项零跳过，与前 13 模块无重复；依赖真实容器的 58 个测试类保留待验。见 `r12-offline-units-summary.tsv` 及 `r12-offline-owning/{summary,suites}.tsv`。 |
 | R12 仓内 SPI 消费者 | 独立消费者只依赖 3 个发布 JAR，以 JDK 17 重新编译。Coordinator、Worker 两个独立 JVM 通过插件目录及 ServiceLoader 各加载 3 个 API v2 工厂。Coordinator 使用真实 Paimon SDK 创建命名空间，Worker 重开相同仓库验证可见，另有 4 条缺配置或 provider 的失败诊断。见 `r12-n4-downstream/{identity.txt,artifacts.tsv,coordinator.log,worker.log}`。 |
