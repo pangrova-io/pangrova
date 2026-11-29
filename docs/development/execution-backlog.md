@@ -20,8 +20,7 @@ description: "Pangrova 查询与写入优化、Java 类型和包更名及单机�
 
 ## N4 发布集成与外部插件 {#java-naming}
 
-- 同源 Coordinator、Worker、Native、Shuffle Service 和客户端的包与 Native sanitizer 已复核，
-  Linux 生产镜像已通过本机重启回归。收齐 Java 全量续跑和当前 PR 的发布门禁。
+- 收齐最终候选的 Java 全量回归、八个独立 Native owner JVM、Linux 生产镜像重启回归和 PR 发布门禁。
 - 外部 Java 插件使用新全限定名重编译，与 Coordinator、Worker 同版本部署，并实际验证加载和关键调用。
   待提供外部插件源码及发布产物。本仓独立消费者已通过 ServiceLoader 和真实部署入口。
 
@@ -47,7 +46,7 @@ JDK 17、Docker、PostgreSQL 16 和 MinIO。历次命令、日志名、数据快
 | Worker 报告未送达 | 持住 FINISHED 回执并终止进程，替补 Worker 发布 8,053,064 行。解码两个真实 attempt 的 SDK 片段，未入快照的 8,335,346 字节文件和已发布的 8,332,915 字节文件都与对象盘点一致。见 `r7-write-locks/paimon/worker-loss/verified-attempts.txt`。 |
 | Paimon Native 物理写 | 两端提供 Paimon Lance/S3 插件，任务获 64 MiB spill 和对象写额度。两个 PHYSICAL 写实际生成各 642 字节的 `.lance` 对象，片段 SHA-256、LANC footer、快照文件与公开 JDBC 回读一致。确认失败后新 Coordinator 确认同一 fingerprint，18 个对象的内容完整保留。原候选在 Worker 未交付报告时连续拒绝替补派发。见 `r7-write-locks/paimon/{native-configured/verified-summary.txt,native-worker-loss/RESULTS.txt}`。 |
 | Native 替补写入 | `46c4745f8` 从同一源构建角色包，1,180 项清单 SHA-256 为 `a4ccb504335b97647cc1faf072519e783af5733d97b3a322344654a84b683591`；含可选 Paimon S3/Lance 插件的 1,186 项清单为 `92ec124ab8a8b975c8b82e8ff0a460d408532d50a035c3281ff715fdd5e561c4`。运行 `run-new-candidate.py --source "$source" --runtime "$roles" --native "$jni" --output "$evidence"`。在 FINISHED 送达前终止原 Worker，解码两个 Worker 的实际派发与片段。两个不同 attempt 的 Lance 文件各 3,591 字节，SHA-256 不同。快照 1 仅引用替补文件，JDBC 验证 81 行。未上报文件仍在 MinIO。见 `r8-native-worker-replacement/{identity.txt,verified-attempts.txt,io-remote.csv,after-publication.txt}`。 |
-| Release Native | `46c4745f8` 的全量 CTest 4,392/4,392，281.43 秒。修复并发 ANN 临时目录冲突后，逐项核对执行 ID 和完整日志，严格诊断扫描通过。见 `delivery-r8-native-{release.xml,release-scan.log}`。 |
+| Native 与同源角色包 | `ddef3c6f2` 构建 153 个项目；部署清单 1,180 项全部匹配 SHA-256，清单摘要 `0d302a6855ce9de1085488b6c08defeb7414cb99aafd5aa4149e67836d77a88f`。1,497 个源码 blob 与已测 Native 输入一致，classifier 内 JNI SHA-256 为 `f6528fdafe9737b97b5bdb730cb0601ad71d37de2799106d0a65f6c1871d5747`。Release 与 ASan CTest 分别为 4,392/4,392（281.43 秒、758.53 秒）。ASan 原合格程序执行 4,376 项，修复后的独立测试程序执行 10 项 ANN，另有 6 项仓库控制；逐项核对 ID、参数及严格诊断。见 `delivery-r9-native-accepted.txt`、`delivery-r9-native-inputs.tsv` 和 `delivery-r8-native-{release,asan}-scan.log`。 |
 | Shuffle 条件拒绝 | `ddef3c6f2` 在真实 PostgreSQL、MinIO 运行 `DurableShuffleIntegrationTest#rejectedConditionalPutReleasesTheWindowWhenExistingBytesDiffer`。旧版误留 1 条预留。修复后，已有不同内容原样保留，发布清单仍为空，预留归零；以相同内容重放后只发布 1 个批次。见 `r9-conditional-shuffle/{original,final}/test.log`。 |
 | CDC 区间缩短 | `696257c29` 的 `CdcRangeIngestorTest` 对比旧版 6/7 与修复后 7/7。空轮询后的日志末端 10 无法支持派发区间 [10,14)，Worker 返回来源不可用。见 `a12-provider-audit/{before,after}.log`。 |
 | 重派上下文 | Scheduler 与 Coordinator 的 owning suite 通过 76 + 2,460 项。初次静态扫描发现可变 tracker 引用，`64ab65c5a` 只保留只读查询函数。两个模块复扫 Checkstyle、SpotBugs 均为零，重派定向再过 44/44。见 `owners-static-{final,readonly}.log`。 |
