@@ -1,6 +1,7 @@
 package org.pangrova.scheduler.speculation;
 
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
+import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.scheduler.api.placement.PlacementWorker;
 
 /**
@@ -11,6 +12,9 @@ import org.pangrova.scheduler.api.placement.PlacementWorker;
  * admitted attempt.</p>
  */
 public interface SpeculativeAttemptDispatcher {
+
+    /** Restores the admitted output allocation before assigning a replacement identity. */
+    TaskRequest replacementTemplate(TaskRequest issued);
 
     SubmitTaskRequest bindWorkerIdentity(SubmitTaskRequest request, PlacementWorker worker);
 

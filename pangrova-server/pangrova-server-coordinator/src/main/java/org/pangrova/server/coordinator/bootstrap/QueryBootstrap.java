@@ -295,7 +295,7 @@ final class QueryBootstrap {
         this.remoteTaskDispatcher = executionWiring.remoteTaskDispatcher();
         if (speculativeTaskLauncher != null) {
             speculativeTaskLauncher.setDispatchDependencies(
-                    new CoordinatorSpeculativeAttemptDispatcher(remoteTaskDispatcher),
+                    new CoordinatorSpeculativeAttemptDispatcher(remoteTaskDispatcher, writeCommitTracker),
                     new CoordinatorSpeculativeWorkerInventory(workerManager),
                     speculativeTaskRegistry);
             speculativeTaskLauncher.setCancelRetrier(

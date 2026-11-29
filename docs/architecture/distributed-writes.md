@@ -153,8 +153,12 @@ receipt establishes the logical outcome and leaves physical object cleanup to
 its own authority.
 
 For a Native physical Paimon append, the Coordinator resolves the table and
-durable binding once. Physical receipt validation and publication share the
-same observed snapshot marker. Verified closed-file receipts become Paimon
+durable binding once. Before a replacement attempt is issued, the Coordinator
+checks the original principal and tenant, and binds the admitted allocation to
+the original attempt to verify its issued file names and snapshot. It then
+uses the admitted allocation with the new attempt and Worker identity, giving
+the replacement its own sealed output path. Physical receipt validation and
+publication share the same observed snapshot marker. Verified closed-file receipts become Paimon
 SDK commit messages directly. The existing Worker SDK fragment format is
 decoded at its original boundary.
 

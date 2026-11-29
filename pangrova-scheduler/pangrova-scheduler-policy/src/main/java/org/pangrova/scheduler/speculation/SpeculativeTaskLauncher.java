@@ -371,7 +371,8 @@ public class SpeculativeTaskLauncher {
 
     private SubmitTaskRequest bindReplacement(SubmitTaskRequest original, String replacementId,
             PlacementWorker target) {
-        var targeted = taskDispatcher.bindWorkerIdentity(cloneWithNewTaskId(original, replacementId), target);
+        var targeted = taskDispatcher.bindWorkerIdentity(cloneWithNewTaskId(
+                taskDispatcher.replacementTemplate(original.taskRequest()), replacementId), target);
         return taskDispatcher.bindSourceInput(taskDispatcher.bindControlIdentity(targeted));
     }
 
@@ -379,8 +380,8 @@ public class SpeculativeTaskLauncher {
      * Creates a copy of the original task request with a new task ID.
      * All other fields (plan, splits, session properties, etc.) are preserved.
      */
-    private static SubmitTaskRequest cloneWithNewTaskId(SubmitTaskRequest original, String newTaskId) {
-        var canonical = original.taskRequest();
+    private static SubmitTaskRequest cloneWithNewTaskId(
+            org.pangrova.protocol.v2.TaskRequest canonical, String newTaskId) {
         var next = org.pangrova.protocol.rest.task.TaskAttemptDescriptor
                 .from(canonical.getAttempt()).nextAttempt();
         return SubmitTaskRequest.from(canonical.toBuilder().clearCopySourceStagingCommandSha256()
