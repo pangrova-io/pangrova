@@ -51,6 +51,7 @@ public final class PaimonObservedWriteStaging {
         Map<Path, StagedObject> objects = new LinkedHashMap<>();
         for (byte[] bytes : fragments) {
             var fragment = PaimonSdkWriteFragment.decode(bytes, handle);
+            if (!fragment.coversPublicationFiles()) return null;
             if (!fragment.objects().isEmpty() && !authority.equals(fragment.localAuthority())) return null;
             for (var object : fragment.objects()) {
                 if (object.localFingerprint().isEmpty()) return null;

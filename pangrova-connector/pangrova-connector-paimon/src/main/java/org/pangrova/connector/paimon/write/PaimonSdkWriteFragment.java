@@ -41,6 +41,12 @@ public final class PaimonSdkWriteFragment {
             messages = List.copyOf(messages);
             objects = List.copyOf(objects);
         }
+
+        boolean coversPublicationFiles() {
+            // Decoding already checks every observed filename and length against these SDK messages.
+            return messages.stream().flatMap(message -> publicationFiles((CommitMessageImpl) message).stream())
+                    .map(DataFileMeta::fileName).distinct().count() == objects.size();
+        }
     }
 
     static byte[] encode(FileStoreTable table, PaimonOutputTableHandle handle, CommitEventType event,

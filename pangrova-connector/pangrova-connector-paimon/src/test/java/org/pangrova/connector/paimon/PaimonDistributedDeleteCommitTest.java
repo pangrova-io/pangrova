@@ -3,6 +3,7 @@ package org.pangrova.connector.paimon;
 import org.pangrova.testfixtures.tableformat.PaimonCommitFixture;
 import org.pangrova.connector.paimon.write.PaimonPageSinkProvider;
 import org.pangrova.connector.paimon.write.PaimonObservedWriteStaging;
+import org.pangrova.connector.paimon.write.PaimonSdkWriteFragment;
 import org.pangrova.connector.api.transaction.ConnectorTransactionHandle;
 import org.pangrova.connector.api.data.ConnectorPageSink;
 import org.pangrova.types.value.TypedRow;
@@ -282,6 +283,34 @@ class PaimonDistributedDeleteCommitTest extends PaimonDeleteFixture {
         assertThat(java.nio.file.Files.exists(remaining)).isEqualTo(!authoritative);
         assertThat(metadata.reclaimObservedStaging(SESSION, handle, fragments, context)).isEqualTo(authoritative);
         assertThat(snapshotId()).isEqualTo(-1L);
+    }
+
+    @Test
+    void incompleteFileInventoryInOneFragmentDefersTheWholeReclamation() throws Exception {
+        createTable(false, false);
+        var metadata = new PaimonMetadata(catalog, "delete_catalog", new PaimonSplitRegistry());
+        var handle = (org.pangrova.connector.paimon.handle.PaimonOutputTableHandle)
+                metadata.beginInsert(SESSION, handle(metadata));
+        var first = finish(provider().createPageSink(ConnectorTransactionHandle.empty(), SESSION, handle), SURVIVOR);
+        var next = finish(provider().createPageSink(ConnectorTransactionHandle.empty(), SESSION, handle), SURVIVOR);
+        var firstObject = PaimonSdkWriteFragment.decode(first, handle).objects().get(0);
+        var nextObject = PaimonSdkWriteFragment.decode(next, handle).objects().get(0);
+        // Preserve the real SDK commit messages and encode an empty observed-object inventory.
+        var entry = new java.io.ByteArrayOutputStream();
+        try (var output = new java.io.DataOutputStream(entry)) {
+            output.writeUTF(nextObject.uri());
+            output.writeUTF(nextObject.localFingerprint());
+            output.writeUTF(nextObject.directoryFingerprint());
+            output.writeLong(nextObject.sizeBytes());
+        }
+        var incomplete = Arrays.copyOf(next, next.length - entry.size());
+        java.nio.ByteBuffer.wrap(incomplete).putInt(incomplete.length - Integer.BYTES, 0);
+        var fragments = List.of(first, incomplete);
+        var context = PaimonCommitFixture.context(metadata, SESSION, handle, fragments);
+        assertThat(metadata.reclaimObservedStaging(SESSION, handle, fragments, context)).isFalse();
+        for (var object : List.of(firstObject, nextObject)) {
+            assertThat(java.nio.file.Path.of(java.net.URI.create(object.uri()))).isRegularFile();
+        }
     }
 
     @Test
