@@ -708,18 +708,19 @@ final class IndependentLocalProcesses implements AutoCloseable {
     }
 
     private void awaitHealth(String role, OwnedProcess process, int port) {
+        var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/v1/health"))
+                .timeout(Duration.ofSeconds(2)).GET().build();
         Awaitility.await(role + " health")
                 .pollDelay(Duration.ZERO).pollInterval(Duration.ofMillis(200))
-                .atMost(STARTUP_TIMEOUT).until(() -> {
+                .atMost(STARTUP_TIMEOUT).untilAsserted(() -> {
                     requireAlive(process);
                     try {
-                        var request = HttpRequest.newBuilder(URI.create(
-                                "http://127.0.0.1:" + port + "/v1/health"))
-                                .timeout(Duration.ofSeconds(2)).GET().build();
-                        return http.send(request, HttpResponse.BodyHandlers.discarding())
-                                .statusCode() == 200;
-                    } catch (IOException ignored) {
-                        return false;
+                        int status = http.send(request, HttpResponse.BodyHandlers.discarding()).statusCode();
+                        if (status != 200) {
+                            throw new AssertionError("GET " + request.uri() + " returned HTTP " + status);
+                        }
+                    } catch (IOException failure) {
+                        throw new AssertionError("GET " + request.uri() + " failed with " + failure, failure);
                     }
                 });
     }
