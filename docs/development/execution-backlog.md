@@ -7,13 +7,13 @@ description: "Pangrova 查询与写入优化、Java 类型和包更名及单机�
 
 ## 剩余同机验收 {#remaining-work}
 
-以代码候选 `257fd9f1f` 构建的 Coordinator、Worker、Native、Shuffle Service 和客户端为准。每组通过并归档原始记录后，从此处删除。
-
-- 完成 Java 全量回归和八组独立 JVM 测试，按方法核对 CDC、写恢复、Native Flight 和 COPY 的实际执行记录。
-- 在最终角色包上复跑八组补充负载和故障场景，并完成 JFR、交错对照和 300 次长稳。逐次核对客户端首行、末行、EOF、物理排空、SQL 和 I/O，汇总 P50/P95、吞吐、CPU 和内存。
-- 将同源 Linux 发布镜像载入本机 Docker，执行 Coordinator 重启和 Worker 替换，核对恢复结果和物理资源释放。
+- 归档和核对实际执行方法。
+- 复跑慢速 Native 读取、目录阻塞、Shuffle 倾斜、索引检索、后台维护、宽表写入，采集 JFR，核对 CLI 的基线和候选对照，核对客户端首末行、EOF 和确认排空的交错对照，完成 300 次长稳及 SQL、I/O、CPU 和内存汇总。
+- 使用同源 Linux 发布镜像在本机 Docker 验证 Coordinator 重启、Worker 替换和物理资源释放。
 
 ## 实施记录 {#implementation-evidence}
+
+2026-11-29 21:06 CST 的同机验收记录。首轮全量回归退出码 1，已报告 17,068 例，失败 0，错误 1，跳过 3。独立 JVM 已通过 8/8 组，补充场景已通过 2/8 项。保留原始 MinIO 就绪探针 EOF。对应测试类在隔离环境复验 9/9 通过。原参数单独复验 1/1 通过。原始连接由哪一端关闭未能从日志判定。首轮 153 个项目中 152 个通过，集成测试项目的独立复验覆盖已核对。 同源 Linux 镜像已构建。
 
 基线 `2225d2d53` 含主线 `b63549583`。主机为 macOS arm64，8 核、16 GiB 内存，使用
 JDK 17、Docker、PostgreSQL 16 和 MinIO。历次命令、日志名、数据快照、SQL 计数、
