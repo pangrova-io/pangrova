@@ -43,9 +43,19 @@ public final class PaimonSdkWriteFragment {
         }
 
         boolean coversPublicationFiles() {
-            // Decoding already checks every observed filename and length against these SDK messages.
-            return messages.stream().flatMap(message -> publicationFiles((CommitMessageImpl) message).stream())
-                    .map(DataFileMeta::fileName).distinct().count() == objects.size();
+            var names = new HashSet<String>();
+            for (var encoded : messages) {
+                var message = (CommitMessageImpl) encoded;
+                // The object inventory only identifies allocated data and changelog files.
+                if (!message.newFilesIncrement().newIndexFiles().isEmpty()
+                        || !message.compactIncrement().newIndexFiles().isEmpty()) return false;
+                for (var file : publicationFiles(message)) {
+                    if (!file.extraFiles().isEmpty()) return false;
+                    names.add(file.fileName());
+                }
+            }
+            // Decoding checks every observed filename and length against these SDK messages.
+            return names.size() == objects.size();
         }
     }
 

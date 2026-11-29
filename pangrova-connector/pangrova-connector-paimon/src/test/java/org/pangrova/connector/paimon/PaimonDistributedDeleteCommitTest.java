@@ -285,6 +285,44 @@ class PaimonDistributedDeleteCommitTest extends PaimonDeleteFixture {
         assertThat(snapshotId()).isEqualTo(-1L);
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void independentlyStoredSdkIndexesKeepTheEntireFragmentPending(boolean dynamicBucket) throws Exception {
+        if (dynamicBucket) {
+            createTable(rowSchema().primaryKey("id").option("bucket", "-1").build());
+        } else {
+            createTable(false, false, Map.of("file-index.bloom-filter.columns", "id",
+                    "file-index.in-manifest-threshold", "0 b"));
+        }
+        var metadata = new PaimonMetadata(catalog, "delete_catalog", new PaimonSplitRegistry());
+        var handle = (org.pangrova.connector.paimon.handle.PaimonOutputTableHandle)
+                metadata.beginInsert(SESSION, handle(metadata));
+        var fragment = finish(provider().createPageSink(ConnectorTransactionHandle.empty(), SESSION, handle), SURVIVOR);
+        var prepared = PaimonSdkWriteFragment.decode(fragment, handle);
+        var message = (org.apache.paimon.table.sink.CommitMessageImpl) prepared.messages().get(0);
+        var data = message.newFilesIncrement().newFiles().get(0);
+        var observed = java.nio.file.Path.of(java.net.URI.create(prepared.objects().get(0).uri()));
+        java.nio.file.Path index;
+        if (dynamicBucket) {
+            var indexes = message.newFilesIncrement().newIndexFiles();
+            assertThat(indexes).hasSize(1);
+            var table = (org.apache.paimon.table.FileStoreTable) freshTable();
+            var paths = table.store().pathFactory().indexFileFactory(message.partition(), message.bucket());
+            index = java.nio.file.Path.of(paths.toPath(indexes.get(0)).toUri());
+        } else {
+            assertThat(data.extraFiles()).hasSize(1);
+            index = observed.resolveSibling(data.extraFiles().get(0));
+        }
+        assertThat(index).isRegularFile();
+        var fragments = List.of(fragment);
+        var context = PaimonCommitFixture.context(metadata, SESSION, handle, fragments);
+        assertThat(metadata.reclaimObservedStaging(SESSION, handle, fragments, context)).isFalse();
+        assertThat(observed).isRegularFile();
+        assertThat(index).isRegularFile();
+        PaimonCommitFixture.finish(metadata, SESSION, handle, fragments);
+        assertThat(readRows()).containsExactly(SURVIVOR);
+    }
+
     @Test
     void incompleteFileInventoryInOneFragmentDefersTheWholeReclamation() throws Exception {
         createTable(false, false);

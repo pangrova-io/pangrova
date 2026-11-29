@@ -174,8 +174,11 @@ the same open directory. Recovery defers when a table or bucket directory has
 moved or been replaced. A missing filename can settle its receipt in the
 verified original directory. Recovery checks all SDK publication filenames against the
 observation inventory across the fragment set before deleting the first file.
-An incomplete inventory keeps the cleanup pending. Versions 2 and 3 remain readable. Version 3
-can verify and remove a present matching file and defers for an absent file.
+An incomplete inventory keeps the cleanup pending. Fragment versions 2 through 4
+record identities for data and changelog files. If an SDK message also publishes a
+separate index or a data-file sidecar, recovery retains the entire set, including the
+observed data files. Version 3 can verify and remove a present matching file and
+defers for an absent file.
 
 ### Problem Statement
 
