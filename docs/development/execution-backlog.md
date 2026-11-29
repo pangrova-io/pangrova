@@ -14,8 +14,8 @@ description: "Pangrova 查询与写入优化、Java 类型和包更名及单机�
 
 | ID | 当前证据 | 剩余工作和关闭条件 |
 |---|---|---|
-| A11 · WP6 Shuffle 撤权、producer 停止与回收 | 已有读写 lease/window、终态封口、实际晚到对象清扫、双独立服务压力与逐窗口 SQL。存储明确返回 `NoSuchBucket` 时结清该次 PUT 预留 | 远端 PUT 响应未知且对象缺失时，仍需存储权威提供精确请求的终止或拒绝后续写入的证据。当前对象缺失时继续保留预留，等待确切退出 |
-| A12 · WP8 写入日志与 CDC 回执 | PostgreSQL、Kafka、Paimon/Iceberg 已验证 Worker 丢失重派、Coordinator 接管、可见快照后确认，宽批已验证实际写入和回读 | `V143` 已退役 redo 的旧回执仅有 CDC 标记，缺少来源代次和区间。需要来源权威提供可核验的重放下界，按精确来源代次和区间回收后续回执。旧回执保留 |
+| A11 · WP6 Shuffle 撤权、producer 停止与回收 | 已有读写 lease/window、终态封口、实际晚到对象清扫、双独立服务压力与逐窗口 SQL。存储明确返回 `NoSuchBucket` 或 `412 PreconditionFailed` 时结清该次 PUT 预留，重放需核对已有内容 | 远端 PUT 响应未知且对象缺失时，仍需存储权威提供精确请求的终止或拒绝后续写入的证据。当前对象缺失时继续保留预留，等待确切退出 |
+| A12 · WP8 写入日志与 CDC 回执 | PostgreSQL、Kafka、Paimon/Iceberg 已验证 Worker 丢失重派、Coordinator 接管、可见快照后确认，宽批已验证实际写入和回读。空 poll 发现源末端低于已派发区间时拒绝确认 | `V143` 已退役 redo 的旧回执仅有 CDC 标记，缺少来源代次和区间。需要来源权威提供可核验的重放下界，按精确来源代次和区间回收后续回执。旧回执保留 |
 | A13 · WP8 暂存文件与 fenced commit | 同一 Linux 命名空间使用独立租约及 v4 文件和目录身份。目录分离、路径替换、部分删除、重复清理及不完整 SDK 文件清单已验证 | 未上报文件、Native 物理写出和外部根尚缺可验证的写入所有权、实际止写与已发布对象引用证据。还需持久记录未上报 PUT 的归属，证明存储端已止写，并在清理租约接管时核验受保护版本 |
 
 ## N4 发布集成与外部插件 {#java-naming}
@@ -35,7 +35,7 @@ JDK 17、Docker、PostgreSQL 16 和 MinIO。历次命令、日志名、数据快
 - [61 个类型、22 个旧包和 11 处保留声明的逐项矩阵](https://github.com/pangrova-io/pangrova/blob/62eb27a06f4839783a953fcf75c5a70f2fc2e01b/docs/development/execution-backlog.md#L378)
 - [混合负载、Kafka 重放下界、写放大及 SDK 索引回归](https://github.com/pangrova-io/pangrova/blob/a0e4990ace754aecee77758ee5918add55ef84a7/docs/development/execution-backlog.md#L13-L79)
 
-以下记录区分原始候选 `009dbf934` 与修复重派后的 `46c4745f8`。
+以下记录按验证所用的源码提交区分。当前统一验收候选为 `ddef3c6f2`。
 
 | 验收 | 实测 |
 |---|---|
@@ -48,6 +48,9 @@ JDK 17、Docker、PostgreSQL 16 和 MinIO。历次命令、日志名、数据快
 | Paimon Native 物理写 | 两端提供 Paimon Lance/S3 插件，任务获 64 MiB spill 和对象写额度。两个 PHYSICAL 写实际生成各 642 字节的 `.lance` 对象，片段 SHA-256、LANC footer、快照文件与公开 JDBC 回读一致。确认失败后新 Coordinator 确认同一 fingerprint，18 个对象的内容完整保留。原候选在 Worker 未交付报告时连续拒绝替补派发。见 `r7-write-locks/paimon/{native-configured/verified-summary.txt,native-worker-loss/RESULTS.txt}`。 |
 | Native 替补写入 | `46c4745f8` 从同一源构建角色包，1,180 项清单 SHA-256 为 `a4ccb504335b97647cc1faf072519e783af5733d97b3a322344654a84b683591`；含可选 Paimon S3/Lance 插件的 1,186 项清单为 `92ec124ab8a8b975c8b82e8ff0a460d408532d50a035c3281ff715fdd5e561c4`。运行 `run-new-candidate.py --source "$source" --runtime "$roles" --native "$jni" --output "$evidence"`。在 FINISHED 送达前终止原 Worker，解码两个 Worker 的实际派发与片段。两个不同 attempt 的 Lance 文件各 3,591 字节，SHA-256 不同。快照 1 仅引用替补文件，JDBC 验证 81 行。未上报文件仍在 MinIO。见 `r8-native-worker-replacement/{identity.txt,verified-attempts.txt,io-remote.csv,after-publication.txt}`。 |
 | Release Native | `46c4745f8` 的全量 CTest 4,392/4,392，281.43 秒。修复并发 ANN 临时目录冲突后，逐项核对执行 ID 和完整日志，严格诊断扫描通过。见 `delivery-r8-native-{release.xml,release-scan.log}`。 |
+| Shuffle 条件拒绝 | `ddef3c6f2` 在真实 PostgreSQL、MinIO 运行 `DurableShuffleIntegrationTest#rejectedConditionalPutReleasesTheWindowWhenExistingBytesDiffer`。旧版误留 1 条预留。修复后，已有不同内容原样保留，发布清单仍为空，预留归零；以相同内容重放后只发布 1 个批次。见 `r9-conditional-shuffle/{original,final}/test.log`。 |
+| CDC 区间缩短 | `696257c29` 的 `CdcRangeIngestorTest` 对比旧版 6/7 与修复后 7/7。空轮询后的日志末端 10 无法支持派发区间 [10,14)，Worker 返回来源不可用。见 `a12-provider-audit/{before,after}.log`。 |
+| 重派上下文 | Scheduler 与 Coordinator 的 owning suite 通过 76 + 2,460 项。初次静态扫描发现可变 tracker 引用，`64ab65c5a` 只保留只读查询函数。两个模块复扫 Checkstyle、SpotBugs 均为零，重派定向再过 44/44。见 `owners-static-{final,readonly}.log`。 |
 
 ## 运行合同与关闭门槛 {#hard-gates}
 
