@@ -21,7 +21,6 @@ description: "Pangrova 查询与写入优化、Java 类型和包更名及单机�
 ## N4 发布集成与外部插件 {#java-naming}
 
 - 收齐最终候选的 Java 全量回归、其余七个独立 Native owner JVM 和 PR 发布门禁。
-- 同一 artifact 的 R12 Linux 生产镜像重启回归待完成。首次加载时 Docker VM 的 EXT4 日志中止；一次保数据重启后，已核对原卷、容器、关键镜像及真实跨容器读写。
 - 外部 Java 插件使用新全限定名重编译，与 Coordinator、Worker 同版本部署，并实际验证加载和关键调用。
   待提供外部插件源码及发布产物。
 
@@ -43,10 +42,11 @@ JDK 17、Docker、PostgreSQL 16 和 MinIO。历次命令、日志名、数据快
 | Shuffle 精确条件冲突 | `a61bd36aa` 只把具有匹配 S3 错误码的拒绝视为该次 PUT 已终止，未知 409/412 保留预留。真实 AWS SDK 与 HTTP 协议夹具的原版有 5 项失败，修复后定向 9/9 通过。真实 MinIO 覆盖 412 和缺桶。整个 Shuffle Service 共 100/100 项通过，Checkstyle、SpotBugs 均为零。见 `a11-conditional-conflict/{red,green,module-full-static}.log`。 |
 | 版本化 Shuffle 物理回收 | `636975f57` 修复版本化和暂停版本控制的桶中，按 key 删除后仍遗留旧版本的问题。真实 PostgreSQL 与 MinIO 验证同 key 跨页、带保留锁的单项失败、释放后重试及隐藏 manifest 的精确版本回执。只处理已封口且授权独占的前缀。未知 PUT 保留自己的预留。见 `a11-version-drain/{red,first-green,exact-version-green}.log`。 |
 | R12 无容器模块回归 | 13 个模块用 `-Pfull-regression verify` 实际运行 2,516 项，失败、错误、跳过均为零，覆盖 Common、协议、解析器、查询、HTTP/CLI/JDBC 客户端、Scheduler API、安全和 CDC。原始报告共 357 份。另跑 Scheduler policy 65 项、内建策略 3 项、Coordinator control 2,311 项。这 2,379 项零跳过，与前 13 模块无重复；依赖真实容器的 58 个测试类保留待验。见 `r12-offline-units-summary.tsv` 及 `r12-offline-owning/{summary,suites}.tsv`。 |
+| R12 其余生产模块单测 | 审计另外 109 个模块，在 99 个模块执行 Maven 验证。966 个已选测试类共 7,014 项，其中 7,013 项在标准选择中通过；TPC-DS 生成用例使用仓内开关单独实跑，31 份计划与仓内文件逐字节相同。另有 301 个测试类依赖容器、Native 或专属验收配置。见 `r12-offline-production/{result.md,summary.tsv,classes.tsv}`。 |
 | R12 仓内 SPI 消费者 | 独立消费者只依赖 3 个发布 JAR，以 JDK 17 重新编译。Coordinator、Worker 两个独立 JVM 通过插件目录及 ServiceLoader 各加载 3 个 API v2 工厂。Coordinator 使用真实 Paimon SDK 创建命名空间，Worker 重开相同仓库验证可见，另有 4 条缺配置或 provider 的失败诊断。见 `r12-n4-downstream/{identity.txt,artifacts.tsv,coordinator.log,worker.log}`。 |
 | R12 独立 Native AI JVM | `NativeAiFailureProjectionRegistrationTest` 在独立 Maven checkout 实际运行 Worker JNI 的 AI 回调注册与退出，1/1 通过。见 `r12-isolated-owners/xml/owners/NativeAiFailureProjectionRegistrationTest/`。 |
 | R12 Native 与角色包 | `79c839d88` 同源构建 153 个项目，1,180 个部署文件全部匹配 SHA-256 清单 `d5ee159b1026f40b90f76000403a091fa2ec60751d267321e06220781f44c31f`。Native 源、工具链、依赖和 JNI 与 R11 相同。用 R12 角色包、148 项迁移和独立夹具重跑 Release 与 ASan，各通过 4,392/4,392，分别用时 243.84 秒和 693.19 秒。两套逐例日志均通过严格扫描。见 `delivery-r12-native/{release,asan}/accepted.txt`。 |
-| R11 Linux 生产镜像重启 | CI run `46226387592` 生成的 amd64 镜像 `sha256:5b8b7df962a7b4bfba39485b679283ddcf47d6e796da4df29cab941854f5d135` 与本地候选源码树一致。运行 `CoordinatorRestartChaosTest`，实际完成 1/1 项，用时 324.762 秒，跳过、中止和失败均为零。见 `delivery-production-image-chaos-r19.log`。 |
+| R12 Linux 生产镜像重启 | CI run `46232025402` 的 amd64 镜像与 R12 源码树一致。首次加载时 Docker 数据盘转为只读，随后确认本机镜像缓存中的 JDK 模块文件缺少 2,019,756 字节。按双层摘要重新加载同一官方镜像后，原入口的 `CoordinatorRestartChaosTest` 在 338.101 秒内实际通过 1/1，无跳过。40 个镜像身份、20 个卷和 3 个已有容器在恢复前后逐项一致。见 `ci-production-image-79c8/jre-diagnosis-1/{result.md,canonical-restart-r12-repaired.log}`。 |
 | R12 交错基线对照 | 同一主机按基线、候选、候选、基线运行 96 条查询。常量 CLI 完成 P95 从 1,517.920 ms 变为 1,534.812 ms；Iceberg 求和 CLI 完成 P50/P95 从 1,478.467/1,540.068 ms 变为 1,455.722/1,514.876 ms。求和 Flight 首批 P95 从 0.127 ms 变为 0.100 ms，EOF P95 从 0.223 ms 变为 0.161 ms，CLI 退出后的排空观测 P95 从 58.501 ms 变为 56.741 ms。两版每次均有 2 次 journal INSERT、0 次普通 journal SELECT。见 `delivery-r12-isolated-summary.txt` 和 `delivery-r12-jfr-summary.txt`。 |
 | R12 长稳与物理排空 | 候选连续运行常量和 Iceberg 求和各 150 次。300 个查询均交付最后一批和 EOF，完成原子退役，最终租户槽位归零。每次 0 次普通 journal SELECT、2 次 INSERT。实测吞吐 0.6602 条/秒。Coordinator 与两个 Worker 的峰值 RSS 分别为 438.28、279.28、296.70 MiB，进程 CPU 时间增量为 21.33、8.03、6.78 秒。见 `delivery-r12-{audit,isolated-soak-summary}.txt`。 |
 | R12 B1–B8 补充负载 | 八项均通过。目录锁与慢读重叠时，24/24 前台查询排空，普通 journal SELECT 为零。真实倾斜 Shuffle 传输 410,219,424 字节，20 个 attempt 均释放。8 次索引构建后的 24 次查询与精确前五名和顺序一致。压实、物化视图刷新各有 24 次前台查询与后台操作实际重叠。Paimon 外部根宽写删除后回读 2,047 行、SUM 为 2,097,152，633 次数据库采样未见锁等待。见 `r12-b-matrix/summary.tsv`。 |
