@@ -219,23 +219,7 @@ class JavaWriteSession {
     if (!schema_->Equals(*record->schema(), true)) {
       throw std::runtime_error("Write batch changed its declared Arrow schema");
     }
-    auto encoded = write::encodeWriteBatch(*record, pool_);
-    if (!encoded.ok()) {
-      throw std::runtime_error("Write stream encoding failed: " + encoded.status().ToString());
-    }
-    const auto& bytes = *encoded;
-    PANGROVA_LOG_DEBUG << "drain_output_append task_id=" << task_id_
-                      << " bytes=" << bytes->size() << " rows=" << record->num_rows();
-    executor_.appendBatchData(handle_, bytes->data(), bytes->size(),
-        static_cast<int32_t>(record->num_rows()), static_cast<int32_t>(record->num_columns()));
-    rows_ += record->num_rows();
-    bytes_ += bytes->size();
-    ++batches_;
-    if (batches_ % kDrainLogBatchInterval == 0) {
-      PANGROVA_LOG_INFO << "drain_output_progress task_id=" << task_id_
-                       << " batches=" << batches_ << " total_rows=" << rows_
-                       << " total_bytes=" << bytes_;
-    }
+    appendRecord(*record);
   }
 
   void commit() {
@@ -257,6 +241,37 @@ class JavaWriteSession {
   }
 
  private:
+  void appendRecord(const arrow::RecordBatch& record) {
+    auto encoded = write::encodeWriteBatch(record, pool_);
+    if (encoded.status().IsCapacityError()) {
+      if (record.num_rows() <= 1) {
+        throw std::runtime_error("A single write row exceeds the JVM Arrow decode limit");
+      }
+      // Slice the already exported record. Each successful JNI call completes
+      // before encoding the next slice, so encoded buffers never accumulate.
+      const auto middle = record.num_rows() / 2;
+      appendRecord(*record.Slice(0, middle));
+      appendRecord(*record.Slice(middle));
+      return;
+    }
+    if (!encoded.ok()) {
+      throw std::runtime_error("Write stream encoding failed: " + encoded.status().ToString());
+    }
+    const auto& bytes = *encoded;
+    PANGROVA_LOG_DEBUG << "drain_output_append task_id=" << task_id_
+                      << " bytes=" << bytes->size() << " rows=" << record.num_rows();
+    executor_.appendBatchData(handle_, bytes->data(), bytes->size(),
+        static_cast<int32_t>(record.num_rows()), static_cast<int32_t>(record.num_columns()));
+    rows_ += record.num_rows();
+    bytes_ += bytes->size();
+    ++batches_;
+    if (batches_ % kDrainLogBatchInterval == 0) {
+      PANGROVA_LOG_INFO << "drain_output_progress task_id=" << task_id_
+                       << " batches=" << batches_ << " total_rows=" << rows_
+                       << " total_bytes=" << bytes_;
+    }
+  }
+
   void begin(const facebook::velox::RowType& rowType) {
     for (size_t i = 0; i < rowType.size(); ++i) {
       descriptor_.columns.emplace_back(rowType.nameOf(i), rowType.childAt(i)->toString());

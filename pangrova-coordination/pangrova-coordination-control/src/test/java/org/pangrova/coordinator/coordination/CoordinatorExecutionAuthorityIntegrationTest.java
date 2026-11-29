@@ -14,7 +14,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import javax.sql.DataSource;
 
-import org.pangrova.persistence.query.api.coordination.ExecutionAnchorStore.TenantCapacityExceeded;
+import org.pangrova.persistence.query.api.exception.TenantCapacityExceededException;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -65,7 +65,7 @@ class CoordinatorExecutionAuthorityIntegrationTest {
                 .orElseThrow().anchor();
         assertTenantCharge(source, 1);
         assertThatThrownBy(() -> store.tryAcquireLimitedQuery("denied", "peer", "peer-process", lease, tenant, 1))
-                .isInstanceOf(TenantCapacityExceeded.class);
+                .isInstanceOf(TenantCapacityExceededException.class);
         assertThat(store.current("denied")).isEmpty();
         assertTenantCharge(source, 1);
 
@@ -104,7 +104,7 @@ class CoordinatorExecutionAuthorityIntegrationTest {
                     try {
                         return store.tryAcquireLimitedQuery(queryId, "owner-" + queryId,
                                 "process", lease, "limited", 4).map(grant -> grant.anchor());
-                    } catch (TenantCapacityExceeded expected) {
+                    } catch (TenantCapacityExceededException expected) {
                         return Optional.empty();
                     }
                 }));

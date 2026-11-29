@@ -3,6 +3,7 @@ package org.pangrova.indexing.planner.vector;
 import org.pangrova.indexing.api.enums.HybridSearchMode;
 import org.pangrova.protocol.constants.BuiltInCapabilityIdentifiers;
 import org.pangrova.planner.metadata.PlanTable;
+import org.pangrova.planner.retrieval.PhysicalRetrievalIdentityRewriter;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.indexing.api.enums.IndexState;
 import org.pangrova.indexing.api.enums.IndexType;
@@ -77,10 +78,8 @@ public final class VectorSearchRewriter {
     public static Optional<VectorSearchNode> tryRewrite(
             PlannedQuery plan,
             BiFunction<String, String, List<IndexDescriptor>> indexLookup) {
-        if (!(plan.plan() instanceof LogicalSort sortNode)) {
-            return Optional.empty();
-        }
-        return tryRewrite(sortNode, indexLookup);
+        return PhysicalRetrievalIdentityRewriter.retrievalSort(plan.plan())
+                .flatMap(sort -> tryRewrite(sort, indexLookup));
     }
 
     /**

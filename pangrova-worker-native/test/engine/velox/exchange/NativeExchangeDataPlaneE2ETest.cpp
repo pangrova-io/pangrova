@@ -2,6 +2,7 @@
 #include <arrow/buffer.h>
 #include <folly/ScopeGuard.h>
 
+#include "TestTempDirectory.h"
 #include "engine/velox/connector/PangrovaTableHandle.h"
 #include "engine/velox/connector/PangrovaVeloxConnector.h"
 #include "pangrova/protocol/v2/result.pb.h"
@@ -483,9 +484,8 @@ TEST_F(NativeExchangeDataPlaneE2ETest, PublishedBuildFiltersTheLocalJoinProbe) {
   auto pool = root->addLeafChild("files");
   sdk::test::VectorMaker maker(pool.get());
   auto input = maker.rowVector({"probe_key"}, {maker.flatVector<int64_t>({1, 2, 3, 4})});
-  const auto path = std::filesystem::temp_directory_path() /
-      ("pangrova-published-build-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".parquet");
-  auto remove = folly::makeGuard([&] { std::filesystem::remove(path); });
+  pangrova::test::TestTempDirectory directory;
+  const auto path = directory.path() / "input.parquet";
   writeParquetFixture(path, input, root.get(), pool.get());
   const auto connector = PangrovaVeloxConnector::kConnectorId;
   const auto handle = std::make_shared<PangrovaTableHandle>(connector, "probe", "probe-scan", input->rowType());
@@ -551,10 +551,8 @@ TEST_F(NativeExchangeDataPlaneE2ETest, BothScanDriversApplyTheSamePublishedFilte
   auto pool = root->addLeafChild("file");
   sdk::test::VectorMaker maker(pool.get());
   auto rows = maker.rowVector({"probe_key"}, {maker.flatVector<int64_t>({1, 2, 3, 4})});
-  const auto path = std::filesystem::temp_directory_path() /
-      ("pangrova-driver-filter-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
-       ".parquet");
-  auto remove = folly::makeGuard([&] { std::filesystem::remove(path); });
+  pangrova::test::TestTempDirectory directory;
+  const auto path = directory.path() / "input.parquet";
   writeParquetFixture(path, rows, root.get(), pool.get());
 
   const std::string task_id = "same-task-two-drivers";
@@ -591,10 +589,8 @@ TEST_F(NativeExchangeDataPlaneE2ETest, EvolvedKeyFilterUsesLogicalTypeAndKeepsRe
   sdk::test::VectorMaker maker(pool.get());
   auto rows = maker.rowVector({"old_key"}, {maker.flatVector<int32_t>({1, 2, 3, 4})});
   auto logical = sdk::ROW({"probe_key"}, {sdk::BIGINT()});
-  const auto path = std::filesystem::temp_directory_path() /
-      ("pangrova-evolved-filter-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
-       ".parquet");
-  auto remove = folly::makeGuard([&] { std::filesystem::remove(path); });
+  pangrova::test::TestTempDirectory directory;
+  const auto path = directory.path() / "input.parquet";
   writeParquetFixture(path, rows, root.get(), pool.get());
 
   const auto connector = PangrovaVeloxConnector::kConnectorId;

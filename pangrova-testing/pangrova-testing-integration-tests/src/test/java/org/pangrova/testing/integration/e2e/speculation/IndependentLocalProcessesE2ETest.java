@@ -7,7 +7,12 @@ import org.junit.jupiter.api.Test;
 import org.pangrova.protocol.v2.ExecutionDrainState;
 import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.protocol.v2.TaskState;
+import org.pangrova.client.http.QueryExecution;
+import org.pangrova.common.client.enums.CancelOutcome;
 import org.pangrova.common.client.enums.ResultProtocol;
+import org.pangrova.common.client.query.QueryStatusResponse;
+import org.pangrova.common.enums.QueryWaitTarget;
+import org.pangrova.common.enums.ResultDisposition;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.E2ETest;
 
@@ -16,6 +21,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
@@ -62,6 +68,68 @@ class IndependentLocalProcessesE2ETest extends ContainerTestBase {
                     "Local process diagnostics retained at " + processes.retainDiagnostics()));
             throw failure;
         }
+    }
+
+    @Test
+    void distinguishesEmptyFlightFromAResultlessCommitAtPhysicalDrain() throws Exception {
+        long deadline = System.currentTimeMillis() + Duration.ofSeconds(60).toMillis();
+        try (var client = processes.coordinatorClientBuilder().build()) {
+            var read = client.beginQuery("SELECT id FROM " + orders + " WHERE id * id < 0", Map.of());
+            assertThat(read.submission().resultDisposition()).isEqualTo(ResultDisposition.PENDING);
+            var endpoint = ProcessQueryResults.awaitResult(read, deadline);
+            try (var cursor = client.openResult(endpoint, deadline)) {
+                assertThat(cursor.columns()).hasSize(1);
+                assertThat(cursor.next()).isFalse();
+            }
+            var noRows = awaitPhysicalDrain(read, deadline);
+            assertThat(noRows.state()).isEqualTo("FINISHED");
+            assertThat(noRows.resultDisposition()).isEqualTo(ResultDisposition.STREAM);
+
+            String writeTarget = "spec_catalog.default.resultless_" + UUID.randomUUID().toString().replace("-", "");
+            processes.command("CREATE TABLE " + writeTarget + " (id BIGINT)", ResultProtocol.GRPC_TLS);
+            var write = client.beginQuery("INSERT INTO " + writeTarget + " VALUES (37)", Map.of());
+            assertThat(write.submission().resultDisposition()).isEqualTo(ResultDisposition.PENDING);
+            var noResultSet = awaitPhysicalDrain(write, deadline);
+            assertThat(noResultSet.state()).isEqualTo("FINISHED");
+            assertThat(noResultSet.resultDisposition()).isEqualTo(ResultDisposition.NONE);
+            assertThat(noResultSet.resultEndpoint()).isNull();
+            assertThat(processes.activeTenantReservations()).isZero();
+        }
+    }
+
+    @Test
+    void finalFlightEofPrecedesLogicalCancellationAndResourceRetirement() {
+        long deadline = System.currentTimeMillis() + Duration.ofSeconds(60).toMillis();
+        var previous = new HashSet<String>();
+        processes.reports().deliveries().forEach(delivery -> previous.add(delivery.report().queryId()));
+        try (var client = processes.coordinatorClientBuilder().build();
+             var hold = processes.reports().holdReports(report ->
+                     "FINISHED".equals(report.state()) && !previous.contains(report.queryId()))) {
+            var read = client.beginQuery("SELECT CAST(42 AS BIGINT)", Map.of());
+            var endpoint = ProcessQueryResults.awaitResult(read, deadline);
+            try (var cursor = client.openResult(endpoint, deadline)) {
+                assertThat(cursor.next()).isTrue();
+                assertThat(cursor.value(0)).isEqualTo(42L);
+                assertThat(cursor.next()).isFalse();
+            }
+            var beforeCancel = client.getQueryStatus(read.submission().queryId());
+            assertThat(beforeCancel.state()).isEqualTo("RUNNING");
+            assertThat(beforeCancel.drained()).isFalse();
+            assertThat(processes.activeTenantReservations()).isOne();
+            assertThat(read.cancel()).isEqualTo(CancelOutcome.CANCEL_ACCEPTED);
+            hold.close();
+            var cancelled = awaitPhysicalDrain(read, deadline);
+            assertThat(cancelled.state()).isEqualTo("CANCELLED");
+            assertThat(processes.activeTenantReservations()).isZero();
+        }
+    }
+
+    private static QueryStatusResponse awaitPhysicalDrain(QueryExecution query, long deadline) {
+        QueryStatusResponse status;
+        do {
+            status = query.awaitStatus(QueryWaitTarget.DRAINED, deadline);
+        } while (!Boolean.TRUE.equals(status.drained()));
+        return status;
     }
 
     private static void exerciseTwoWorkerAndRestart() throws Exception {

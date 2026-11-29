@@ -19,6 +19,7 @@
 #include <arrow/ipc/writer.h>
 #include <openssl/evp.h>
 
+#include "TestTempDirectory.h"
 #include "TestMemoryHelper.h"
 #include "google/protobuf/unknown_field_set.h"
 #include "command/NativeCommandDispatcher.h"
@@ -111,17 +112,11 @@ class NativeDatasetControlTest : public ::testing::Test {
  protected:
   void SetUp() override {
     pool_ = pangrova::test::testLeafPool("NativeDatasetControlTest");
-    directory_ = pangrova::test::LanceManagedSourceTestAuthority::warehouse() /
-        ("pangrova-dataset-control-" + std::to_string(
-            std::chrono::steady_clock::now().time_since_epoch().count()));
-    std::filesystem::create_directories(directory_);
   }
 
   void TearDown() override {
     preparation_actor_.reset();
     pool_.reset();
-    std::error_code ignored;
-    std::filesystem::remove_all(directory_, ignored);
   }
 
   lance::LanceWriterConfig allocationConfig(const std::string& writeId,
@@ -131,7 +126,7 @@ class NativeDatasetControlTest : public ::testing::Test {
     proto::DatasetSchemaFingerprintResult fingerprint;
     EXPECT_TRUE(response.payload().UnpackTo(&fingerprint));
     lance::LanceWriterConfig config;
-    config.outputPath = (directory_ / "dataset.lance").string();
+    config.outputPath = (directory_.path() / "dataset.lance").string();
     config.storageBinding = pangrova::test::testStorageBinding(config.outputPath);
     config.writeId = writeId; config.tenantId = "tenant-a"; config.generation = "generation-1";
     config.operation = static_cast<lance::LanceWriteOperation>(operation); config.expectedReadVersion = base;
@@ -214,7 +209,7 @@ class NativeDatasetControlTest : public ::testing::Test {
   }
 
   std::shared_ptr<facebook::velox::memory::MemoryPool> pool_;
-  std::filesystem::path directory_;
+  pangrova::test::TestTempDirectory directory_{pangrova::test::LanceManagedSourceTestAuthority::warehouse()};
   std::unordered_set<std::string> invoked_;
   std::unique_ptr<pangrova::test::LanceSdkPreparationActor> preparation_actor_;
 };
@@ -230,7 +225,7 @@ TEST_F(NativeDatasetControlTest, ExactPgIssuanceRunsOnItsListeningSdkActorBefore
   ASSERT_TRUE(result.sdk_joined());
   EXPECT_EQ(result.invocation_id(), request.invocation_id());
   const auto accepted = accept(request, result);
-  EXPECT_TRUE(isPersistedManifestDigest(directory_ / "dataset.lance", accepted));
+  EXPECT_TRUE(isPersistedManifestDigest(directory_.path() / "dataset.lance", accepted));
   pangrova::test::PartitionedTestDatasetReader reader(pool_.get(), ROW({"id"}, {BIGINT()}),
       accepted.dataset_uri(), accepted.version(), {});
   std::vector<int64_t> rows;
@@ -350,9 +345,9 @@ TEST_F(NativeDatasetControlTest, PublishesAllWinningFragmentsAndReturnsPersisted
   const auto recovered = prepare(request);
   const auto accepted = accept(request, result);
   EXPECT_EQ(accepted.version(), 1u);
-  EXPECT_TRUE(isPersistedManifestDigest(directory_ / "dataset.lance", accepted));
+  EXPECT_TRUE(isPersistedManifestDigest(directory_.path() / "dataset.lance", accepted));
   EXPECT_NE(accepted.manifest_sha256().digest(), request.output_binding().lance().schema_fence_sha256().digest());
-  EXPECT_FALSE(std::filesystem::exists(directory_ / "dataset.lance" / "_versions"));
+  EXPECT_FALSE(std::filesystem::exists(directory_.path() / "dataset.lance" / "_versions"));
   pangrova::test::PartitionedTestDatasetReader reader(pool_.get(), ROW({"id"}, {BIGINT()}),
       request.output_binding().lance().dataset_uri(), accepted.version(), {});
   int64_t rows = 0; while (auto batch = reader.next(8192)) rows += batch->size(); EXPECT_EQ(rows, 4);
@@ -462,7 +457,7 @@ TEST_F(NativeDatasetControlTest, MetadataCannotUseUnboundOrCrossScopeWorkerStora
   auto* binding = command.add_worker_local_storage_bindings();
   *binding->mutable_catalog() = request.catalog();
   binding->set_tenant_id("other-tenant");
-  binding->set_warehouse_uri(directory_.string());
+  binding->set_warehouse_uri(directory_.path().string());
   EXPECT_FALSE(execute().success());
   binding->set_tenant_id(request.security().tenant_id());
   binding->mutable_catalog()->set_catalog_revision(request.catalog().catalog_revision() + 1);
@@ -480,7 +475,7 @@ TEST_F(NativeDatasetControlTest, AppendAndOverwritePublishOnlyExactBasePlusOne) 
   const auto appendPrepared = prepare(append);
   ASSERT_EQ(appendPrepared.outcome(), proto::WRITE_PREPARATION_OUTCOME_PREPARED);
   const auto appended = accept(append, appendPrepared); ASSERT_EQ(appended.version(), 2u);
-  EXPECT_TRUE(isPersistedManifestDigest(directory_ / "dataset.lance", appended));
+  EXPECT_TRUE(isPersistedManifestDigest(directory_.path() / "dataset.lance", appended));
   auto overwrite = publication("overwrite-1", proto::LANCE_WRITE_OPERATION_OVERWRITE, 2); addWinner(overwrite, 0);
   const auto overwritePrepared = prepare(overwrite);
   ASSERT_EQ(overwritePrepared.outcome(), proto::WRITE_PREPARATION_OUTCOME_PREPARED);
@@ -526,7 +521,7 @@ TEST_F(NativeDatasetControlTest, ValidationErrorsCannotPublishOrClaimAnOutcome) 
     EXPECT_EQ(response.error().error_class(), proto::ERROR_CLASS_INVALID_REQUEST);
     EXPECT_FALSE(response.has_payload());
   }
-  EXPECT_FALSE(std::filesystem::exists(directory_ / "dataset.lance" / "_versions"));
+  EXPECT_FALSE(std::filesystem::exists(directory_.path() / "dataset.lance" / "_versions"));
 }
 
 TEST_F(NativeDatasetControlTest, CurrentAuthorityDoesNotRewriteOriginalWinnerEvidence) {
@@ -568,7 +563,7 @@ TEST_F(NativeDatasetControlTest, RejectsOversizedMetadataAndTooManyFragmentsBefo
   const auto oversized = dispatch(proto::RUNTIME_COMMAND_TYPE_PREPARE_DISTRIBUTED_WRITE, request);
   EXPECT_FALSE(oversized.success());
   EXPECT_EQ(oversized.error().error_class(), proto::ERROR_CLASS_INVALID_REQUEST);
-  EXPECT_FALSE(std::filesystem::exists(directory_ / "dataset.lance" / "_versions"));
+  EXPECT_FALSE(std::filesystem::exists(directory_.path() / "dataset.lance" / "_versions"));
 }
 
 }  // namespace

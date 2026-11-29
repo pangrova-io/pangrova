@@ -1,6 +1,6 @@
 package org.pangrova.connector.paimon.write;
 
-import org.pangrova.common.util.DigestUtils;
+import org.pangrova.common.crypto.Sha256Digests;
 
 import java.io.IOException;
 import java.net.URI;
@@ -46,10 +46,35 @@ final class PaimonLocalStagingAuthority {
         return view == null ? "" : fingerprint(view.readAttributes());
     }
 
+    static PaimonSdkWriteFragment.StagedObject observeObject(String uri, long size) throws IOException {
+        var unknown = new PaimonSdkWriteFragment.StagedObject(uri, size, "", "");
+        Path path = absolutePath(URI.create(uri));
+        if (BOOT_ID.isEmpty() || path == null) return unknown;
+        Path parent = path.getParent();
+        if (parent == null) return unknown;
+        try (var directory = Files.newDirectoryStream(parent)) {
+            if (!(directory instanceof SecureDirectoryStream<Path> secure)) return unknown;
+            var view = secure.getFileAttributeView(path.getFileName(), BasicFileAttributeView.class,
+                    LinkOption.NOFOLLOW_LINKS);
+            if (view == null) return unknown;
+            return new PaimonSdkWriteFragment.StagedObject(uri, size,
+                    objectFingerprint(view.readAttributes(), size), observe(secure));
+        } catch (NoSuchFileException | AccessDeniedException unavailable) {
+            return unknown;
+        }
+    }
+
+    static String objectFingerprint(BasicFileAttributes attributes, long size) {
+        Object key = attributes.fileKey();
+        if (BOOT_ID.isEmpty() || !attributes.isRegularFile() || attributes.size() != size || key == null) return "";
+        return Sha256Digests.sha256Hex(BOOT_ID + ":" + key + ":" + attributes.creationTime()
+                + ":" + attributes.lastModifiedTime());
+    }
+
     private static String fingerprint(BasicFileAttributes attributes) {
         Object key = attributes.fileKey();
         if (!attributes.isDirectory() || key == null) return "";
-        return DigestUtils.sha256Hex(BOOT_ID + ":" + key);
+        return Sha256Digests.sha256Hex(BOOT_ID + ":" + key);
     }
 
     private static String readBootId() {

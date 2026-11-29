@@ -92,10 +92,7 @@ public final class CdcRangeIngestor {
                 throw new IllegalStateException("CDC source returned a null batch");
             }
             if (batch.isEmpty()) {
-                if (completeExhaustedRanges(cursors, completed)) {
-                    lastProgress = System.nanoTime();
-                    continue;
-                }
+                requireAdmittedEnds(cursors, completed);
                 if (System.nanoTime() - lastProgress >= idleNanos) {
                     throw new SourceUnavailableException(
                             PangrovaErrorCode.STREAM_SOURCE_UNAVAILABLE,
@@ -182,7 +179,7 @@ public final class CdcRangeIngestor {
         actual.forEach(fragment -> fragments.add(fragment.clone()));
     }
 
-    private boolean completeExhaustedRanges(
+    private void requireAdmittedEnds(
             Map<TopicPartitionOffset, List<Cursor>> cursors,
             Set<Cursor> completed) {
         List<TopicPartitionOffset> remaining = cursors.entrySet().stream()
@@ -190,16 +187,12 @@ public final class CdcRangeIngestor {
                         cursor -> !completed.contains(cursor)))
                 .map(Map.Entry::getKey)
                 .toList();
-        if (remaining.isEmpty()) {
-            return false;
-        }
         Map<TopicPartitionOffset, Long> endOffsets;
         try {
             endOffsets = reader.endOffsets(remaining);
         } catch (UnsupportedOperationException unavailable) {
-            return false;
+            return;
         }
-        boolean progressed = false;
         for (TopicPartitionOffset key : remaining) {
             Long sourceEnd = endOffsets.get(key);
             if (sourceEnd == null) {
@@ -207,13 +200,13 @@ public final class CdcRangeIngestor {
                         "CDC source omitted its exact end offset for " + key);
             }
             for (Cursor cursor : cursors.get(key)) {
-                if (!completed.contains(cursor) && sourceEnd <= cursor.nextOffset) {
-                    completed.add(cursor);
-                    progressed = true;
+                if (!completed.contains(cursor) && sourceEnd < cursor.endOffset) {
+                    throw new SourceUnavailableException(PangrovaErrorCode.STREAM_SOURCE_UNAVAILABLE,
+                            "CDC source end " + sourceEnd + " is below admitted end " + cursor.endOffset
+                                    + " for " + key + " in stream " + spec.streamId());
                 }
             }
         }
-        return progressed;
     }
 
     private void requireNotCancelled() {

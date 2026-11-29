@@ -2,6 +2,7 @@ package org.pangrova.coordinator.task;
 
 import org.pangrova.coordinator.enums.ScheduledTaskState;
 import org.pangrova.coordinator.worker.WorkerInfo;
+import org.pangrova.query.api.journal.PhysicalWriteIssuance;
 import org.pangrova.query.api.journal.TaskStateEvent;
 import org.pangrova.query.api.journal.TaskIssuance;
 import org.pangrova.query.api.lifecycle.QueryOperation;
@@ -15,7 +16,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 
-import org.pangrova.common.concurrent.ThreadSafe;
+import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.rest.task.TaskAttemptDescriptor;
 import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
@@ -491,15 +492,40 @@ public class CoordinatorTaskTracker {
         var owner = seal.getAttempt().getExecutionOwner();
         var fact = taskIdentityStore.scheduledEvent(seal.getAttempt().getTaskId());
         var issuance = new TaskIssuance(worker.host(), worker.httpPort(), owner.getOwnerIncarnation(),
-                owner.getFencingToken(), seal.toByteArray());
+                owner.getFencingToken(), seal.toByteArray(), physicalWrite(request.taskRequest()));
         return new TaskStateEvent(fact.context(), fact.queryId(), fact.taskId(), fact.workerId(),
                 fact.state(), fact.stageId(), fact.reportSequence(), issuance);
     }
 
-    /** Counts assigned attempts through their exact physical release or pre-transport rollback. */
-    public int placementLoad(WorkerInfo worker) {
-        return taskIdentityStore.workerLoad(worker.workerExecutionIdentity());
+    private static PhysicalWriteIssuance physicalWrite(org.pangrova.protocol.v2.TaskRequest request) {
+        var write = request.getExecutionOptions().getWrite();
+        if (!write.getOutputBinding().hasPhysical()) return null;
+        var allocation = write.getOutputBinding().getPhysical();
+        if (allocation.getFilesCount() != 1 || !allocation.getFiles(0).getTaskAttempt().equals(request.getAttempt())) {
+            throw new IllegalArgumentException("Physical issuance requires the exact attempt-bound file");
+        }
+        var file = allocation.getFiles(0);
+        var catalog = allocation.getCatalog();
+        var hex = java.util.HexFormat.of();
+        return new PhysicalWriteIssuance(request.getSecurity().getTenantId(), catalog.getConnectorProvider(),
+                catalog.getCatalogName(), catalog.getCatalogIncarnationId(), catalog.getCatalogRevision(),
+                write.getTargetTable(), hex.formatHex(allocation.getOutputHandle().getPayloadChecksum()
+                        .getDigest().toByteArray()), allocation.getBaseSnapshotId(), allocation.getWriteId(),
+                allocation.getGeneration(), file.getOpaqueLocation(),
+                hex.formatHex(file.getAllocationChecksum().getDigest().toByteArray()));
     }
+
+    /** Combines the Worker sample with locally assigned attempts held until exact release. */
+    public int placementLoad(WorkerInfo worker) {
+        return taskIdentityStore.placementLoad(worker.workerExecutionIdentity(), worker.inFlightTaskCount());
+    }
+
+    /** Finds only issued direct result streams whose Worker domain has an exclusive successor. */
+    public Set<UnavailableOutput> pendingOutputsOnSupersededWorkers(List<WorkerInfo> currentWorkers) {
+        return taskIdentityStore.pendingOutputsOnSupersededWorkers(currentWorkers);
+    }
+
+    public record UnavailableOutput(String queryId, String host, int port) {}
 
     /** Captures the actual target before transport admission, never a later WorkerId lookup. */
     public void bindDispatchTarget(SubmitTaskRequest request, org.pangrova.coordinator.worker.WorkerInfo worker) {

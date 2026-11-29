@@ -1,6 +1,7 @@
 package org.pangrova.streaming.cdc;
 
 import org.junit.jupiter.api.Test;
+import org.pangrova.common.exception.SourceUnavailableException;
 import org.pangrova.streaming.api.cdc.CdcEnvelope;
 import org.pangrova.streaming.api.cdc.CdcRecordConverter;
 import org.pangrova.streaming.api.cdc.CdcRow;
@@ -110,7 +111,7 @@ class CdcRangeIngestorTest {
     }
 
     @Test
-    void emptyIntervalAtTheCurrentLogEndCompletesWithoutIdleFailure() {
+    void truncatedSourceCannotCompleteTheAdmittedRange() {
         LogEndReader reader = new LogEndReader(10L);
         CdcRangeIngestor ingestor = new CdcRangeIngestor(
                 new CdcRangeIngestSpec("stream", "epoch",
@@ -120,11 +121,27 @@ class CdcRangeIngestorTest {
                     throw new AssertionError("Empty range must not write a batch");
                 }, () -> false);
 
-        CdcRangeIngestResult result = ingestor.ingest();
-
-        assertThat(result.consumedRecordCount()).isZero();
-        assertThat(result.commitFragments()).isEmpty();
+        assertThatThrownBy(ingestor::ingest)
+                .isInstanceOf(SourceUnavailableException.class)
+                .hasMessageContaining("source end 10")
+                .hasMessageContaining("admitted end 14");
         assertThat(reader.polls).isEqualTo(1);
+    }
+
+    @Test
+    void emptyPollWithAnUnchangedEndWaitsForRecordsAcrossCompactionGaps() {
+        var reader = new BatchReader(List.of(List.of(), List.of(record("orders", 0, 12)),
+                List.of(), List.of(record("orders", 0, 15))));
+        var ingestor = new CdcRangeIngestor(new CdcRangeIngestSpec("stream", "epoch",
+                List.of(new CdcTaskRange("orders", 0, 10, 14)),
+                10, Duration.ofMillis(1), Duration.ofSeconds(1)),
+                reader, CONVERTER, envelopes -> List.of(new byte[]{1}), () -> false);
+
+        var result = ingestor.ingest();
+
+        assertThat(result.consumedRecordCount()).isEqualTo(1);
+        assertThat(result.commitFragments()).containsExactly(new byte[]{1});
+        assertThat(reader.commits).isZero();
     }
 
     @Test

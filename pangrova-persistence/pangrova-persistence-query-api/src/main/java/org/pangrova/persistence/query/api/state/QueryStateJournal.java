@@ -57,7 +57,7 @@ public interface QueryStateJournal extends QueryStateJournalReader, AutoCloseabl
 
     /** Commits or replays an initial keyed admission under the exact execution grant. */
     QueryAcceptanceAdmission acceptFencedQuerySync(QueryStateEvent event, ExecutionAnchor anchor);
-    /** Reads one principal-scoped acceptance only for conflict or uncertain-outcome reconciliation. */
+    /** Reads one retained principal-scoped receipt for explicit replay or uncertain-outcome reconciliation. */
     Optional<QueryAcceptance> findAcceptance(String principal, String idempotencyKeyDigest);
     /** Bounded sweep of terminal acceptances whose retention has elapsed. */
     void purgeExpiredAcceptances();
@@ -72,6 +72,13 @@ public interface QueryStateJournal extends QueryStateJournalReader, AutoCloseabl
      * Commits one same-owner cohort before Worker HTTP admission. A rejected cohort must never be sent.
      */
     void appendTaskIssuancesSync(List<TaskStateEvent> events);
+
+    /** Physical allocation authority may only be written through pre-dispatch cohort admission. */
+    static void requireOrdinaryTaskEvent(TaskStateEvent event) {
+        if (event.issuance() != null && event.issuance().physicalWrite() != null) {
+            throw new IllegalArgumentException("Physical write allocation requires fenced task issuance");
+        }
+    }
 
     /** Validates the shared execution fence before any backend accepts a cohort. */
     static List<TaskStateEvent> requireTaskIssuanceCohort(List<TaskStateEvent> events) {

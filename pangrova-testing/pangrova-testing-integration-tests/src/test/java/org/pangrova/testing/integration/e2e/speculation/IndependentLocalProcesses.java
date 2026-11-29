@@ -9,7 +9,6 @@ import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec;
 import org.pangrova.common.client.query.QueryStatusResponse;
 import org.pangrova.common.client.enums.ResultProtocol;
-import org.pangrova.common.enums.ResultDisposition;
 import org.pangrova.config.enums.ShuffleMode;
 import org.pangrova.protocol.rest.worker.WorkerRegistrationRequest;
 import org.pangrova.protocol.rest.worker.WorkerControlResponse;
@@ -46,6 +45,7 @@ import java.util.concurrent.TimeUnit;
 
 /** Three production Main classes in three owned local JVMs; the test JVM never owns an engine. */
 final class IndependentLocalProcesses implements AutoCloseable {
+    private static final String COORDINATOR_HOST = "127.0.0.1";
     private static final Logger LOG = LoggerFactory.getLogger(IndependentLocalProcesses.class);
     private static final Duration STARTUP_TIMEOUT = Duration.ofSeconds(120);
     private final Path workspace;
@@ -73,8 +73,10 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private final HttpClient http = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(2)).build();
     private OwnedProcess coordinator;
+    private int coordinatorDatabaseRelayPort;
     private URI lineageCollector;
     private ProcessRemoteShuffle remoteShuffle;
+    private boolean pairedShuffleServices;
     private final int coordinatorPort;
     private boolean closed;
     private boolean preserveDiagnostics;
@@ -109,6 +111,12 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 org.pangrova.worker.function.NativeFunctionConfig.DEFAULT, false, ShuffleMode.REMOTE);
     }
 
+    static IndependentLocalProcesses pairedRemoteShuffle() throws Exception {
+        var processes = remoteShuffle();
+        processes.pairedShuffleServices = true;
+        return processes;
+    }
+
     private IndependentLocalProcesses(org.pangrova.worker.function.NativeFunctionConfig functions,
             boolean speculation, ShuffleMode shuffleMode) throws Exception {
         this(functions, speculation, shuffleMode, null, false);
@@ -126,15 +134,16 @@ final class IndependentLocalProcesses implements AutoCloseable {
 
     private IndependentLocalProcesses(org.pangrova.worker.function.NativeFunctionConfig functions,
             boolean speculation, ShuffleMode shuffleMode, String cdcKafkaBootstrap, boolean indexing) throws Exception {
-        this(functions, speculation, shuffleMode, cdcKafkaBootstrap, indexing, null);
+        this(functions, speculation, shuffleMode, cdcKafkaBootstrap, indexing, null, null);
     }
 
     private IndependentLocalProcesses(org.pangrova.worker.function.NativeFunctionConfig functions,
             boolean speculation, ShuffleMode shuffleMode, String cdcKafkaBootstrap, boolean indexing,
-            ProcessSecurityAuthority sharedSecurity) throws Exception {
+            ProcessSecurityAuthority sharedSecurity, TestTlsAuthority sharedTls) throws Exception {
         ownsSecurity = sharedSecurity == null;
         nodeName = ownsSecurity ? "local" : "peer";
         securityClosed = !ownsSecurity;
+        tlsClosed = !ownsSecurity;
         this.cdcKafkaBootstrap = cdcKafkaBootstrap;
         this.indexing = indexing;
         this.shuffleMode = shuffleMode;
@@ -170,15 +179,17 @@ final class IndependentLocalProcesses implements AutoCloseable {
                         SharedTestContainers.NETWORK, shuffleMode == ShuffleMode.REMOTE);
             }
             createdReports = new ProcessStatusReportRelay();
-            createdTls = new TestTlsAuthority(workspace);
-            createdClient = createdTls.issue(nodeName + "-client", "localhost", false);
+            if (ownsSecurity) createdTls = new TestTlsAuthority(workspace);
+            var certificateAuthority = ownsSecurity ? createdTls : sharedTls;
+            createdClient = certificateAuthority.issue(nodeName + "-client", "localhost", false);
             String coordinatorDns = shuffleMode == ShuffleMode.REMOTE
-                    ? ProcessRemoteShuffle.COORDINATOR_IDENTITY : null;
-            createdCoordinator = createdTls.issue(nodeName + "-coordinator", advertisedAddress, coordinatorDns, false);
+                    ? ProcessRemoteShuffle.COORDINATOR_IDENTITY : "localhost";
+            createdCoordinator = certificateAuthority.issueForMappedEndpoint(nodeName + "-coordinator",
+                    coordinatorDns, InetAddress.getByName(COORDINATOR_HOST));
             workerIdentities.put(workerId(1),
-                    createdTls.issue(workerId(1), advertisedAddress, false));
+                    certificateAuthority.issue(workerId(1), advertisedAddress, false));
             workerIdentities.put(workerId(2),
-                    createdTls.issue(workerId(2), advertisedAddress, false));
+                    certificateAuthority.issue(workerId(2), advertisedAddress, false));
             chosenPort = availablePort();
         } catch (Exception | Error failure) {
             for (AutoCloseable owner : new AutoCloseable[] {
@@ -197,7 +208,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
         warehouse = createdWarehouse;
         security = ownsSecurity ? createdSecurity : sharedSecurity;
         reports = createdReports;
-        tls = createdTls;
+        tls = ownsSecurity ? createdTls : sharedTls;
         clientIdentity = createdClient;
         coordinatorIdentity = createdCoordinator;
         coordinatorPort = chosenPort;
@@ -206,14 +217,16 @@ final class IndependentLocalProcesses implements AutoCloseable {
     void startCoordinatorAndFirstWorker() throws Exception {
         if (ownsSecurity) security.start();
         if (shuffleMode == ShuffleMode.REMOTE) {
-            remoteShuffle = ProcessRemoteShuffle.start(workspace, security, tls, availablePort());
+            remoteShuffle = ProcessRemoteShuffle.start(workspace, security, tls, availablePort(),
+                    pairedShuffleServices ? availablePort() : 0,
+                    javaExecutable, artifacts);
         }
         reports.connect(URI.create("http://127.0.0.1:" + coordinatorPort));
         startQueryControlPlane();
     }
 
     IndependentLocalProcesses startPeer() throws Exception {
-        var peer = new IndependentLocalProcesses(functions, false, ShuffleMode.NATIVE, null, false, security);
+        var peer = new IndependentLocalProcesses(functions, false, ShuffleMode.NATIVE, null, false, security, tls);
         try {
             peer.startCoordinatorAndFirstWorker();
             return peer;
@@ -243,6 +256,11 @@ final class IndependentLocalProcesses implements AutoCloseable {
     void configureDurableLineage(URI collector) {
         if (coordinator != null) throw new IllegalStateException("Configure lineage before starting Coordinator");
         lineageCollector = java.util.Objects.requireNonNull(collector, "collector");
+    }
+
+    void routeCoordinatorDatabaseThrough(int relayPort) {
+        if (coordinator != null) throw new IllegalStateException("Configure the database relay before starting");
+        coordinatorDatabaseRelayPort = relayPort;
     }
 
     private void startQueryControlPlane() throws Exception {
@@ -378,18 +396,28 @@ final class IndependentLocalProcesses implements AutoCloseable {
 
     void stopAndRestartFirstWorker(WhileFirstWorkerStopped whileStopped) throws Exception {
         OwnedProcess old = workers.get(workerId(1));
-        long oldPid = old.process().pid();
-        RegisteredWorker previous = acceptedWorkers.get(workerId(1));
         terminateGracefully(old, Duration.ofSeconds(60));
-        workers.remove(workerId(1));
-        acceptedWorkers.remove(workerId(1));
-        query("SELECT 42", ResultProtocol.GRPC_TLS); // second Worker serves a public query alone
+        replaceExitedWorker(workerId(1), () -> {
+            query("SELECT 42", ResultProtocol.GRPC_TLS); // second Worker serves a public query alone
+            whileStopped.run();
+        });
+    }
+
+    void replaceExitedWorker(String id) throws Exception {
+        replaceExitedWorker(id, () -> {});
+    }
+
+    private void replaceExitedWorker(String id, WhileFirstWorkerStopped whileStopped) throws Exception {
+        var old = Objects.requireNonNull(workers.get(id), "owned Worker process");
+        if (old.process().isAlive()) throw new IllegalStateException("Worker is still live: " + id);
+        var previous = Objects.requireNonNull(acceptedWorkers.remove(id), "previous Worker registration");
+        workers.remove(id);
         whileStopped.run();
-        startWorker(workerId(1));
-        if (workers.get(workerId(1)).process().pid() == oldPid) {
+        startWorker(id);
+        if (workers.get(id).process().pid() == old.process().pid()) {
             throw new IllegalStateException("Restart reused the old Worker process");
         }
-        RegisteredWorker replacement = acceptedWorkers.get(workerId(1));
+        RegisteredWorker replacement = acceptedWorkers.get(id);
         if (replacement.receivedNanos() <= previous.receivedNanos()
                 || replacement.coordinatorEpoch() < previous.coordinatorEpoch()) {
             throw new IllegalStateException("Restart did not publish a fresh, fenced registration");
@@ -437,6 +465,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
     int coordinatorPort() { return coordinatorPort; }
     String coordinatorLog() throws IOException { return Files.readString(coordinator.log()); }
     boolean remoteShuffleObjectsReleased() { return remoteShuffle.objectsReleased(); }
+
     HttpResponse<byte[]> replayReport(ProcessStatusReportRelay.Delivery actual) throws Exception {
         var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + coordinatorPort
                         + "/v1/task/status-report"))
@@ -679,18 +708,19 @@ final class IndependentLocalProcesses implements AutoCloseable {
     }
 
     private void awaitHealth(String role, OwnedProcess process, int port) {
+        var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/v1/health"))
+                .timeout(Duration.ofSeconds(2)).GET().build();
         Awaitility.await(role + " health")
                 .pollDelay(Duration.ZERO).pollInterval(Duration.ofMillis(200))
-                .atMost(STARTUP_TIMEOUT).until(() -> {
+                .atMost(STARTUP_TIMEOUT).untilAsserted(() -> {
                     requireAlive(process);
                     try {
-                        var request = HttpRequest.newBuilder(URI.create(
-                                "http://127.0.0.1:" + port + "/v1/health"))
-                                .timeout(Duration.ofSeconds(2)).GET().build();
-                        return http.send(request, HttpResponse.BodyHandlers.discarding())
-                                .statusCode() == 200;
-                    } catch (IOException ignored) {
-                        return false;
+                        int status = http.send(request, HttpResponse.BodyHandlers.discarding()).statusCode();
+                        if (status != 200) {
+                            throw new AssertionError("GET " + request.uri() + " returned HTTP " + status);
+                        }
+                    } catch (IOException failure) {
+                        throw new AssertionError("GET " + request.uri() + " failed with " + failure, failure);
                     }
                 });
     }
@@ -748,12 +778,13 @@ final class IndependentLocalProcesses implements AutoCloseable {
         return """
                 coordinator:
                   id: "%s"
-                  host: 127.0.0.1
+                  host: "%s"
                   port: %d
                   role: %s
                   admission:
                     state-directory: "%s"
                   internal-auth-secret: "%s"
+                  query-peer-key: "%s"
                   speculation:
                     enabled: %s
                   ha:
@@ -787,12 +818,22 @@ final class IndependentLocalProcesses implements AutoCloseable {
                   enabled: true
                 indexing:
                   enabled: %s
-                """.formatted(coordinatorId(), coordinatorPort, role, workspace.resolve("coordinator-admission"),
-                internalSecret, speculation, advertisedAddress.getHostAddress(),
+                """.formatted(coordinatorId(), COORDINATOR_HOST, coordinatorPort, role,
+                workspace.resolve("coordinator-admission"), internalSecret, security.queryPeerKey(),
+                speculation, COORDINATOR_HOST,
                 coordinatorIdentity.certificateChain(), coordinatorIdentity.privateKey(),
                 tls.root(), shuffleMode, remoteShuffle == null ? advertisedAddress.getHostAddress() : "localhost",
-                security.hostJdbcUrl(), security.hostLdapUrl(), indexing)
+                coordinatorJdbcUrl(), security.hostLdapUrl(), indexing)
                 + (remoteShuffle == null ? "" : "coordinator.shuffle.endpoints: " + remoteShuffle.endpoint() + "\n");
+    }
+
+    private String coordinatorJdbcUrl() {
+        String direct = security.hostJdbcUrl();
+        if (coordinatorDatabaseRelayPort == 0) return direct;
+        URI upstream = URI.create(direct.substring("jdbc:".length()));
+        String parameters = upstream.getRawQuery() == null ? "" : upstream.getRawQuery() + "&";
+        return "jdbc:postgresql://127.0.0.1:" + coordinatorDatabaseRelayPort + upstream.getRawPath()
+                + "?" + parameters + "sslmode=disable&gssEncMode=disable";
     }
 
     private String workerYaml(String id, Path spill, Path shuffleSpill) throws IOException {

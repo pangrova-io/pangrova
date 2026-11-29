@@ -23,7 +23,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.resilience.CircuitBreakerPolicy;
-import org.pangrova.common.util.DigestUtils;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordinator.CanonicalTaskRequestTestFixture;
 import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.coordinator.query.execution.QueryDispatcher;
@@ -100,6 +100,7 @@ import org.pangrova.persistence.coordination.memory.membership.InMemoryWorkerReg
 
 import javax.sql.DataSource;
 import java.io.ByteArrayOutputStream;
+import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -223,6 +224,10 @@ class TaskStatusReceiverDurableProducerIntegrationTest {
         assertThat(producer.stateMachine().getState()).isEqualTo(StageState.FINISHED);
         assertThat(queries.getQueryState(KEY.executionId())).isEmpty();
         assertThat(stages.preparePartition(claim(0, 1), value -> value.lease())).isEmpty();
+        assertStoredReport(original);
+    }
+
+    private void assertStoredReport(byte[] original) throws SQLException {
         try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement(
                 "SELECT report_bytes,report_sha256 FROM artifact_build_pages WHERE tenant_id=? AND job_id=? AND page_id=?")) {
             statement.setString(1, KEY.tenantId());
@@ -231,7 +236,7 @@ class TaskStatusReceiverDurableProducerIntegrationTest {
             try (var rows = statement.executeQuery()) {
                 assertThat(rows.next()).isTrue();
                 assertThat(rows.getBytes(1)).isEqualTo(original);
-                assertThat(rows.getString(2)).isEqualTo(DigestUtils.sha256Hex(original));
+                assertThat(rows.getString(2)).isEqualTo(Sha256Digests.sha256Hex(original));
             }
         }
     }
@@ -287,7 +292,7 @@ class TaskStatusReceiverDurableProducerIntegrationTest {
         assertThatThrownBy(() -> prepareRootWindow(key, owner, 0, window + 1))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("partition window");
         assertThatThrownBy(() -> prepareRootWindow(key, owner, partitions - 1, 2))
-                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("relational stage cohort");
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("physical stage cohort");
         try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement(
                 "DELETE FROM artifact_build_pages WHERE tenant_id=? AND job_id=? AND stage_id=1 AND partition_id=6")) {
             statement.setString(1, key.tenantId());
@@ -686,7 +691,8 @@ class TaskStatusReceiverDurableProducerIntegrationTest {
         var replacement = executions.takeOwnership(KEY.tenantId(), KEY.jobId(), "replacement-coordinator", 9);
         var runtime = runtime(replacement);
         var restored = restoreProducer(runtime);
-        assertThat(restored.toByteArray()).isEqualTo(original);
+        assertThat(restored).isEqualTo(TaskReport.parseFrom(original));
+        assertStoredReport(original);
         assertThat(restored.getAttempt()).isEqualTo(request.taskRequest().getAttempt());
         assertThat(restored.getAttempt().getExecutionOwner().getOwnerId()).isEqualTo(anchor.ownerId());
         assertThat(runtime.control().authority().executionAnchor().ownerId()).isEqualTo(replacement.ownerId());
@@ -720,7 +726,7 @@ class TaskStatusReceiverDurableProducerIntegrationTest {
                 GenerationExchangeEvidenceCodec.sha256(registration), registration.shuffleId(),
                 registration.planEpoch(), owner, registration.producerCount(), registration.producerSetSha256(),
                 List.of(new GenerationExchangeFinalization.Partition(0, 0, 0, -1, "d".repeat(64))),
-                0, 0, DigestUtils.sha256Hex(provider));
+                0, 0, Sha256Digests.sha256Hex(provider));
 
         installStatementCounters();
         String reportScan = "SELECT partition_id,state,report_bytes,report_sha256,%FROM artifact_build_pages%";

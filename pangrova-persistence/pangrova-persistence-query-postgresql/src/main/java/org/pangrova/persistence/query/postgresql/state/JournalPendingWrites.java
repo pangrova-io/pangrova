@@ -15,8 +15,8 @@ import java.util.Set;
 import java.util.HashSet;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
-import org.pangrova.common.concurrent.GuardedBy;
-import org.pangrova.common.concurrent.ThreadSafe;
+import org.pangrova.common.concurrency.GuardedBy;
+import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.query.api.journal.JournalEventContext;
 import org.pangrova.query.api.journal.QueryAcceptanceAdmission;
 import org.pangrova.persistence.query.api.exception.JournalWriteException;
@@ -302,6 +302,7 @@ final class JournalPendingWrites {
             this.owner = Objects.requireNonNull(owner, "owner");
             query = null;
             task = Objects.requireNonNull(event);
+            org.pangrova.persistence.query.api.state.QueryStateJournal.requireOrdinaryTaskEvent(event);
             admissionGrant = null;
             key = new JournalEventKey(false, event.context().eventId());
         }

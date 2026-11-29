@@ -180,7 +180,7 @@ public final class InMemoryWriteCommitJournal implements WriteCommitJournal {
         receipts.putIfAbsent(entry.queryId(), new WriteCommitReceipt(entry.queryId(), entry.tenantId(),
                 entry.catalogName(), entry.tableName(), entry.writeMode(), entry.baseSnapshotId(),
                 entry.commitFingerprint(), entry.state(), entry.timestampMs(), entry.copyFile() != null,
-                entry.cdcSource() != null, entry.publication()));
+                entry.cdcSource() != null, entry.cdcSource(), entry.publication()));
     }
 
     @Override
@@ -190,18 +190,22 @@ public final class InMemoryWriteCommitJournal implements WriteCommitJournal {
 
     @Override
     public Optional<CdcWriteCheckpoint> findCdcCheckpoint(String tenantId, String streamId, String sourceEpoch) {
-        return entries.values().stream()
-                .filter(entry -> entry.cdcSource() != null && entry.tenantId().equals(tenantId)
-                        && entry.cdcSource().streamId().equals(streamId)
+        var pending = entries.values().stream()
+                .filter(entry -> entry.state() == WriteCommitState.PENDING && entry.cdcSource() != null
+                        && entry.tenantId().equals(tenantId) && entry.cdcSource().streamId().equals(streamId)
                         && entry.cdcSource().sourceEpoch().equals(sourceEpoch))
-                .filter(entry -> entry.state() == WriteCommitState.PENDING
-                        || entry.state() == WriteCommitState.COMMITTED)
-                .max(java.util.Comparator.<WriteCommitEntry, Boolean>comparing(
-                        entry -> entry.state() == WriteCommitState.PENDING)
-                        .thenComparingLong(WriteCommitEntry::timestampMs)
+                .max(java.util.Comparator.comparingLong(WriteCommitEntry::timestampMs)
                         .thenComparing(WriteCommitEntry::queryId))
                 .map(entry -> new CdcWriteCheckpoint(
                         entry.queryId(), entry.commitFingerprint(), entry.state(), entry.cdcSource()));
+        return pending.or(() -> receipts.values().stream()
+                .filter(receipt -> receipt.state() == WriteCommitState.COMMITTED && receipt.cdcSource() != null
+                        && receipt.tenantId().equals(tenantId) && receipt.cdcSource().streamId().equals(streamId)
+                        && receipt.cdcSource().sourceEpoch().equals(sourceEpoch))
+                .max(java.util.Comparator.comparingLong(WriteCommitReceipt::finalizedAtMs)
+                        .thenComparing(WriteCommitReceipt::queryId))
+                .map(receipt -> new CdcWriteCheckpoint(
+                        receipt.queryId(), receipt.commitFingerprint(), receipt.state(), receipt.cdcSource())));
     }
 
     @Override

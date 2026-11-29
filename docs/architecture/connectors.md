@@ -123,6 +123,10 @@ that directory. A plugin JAR declares its factory in
 `META-INF/services/org.pangrova.connector.api.plugin.ConnectorFactory`.
 Deploy only administrator-trusted JARs. External installations currently use the
 NARROW shared-package policy and must ship their SDK dependencies.
+Recompile external plugins against the same Pangrova release and deploy them with
+the Coordinator and Worker. The shared Common concurrency annotations now live
+under `org.pangrova.common.concurrency`; private Common classes such as
+`org.pangrova.common.validation.Preconditions` remain plugin-local.
 
 At startup, each role builds its own `ConnectorPluginInventory`. The inventory
 sorts the installation directories and JARs, allocates one classloader per
@@ -342,7 +346,7 @@ not declared. Configuration and the full capability matrix are in
 | Extension Point | Location | Responsibility | Extension Method |
 |--------|------|------|----------|
 | Storage Adapter (Java) | pangrova-connector-{format}/ | Maps storage-specific metadata to PangrovaReadExtension | Implement the StorageAdapter interface |
-| File Format Reader (C++) | pangrova-worker-native/src/engine/ | Reads specific file formats (Parquet/ORC/Avro) | Implement the DataSourceFactory interface |
+| File Format Reader (C++) | pangrova-worker-native/src/engine/ | Reads Parquet and Lance data files and Iceberg Avro manifests | Implement the format-specific Native reader |
 | Delete Handler (C++) | pangrova-worker-native/src/engine/delete/ | Handles different types of delete files | Implement the DeleteHandler interface |
 | TableMaintenance (Java) | pangrova-connector-{format}/ | Async compaction, orphan cleanup, snapshot expiration | Implement TableMaintenance interface, see [streaming.md §2.9](./streaming.md) (authoritative) |
 | Properties Handler | properties map in protocol | Passes format-specific metadata | Convention-based key prefix |

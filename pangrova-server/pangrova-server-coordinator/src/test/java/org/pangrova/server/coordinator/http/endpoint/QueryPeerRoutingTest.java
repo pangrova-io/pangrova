@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.http.endpoint;
 
+import org.pangrova.server.coordinator.http.enums.QueryPeerOperation;
 import com.sun.net.httpserver.HttpServer;
 import jakarta.ws.rs.container.AsyncResponse;
 import jakarta.ws.rs.core.Response;
@@ -45,7 +46,7 @@ class QueryPeerRoutingTest {
             var reply = new CompletableFuture<Response>();
             var observation = new QueryPeerRouting.Observation(0, 0, QueryWaitTarget.NEXT_VERSION, null);
             assertThat(routing.forward(ticket, queryId, principal, ingress,
-                    QueryPeerRouting.Operation.STATE, observation, capture(reply))).isTrue();
+                    QueryPeerOperation.STATE, observation, capture(reply))).isTrue();
             assertThat(reply.get(5, TimeUnit.SECONDS).getStatus()).isEqualTo(503);
             assertThat(observed.get(5, TimeUnit.SECONDS)).satisfies(command -> {
                 assertThat(command.queryId()).isEqualTo(queryId);

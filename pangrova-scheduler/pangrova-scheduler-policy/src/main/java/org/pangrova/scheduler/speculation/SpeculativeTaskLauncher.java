@@ -10,7 +10,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
-import org.pangrova.common.concurrent.ThreadSafe;
+import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.scheduler.api.enums.HealthState;
 import org.pangrova.scheduler.api.placement.PlacementWorker;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
@@ -371,7 +371,8 @@ public class SpeculativeTaskLauncher {
 
     private SubmitTaskRequest bindReplacement(SubmitTaskRequest original, String replacementId,
             PlacementWorker target) {
-        var targeted = taskDispatcher.bindWorkerIdentity(cloneWithNewTaskId(original, replacementId), target);
+        var targeted = taskDispatcher.bindWorkerIdentity(cloneWithNewTaskId(
+                taskDispatcher.allocationTemplateForReplacement(original.taskRequest()), replacementId), target);
         return taskDispatcher.bindSourceInput(taskDispatcher.bindControlIdentity(targeted));
     }
 
@@ -379,8 +380,8 @@ public class SpeculativeTaskLauncher {
      * Creates a copy of the original task request with a new task ID.
      * All other fields (plan, splits, session properties, etc.) are preserved.
      */
-    private static SubmitTaskRequest cloneWithNewTaskId(SubmitTaskRequest original, String newTaskId) {
-        var canonical = original.taskRequest();
+    private static SubmitTaskRequest cloneWithNewTaskId(
+            org.pangrova.protocol.v2.TaskRequest canonical, String newTaskId) {
         var next = org.pangrova.protocol.rest.task.TaskAttemptDescriptor
                 .from(canonical.getAttempt()).nextAttempt();
         return SubmitTaskRequest.from(canonical.toBuilder().clearCopySourceStagingCommandSha256()

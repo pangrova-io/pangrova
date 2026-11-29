@@ -4,13 +4,16 @@ import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.protocol.v2.ExecutionDrainState;
+import org.pangrova.protocol.v2.SourceSnapshotReport;
 import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.protocol.v2.TaskState;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.E2ETest;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
 import java.util.Arrays;
@@ -27,6 +30,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 @E2ETest
 @ResourceLock("pangrova-shuffle-acceptance-aws-properties")
 class RemoteShuffleSqlCoalescingE2ETest extends ContainerTestBase {
+    private static final Logger LOG = LoggerFactory.getLogger(RemoteShuffleSqlCoalescingE2ETest.class);
+
     @Test
     void groupedSqlCoalescesFourCommittedPartitionsAndDrainsTheQuery() throws Exception {
         try (var processes = IndependentLocalProcesses.remoteShuffle()) {
@@ -53,12 +58,92 @@ class RemoteShuffleSqlCoalescingE2ETest extends ContainerTestBase {
         }
     }
 
-    @ParameterizedTest
-    @ValueSource(strings = {"BIGINT", "INTEGER"})
-    void selectiveBuildUsesHashExchangeWithRemoteShuffle(String keyType) throws Exception {
+    @Test
+    void threeInputJoinRetainsOuterRowsAndDuplicatesAcrossRemoteStages() throws Exception {
         try (var processes = IndependentLocalProcesses.remoteShuffle()) {
             try {
-                verifySelectiveBuild(processes, keyType);
+                verifyThreeInputs(processes);
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException(
+                        "Three-input shuffle diagnostics at " + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
+    private static void verifyThreeInputs(IndependentLocalProcesses processes) throws Exception {
+        processes.startCoordinatorAndFirstWorker();
+        processes.createSourceCatalog();
+        String left = "spec_catalog.default.remote_three_left";
+        String right = "spec_catalog.default.remote_three_right";
+        String dimension = "spec_catalog.default.remote_three_dimension";
+        seedJoinInput(processes, left, 100, 2);
+        seedJoinInput(processes, right, 200, 3);
+        seedJoinInput(processes, dimension, 300, 2);
+        processes.startSecondWorker();
+
+        var result = processes.query("""
+                SELECT COALESCE(l.payload, 0) AS lp, COALESCE(r.payload, 0) AS rp, COALESCE(d.payload, 0) AS dp
+                FROM %s l FULL OUTER JOIN %s r ON l.id = r.id
+                LEFT JOIN %s d ON COALESCE(l.id, r.id) = d.id
+                ORDER BY lp, rp, dp
+                """.formatted(left, right, dimension), ResultProtocol.GRPC_TLS);
+        assertThat(resultRows(result.output(), 3)).containsExactly(
+                List.of("0", "203", "0"), List.of("0", "204", "0"),
+                List.of("101", "201", "301"), List.of("101", "201", "302"),
+                List.of("101", "202", "301"), List.of("101", "202", "302"),
+                List.of("102", "201", "301"), List.of("102", "201", "302"),
+                List.of("102", "202", "301"), List.of("102", "202", "302"),
+                List.of("103", "0", "303"), List.of("104", "0", "0"));
+
+        Awaitility.await("three-input Shuffle and all Native attempts released").atMost(Duration.ofSeconds(30))
+                .untilAsserted(() -> {
+                    assertThat(processes.status(result.queryId()).drained()).isTrue();
+                    assertThat(processes.remoteShuffleObjectsReleased()).isTrue();
+                    assertThat(processes.activeTenantReservations()).isZero();
+                    assertThat(releasedWorkers(processes, result.queryId()))
+                            .contains("local-worker-1", "local-worker-2");
+                    var reports = successfulReleasedReports(processes, result.queryId());
+                    var sources = reports.stream()
+                            .flatMap(report -> report.getCoverage().getSourceSnapshotsList().stream())
+                            .toList();
+                    assertThat(sources).extracting(SourceSnapshotReport::getSourceId)
+                            .contains(left, right, dimension);
+                    assertThat(sources).allSatisfy(source -> {
+                        assertThat(source.getSnapshotId()).isNotBlank();
+                        assertThat(source.getCompletedWorkUnits()).isEqualTo(source.getExpectedWorkUnits());
+                    });
+                    assertThat(reports.stream()
+                            .filter(report -> report.getNativeTaskStats().getShufflePayloadBytes() > 0)
+                            .map(report -> report.getAttempt().getStageId()).distinct().count()).isGreaterThan(1);
+                });
+        assertThat(processes.reports().forwardingFailures()).isEmpty();
+    }
+
+    private static List<TaskReport> successfulReleasedReports(IndependentLocalProcesses processes, String queryId)
+            throws com.google.protobuf.InvalidProtocolBufferException {
+        var reports = new java.util.ArrayList<TaskReport>();
+        for (var delivery : processes.reports().deliveries()) {
+            var report = delivery.report();
+            var response = delivery.response().get();
+            if (!queryId.equals(report.queryId()) || report.canonicalTaskReport() == null
+                    || response == null || response.statusCode() != 200) continue;
+            var canonical = TaskReport.parseFrom(report.canonicalTaskReport());
+            if (canonical.getState() == TaskState.TASK_STATE_FINISHED
+                    && canonical.getExecutionDrainState() == ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED) {
+                reports.add(canonical);
+            }
+        }
+        return reports;
+    }
+
+    @ParameterizedTest
+    @CsvSource({"iceberg,BIGINT", "iceberg,INTEGER",
+            "paimon,BIGINT", "paimon,INTEGER", "paimon,SMALLINT", "paimon,TINYINT"})
+    void selectiveBuildUsesHashExchangeWithRemoteShuffle(String connector, String keyType) throws Exception {
+        try (var processes = IndependentLocalProcesses.remoteShuffle()) {
+            try {
+                verifySelectiveBuild(processes, connector, keyType);
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException(
                         "Local process diagnostics retained at " + processes.retainDiagnostics()));
@@ -67,21 +152,46 @@ class RemoteShuffleSqlCoalescingE2ETest extends ContainerTestBase {
         }
     }
 
-    private static void verifySelectiveBuild(IndependentLocalProcesses processes, String keyType) throws Exception {
+    private static void verifySelectiveBuild(IndependentLocalProcesses processes, String connector, String keyType)
+            throws Exception {
+        String catalog = "iceberg".equals(connector) ? "spec_catalog" : "filter_paimon";
+        processes.allowCatalog(catalog);
         processes.startCoordinatorAndFirstWorker();
-        processes.createSourceCatalog();
-        String probe = "spec_catalog.default.remote_selective_probe";
-        String build = "spec_catalog.default.remote_selective_build";
         var protocol = ResultProtocol.GRPC_TLS;
+        processes.createSourceCatalog();
+        if ("paimon".equals(connector)) {
+            String warehouse = processes.warehouse().resolve(connector).toString().replace("'", "''");
+            processes.command("CREATE CATALOG " + catalog + " USING " + connector
+                    + " WITH ('warehouse'='" + warehouse + "')", protocol);
+            processes.command("CREATE SCHEMA IF NOT EXISTS " + catalog + ".default", protocol);
+        }
+        String probe = catalog + ".default.remote_selective_probe";
+        String build = "spec_catalog.default.remote_selective_build";
         processes.command("CREATE TABLE " + probe + " (id " + keyType + ", payload BIGINT) PARTITIONED BY (id)", protocol);
         processes.command("CREATE TABLE " + build + " (id " + keyType + ")", protocol);
         var rows = IntStream.range(-20, 20).mapToObj(id -> "(" + id + "," + (100 + id) + ")")
                 .collect(Collectors.joining(","));
         processes.command("INSERT INTO " + probe + " VALUES " + rows, protocol);
-        processes.command("INSERT INTO " + build + " VALUES (-19),(-19),(15),(NULL)", protocol);
+        if ("paimon".equals(connector)) {
+            // Paimon exposes snapshot record count and keeps physical size and unit count unknown at bind time.
+            processes.command("INSERT INTO " + probe + " SELECT CAST(-20 AS " + keyType
+                    + "), n FROM GENERATE_SERIES(1000, 1000999) AS filler(n)", protocol);
+        }
+        if ("paimon".equals(connector)) {
+            // The remote hash path needs more than one independently scannable unit.
+            for (String key : List.of("-19", "-19", "15", "NULL")) {
+                processes.command("INSERT INTO " + build + " VALUES (" + key + ")", protocol);
+            }
+        } else {
+            processes.command("INSERT INTO " + build + " VALUES (-19),(-19),(15),(NULL)", protocol);
+        }
         processes.startSecondWorker();
 
-        var result = processes.query("SELECT p.id, p.payload FROM " + probe + " p JOIN " + build
+        // Iceberg stores narrow declared integers as INTEGER. Bind the produced
+        // key to the real Paimon width before using its summary as a scan filter.
+        String buildInput = "paimon".equals(connector)
+                ? "(SELECT CAST(id AS " + keyType + ") AS id FROM " + build + ")" : build;
+        var result = processes.query("SELECT p.id, p.payload FROM " + probe + " p JOIN " + buildInput
                 + " b ON p.id = b.id ORDER BY p.id", protocol);
         assertThat(resultRows(result.output())).containsExactly(List.of("-19", "81"), List.of("-19", "81"),
                 List.of("15", "115"));
@@ -100,6 +210,9 @@ class RemoteShuffleSqlCoalescingE2ETest extends ContainerTestBase {
                 .distinct().toList();
         assertThat(ranges).hasSize(2).allMatch(range -> range.getMinimum() == range.getMaximum());
         assertThat(ranges).extracting(range -> range.getMinimum()).containsExactlyInAnyOrder(-19L, 15L);
+        LOG.info(
+                "event=selective_remote_shuffle connector={} keyType={} rows={} exactRanges={}",
+                connector, keyType, resultRows(result.output()).size(), ranges);
         assertThat(processes.reports().forwardingFailures()).isEmpty();
     }
 
@@ -145,8 +258,12 @@ class RemoteShuffleSqlCoalescingE2ETest extends ContainerTestBase {
     }
 
     private static List<List<String>> resultRows(String output) {
+        return resultRows(output, 2);
+    }
+
+    private static List<List<String>> resultRows(String output, int columns) {
         return output.lines().filter(line -> line.startsWith("|")).skip(1)
-                .map(line -> Arrays.stream(line.split("\\|", -1)).skip(1).limit(2).map(String::trim).toList())
+                .map(line -> Arrays.stream(line.split("\\|", -1)).skip(1).limit(columns).map(String::trim).toList())
                 .toList();
     }
 

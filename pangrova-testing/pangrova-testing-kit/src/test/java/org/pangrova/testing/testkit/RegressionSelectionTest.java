@@ -147,15 +147,28 @@ class RegressionSelectionTest {
     @Test
     void productionCiBuildsAnActualImageBeforeUnfilteredRegression() throws Exception {
         var workflow = Files.readString(ROOT.resolve(".github/workflows/ci.yml"));
+        var imageStart = workflow.indexOf("  production-image:");
         var start = workflow.indexOf("  production-regression:");
         var end = workflow.indexOf("  tpch-performance:", start);
-        assertThat(start).isGreaterThanOrEqualTo(0);
+        assertThat(imageStart).isGreaterThanOrEqualTo(0);
+        assertThat(start).isGreaterThan(imageStart);
         assertThat(end).isGreaterThan(start);
+        var image = normalizeCommands(workflow.substring(imageStart, start));
         var production = normalizeCommands(workflow.substring(start, end));
-        assertThat(production).contains("needs: [change-scope, iceberg-sdk, native-build, native-sanitizers]")
-                .contains("needs.iceberg-sdk.result == 'success'")
-                .contains("IMAGE=\"$PANGROVA_E2E_IMAGE\" SOURCE_COMMIT=\"$GITHUB_SHA\" docker buildx bake")
-                .contains("image_id=$(docker image inspect --format '{{.Id}}' \"$PANGROVA_E2E_IMAGE\")")
+        assertThat(image).contains("needs: [change-scope, iceberg-sdk]",
+                "IMAGE=\"$PANGROVA_E2E_IMAGE\" SOURCE_COMMIT=\"$GITHUB_SHA\" docker buildx bake",
+                "image_id=$(docker image inspect --format '{{.Id}}' \"$PANGROVA_E2E_IMAGE\")",
+                "docker image save \"$PANGROVA_E2E_IMAGE\"",
+                "image-id=$image_id", "artifact=production-image-$GITHUB_RUN_ATTEMPT",
+                "name: ${{ steps.build.outputs.artifact }}");
+        assertThat(production).contains("needs: [change-scope, iceberg-sdk, linux-native, production-image]",
+                        "needs.iceberg-sdk.result == 'success'", "needs.linux-native.result == 'success'",
+                        "needs.production-image.result == 'success'",
+                        "name: ${{ needs.production-image.outputs.artifact }}", "digest-mismatch: error",
+                        "EXPECTED_IMAGE_ID: ${{ needs.production-image.outputs.image-id }}",
+                        "docker image load --input",
+                        "image_id=$(docker image inspect --format '{{.Id}}' \"$PANGROVA_E2E_IMAGE\")",
+                        "\"$image_id\" != \"$EXPECTED_IMAGE_ID\" || \"$revision\" != \"$GITHUB_SHA\"")
                 .contains("\"PANGROVA_E2E_IMAGE_ID=$image_id\" >> \"$GITHUB_ENV\"")
                 .contains("stage-production-regression-native.sh \"$PANGROVA_E2E_IMAGE_ID\"")
                 .contains("-Pnative-runtime,full-regression verify")
@@ -163,18 +176,20 @@ class RegressionSelectionTest {
                 .doesNotContain("-Dtest=ActivationSmokeE2ETest test")
                 .doesNotContain("diff-coverage-check.sh")
                 .doesNotContain("pangrova/pangrova:latest");
-        int bakeStart = production.indexOf("docker buildx bake --load");
-        int inspectStart = production.indexOf("image_id=$(docker image inspect", bakeStart);
+        int bakeStart = image.indexOf("docker buildx bake --load");
+        int inspectStart = image.indexOf("image_id=$(docker image inspect", bakeStart);
         assertThat(bakeStart).isGreaterThanOrEqualTo(0);
         assertThat(inspectStart).isGreaterThan(bakeStart);
-        assertThat(production.substring(bakeStart, inspectStart).trim())
+        assertThat(image.substring(bakeStart, inspectStart).trim())
                 .startsWith("docker buildx bake --load -f deploy/docker/docker-bake.hcl ")
                 .contains("--allow \"fs.read=$RUNNER_TEMP/pangrova-iceberg-sdk\"",
                         "--set \"pangrova.contexts.iceberg-sdk=$RUNNER_TEMP/pangrova-iceberg-sdk\"")
                 .endsWith(" pangrova");
-        assertThat(bakeStart).isLessThan(production.indexOf("full-regression verify"));
-        assertThat(production.indexOf("docker image inspect")).isLessThan(production.indexOf("stage-production-regression-native"));
-        assertThat(production.indexOf("stage-production-regression-native")).isLessThan(production.indexOf("full-regression verify"));
+        assertThat(production.indexOf("docker image load")).isLessThan(production.indexOf("docker image inspect"));
+        assertThat(production.indexOf("docker image inspect"))
+                .isLessThan(production.indexOf("stage-production-regression-native"));
+        assertThat(production.indexOf("stage-production-regression-native"))
+                .isLessThan(production.indexOf("full-regression verify"));
         for (var property : List.of("-Dpangrova.e2e.image=\"$PANGROVA_E2E_IMAGE\"",
                 "-Dpangrova.e2e.image-id=\"$PANGROVA_E2E_IMAGE_ID\"")) {
             assertThat(production.split(java.util.regex.Pattern.quote(property), -1).length - 1).isEqualTo(2);

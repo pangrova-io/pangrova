@@ -37,6 +37,12 @@ import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
 import org.pangrova.common.enums.MemoryPressure;
 import org.pangrova.common.resilience.CircuitBreakerPolicy;
+import org.pangrova.protocol.v2.PhysicalFileAllocation;
+import org.pangrova.protocol.v2.PhysicalFileWriteBinding;
+import org.pangrova.protocol.v2.TaskRequest;
+import org.pangrova.protocol.v2.WriteOutputBinding;
+import org.pangrova.protocol.write.NativeWriteBinder;
+import org.pangrova.protocol.write.PhysicalFileWriteBindingFactory;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.Test;
@@ -107,6 +113,73 @@ class SpeculativeExecutionWiringTest {
         assertThat(tracker.hasFailedTask(QID)).isFalse();
         assertThat(rec.last).isEqualTo("ts");
     }
+    @Test void speculativePhysicalWriteUsesTheQueryAllocationAndNewWorkerIdentity() {
+        var session = org.pangrova.coordinator.query.statement.StatementTestSessions.connector("catalog", "default");
+        var template = WriteOutputBinding.newBuilder().setPhysical(PhysicalFileWriteBinding.newBuilder()
+                .setAllocationPrefix("s3://warehouse/objects/bucket-0").setBaseSnapshotId(7)
+                .addFiles(PhysicalFileWriteBindingFactory.sealed(PhysicalFileAllocation.newBuilder()
+                        .setFileName("data.lance")
+                        .setOpaqueLocation("s3://warehouse/objects/bucket-0/data.lance")))).build();
+        var catalog = org.pangrova.protocol.v2.CatalogExecutionBinding.newBuilder().setCatalogName("catalog")
+                .setConnectorProvider("paimon").setCatalogIncarnationId("catalog-generation").setCatalogRevision(2);
+        template = template.toBuilder().setPhysical(template.getPhysical().toBuilder().setCatalog(catalog)
+                .setWriteId("write").setGeneration("generation").setOutputHandle(
+                        org.pangrova.protocol.v2.SerializedConnectorOutputHandle.newBuilder().setPayloadChecksum(
+                                org.pangrova.protocol.checksum.ProtocolChecksums.sha256(new byte[] {42})))).build();
+        var writes = new NativeWriteCommitTracker();
+        writes.registerWriteContext(QID, "catalog", new org.pangrova.connector.api.metadata.ConnectorOutputTableHandle() {},
+                session, template.toByteArray(), org.pangrova.coordinator.testinfra.CoordinatorWriteReceiptFixtures.receipt(),
+                new org.pangrova.coordinator.query.task.write.WriteAllocationIntent("INSERT", java.util.Map.of()), null, null);
+        var transport = new Rec() {
+            @Override public SubmitTaskRequest bindControlIdentity(SubmitTaskRequest request) {
+                return org.pangrova.execution.binding.TaskControlBinding.bind(request, null, null);
+            }
+        };
+        var adapter = new CoordinatorSpeculativeAttemptDispatcher(transport, writes);
+        launcher.setDispatchDependencies(adapter, new CoordinatorSpeculativeWorkerInventory(wm),
+                new CoordinatorSpeculativeTaskRegistry(tracker));
+        var request = org.pangrova.coordinator.CanonicalTaskRequestTestFixture.builder("physical", QID, 1, 0,
+                org.pangrova.protocol.v2.TaskKind.TASK_KIND_WRITE, new byte[] {1});
+        request.getSecurityBuilder().setPrincipal(session.getUser()).setTenantId(session.getProperties().get("tenant_id"));
+        request.getExecutionOptionsBuilder().getWriteBuilder().setTargetTable("default.target")
+                .setOutputBinding(template);
+        request.getResourceGrantBuilder().setGrantId("physical:grant").setCpuSlots(1).setNativeMemoryBytes(1_048_576);
+        var issued = transport.bindControlIdentity(transport.bindWorkerIdentity(
+                SubmitTaskRequest.from(request.build()), w(WA, "ha")));
+        tracker.prepareTaskDispatch(issued, w(WA, "ha"));
+        tracker.enterTaskDispatch(issued);
+        String copyId = launcher.launchSpeculative("physical", WA, QID);
+        assertThat(copyId).isNotNull();
+        var copy = tracker.getTaskRequest(copyId).taskRequest();
+        assertThat(copy.getAttempt().getWorkerExecutionIdentity()).isEqualTo(w(WB, "hb").workerExecutionIdentity().toProto());
+        assertThat(copy.getAttempt().getExecutionOwner()).isEqualTo(issued.taskRequest().getAttempt().getExecutionOwner());
+        assertThat(copy.getExecutionOptions().getWrite().getOutputBinding().getPhysical())
+                .isEqualTo(NativeWriteBinder.bindPhysical(template.getPhysical(), copy.getAttempt()));
+        var original = issued.taskRequest();
+        var firstAllocation = tracker.issuanceFact(issued, w(WA, "ha")).issuance().physicalWrite();
+        var replacementAllocation = tracker.issuanceFact(tracker.getTaskRequest(copyId), w(WB, "hb")).issuance()
+                .physicalWrite();
+        assertThat(firstAllocation.objectLocation()).isEqualTo(original.getExecutionOptions().getWrite()
+                .getOutputBinding().getPhysical().getFiles(0).getOpaqueLocation());
+        assertThat(replacementAllocation.objectLocation()).isEqualTo(copy.getExecutionOptions().getWrite()
+                .getOutputBinding().getPhysical().getFiles(0).getOpaqueLocation());
+        assertThat(replacementAllocation.allocationSha256()).isNotEqualTo(firstAllocation.allocationSha256());
+        assertThat(replacementAllocation.outputHandleSha256()).isEqualTo(firstAllocation.outputHandleSha256());
+        assertThat(copy.getExecutionOptions().getWrite().getOutputBinding().getPhysical().getFiles(0).getOpaqueLocation())
+                .isNotEqualTo(original.getExecutionOptions().getWrite().getOutputBinding().getPhysical()
+                        .getFiles(0).getOpaqueLocation());
+        var changedSnapshot = original.toBuilder();
+        changedSnapshot.getExecutionOptionsBuilder().getWriteBuilder().getOutputBindingBuilder()
+                .getPhysicalBuilder().setBaseSnapshotId(11);
+        var otherTenant = original.toBuilder();
+        otherTenant.getSecurityBuilder().setTenantId("another-tenant");
+        var otherOwner = original.toBuilder();
+        otherOwner.getAttemptBuilder().getExecutionOwnerBuilder().setOwnerIncarnation("another-incarnation");
+        for (TaskRequest invalid : List.of(changedSnapshot.build(), otherTenant.build(), otherOwner.build())) {
+            assertThatThrownBy(() -> adapter.allocationTemplateForReplacement(invalid)).isInstanceOf(IllegalStateException.class);
+        }
+    }
+
     @Test void disabled_noDetection() {
         var d = new SpeculativeStageHandler(SpeculationConfig.DISABLED,
                 new StragglerDetector(), launcher, new CoordinatorSpeculativeTaskRegistry(tracker));

@@ -1,11 +1,12 @@
 package org.pangrova.server.coordinator.http.request;
 
+import org.pangrova.server.coordinator.http.enums.QueryWaitOutcome;
 import jakarta.ws.rs.container.AsyncResponse;
 import jakarta.ws.rs.container.CompletionCallback;
 import jakarta.ws.rs.container.ConnectionCallback;
 import jakarta.ws.rs.core.Response;
 import org.pangrova.common.client.error.ErrorDetail;
-import org.pangrova.common.concurrent.ThreadSafe;
+import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.common.enums.QueryWaitTarget;
 import org.pangrova.observability.api.metrics.DoubleHistogram;
 import org.pangrova.observability.api.metrics.LongCounter;
@@ -57,7 +58,7 @@ public final class QueryStatusWaits {
         if (refusal != null) {
             if (metrics != null) {
                 metrics.completed(target, refusal.getStatus() == HTTP_TOO_MANY_REQUESTS
-                        ? Outcome.LIMIT : Outcome.DUPLICATE, 0);
+                        ? QueryWaitOutcome.LIMIT : QueryWaitOutcome.DUPLICATE, 0);
             }
             response.resume(refusal);
             return;
@@ -68,11 +69,11 @@ public final class QueryStatusWaits {
         try {
             update = query.awaitStatus(target, version);
         } catch (RuntimeException failure) {
-            finish(observer, tenant, target, Outcome.FAILED, started);
+            finish(observer, tenant, target, QueryWaitOutcome.FAILED, started);
             throw failure;
         }
         var detached = new AtomicBoolean();
-        Predicate<Outcome> detach = outcome -> {
+        Predicate<QueryWaitOutcome> detach = outcome -> {
             if (!detached.compareAndSet(false, true)) return false;
             update.cancel(false);
             finish(observer, tenant, target, outcome, started);
@@ -80,22 +81,23 @@ public final class QueryStatusWaits {
         };
         try {
             response.register(
-                    (CompletionCallback) error -> detach.test(error == null ? Outcome.CLOSED : Outcome.FAILED),
-                    (ConnectionCallback) disconnected -> detach.test(Outcome.DISCONNECTED));
+                    (CompletionCallback) error ->
+                            detach.test(error == null ? QueryWaitOutcome.CLOSED : QueryWaitOutcome.FAILED),
+                    (ConnectionCallback) disconnected -> detach.test(QueryWaitOutcome.DISCONNECTED));
             response.setTimeoutHandler(expired -> {
-                if (detach.test(Outcome.TIMEOUT)) resume(expired, render, query.status());
+                if (detach.test(QueryWaitOutcome.TIMEOUT)) resume(expired, render, query.status());
             });
             if (!response.setTimeout(waitMillis, TimeUnit.MILLISECONDS)) {
-                detach.test(Outcome.CLOSED);
+                detach.test(QueryWaitOutcome.CLOSED);
                 return;
             }
             update.thenAccept(status -> {
                 try {
                     executor.execute(() -> {
-                        if (detach.test(Outcome.CHANGED)) resume(response, render, status);
+                        if (detach.test(QueryWaitOutcome.CHANGED)) resume(response, render, status);
                     });
                 } catch (RejectedExecutionException stopping) {
-                    if (detach.test(Outcome.EXECUTOR_REJECTED)) {
+                    if (detach.test(QueryWaitOutcome.EXECUTOR_REJECTED)) {
                         response.resume(Response.status(Response.Status.SERVICE_UNAVAILABLE)
                                 .entity(new ErrorDetail("QUERY_STATUS_WAIT_UNAVAILABLE", null,
                                         "Query status wait executor is unavailable"))
@@ -104,7 +106,7 @@ public final class QueryStatusWaits {
                 }
             });
         } catch (RuntimeException failure) {
-            detach.test(Outcome.FAILED);
+            detach.test(QueryWaitOutcome.FAILED);
             throw failure;
         }
     }
@@ -121,7 +123,8 @@ public final class QueryStatusWaits {
         response.resume(rendered);
     }
 
-    private void finish(Observer observer, String tenant, QueryWaitTarget target, Outcome outcome, long started) {
+    private void finish(Observer observer, String tenant, QueryWaitTarget target,
+            QueryWaitOutcome outcome, long started) {
         release(observer, tenant);
         if (metrics != null) {
             metrics.active().add(-1);
@@ -157,8 +160,6 @@ public final class QueryStatusWaits {
 
     private record Observer(String queryId, String principal, String observerId) {}
 
-    private enum Outcome { CHANGED, TIMEOUT, DISCONNECTED, DUPLICATE, LIMIT, CLOSED, FAILED, EXECUTOR_REJECTED }
-
     private record WaitMetrics(LongUpDownCounter active, LongCounter completions, DoubleHistogram duration) {
         private static final double NANOS_PER_MILLISECOND = 1_000_000.0;
         private static final List<Double> WAIT_DURATION_BUCKETS_MILLIS =
@@ -173,10 +174,10 @@ public final class QueryStatusWaits {
                             "Time a query status observer held capacity", "ms", WAIT_DURATION_BUCKETS_MILLIS));
         }
 
-        void completed(QueryWaitTarget target, Outcome outcome, long elapsedNanos) {
+        void completed(QueryWaitTarget target, QueryWaitOutcome outcome, long elapsedNanos) {
             var attributes = MetricAttributes.of("target", target.name(), "outcome", outcome.name());
             completions.add(1, attributes);
-            if (outcome != Outcome.LIMIT && outcome != Outcome.DUPLICATE) {
+            if (outcome != QueryWaitOutcome.LIMIT && outcome != QueryWaitOutcome.DUPLICATE) {
                 duration.record(elapsedNanos / NANOS_PER_MILLISECOND, attributes);
             }
         }

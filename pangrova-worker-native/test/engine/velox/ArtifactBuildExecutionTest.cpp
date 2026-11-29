@@ -1,4 +1,5 @@
 #include <arrow/io/file.h>
+#include "TestTempDirectory.h"
 #include "velox/expression/FunctionRegistrySnapshot.h"
 #include <arrow/ipc/reader.h>
 #include <gtest/gtest.h>
@@ -34,25 +35,6 @@
 namespace pangrova::velox::test {
 namespace {
 
-class TestDirectory final {
- public:
-  TestDirectory() {
-    path_ = std::filesystem::temp_directory_path() /
-            ("pangrova-artifact-execution-" +
-             std::to_string(
-                 std::chrono::steady_clock::now().time_since_epoch().count()));
-    std::filesystem::create_directories(path_);
-  }
-  ~TestDirectory() {
-    std::error_code ignored;
-    std::filesystem::remove_all(path_, ignored);
-  }
-  const std::filesystem::path& path() const { return path_; }
-
- private:
-  std::filesystem::path path_;
-};
-
 class ArtifactCacheGuard final {
  public:
   explicit ArtifactCacheGuard(const std::filesystem::path& root) {
@@ -86,7 +68,7 @@ std::shared_ptr<facebook::velox::memory::MemoryPool>
     ArtifactBuildExecutionTest::pool_;
 
 TEST_F(ArtifactBuildExecutionTest, BuildsImmutableDiskAnnWorkPageAndReport) {
-  TestDirectory directory;
+  pangrova::test::TestTempDirectory directory;
   facebook::velox::test::VectorMaker maker(pool_.get());
   auto input = maker.rowVector(
       {std::string(kPhysicalRowPositionColumnName), "embedding"},
@@ -184,7 +166,7 @@ TEST_F(ArtifactBuildExecutionTest, BuildsImmutableHnswAndIvfPqWorkPages) {
     for (const auto metric :
          {vector::DistanceMetric::L2, vector::DistanceMetric::COSINE,
           vector::DistanceMetric::INNER_PRODUCT}) {
-      TestDirectory directory;
+      pangrova::test::TestTempDirectory directory;
       facebook::velox::test::VectorMaker maker(pool_.get());
       auto input = maker.rowVector(
           {std::string(kPhysicalRowPositionColumnName), "embedding"},
@@ -283,7 +265,7 @@ TEST_F(ArtifactBuildExecutionTest, BuildsImmutableGeneratedValuesAndLocators) {
     const std::string source_object = scenario == 1
         ? std::string(300, 's')
         : "source-file-9";
-    TestDirectory directory;
+    pangrova::test::TestTempDirectory directory;
     facebook::velox::test::VectorMaker maker(pool_.get());
     auto input = maker.rowVector(
         {std::string(kPhysicalRowPositionColumnName), "generated_value"},
@@ -383,7 +365,7 @@ TEST_F(ArtifactBuildExecutionTest, BuildsImmutableGeneratedValuesAndLocators) {
 }
 
 TEST_F(ArtifactBuildExecutionTest, StreamsImmutableTabularExportAndReport) {
-  TestDirectory directory;
+  pangrova::test::TestTempDirectory directory;
   facebook::velox::test::VectorMaker maker(pool_.get());
   auto first = maker.rowVector({"customer_id", "country"},
                                {maker.flatVector<int64_t>({1, 2}),
@@ -469,7 +451,7 @@ TEST_F(ArtifactBuildExecutionTest, StreamsImmutableTabularExportAndReport) {
 }
 
 TEST_F(ArtifactBuildExecutionTest, PublishesSchemaBearingZeroRowTabularExport) {
-  TestDirectory directory;
+  pangrova::test::TestTempDirectory directory;
   facebook::velox::test::VectorMaker maker(pool_.get());
   auto empty = maker.rowVector(
       {"customer_id", "country"},
@@ -548,7 +530,7 @@ TEST_F(ArtifactBuildExecutionTest, PublishesSchemaBearingZeroRowTabularExport) {
 }
 
 TEST_F(ArtifactBuildExecutionTest, BuildsImmutableBm25WorkPageAndReport) {
-  TestDirectory directory;
+  pangrova::test::TestTempDirectory directory;
   facebook::velox::test::VectorMaker maker(pool_.get());
   auto input = maker.rowVector(
       {std::string(kPhysicalRowPositionColumnName), "description"},
@@ -625,7 +607,7 @@ TEST_F(ArtifactBuildExecutionTest, BuildsImmutableBm25WorkPageAndReport) {
 }
 
 TEST_F(ArtifactBuildExecutionTest, FinalizesGlobalBm25StatisticsInNative) {
-  TestDirectory directory;
+  pangrova::test::TestTempDirectory directory;
   ArtifactCacheGuard cache(directory.path() / "cache");
   const auto first_path = (directory.path() / "first.stats").string();
   const auto second_path = (directory.path() / "second.stats").string();

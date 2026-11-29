@@ -138,7 +138,7 @@ class NativeDatasetControlBootstrapTest extends ContainerTestBase {
     }
 
     @Test
-    void successfulBinarySdkJoinReceiptsReachRealPgAndCleanupDeletesOnlyWinnerSidecars() throws Exception {
+    void successfulBinarySdkJoinReceiptsReachRealPgAndHoldSidecarsWithoutWriteGenerations() throws Exception {
         var execution = LanceManagedSourceTestExecution.create(directory);
         var dataSource = dataSource(execution.databaseConnectionFile(directory.resolve("cleanup-database.properties")));
         try (var metadata = new QueryBootstrapMetadataFixture(dataSource)) {
@@ -181,7 +181,7 @@ class NativeDatasetControlBootstrapTest extends ContainerTestBase {
                 for (var page : execution.pages()) for (var object : page.getObjectPage().getObjectsList()) {
                     var path = Path.of(accepted.getDatasetUri()).resolve(object.getRelativePath());
                     if (object.getPurpose() == org.pangrova.protocol.v2.SourceObjectPurpose.SOURCE_OBJECT_PURPOSE_WINNER_SIDECAR) {
-                        sidecars++; assertThat(Files.exists(path)).isFalse();
+                        sidecars++; assertThat(Files.size(path)).isEqualTo(object.getSizeBytes());
                     } else assertThat(Files.size(path)).isEqualTo(object.getSizeBytes());
                 }
                 assertThat(sidecars).isEqualTo(1);

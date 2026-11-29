@@ -25,7 +25,9 @@ class LanceArchiveProvenanceTest(unittest.TestCase):
             self.write(self.crate / name, name)
         self.write(self.native / "bin/build-lance-ffi.sh", "build the verified SDK")
         self.write(self.native / "bin/prepare-lance-sdk.sh", "prepare exact SDK")
+        self.write(self.native / "bin/lance-ffi-provenance.py", "verify inputs and derive owned lock")
         self.write(self.native / "patches/lance-writer-drain.patch", "owned patch")
+        self.write(self.native / "patches/object-store-s3-delete-version.patch", "versioned delete")
         self.protocol = self.root / "pangrova-protocol/src/main/proto/common.proto"
         self.write(self.protocol, "message TaskAttemptId {}")
         self.write(self.root / "pangrova-protocol/src/main/proto-imports/imported.proto", "import")
@@ -85,13 +87,41 @@ class LanceArchiveProvenanceTest(unittest.TestCase):
              "manifest_path": str(sdk / f"{name}-0.20.0/Cargo.toml")}
             for name in ("lance", "lance-encoding", "lance-file", "lance-io")
         ]
+        objects = [
+            {"name": "object_store", "version": "0.10.2", "source": None,
+             "manifest_path": str(sdk.parent / "object-store-owned/object_store-0.10.2/Cargo.toml")},
+            {"name": "object_store", "version": "0.11.2",
+             "source": "registry+https://github.com/rust-lang/crates.io-index"},
+        ]
+        packages += objects
         PROVENANCE.verify_sdk_resolution(self.root, {"packages": packages})
+        for invalid in (packages[:-1], packages[:-1] + [objects[1] | {"source": None}],
+                        packages[:-2] + [objects[0] | {"manifest_path": "/other/Cargo.toml"}, objects[1]]):
+            with self.assertRaisesRegex(ValueError, "object_store"):
+                PROVENANCE.verify_sdk_resolution(self.root, {"packages": invalid})
         for change in ({"source": "registry+https://github.com/rust-lang/crates.io-index"},
                        {"version": "0.20.1"}, {"manifest_path": str(self.crate / "Cargo.toml")}):
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, "verified SDK"):
                 PROVENANCE.verify_sdk_resolution(self.root, {"packages": [packages[0] | change, *packages[1:]]})
         with self.assertRaisesRegex(ValueError, "exactly one resolved lance crate"):
             PROVENANCE.verify_sdk_resolution(self.root, {"packages": packages[1:]})
+
+    def test_derived_sdk_lock_only_changes_the_source_of_the_exact_version(self):
+        source = 'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+        checksum = 'checksum = "e6da452820c715ce78221e8202ccc599b4a52f3e1eb3eedb487b680c81a8e3f3"\n'
+        owned = '[[package]]\nname = "object_store"\nversion = "0.10.2"\n'
+        published = '[[package]]\nname = "object_store"\nversion = "0.11.2"\n' + source
+        original = owned + source + checksum + published
+        self.write(self.crate / "Cargo.lock", original)
+        derived = self.native / "deps-download/object-store-owned/Cargo.lock"
+        derived.parent.mkdir(parents=True)
+        PROVENANCE.prepare_sdk_lock(self.root)
+        self.assertEqual((self.crate / "Cargo.lock").read_text(), original)
+        self.assertEqual(derived.read_text(), owned + published)
+        self.write(self.crate / "Cargo.lock", original.replace("e6da4528", "00000000"))
+        with self.assertRaisesRegex(ValueError, "pinned object_store"):
+            PROVENANCE.prepare_sdk_lock(self.root)
+        self.assertEqual(derived.read_text(), owned + published)
 
     def test_packaged_receipt_is_relocatable_but_header_and_target_are_fenced(self):
         self.seal()

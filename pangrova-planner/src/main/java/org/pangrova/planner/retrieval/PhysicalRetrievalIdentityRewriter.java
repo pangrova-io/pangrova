@@ -5,6 +5,7 @@ import org.pangrova.connector.api.metadata.table.ConnectorReadBinding;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 
 import org.apache.calcite.prepare.RelOptTableImpl;
 import org.apache.calcite.rel.RelNode;
@@ -23,9 +24,19 @@ import org.pangrova.common.api.annotation.Internal;
 public final class PhysicalRetrievalIdentityRewriter {
     private PhysicalRetrievalIdentityRewriter() {}
 
+    /** Calcite may project away an ORDER BY expression that is absent from SELECT. */
+    public static Optional<LogicalSort> retrievalSort(RelNode root) {
+        if (root instanceof LogicalProject project && project.getVariablesSet().isEmpty()
+                && project.getProjects().stream().allMatch(RexInputRef.class::isInstance)) {
+            root = project.getInput();
+        }
+        return root instanceof LogicalSort sort ? Optional.of(sort) : Optional.empty();
+    }
+
     /** Retains visible ordinal order; only the terminal fragment removes the additions. */
     public static RelNode rewrite(RelNode root) {
-        if (!(root instanceof LogicalSort sort) || !supportedInput(sort.getInput())) {
+        var sort = retrievalSort(root).orElseThrow(() -> new IllegalArgumentException("Expected retrieval sort"));
+        if (!supportedInput(sort.getInput())) {
             throw new IllegalArgumentException("Physical retrieval identity requires one proven source chain");
         }
         RelNode input = append(sort.getInput());

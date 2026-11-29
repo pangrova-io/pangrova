@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.persistence.query.api.enums.RecoveredTaskDrainOutcome;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -171,7 +172,7 @@ class RecoveredTaskDrainPollTest {
         }
 
         @Override
-        public DrainOutcome confirmRecoveredTaskDrains(ExecutionAnchor claim) { return DrainOutcome.CONFIRMED; }
+        public RecoveredTaskDrainOutcome confirmRecoveredTaskDrains(ExecutionAnchor claim) { return RecoveredTaskDrainOutcome.CONFIRMED; }
 
         @Override
         public boolean retainTaskDrains(ExecutionAnchor claim, List<DrainReceipt> receipts) {
@@ -200,7 +201,7 @@ class RecoveredTaskDrainPollTest {
         }
 
         @Override
-        public DrainOutcome confirmRecoveredTaskDrains(ExecutionAnchor claim) { return DrainOutcome.CONFIRMED; }
+        public RecoveredTaskDrainOutcome confirmRecoveredTaskDrains(ExecutionAnchor claim) { return RecoveredTaskDrainOutcome.CONFIRMED; }
 
         @Override
         public boolean retainTaskDrains(ExecutionAnchor claim, List<DrainReceipt> receipts) {

@@ -27,7 +27,7 @@ import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
 
 import java.time.Instant;
-import org.pangrova.connector.api.metadata.SplitPlanningBudget.FileGranularity;
+import org.pangrova.connector.api.enums.FileGranularity;
 
 import java.util.List;
 import java.util.Map;

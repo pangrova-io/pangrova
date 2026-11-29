@@ -68,10 +68,9 @@ public interface CdcSourceReader extends AutoCloseable {
     /**
      * Returns the current exclusive end offset of each source partition.
      *
-     * <p>Bounded Worker ingestion uses this to prove that an admitted interval is
-     * exhausted when compacted logs contain gaps and no record reaches its end.
-     * Implementations that cannot expose exact log ends must reject the call rather
-     * than fabricate completion.</p>
+     * <p>The Coordinator uses these ends to admit bounded work. A Worker can detect
+     * a source that no longer covers its admitted interval after an empty poll.
+     * A log end alone does not establish the reader's consumed position.</p>
      *
      * @param partitions exact topic partitions requested by the admitted task
      * @return current exclusive end offset for each requested partition

@@ -12,7 +12,7 @@ import org.pangrova.connector.api.enums.FieldIdStability;
 import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.connector.api.enums.TableDeclarationEvidence;
 import org.pangrova.connector.api.metadata.Domain;
-import org.pangrova.connector.api.metadata.SplitPlanningBudget.FileGranularity;
+import org.pangrova.connector.api.enums.FileGranularity;
 import org.pangrova.connector.api.metadata.table.ConnectorReadBinding;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSchemaIdentity;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
@@ -265,6 +265,20 @@ class BuildFilterGateTest {
             assertThat(firstTimer.getQueue()).isEmpty();
             assertThat(secondTimer.getQueue()).isEmpty();
         }
+    }
+
+    @Test
+    void aSharedBuildDoesNotGateASecondProbe() {
+        var independent = dag(2);
+        var first = independent.runtimeFilters().get(0);
+        var second = independent.runtimeFilters().get(1);
+        var shared = new StageRuntimeFilter(first.buildStageId(), first.buildExchangeId(),
+                second.probeStageId(), second.probeRead(), second.keys());
+        var graph = StageDAG.fromNodes(independent.stages(), independent.edges(),
+                independent.stageEdges(), List.of(shared, first, second)).withStages("query");
+
+        assertThat(BuildFilterGate.forLiveQuery(graph))
+                .extracting(BuildFilterGate::plan).containsExactly(first, second);
     }
 
     @Test

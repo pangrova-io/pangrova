@@ -1,5 +1,6 @@
 package org.pangrova.persistence.query.postgresql.coordination;
 
+import org.pangrova.persistence.query.api.exception.TenantCapacityExceededException;
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
 
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
@@ -24,7 +25,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 
-import static org.pangrova.common.util.Preconditions.requireText;
+import static org.pangrova.common.validation.Preconditions.requireText;
 
 /** PostgreSQL execution ownership with database-clock leases and monotonic per-execution fencing. */
 public final class JdbcExecutionAnchorStore implements ExecutionAnchorStore {
@@ -168,7 +169,7 @@ public final class JdbcExecutionAnchorStore implements ExecutionAnchorStore {
             String ownerIncarnation, Duration leaseDuration, String tenantId, int maxConcurrentQueries) {
         requireRequest(executionId, ownerId, ownerIncarnation, leaseDuration);
         requireText(tenantId, "tenantId");
-        if (maxConcurrentQueries <= 0) throw new TenantCapacityExceeded(tenantId, maxConcurrentQueries);
+        if (maxConcurrentQueries <= 0) throw new TenantCapacityExceededException(tenantId, maxConcurrentQueries);
         try (Connection connection = dataSource.getConnection()) {
             connection.setAutoCommit(false);
             JdbcExecutionRetirement.lockAcquisition(connection, executionId);
@@ -199,7 +200,7 @@ public final class JdbcExecutionAnchorStore implements ExecutionAnchorStore {
                 if (!rows.next()) throw new SQLException("Query admission returned no outcome");
                 if (!rows.getBoolean(1)) {
                     connection.rollback();
-                    throw new TenantCapacityExceeded(tenantId, capacity);
+                    throw new TenantCapacityExceededException(tenantId, capacity);
                 }
                 long token = rows.getLong(2);
                 return rows.wasNull() ? OptionalLong.empty() : OptionalLong.of(token);

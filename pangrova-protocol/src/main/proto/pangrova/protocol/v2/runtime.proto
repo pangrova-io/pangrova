@@ -245,6 +245,8 @@ message PreparedSourceObject {
   string relative_path = 1;
   uint64 size_bytes = 2;
   SourceObjectPurpose purpose = 3;
+  // Write-response evidence, covered by the page, total membership and cleanup hashes.
+  string s3_version_id = 4;
 }
 
 message PreparedSourcePublication {

@@ -20,7 +20,7 @@ Role and shared options are declared in `org.pangrova.config.constants`. Domain-
 | `coordinator.query.timeout` | `"5m"` | Query execution timeout |
 | `coordinator.query.placement-provider` | `load-balanced` | Installed worker placement strategy ID |
 | `coordinator.query.max-concurrent` | `100` | Max concurrent queries |
-| `coordinator.task.spill.max-bytes` | `8589934592` | Per-task spill byte ceiling; requires `worker.spill.directory`; zero disables task spilling |
+| `coordinator.task.spill.max-bytes` | `8589934592` | Per-task spill ceiling. The shipped `coordinator.yml` sets this to zero. Native physical writes require a positive value and a Worker-local spill directory. |
 | `coordinator.shuffle.mode` | `NATIVE` | `REMOTE` uses the external shuffle service |
 | `coordinator.shuffle.endpoints` | `""` | Comma-separated `host:port`; required for `REMOTE` |
 | `coordinator.worker.heartbeat-timeout` | `"30s"` | Worker liveness timeout |

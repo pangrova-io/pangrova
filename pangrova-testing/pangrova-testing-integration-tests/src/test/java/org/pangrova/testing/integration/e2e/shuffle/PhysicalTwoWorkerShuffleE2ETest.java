@@ -298,7 +298,7 @@ class PhysicalTwoWorkerShuffleE2ETest extends SqlE2ETestBase {
         assertThat(statementCalls(fullOwnerTemplate) - fullOwnerBefore)
                 .as("complete table control records used for current owner checks").isZero();
         assertThat(statementCalls(compactOwnerTemplate) - compactOwnerBefore)
-                .as("snapshot and split fences, including post-enumeration stage binding").isEqualTo(5);
+                .as("two snapshot binding checks and checks before and after split enumeration").isEqualTo(4);
         assertThat(statementCalls(roleTemplate) - rolesBefore)
                 .as("separate effective role reads during protected query planning").isZero();
         assertThat(statementCalls(grantTemplate) - grantsBefore)
@@ -473,8 +473,31 @@ class PhysicalTwoWorkerShuffleE2ETest extends SqlE2ETestBase {
                 "raw_shuffle_rows", Long.toString(raw.exchangeRows()),
                 "planned_shuffle_rows", Long.toString(planned.exchangeRows())));
         org.slf4j.LoggerFactory.getLogger(PhysicalTwoWorkerShuffleE2ETest.class).info(
-                "event=composite_group_shuffle_rows raw={} stat_bound={} scan={}",
-                raw.exchangeRows(), planned.exchangeRows(), planned.scannedRows());
+                "event=composite_group_shuffle_rows raw={} stat_bound={} scan={} rawShuffleBytes={} "
+                        + "plannedShuffleBytes={} rawTiming={} plannedTiming={}",
+                raw.exchangeRows(), planned.exchangeRows(), planned.scannedRows(), raw.exchangeBytes(),
+                planned.exchangeBytes(), raw.timing(), planned.timing());
+    }
+
+    @Test
+    void renamingAnIdentityColumnDoesNotAddAProjectOperatorOnEitherWorker() {
+        var plain = executeWithDrainedReports("SELECT score FROM " + decimalOrders + " ORDER BY score");
+        var renamed = executeWithDrainedReports("SELECT score AS projected_score FROM " + decimalOrders
+                + " ORDER BY score");
+        var expected = LongStream.range(0, 800).boxed().toList();
+        assertThat(plain.rows()).extracting(row -> row.getLong("score")).containsExactlyElementsOf(expected);
+        assertThat(renamed.rows()).extracting(row -> row.getLong("projected_score"))
+                .containsExactlyElementsOf(expected);
+        for (var result : List.of(plain, renamed)) {
+            assertThat(result.sourceReports(decimalOrders))
+                    .extracting(report -> report.getAttempt().getWorkerExecutionIdentity())
+                    .contains(workerManager.getWorker(WORKER_ID).workerExecutionIdentity().toProto(),
+                            workerManager.getWorker(SECOND_WORKER_ID).workerExecutionIdentity().toProto());
+        }
+        assertThat(renamed.timing().projects()).isEqualTo(plain.timing().projects());
+        org.slf4j.LoggerFactory.getLogger(PhysicalTwoWorkerShuffleE2ETest.class).info(
+                "event=identity_column_projection rows={} plainTiming={} renamedTiming={}",
+                expected.size(), plain.timing(), renamed.timing());
     }
 
     @Test
@@ -493,8 +516,9 @@ class PhysicalTwoWorkerShuffleE2ETest extends SqlE2ETestBase {
         String projected = "SELECT p.id, p.payload FROM " + probe + " p";
         String join = " JOIN " + build + " b ON ";
         String condition = "p.id = b.id ORDER BY p.id";
-        var unpruned = executeWithDrainedReports(projected + join + "ABS(p.id) = b.id ORDER BY p.id");
+        // Read the measured partitions before the whole-table control can warm both of them.
         var pruned = executeWithDrainedReports(projected + join + condition);
+        var unpruned = executeWithDrainedReports(projected + join + "ABS(p.id) = b.id ORDER BY p.id");
         var outer = executeWithDrainedReports(projected + " LEFT" + join + condition);
         assertThat(pruned.rows()).extracting(row -> row.getLong("id")).containsExactly(13L, 13L, 14L);
         assertThat(pruned.rows()).extracting(row -> row.getLong("payload")).containsExactly(113L, 113L, 114L);
@@ -796,8 +820,9 @@ class PhysicalTwoWorkerShuffleE2ETest extends SqlE2ETestBase {
         }
     }
 
-    @Test
-    void oneIcebergParquetObjectUsesBothScanWorkersAndKeepsFileGlobalDeletes(TestReporter metrics)
+    @ParameterizedTest
+    @ValueSource(ints = {4096, 32768})
+    void oneIcebergParquetObjectUsesBothScanWorkersAndKeepsFileGlobalDeletes(int rowCount, TestReporter metrics)
             throws Exception {
         String name = "iceberg_ranges_" + Long.toHexString(System.nanoTime());
         String source = CATALOG + "." + SCHEMA + "." + name;
@@ -815,7 +840,6 @@ class PhysicalTwoWorkerShuffleE2ETest extends SqlE2ETestBase {
                     .set(TableProperties.PARQUET_ROW_GROUP_CHECK_MIN_RECORD_COUNT, "1")
                     .set(TableProperties.PARQUET_ROW_GROUP_CHECK_MAX_RECORD_COUNT, "1")
                     .<Record>build();
-            int rowCount = 4096;
             try (writer) {
                 for (long id = 0; id < rowCount; id++) {
                     var row = GenericRecord.create(table.schema());
@@ -828,7 +852,16 @@ class PhysicalTwoWorkerShuffleE2ETest extends SqlE2ETestBase {
             table.newAppend().appendFile(data).commit();
             assertThat(data.splitOffsets()).hasSizeGreaterThan(3);
             assertThat(data.fileSizeInBytes()).isGreaterThan(96 * 1024L);
-            var deletes = IcebergDeleteWriter.buildPositionDeleteFile(table, data.location(), List.of(5L, 3000L));
+            var positions = rowCount == 4096 ? List.of(5L, 3000L) : LongStream.range(0, rowCount)
+                    .filter(id -> (id & 1) == 1).boxed().toList();
+            if (rowCount > 4096) {
+                table.updateProperties().set(TableProperties.DELETE_PARQUET_COMPRESSION, "uncompressed").commit();
+            }
+            var deletes = IcebergDeleteWriter.buildPositionDeleteFile(table, data.location(), positions);
+            assertThat(deletes.recordCount()).isEqualTo(positions.size());
+            if (rowCount > 4096) {
+                assertThat(deletes.fileSizeInBytes()).isGreaterThan(32 * 1024L);
+            }
             table.newRowDelta().addDeletes(deletes).commit();
             try (var files = table.newScan().planFiles()) {
                 assertThat(files).singleElement().satisfies(file -> {
@@ -884,13 +917,20 @@ class PhysicalTwoWorkerShuffleE2ETest extends SqlE2ETestBase {
                 assertThat(read.getS3SdkRetries()).isZero();
                 assertThat(read.getS3ResponseBodyBytes()).isZero();
             });
-            var expected = LongStream.range(0, rowCount).filter(id -> id != 5 && id != 3000).boxed().toList();
+            var removed = new HashSet<>(positions);
+            var expected = LongStream.range(0, rowCount).filter(id -> !removed.contains(id)).boxed().toList();
             assertThat(whole.rows()).extracting(row -> row.getLong("id")).containsExactlyElementsOf(expected);
             assertThat(ranged.rows()).extracting(row -> row.getLong("id")).containsExactlyElementsOf(expected);
             metrics.publishEntry(Map.of("manifest_row_groups", Integer.toString(data.splitOffsets().size()),
                     "range_splits", Long.toString(ranged.sourceSplits(source)),
+                    "delete_file_bytes", Long.toString(deletes.fileSizeInBytes()),
                     "whole_file_requested_bytes", Long.toString(whole.sourceReadBytes(source)),
                     "range_requested_bytes", Long.toString(ranged.sourceReadBytes(source))));
+            org.slf4j.LoggerFactory.getLogger(PhysicalTwoWorkerShuffleE2ETest.class).info(
+                    "event=iceberg_position_delete_scan dataRows={} deletes={} deleteBytes={} rowGroups={} "
+                            + "splits={} fullReadBytes={} rangeReadBytes={}",
+                    rowCount, positions.size(), deletes.fileSizeInBytes(), data.splitOffsets().size(),
+                    ranged.sourceSplits(source), whole.sourceReadBytes(source), ranged.sourceReadBytes(source));
         } finally {
             sqlRunner.executeDdl("DROP TABLE " + source);
         }
@@ -909,8 +949,10 @@ class PhysicalTwoWorkerShuffleE2ETest extends SqlE2ETestBase {
             }
         });
         var before = new HashSet<>(queryManager.getStateMachines().keySet());
+        long started = System.nanoTime();
         try {
             var rows = sqlRunner.execute(sql);
+            long completed = System.nanoTime() - started;
             var issued = new HashSet<>(queryManager.getStateMachines().keySet());
             issued.removeAll(before);
             assertThat(issued).hasSize(1);
@@ -922,16 +964,17 @@ class PhysicalTwoWorkerShuffleE2ETest extends SqlE2ETestBase {
                         assertThat(queryProfileService().getProfile(queryId, E2E_USER_PRINCIPAL)).isPresent();
                     });
             var profile = queryProfileService().getProfile(queryId, E2E_USER_PRINCIPAL).orElseThrow();
-            return new DrainedQuery(rows, capture.get().values().stream()
-                    .filter(report -> report.getAttempt().getQueryOrJobId().equals(queryId)).toList(),
-                    profile.executionGraph().runtimeFilterWaits(), profile.attempts());
+            var reports = capture.get().values().stream()
+                    .filter(report -> report.getAttempt().getQueryOrJobId().equals(queryId)).toList();
+            return new DrainedQuery(rows, reports, profile.executionGraph().runtimeFilterWaits(), profile.attempts(),
+                    executionTiming(reports, completed));
         } finally {
             capture.set(null);
         }
     }
 
     private record DrainedQuery(List<TypedRow> rows, List<TaskReport> reports,
-            List<RuntimeFilterWait> runtimeFilterWaits, List<Attempt> attempts) {
+            List<RuntimeFilterWait> runtimeFilterWaits, List<Attempt> attempts, ExecutionTiming timing) {
         RuntimeFilterWait onlyRuntimeFilterWait() {
             assertThat(runtimeFilterWaits).hasSize(1);
             return runtimeFilterWaits.get(0);
@@ -981,8 +1024,10 @@ class PhysicalTwoWorkerShuffleE2ETest extends SqlE2ETestBase {
             }
         });
         var before = new HashSet<>(queryManager.getStateMachines().keySet());
+        long started = System.nanoTime();
         try {
             var rows = sqlRunner.execute(sql);
+            long completed = System.nanoTime() - started;
             var issued = new HashSet<>(queryManager.getStateMachines().keySet());
             issued.removeAll(before);
             assertThat(issued).hasSize(1);
@@ -992,8 +1037,9 @@ class PhysicalTwoWorkerShuffleE2ETest extends SqlE2ETestBase {
                     .ignoreExceptionsInstanceOf(IllegalStateException.class)
                     .untilAsserted(() -> {
                         taskTracker.requireQueryExecutionDrained(queryId);
-                        var scanWorkers = capture.get().values().stream()
-                                .filter(report -> report.getAttempt().getQueryOrJobId().equals(queryId))
+                        var reports = capture.get().values().stream()
+                                .filter(report -> report.getAttempt().getQueryOrJobId().equals(queryId)).toList();
+                        var scanWorkers = reports.stream()
                                 .filter(report -> report.getNativeTaskStats().getOperatorStatsList().stream()
                                         .anyMatch(stat -> stat.getOperatorType().equals("TableScan")))
                                 .toList();
@@ -1016,7 +1062,8 @@ class PhysicalTwoWorkerShuffleE2ETest extends SqlE2ETestBase {
                         long exchangeBytes = scanWorkers.stream()
                                 .mapToLong(report -> report.getNativeTaskStats().getShufflePayloadBytes()).sum();
                         aggregateResult.set(new ScanAggregates(
-                                rows, scannedRows, localReductions, exchangeRows, exchangeBytes));
+                                rows, scannedRows, localReductions, exchangeRows, exchangeBytes,
+                                executionTiming(reports, completed)));
                     });
             return aggregateResult.get();
         } finally {
@@ -1026,7 +1073,30 @@ class PhysicalTwoWorkerShuffleE2ETest extends SqlE2ETestBase {
 
     private record ScanAggregates(
             List<TypedRow> rows, long scannedRows, List<OperatorStats> localAggregates,
-            long exchangeRows, long exchangeBytes) {}
+            long exchangeRows, long exchangeBytes, ExecutionTiming timing) {}
+
+    private static ExecutionTiming executionTiming(List<TaskReport> reports, long clientCompletionNanos) {
+        long cpu = 0;
+        long projectCpu = 0;
+        long projects = 0;
+        for (var task : reports) {
+            for (var operator : task.getNativeTaskStats().getOperatorStatsList()) {
+                cpu += operator.getCpuNanos();
+                if ("Project".equals(operator.getOperatorType()) || "FilterProject".equals(operator.getOperatorType())) {
+                    projects++;
+                    projectCpu += operator.getCpuNanos();
+                }
+            }
+        }
+        var delivery = reports.stream().filter(TaskReport::hasNativeResultDelivery).findFirst()
+                .map(TaskReport::getNativeResultDelivery).orElse(null);
+        return new ExecutionTiming(cpu, projectCpu, projects, clientCompletionNanos,
+                delivery != null && delivery.hasFirstPayloadNanos() ? delivery.getFirstPayloadNanos() : null,
+                delivery == null ? null : delivery.getTransportCompleteNanos());
+    }
+
+    private record ExecutionTiming(long operatorCpuNanos, long projectCpuNanos, long projects,
+            long clientCompletionNanos, Long flightFirstPayloadNanos, Long flightCompleteNanos) {}
 
     private void requireDistributedResultAndDrain(Map<String, Set<WorkerExecutionIdentity>> drainedWorkers,
             Set<WorkerExecutionIdentity> expected) {

@@ -27,9 +27,15 @@ final class LanceNativeSdkFixture {
     private final LanceManagedSourceFixture catalog;
     private final Path directory;
     private final Path executable;
+    private final ObjectStoreExecutionBinding remoteStorage;
     private final java.util.concurrent.atomic.AtomicInteger invocation = new java.util.concurrent.atomic.AtomicInteger();
 
     LanceNativeSdkFixture(LanceManagedSourceFixture catalog, Path directory) {
+        this(catalog, directory, null);
+    }
+
+    LanceNativeSdkFixture(LanceManagedSourceFixture catalog, Path directory, ObjectStoreExecutionBinding remoteStorage) {
+        this.remoteStorage = remoteStorage;
         this.catalog = catalog;
         this.directory = directory;
         String path = System.getProperty("pangrova.lance.fixture.tool");
@@ -190,6 +196,7 @@ final class LanceNativeSdkFixture {
     }
 
     private ObjectStoreExecutionBinding storage(String uri) {
+        if (remoteStorage != null) return remoteStorage;
         return ObjectStoreExecutionBinding.newBuilder().setCatalog(catalog.catalog()).setTenantId(LanceManagedSourceFixture.TENANT)
                 .setWarehouseUri(Path.of(uri).getParent().toString()).build();
     }

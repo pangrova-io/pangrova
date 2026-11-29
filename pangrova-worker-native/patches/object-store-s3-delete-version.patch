@@ -1,0 +1,31 @@
+--- a/object_store-0.10.2/src/aws/mod.rs
++++ b/object_store-0.10.2/src/aws/mod.rs
+@@ -92,4 +92,19 @@
+     /// Returns the [`AwsCredentialProvider`] used by [`AmazonS3`]
+     pub fn credentials(&self) -> &AwsCredentialProvider {
+         &self.client.config.credentials
++    }
++
++    /// Delete only a particular immutable version. Never issue a key-level DELETE.
++    pub async fn delete_version(&self, path: &Path, version: &str) -> Result<()> {
++        if version.is_empty() || version == "null" || version.len() > 1024 {
++            return Err(crate::Error::Generic { store: STORE,
++                source: "Missing immutable S3 version ID".into() });
++        }
++        let response = self.client.request(Method::DELETE, path)
++            .query(&[("versionId", version)]).send().await?;
++        if response.headers().get("x-amz-version-id").and_then(|v| v.to_str().ok()) != Some(version) {
++            return Err(crate::Error::Generic { store: STORE,
++                source: "S3 did not acknowledge the requested version ID".into() });
++        }
++        Ok(())
+     }
+--- a/object_store-0.10.2/src/azure/credential.rs
++++ b/object_store-0.10.2/src/azure/credential.rs
+@@ -489,5 +489,5 @@
+     let mut names = headers
+         .iter()
+-        .filter(|&(k, _)| (k.as_str().starts_with("x-ms")))
++        .filter(|&(k, _)| k.as_str().starts_with("x-ms"))
+         // TODO remove unwraps
+         .map(|(k, _)| (k.as_str(), headers.get(k).unwrap().to_str().unwrap()))

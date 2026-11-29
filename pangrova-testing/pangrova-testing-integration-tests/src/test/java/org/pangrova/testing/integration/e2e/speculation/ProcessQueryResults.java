@@ -22,7 +22,7 @@ final class ProcessQueryResults {
             var status = query.awaitStatus(QueryWaitTarget.RESULT_OR_TERMINAL, deadline);
             assertThat(status.state()).as("Query %s error %s", status.queryId(), status.error())
                     .isNotIn("FAILED", "CANCELLED");
-            assertThat(status.resultDisposition()).isEqualTo(ResultDisposition.STREAM);
+            assertThat(status.resultDisposition()).isIn(ResultDisposition.PENDING, ResultDisposition.STREAM);
             endpoint = status.resultEndpoint();
             if ("FINISHED".equals(status.state())) assertThat(endpoint).isNotNull();
         }

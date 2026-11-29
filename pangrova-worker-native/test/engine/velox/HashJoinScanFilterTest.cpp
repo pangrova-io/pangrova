@@ -2,11 +2,11 @@
 #include <folly/ScopeGuard.h>
 
 #include <algorithm>
-#include <chrono>
 #include <filesystem>
 #include <mutex>
 #include <vector>
 
+#include "TestTempDirectory.h"
 #include "TestMemoryHelper.h"
 #include "engine/velox/connector/PangrovaTableHandle.h"
 #include "engine/velox/connector/PangrovaVeloxConnector.h"
@@ -29,11 +29,10 @@ TEST(HashJoinScanFilterTest, ActualBuildFiltersOnlyItsInnerProbeScan) {
   auto root = pangrova::test::testRootPool("HashJoinScanFilter");
   auto pool = root->addLeafChild("fixture");
   sdk::test::VectorMaker maker(pool.get());
-  auto prefix = std::filesystem::temp_directory_path() /
-      ("pangrova-join-filter-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  pangrova::test::TestTempDirectory directory;
   auto makeScan = [&](const std::string& name, const std::vector<int64_t>& keys) {
     auto input = maker.rowVector({"physical_key"}, {maker.flatVector<int64_t>(keys)});
-    auto file = prefix.string() + "-" + name + ".parquet";
+    auto file = (directory.path() / (name + ".parquet")).string();
     auto properties = std::make_shared<const sdk::config::ConfigBase>(
         std::unordered_map<std::string, std::string>{});
     sdk::parquet::WriterOptions options;
@@ -52,9 +51,7 @@ TEST(HashJoinScanFilterTest, ActualBuildFiltersOnlyItsInnerProbeScan) {
     return std::make_pair(file, std::make_shared<sdk::core::TableScanNode>(nodeId, type, handle, assignments));
   };
   auto probe = makeScan("probe", {1, 2, 3, 4});
-  auto removeProbe = folly::makeGuard([&] { std::filesystem::remove(probe.first); });
   auto build = makeScan("build", {2, 4, 4});
-  auto removeBuild = folly::makeGuard([&] { std::filesystem::remove(build.first); });
   for (auto joinType : {sdk::core::JoinType::kInner, sdk::core::JoinType::kLeft}) {
     using Field = sdk::core::FieldAccessTypedExpr;
     std::vector<sdk::core::FieldAccessTypedExprPtr> left{std::make_shared<Field>(sdk::BIGINT(), "probe")};

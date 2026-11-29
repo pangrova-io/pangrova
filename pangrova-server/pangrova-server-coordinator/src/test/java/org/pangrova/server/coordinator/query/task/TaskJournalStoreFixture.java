@@ -50,6 +50,17 @@ final class TaskJournalStoreFixture implements AutoCloseable {
                     + "BEGIN INSERT INTO " + schema + ".query_insert_observations SELECT NEW.*; RETURN NEW; END $$");
             statement.execute("CREATE TRIGGER observe_actual_query_insert AFTER INSERT ON query_state_journal "
                     + "FOR EACH ROW EXECUTE FUNCTION observe_query_insert()");
+            statement.execute("""
+                    CREATE TABLE query_retirement_statements (statement_text TEXT NOT NULL);
+                    CREATE FUNCTION observe_query_retirement() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        INSERT INTO query_retirement_statements VALUES (current_query());
+                        RETURN NULL;
+                    END;
+                    $$;
+                    CREATE TRIGGER observe_actual_query_retirement AFTER DELETE ON query_state_journal
+                    FOR EACH STATEMENT EXECUTE FUNCTION observe_query_retirement()
+                    """);
         }
         var source = new PGSimpleDataSource();
         var postgres = SharedPostgresContainer.instance();
@@ -117,6 +128,18 @@ final class TaskJournalStoreFixture implements AutoCloseable {
 
     List<String> taskStates(String queryId) throws SQLException {
         return observedStates("SELECT state FROM task_insert_observations WHERE query_id=? ORDER BY id", queryId);
+    }
+
+    long retirementStatements(String fingerprint) throws SQLException {
+        try (var connection = administrator.getConnection();
+                var statement = connection.prepareStatement(
+                        "SELECT count(*) FROM query_retirement_statements WHERE statement_text LIKE ?")) {
+            statement.setString(1, fingerprint);
+            try (var rows = statement.executeQuery()) {
+                rows.next();
+                return rows.getLong(1);
+            }
+        }
     }
 
     long statementCalls(String fingerprint) throws SQLException {

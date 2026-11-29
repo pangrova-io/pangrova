@@ -2,7 +2,7 @@ package org.pangrova.worker.write;
 
 import org.pangrova.worker.enums.DmlOperation;
 import org.pangrova.worker.catalog.CatalogResourceResolver;
-import org.pangrova.common.concurrent.ThreadSafe;
+import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.batch.arrow.ColumnarBatch;
 import org.pangrova.batch.api.reader.ReadableBatch;
@@ -26,7 +26,7 @@ import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
-import static org.pangrova.common.util.Preconditions.checkNotNull;
+import static org.pangrova.common.validation.Preconditions.checkNotNull;
 
 /**
  * Adapts {@link NativeWriter} calls to {@link ConnectorPageSink} SPI.
@@ -63,6 +63,9 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
      * to avoid log flooding while still providing visibility into long-running write tasks.
      */
     static final int BATCH_LOG_INTERVAL = 1000;
+
+    /** Leaves space for IPC framing beyond the Native wire limit after Arrow buffer rounding. */
+    private static final long BATCH_DECODE_MEMORY_BYTES = 16L * 1024 * 1024;
 
     /** Nanoseconds per millisecond, for elapsed-time conversion. */
     private static final long NANOS_PER_MILLI = 1_000_000;
@@ -253,7 +256,7 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
             NativeWriteSession ws) {
         try (BufferAllocator allocator =
                         sharedAllocator.newChildAllocator(
-                                "batch-decode-" + writeHandle, 0, 16L * 1024 * 1024);
+                                "batch-decode-" + writeHandle, 0, BATCH_DECODE_MEMORY_BYTES);
                 ColumnarBatch decoded = ColumnarBatch.open(data, allocator, rowCount, columnCount);
                 ReadableBatch projected =
                         WritePageProjector.projectToWriteSchema(

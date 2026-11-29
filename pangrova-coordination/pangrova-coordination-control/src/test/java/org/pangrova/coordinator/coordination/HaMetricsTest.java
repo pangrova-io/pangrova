@@ -13,7 +13,7 @@ import java.util.function.Supplier;
 
 import org.pangrova.coordinator.testinfra.SharedPostgresContainer;
 import org.pangrova.persistence.coordination.memory.lease.InMemoryDistributedLease;
-import org.pangrova.persistence.query.api.state.RecoveredTaskDrainJournal.DrainOutcome;
+import org.pangrova.persistence.query.api.enums.RecoveredTaskDrainOutcome;
 import org.pangrova.persistence.query.api.state.StateJournalConfig;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal;
@@ -199,7 +199,7 @@ class HaMetricsTest {
             assertThat(owner.releaseLocallyDrainedQuery(predecessor, journal.durableRetirement())).isFalse();
             assertThat(successor.releaseDrainedRecoveryClaim(claim, false)).isFalse();
             assertThat(metricsProvider.counter(metric)).isEqualTo(1);
-            assertThat(journal.confirmRecoveredTaskDrains(claim)).isEqualTo(DrainOutcome.CONFIRMED);
+            assertThat(journal.confirmRecoveredTaskDrains(claim)).isEqualTo(RecoveredTaskDrainOutcome.CONFIRMED);
             assertThat(metricsProvider.counter(metric)).isEqualTo(1);
             assertThat(successor.releaseDrainedRecoveryClaim(claim, false)).isTrue();
             assertThat(owner.isQueryRetired(predecessor.executionId())).isTrue();

@@ -6,3 +6,11 @@ paths = [
   "../deps-download/lance-sdk-owned/lance-file-0.20.0",
   "../deps-download/lance-sdk-owned/lance-io-0.20.0",
 ]
+
+# Cargo paths overrides select by name. A registry patch selects the matching
+# 0.10.2 version while DataFusion retains the published 0.11.2 package.
+[patch.crates-io]
+object_store = { path = "../deps-download/object-store-owned/object_store-0.10.2" }
+
+[resolver]
+lockfile-path = "../deps-download/object-store-owned/Cargo.lock"

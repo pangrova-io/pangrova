@@ -9,6 +9,7 @@ import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
 import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.shuffle.api.ShuffleCommitReceipt.ReadRange;
 import org.pangrova.shuffle.security.enums.CapabilityOperation;
+import org.pangrova.shuffle.server.ShuffleObjectStorage.ManifestWriteReceipt;
 
 import static org.pangrova.shuffle.server.ShuffleServiceModel.Allocation;
 import static org.pangrova.shuffle.server.ShuffleServiceModel.CleanupCommand;
@@ -74,6 +75,9 @@ interface ShuffleLifecycleStore extends ShuffleCleanupStore, AutoCloseable {
 
     void settleManifestWrite(String reservation, String shuffleId, String objectKey);
 
+    /** Acknowledges an exact PUT that the object store rejected, including after reservation expiry. */
+    void settleRejectedManifestWrite(String reservation, String shuffleId, String objectKey);
+
     @Override
     void close();
 }
@@ -81,8 +85,8 @@ interface ShuffleLifecycleStore extends ShuffleCleanupStore, AutoCloseable {
 /** Durable cleanup claim, paging, lease-renewal, and completion boundary. */
 interface ShuffleCleanupStore {
 
-    /** Settles expired manifest PUTs whose unique object keys are visible before deletion. */
-    void settleVisibleManifestWrites(String shuffleId, List<String> keys);
+    /** Settles an expired manifest PUT using the exact reservation on the stored object. */
+    void settleVisibleManifestWrites(String shuffleId, List<ManifestWriteReceipt> receipts);
 
     /** Claims one durable prefix tombstone for a bounded compensation sweep. */
     Optional<String> claimUncertainSweep(String owner, long leaseMillis);
@@ -159,11 +163,9 @@ final class ShuffleCleanupCoordinator {
                 break;
             }
             String id = shuffleId.orElseThrow();
-            String after = null;
             do {
                 store.renewUncertainSweep(id, owner, LEASE_MILLIS);
-                after = deleteObjectPage(id, after, true);
-            } while (after != null);
+            } while (deleteObjectPage(id, true));
             store.completeUncertainSweep(id, owner, UNCERTAIN_SWEEP_INTERVAL_MILLIS);
             swept++;
         }
@@ -190,24 +192,25 @@ final class ShuffleCleanupCoordinator {
     }
 
     private void deleteObjectPrefix(CleanupPlan plan, String shuffleId) {
-        String objectAfter = null;
         do {
             store.renewCleanup(plan, lease(plan.leaseOwner()));
-            objectAfter = deleteObjectPage(shuffleId, objectAfter, plan.recoverWrites());
-        } while (objectAfter != null);
+        } while (deleteObjectPage(shuffleId, plan.recoverWrites()));
     }
 
-    private String deleteObjectPage(String shuffleId, String after, boolean recoverWrites) {
-        var page = objects.listPrefixPage(shuffleId + "/", after, PAGE_SIZE);
+    private boolean deleteObjectPage(String shuffleId, boolean recoverWrites) {
+        // A deleted version is not a stable continuation marker. The next bounded page starts at the prefix.
+        var page = objects.listVersions(shuffleId + "/", PAGE_SIZE);
         if (recoverWrites) {
             String nodePrefix = ShufflePartitionManifest.nodePrefix(shuffleId);
-            List<String> manifestKeys = page.keys().stream().filter(key -> key.startsWith(nodePrefix)).toList();
-            if (!manifestKeys.isEmpty()) {
-                store.settleVisibleManifestWrites(shuffleId, manifestKeys);
+            var receipts = page.versions().stream()
+                    .filter(version -> !version.deleteMarker() && version.key().startsWith(nodePrefix))
+                    .map(objects::manifestWriteReceipt).flatMap(Optional::stream).toList();
+            if (!receipts.isEmpty()) {
+                store.settleVisibleManifestWrites(shuffleId, receipts);
             }
         }
-        objects.delete(page.keys());
-        return page.next();
+        objects.deleteVersions(page.versions());
+        return page.truncated();
     }
 
     private CleanupLease lease(String owner) {

@@ -103,7 +103,7 @@ public final class ReadBindingSdkFixture implements AutoCloseable {
             return org.pangrova.coordinator.query.execution.split.SplitFetcher.fetchRawConnectorSplits(
                     List.of(descriptor), bootstrap.catalogRegistry(), overrides,
                     binding.declaration().metadata().columns(), admitted,
-                    org.pangrova.connector.api.metadata.SplitPlanningBudget.FileGranularity.WHOLE_OBJECT);
+                    org.pangrova.connector.api.enums.FileGranularity.WHOLE_OBJECT);
         } finally {
             state.tryTransition(QueryState.CANCELLED);
             tracker.sealQueryIssuance(context.queryId());

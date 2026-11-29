@@ -59,7 +59,12 @@ The connector rejects a mutation scan above 1,024 files, 100,000 records, or
 64 MiB of file data. The ordered CDC range also has a 16 MiB payload limit.
 Append-only Iceberg streams continue to use the append sink.
 The Coordinator admits up to 1,000 source offsets per partition in each
-publication cycle. After a role upgrade, stream generations with unresolved
+publication cycle. An empty poll can occur while records are still available.
+If the provider reports an exclusive end below the admitted range end, the batch
+fails before publication and offset acknowledgement. A record at or beyond
+the range end can establish that a compacted interval was traversed.
+
+After a role upgrade, stream generations with unresolved
 legacy transactions require reconciliation before they can ingest new offsets.
 
 The identifier after `FROM` selects a source provider on the Coordinator. Kafka is

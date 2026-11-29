@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.http.endpoint;
 
+import org.pangrova.server.coordinator.http.enums.QueryPeerOperation;
 import jakarta.ws.rs.container.AsyncResponse;
 import jakarta.ws.rs.container.CompletionCallback;
 import jakarta.ws.rs.container.ConnectionCallback;
@@ -10,7 +11,7 @@ import org.pangrova.common.client.query.QueryOwnerEndpoint;
 import org.pangrova.common.client.query.QueryStatusResponse;
 import org.pangrova.common.enums.QueryWaitTarget;
 import org.pangrova.common.json.JsonMapperFactory;
-import org.pangrova.common.util.DigestUtils;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.transport.http.client.HttpClientConfig;
 import org.pangrova.transport.http.client.HttpClientFactory;
 import org.pangrova.transport.http.client.ManagedHttpClient;
@@ -52,8 +53,6 @@ public final class QueryPeerRouting implements AutoCloseable {
     private static final byte COMMAND_DOMAIN = 2;
     private static final byte RESPONSE_DOMAIN = 3;
 
-    enum Operation { STATE, CANCEL, PROFILE, FLAME_GRAPH }
-
     record Observation(long afterVersion, long waitMillis, QueryWaitTarget target, String observer) {
     }
 
@@ -61,7 +60,7 @@ public final class QueryPeerRouting implements AutoCloseable {
     }
 
     record Command(String coordinatorId, String incarnation, String queryId, String principal,
-            Operation operation, Observation observation, UUID requestId, long expiresAtMs) {
+            QueryPeerOperation operation, Observation observation, UUID requestId, long expiresAtMs) {
     }
 
     private final byte[] key;
@@ -84,7 +83,7 @@ public final class QueryPeerRouting implements AutoCloseable {
     }
 
     boolean forward(String ticket, String queryId, String principal, QueryOwnerEndpoint local,
-            Operation operation, Observation observation, AsyncResponse response) {
+            QueryPeerOperation operation, Observation observation, AsyncResponse response) {
         Route route = readRoute(ticket);
         if (route == null || !queryId.equals(route.queryId()) || !principal.equals(route.principal())
                 || local.coordinatorId().equals(route.owner().coordinatorId())) {
@@ -103,7 +102,7 @@ public final class QueryPeerRouting implements AutoCloseable {
         return true;
     }
 
-    private void send(Route route, Operation operation, Observation observation, AsyncResponse response) {
+    private void send(Route route, QueryPeerOperation operation, Observation observation, AsyncResponse response) {
         long timeoutMs = DELIVERY_MS + (observation == null ? 0 : observation.waitMillis());
         var owner = route.owner();
         var command = new Command(owner.coordinatorId(), owner.incarnation(), route.queryId(), route.principal(),
@@ -138,7 +137,7 @@ public final class QueryPeerRouting implements AutoCloseable {
         });
     }
 
-    private Response relay(HttpResponse<byte[]> reply, String requestSignature, Operation operation) {
+    private Response relay(HttpResponse<byte[]> reply, String requestSignature, QueryPeerOperation operation) {
         int status = reply.statusCode();
         String signature = reply.headers().firstValue(SIGNATURE).orElse(null);
         var family = Response.Status.Family.familyOf(status);
@@ -162,7 +161,7 @@ public final class QueryPeerRouting implements AutoCloseable {
                 || command.expiresAtMs() - now > MAX_COMMAND_LIFETIME_MS + CLOCK_SKEW_MS
                 || command.queryId() == null || command.principal() == null || command.principal().isBlank()
                 || command.requestId() == null || command.operation() == null
-                || (command.operation() == Operation.STATE) != (command.observation() != null)) {
+                || (command.operation() == QueryPeerOperation.STATE) != (command.observation() != null)) {
             return null;
         }
         return command;
@@ -175,8 +174,8 @@ public final class QueryPeerRouting implements AutoCloseable {
         return ENCODER.encodeToString(mac.doFinal(body));
     }
 
-    static String mediaType(Operation operation, int status) {
-        return operation == Operation.FLAME_GRAPH && status == Response.Status.OK.getStatusCode()
+    static String mediaType(QueryPeerOperation operation, int status) {
+        return operation == QueryPeerOperation.FLAME_GRAPH && status == Response.Status.OK.getStatusCode()
                 ? "image/svg+xml" : MediaType.APPLICATION_JSON;
     }
 
@@ -212,7 +211,7 @@ public final class QueryPeerRouting implements AutoCloseable {
     }
 
     private Mac mac(byte domain) {
-        Mac mac = DigestUtils.hmacSha256(key);
+        Mac mac = Sha256Digests.hmacSha256(key);
         mac.update(domain);
         return mac;
     }

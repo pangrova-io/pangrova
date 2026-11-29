@@ -39,6 +39,10 @@ command -v rustc >/dev/null 2>&1 || die "rustc not found; install the pinned Rus
 bash "${SCRIPT_DIR}/prepare-lance-sdk.sh" prepare \
   "$(cd "${SCRIPT_DIR}/.." && pwd)/deps-download/lance-sdk-owned"
 
+bash "${SCRIPT_DIR}/prepare-lance-sdk.sh" prepare \
+  "$(cd "${SCRIPT_DIR}/.." && pwd)/deps-download/object-store-owned" object-store
+python3 "${SCRIPT_DIR}/lance-ffi-provenance.py" prepare-sdk-lock --root "${SCRIPT_DIR}/../.."
+
 if [ -z "${PROTOC:-}" ]; then
   if [ -x "${DEPS_PREFIX}/bin/protoc" ]; then
     PROTOC="${DEPS_PREFIX}/bin/protoc"

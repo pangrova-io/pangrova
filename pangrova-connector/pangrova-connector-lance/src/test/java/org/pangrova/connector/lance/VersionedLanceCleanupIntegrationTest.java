@@ -1,0 +1,147 @@
+package org.pangrova.connector.lance;
+
+import org.apache.arrow.memory.RootAllocator;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.connector.api.enums.SourceObjectPurpose;
+import org.pangrova.connector.api.metadata.SourceCleanupBatch;
+import org.pangrova.connector.api.metadata.SourceObjectPage;
+import org.pangrova.protocol.v2.LanceWriteFragment;
+import org.pangrova.protocol.v2.LanceWriteOperation;
+import org.pangrova.protocol.v2.ObjectStoreExecutionBinding;
+import org.pangrova.protocol.v2.S3ExecutionSettings;
+import org.pangrova.testing.testkit.ContainerTestBase;
+import org.pangrova.testing.testkit.MinioContainer;
+import org.testcontainers.containers.GenericContainer;
+
+import java.io.IOException;
+import java.net.URI;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/** An actual Native Lance write, PostgreSQL publication, and exact-version cleanup on MinIO. */
+class VersionedLanceCleanupIntegrationTest extends ContainerTestBase {
+    private static final String BUCKET = "lance-versions";
+    private static final String WAREHOUSE = "s3://" + BUCKET + "/warehouse";
+    private static final String URI_TABLE = WAREHOUSE + "/example.lance";
+    @TempDir Path directory;
+
+    @Test
+    void cleanupAfterReplacementAndDeleteMarkerRemovesOnlyTheVersionReturnedByTheWriter() throws Exception {
+        String user = "lance-test";
+        String password = UUID.randomUUID().toString();
+        try (var minio = MinioContainer.create().withEnv("MINIO_ROOT_USER", user)
+                .withEnv("MINIO_ROOT_PASSWORD", password).withCommand("server", "/data")) {
+            minio.start();
+            mc(minio, "alias", "set", "store", "http://127.0.0.1:9000", user, password);
+            mc(minio, "mb", "--with-lock", "store/" + BUCKET);
+            mc(minio, "version", "enable", "store/" + BUCKET);
+
+            var fixture = new LanceManagedSourceFixture("versioned-" + UUID.randomUUID(), WAREHOUSE,
+                    (uri, ref) -> readVersion(minio, key(uri, ref.getRelativeObjectKey()), ref.getS3VersionId()));
+            String endpoint = new URI("http", null, minio.getHost(), minio.getMappedPort(9000),
+                    null, null, null).toString();
+            var binding = ObjectStoreExecutionBinding.newBuilder().setCatalog(fixture.catalog())
+                    .setWarehouseUri(WAREHOUSE).setTenantId(LanceManagedSourceFixture.TENANT)
+                    .setS3(S3ExecutionSettings.newBuilder().setEndpoint(endpoint).setRegion("us-east-1")
+                            .setAccessKey(user).setSecretKey(password).setPathStyleAccess(true)).build();
+            var sdk = new LanceNativeSdkFixture(fixture, directory, binding);
+            var input = LancePgSdkTestInputs.stream(directory, "versioned", 7, 11);
+            var allocation = sdk.allocate(input, URI_TABLE, "versioned",
+                    LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE, 0, 0, LancePgSdkTestInputs.SCHEMA);
+            byte[] fragment = sdk.write(input, allocation);
+            var sidecar = LanceWriteFragment.parseFrom(fragment).getTransaction();
+            String path = key(URI_TABLE, sidecar.getRelativeObjectKey());
+            String original = sidecar.getS3VersionId();
+            assertThat(versions(minio, path)).containsExactlyEntriesOf(Map.of(original, false));
+            byte[] written = readVersion(minio, path, original);
+            mc(minio, "cp", "--version-id", original, path, "/tmp/same-sidecar");
+            mc(minio, "cp", "/tmp/same-sidecar", path);
+            mc(minio, "rm", path);
+            var remaining = versions(minio, path);
+            assertThat(remaining.remove(original)).isFalse();
+            assertThat(remaining).hasSize(2).containsValues(true, false);
+            String replacement = remaining.entrySet().stream().filter(entry -> !entry.getValue())
+                    .map(Map.Entry::getKey).findFirst().orElseThrow();
+
+            var pages = sdk.prepare(allocation, List.of(fragment));
+            var accepted = sdk.accept(allocation, pages);
+            var request = fixture.cleanupRequest(allocation.executionId()).orElseThrow();
+            assertThat(request.getObjectsList()).singleElement().satisfies(object -> {
+                assertThat(object.getRelativePath()).isEqualTo(sidecar.getRelativeObjectKey());
+                assertThat(object.getS3VersionId()).isEqualTo(original);
+            });
+            var wrongVersion = List.of(new SourceObjectPage.ObjectReference(sidecar.getRelativeObjectKey(),
+                    sidecar.getSizeBytes(), SourceObjectPurpose.WINNER_SIDECAR, replacement));
+            var wrongReceipt = new SourceCleanupBatch(allocation.executionId(), request.getCommitFingerprint(),
+                    request.getCleanupId(), URI_TABLE, wrongVersion, SourceObjectPage.digest(wrongVersion));
+            assertThatThrownBy(() -> fixture.authority().completeCleanup(
+                    fixture.reservation(allocation.executionId()), wrongReceipt))
+                    .hasMessageContaining("differs from its authoritative reservation");
+            mc(minio, "legalhold", "set", "--version-id", original, path);
+            assertThatThrownBy(() -> sdk.cleanupPage(request)).hasMessageContaining("Exact S3 DELETE");
+            assertThat(versions(minio, path)).hasSize(3).containsEntry(original, false);
+            assertThat(fixture.cleanupRequest(allocation.executionId()).orElseThrow().getCleanupId())
+                    .isEqualTo(request.getCleanupId());
+            mc(minio, "legalhold", "clear", "--version-id", original, path);
+            var result = sdk.cleanupPage(request);
+            assertThat(result.getSdkJoined()).isTrue();
+            assertThat(result.getDeletedCount()).isEqualTo(1);
+            assertThat(versions(minio, path)).containsExactlyInAnyOrderEntriesOf(remaining);
+            assertThat(readVersion(minio, path, replacement)).isEqualTo(written);
+            // Simulate loss of the first clean-up reply before PostgreSQL acknowledges it.
+            var retry = fixture.cleanupRequest(allocation.executionId()).orElseThrow();
+            assertThat(retry.getCleanupId()).isEqualTo(request.getCleanupId());
+            fixture.completeCleanup(allocation.executionId(), sdk.cleanupPage(retry));
+            assertThat(fixture.cleanupRequest(allocation.executionId())).isEmpty();
+            assertThat(versions(minio, path)).containsExactlyInAnyOrderEntriesOf(remaining);
+            try (var allocator = new RootAllocator()) {
+                assertThat(sdk.read(accepted, allocator)).containsExactly(List.of(7), List.of(11));
+            }
+        }
+    }
+
+    private static String key(String dataset, String relativePath) {
+        return "store/" + dataset.substring("s3://".length()) + "/" + relativePath;
+    }
+
+    private byte[] readVersion(GenericContainer<?> minio, String path, String version) throws IOException {
+        mc(minio, "cp", "--version-id", version, path, "/tmp/observed-version");
+        var destination = directory.resolve("observation.pb");
+        minio.copyFileFromContainer("/tmp/observed-version", destination.toString());
+        return Files.readAllBytes(destination);
+    }
+
+    private static Map<String, Boolean> versions(GenericContainer<?> minio, String path) throws IOException {
+        var versions = new HashMap<String, Boolean>();
+        for (String line : mc(minio, "ls", "--versions", "--json", path).lines().toList()) {
+            var row = org.pangrova.common.json.JsonMapperFactory.shared().readTree(line);
+            assertThat(row.path("status").asText()).isEqualTo("success");
+            String id = row.path("versionId").asText();
+            assertThat(id).isNotBlank().isNotEqualTo("null");
+            assertThat(versions.put(id, row.path("isDeleteMarker").asBoolean())).isNull();
+        }
+        return versions;
+    }
+
+    private static String mc(GenericContainer<?> minio, String... args) throws IOException {
+        String[] command = new String[args.length + 1];
+        command[0] = "mc";
+        System.arraycopy(args, 0, command, 1, args.length);
+        try {
+            var result = minio.execInContainer(command);
+            if (result.getExitCode() != 0) throw new IOException("MinIO client " + args[0] + " failed: " + result.getStderr());
+            return result.getStdout();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IOException("MinIO client interrupted", interrupted);
+        }
+    }
+}

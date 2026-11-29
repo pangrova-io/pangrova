@@ -16,12 +16,12 @@ import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAncho
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
-import org.pangrova.persistence.jdbc.support.SchemaMigrationRunner;
+import org.pangrova.persistence.jdbc.migration.SchemaMigrationRunner;
 import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
 import org.pangrova.metadata.testinfra.GenerationAuthorityFixtures;
 import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
-import org.pangrova.protocol.write.NativeWriteBindings;
-import org.pangrova.protocol.source.SourceSnapshotBindings;
+import org.pangrova.protocol.write.NativeWriteBinder;
+import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.rest.catalog.CatalogDeploymentResponse;
 import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
@@ -102,6 +102,14 @@ public final class LanceManagedSourceFixture {
     private final Map<String, org.pangrova.connector.api.metadata.SourcePublicationReservation> reservations
             = new ConcurrentHashMap<>();
 
+    @FunctionalInterface
+    interface SidecarReader {
+        byte[] read(String uri, org.pangrova.protocol.v2.LanceTransactionReference reference)
+                throws java.io.IOException;
+    }
+
+    private final SidecarReader sidecarReader;
+
     public LanceManagedSourceFixture() {
         this("test-lance", java.nio.file.Path.of(System.getProperty("java.io.tmpdir")));
     }
@@ -113,6 +121,19 @@ public final class LanceManagedSourceFixture {
 
     LanceManagedSourceFixture(String catalogName, java.nio.file.Path warehouse,
             CurrentModelAuthority models, ExecutionTransactionFence executionFence) {
+        this(catalogName, warehouse.toAbsolutePath().normalize().toString(), models, executionFence,
+                LanceManagedSourceFixture::readLocalSidecar);
+    }
+
+    LanceManagedSourceFixture(String catalogName, String warehouse, SidecarReader sidecarReader) {
+        this(catalogName, warehouse, GenerationAuthorityFixtures.modelAuthority(),
+                new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence(),
+                sidecarReader);
+    }
+
+    private LanceManagedSourceFixture(String catalogName, String warehouse, CurrentModelAuthority models,
+            ExecutionTransactionFence executionFence, SidecarReader sidecarReader) {
+        this.sidecarReader = sidecarReader;
         var postgres = LanceCatalogTestDatabase.instance();
         dataSource.setURL(postgres.getJdbcUrl());
         dataSource.setUser(postgres.getUsername());
@@ -121,7 +142,7 @@ public final class LanceManagedSourceFixture {
         var metadata = new PostgresCatalogDeploymentRepository(dataSource);
         var descriptor = metadata.getCatalogDescriptor(catalogName).orElseGet(() -> {
             var created = new CatalogDescriptor(catalogName, CatalogType.CONNECTOR, "lance", CatalogState.ACTIVE,
-                    Map.of("warehouse", warehouse.toAbsolutePath().normalize().toString()),
+                    Map.of("warehouse", warehouse),
                     "Real PG authority for SDK fixtures", Set.of(), UUID.randomUUID().toString(), 1);
             metadata.saveCatalogDescriptor(created);
             return created;
@@ -264,7 +285,7 @@ public final class LanceManagedSourceFixture {
     public Optional<AcceptedSourceSnapshotRef> accepted(String execution) {
         var entry = journal.getEntry(execution).orElseThrow();
         return store.accepted(allocation(execution).output(), entry.fragments(), entry.commitContext())
-                .map(value -> SourceSnapshotBindings.encode(value.reference(), catalog));
+                .map(value -> SourceSnapshotCodec.encode(value.reference(), catalog));
     }
 
     public PrepareDistributedWriteRequest reserve(String execution, List<byte[]> fragments) throws Exception {
@@ -288,7 +309,7 @@ public final class LanceManagedSourceFixture {
                         .setManifestRelativePath(reservation.manifestRelativePath()))
                 .setObjectPageSize(SourceObjectPage.MAX_PAGE_OBJECTS);
         if (output.acceptedBase() != null) request.getReservationBuilder()
-                .setBaseSnapshot(SourceSnapshotBindings.encode(output.acceptedBase(), catalog));
+                .setBaseSnapshot(SourceSnapshotCodec.encode(output.acceptedBase(), catalog));
         for (byte[] bytes : fragments) {
             var fragment = LanceWriteFragment.parseFrom(bytes);
             request.addFragments(DistributedWriteFragment.newBuilder().setTaskAttempt(fragment.getTaskAttempt())
@@ -335,11 +356,12 @@ public final class LanceManagedSourceFixture {
                 ProtocolChecksums.sha256(result.toByteArray()).getDigest().toByteArray());
         var header = result.getPublication();
         var publication = new org.pangrova.connector.api.metadata.PreparedSourcePublication(
-                SourceSnapshotBindings.decode(header.getCandidate(), catalog), header.getRowCount(), header.getObjectsCount(),
+                SourceSnapshotCodec.decode(header.getCandidate(), catalog), header.getRowCount(), header.getObjectsCount(),
                 sha(header.getObjectsSha256()), header.getInheritedMembership());
         authority.registerObjects(reservation, publication, new SourceObjectPage(page.getPageIndex(), page.getAfterPath(),
                 page.getObjectsList().stream().map(object -> new SourceObjectPage.ObjectReference(
-                        object.getRelativePath(), object.getSizeBytes(), objectPurpose(object.getPurpose()))).toList(), sha(page.getSha256()), page.getIsLast()));
+                        object.getRelativePath(), object.getSizeBytes(), objectPurpose(object.getPurpose()),
+                        object.getS3VersionId())).toList(), sha(page.getSha256()), page.getIsLast()));
         return publication;
     }
 
@@ -357,7 +379,7 @@ public final class LanceManagedSourceFixture {
                 || !Arrays.equals(committed.publication().manifestSha256(), accepted.manifestDigest())) {
             throw new IllegalStateException("PG acceptance and durable journal are not the same publication");
         }
-        return SourceSnapshotBindings.encode(accepted.reference(), catalog);
+        return SourceSnapshotCodec.encode(accepted.reference(), catalog);
     }
 
     /** Returns only formal references loaded from accepted current/historical PostgreSQL rows. */
@@ -365,7 +387,7 @@ public final class LanceManagedSourceFixture {
         var current = store.load(catalog.getCatalogName(), TENANT, new SchemaTableName("sdk", "t_" + digest(uri)));
         if (current == null || current.version() == 0) throw new IllegalStateException("No accepted source");
         var selector = version == 0 ? current : (LanceTableHandle) current.withTimeTravelSnapshot(Long.toString(version));
-        return SourceSnapshotBindings.encode(store.loadSnapshot(selector).reference(), catalog);
+        return SourceSnapshotCodec.encode(store.loadSnapshot(selector).reference(), catalog);
     }
 
     public org.pangrova.connector.api.metadata.DistributedWriteAbortReceipt abort(String execution) {
@@ -392,21 +414,28 @@ public final class LanceManagedSourceFixture {
         var reservation = Optional.ofNullable(reservations.get(execution)).orElseThrow();
         return authority.reserveCleanup(reservation).map(batch -> {
             cleanupBatches.put(batch.cleanupId(), batch);
-            var request = org.pangrova.protocol.v2.CleanupSourceObjectsRequest.newBuilder().setCatalog(catalog)
-                    .setSecurity(SecurityContext.newBuilder().setTenantId(TENANT).setPrincipal(PRINCIPAL))
-                    .setExecutionId(execution).setCommitFingerprint(batch.fingerprint()).setExecutionOwner(owner(owned.get(execution)))
-                    .setControlEpoch(1).setDeadlineEpochMs(Instant.now().plusSeconds(30).toEpochMilli())
-                    .setCleanupId(batch.cleanupId()).setDatasetUri(batch.datasetUri())
-                    .setObjectsSha256(org.pangrova.protocol.v2.Checksum.newBuilder()
-                            .setAlgorithm(org.pangrova.protocol.v2.Checksum.Algorithm.ALGORITHM_SHA256)
-                            .setDigest(ByteString.copyFrom(batch.sha256())));
-            for (var object : batch.objects()) request.addObjects(org.pangrova.protocol.v2.PreparedSourceObject.newBuilder()
-                    .setRelativePath(object.relativePath()).setSizeBytes(object.sizeBytes())
-                    .setPurpose(object.purpose() == SourceObjectPurpose.SOURCE
-                            ? org.pangrova.protocol.v2.SourceObjectPurpose.SOURCE_OBJECT_PURPOSE_SOURCE
-                            : org.pangrova.protocol.v2.SourceObjectPurpose.SOURCE_OBJECT_PURPOSE_WINNER_SIDECAR));
-            return request.build();
+            return legacyCleanupRequest(batch);
         });
+    }
+
+    org.pangrova.protocol.v2.CleanupSourceObjectsRequest legacyCleanupRequest(
+            org.pangrova.connector.api.metadata.SourceCleanupBatch batch) {
+        String execution = batch.executionId();
+        var request = org.pangrova.protocol.v2.CleanupSourceObjectsRequest.newBuilder().setCatalog(catalog)
+                .setSecurity(SecurityContext.newBuilder().setTenantId(TENANT).setPrincipal(PRINCIPAL))
+                .setExecutionId(execution).setCommitFingerprint(batch.fingerprint()).setExecutionOwner(owner(owned.get(execution)))
+                .setControlEpoch(1).setDeadlineEpochMs(Instant.now().plusSeconds(30).toEpochMilli())
+                .setCleanupId(batch.cleanupId()).setDatasetUri(batch.datasetUri())
+                .setObjectsSha256(org.pangrova.protocol.v2.Checksum.newBuilder()
+                        .setAlgorithm(org.pangrova.protocol.v2.Checksum.Algorithm.ALGORITHM_SHA256)
+                        .setDigest(ByteString.copyFrom(batch.sha256())));
+        for (var object : batch.objects()) request.addObjects(org.pangrova.protocol.v2.PreparedSourceObject.newBuilder()
+                .setRelativePath(object.relativePath()).setSizeBytes(object.sizeBytes())
+                .setS3VersionId(object.s3VersionId())
+                .setPurpose(object.purpose() == SourceObjectPurpose.SOURCE
+                        ? org.pangrova.protocol.v2.SourceObjectPurpose.SOURCE_OBJECT_PURPOSE_SOURCE
+                        : org.pangrova.protocol.v2.SourceObjectPurpose.SOURCE_OBJECT_PURPOSE_WINNER_SIDECAR));
+        return request.build();
     }
 
     public void completeCleanup(String execution, org.pangrova.protocol.v2.CleanupSourceObjectsResult result) {
@@ -428,7 +457,7 @@ public final class LanceManagedSourceFixture {
                 var fragment = LanceWriteFragment.parseFrom(bytes);
                 var attempt = fragment.getTaskAttempt();
                 var reference = fragment.getTransaction();
-                String prefix = NativeWriteBindings.attemptPrefix(nativeOutput.stagingPrefix(), attempt);
+                String prefix = NativeWriteBinder.attemptPrefix(nativeOutput.stagingPrefix(), attempt);
                 if (fragment.getContractVersion() != 2 || !fragment.getDatasetUri().equals(nativeOutput.datasetUri())
                         || !fragment.getWriteId().equals(nativeOutput.writeId())
                         || fragment.getOperation() != operation(nativeOutput.operation())
@@ -451,11 +480,10 @@ public final class LanceManagedSourceFixture {
                 if (reference.getSizeBytes() <= 0 || reference.getSizeBytes() > 64L * 1024 * 1024) {
                     throw new IllegalArgumentException("Fixture sidecar is unbounded");
                 }
-                var path = java.nio.file.Path.of(nativeOutput.datasetUri()).resolve(reference.getRelativeObjectKey());
-                if (java.nio.file.Files.size(path) != reference.getSizeBytes()) {
+                byte[] actual = sidecarReader.read(nativeOutput.datasetUri(), reference);
+                if (actual.length != reference.getSizeBytes()) {
                     throw new IllegalArgumentException("Actual fixture sidecar size differs from its receipt");
                 }
-                byte[] actual = java.nio.file.Files.readAllBytes(path);
                 if (!ProtocolChecksums.sha256(actual).equals(reference.getSha256())) {
                     throw new IllegalArgumentException("Actual fixture sidecar SHA-256 differs from its receipt");
                 }
@@ -463,6 +491,15 @@ public final class LanceManagedSourceFixture {
                 throw new IllegalArgumentException("Fixture winner does not name an actual Native sidecar", failure);
             }
         }
+    }
+
+    private static byte[] readLocalSidecar(String uri, org.pangrova.protocol.v2.LanceTransactionReference reference)
+            throws java.io.IOException {
+        var path = java.nio.file.Path.of(uri).resolve(reference.getRelativeObjectKey());
+        if (java.nio.file.Files.size(path) != reference.getSizeBytes()) {
+            throw new IllegalArgumentException("Actual fixture sidecar size differs from its receipt");
+        }
+        return java.nio.file.Files.readAllBytes(path);
     }
 
     public WriteOutputBinding allocatedBinding(String execution) { return allocation(execution).binding(); }
@@ -479,7 +516,7 @@ public final class LanceManagedSourceFixture {
                 .setPartitionId(partitionId).setPlanEpoch(1).setAttemptId(0).setFencingToken(allocation.anchor().fencingToken())
                 .setTaskId("task-" + partitionId).setControlEpoch(1).setExecutionOwner(owner(allocation.anchor())).build();
         return new Allocation(allocation.executionId(), allocation.output(), allocation.binding(), allocation.anchor(),
-                identity, NativeWriteBindings.attemptPrefix(allocation.output().allocation().stagingPrefix(), identity));
+                identity, NativeWriteBinder.attemptPrefix(allocation.output().allocation().stagingPrefix(), identity));
     }
 
     private WriteOutputBinding binding(LanceOutputHandle output) {
@@ -496,7 +533,7 @@ public final class LanceManagedSourceFixture {
                 .setWriteId(nativeOutput.writeId()).setGeneration(nativeOutput.generation())
                 .setTransactionStagingPrefix(nativeOutput.stagingPrefix()).setAllocationStagingPrefix(nativeOutput.stagingPrefix())
                 .addAllWriteColumnNames(nativeOutput.writeColumnNames());
-        if (output.acceptedBase() != null) lance.setBaseSnapshot(SourceSnapshotBindings.encode(output.acceptedBase(), catalog));
+        if (output.acceptedBase() != null) lance.setBaseSnapshot(SourceSnapshotCodec.encode(output.acceptedBase(), catalog));
         return WriteOutputBinding.newBuilder().setLance(lance).build();
     }
 

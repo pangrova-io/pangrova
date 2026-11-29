@@ -2,6 +2,7 @@ package org.pangrova.coordinator.query;
 
 import org.pangrova.coordinator.query.execution.QueryDispatcher;
 import org.pangrova.coordinator.query.execution.QueryDispatcherContext;
+import org.pangrova.planner.adaptivequery.AdaptiveQueryConfig;
 import org.pangrova.planner.analysis.PangrovaPlanner;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
@@ -35,18 +36,15 @@ class PlannerAdvancedFeatureIntegrationStatusTest {
     // AQE — Adaptive Query Execution
     // ----------------------------------------------------------------
     @Nested
-    @DisplayName("AQE: AdaptiveQueryExecutor ↔ QueryDispatcher")
+    @DisplayName("AQE configuration in QueryDispatcher")
     class AdaptiveQueryExecutionIntegrationStatus {
 
         @Test
-        @DisplayName("QueryDispatcherContext references AdaptiveQueryExecutor")
+        @DisplayName("QueryDispatcherContext exposes the selected AQE configuration")
         void dependenciesContainAqe() {
-            Set<String> fieldTypeNames = Arrays.stream(QueryDispatcherContext.class.getDeclaredFields())
-                    .map(f -> f.getType().getSimpleName())
-                    .collect(Collectors.toSet());
-
-            assertTrue(fieldTypeNames.contains("AdaptiveQueryExecutor"),
-                    "AQE AdaptiveQueryExecutor should be integrated into QueryDispatcherContext");
+            assertTrue(Arrays.stream(QueryDispatcherContext.class.getRecordComponents())
+                    .anyMatch(component -> component.getName().equals("adaptiveQueryConfig")
+                            && component.getType().equals(AdaptiveQueryConfig.class)));
         }
 
         @Test
@@ -126,11 +124,11 @@ class PlannerAdvancedFeatureIntegrationStatusTest {
         @Test
         @DisplayName("AQE classes are loadable")
         void adaptiveQueryClassesExist() throws ClassNotFoundException {
-            Class.forName("org.pangrova.planner.adaptive.AdaptiveQueryExecutor");
-            Class.forName("org.pangrova.planner.adaptive.PartitionCoalescer");
-            Class.forName("org.pangrova.planner.adaptive.SkewJoinHandler");
-            Class.forName("org.pangrova.planner.adaptive.ShuffleStageStats");
-            Class.forName("org.pangrova.planner.api.adaptive.ReOptimizationResult");
+            Class.forName("org.pangrova.planner.adaptivequery.AdaptiveQueryExecutor");
+            Class.forName("org.pangrova.planner.adaptivequery.PartitionCoalescer");
+            Class.forName("org.pangrova.planner.adaptivequery.SkewJoinHandler");
+            Class.forName("org.pangrova.planner.adaptivequery.ShuffleStageStats");
+            Class.forName("org.pangrova.planner.api.adaptivequery.ReOptimizationResult");
         }
 
         @Test
