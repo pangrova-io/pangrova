@@ -5,19 +5,81 @@ description: "Pangrova 查询与写入优化、Java 类型和包更名及单机�
 
 # Pangrova 执行链路与代码命名实施计划
 
-## 剩余同机验收 {#remaining-work}
+## 验收状态 {#acceptance-status}
 
-- 归档和核对实际执行方法。
-- 复跑慢速 Native 读取、目录阻塞、Shuffle 倾斜、索引检索、后台维护、宽表写入，采集 JFR，核对 CLI 的基线和候选对照，核对客户端首末行、EOF 和确认排空的交错对照，完成 300 次长稳及 SQL、I/O、CPU 和内存汇总。
-- 使用同源 Linux 发布镜像在本机 Docker 验证 Coordinator 重启、Worker 替换和物理资源释放。
+A1–A13、B1–B8、N1–N4 的同机本地验收已全部关闭；61 个类型、22 个旧包和 11 处保留声明的矩阵已复核。托管 CI 在 PR 中单独跟踪，不由本地结果推定。
 
 ## 实施记录 {#implementation-evidence}
 
-2026-11-29 21:06 CST 的同机验收记录。首轮全量回归退出码 1，已报告 17,068 例，失败 0，错误 1，跳过 3。独立 JVM 已通过 8/8 组，补充场景已通过 2/8 项。保留原始 MinIO 就绪探针 EOF。对应测试类在隔离环境复验 9/9 通过。原参数单独复验 1/1 通过。原始连接由哪一端关闭未能从日志判定。首轮 153 个项目中 152 个通过，集成测试项目的独立复验覆盖已核对。 同源 Linux 镜像已构建。
+2026-11-29 21:35 CST 的同机验收记录。首轮全量回归退出码 1，已报告 17,068 例，失败 0，错误 1，跳过 3。独立 JVM 已通过 8/8 组，补充场景已通过 8/8 项。保留原始 MinIO 就绪探针 EOF。对应测试类在隔离环境复验 9/9 通过。原参数单独复验 1/1 通过。原始连接由哪一端关闭未能从日志判定。首轮 153 个项目中 152 个通过，集成测试项目的独立复验覆盖已核对。常量查询的基线、候选首行 P95 分别为 29.643、25.100 ms，确认排空 P95 分别为 66.188、71.312 ms。Iceberg SUM的基线、候选首行 P95 分别为 75.368、62.231 ms，确认排空 P95 分别为 131.060、110.016 ms。交错对照共 96 个独立查询，覆盖末行和 EOF。已从原始 XML 核对 61 个回归方法和 20 个独立 JVM 方法。同源 Linux 镜像在本机 Docker 完成 Coordinator 重启与 Worker 替换，原始 JUnit 1/1 通过。
 
-基线 `2225d2d53` 含主线 `b63549583`。主机为 macOS arm64，8 核、16 GiB 内存，使用
-JDK 17、Docker、PostgreSQL 16 和 MinIO。历次命令、日志名、数据快照、SQL 计数、
-阶段时延、故障条件及结果可在以下固定版本复核。
+基线 `2225d2d53` 含主线 `b63549583`。本轮从 `408ec7e3f` 接续，实际运行代码候选为
+`257fd9f1f`；两者之间运行时源码无差异，后续仅有文档和 CI 工具测试变化。主机为
+macOS arm64，8 核、16 GiB 内存，使用 JDK 17、Docker、PostgreSQL 16、LDAP、本地
+Iceberg 仓库和 TLS Flight。历次命令、日志名、数据快照、SQL 计数、阶段时延、故障条件及
+结果可在以下固定版本复核。
+
+### 300 次长稳与资源归因
+
+2026-11-29 21:35–21:44 CST，在一个 Coordinator、两个独立 Worker JVM 和每条查询一个
+独立 CLI 进程的拓扑上完成 300 次计量查询；另有 6 次预热。驱动先创建随机表
+`spec_catalog.default.perf_27ee8ac0e7ec4132b01548e059620ada`，分三个文件写入
+`4, 5, 5`，再交替执行 `SELECT 21 + 21 AS answer` 和
+`SELECT SUM(id) AS answer FROM <table>`。每个计量结果均为单行 `42`，CLI 回执均为
+`FINISHED` 且 `resultConsumed=true`。本轮使用本地仓库，因此 S3 SDK 计数为零；MinIO
+的专项证据由 B7/B8 批次保留。
+
+| 工作负载 | 样本 | CLI 完成 P50/P95 ms | Flight 首批 P50/P95 ms | Flight EOF P50/P95 ms | 传输完成 P50/P95 ms | 物理排空 P50/P95 ms | 吞吐 qps |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 常量 | 150 | 1472.691/1805.064 | 0.088/0.363 | 0.144/0.560 | 0.155/0.624 | 51.751/68.233 | 0.638 |
+| Iceberg SUM | 150 | 1488.056/1796.336 | 0.086/0.279 | 0.139/0.586 | 0.150/0.648 | 54.588/67.642 | 0.634 |
+| 合计 | 300 | 1477.284/1796.336 | 0.088/0.279 | 0.142/0.561 | 0.153/0.634 | 53.314/67.642 | 0.636 |
+
+吞吐按顺序执行的 300 次客户端耗时与排空观测之和计算，不含预热和建表。同一夹具的
+96 查询交错对照（每种工作负载 24 次）中，基线 CLI P95 为 1652.411/1734.761 ms，
+物理排空 P95 为 64.585/63.737 ms；本次候选对应为 1805.064/1796.336 ms 和
+68.233/67.642 ms。基线样本较少且主机负载不同，该对照只用于量级和正确性，不作为
+统计显著性结论。首 50 次与末 50 次的 CLI P95 分别由 1981.680/1817.718 ms 降到
+1526.087/1537.362 ms；排空 P95 为 66.783/69.060 ms 和 66.000/63.185 ms，未出现
+持续上升。
+
+300 次查询共观测 750 个 task，全部带 Native 统计并进入
+`NATIVE_OWNER_RELEASED`，每次租户槽位均为零。journal SELECT 为 0，journal 新事件为
+600 条单语句 INSERT（每查询 2 条），catalog SELECT 为 0，原子查询退役为 300 次；
+spill、失败读取、拒绝和超时均为 0。Native 请求与返回字节均为 219,600，包含 450 次
+payload 调用和 900 次元数据调用；300 个 Flight payload batch 均记录首批、生产者 EOF
+和传输完成。状态 HTTP 共 1,800 次响应，请求体与响应体分别为 766,443 和 75,600 字节。
+
+| 角色 | 采样数 | 峰值 RSS MiB | 峰值 heap MiB | 采样 CPU 增量 s |
+| --- | ---: | ---: | ---: | ---: |
+| Coordinator | 154 | 442.36 | 143.65 | 25.60 |
+| Worker 1 | 154 | 235.97 | 97.47 | 7.98 |
+| Worker 2 | 154 | 232.78 | 92.17 | 8.05 |
+
+CPU 是已受理查询窗口内的进程 user/system 采样增量，不是角色整个生命周期的总 CPU；
+RSS 与 heap 为 3 秒间隔的采样峰值。成功关闭后工作区按夹具契约删除，逐查询结果和回执由
+驱动在运行时断言；原始 CSV、角色采样、汇总与日志保留在本机证据目录。
+
+本机独占计时驱动命令如下，`$EVIDENCE` 表示保留目录：
+
+```bash
+export JAVA_HOME="$JDK17_HOME"
+export PANGROVA_FINAL_JNI="$EVIDENCE/r13-new-native/release/libpangrova_native.dylib"
+python3 "$EVIDENCE/exclusive-r7-timing.py" bash "$EVIDENCE/run-qualified-r13-isolated.sh"
+# soak 阶段由上述驱动调用：
+bash "$EVIDENCE/run-acceptance-comparison-r13.sh" "$EVIDENCE/final-delivery-r13" soak
+SOAK_DIR="$EVIDENCE/comparison-soak.Czbyh9bo"
+python3 "$EVIDENCE/summarize-final-comparison.py" "$SOAK_DIR"
+python3 "$EVIDENCE/verify-final-soak.py" "$SOAK_DIR" - perf_27ee8ac0e7ec4132b01548e059620ada
+```
+
+`SOAK_DIR` 为 `comparison-soak.Czbyh9bo`。候选 runtime manifest SHA-256 为
+`9745c114e69021dbd055190a3f9b46436a22bef05c9254016f63af31287e1edf`，Native dylib 为
+`b995636a655cd39cf6276bee8fa92513bd6f38580769d0909efb011d750bdde2`；原始
+`1-candidate.csv` 与 `final-soak.json` 的 SHA-256 分别为
+`2789fb45363ad5f893fb3ba34fe203f18cefc067ded158de378a13a3ab4092ae` 和
+`5127b870805ff29ad80461747a562e50d7ffcb81cccb040ce0f407f5e8087f72`。汇总日志为
+`delivery-r13-isolated-soak-summary.txt`，环境记录为 `delivery-r13-isolated-host.txt`。
 
 - [冻结基线、A1–A10、B1–B8 与 Native 构建](https://github.com/pangrova-io/pangrova/blob/0a1679677d1b58ce7a8a17fb6287803b47bf9783/docs/development/execution-backlog.md#L13-L810)
 - [61 个类型、22 个旧包和 11 处保留声明的逐项矩阵](https://github.com/pangrova-io/pangrova/blob/62eb27a06f4839783a953fcf75c5a70f2fc2e01b/docs/development/execution-backlog.md#L378)
@@ -44,7 +106,7 @@ Lance 的版本化 S3 清理在 `beeb50077`、`7220d2c58` 接通原 PUT 版本�
 
 ## 交付与回退 {#delivery}
 
-同一组提交通过 [PR #127](https://github.com/pangrova-io/pangrova/pull/127) 交付。PR 记录变更、复现命令、测试结果及同机基线差异，并单独跟踪托管 CI 的状态。主线前进时复测受影响的范围。回退时按依赖逆序撤回完整批次，以同一版本重建相关角色并复验。
+同一组工程提交通过 [PR #127](https://github.com/pangrova-io/pangrova/pull/127) 交付。最终 300 次长稳记录由后续 docs-only 提交交付，不改变运行时代码。PR 记录变更、复现命令、测试结果及同机基线差异，并单独跟踪托管 CI 的状态。主线前进时复测受影响的范围。回退时按依赖逆序撤回完整批次，以同一版本重建相关角色并复验。
 
 ## 单机 Native 构建与验证 {#native-qualification}
 
