@@ -16,7 +16,7 @@ description: "Pangrova 查询与写入优化、Java 类型和包更名及单机�
 |---|---|---|
 | A11 · WP6 Shuffle 撤权、producer 停止与回收 | 已有读写 lease/window、终态封口、实际晚到对象清扫、双独立服务压力与逐窗口 SQL。存储明确返回 `NoSuchBucket` 时结清该次 PUT 预留 | 远端 PUT 响应未知且对象缺失时，仍需存储权威提供精确请求的终止或拒绝后续写入的证据。当前对象缺失时继续保留预留，等待确切退出 |
 | A12 · WP8 写入日志与 CDC 回执 | PostgreSQL、Kafka、Paimon/Iceberg 已验证 Worker 丢失重派、Coordinator 接管、可见快照后确认，宽批已验证实际写入和回读 | `V143` 已退役 redo 的旧回执仅有 CDC 标记，缺少来源代次和区间。需要来源权威提供可核验的重放下界，按精确来源代次和区间回收后续回执。旧回执保留 |
-| A13 · WP8 暂存文件与 fenced commit | 同一 Linux 命名空间使用独立租约及 v4 文件和目录身份。目录分离、路径替换、部分删除、重复清理及不完整 SDK 文件清单已验证 | 未上报文件、Native 物理写出和外部根尚缺可验证的写入所有权、实际止写与已发布对象引用证据。仍需给未送达或未生成回执的 Native PUT 绑定持久的尝试与对象身份，证明存储端已止写，并在清理租约接管时核验受保护的版本集合 |
+| A13 · WP8 暂存文件与 fenced commit | 同一 Linux 命名空间使用独立租约及 v4 文件和目录身份。目录分离、路径替换、部分删除、重复清理及不完整 SDK 文件清单已验证 | 未上报文件、Native 物理写出和外部根尚缺可验证的写入所有权、实际止写与已发布对象引用证据。还需持久记录未上报 PUT 的归属，证明存储端已止写，并在清理租约接管时核验受保护版本 |
 
 ## N4 发布集成与外部插件 {#java-naming}
 
@@ -35,7 +35,7 @@ JDK 17、Docker、PostgreSQL 16 和 MinIO。历次命令、日志名、数据快
 - [61 个类型、22 个旧包和 11 处保留声明的逐项矩阵](https://github.com/pangrova-io/pangrova/blob/62eb27a06f4839783a953fcf75c5a70f2fc2e01b/docs/development/execution-backlog.md#L378)
 - [混合负载、Kafka 重放下界、写放大及 SDK 索引回归](https://github.com/pangrova-io/pangrova/blob/a0e4990ace754aecee77758ee5918add55ef84a7/docs/development/execution-backlog.md#L13-L79)
 
-本机候选 `009dbf934` 的运行记录如下。
+以下记录区分原始候选 `009dbf934` 与修复重派后的 `46c4745f8`。
 
 | 验收 | 实测 |
 |---|---|
@@ -45,7 +45,9 @@ JDK 17、Docker、PostgreSQL 16 和 MinIO。历次命令、日志名、数据快
 | MinIO 外部根宽写 | 两端加入同版本 `paimon-s3:1.4.1` 的清单含 1,182 项，摘要 `b4eed47aecc8b43fca9e8758e657097feb22eac3bc302a88362415b10982a313`。2,048 行宽写新增 10,953 字节数据和 4,882 字节元数据；单行删除新增 10,912 和 5,112 字节。JDBC 回读 2,047 行，SUM 为 2,097,152。744 次 MinIO 请求含独立盘点；723 个 PostgreSQL 样本未观察到锁等待。见 `r7-write-locks/paimon/try3/{io-remote.csv,pg-summary.txt}`。 |
 | 快照发布后确认丢失 | PostgreSQL 拒绝确认后，新 Coordinator 以新任期确认原提交指纹。11 个对象的键、长度和 SHA-256 全部相同，包括另一 SDK writer 的未发布文件。见 `r7-write-locks/paimon/recovery-r2/verified-summary.txt`。 |
 | Worker 报告未送达 | 持住 FINISHED 回执并终止进程，替补 Worker 发布 8,053,064 行。解码两个真实 attempt 的 SDK 片段，未入快照的 8,335,346 字节文件和已发布的 8,332,915 字节文件都与对象盘点一致。见 `r7-write-locks/paimon/worker-loss/verified-attempts.txt`。 |
-| Release Native | 全量 CTest 4,392/4,392，256.22 秒。完整 per-test 日志通过严格诊断扫描。见 `delivery-r7-native-release.log`。 |
+| Paimon Native 物理写 | 两端提供 Paimon Lance/S3 插件，任务获 64 MiB spill 和对象写额度。两个 PHYSICAL 写实际生成各 642 字节的 `.lance` 对象，片段 SHA-256、LANC footer、快照文件与公开 JDBC 回读一致。确认失败后新 Coordinator 确认同一 fingerprint，18 个对象的内容完整保留。原候选在 Worker 未交付报告时连续拒绝替补派发。见 `r7-write-locks/paimon/{native-configured/verified-summary.txt,native-worker-loss/RESULTS.txt}`。 |
+| Native 替补写入 | `46c4745f8` 从同一源构建角色包，1,180 项清单 SHA-256 为 `a4ccb504335b97647cc1faf072519e783af5733d97b3a322344654a84b683591`；含可选 Paimon S3/Lance 插件的 1,186 项清单为 `92ec124ab8a8b975c8b82e8ff0a460d408532d50a035c3281ff715fdd5e561c4`。运行 `run-new-candidate.py --source "$source" --runtime "$roles" --native "$jni" --output "$evidence"`。在 FINISHED 送达前终止原 Worker，解码两个 Worker 的实际派发与片段。两个不同 attempt 的 Lance 文件各 3,591 字节，SHA-256 不同。快照 1 仅引用替补文件，JDBC 验证 81 行。未上报文件仍在 MinIO。见 `r8-native-worker-replacement/{identity.txt,verified-attempts.txt,io-remote.csv,after-publication.txt}`。 |
+| Release Native | `46c4745f8` 的全量 CTest 4,392/4,392，281.43 秒。修复并发 ANN 临时目录冲突后，逐项核对执行 ID 和完整日志，严格诊断扫描通过。见 `delivery-r8-native-{release.xml,release-scan.log}`。 |
 
 ## 运行合同与关闭门槛 {#hard-gates}
 
