@@ -8,6 +8,7 @@
 #include <future>
 #include <thread>
 
+#include "TestTempDirectory.h"
 #include "folly/CancellationToken.h"
 #include "engine/resource/TaskBudgetReadFile.h"
 #include "velox/common/file/FileSystems.h"
@@ -19,19 +20,17 @@ class TaskObjectReadBudgetTest : public ::testing::Test {
  protected:
   void SetUp() override {
     facebook::velox::filesystems::registerLocalFileSystem();
-    path_ = std::filesystem::temp_directory_path() / ("pangrova-task-read-" + std::to_string(
-        std::chrono::steady_clock::now().time_since_epoch().count()));
     std::ofstream output(path_, std::ios::binary);
     output << "0123456789abcdefghijklmnopqrstuvwxyz";
     output.close();
     ASSERT_TRUE(output.good());
   }
-  void TearDown() override { std::filesystem::remove(path_); }
   std::shared_ptr<facebook::velox::ReadFile> open() {
     return facebook::velox::filesystems::getFileSystem(path_.string(), nullptr)
         ->openFileForRead(path_.string());
   }
-  std::filesystem::path path_;
+  pangrova::test::TestTempDirectory directory_;
+  const std::filesystem::path path_ = directory_.path() / "input";
 };
 
 std::string fileDigest() {

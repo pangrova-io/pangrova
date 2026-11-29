@@ -4,7 +4,6 @@
 
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <filesystem>
 #include <map>
 #include <string>
@@ -13,6 +12,7 @@
 
 #include <openssl/evp.h>
 
+#include "TestTempDirectory.h"
 #include "capabilities/artifact/ImmutableArtifactCache.h"
 #include "TestMemoryHelper.h"
 #include "capabilities/capability/FunctionPlanBindings.h"
@@ -217,11 +217,9 @@ TEST_F(NativeCommandGetCapabilitiesTest, BindsInventoryToCanonicalDescriptor) {
 }
 
 TEST_F(NativeCommandGetCapabilitiesTest, AdvertisesTypedBoundedRetrievalContract) {
-  const auto cache_path = std::filesystem::temp_directory_path() /
-      ("pangrova-capability-cache-" + std::to_string(
-          std::chrono::steady_clock::now().time_since_epoch().count()));
+  pangrova::test::TestTempDirectory directory;
   pangrova::artifact::ImmutableArtifactCache::instance().configure(
-      cache_path.string(), 1024 * 1024);
+      directory.path().string(), 1024 * 1024);
   pangrova::vector::diskann::DiskAnnIndexCache::instance().configure(
       1024 * 1024);
   finalizeCatalogue();
@@ -347,8 +345,6 @@ TEST_F(NativeCommandGetCapabilitiesTest, AdvertisesTypedBoundedRetrievalContract
       "0233b81f55d5f548c0d483b4da2bc8c7557ae742c16df19ef3ba73684a198ff5");
   pangrova::artifact::ImmutableArtifactCache::instance().shutdown();
   pangrova::vector::diskann::DiskAnnIndexCache::instance().shutdown();
-  std::error_code ignored;
-  std::filesystem::remove_all(cache_path, ignored);
 }
 
 TEST_F(NativeCommandGetCapabilitiesTest, OmitsDiskAnnWhenArtifactCacheIsNotReady) {
@@ -376,11 +372,9 @@ TEST_F(NativeCommandGetCapabilitiesTest, OmitsDiskAnnWhenArtifactCacheIsNotReady
 
 TEST_F(NativeCommandGetCapabilitiesTest,
      AdvertisesOverlayWithoutAnnParsedCache) {
-  const auto cache_path = std::filesystem::temp_directory_path() /
-      ("pangrova-overlay-capability-cache-" + std::to_string(
-          std::chrono::steady_clock::now().time_since_epoch().count()));
+  pangrova::test::TestTempDirectory directory;
   pangrova::artifact::ImmutableArtifactCache::instance().configure(
-      cache_path.string(), 1024 * 1024);
+      directory.path().string(), 1024 * 1024);
   if (pangrova::vector::diskann::DiskAnnIndexCache::instance().enabled()) {
     pangrova::vector::diskann::DiskAnnIndexCache::instance().shutdown();
   }
@@ -399,8 +393,6 @@ TEST_F(NativeCommandGetCapabilitiesTest,
       }));
 
   pangrova::artifact::ImmutableArtifactCache::instance().shutdown();
-  std::error_code ignored;
-  std::filesystem::remove_all(cache_path, ignored);
 }
 
 TEST_F(NativeCommandGetCapabilitiesTest, RejectsWrongProtocolMajor) {

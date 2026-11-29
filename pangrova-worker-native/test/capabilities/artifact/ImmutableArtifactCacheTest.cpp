@@ -3,11 +3,11 @@
 #include <openssl/evp.h>
 
 #include <array>
-#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <string>
 
+#include "TestTempDirectory.h"
 #include "capabilities/artifact/ImmutableArtifactCache.h"
 
 namespace pangrova::artifact::test {
@@ -17,25 +17,16 @@ namespace proto = pangrova::protocol::v2;
 
 class CacheTestDirectory final {
  public:
-  CacheTestDirectory() {
-    path_ = std::filesystem::temp_directory_path() /
-        ("pangrova-immutable-cache-" + std::to_string(
-            std::chrono::steady_clock::now().time_since_epoch().count()));
-    std::filesystem::create_directories(path_);
-  }
-
   ~CacheTestDirectory() {
     if (ImmutableArtifactCache::instance().enabled()) {
       ImmutableArtifactCache::instance().shutdown();
     }
-    std::error_code ignored;
-    std::filesystem::remove_all(path_, ignored);
   }
 
-  const std::filesystem::path& path() const { return path_; }
+  const std::filesystem::path& path() const { return directory_.path(); }
 
  private:
-  std::filesystem::path path_;
+  pangrova::test::TestTempDirectory directory_;
 };
 
 std::string sha256(const std::string& value) {
