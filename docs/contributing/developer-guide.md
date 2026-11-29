@@ -108,6 +108,13 @@ the pinned Docker Engine archive before starting the guest and installs it after
 the guest boots. If startup fails, the job prints Lima and guest boot logs and
 the Engine journal when SSH is available.
 
+The Ubuntu 24.04 amd64 Native and ASan CI jobs install gflags through APT.
+If the configured Ubuntu archives return HTTP 503 or a connection failure for
+a gflags package, the toolchain action downloads that exact archive from Ubuntu's
+Azure mirror. It verifies the SHA-256 from APT's signed index, package name,
+architecture and version before repeating the original install. The job log
+records the original APT error and the mirror URL.
+
 ### 1.3 Matching AddressSanitizer Dependencies
 
 ASan must use one compiler and a matching instrumented dependency cohort. Using
