@@ -33,7 +33,7 @@ import software.amazon.awssdk.services.s3.model.DeleteObjectsRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
 import software.amazon.awssdk.services.s3.model.HeadObjectRequest;
-import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
+import software.amazon.awssdk.services.s3.model.ListObjectVersionsRequest;
 import software.amazon.awssdk.services.s3.model.ObjectIdentifier;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 import software.amazon.awssdk.services.s3.model.S3Exception;
@@ -143,10 +143,11 @@ final class S3ShuffleObjectStorage implements ShuffleObjectStorage {
     }
 
     @Override
-    public Optional<ManifestWriteReceipt> manifestWriteReceipt(String key) {
+    public Optional<ManifestWriteReceipt> manifestWriteReceipt(StoredVersion version) {
         String reservation;
         try {
-            var response = client.headObject(HeadObjectRequest.builder().bucket(bucket).key(objectKey(key)).build());
+            var response = client.headObject(HeadObjectRequest.builder().bucket(bucket)
+                    .key(objectKey(version.key())).versionId(version.versionId()).build());
             reservation = response.metadata().get(MANIFEST_RESERVATION);
         } catch (S3Exception failure) {
             if (failure.statusCode() == HTTP_NOT_FOUND) return Optional.empty();
@@ -156,7 +157,7 @@ final class S3ShuffleObjectStorage implements ShuffleObjectStorage {
         try {
             UUID id = UUID.fromString(reservation);
             return id.toString().equals(reservation)
-                    ? Optional.of(new ManifestWriteReceipt(key, id)) : Optional.empty();
+                    ? Optional.of(new ManifestWriteReceipt(version.key(), id)) : Optional.empty();
         } catch (IllegalArgumentException invalidReservation) {
             return Optional.empty();
         }
@@ -205,45 +206,46 @@ final class S3ShuffleObjectStorage implements ShuffleObjectStorage {
     }
 
     @Override
-    public void delete(List<String> keys) {
-        for (int offset = 0; offset < keys.size(); offset += MAX_DELETE_OBJECTS) {
-            int end = Math.min(offset + MAX_DELETE_OBJECTS, keys.size());
-            List<ObjectIdentifier> objects = new ArrayList<>(end - offset);
-            for (String key : keys.subList(offset, end)) {
-                objects.add(ObjectIdentifier.builder().key(objectKey(key)).build());
-            }
-            var response = client.deleteObjects(DeleteObjectsRequest.builder()
-                    .bucket(bucket)
-                    .delete(Delete.builder().objects(objects).quiet(true).build())
-                    .build());
-            if (!response.errors().isEmpty()) {
-                var first = response.errors().get(0);
-                throw new IllegalStateException("shuffle object cleanup failed for "
-                        + response.errors().size() + " object(s): key=" + first.key()
-                        + " code=" + first.code());
-            }
+    public void deleteVersions(List<StoredVersion> versions) {
+        if (versions.isEmpty()) return;
+        var objects = versions.stream().map(version -> ObjectIdentifier.builder()
+                .key(objectKey(version.key())).versionId(version.versionId()).build()).toList();
+        var response = client.deleteObjects(DeleteObjectsRequest.builder()
+                .bucket(bucket).delete(Delete.builder().objects(objects).quiet(true).build()).build());
+        if (!response.errors().isEmpty()) {
+            var first = response.errors().get(0);
+            throw new IllegalStateException("shuffle object cleanup failed for "
+                    + response.errors().size() + " version(s): key=" + first.key()
+                    + " version=" + first.versionId() + " code=" + first.code());
         }
     }
 
     @Override
-    public ObjectPage listPrefixPage(String keyPrefix, String after, int limit) {
+    public VersionPage listVersions(String keyPrefix, int limit) {
         if (limit <= 0 || limit > MAX_DELETE_OBJECTS) {
             throw new IllegalArgumentException("object cleanup page limit is invalid");
         }
-        ListObjectsV2Request.Builder request = ListObjectsV2Request.builder()
-                .bucket(bucket).prefix(objectKey(keyPrefix)).maxKeys(limit);
-        if (after != null) {
-            request.startAfter(objectKey(after));
-        }
-        var response = client.listObjectsV2(request.build());
-        List<String> keys = response.contents().stream()
-                .map(object -> stripPrefix(object.key())).toList();
+        String fullPrefix = objectKey(keyPrefix);
+        var response = client.listObjectVersions(ListObjectVersionsRequest.builder()
+                .bucket(bucket).prefix(fullPrefix).maxKeys(limit).build());
+        List<StoredVersion> versions = new ArrayList<>();
+        response.versions().forEach(version -> versions.add(storedVersion(
+                fullPrefix, version.key(), version.versionId(), false)));
+        response.deleteMarkers().forEach(marker -> versions.add(storedVersion(
+                fullPrefix, marker.key(), marker.versionId(), true)));
         Boolean truncated = response.isTruncated();
-        if (truncated == null || (truncated && keys.isEmpty())
-                || keys.stream().anyMatch(key -> !key.startsWith(keyPrefix))) {
+        if (truncated == null || (truncated && versions.isEmpty()) || versions.size() > limit) {
             throw new IllegalStateException("Object storage returned an invalid shuffle cleanup page");
         }
-        return new ObjectPage(keys, truncated ? keys.get(keys.size() - 1) : null);
+        return new VersionPage(versions, truncated);
+    }
+
+    private StoredVersion storedVersion(String fullPrefix, String key, String versionId, boolean deleteMarker) {
+        // The literal "null" version is addressable even after bucket versioning is suspended.
+        if (key == null || !key.startsWith(fullPrefix) || versionId == null || versionId.isEmpty()) {
+            throw new IllegalStateException("Object storage returned an invalid shuffle object version");
+        }
+        return new StoredVersion(key.substring(prefix.length() + 1), versionId, deleteMarker);
     }
 
     @Override
@@ -255,7 +257,4 @@ final class S3ShuffleObjectStorage implements ShuffleObjectStorage {
         return prefix + "/" + key;
     }
 
-    private String stripPrefix(String key) {
-        return key.substring(prefix.length() + 1);
-    }
 }

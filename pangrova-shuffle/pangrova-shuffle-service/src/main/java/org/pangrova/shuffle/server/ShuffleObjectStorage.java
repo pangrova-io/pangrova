@@ -25,19 +25,21 @@ interface ShuffleObjectStorage extends AutoCloseable {
         }
     }
 
-    Optional<ManifestWriteReceipt> manifestWriteReceipt(String key);
+    Optional<ManifestWriteReceipt> manifestWriteReceipt(StoredVersion version);
 
     void verifyStored(String key, long sizeBytes, byte[] sha256);
 
     byte[] get(String key, long sizeBytes);
 
-    void delete(List<String> keys);
+    void deleteVersions(List<StoredVersion> versions);
 
-    ObjectPage listPrefixPage(String prefix, String after, int limit);
+    VersionPage listVersions(String prefix, int limit);
 
-    record ObjectPage(List<String> keys, String next) {
-        public ObjectPage {
-            keys = List.copyOf(keys);
+    record StoredVersion(String key, String versionId, boolean deleteMarker) {}
+
+    record VersionPage(List<StoredVersion> versions, boolean truncated) {
+        public VersionPage {
+            versions = List.copyOf(versions);
         }
     }
 
