@@ -1,12 +1,10 @@
 package org.pangrova.shuffle.server;
 
 import org.pangrova.shuffle.server.exception.RejectedPutException;
-import org.pangrova.shuffle.checksum.ShuffleChecksums;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
@@ -99,15 +97,15 @@ final class S3ShuffleObjectStorage implements ShuffleObjectStorage {
     }
 
     @Override
-    public void putImmutable(
+    public PutResult putImmutable(
             String key, Supplier<InputStream> data, long sizeBytes, byte[] sha256) {
-        putImmutable(putRequest(key, sha256).build(), key, data, sizeBytes, sha256);
+        return putImmutable(putRequest(key, sha256).build(), key, data, sizeBytes, sha256);
     }
 
     @Override
-    public void putManifestNode(String key, byte[] bytes, byte[] sha256, UUID reservationId) {
+    public PutResult putManifestNode(String key, byte[] bytes, byte[] sha256, UUID reservationId) {
         var request = putRequest(key, sha256).metadata(Map.of(MANIFEST_RESERVATION, reservationId.toString())).build();
-        putImmutable(request, key, () -> new ByteArrayInputStream(bytes), bytes.length, sha256);
+        return putImmutable(request, key, () -> new ByteArrayInputStream(bytes), bytes.length, sha256);
     }
 
     private PutObjectRequest.Builder putRequest(String key, byte[] sha256) {
@@ -120,7 +118,7 @@ final class S3ShuffleObjectStorage implements ShuffleObjectStorage {
                         .build());
     }
 
-    private void putImmutable(PutObjectRequest request, String key, Supplier<InputStream> data,
+    private PutResult putImmutable(PutObjectRequest request, String key, Supplier<InputStream> data,
             long sizeBytes, byte[] sha256) {
         try {
             client.putObject(request, RequestBody.fromContentProvider(
@@ -130,16 +128,17 @@ final class S3ShuffleObjectStorage implements ShuffleObjectStorage {
                     && "NoSuchBucket".equals(rejection.awsErrorDetails().errorCode())) {
                 throw new RejectedPutException("Shuffle object bucket does not exist", rejection);
             }
+            if (rejection.statusCode() == HTTP_PRECONDITION_FAILED && rejection.awsErrorDetails() != null
+                    && "PreconditionFailed".equals(rejection.awsErrorDetails().errorCode())) {
+                return PutResult.PRECONDITION_FAILED;
+            }
             if (rejection.statusCode() != HTTP_CONFLICT
                     && rejection.statusCode() != HTTP_PRECONDITION_FAILED) {
                 throw rejection;
             }
-            byte[] existing = get(key, sizeBytes);
-            if (!MessageDigest.isEqual(sha256, ShuffleChecksums.sha256(existing))) {
-                throw new IllegalStateException(
-                        "immutable shuffle object conflicts with existing content", rejection);
-            }
+            verifyReplay(PutResult.PRECONDITION_FAILED, key, sizeBytes, sha256);
         }
+        return PutResult.CONFIRMED;
     }
 
     @Override

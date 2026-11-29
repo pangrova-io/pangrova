@@ -74,13 +74,15 @@ final class ShuffleWriteSession implements AutoCloseable {
         // Only a confirmed immutable PUT may enter the inventory. On a transport failure
         // the write reservation remains durable for late object compensation.
         uncertain = true;
+        ShuffleObjectStorage.PutResult result;
         try {
-            objects.putImmutable(next.objectKey(), batch::openCanonicalStream, next.sizeBytes(), next.checksum());
+            result = objects.putImmutable(next.objectKey(), batch::openCanonicalStream, next.sizeBytes(), next.checksum());
         } catch (RejectedPutException stopped) {
             uncertain = false;
             throw stopped;
         }
         uncertain = false;
+        objects.verifyReplay(result, next.objectKey(), next.sizeBytes(), next.checksum());
         pending.put(identity, next);
         return next;
     }

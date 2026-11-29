@@ -618,6 +618,32 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
     }
 
     @Test
+    void rejectedConditionalPutReleasesTheWindowWhenExistingBytesDiffer() throws Exception {
+        String query = "conditional-rejection-" + UUID.randomUUID();
+        String shuffle = "shuffle-" + query;
+        seedAnchor(query, owner());
+        var harness = openHarness();
+        var producer = attempt(0, 1).toBuilder().setQueryOrJobId(query).build();
+        byte[] original = {4, 3, 2, 1};
+        var key = "integration/" + new BatchIdentity(shuffle, 0, producer.getAttemptId(), 0, 0).objectKey();
+        try (var engine = harness.engine; var client = s3Client();
+                var store = PostgresShuffleStore.create(config().database())) {
+            var registration = engine.register(registrationFor(query));
+            client.putObject(PutObjectRequest.builder().bucket(BUCKET).key(key).build(),
+                    RequestBody.fromBytes(original));
+            assertThatThrownBy(() -> accept(harness, registration, producer, new byte[] {1, 2, 3, 4}))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("conflicts with existing content");
+            assertThat(store.batchStore().readAttemptPage(shuffle, producer, 0, -1, 4)).isEmpty();
+            assertThat(client.getObjectAsBytes(request -> request.bucket(BUCKET).key(key)).asByteArray())
+                    .containsExactly(original);
+            assertThat(writeReservations(shuffle)).isZero();
+            accept(harness, registration, producer, original);
+            assertThat(store.batchStore().readAttemptPage(shuffle, producer, 0, -1, 4)).hasSize(1);
+            assertThat(writeReservations(shuffle)).isZero();
+        }
+    }
+
+    @Test
     void missingBucketRejectionSettlesTheProducerWindowAndManifestPut() throws Exception {
         String query = "rejected-put-" + UUID.randomUUID();
         String shuffle = "shuffle-" + query;
