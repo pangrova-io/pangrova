@@ -27,6 +27,8 @@ import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.security.api.authorization.AccessControl;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.rel.logical.LogicalProject;
+import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.rel.core.TableModify;
 import org.apache.calcite.rel.core.TableScan;
 import org.apache.calcite.rex.RexCall;
@@ -454,7 +456,8 @@ public final class PlannedQuery {
                 return stage;
             }
             RelNode output = stage.fragment().planNode;
-            List<org.apache.calcite.rex.RexNode> expressions = java.util.stream.IntStream
+            List<RexNode> expressions = plan instanceof LogicalProject project
+                    ? project.getProjects() : java.util.stream.IntStream
                     .range(0, visibleCount).mapToObj(index ->
                             (org.apache.calcite.rex.RexNode) org.apache.calcite.rex.RexInputRef.of(
                                     index, output.getRowType())).toList();
