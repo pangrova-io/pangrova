@@ -57,6 +57,14 @@ description: "Pangrova 查询与写入优化、Java 类型和包更名及单机�
   覆盖目录、journal 和 commit 活动。采样时未观察到阻塞 PID 或待授予锁。
   见 `r6-write-locks/{io-local.csv,pg-local-summary.txt}`。
 
+- Paimon 两端加载 `paimon-s3:1.4.1` 后，通过 R6 的 CLI 在 MinIO 上变更三次，
+  得到快照 1、2、3。2,048 行宽写新增 10,953 字节数据和 4,888 字节非数据对象；
+  删除一行新增 10,912 和 5,111 字节。JDBC 回读 2,047 行，SUM 为 2,097,152。
+  清单含 1,182 项，SHA-256 为 `f60420826a1040e1c83e78368e881783b12809a33593b2f4fd02c6f813f07394`。
+  744 次 MinIO 请求包含独立对象盘点；761 个 PostgreSQL 样本未观察到锁等待。
+  见 `r6-write-locks/paimon/try3/{run.sh,io-remote.csv,minio-summary.txt,pg-summary.txt}`。
+  原包中使用 Iceberg `S3FileIO` 建目录时报告类缺失，见 `r6-write-locks/run-remote.log`。
+
 ## A 实现工作包与单项验证 {#remaining-work}
 
 | ID | 当前证据 | 剩余工作和关闭条件 |
@@ -70,10 +78,6 @@ description: "Pangrova 查询与写入优化、Java 类型和包更名及单机�
 `JdbcWriteCommitJournalPostgresTest` 用例验证 redo 退役后回执仍阻止重受理和旧 owner 写入。
 `PaimonDistributedDeleteCommitTest#missingStagedObjectReceiptsLeaveCleanupPending` 验证缺少
 对象回执时保留回收义务。共 6 项通过，见 `delivery-qualified-authority-boundaries.log`。
-
-## 仍需跑通的专项与设计门槛 {#focused-probes}
-
-- **A12/A13 外部写入。** 从生产入口计量 MinIO 外部根全链路写放大及 catalog/commit/journal 锁等待，验证已发布对象保留集合。冻结 Iceberg 角色通过 CLI 创建使用 `S3FileIO` 的目录时报告类缺失，见 `r6-write-locks/run-remote.log`。
 
 ## 运行合同与关闭门槛 {#hard-gates}
 

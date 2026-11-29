@@ -200,7 +200,7 @@ statement's snapshot is resolved through a fresh read of the exact proof.
 
 | Scenario | Data State | Coordinator State | User Impact |
 |----------|-----------|-------------------|-------------|
-| Worker crash before commit fragment report | Staged files only | FAILED | Unreferenced files are eligible for delayed orphan cleanup |
+| Worker exits before reporting a commit fragment | The storage service may have accepted unpublished files | Task recovery may dispatch another attempt | Unreported files remain in storage. Deletion requires proof of writer exit, ownership of the exact objects and absence from protected publications. |
 | Coordinator crash before catalog commit | Durable PENDING intent | Unknown | New owner replays the exact intent under its execution fence |
 | Coordinator crash after catalog commit | Snapshot may be published; journal remains PENDING | Unknown | Recovery finds the fingerprint in Iceberg or Paimon snapshot history, skips physical append and retries index-event publication |
 | Catalog commit timeout | Outcome verified before failure: commit-marker proof, definite failure, or UNKNOWN | PENDING unless proven committed | Staged files and redo record are retained; recovery proves the result |
