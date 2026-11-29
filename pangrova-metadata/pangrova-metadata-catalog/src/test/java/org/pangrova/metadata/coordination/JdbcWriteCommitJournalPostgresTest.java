@@ -270,6 +270,72 @@ class JdbcWriteCommitJournalPostgresTest extends ContainerTestBase {
     }
 
     @Test
+    void compactCdcReceiptRestoresOnlyItsExactAttributedRangesAfterPurge() {
+        var source = new CdcSourceIdentity("orders", "orders-v1", List.of(
+                new CdcSourceIdentity.OffsetRange("source", 1, 4, 8),
+                new CdcSourceIdentity.OffsetRange("source", 0, 1, 3)));
+        var intent = pending("cdc-compact", 1_000, source);
+        journal.recordIntent(intent);
+        journal.markCommitted(intent.queryId());
+        var expected = new CdcWriteCheckpoint(intent.queryId(), intent.commitFingerprint(),
+                WriteCommitState.COMMITTED, source);
+        assertThat(journal.findCdcCheckpoint("tenant-a", "orders", "orders-v1")).contains(expected);
+        journal.acknowledgeNoDeferredWork(intent.commitFingerprint());
+        journal.purge(intent.queryId());
+
+        var reopened = new JdbcWriteCommitJournal(dataSource);
+        assertThat(reopened.getEntry(intent.queryId())).isEmpty();
+        assertThat(reopened.getReceipt(intent.queryId()).orElseThrow().cdcSource()).isEqualTo(source);
+        assertThat(reopened.findCdcCheckpoint("tenant-a", "orders", "orders-v1")).contains(expected);
+        assertThat(reopened.findCdcCheckpoint("other", "orders", "orders-v1")).isEmpty();
+        assertThat(reopened.findCdcCheckpoint("tenant-a", "other", "orders-v1")).isEmpty();
+        var aborted = pending("cdc-aborted", 2_000, new CdcSourceIdentity("orders", "orders-v2", source.ranges()));
+        reopened.recordIntent(aborted);
+        reopened.markAborted(aborted.queryId(), aborted.commitFingerprint());
+        assertThat(reopened.findCdcCheckpoint("tenant-a", "orders", "orders-v2")).isEmpty();
+        assertThat(reopened.recordIntent(intent)).isEqualTo(WriteCommitState.COMMITTED);
+        assertThat(reopened.getEntry(intent.queryId())).isEmpty();
+        var differentRange = new CdcSourceIdentity("orders", "orders-v1",
+                List.of(new CdcSourceIdentity.OffsetRange("source", 0, 1, 4)));
+        assertThatThrownBy(() -> reopened.recordIntent(pending(intent.queryId(), 2_000, differentRange)))
+                .isInstanceOf(JournalWriteException.class).hasMessageContaining("Conflicting write commit intent");
+    }
+
+    @Test
+    void upgradeBindsOnlyReceiptsWithSurvivingCdcRedo() throws Exception {
+        var database = SharedPostgresContainer.isolatedDataSource("cdc_receipt_upgrade");
+        org.flywaydb.core.Flyway.configure().dataSource(database)
+                .locations("classpath:db/migration").target("156").load().migrate();
+        var legacy = new JdbcWriteCommitJournal(database);
+        var ranges = List.of(new CdcSourceIdentity.OffsetRange("source", 0, 3, 7));
+        var retained = pending("retained", 100, new CdcSourceIdentity("stream", "current", ranges));
+        var retired = pending("retired", 200, new CdcSourceIdentity("stream", "previous", ranges));
+        for (var intent : List.of(retained, retired)) {
+            legacy.recordIntent(intent);
+            legacy.markCommitted(intent.queryId());
+            legacy.acknowledgeNoDeferredWork(intent.commitFingerprint());
+        }
+        legacy.purge(retired.queryId());
+
+        org.flywaydb.core.Flyway.configure().dataSource(database).locations("classpath:db/migration").load().migrate();
+        var upgraded = new JdbcWriteCommitJournal(database);
+        upgraded.purge(retained.queryId());
+        assertThat(upgraded.findCdcCheckpoint("tenant-a", "stream", "current")).contains(new CdcWriteCheckpoint(
+                retained.queryId(), retained.commitFingerprint(), WriteCommitState.COMMITTED, retained.cdcSource()));
+        assertThat(upgraded.findCdcCheckpoint("tenant-a", "stream", "previous")).isEmpty();
+        assertThat(upgraded.getReceipt(retired.queryId())).get().satisfies(receipt -> {
+            assertThat(receipt.cdcWrite()).isTrue();
+            assertThat(receipt.cdcSource()).isNull();
+            assertThat(receipt.commitFingerprint()).isEqualTo(retired.commitFingerprint());
+        });
+        try (var conn = database.getConnection(); var update = conn.createStatement()) {
+            assertThatThrownBy(() -> update.executeUpdate(
+                    "UPDATE write_commit_receipts SET cdc_source_epoch='forged' WHERE query_id='retained'"))
+                    .isInstanceOf(java.sql.SQLException.class).hasMessageContaining("immutable");
+        }
+    }
+
+    @Test
     void publicationSurvivesReopeningAndCatalogCommitWithoutChangingIntent() throws Exception {
         var intent = pending("published", 1_000L);
         journal.recordIntent(intent);

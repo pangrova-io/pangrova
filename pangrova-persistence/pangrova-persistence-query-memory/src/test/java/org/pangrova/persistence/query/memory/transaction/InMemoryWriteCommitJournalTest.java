@@ -62,6 +62,15 @@ class InMemoryWriteCommitJournalTest {
         journal.markCommitted(intent.queryId());
         assertThat(journal.getEntry(intent.queryId())).get()
                 .extracting(WriteCommitEntry::cdcSource).isEqualTo(cdc);
+        journal.acknowledgeNoDeferredWork(intent.commitFingerprint());
+        journal.purge(intent.queryId());
+        assertThat(journal.getEntry(intent.queryId())).isEmpty();
+        assertThat(journal.getReceipt(intent.queryId()).orElseThrow().cdcSource()).isEqualTo(cdc);
+        assertThat(journal.findCdcCheckpoint(intent.tenantId(), cdc.streamId(), cdc.sourceEpoch()))
+                .get().satisfies(checkpoint -> {
+                    assertThat(checkpoint.state()).isEqualTo(WriteCommitState.COMMITTED);
+                    assertThat(checkpoint.cdcSource()).isEqualTo(cdc);
+                });
     }
 
     @Test

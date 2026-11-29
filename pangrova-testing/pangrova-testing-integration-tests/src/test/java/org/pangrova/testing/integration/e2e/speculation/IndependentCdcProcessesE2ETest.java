@@ -15,6 +15,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.pangrova.common.client.enums.ResultProtocol;
+import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
+import org.pangrova.persistence.streaming.postgresql.JdbcStreamOffsetStore;
+import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
 import org.pangrova.protocol.source.DataSplitProtoCodec;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
 import org.pangrova.protocol.v2.TaskKind;
@@ -64,11 +67,12 @@ class IndependentCdcProcessesE2ETest extends ContainerTestBase {
     private static final String STREAM_OFFSET_LOOKUP =
             "SELECT topic, partition_id, committed_offset FROM ingestion_stream_offsets WHERE stream_name = %";
     private static final String CDC_CHECKPOINT_PREDICATE =
-            "%FROM write_commit_journal%WHERE tenant_id = % AND cdc_stream_id = %";
+            "%WHERE tenant_id = % AND cdc_stream_id = %";
     private static final String CHECKPOINT_LOOKUP = "SELECT query_id, commit_fingerprint, state, "
-            + "cdc_stream_id, cdc_source_epoch, cdc_offset_ranges::text" + CDC_CHECKPOINT_PREDICATE;
+            + "cdc_stream_id, cdc_source_epoch, cdc_offset_ranges::text%FROM write_commit_receipts"
+            + CDC_CHECKPOINT_PREDICATE;
     private static final String CHECKPOINT_REDO_LOOKUP = "SELECT query_id, catalog_name, table_name, state, "
-            + "timestamp_ms, fragments," + CDC_CHECKPOINT_PREDICATE;
+            + "timestamp_ms, fragments,%FROM write_commit_journal" + CDC_CHECKPOINT_PREDICATE;
 
     private enum Scenario { COMBINED, MAINTENANCE, WORKER_EXIT, ICEBERG_WORKER_EXIT }
 
@@ -339,13 +343,31 @@ class IndependentCdcProcessesE2ETest extends ContainerTestBase {
         processes.stopCoordinator();
         String fingerprint = journalFingerprint(processes, "COMMITTED", 2);
         assertThat(fingerprint).isNotBlank().isNotEqualTo(priorFingerprint);
+        var writes = new JdbcWriteCommitJournal(processes.metadataDataSource());
+        var offsets = new JdbcStreamOffsetStore(processes.metadataDataSource());
+        var committed = writes.findByFingerprint(fingerprint).orElseThrow();
+        var source = committed.cdcSource();
+        assertThat(source.ranges()).hasSize(1);
+        var range = source.ranges().get(0);
+        var partition = new TopicPartitionOffset(range.topic(), range.partition());
+        assertThat(range.startOffset()).isEqualTo(2);
+        assertThat(range.endOffset()).isEqualTo(3);
+        writes.acknowledgeNoDeferredWork(fingerprint);
+        writes.purge(committed.queryId());
+        assertThat(writes.getEntry(committed.queryId())).isEmpty();
+        assertThat(writes.getReceipt(committed.queryId()).orElseThrow().cdcSource()).isEqualTo(source);
+        assertThat(offsets.loadOffsets(source.streamId())).containsEntry(partition, 2L);
         try (var connection = processes.metadataDataSource().getConnection();
                 var statement = connection.createStatement()) {
             statement.execute("DROP TRIGGER reject_cdc_offset ON ingestion_stream_offsets");
         }
         processes.startMaintenanceOnly();
-        awaitPublication(processes, 3);
-        assertThat(journalFingerprint(processes, "COMMITTED", 3)).isEqualTo(fingerprint);
+        await("the restarted Coordinator restores offsets from the compact CDC receipt")
+                .atMost(Duration.ofSeconds(45))
+                .untilAsserted(() -> assertThat(offsets.loadOffsets(source.streamId())).containsEntry(partition, 3L));
+        assertThat(writes.getEntry(committed.queryId())).isEmpty();
+        assertThat(writes.findCdcCheckpoint(committed.tenantId(), source.streamId(), source.sourceEpoch()))
+                .get().satisfies(checkpoint -> assertThat(checkpoint.commitFingerprint()).isEqualTo(fingerprint));
     }
 
     private static void verifyPublication(Scenario scenario) throws Exception {

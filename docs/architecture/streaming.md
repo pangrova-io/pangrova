@@ -179,7 +179,12 @@ COMBINED also binds the selected Worker incarnation before dispatch. Dispatch, p
 acknowledgement check the active control and maintenance terms against the
 same stream revision. Pending publication records block another batch for
 that checkpoint generation. Once publication is durably confirmed, restart
-can restore missing offsets from the exact ranges in the journal.
+can restore missing offsets from the exact ranges in the write receipt, including after
+redo retirement. A pending receipt blocks a new batch until its publication resolves.
+The checkpoint is scoped to the tenant and stream creation. Receipts whose redo had
+already been retired before migration V157 retain their original CDC marker and do
+not supply a checkpoint. The stream checkpoint does not establish a Kafka topic
+incarnation or a replay horizon for receipt deletion.
 One PostgreSQL statement locks the exact running stream revision and advances
 the acknowledged offsets as a group. The same path restores offsets during
 recovery. Replayed acknowledgements preserve the greatest committed offset for
