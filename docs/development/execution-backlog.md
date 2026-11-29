@@ -595,6 +595,17 @@ FULL JOIN 后接 LEFT JOIN，逐行验证 NULL、未匹配和重复项共 12 行
   729.3 s。包含复跑时丢失 Worker、可见快照以及 fenced 回执。见
   `delivery-full-regression-r9-integration.log`。
 
+- Standalone 和集成模块联合续跑统计 2,301 项，2 个失败、1 个环境错误和 2 个条件跳过。
+  FILE 环境已分后端复验。`deee896df` 核对第 25 个 JNI 入口的真实进程终结方法。
+  `55c5b4c24` 修复只输出 ID 时被 Calcite 隐藏的 ANN 排序列。保持原 SQL，
+  核对真实下发的 DiskANN 绑定、已发布对象、结果列、条数与最近邻。用
+  `-Pnative-runtime,full-regression` 对架构及 DiskANN 重跑 37 项，对向量改写重跑
+  3 项，全部通过。见 `delivery-full-regression-r9-integration.log` 和 `delivery-r13-ann-jni.log`。
+- 另以 `-Dpangrova.e2e.rest.fixture=true -Dtest=RestCatalogTest` 启动独立 Gravitino
+  Iceberg REST 服务。建表及读空表路径通过，带 INSERT 的两项在写入准入处返回后端尚未验证
+  整表元数据 CAS。发布写入仍要求该精确合同。两个 Paimon REST 用例缺其服务端点和仓库标识。
+  见 `delivery-r13-rest.log`。
+
 Java 定向测试使用下面的命令结构，日志保留各批传入的选择器和 Maven reactor。
 Paimon、Shuffle 与 journal 的复现命令如下。
 
