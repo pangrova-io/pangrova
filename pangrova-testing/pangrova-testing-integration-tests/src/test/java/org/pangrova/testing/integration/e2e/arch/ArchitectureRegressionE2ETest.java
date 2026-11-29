@@ -31,7 +31,7 @@ class ArchitectureRegressionE2ETest extends SqlE2ETestBase {
     private static final String CATALOG = "iceberg_catalog";
     private static final String SCHEMA = "default";
     // The NativeRuntime JNI surface is limited to lifecycle and control operations.
-    private static final int EXPECTED_NATIVE_METHOD_COUNT = 24;
+    private static final int EXPECTED_NATIVE_METHOD_COUNT = 25;
 
     @Override
     protected List<ConnectorTestConfig> connectorConfigs() {
@@ -366,7 +366,7 @@ class ArchitectureRegressionE2ETest extends SqlE2ETestBase {
         @DisplayName("Essential lifecycle and control methods are present")
         void essentialMethodsPresent() {
             List<String> required = List.of(
-                    "nativeInitInternal", "nativeShutdownInternal",
+                    "nativeInitInternal", "nativeShutdownInternal", "nativeFinalizeProcess",
                     "nativeCreateTaskExecutor0", "nativeStartTask0",
                     "nativeCancelTask0", "nativeReleaseExecutor0", "nativeReadTaskState0",
                     "nativeStartTaskWithReadiness0", "nativeWatchResultDrain0", "nativeRequestReclaim");
