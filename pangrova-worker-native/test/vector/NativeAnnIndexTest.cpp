@@ -1,7 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <chrono>
+#include <cstdlib>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -19,10 +19,12 @@ namespace {
 class TestDirectory final {
  public:
   TestDirectory() {
-    path_ = std::filesystem::temp_directory_path() /
-        ("pangrova-native-ann-" + std::to_string(
-            std::chrono::steady_clock::now().time_since_epoch().count()));
-    std::filesystem::create_directories(path_);
+    auto pattern = (std::filesystem::temp_directory_path() /
+                    "pangrova-native-ann-XXXXXX").string();
+    if (!::mkdtemp(pattern.data())) {
+      throw std::runtime_error("Cannot create native ANN test directory");
+    }
+    path_ = pattern;
   }
 
   ~TestDirectory() {
