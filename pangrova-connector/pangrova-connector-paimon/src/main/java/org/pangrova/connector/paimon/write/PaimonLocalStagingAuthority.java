@@ -46,13 +46,21 @@ final class PaimonLocalStagingAuthority {
         return view == null ? "" : fingerprint(view.readAttributes());
     }
 
-    static String observeObject(Path path, long size) throws IOException {
-        if (BOOT_ID.isEmpty() || path == null) return "";
-        try {
-            return objectFingerprint(Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS),
-                    size);
+    static PaimonSdkWriteFragment.StagedObject observeObject(String uri, long size) throws IOException {
+        var unknown = new PaimonSdkWriteFragment.StagedObject(uri, size, "", "");
+        Path path = absolutePath(URI.create(uri));
+        if (BOOT_ID.isEmpty() || path == null) return unknown;
+        Path parent = path.getParent();
+        if (parent == null) return unknown;
+        try (var directory = Files.newDirectoryStream(parent)) {
+            if (!(directory instanceof SecureDirectoryStream<Path> secure)) return unknown;
+            var view = secure.getFileAttributeView(path.getFileName(), BasicFileAttributeView.class,
+                    LinkOption.NOFOLLOW_LINKS);
+            if (view == null) return unknown;
+            return new PaimonSdkWriteFragment.StagedObject(uri, size,
+                    objectFingerprint(view.readAttributes(), size), observe(secure));
         } catch (NoSuchFileException | AccessDeniedException unavailable) {
-            return "";
+            return unknown;
         }
     }
 

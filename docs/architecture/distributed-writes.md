@@ -168,7 +168,12 @@ and byte length of each reported allocated file that the SDK resolved under
 the original table root. Recovery can validate the recorded objects against
 the allocation and SDK messages without opening the table. Physical deletion
 still requires a durable absence decision, writer exit evidence, and
-authority to delete the exact object set.
+authority to delete the exact object set. On Linux, SDK fragment version 4
+records the containing directory identity and the closed file fingerprint from
+the same open directory. Recovery defers when a table or bucket directory has
+moved or been replaced. A missing filename can settle its receipt in the
+verified original directory. Versions 2 and 3 remain readable. Version 3
+can verify and remove a present matching file and defers for an absent file.
 
 ### Problem Statement
 

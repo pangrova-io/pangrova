@@ -2,6 +2,7 @@ package org.pangrova.connector.paimon;
 
 import org.pangrova.testfixtures.tableformat.PaimonCommitFixture;
 import org.pangrova.connector.paimon.write.PaimonPageSinkProvider;
+import org.pangrova.connector.paimon.write.PaimonObservedWriteStaging;
 import org.pangrova.connector.api.transaction.ConnectorTransactionHandle;
 import org.pangrova.connector.api.data.ConnectorPageSink;
 import org.pangrova.types.value.TypedRow;
@@ -14,6 +15,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
+import java.nio.file.Files;
 import java.util.List;
 import java.util.Map;
 
@@ -183,19 +185,51 @@ class PaimonDistributedDeleteCommitTest extends PaimonDeleteFixture {
         changedSize[changedSize.length - 1] ^= 1;
         assertThatThrownBy(() -> org.pangrova.connector.paimon.write.PaimonSdkWriteFragment.decode(changedSize, restored))
                 .hasMessageContaining("differs from its SDK commit metadata");
-        int fingerprintBytes = Short.BYTES + object.localFingerprint().length();
-        byte[] priorVersion = Arrays.copyOf(receipt, receipt.length - fingerprintBytes);
-        java.nio.ByteBuffer.wrap(priorVersion).putInt(2);
-        System.arraycopy(receipt, receipt.length - Long.BYTES, priorVersion,
-                priorVersion.length - Long.BYTES, Long.BYTES);
-        var legacy = org.pangrova.connector.paimon.write.PaimonSdkWriteFragment.decode(priorVersion, restored);
-        assertThat(legacy.messages()).isEqualTo(prepared.messages());
-        assertThat(legacy.objects()).singleElement().satisfies(observed -> {
-            assertThat(observed.uri()).isEqualTo(object.uri());
-            assertThat(observed.sizeBytes()).isEqualTo(object.sizeBytes());
-            assertThat(observed.localFingerprint()).isEmpty();
-        });
+        int directoryBytes = Short.BYTES + object.directoryFingerprint().length();
+        int fileBytes = Short.BYTES + object.localFingerprint().length();
+        for (int version : List.of(2, 3)) {
+            int removed = version == 3 ? directoryBytes : directoryBytes + fileBytes;
+            byte[] priorVersion = Arrays.copyOf(receipt, receipt.length - removed);
+            java.nio.ByteBuffer.wrap(priorVersion).putInt(version);
+            System.arraycopy(receipt, receipt.length - Long.BYTES, priorVersion,
+                    priorVersion.length - Long.BYTES, Long.BYTES);
+            var legacy = org.pangrova.connector.paimon.write.PaimonSdkWriteFragment.decode(priorVersion, restored);
+            assertThat(legacy.messages()).isEqualTo(prepared.messages());
+            assertThat(legacy.objects()).singleElement().satisfies(observed -> {
+                assertThat(observed.uri()).isEqualTo(object.uri());
+                assertThat(observed.sizeBytes()).isEqualTo(object.sizeBytes());
+                assertThat(observed.localFingerprint()).isEqualTo(version == 3 ? object.localFingerprint() : "");
+                assertThat(observed.directoryFingerprint()).isEmpty();
+            });
+        }
         assertThat(snapshotId()).isEqualTo(-1L);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void movedStagingDirectoriesKeepTheOriginalCleanupPending(boolean moveWholeTable) throws Exception {
+        createTable(false, false);
+        var metadata = new PaimonMetadata(catalog, "delete_catalog", new PaimonSplitRegistry());
+        var handle = (org.pangrova.connector.paimon.handle.PaimonOutputTableHandle)
+                metadata.beginInsert(SESSION, handle(metadata));
+        var receipt = finish(provider().createPageSink(ConnectorTransactionHandle.empty(), SESSION, handle), SURVIVOR);
+        var fragments = List.of(receipt);
+        var observed = org.pangrova.connector.paimon.write.PaimonSdkWriteFragment.decode(receipt, handle);
+        var path = java.nio.file.Path.of(java.net.URI.create(observed.objects().get(0).uri()));
+        var directory = moveWholeTable ? java.nio.file.Path.of(
+                new org.apache.paimon.fs.Path(handle.tableLocation()).toUri().getPath()) : path.getParent();
+        var moved = directory.resolveSibling(directory.getFileName() + "-moved");
+        java.nio.file.Files.move(directory, moved);
+        assertThat(PaimonObservedWriteStaging.reclaim(handle, fragments)).isFalse();
+        Files.createDirectories(path.getParent());
+        assertThat(PaimonObservedWriteStaging.reclaim(handle, fragments)).isFalse();
+        assertThat(moved.resolve(directory.relativize(path))).isRegularFile();
+        Files.move(directory, directory.resolveSibling(directory.getFileName() + "-replacement"));
+        Files.move(moved, directory);
+        boolean authoritative = !observed.objects().get(0).directoryFingerprint().isEmpty();
+        assertThat(PaimonObservedWriteStaging.reclaim(handle, fragments))
+                .isEqualTo(authoritative);
+        assertThat(java.nio.file.Files.exists(path)).isEqualTo(!authoritative);
     }
 
     @Test

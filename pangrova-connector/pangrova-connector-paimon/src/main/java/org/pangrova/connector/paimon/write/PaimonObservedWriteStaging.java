@@ -35,10 +35,10 @@ public final class PaimonObservedWriteStaging {
             if (objects == null || objects.isEmpty()) return false;
             try (var directory = secureParent.newDirectoryStream(root.getFileName(), LinkOption.NOFOLLOW_LINKS)) {
                 for (var object : objects.entrySet()) {
-                    reclaim(directory, object.getKey(), 0, object.getValue());
+                    if (!reclaim(directory, object.getKey(), 0, object.getValue())) return false;
                 }
             } catch (NoSuchFileException absentRoot) {
-                // The proved parent remains, so absence of the table root settles its observed objects.
+                return false;
             }
         } catch (NoSuchFileException absentAuthority) {
             return false;
@@ -71,16 +71,21 @@ public final class PaimonObservedWriteStaging {
         }
     }
 
-    private static void reclaim(SecureDirectoryStream<Path> directory, Path relative, int depth, StagedObject object)
+    private static boolean reclaim(SecureDirectoryStream<Path> directory, Path relative, int depth, StagedObject object)
             throws IOException {
         Path name = relative.getName(depth);
-        try {
-            if (depth + 1 < relative.getNameCount()) {
-                try (var child = directory.newDirectoryStream(name, LinkOption.NOFOLLOW_LINKS)) {
-                    reclaim(child, relative, depth + 1, object);
-                }
-                return;
+        if (depth + 1 < relative.getNameCount()) {
+            try (var child = directory.newDirectoryStream(name, LinkOption.NOFOLLOW_LINKS)) {
+                return reclaim(child, relative, depth + 1, object);
+            } catch (NoSuchFileException missingDirectory) {
+                return false;
             }
+        }
+        String expectedDirectory = object.directoryFingerprint();
+        if (!expectedDirectory.isEmpty() && !expectedDirectory.equals(PaimonLocalStagingAuthority.observe(directory))) {
+            return false;
+        }
+        try {
             var attributes = directory.getFileAttributeView(
                     name, BasicFileAttributeView.class, LinkOption.NOFOLLOW_LINKS).readAttributes();
             if (!object.localFingerprint().equals(
@@ -88,8 +93,10 @@ public final class PaimonObservedWriteStaging {
                 throw new IOException("Observed Paimon staged file differs from its closed-file receipt: " + relative);
             }
             directory.deleteFile(name);
-        } catch (NoSuchFileException alreadyReclaimed) {
-            // Missing is idempotent for this exact allocation and still proves absence.
+            return true;
+        } catch (NoSuchFileException alreadyAbsent) {
+            // Legacy receipts can attest a present file, but never identified its containing directory.
+            return !expectedDirectory.isEmpty();
         }
     }
 }

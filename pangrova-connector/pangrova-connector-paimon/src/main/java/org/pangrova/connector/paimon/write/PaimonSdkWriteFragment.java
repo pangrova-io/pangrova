@@ -28,11 +28,12 @@ import java.util.UUID;
 /** SDK messages and exact observations of staged data objects under the bound table root. */
 public final class PaimonSdkWriteFragment {
     private static final int FRAGMENT_VERSION_WITHOUT_OBJECT_IDENTITIES = 2;
-    private static final int FRAGMENT_VERSION = 3;
+    private static final int FRAGMENT_VERSION_WITH_FILE_IDENTITY = 3;
+    private static final int FRAGMENT_VERSION = 4;
 
     private PaimonSdkWriteFragment() {}
 
-    public record StagedObject(String uri, long sizeBytes, String localFingerprint) {}
+    public record StagedObject(String uri, long sizeBytes, String localFingerprint, String directoryFingerprint) {}
 
     public record Decoded(CommitEventType eventType, List<CommitMessage> messages,
                           List<StagedObject> objects, String localAuthority) {
@@ -68,6 +69,7 @@ public final class PaimonSdkWriteFragment {
             for (var object : objects.values()) {
                 out.writeUTF(object.uri());
                 out.writeUTF(object.localFingerprint());
+                out.writeUTF(object.directoryFingerprint());
                 out.writeLong(object.sizeBytes());
             }
             out.flush();
@@ -79,7 +81,7 @@ public final class PaimonSdkWriteFragment {
     public static Decoded decode(byte[] fragment, PaimonOutputTableHandle handle) throws IOException {
         try (var in = new DataInputStream(new ByteArrayInputStream(fragment))) {
             int version = in.readInt();
-            if (version != FRAGMENT_VERSION && version != FRAGMENT_VERSION_WITHOUT_OBJECT_IDENTITIES) {
+            if (version < FRAGMENT_VERSION_WITHOUT_OBJECT_IDENTITIES || version > FRAGMENT_VERSION) {
                 throw new IllegalArgumentException("Unsupported Paimon commit fragment version");
             }
             if (!new UUID(in.readLong(), in.readLong()).equals(handle.stagedFileNames().allocationId())) {
@@ -148,7 +150,11 @@ public final class PaimonSdkWriteFragment {
         String previous = null;
         for (int i = 0; i < count; i++) {
             String location = in.readUTF();
-            String fingerprint = version == FRAGMENT_VERSION ? in.readUTF() : "";
+            String fingerprint = version >= FRAGMENT_VERSION_WITH_FILE_IDENTITY ? in.readUTF() : "";
+            String directory = version >= FRAGMENT_VERSION ? in.readUTF() : "";
+            if (!directory.isEmpty() && !directory.matches("[0-9a-f]{64}")) {
+                throw new IllegalArgumentException("Invalid Paimon staged directory fingerprint");
+            }
             if (!fingerprint.isEmpty() && !fingerprint.matches("[0-9a-f]{64}")) {
                 throw new IllegalArgumentException("Invalid Paimon staged object fingerprint");
             }
@@ -161,7 +167,7 @@ public final class PaimonSdkWriteFragment {
             if (!observedNames.add(name) || !Objects.equals(names.get(name), size)) {
                 throw new IllegalArgumentException("Paimon staged object differs from its SDK commit metadata");
             }
-            objects.add(new StagedObject(location, size, fingerprint));
+            objects.add(new StagedObject(location, size, fingerprint, directory));
             previous = location;
         }
         return objects;
@@ -207,9 +213,7 @@ public final class PaimonSdkWriteFragment {
             return;
         }
         String location = uri.toASCIIString();
-        String fingerprint = PaimonLocalStagingAuthority.observeObject(
-                PaimonLocalStagingAuthority.absolutePath(uri), file.fileSize());
-        var receipt = new StagedObject(location, file.fileSize(), fingerprint);
+        var receipt = PaimonLocalStagingAuthority.observeObject(location, file.fileSize());
         var previous = objects.putIfAbsent(location, receipt);
         if (previous != null && !previous.equals(receipt)) {
             throw new IllegalArgumentException("Conflicting Paimon staged object evidence");
