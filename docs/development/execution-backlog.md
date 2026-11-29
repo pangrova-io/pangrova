@@ -16,7 +16,7 @@ description: "Pangrova 查询与写入优化、Java 类型和包更名及单机�
 |---|---|---|
 | A11 · WP6 Shuffle 撤权、producer 停止与回收 | 已有读写 lease/window、终态封口、实际晚到对象清扫、双独立服务压力与逐窗口 SQL。存储明确返回 `NoSuchBucket`、`412 PreconditionFailed` 或 `409 ConditionalRequestConflict` 时结清该次 PUT 预留，重放需核对已有内容 | 部署只提供标准 S3 数据面。单次 PUT 回复丢失且对象缺失时保留该 UUID 的预留；空 LIST 或进程退出无法证明远端请求已终止。存储晚到的对象可在精确比对后清扫，永久缺失的结果仍无法证明物理排空 |
 | A12 · WP8 写入日志与 CDC 回执 | PostgreSQL、Kafka、Paimon/Iceberg 已验证 Worker 丢失重派、Coordinator 接管、可见快照后确认，宽批已验证实际写入和回读。V157 精简回执在 redo 退役后仍可恢复已提交区间 | `V143` 已退役 redo 的旧回执仅有 CDC 标记，缺少来源代次和区间。需要来源权威提供可核验的重放下界，按精确来源代次和区间回收后续回执。旧回执保留 |
-| A13 · WP8 暂存文件与 fenced commit | 同一 Linux 命名空间使用独立租约及 v4 文件和目录身份。目录分离、路径替换、部分删除、重复清理及不完整 SDK 文件清单已验证。V156 在派发前登记精确物理文件分配，两次 attempt 的记录均跨任务退役存续 | 对未上报 PUT 和外部根，需存储端证明对象代次、写入归属及止写，并在租约接管时核验受保护版本。managed-source Lance 的新写入需将原 PUT 的精确版本贯穿登记、准备与删除，并实测替换版本及删除标记仍保留 |
+| A13 · WP8 暂存文件与 fenced commit | 同一 Linux 命名空间使用独立租约及 v4 文件和目录身份。目录分离、路径替换、部分删除、重复清理及不完整 SDK 文件清单已验证。V156 在派发前登记精确物理文件分配，两次 attempt 的记录均跨任务退役存续 | 对未上报 PUT 和外部根，需存储端证明对象代次、写入归属及止写，并在租约接管时核验受保护版本。未上报或缺少写入代次的对象保留 |
 
 ## N4 发布集成与外部插件 {#java-naming}
 
@@ -33,26 +33,14 @@ JDK 17、Docker、PostgreSQL 16 和 MinIO。历次命令、日志名、数据快
 - [冻结基线、A1–A10、B1–B8 与 Native 构建](https://github.com/pangrova-io/pangrova/blob/0a1679677d1b58ce7a8a17fb6287803b47bf9783/docs/development/execution-backlog.md#L13-L810)
 - [61 个类型、22 个旧包和 11 处保留声明的逐项矩阵](https://github.com/pangrova-io/pangrova/blob/62eb27a06f4839783a953fcf75c5a70f2fc2e01b/docs/development/execution-backlog.md#L378)
 - [混合负载、Kafka 重放下界、写放大及 SDK 索引回归](https://github.com/pangrova-io/pangrova/blob/a0e4990ace754aecee77758ee5918add55ef84a7/docs/development/execution-backlog.md#L13-L79)
+- [R12 的八组独立 JVM、Linux 重启、性能与排空，以及后续 Shuffle 和 Lance 修复记录](https://github.com/pangrova-io/pangrova/blob/57db60aa82ee37d34a9ef5818c26906340eac576/docs/development/execution-backlog.md#implementation-evidence)
 
-以下记录按验证所用的源码提交区分。角色包与同机回归冻结在 `79c839d88`。版本化 Shuffle 修复见后续独立提交。同机时延与长稳记录按各行所列候选区分。
-
-| 验收 | 实测 |
-|---|---|
-| Shuffle 枚举归属 | `99a38cdb5` 的全量 Java 门禁发现条件写结果枚举位于存储接口内部。`79c839d88` 将该声明及全部消费者迁入 Shuffle Service 的 `server.enums` 包。相同架构门禁由失败变为通过，Shuffle Service 13 个测试类共 88 项全部通过。见 `r12-shuffle-enum/{original,fixed,shuffle}.log`。 |
-| Shuffle 精确条件冲突 | `a61bd36aa` 只把具有匹配 S3 错误码的拒绝视为该次 PUT 已终止，未知 409/412 保留预留。真实 AWS SDK 与 HTTP 协议夹具的原版有 5 项失败，修复后定向 9/9 通过。真实 MinIO 覆盖 412 和缺桶。整个 Shuffle Service 共 100/100 项通过，Checkstyle、SpotBugs 均为零。见 `a11-conditional-conflict/{red,green,module-full-static}.log`。 |
-| 版本化 Shuffle 物理回收 | `636975f57` 修复版本化和暂停版本控制的桶中，按 key 删除后仍遗留旧版本的问题。真实 PostgreSQL 与 MinIO 验证同 key 跨页、带保留锁的单项失败、释放后重试及隐藏 manifest 的精确版本回执。只处理已封口且授权独占的前缀。未知 PUT 保留自己的预留。见 `a11-version-drain/{red,first-green,exact-version-green}.log`。 |
-| R12 无容器模块回归 | 13 个模块用 `-Pfull-regression verify` 实际运行 2,516 项，失败、错误、跳过均为零，覆盖 Common、协议、解析器、查询、HTTP/CLI/JDBC 客户端、Scheduler API、安全和 CDC。原始报告共 357 份。另跑 Scheduler policy 65 项、内建策略 3 项、Coordinator control 2,311 项。这 2,379 项零跳过，与前 13 模块无重复；依赖真实容器的 58 个测试类保留待验。见 `r12-offline-units-summary.tsv` 及 `r12-offline-owning/{summary,suites}.tsv`。 |
-| R12 其余生产模块单测 | 审计另外 109 个模块，在 99 个模块执行 Maven 验证。966 个已选测试类共 7,014 项，其中 7,013 项在标准选择中通过；TPC-DS 生成用例使用仓内开关单独实跑，31 份计划与仓内文件逐字节相同。另有 301 个测试类依赖容器、Native 或专属验收配置。见 `r12-offline-production/{result.md,summary.tsv,classes.tsv}`。 |
-| R12 仓内 SPI 消费者 | 独立消费者只依赖 3 个发布 JAR，以 JDK 17 重新编译。Coordinator、Worker 两个独立 JVM 通过插件目录及 ServiceLoader 各加载 3 个 API v2 工厂。Coordinator 使用真实 Paimon SDK 创建命名空间，Worker 重开相同仓库验证可见，另有 4 条缺配置或 provider 的失败诊断。见 `r12-n4-downstream/{identity.txt,artifacts.tsv,coordinator.log,worker.log}`。 |
-| R12 独立 Native JVM | Native AI 在独立 Maven checkout 运行 1/1；Docker 恢复后，另外七组分别在新 JVM 运行，共 19/19，零跳过、终止和失败。涵盖 Worker 启动、真实 Shuffle、集群成员、版本化 COPY 和本地文件。见 `r12-isolated-owners/xml/owners/NativeAiFailureProjectionRegistrationTest/` 与 `probe-r12-isolated-owners.py`、`r12-targeted-owner-dir.txt` 指向的逐组记录。 |
-| Lance 旧清理回执 | R12 的实际 Native 工具删除了大小相同、inode 已替换的文件。`ef22ed0f9` 保留缺写入代次的旧条目，并阻止旧 DELETING 回执登记物理释放。使用新链接的 Native 工具、实际 PostgreSQL、Worker 和 Coordinator 运行 8/8 项，零跳过。见 `a13-lance-generations/{frozen-local-swap,build-native,link-fixture,pg-worker-focus}.log`。 |
-| R12 Native 与角色包 | `79c839d88` 同源构建 153 个项目，1,180 个部署文件全部匹配 SHA-256 清单 `d5ee159b1026f40b90f76000403a091fa2ec60751d267321e06220781f44c31f`。Native 源、工具链、依赖和 JNI 与 R11 相同。用 R12 角色包、148 项迁移和独立夹具重跑 Release 与 ASan，各通过 4,392/4,392，分别用时 243.84 秒和 693.19 秒。两套逐例日志均通过严格扫描。见 `delivery-r12-native/{release,asan}/accepted.txt`。 |
-| R12 Linux 生产镜像重启 | CI run `46232025402` 的 amd64 镜像与 R12 源码树一致。首次加载时 Docker 数据盘转为只读，随后确认本机镜像缓存中的 JDK 模块文件缺少 2,019,756 字节。按双层摘要重新加载同一官方镜像后，原入口的 `CoordinatorRestartChaosTest` 在 338.101 秒内实际通过 1/1，无跳过。40 个镜像身份、20 个卷和 3 个已有容器在恢复前后逐项一致。见 `ci-production-image-79c8/jre-diagnosis-1/{result.md,canonical-restart-r12-repaired.log}`。 |
-| R12 交错基线对照 | 同一主机按基线、候选、候选、基线运行 96 条查询。常量 CLI 完成 P95 从 1,517.920 ms 变为 1,534.812 ms；Iceberg 求和 CLI 完成 P50/P95 从 1,478.467/1,540.068 ms 变为 1,455.722/1,514.876 ms。求和 Flight 首批 P95 从 0.127 ms 变为 0.100 ms，EOF P95 从 0.223 ms 变为 0.161 ms，CLI 退出后的排空观测 P95 从 58.501 ms 变为 56.741 ms。两版每次均有 2 次 journal INSERT、0 次普通 journal SELECT。见 `delivery-r12-isolated-summary.txt` 和 `delivery-r12-jfr-summary.txt`。 |
-| R12 长稳与物理排空 | 候选连续运行常量和 Iceberg 求和各 150 次。300 个查询均交付最后一批和 EOF，完成原子退役，最终租户槽位归零。每次 0 次普通 journal SELECT、2 次 INSERT。实测吞吐 0.6602 条/秒。Coordinator 与两个 Worker 的峰值 RSS 分别为 438.28、279.28、296.70 MiB，进程 CPU 时间增量为 21.33、8.03、6.78 秒。见 `delivery-r12-{audit,isolated-soak-summary}.txt`。 |
-| R12 B1–B8 补充负载 | 八项均通过。目录锁与慢读重叠时，24/24 前台查询排空，普通 journal SELECT 为零。真实倾斜 Shuffle 传输 410,219,424 字节，20 个 attempt 均释放。8 次索引构建后的 24 次查询与精确前五名和顺序一致。压实、物化视图刷新各有 24 次前台查询与后台操作实际重叠。Paimon 外部根宽写删除后回读 2,047 行、SUM 为 2,097,152，633 次数据库采样未见锁等待。见 `r12-b-matrix/summary.tsv`。 |
-
-早期候选的暂存文件、Shuffle 在途写、CDC 回执、Worker 重派、物理分配跨退役和 Native 验收数据，见[逐批命令和实测结果](https://github.com/pangrova-io/pangrova/blob/99a38cdb56370c683cc5c1df83e33ac019a01fb9/docs/development/execution-backlog.md#implementation-evidence)。
+Lance 的版本化 S3 清理在 `beeb50077`、`7220d2c58` 接通原 PUT 版本、Worker、协议与 PostgreSQL。新增的
+`VersionedLanceCleanupIntegrationTest` 以实际 MinIO 和 PostgreSQL 运行，R12 Worker 的写回执缺版本而失败。
+同一用例在新 Worker 上 1/1 通过。错代次回执和保留锁均保持待清理，解除保留后仅旧版本消失，同内容替换与删除标记均保留。
+丢失第一次删除回执后重试，最终读取的已发布数据为 7、11。命令为 `check-versioned.sh`；
+原始结果在 `a13-lance-generations/versioned-wire-original.GX6DQZyy/run.log` 和
+`a13-lance-generations/versioned-positive.Mq3kdaTN/run.log`。Rust SDK 精确删除另以 MinIO 验证 PUT 与 multipart complete 返回的两个版本。
 
 ## 运行合同与关闭门槛 {#hard-gates}
 
