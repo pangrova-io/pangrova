@@ -5,24 +5,13 @@ description: "Pangrova 查询与写入优化、Java 类型和包更名及单机�
 
 # Pangrova 执行链路与代码命名实施计划
 
-当前待办为 A11–A13 的存储与重放权威，以及 N4 发布集成。
-工程实施统一归入 [PR #127](https://github.com/pangrova-io/pangrova/pull/127)。
-独立回归、故障注入、性能测量和 Native 构建并行。同一协议、持久化权威或部署包的变更按依赖集成。
-每项达到关闭条件后即移出待办，相关提交、命令和结果通过实施记录和 PR 复核。
+## 剩余同机验收 {#remaining-work}
 
-## A 实现工作包与单项验证 {#remaining-work}
+以代码候选 `257fd9f1f` 构建的 Coordinator、Worker、Native、Shuffle Service 和客户端为准。每组通过并归档原始记录后，从此处删除。
 
-| ID | 当前证据 | 剩余工作和关闭条件 |
-|---|---|---|
-| A11 · WP6 Shuffle 撤权、producer 停止与回收 | 已有读写 lease/window、终态封口、实际晚到对象清扫、双独立服务压力与逐窗口 SQL。存储明确返回 `NoSuchBucket`、`412 PreconditionFailed` 或 `409 ConditionalRequestConflict` 时结清该次 PUT 预留，重放需核对已有内容 | 部署只提供标准 S3 数据面。单次 PUT 回复丢失且对象缺失时保留该 UUID 的预留；空 LIST 或进程退出无法证明远端请求已终止。存储晚到的对象可在精确比对后清扫，永久缺失的结果仍无法证明物理排空 |
-| A12 · WP8 写入日志与 CDC 回执 | PostgreSQL、Kafka、Paimon/Iceberg 已验证 Worker 丢失重派、Coordinator 接管、可见快照后确认，宽批已验证实际写入和回读。V157 精简回执在 redo 退役后仍可恢复已提交区间 | `V143` 已退役 redo 的旧回执仅有 CDC 标记，缺少来源代次和区间。需要来源权威提供可核验的重放下界，按精确来源代次和区间回收后续回执。旧回执保留 |
-| A13 · WP8 暂存文件与 fenced commit | 同一 Linux 命名空间使用独立租约及 v4 文件和目录身份。目录分离、路径替换、部分删除、重复清理及不完整 SDK 文件清单已验证。V156 在派发前登记精确物理文件分配，两次 attempt 的记录均跨任务退役存续 | 对未上报 PUT 和外部根，需存储端证明对象代次、写入归属及止写，并在租约接管时核验受保护版本。未上报或缺少写入代次的对象保留 |
-
-## N4 发布集成与外部插件 {#java-naming}
-
-- 在最终源码提交上复跑 Java 全量、八个独立 Native owner JVM 及 PR 发布门禁。
-- 外部 Java 插件使用新全限定名重编译，与 Coordinator、Worker 同版本部署，并实际验证加载和关键调用。
-  待提供外部插件源码及发布产物。
+- 完成 Java 全量回归和八组独立 JVM 测试，按方法核对 CDC、写恢复、Native Flight 和 COPY 的实际执行记录。
+- 在最终角色包上复跑八组补充负载和故障场景，并完成 JFR、交错对照和 300 次长稳。逐次核对客户端首行、末行、EOF、物理排空、SQL 和 I/O，汇总 P50/P95、吞吐、CPU 和内存。
+- 将同源 Linux 发布镜像载入本机 Docker，执行 Coordinator 重启和 Worker 替换，核对恢复结果和物理资源释放。
 
 ## 实施记录 {#implementation-evidence}
 
@@ -42,6 +31,10 @@ Lance 的版本化 S3 清理在 `beeb50077`、`7220d2c58` 接通原 PUT 版本�
 原始结果在 `a13-lance-generations/versioned-wire-original.GX6DQZyy/run.log` 和
 `a13-lance-generations/versioned-positive.Mq3kdaTN/run.log`。Rust SDK 精确删除另以 MinIO 验证 PUT 与 multipart complete 返回的两个版本。
 
+最终代码候选 `257fd9f1f` 已构建 153 个 Maven 项目，并逐项校验 1,180 个角色包文件。命名矩阵、descriptor、245 项工具测试及仓内插件双进程加载通过。同机 Release 和 ASan 各通过 4,392/4,392 项，零跳过。Lance 修订用例验证原暂存文件的摘要和长度，并在移开暂存文件后从已发布快照恢复。完整记录为 `delivery-r13-native/{release,asan}/accepted.txt`。Worker 丢失重派产生两个独立的 3,591 字节对象，回收窗口内有 2 次 fenced INSERT、2 次 journal INSERT、0 次生产 journal SELECT 及 12 次独立观测。
+
+真实 MinIO 故障注入覆盖丢失拒绝回复和延迟落盘，验证保留未知预留、清扫已确认对象；Kafka 回放与 PostgreSQL 接管验证 V157 记录的区间，V143 旧标记保持保留。两个独立 JVM 均发现 Paimon、Lance 和 Iceberg 三个工厂，并从打包的 Paimon 插件访问同一测试命名空间。运行合同见 [Shuffle 写入预留](../configuration/shuffle-service.md)、[CDC 回执](../architecture/streaming.md)、[暂存对象清理](../architecture/distributed-writes.md) 和 [插件版本要求](../architecture/connectors.md)。
+
 ## 运行合同与关闭门槛 {#hard-gates}
 
 1. 正常状态等待、重连和诊断投影零 journal SELECT。显式历史、未知提交和接管限在对应权威边界。正常持久 journal 新事件以单条 INSERT 完成，无独立读回。目录、授权、统计和分片枚举按实际 SQL 与连接器调用分别计数，逐项消除同一权威版本的重复读取。
@@ -51,7 +44,7 @@ Lance 的版本化 S3 清理在 `beeb50077`、`7220d2c58` 接通原 PUT 版本�
 
 ## 交付与回退 {#delivery}
 
-按仓库规定将同一提交集合交付到一个 PR，记录变更清单、提交、复现命令、测试与日志、同机基线和候选的差异。确认主线是否已前进并复测受影响的范围。按仓库 CI 和分支保护完成合并后，从同一版本重建 Coordinator、Worker、Native bundle 和插件，并验证插件加载及关键读写链路。发生回归时按依赖逆序回退受影响的完整提交批次，使用回退后的同一提交重建并复验。
+同一组提交通过 [PR #127](https://github.com/pangrova-io/pangrova/pull/127) 交付。PR 记录变更、复现命令、测试结果及同机基线差异，并单独跟踪托管 CI 的状态。主线前进时复测受影响的范围。回退时按依赖逆序撤回完整批次，以同一版本重建相关角色并复验。
 
 ## 单机 Native 构建与验证 {#native-qualification}
 
