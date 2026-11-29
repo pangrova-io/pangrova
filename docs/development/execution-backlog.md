@@ -789,6 +789,13 @@ python3 -m unittest discover -s .pangrova/scripts/tests -p 'test_*.py'
   求和的 Native 读取为 1,464 字节。见 `delivery-r5-isolated-summary.txt` 和
   `delivery-r5-isolated-host.txt`。
 
+- 相同发布包在两个 Worker 上连续完成 300 次查询，每条 SQL 150 次。每条均交付 Flight
+  数据和 EOF，取得 Native task 排空证据、1 次原子退役、0 个租户槽位和
+  0 次普通 journal SELECT。长稳吞吐为 0.6932 条/秒，常量和求和的 CLI 完成 P95
+  分别为 1,451 和 1,464 ms。排空观测 P95 分别为 57 和 56 ms。
+  交错对照基线和候选吞吐为 0.6845 和 0.6849 条/秒。见
+  `delivery-r5-isolated-soak-summary.txt` 和 `delivery-r5-audit.txt`。
+
 ## A 实现工作包与单项验证 {#remaining-work}
 
 | ID | 当前证据 | 剩余工作和关闭条件 |
