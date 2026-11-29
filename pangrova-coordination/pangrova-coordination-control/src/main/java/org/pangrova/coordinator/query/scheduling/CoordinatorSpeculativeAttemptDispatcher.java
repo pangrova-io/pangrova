@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.query.scheduling;
 
+import java.util.function.Function;
+
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker;
 import org.pangrova.coordinator.scheduler.TaskDispatcher;
@@ -15,7 +17,7 @@ import org.pangrova.scheduler.speculation.SpeculativeAttemptDispatcher;
 public final class CoordinatorSpeculativeAttemptDispatcher implements SpeculativeAttemptDispatcher {
 
     private final TaskDispatcher dispatcher;
-    private final NativeWriteCommitTracker writes;
+    private final Function<String, NativeWriteCommitTracker.WriteCommitState> findWrite;
 
     public CoordinatorSpeculativeAttemptDispatcher(TaskDispatcher dispatcher) {
         this(dispatcher, null);
@@ -23,7 +25,7 @@ public final class CoordinatorSpeculativeAttemptDispatcher implements Speculativ
 
     public CoordinatorSpeculativeAttemptDispatcher(TaskDispatcher dispatcher, NativeWriteCommitTracker writes) {
         this.dispatcher = dispatcher;
-        this.writes = writes;
+        this.findWrite = writes == null ? queryId -> null : writes::peekWriteState;
     }
 
     @Override
@@ -33,7 +35,7 @@ public final class CoordinatorSpeculativeAttemptDispatcher implements Speculativ
         if (!output.hasPhysical()) {
             return issued;
         }
-        var state = writes == null ? null : writes.peekWriteState(issued.getAttempt().getQueryOrJobId());
+        var state = findWrite.apply(issued.getAttempt().getQueryOrJobId());
         if (state == null
                 || !issued.getSecurity().getTenantId().equals(state.session().getProperties().get("tenant_id"))
                 || !issued.getSecurity().getPrincipal().equals(state.session().getUser())) {
