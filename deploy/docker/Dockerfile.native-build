@@ -64,7 +64,7 @@ COPY pangrova-protocol/tools/function-contracts/registration_catalog.py /workspa
 COPY pangrova-protocol/tools/function-contracts/scalar_implementations.py /workspace/pangrova-protocol/tools/function-contracts/scalar_implementations.py
 COPY pangrova-protocol/src/main/resources/function-contracts/execution-selection.json /workspace/pangrova-protocol/src/main/resources/function-contracts/execution-selection.json
 COPY pangrova-worker-native/bin/prepare-lance-sdk.sh /workspace/pangrova-worker-native/bin/prepare-lance-sdk.sh
-COPY pangrova-worker-native/patches/lance-writer-drain.patch /workspace/pangrova-worker-native/patches/lance-writer-drain.patch
+COPY pangrova-worker-native/patches/lance-writer-drain.patch pangrova-worker-native/patches/object-store-s3-delete-version.patch /workspace/pangrova-worker-native/patches/
 RUN --mount=type=cache,id=pangrova-native-deps-${TARGETARCH},target=/tmp/pangrova-native-build,sharing=locked \
     SKIP_VELOX=1 pangrova-worker-native/bin/setup-native-build-env.sh
 COPY deploy/docker/build-static-system-deps.sh /workspace/build-static-system-deps.sh
@@ -164,7 +164,7 @@ RUN rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-upd
 WORKDIR /workspace/pangrova-worker-native
 COPY pangrova-worker-native/bin/build-lance-ffi.sh /workspace/pangrova-worker-native/bin/build-lance-ffi.sh
 COPY pangrova-worker-native/bin/lance-ffi-provenance.py pangrova-worker-native/bin/prepare-lance-sdk.sh /workspace/pangrova-worker-native/bin/
-COPY pangrova-worker-native/patches/lance-writer-drain.patch /workspace/pangrova-worker-native/patches/lance-writer-drain.patch
+COPY pangrova-worker-native/patches/lance-writer-drain.patch pangrova-worker-native/patches/object-store-s3-delete-version.patch /workspace/pangrova-worker-native/patches/
 COPY pangrova-worker-native/lance-ffi/ /workspace/pangrova-worker-native/lance-ffi/
 COPY pangrova-protocol/src/main/proto/ /workspace/pangrova-protocol/src/main/proto/
 COPY pangrova-protocol/src/main/proto-imports/ /workspace/pangrova-protocol/src/main/proto-imports/

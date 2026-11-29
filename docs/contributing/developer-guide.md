@@ -73,9 +73,11 @@ build whose inputs remained unchanged.
 
 The checked-in Lance FFI Cargo manifest and lockfile use the published crate
 identities so Dependabot can resolve them from a clean checkout. The Native build
-prepares the reviewed Lance SDK and makes Cargo resolve the same locked graph
-with all four patched crates from those verified local paths. Build the archive
-through `build-lance-ffi.sh` so the build verifies the selected SDK sources.
+prepares the four reviewed Lance crates and the `object_store` 0.10.2 extension
+for deleting an exact S3 version. It derives a build-only Cargo lockfile from
+the published lockfile and verifies both the patched 0.10.2 source and the
+published 0.11.2 source used by DataFusion. Build the archive through
+`build-lance-ffi.sh` to verify the selected SDK sources.
 
 The Lance FFI manifest tests use temporary local datasets. They check that two
 writers produce one immutable manifest and that a store which ignores

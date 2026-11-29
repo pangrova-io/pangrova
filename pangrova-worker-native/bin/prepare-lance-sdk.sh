@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Prepare the exact repository-owned SDK writer drain extension, never mutate
-# Cargo's registry. All unmodified crate files are also provenance-checked.
+# Materialize the reviewed Lance or object_store sources outside Cargo's registry.
+# All files in each prepared crate are checked against its pinned digest.
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -103,7 +103,7 @@ verify_source() {
   for index in "${!sources[@]}"; do
     [[ -f "$source_dir/${sources[$index]}" &&
        "$(digest "$source_dir/${sources[$index]}")" == "${after[$index]}" ]] ||
-      die "Reviewed SDK writer source differs: ${sources[$index]}"
+      die "Reviewed SDK source differs: ${sources[$index]}"
   done
   for index in "${!crates[@]}"; do
     [[ "$(tree_digest "$source_dir/${crates[$index]}-$version")" == "${trees[$index]}" ]] ||
@@ -142,7 +142,19 @@ verify_upgrade_base() {
   done
 }
 
-[[ $# == 2 ]] || die "Usage: prepare-lance-sdk.sh prepare|verify|upgrade DESTINATION"
+if [[ $# == 3 && $3 == object-store ]]; then
+  [[ $1 == prepare || $1 == verify ]] || die "Object-store SDK supports prepare and verify"
+  version=0.10.2
+  crates=(object_store)
+  archives=(e6da452820c715ce78221e8202ccc599b4a52f3e1eb3eedb487b680c81a8e3f3)
+  trees=(0194e9e54c1af705ba17be31bed6edc902b0d2821a7ce1a2313d1e7b9f18cfc7)
+  sources=(object_store-0.10.2/src/aws/mod.rs)
+  before=(72f1a5a1cc30ab54b6ed90899e01cabf5d7e1fcbabbe0a609c026a9846648e5a)
+  after=(1fccac53bd39afad62b33aaee75aa0a8253ba6fa66a62e2ba7c7bffe96e52940)
+  patch_file="$script_dir/../patches/object-store-s3-delete-version.patch"
+elif [[ $# != 2 ]]; then
+  die "Usage: prepare-lance-sdk.sh prepare|verify|upgrade DESTINATION [object-store]"
+fi
 action="$1"
 destination="$2"
 [[ "$destination" == /* && "$destination" != / ]] || die "SDK destination must be an explicit absolute directory"
