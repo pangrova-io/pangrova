@@ -126,14 +126,23 @@ obtain_archive() {
 }
 
 verify_upgrade_base() {
-  local source_dir="$1" index
+  local source_dir="$1" index expected_entries=8
   local prior_trees=(
     4d37b8acef263e71a0bcbf2e376f7348c8874cdff64bf92a5cc880a19f54b421
     58b5cfa12fbf3b84c6deee0162df110cd95cbbf9aa149bebf0538d74c9d59749
     f545f27491068ce3d20107ccd894b6a467f7bd49f947bd8e21411ee52fc9d36c
     7c7ced7068ba8d4c51e9c453d05ff0757e618f29dda4966e47abd2e617c7c68d
   )
-  [[ "$(find "$source_dir" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')" == 8 ]] ||
+  if [[ ${crates[0]} == object_store ]]; then
+    prior_trees=(0194e9e54c1af705ba17be31bed6edc902b0d2821a7ce1a2313d1e7b9f18cfc7)
+    expected_entries=2
+    if [[ -e "$source_dir/Cargo.lock" ]]; then
+      [[ -f "$source_dir/Cargo.lock" && "$(digest "$source_dir/Cargo.lock")" == 41b82e4e41b53847d290fa98ec33363fbfc592a84e6006ad5ab88b54e4a83b76 ]] ||
+        die "SDK upgrade refuses an unreviewed derived Cargo.lock"
+      expected_entries=3
+    fi
+  fi
+  [[ "$(find "$source_dir" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')" == "$expected_entries" ]] ||
     die "SDK upgrade base has additional or missing entries"
   for index in "${!prior_trees[@]}"; do
     [[ "$(tree_digest "$source_dir/${crates[$index]}-$version")" == "${prior_trees[$index]}" &&
@@ -143,14 +152,14 @@ verify_upgrade_base() {
 }
 
 if [[ $# == 3 && $3 == object-store ]]; then
-  [[ $1 == prepare || $1 == verify ]] || die "Object-store SDK supports prepare and verify"
+  [[ $1 == prepare || $1 == verify || $1 == upgrade ]] || die "Unknown object-store SDK operation: $1"
   version=0.10.2
   crates=(object_store)
   archives=(e6da452820c715ce78221e8202ccc599b4a52f3e1eb3eedb487b680c81a8e3f3)
-  trees=(0194e9e54c1af705ba17be31bed6edc902b0d2821a7ce1a2313d1e7b9f18cfc7)
-  sources=(object_store-0.10.2/src/aws/mod.rs)
-  before=(72f1a5a1cc30ab54b6ed90899e01cabf5d7e1fcbabbe0a609c026a9846648e5a)
-  after=(1fccac53bd39afad62b33aaee75aa0a8253ba6fa66a62e2ba7c7bffe96e52940)
+  trees=(68c56637fdda28d5b1f1c98294ec9f03b7e88d103826871eefefb6a4ab769851)
+  sources=(object_store-0.10.2/src/aws/mod.rs object_store-0.10.2/src/azure/credential.rs)
+  before=(72f1a5a1cc30ab54b6ed90899e01cabf5d7e1fcbabbe0a609c026a9846648e5a c85fddb0c9f197dfad250049a5bc20bbc3e2f3fa11fa887400c0f8fbbd91134b)
+  after=(1fccac53bd39afad62b33aaee75aa0a8253ba6fa66a62e2ba7c7bffe96e52940 4b6a37b6bb2915092a9dc1c3ca1be88022b544b0a9f88090baf9334e62d4e562)
   patch_file="$script_dir/../patches/object-store-s3-delete-version.patch"
 elif [[ $# != 2 ]]; then
   die "Usage: prepare-lance-sdk.sh prepare|verify|upgrade DESTINATION [object-store]"
@@ -166,12 +175,20 @@ case "$action" in
   prepare|upgrade)
     if [[ -e "$destination" ]]; then
       [[ -d "$destination" ]] || die "SDK destination already exists and is not a directory"
+      if [[ ${crates[0]} == object_store && -f "$destination/${sources[1]}" &&
+            "$(digest "$destination/${sources[1]}")" == "${before[1]}" ]]; then
+        action=upgrade
+      fi
       if [[ "$action" == prepare ]]; then
         verify_source "$destination"
         exit 0
       fi
       verify_upgrade_base "$destination"
-      backup="$destination.sdk4-b0f2587f4bb1ae0e"
+      if [[ ${crates[0]} == object_store ]]; then
+        backup="$destination.0194e9e54c1af705"
+      else
+        backup="$destination.sdk4-b0f2587f4bb1ae0e"
+      fi
       [[ ! -e "$backup" ]] || die "Validated upgrade backup already exists; refusing overwrite"
     fi
     mkdir -p "$(dirname "$destination")"

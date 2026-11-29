@@ -20,3 +20,12 @@
 +        }
 +        Ok(())
      }
+--- a/object_store-0.10.2/src/azure/credential.rs
++++ b/object_store-0.10.2/src/azure/credential.rs
+@@ -489,5 +489,5 @@
+     let mut names = headers
+         .iter()
+-        .filter(|&(k, _)| (k.as_str().starts_with("x-ms")))
++        .filter(|&(k, _)| k.as_str().starts_with("x-ms"))
+         // TODO remove unwraps
+         .map(|(k, _)| (k.as_str(), headers.get(k).unwrap().to_str().unwrap()))
