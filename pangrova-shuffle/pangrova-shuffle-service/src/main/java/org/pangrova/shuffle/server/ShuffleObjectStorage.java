@@ -8,6 +8,7 @@ import java.util.UUID;
 import java.util.function.Supplier;
 
 import org.pangrova.shuffle.checksum.ShuffleChecksums;
+import org.pangrova.shuffle.server.enums.PutResult;
 
 /** Shared immutable object storage for accepted canonical shuffle batches. */
 interface ShuffleObjectStorage extends AutoCloseable {
@@ -15,11 +16,6 @@ interface ShuffleObjectStorage extends AutoCloseable {
     PutResult putImmutable(String key, Supplier<InputStream> data, long sizeBytes, byte[] sha256);
 
     PutResult putManifestNode(String key, byte[] bytes, byte[] sha256, UUID reservationId);
-
-    enum PutResult {
-        CONFIRMED,
-        PRECONDITION_FAILED
-    }
 
     /** A rejected conditional create can be an exact replay. Only matching bytes may be published. */
     default void verifyReplay(PutResult result, String key, long sizeBytes, byte[] sha256) {

@@ -15,6 +15,7 @@ import java.util.function.Supplier;
 
 import org.pangrova.shuffle.config.ShuffleServiceConfig;
 import org.pangrova.shuffle.server.enums.FailureKind;
+import org.pangrova.shuffle.server.enums.PutResult;
 import org.pangrova.shuffle.server.exception.ShuffleServiceException;
 
 import software.amazon.awssdk.awscore.AwsRequestOverrideConfiguration;
