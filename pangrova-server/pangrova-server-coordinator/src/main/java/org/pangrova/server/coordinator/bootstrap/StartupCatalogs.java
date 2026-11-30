@@ -53,7 +53,7 @@ final class StartupCatalogs {
         try {
             Path root = directory.toRealPath();
             try (var entries = Files.list(root)) {
-                var paths = entries.filter(path -> path.getFileName().toString().endsWith(".yml"))
+                var paths = entries.filter(path -> seedFileName(path).endsWith(".yml"))
                         .limit(MAX_CATALOGS + 1L).sorted().toList();
                 if (paths.isEmpty() || paths.size() > MAX_CATALOGS) {
                     throw new IllegalArgumentException("Catalog seed directory must contain 1 to " + MAX_CATALOGS
@@ -61,7 +61,7 @@ final class StartupCatalogs {
                 }
                 List<CatalogDescriptor> seeds = new ArrayList<>();
                 for (Path path : paths) {
-                    String file = path.getFileName().toString();
+                    String file = seedFileName(path);
                     String name = file.substring(0, file.length() - ".yml".length());
                     Path target = path.toRealPath();
                     if (!NAME.matcher(name).matches() || !target.startsWith(root) || !Files.isRegularFile(target)) {
@@ -80,6 +80,14 @@ final class StartupCatalogs {
         } catch (IOException failure) {
             throw new UncheckedIOException("Cannot read configured catalog seeds", failure);
         }
+    }
+
+    private static String seedFileName(Path path) {
+        Path fileName = path.getFileName();
+        if (fileName == null) {
+            throw new IllegalArgumentException("Catalog seed entry must have a file name");
+        }
+        return fileName.toString();
     }
 
     private static CatalogDescriptor parse(String name, byte[] bytes) {

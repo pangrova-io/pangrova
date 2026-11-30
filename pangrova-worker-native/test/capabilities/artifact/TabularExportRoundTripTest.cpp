@@ -7,6 +7,7 @@
 #include <arrow/memory_pool.h>
 #include <openssl/evp.h>
 #include <gtest/gtest.h>
+#include "velox/vector/FlatVector.h"
 
 #include <array>
 #include <filesystem>

@@ -29,6 +29,18 @@ class StartupCatalogsTest {
     }
 
     @Test
+    void distinguishesSeedNamesFromOtherDirectoryEntries() throws Exception {
+        Files.writeString(root.resolve("README.txt"), "not a seed");
+        assertThatThrownBy(() -> StartupCatalogs.read(root)).isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Catalog seed directory must contain");
+        Files.writeString(root.resolve("local.yml"), "connector: iceberg\nallow-all-tenants: true\nproperties: {}");
+        assertThat(StartupCatalogs.read(root)).extracting(d -> d.name()).containsExactly("local");
+        Files.writeString(root.resolve(".yml"), "connector: iceberg\nallow-all-tenants: true\nproperties: {}");
+        assertThatThrownBy(() -> StartupCatalogs.read(root)).isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid catalog seed name");
+    }
+
+    @Test
     void rejectsDuplicateKeysInlineSecretsAndAmbiguousTenancy() throws Exception {
         var file = root.resolve("bad.yml");
         for (String bad : java.util.List.of("connector: iceberg\nproperties: {}",
