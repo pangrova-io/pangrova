@@ -2881,6 +2881,7 @@ artifacts:
   pangrova-persistence-jdbc-api:
     path: pangrova-persistence/pangrova-persistence-jdbc-api
     mainPackages:
+      - org.pangrova.persistence.jdbc.api
       - org.pangrova.persistence.jdbc.api.generation
       - org.pangrova.persistence.jdbc.api.query
       - org.pangrova.persistence.jdbc.api.security.model
@@ -2904,6 +2905,7 @@ artifacts:
         - pangrova-generation-api
         - pangrova-security-api
     exportedPackages:
+      - org.pangrova.persistence.jdbc.api
       - org.pangrova.persistence.jdbc.api.generation
       - org.pangrova.persistence.jdbc.api.query
       - org.pangrova.persistence.jdbc.api.security.model

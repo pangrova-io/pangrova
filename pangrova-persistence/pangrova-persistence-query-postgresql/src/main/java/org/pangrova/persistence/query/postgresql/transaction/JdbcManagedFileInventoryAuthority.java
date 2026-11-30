@@ -124,7 +124,7 @@ final class JdbcManagedFileInventoryAuthority {
         for (int ordinal = 0; ordinal < fragments.size(); ordinal++) {
             var attempt = inventory.attempts().get(ordinal);
             String fragmentSha = Sha256Digests.sha256Hex(fragments.get(ordinal));
-            if (attempt.winnerOrdinal() != ordinal || !fragmentSha.equals(attempt.fragmentSha256())
+            if (attempt.winnerOrdinal() != ordinal || !Sha256Digests.equalSha256(fragmentSha, attempt.fragmentSha256())
                     || !fragmentSet.add(fragmentSha) || !attemptSet.add(attempt.attemptSha256())) {
                 throw new IllegalArgumentException("Managed FILE evidence differs from exact elected winner order");
             }

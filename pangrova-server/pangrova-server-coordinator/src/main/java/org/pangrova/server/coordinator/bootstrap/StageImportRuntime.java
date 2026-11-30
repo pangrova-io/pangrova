@@ -71,7 +71,7 @@ final class StageImportRuntime implements AutoCloseable {
         var subjects = new JdbcFileSpaceAuthority(source, new JdbcTenantStore(source));
         var tables = catalogs.tableControl();
         authority = new StageImportCurrentAuthority(new StageImportCurrentAuthority.Dependencies(
-                spaces, profiles, subjects, access, access, tables, access), source, catalogs, backend);
+                spaces, profiles, subjects, access, access, tables::findById, access), source, catalogs, backend);
         var fence = new JdbcExecutionTransactionFence();
         jobs = new JdbcStageImportJobStore(source, fence);
         imports = new JdbcStageImportStore(source, fence, authority);

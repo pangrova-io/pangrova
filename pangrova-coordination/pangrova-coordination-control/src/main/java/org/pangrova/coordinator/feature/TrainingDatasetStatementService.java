@@ -310,13 +310,13 @@ public final class TrainingDatasetStatementService {
         Version version = describe(key, session);
         if (version.definition().strategy() != ReadStrategy.MATERIALIZED
                 || version.state() != State.PUBLISHED || !version.definition().retentionUntil().isAfter(clock.instant())
-                || !version.published().orElseThrow().manifestSha256().equals(manifestSha256)) {
+                || !Sha256Digests.equalSha256(version.published().orElseThrow().manifestSha256(), manifestSha256)) {
             throw invalid("Training Dataset requested manifest is not readable");
         }
         validateRetainedSource(version);
         var storage = storageAuthority.requireCurrent(version);
         var manifest = manifest(version);
-        if (!manifest.manifestSha256().equals(manifestSha256)) {
+        if (!Sha256Digests.equalSha256(manifest.manifestSha256(), manifestSha256)) {
             throw invalid("Training Dataset publication identity changed");
         }
         var page = lifecycle.indexedPage(key, manifest, version.intent().orElseThrow(),
@@ -377,7 +377,8 @@ public final class TrainingDatasetStatementService {
         authorizeTarget(key, caller);
         if (version.definition().strategy() != ReadStrategy.SNAPSHOT || version.state() != State.PUBLISHED
                 || !version.definition().retentionUntil().isAfter(clock.instant())
-                || !version.readManifestSha256().filter(manifestSha256::equals).isPresent()) {
+                || version.readManifestSha256()
+                        .filter(value -> Sha256Digests.equalSha256(value, manifestSha256)).isEmpty()) {
             throw invalid("Dataset snapshot publication is not readable");
         }
         validateRetainedSource(version);
@@ -403,8 +404,8 @@ public final class TrainingDatasetStatementService {
         var intent = new Intent(principal(caller), DurableTabularExportPlanner.authorizationScope(target, compiled));
         String sourceIdentity = snapshotReadIdentity(compiled, definition.snapshot());
         if (!version.snapshot().orElseThrow().sourceReadIdentity().equals(sourceIdentity)
-                || !snapshotFingerprint(version.definition(), candidate, intent, sourceIdentity)
-                        .equals(manifestSha256)) {
+                || !Sha256Digests.equalSha256(manifestSha256,
+                        snapshotFingerprint(version.definition(), candidate, intent, sourceIdentity))) {
             throw invalid("Dataset snapshot manifest or policy identity changed");
         }
         var sourceKey = pinnedSession.sourceSnapshots().keySet().iterator().next();

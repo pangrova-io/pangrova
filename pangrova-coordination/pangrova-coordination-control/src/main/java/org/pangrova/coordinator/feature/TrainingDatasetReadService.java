@@ -1,13 +1,14 @@
 package org.pangrova.coordinator.feature;
 
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadRequest;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadState;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadStrategy;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.client.result.ResultEndpoint;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.ResultDisposition;
 import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.coordinator.query.execution.QueryDispatcher;
@@ -29,8 +30,8 @@ import org.pangrova.protocol.v2.ExecutionDrainState;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
 import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.query.api.enums.QueryState;
-import org.pangrova.query.api.lifecycle.QueryOperation;
 import org.pangrova.query.api.journal.TaskStateEvent;
+import org.pangrova.query.api.lifecycle.QueryOperation;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.query.api.submission.QuerySubmissionResult;
 import org.pangrova.query.lifecycle.QueryDispatchOutcome;
@@ -237,7 +238,8 @@ public final class TrainingDatasetReadService {
                     var lease = lifecycle.findRead(key.id().tenantId(), readId).orElseThrow();
                     var request = lease.request();
                     if (lease.state() != ReadState.ACTIVE || request.strategy() != ReadStrategy.SNAPSHOT
-                            || !request.key().equals(key) || !request.manifestSha256().equals(manifestSha256)
+                            || !request.key().equals(key)
+                            || !Sha256Digests.equalSha256(request.manifestSha256(), manifestSha256)
                             || !request.expiresAt().isAfter(clock.instant())) {
                         throw new IllegalStateException("Dataset snapshot read lost its exact admission");
                     }

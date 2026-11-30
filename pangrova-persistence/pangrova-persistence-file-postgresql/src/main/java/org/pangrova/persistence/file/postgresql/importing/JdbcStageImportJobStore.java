@@ -7,12 +7,12 @@ import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.file.api.exception.FileStorageException;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.persistence.file.api.importing.StageImportJobStore;
+import org.pangrova.persistence.jdbc.api.JdbcConnectionSource;
 import org.pangrova.persistence.jdbc.api.query.ExecutionTransactionFence;
 import org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
 
-import javax.sql.DataSource;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Instant;
@@ -21,19 +21,27 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import javax.sql.DataSource;
 
 import static org.pangrova.persistence.jdbc.operation.JdbcOperations.rollbackAfterFailure;
 
 /** Public Stage intent backed by the same durable owner fence as V160. */
 public final class JdbcStageImportJobStore implements StageImportJobStore {
     private static final ObjectMapper JSON = JsonMapperFactory.create();
+    private static final String FIND_JOB = """
+                SELECT submission_json::text,discovered_at,manifest_sha256,cancel_requested,terminal,
+                       child_submission_started,
+                       (SELECT abort_code FROM stage_import_manifests m WHERE m.import_id=j.import_id)
+                FROM stage_import_jobs j WHERE import_id=?
+                """;
+    private static final String LOCK_JOB = FIND_JOB + " FOR UPDATE";
     private static final int MAX_RUNNABLE = 256;
-    private final DataSource source;
+    private final JdbcConnectionSource connections;
     private final ExecutionTransactionFence executions;
 
     /** Uses the actual repository connection and backend-issued execution fence. */
     public JdbcStageImportJobStore(DataSource source, ExecutionTransactionFence executions) {
-        this.source = Objects.requireNonNull(source);
+        this.connections = Objects.requireNonNull(source)::getConnection;
         this.executions = Objects.requireNonNull(executions);
     }
 
@@ -261,13 +269,7 @@ public final class JdbcStageImportJobStore implements StageImportJobStore {
     }
 
     private static Optional<Job> read(Connection connection, UUID id, boolean lock) throws SQLException {
-        String sql = """
-                SELECT submission_json::text,discovered_at,manifest_sha256,cancel_requested,terminal,
-                       child_submission_started,
-                       (SELECT abort_code FROM stage_import_manifests m WHERE m.import_id=j.import_id)
-                FROM stage_import_jobs j WHERE import_id=?
-                """ + (lock ? " FOR UPDATE" : "");
-        try (var query = connection.prepareStatement(sql)) {
+        try (var query = lock ? connection.prepareStatement(LOCK_JOB) : connection.prepareStatement(FIND_JOB)) {
             query.setObject(1, id);
             try (var rows = query.executeQuery()) {
                 if (!rows.next()) return Optional.empty();
@@ -327,7 +329,7 @@ public final class JdbcStageImportJobStore implements StageImportJobStore {
     private interface Work<T> { T run(Connection connection) throws SQLException; }
 
     private <T> T transaction(ExecutionAnchor anchor, Work<T> work) {
-        try (var connection = source.getConnection()) {
+        try (var connection = connections.open()) {
             connection.setAutoCommit(false);
             try {
                 AuthorizationTransactionGate.lockPublication(connection);

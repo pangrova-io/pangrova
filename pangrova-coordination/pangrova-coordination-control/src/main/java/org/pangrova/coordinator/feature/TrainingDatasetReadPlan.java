@@ -135,8 +135,10 @@ final class TrainingDatasetReadPlan {
                     || source.getStruct().getTypesCount() != source.getNamesCount()
                     || !publication.manifest().dependencySet().hasOutputSchema(publication.manifest().sourceId(),
                             publication.manifest().sourceSnapshot(), schemaSha256)
-                    || !schemaSha256.equals(publication.version().definition().outputSchemaSha256())
-                    || !schemaSha256.equals(publication.version().published().orElseThrow().schemaSha256())) {
+                    || !Sha256Digests.equalSha256(schemaSha256,
+                            publication.version().definition().outputSchemaSha256())
+                    || !Sha256Digests.equalSha256(schemaSha256,
+                            publication.version().published().orElseThrow().schemaSha256())) {
                 throw new IllegalArgumentException("Phase-one training reads require an exact scalar schema");
             }
             return source;

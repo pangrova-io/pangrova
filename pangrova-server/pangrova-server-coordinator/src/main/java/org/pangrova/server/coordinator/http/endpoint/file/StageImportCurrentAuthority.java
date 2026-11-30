@@ -5,6 +5,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.coordinator.file.importing.StageImportJobService;
 import org.pangrova.file.api.authority.FileSpaceAuthority;
 import org.pangrova.file.api.copy.CopySourceEndpointPolicy;
 import org.pangrova.file.api.enums.FileSpaceType;
@@ -14,10 +15,15 @@ import org.pangrova.file.api.importing.StageImportRows;
 import org.pangrova.file.api.profile.StorageProfileRevision;
 import org.pangrova.file.api.space.FileSpace;
 import org.pangrova.file.api.space.FileSpaceLookup;
+import org.pangrova.metadata.api.catalog.CatalogReadAccess;
+import org.pangrova.metadata.api.session.MetadataSessionContext;
+import org.pangrova.metadata.connector.DefaultConnectorSession;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcAcceptedSourceWriteProof;
+import org.pangrova.persistence.file.api.importing.StageImportJobStore;
 import org.pangrova.persistence.file.api.importing.StageImportStore;
 import org.pangrova.persistence.file.api.profile.StorageProfileRegistry;
 import org.pangrova.persistence.file.postgresql.importing.JdbcStageImportStore;
+import org.pangrova.persistence.jdbc.api.JdbcConnectionSource;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
 import org.pangrova.protocol.task.CanonicalExecutionDrainReports;
@@ -30,42 +36,37 @@ import org.pangrova.security.api.authorization.TableAccessControl;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.table.api.ownership.TableControlRecord;
-import org.pangrova.table.ownership.TableControlService;
-
-import org.pangrova.coordinator.file.importing.StageImportJobService;
-import org.pangrova.persistence.file.api.importing.StageImportJobStore;
-import org.pangrova.metadata.catalog.registry.CatalogRegistry;
-import org.pangrova.metadata.api.session.MetadataSessionContext;
-import org.pangrova.metadata.connector.DefaultConnectorSession;
 import org.pangrova.types.mapping.PangrovaTypeConverter;
-import javax.sql.DataSource;
 
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.HexFormat;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Function;
+import javax.sql.DataSource;
 
 /** Current durable subject, Stage/profile, exact Worker issuance and accepted connector publication authority. */
 public final class StageImportCurrentAuthority
         implements JdbcStageImportStore.CurrentAuthority, StageImportJobService.Authority {
     public record Dependencies(FileSpaceLookup spaces, StorageProfileRegistry profiles, FileSpaceAuthority subjects,
             FileSpaceAccessControl fileAccess, StorageProfileAccessControl profileAccess,
-            TableControlService tables, TableAccessControl tableAccess) {}
+            Function<UUID, Optional<TableControlRecord>> tables, TableAccessControl tableAccess) {}
 
     public record Source(FileSpace stage, StorageProfileRevision profile, UserIdentity identity) {}
 
     private final Dependencies deps;
-    private final DataSource dataSource;
-    private final CatalogRegistry catalogs;
+    private final JdbcConnectionSource connections;
+    private final CatalogReadAccess catalogs;
     private final String managedBackendSha256;
 
     /** Uses current file, table, catalog and backend authorities; no caller-supplied provider credentials. */
-    public StageImportCurrentAuthority(Dependencies deps, DataSource dataSource, CatalogRegistry catalogs,
+    public StageImportCurrentAuthority(Dependencies deps, DataSource dataSource, CatalogReadAccess catalogs,
             String managedBackendSha256) {
         this.deps = Objects.requireNonNull(deps);
-        this.dataSource = Objects.requireNonNull(dataSource);
+        this.connections = Objects.requireNonNull(dataSource)::getConnection;
         this.catalogs = Objects.requireNonNull(catalogs);
         if (!Sha256Digests.isSha256Hex(managedBackendSha256)) throw denied();
         this.managedBackendSha256 = managedBackendSha256;
@@ -135,7 +136,7 @@ public final class StageImportCurrentAuthority
         if (fileColumns.size() != 1) throw denied();
         long version = baseVersion;
         if (captureBase) {
-            try (var connection = dataSource.getConnection()) {
+            try (var connection = connections.open()) {
                 connection.setAutoCommit(false);
                 version = JdbcAcceptedSourceWriteProof.captureCurrentBase(connection, deployment(target),
                         key(target, tenantId), target.formatTableUuid()).version();
@@ -199,7 +200,7 @@ public final class StageImportCurrentAuthority
         } catch (IllegalArgumentException malformed) {
             throw denied();
         }
-        var target = deps.tables().findById(id).filter(table -> table.isUsable()
+        var target = deps.tables().apply(id).filter(table -> table.isUsable()
                 && "lance".equalsIgnoreCase(table.format()) && table.formatTableUuid() != null
                 && table.catalogIncarnationId() != null && table.catalogRevision() != null)
                 .orElseThrow(StageImportCurrentAuthority::denied);

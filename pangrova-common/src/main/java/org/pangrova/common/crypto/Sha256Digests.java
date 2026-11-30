@@ -77,6 +77,14 @@ public final class Sha256Digests {
         return MessageDigest.isEqual(sha256().digest(data), expected);
     }
 
+    /** Compares two canonical lowercase SHA-256 identities without an early exit on a differing digest byte. */
+    public static boolean equalSha256(String left, String right) {
+        if (!isSha256Hex(left) || !isSha256Hex(right)) {
+            return false;
+        }
+        return MessageDigest.isEqual(HexFormat.of().parseHex(left), HexFormat.of().parseHex(right));
+    }
+
     /** Checks canonical, lowercase ASCII SHA-256 text. Null and malformed values return false. */
     public static boolean isSha256Hex(String value) {
         if (value == null || value.length() != 64) {

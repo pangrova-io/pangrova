@@ -31,6 +31,8 @@ public final class WorkerExceptionMapper implements ExceptionMapper<Exception> {
 
     private static final Logger LOG = LoggerFactory.getLogger(WorkerExceptionMapper.class);
 
+    private static final int MAX_PRIVATE_TASK_PATH_LENGTH = "/v1/task/copy-stage/managed-file/".length();
+
     @Context private UriInfo requestUri;
 
     @Override
@@ -41,7 +43,7 @@ public final class WorkerExceptionMapper implements ExceptionMapper<Exception> {
         // A malformed private task envelope can be rejected during JSON decoding,
         // before TaskResource sees it. Do not log parser source text or echo it.
         boolean privateTaskRequest = requestUri != null
-                && requestUri.getPath().matches("/?v1/task(/copy-stage(/managed-file)?)?/?");
+                && privateTaskEndpoint(requestUri.getPath());
         String message = privateTaskRequest
                 ? "Task submission request rejected" : resolveMessage(exception);
 
@@ -58,6 +60,17 @@ public final class WorkerExceptionMapper implements ExceptionMapper<Exception> {
                 .type(MediaType.APPLICATION_JSON_TYPE)
                 .entity(detail)
                 .build();
+    }
+
+    static boolean privateTaskEndpoint(String path) {
+        if (path == null || path.isEmpty() || path.length() > MAX_PRIVATE_TASK_PATH_LENGTH) return false;
+        int start = path.charAt(0) == '/' ? 1 : 0;
+        int end = path.length();
+        if (end > start && path.charAt(end - 1) == '/') end--;
+        return switch (path.substring(start, end)) {
+            case "v1/task", "v1/task/copy-stage", "v1/task/copy-stage/managed-file" -> true;
+            default -> false;
+        };
     }
 
     private static int resolveHttpStatus(Exception exception) {

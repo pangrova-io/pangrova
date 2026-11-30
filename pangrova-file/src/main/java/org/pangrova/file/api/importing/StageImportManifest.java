@@ -8,7 +8,6 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.Comparator;
 import java.util.List;
@@ -70,10 +69,10 @@ public record StageImportManifest(UUID importId, String tenantId, String princip
 
         /** Ensures an exact Worker copy belongs to the sealed source and managed backend. */
         public void requireReceipt(CopyReceipt receipt) {
-            if (!equalHash(source.sha256(), receipt.sourceSha256())
-                    || !equalHash(backendSha256, receipt.backendSha256())
+            if (!Sha256Digests.equalSha256(source.sha256(), receipt.sourceSha256())
+                    || !Sha256Digests.equalSha256(backendSha256, receipt.backendSha256())
                     || source.sizeBytes() != receipt.object().size()
-                    || !equalHash(Sha256Digests.sha256Hex(tenantId), receipt.object().tenantScope())) {
+                    || !Sha256Digests.equalSha256(Sha256Digests.sha256Hex(tenantId), receipt.object().tenantScope())) {
                 throw new IllegalArgumentException("Stage copy receipt differs from exact source or destination");
             }
         }
@@ -153,7 +152,7 @@ public record StageImportManifest(UUID importId, String tenantId, String princip
     /** Resolves only a source in this sealed manifest. */
     public Source requireSource(String sourceSha256) {
         requireHash(sourceSha256);
-        return sources.stream().filter(source -> equalHash(source.sha256(), sourceSha256)).findFirst()
+        return sources.stream().filter(source -> Sha256Digests.equalSha256(source.sha256(), sourceSha256)).findFirst()
                 .orElseThrow(() -> new IllegalArgumentException("Source is outside exact Stage manifest"));
     }
 
@@ -183,12 +182,6 @@ public record StageImportManifest(UUID importId, String tenantId, String princip
                 || value.codePoints().anyMatch(Character::isISOControl)) {
             throw new IllegalArgumentException("Invalid bounded Stage import identity");
         }
-    }
-
-    private static boolean equalHash(String left, String right) {
-        return Sha256Digests.isSha256Hex(left) && Sha256Digests.isSha256Hex(right)
-                && MessageDigest.isEqual(left.getBytes(StandardCharsets.US_ASCII),
-                        right.getBytes(StandardCharsets.US_ASCII));
     }
 
     private static void requireHash(String value) {

@@ -7,7 +7,9 @@ import jakarta.ws.rs.Produces;
 import jakarta.ws.rs.container.ContainerRequestContext;
 import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.MediaType;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.file.api.importing.StageImportAccess;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.filesystem.api.blob.BlobObjectId;
@@ -22,6 +24,7 @@ import java.time.Instant;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Function;
 
 /** Worker-only nonce-bound Stage preparation; media never transits this resource. */
 @Path("/v1/internal/stage-import-source")
@@ -30,7 +33,7 @@ import java.util.Set;
 public final class StageImportSourceResource {
     private final StageImportStore store;
     private final StageImportCurrentAuthority authority;
-    private final HighAvailabilityCoordinationService coordination;
+    private final Function<String, ExecutionAnchor> currentAnchor;
 
     /** Binds the private control surface to the shared durable Stage authority. */
     public StageImportSourceResource(StageImportStore store, StageImportCurrentAuthority authority,
@@ -38,7 +41,7 @@ public final class StageImportSourceResource {
         CopySourceWireLoggingPolicy.requireSafeJettyLogging();
         this.store = Objects.requireNonNull(store);
         this.authority = Objects.requireNonNull(authority);
-        this.coordination = Objects.requireNonNull(coordination);
+        this.currentAnchor = Objects.requireNonNull(coordination)::requireExecutionAnchor;
     }
 
     /** Redeems one exact private ticket for its admitted Worker. */
@@ -49,7 +52,7 @@ public final class StageImportSourceResource {
         AuthenticationFilter.requireInternalServiceIdentity(context);
         var request = request(source);
         var identity = identity(source);
-        var anchor = coordination.requireExecutionAnchor(request.attempt().executionId());
+        var anchor = currentAnchor.apply(request.attempt().executionId());
         store.redeem(request, identity, anchor);
         return redemption(store.current(request, identity, anchor), source.scope().sourceSha256(), identity, anchor);
     }
@@ -62,7 +65,7 @@ public final class StageImportSourceResource {
         AuthenticationFilter.requireInternalServiceIdentity(context);
         var request = request(source);
         var identity = identity(source);
-        var anchor = coordination.requireExecutionAnchor(request.attempt().executionId());
+        var anchor = currentAnchor.apply(request.attempt().executionId());
         return redemption(store.current(request, identity, anchor), source.scope().sourceSha256(), identity, anchor);
     }
 
@@ -74,7 +77,7 @@ public final class StageImportSourceResource {
         AuthenticationFilter.requireInternalServiceIdentity(context);
         var request = request(command.request());
         var receipt = store.prepare(request, receipt(command.receipt()), identity(command.request()),
-                coordination.requireExecutionAnchor(request.attempt().executionId()));
+                currentAnchor.apply(request.attempt().executionId()));
         return wire(receipt, null);
     }
 
@@ -87,7 +90,7 @@ public final class StageImportSourceResource {
         var request = request(command.request());
         var verified = store.verify(request, new StageImportManifest.VerifiedCopy(
                 receipt(command.receipt()), command.receipt().governedFileUri()), identity(command.request()),
-                coordination.requireExecutionAnchor(request.attempt().executionId()));
+                currentAnchor.apply(request.attempt().executionId()));
         return wire(verified.receipt(), verified.governedFileUri());
     }
 
@@ -100,7 +103,7 @@ public final class StageImportSourceResource {
         var request = request(command.request());
         var handle = multipart(command.transfer());
         store.openMultipart(request, handle, identity(command.request()),
-                coordination.requireExecutionAnchor(request.attempt().executionId()));
+                currentAnchor.apply(request.attempt().executionId()));
         return command.transfer();
     }
 
@@ -114,7 +117,7 @@ public final class StageImportSourceResource {
         var resolution = new ManagedBlobStorage.MultipartResolution(multipart(command.transfer()),
                 ManagedBlobStorage.MultipartDisposition.valueOf(command.disposition()), command.authoredVersion());
         store.resolveMultipart(request, resolution, identity(command.request()),
-                coordination.requireExecutionAnchor(request.attempt().executionId()));
+                currentAnchor.apply(request.attempt().executionId()));
         return command.transfer();
     }
 
@@ -138,7 +141,8 @@ public final class StageImportSourceResource {
         var source = new StageImportSourceHttp.Source(entry.relativePath(), entry.immutableVersion(), entry.etag(),
                 entry.sizeBytes(), authority.sourceUrl(resolved, entry), StageImportCurrentAuthority.mimeType(
                         entry.relativePath()));
-        var prepared = state.prepared().stream().filter(value -> value.sourceSha256().equals(sourceSha))
+        var prepared = state.prepared().stream()
+                .filter(value -> Sha256Digests.equalSha256(value.sourceSha256(), sourceSha))
                 .findFirst().map(value -> wire(value, state.verified().stream()
                         .filter(verified -> verified.receipt().equals(value)).findFirst()
                         .map(StageImportManifest.VerifiedCopy::governedFileUri).orElse(null))).orElse(null);
@@ -146,7 +150,7 @@ public final class StageImportSourceResource {
                 profile.bucket(), profile.prefix(), profile.endpoint(), profile.region(), profile.isPathStyleAccess(),
                 revision.incarnationId(), revision.revision()), source, manifest.backendSha256(), prepared,
                 store.pendingMultipart(manifest.importId(), manifest.sha256(), identity, anchor).stream()
-                        .filter(value -> value.sourceSha256().equals(sourceSha))
+                        .filter(value -> Sha256Digests.equalSha256(value.sourceSha256(), sourceSha))
                         .map(value -> wire(value.handle())).toList());
     }
 

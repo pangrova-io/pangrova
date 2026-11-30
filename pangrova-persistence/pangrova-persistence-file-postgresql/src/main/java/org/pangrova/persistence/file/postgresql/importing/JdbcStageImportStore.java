@@ -11,12 +11,12 @@ import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.filesystem.api.blob.BlobObjectId;
 import org.pangrova.filesystem.api.blob.ManagedBlobStorage;
 import org.pangrova.persistence.file.api.importing.StageImportStore;
+import org.pangrova.persistence.jdbc.api.JdbcConnectionSource;
 import org.pangrova.persistence.jdbc.api.query.ExecutionTransactionFence;
 import org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
 
-import javax.sql.DataSource;
 import java.security.SecureRandom;
 import java.sql.Connection;
 import java.sql.SQLException;
@@ -26,6 +26,7 @@ import java.util.HashSet;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import javax.sql.DataSource;
 
 import static org.pangrova.persistence.jdbc.operation.JdbcOperations.rollbackAfterFailure;
 
@@ -34,7 +35,7 @@ public final class JdbcStageImportStore implements StageImportStore {
     private static final ObjectMapper JSON = JsonMapperFactory.create();
     private static final String HOLD_KIND = "STAGE_IMPORT";
     private static final int MAX_CONTROL_RESULT_BYTES = 65_536;
-    private final DataSource source;
+    private final JdbcConnectionSource connections;
     private final ExecutionTransactionFence executions;
     private final CurrentAuthority authority;
     private final SecureRandom random = new SecureRandom();
@@ -60,7 +61,7 @@ public final class JdbcStageImportStore implements StageImportStore {
 
     public JdbcStageImportStore(DataSource source, ExecutionTransactionFence executions,
             CurrentAuthority authority) {
-        this.source = Objects.requireNonNull(source);
+        this.connections = Objects.requireNonNull(source)::getConnection;
         this.executions = Objects.requireNonNull(executions);
         this.authority = Objects.requireNonNull(authority);
     }
@@ -123,7 +124,7 @@ public final class JdbcStageImportStore implements StageImportStore {
                 state.manifest().requireSource(sourceSha256);
                 if (state.joinedSources().contains(sourceSha256)
                         || attempt.cleanupOnly() && pendingMultipart(connection, id).stream()
-                                .noneMatch(value -> value.sourceSha256().equals(sourceSha256))) {
+                                .noneMatch(value -> Sha256Digests.equalSha256(value.sourceSha256(), sourceSha256))) {
                     throw denied();
                 }
                 requireAttempt(connection, state.manifest(), attempt, anchor, true);
@@ -222,7 +223,8 @@ public final class JdbcStageImportStore implements StageImportStore {
             var admission = admission(connection, request, identity, anchor, true);
             requireRedeemed(admission, receipt.receipt().sourceSha256(), request);
             if (request.attempt().cleanupOnly() || pendingMultipart(connection, request.importId()).stream()
-                    .anyMatch(value -> value.sourceSha256().equals(request.sourceSha256()))) {
+                    .anyMatch(value -> Sha256Digests.equalSha256(
+                                        value.sourceSha256(), request.sourceSha256()))) {
                 throw denied();
             }
             if (!prepared(admission.state(), request.sourceSha256()).filter(receipt.receipt()::equals).isPresent()) {
@@ -403,7 +405,7 @@ public final class JdbcStageImportStore implements StageImportStore {
         transaction(anchor, connection -> {
             var admission = admission(connection, request, identity, anchor, false);
             if (admission.closedDigest() != null) {
-                if (!admission.closedDigest().equals(resultSha256)
+                if (!Sha256Digests.equalSha256(admission.closedDigest(), resultSha256)
                         || !Objects.equals(admission.closedSuccess(), succeeded)) throw denied();
                 return null;
             }
@@ -412,7 +414,8 @@ public final class JdbcStageImportStore implements StageImportStore {
             if (succeeded) {
                 if (request.attempt().cleanupOnly()
                         || pendingMultipart(connection, request.importId()).stream()
-                                .anyMatch(value -> value.sourceSha256().equals(request.sourceSha256()))) {
+                                .anyMatch(value -> Sha256Digests.equalSha256(
+                                        value.sourceSha256(), request.sourceSha256()))) {
                     throw denied();
                 }
                 try (var update = connection.prepareStatement("""
@@ -563,7 +566,7 @@ public final class JdbcStageImportStore implements StageImportStore {
             requireOpen(state);
             var binding = state.writeBinding().orElseThrow(JdbcStageImportStore::denied);
             if (!publication.tableId().equals(binding.destinationTableId())
-                    || !publication.manifestSha256().equals(digest)
+                    || !Sha256Digests.equalSha256(publication.manifestSha256(), digest)
                     || publication.snapshotVersion() != Math.addExact(binding.baseVersion(), 1)) throw denied();
             lockTable(connection, state.manifest().tenantId(), publication.tableId());
             authority.requireCommitted(connection, state, publication, identity);
@@ -686,9 +689,9 @@ public final class JdbcStageImportStore implements StageImportStore {
                 """)) {
             query.setObject(1, id);
             try (var rows = query.executeQuery()) {
-                if (!rows.next() || !Objects.equals(digest, rows.getString(2))) throw denied();
+                if (!rows.next() || !Sha256Digests.equalSha256(digest, rows.getString(2))) throw denied();
                 manifest = decode(rows.getString(1), StageImportManifest.class);
-                if (!digest.equals(manifest.sha256())) throw denied();
+                if (!Sha256Digests.equalSha256(digest, manifest.sha256())) throw denied();
                 var version = rows.getObject(3, Long.class);
                 publication = version == null ? Optional.empty() : Optional.of(new SnapshotPublication(
                         manifest.destinationTableId(), version, rows.getString(4), digest, rows.getString(5)));
@@ -789,11 +792,12 @@ public final class JdbcStageImportStore implements StageImportStore {
     }
 
     private static void requireRedeemed(Admission admission, String source, StageImportAccess.Request request) {
-        if (!admission.redeemed() || !source.equals(request.sourceSha256())) throw denied();
+        if (!admission.redeemed() || !Sha256Digests.equalSha256(source, request.sourceSha256())) throw denied();
     }
 
     private static Optional<StageImportManifest.CopyReceipt> prepared(State state, String source) {
-        return state.prepared().stream().filter(receipt -> receipt.sourceSha256().equals(source)).findFirst();
+        return state.prepared().stream()
+                .filter(receipt -> Sha256Digests.equalSha256(receipt.sourceSha256(), source)).findFirst();
     }
 
     private static void requireOpen(State state) {
@@ -835,7 +839,7 @@ public final class JdbcStageImportStore implements StageImportStore {
 
     private <T> T transaction(ExecutionAnchor anchor, Work<T> work) {
         Objects.requireNonNull(anchor);
-        try (var connection = source.getConnection()) {
+        try (var connection = connections.open()) {
             connection.setAutoCommit(false);
             try {
                 AuthorizationTransactionGate.lockPublication(connection);

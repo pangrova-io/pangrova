@@ -8,6 +8,7 @@ import org.pangrova.file.api.importing.StageImportRows;
 import org.pangrova.security.api.identity.UserIdentity;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -62,13 +63,21 @@ public interface StageImportJobStore {
             if (profileRevision <= 0 || !Sha256Digests.isSha256Hex(backendSha256)) {
                 throw new IllegalArgumentException("Invalid Stage storage scope");
             }
-            relativePaths = List.copyOf(relativePaths).stream().sorted().toList();
-            if (relativePaths.isEmpty() || relativePaths.size() > StageImportManifest.MAX_SOURCES
-                    || relativePaths.stream().distinct().count() != relativePaths.size()) {
+            if (relativePaths.isEmpty() || relativePaths.size() > StageImportManifest.MAX_SOURCES) {
+                throw new IllegalArgumentException("Stage import needs distinct bounded explicit paths");
+            }
+            var sortedPaths = new ArrayList<>(relativePaths);
+            sortedPaths.sort(String::compareTo);
+            relativePaths = List.copyOf(sortedPaths);
+            if (relativePaths.stream().distinct().count() != relativePaths.size()) {
                 throw new IllegalArgumentException("Stage import needs distinct bounded explicit paths");
             }
             relativePaths.forEach(StageImportManifest::requirePath);
         }
+
+        /** The durable intent never lends a caller a mutable view of its canonical path set. */
+        @Override
+        public List<String> relativePaths() { return List.copyOf(relativePaths); }
 
         public String executionId() { return "stage-import:" + importId; }
 

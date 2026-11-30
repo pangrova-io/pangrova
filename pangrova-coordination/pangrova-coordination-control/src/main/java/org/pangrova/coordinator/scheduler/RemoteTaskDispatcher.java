@@ -55,7 +55,7 @@ import org.slf4j.LoggerFactory;
  * Injects W3C trace context into outgoing HTTP headers for distributed tracing.
  * Client side only — no Jetty dependency needed.
  */
-public class RemoteTaskDispatcher implements TaskDispatcher, AutoCloseable {
+public class RemoteTaskDispatcher implements TaskDispatcher, ManagedFilePreparationTransport, AutoCloseable {
 
     private static final Logger LOG = LoggerFactory.getLogger(RemoteTaskDispatcher.class);
 
@@ -614,6 +614,7 @@ public class RemoteTaskDispatcher implements TaskDispatcher, AutoCloseable {
     }
 
     /** Sends an already journaled managed FILE preparation using the existing private mTLS transport. */
+    @Override
     public org.pangrova.protocol.v2.SourcePreparationResult prepareManagedFile(
             org.pangrova.protocol.rest.copy.preparation.PrepareStageImportRequest request, WorkerInfo worker) {
         var attempt = request.preparation().getAttempt();
@@ -688,6 +689,7 @@ public class RemoteTaskDispatcher implements TaskDispatcher, AutoCloseable {
     }
 
     /** Sends the original canonical seal and validates an exit-only response for that exact attempt. */
+    @Override
     public CompletableFuture<SchedulerCancelResult> recoverTaskDrain(TaskStateEvent issued) {
         var authority = java.util.Objects.requireNonNull(issued.issuance(), "durable issuance");
         try {

@@ -49,6 +49,8 @@ import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.query.api.lifecycle.QueryOperation;
 import org.pangrova.query.api.error.QueryFailure;
 import org.pangrova.common.client.result.ResultEndpoint;
+import org.pangrova.query.api.lifecycle.AcceptedQueryControl;
+import org.pangrova.query.api.lifecycle.QueryTimeoutHandler;
 import org.pangrova.query.api.submission.QuerySubmissionResult;
 import org.pangrova.observability.api.metrics.LongCounter;
 import org.pangrova.observability.api.metrics.MetricsProvider;
@@ -64,7 +66,7 @@ import org.pangrova.observability.logging.LogContext;
 import org.pangrova.query.runtime.enums.AdmissionRejection;
 
 @ThreadSafe
-public final class QueryManager implements org.pangrova.query.api.lifecycle.QueryTimeoutHandler {
+public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHandler {
 
     private static final Logger LOG = LoggerFactory.getLogger(QueryManager.class);
     private static final String DRAIN_REJECTION_MESSAGE =
@@ -176,6 +178,7 @@ public final class QueryManager implements org.pangrova.query.api.lifecycle.Quer
     }
 
     /** Synchronously returns the durable acceptance receipt when idempotency material is supplied. */
+    @Override
     public QuerySubmissionResult submitQuery(String queryId, String sql, QuerySession session,
             QueryAcceptanceRequest acceptance) {
         var pending = startSubmission(queryId, sql, session, acceptance, null);
@@ -634,6 +637,7 @@ public final class QueryManager implements org.pangrova.query.api.lifecycle.Quer
     }
 
     /** Requests cancellation and completes terminal effects for the query. */
+    @Override
     public boolean cancelQuery(String queryId) {
         QueryStateMachine pending = queries.pendingSubmission(queryId);
         if (pending != null) {
@@ -654,6 +658,7 @@ public final class QueryManager implements org.pangrova.query.api.lifecycle.Quer
         return cancelled;
     }
 
+    @Override
     public Optional<QueryState> getQueryState(String queryId) {
         QueryStateMachine sm = queries.get(queryId);
         return sm != null ? Optional.of(sm.getState()) : Optional.empty();

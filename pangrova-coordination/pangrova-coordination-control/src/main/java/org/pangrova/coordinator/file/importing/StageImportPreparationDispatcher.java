@@ -1,12 +1,13 @@
 package org.pangrova.coordinator.file.importing;
 
-import org.pangrova.coordinator.scheduler.RemoteTaskDispatcher;
+import org.pangrova.coordinator.scheduler.ManagedFilePreparationTransport;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.coordinator.worker.WorkerManager;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.file.api.importing.StageImportAccess;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.persistence.file.api.importing.StageImportStore;
+import org.pangrova.persistence.jdbc.api.JdbcConnectionSource;
 import org.pangrova.persistence.query.api.state.QueryStateJournal;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
@@ -24,32 +25,34 @@ import org.pangrova.query.api.journal.TaskIssuance;
 import org.pangrova.query.api.journal.TaskStateEvent;
 import org.pangrova.security.api.identity.UserIdentity;
 
-import javax.sql.DataSource;
 import java.sql.SQLException;
 import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.function.Consumer;
 import java.util.function.LongSupplier;
+import java.util.function.Supplier;
+import javax.sql.DataSource;
 
 /** One durable source admission, one private Worker owner, one actual I/O joined receipt. */
 public final class StageImportPreparationDispatcher implements StageImportJobService.Preparation {
     private static final java.time.Duration PREPARATION_DEADLINE = java.time.Duration.ofMinutes(10);
     private final StageImportStore imports;
-    private final QueryStateJournal journal;
-    private final DataSource dataSource;
-    private final WorkerManager workers;
-    private final RemoteTaskDispatcher dispatcher;
+    private final Consumer<List<TaskStateEvent>> persistIssuances;
+    private final JdbcConnectionSource connections;
+    private final Supplier<List<WorkerInfo>> activeWorkers;
+    private final ManagedFilePreparationTransport dispatcher;
     private final LongSupplier epoch;
 
     /** Binds normal task-journal issuance and existing private Worker transport. */
     public StageImportPreparationDispatcher(StageImportStore imports, QueryStateJournal journal, DataSource dataSource,
-            WorkerManager workers, RemoteTaskDispatcher dispatcher, LongSupplier epoch) {
+            WorkerManager workers, ManagedFilePreparationTransport dispatcher, LongSupplier epoch) {
         this.imports = Objects.requireNonNull(imports);
-        this.journal = Objects.requireNonNull(journal);
-        this.dataSource = Objects.requireNonNull(dataSource);
-        this.workers = Objects.requireNonNull(workers);
+        this.persistIssuances = Objects.requireNonNull(journal)::appendTaskIssuancesSync;
+        this.connections = Objects.requireNonNull(dataSource)::getConnection;
+        this.activeWorkers = Objects.requireNonNull(workers)::getActiveWorkers;
         this.dispatcher = Objects.requireNonNull(dispatcher);
         this.epoch = Objects.requireNonNull(epoch);
     }
@@ -98,7 +101,7 @@ public final class StageImportPreparationDispatcher implements StageImportJobSer
     private void dispatch(StageImportManifest manifest, StageImportManifest.Source source,
             UserIdentity actor, ExecutionAnchor anchor, boolean cleanupOnly) {
         long heap = StageImportManifest.preparationHeapBytes(source.sizeBytes(), cleanupOnly);
-        var worker = workers.getActiveWorkers().stream()
+        var worker = activeWorkers.get().stream()
                 .filter(w -> w.copyTaskTlsPort() > 0 && w.availableMemoryBytes() >= heap)
                 .min(Comparator.comparingInt(WorkerInfo::inFlightTaskCount).thenComparing(WorkerInfo::workerId))
                 .orElseThrow(() -> new IllegalStateException("No private Stage preparation Worker available"));
@@ -126,7 +129,7 @@ public final class StageImportPreparationDispatcher implements StageImportJobSer
                 new TaskIssuance(worker.host(), worker.httpPort(), anchor.ownerIncarnation(),
                         anchor.fencingToken(), seal.toByteArray()));
         // No HTTP admission until both ordinary journal issuance and the private nonce are durably committed.
-        journal.appendTaskIssuancesSync(List.of(event));
+        persistIssuances.accept(List.of(event));
         var ticket = imports.issue(manifest.importId(), manifest.sha256(), source.sha256(), attempt, actor, anchor);
         var request = new StageImportAccess.Request(manifest.importId(), manifest.sha256(), source.sha256(),
                 attempt, ticket);
@@ -168,7 +171,7 @@ public final class StageImportPreparationDispatcher implements StageImportJobSer
     }
 
     private TaskStateEvent issuance(StageImportAccess.Attempt attempt) {
-        try (var connection = dataSource.getConnection();
+        try (var connection = connections.open();
              var query = connection.prepareStatement("""
                      SELECT event_id,timestamp_ms,worker_host,worker_http_port,admission_seal
                      FROM task_state_journal WHERE query_id=? AND task_id=? AND worker_id=?

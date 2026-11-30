@@ -8,9 +8,11 @@ import org.pangrova.persistence.file.api.importing.StageImportStore;
 import org.pangrova.persistence.query.api.commit.WriteCommitJournal;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.persistence.query.api.state.QueryStateJournal;
+import org.pangrova.query.api.journal.QueryAcceptance;
 import org.pangrova.query.api.journal.QueryAcceptanceRequest;
+import org.pangrova.query.api.journal.QueryStateJournalReader;
+import org.pangrova.query.api.lifecycle.AcceptedQueryControl;
 import org.pangrova.query.api.session.QuerySession;
-import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
 
@@ -18,19 +20,22 @@ import java.util.HexFormat;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.BiFunction;
 
 /** Uses normal query admission and exact durable write evidence, never query success alone. */
 public final class StageImportChildWriter implements StageImportJobService.ChildWriter {
-    private final QueryManager queries;
-    private final QueryStateJournal queryJournal;
+    private final AcceptedQueryControl queries;
+    private final QueryStateJournalReader queryJournal;
+    private final BiFunction<String, String, Optional<QueryAcceptance>> acceptance;
     private final WriteCommitJournal writes;
     private final ExecutionTraceContextFactory traces;
 
     /** Binds normal query admission and durable journals. */
-    public StageImportChildWriter(QueryManager queries, QueryStateJournal queryJournal,
+    public StageImportChildWriter(AcceptedQueryControl queries, QueryStateJournal queryJournal,
                                   WriteCommitJournal writes, ExecutionTraceContextFactory traces) {
         this.queries = Objects.requireNonNull(queries);
         this.queryJournal = Objects.requireNonNull(queryJournal);
+        this.acceptance = queryJournal::findAcceptance;
         this.writes = Objects.requireNonNull(writes);
         this.traces = Objects.requireNonNull(traces);
     }
@@ -46,9 +51,9 @@ public final class StageImportChildWriter implements StageImportJobService.Child
                 || !binding.rowManifestSha256().equals(plan.rowManifestSha256())) throw denied();
         String key = StageImportRows.idempotencyKeyDigest(manifest.importId());
         String fingerprint = StageImportRows.requestFingerprint(manifest, plan);
-        var acceptance = queryJournal.findAcceptance(actor.principal(), key);
-        if (acceptance.isPresent()) {
-            var accepted = acceptance.orElseThrow();
+        var prior = acceptance.apply(actor.principal(), key);
+        if (prior.isPresent()) {
+            var accepted = prior.orElseThrow();
             if (!childId.equals(accepted.receipt().queryId()) || !fingerprint.equals(accepted.requestFingerprint())) {
                 throw denied();
             }
