@@ -243,10 +243,25 @@ For per-role observations on macOS, redirect each fork's combined output to
 forks and create the completion marker after the last fork exits.
 Each role sample includes cumulative user and system CPU time in nanoseconds
 alongside RSS, JVM heap, threads and file descriptors. Compare the CPU counter
-between samples for the same process.
+between samples for the same process. Direct-client tests additionally record
+first-row, last-row, EOF and confirmed physical-drain timestamps.
 
 ```bash
 python3 "$BENCHMARK_SCRIPTS/sample_sql_role_resources.py" "$sql_results" &
+sampler=$!
+# Run the four sql_fork commands above, redirecting to each fork's log.
+touch "$sql_results/sampling-complete"
+wait "$sampler"
+```
+
+Add `--jfr` to capture a separate Flight Recorder stream for each Coordinator
+and Worker. The sampler starts recording when the role PID appears, dumps the
+active recording every 30 seconds, and performs a final dump and stop. It writes
+`jfr-recordings.json` with the role, PID, recording path and every JFR command
+result. A failed or disappeared process remains visible in that manifest.
+
+```bash
+python3 "$BENCHMARK_SCRIPTS/sample_sql_role_resources.py" --jfr "$sql_results" &
 sampler=$!
 # Run the four sql_fork commands above, redirecting to each fork's log.
 touch "$sql_results/sampling-complete"
