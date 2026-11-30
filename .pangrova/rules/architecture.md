@@ -2,6 +2,25 @@
 
 Java coordinates and plans; C++ executes vectorized work behind JNI.
 
+## Product Scope
+
+Follow the [Product Boundary](../../docs/architecture/product-boundary.md).
+The core is an open lakehouse storage and SQL data foundation: durable
+versioned tables/files, governance, retrieval, execution, and interoperable
+data access. Dataset versions are logical retained data selections; explicit
+materialization reuses the common generation path. Do not force copies to
+support a training use case or promise ordered cursors without proof.
+
+Model hosting, training, inference-serving, GPU and data-loader orchestration,
+model/optimizer checkpoints, Feature Store serving, evaluation and RAG are
+external platform responsibilities. Model provenance and vector compatibility
+are data contracts. New concrete model runtimes or training frameworks must
+not enter default server/base SDK dependencies. Keep optional external
+integrations behind existing SPIs; do not introduce a parallel scheduler,
+transport, transaction, or garbage collector. Before a new core capability,
+document its general data semantics, authoritative owner, integration boundary,
+compatibility and real verification.
+
 | Source of truth | Owns |
 |---|---|
 | `.pangrova/modules.yaml` | Artifact paths, package roots, exports, allowed/forbidden imports, providers |

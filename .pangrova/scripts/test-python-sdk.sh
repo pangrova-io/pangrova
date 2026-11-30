@@ -13,11 +13,9 @@ python="${PYTHON:-python3}"
 # Pin the installer exercised by the matrix on both fresh virtual environments.
 pip_version=26.3
 pypi=https://pypi.org/simple
-cpu_index=https://download.pytorch.org/whl/cpu
 
 # CI must not inherit mixed dependency indexes from developer/global settings.
-# Keep the vendor index restricted to one binary wheel; all other packages
-# (including build requirements) are resolved on the standard package index.
+# All packages (including build requirements) use the standard package index.
 run_pip() {
     PIP_CONFIG_FILE=/dev/null "$1" -m pip --isolated "${@:2}"
 }
@@ -37,7 +35,7 @@ import unittest
 
 root = Path(sys.argv[1])
 required = {"test_client.py", "test_flight.py", "test_sql.py",
-            "test_training_client.py", "test_training_dataset.py"}
+            "test_dataset_client.py"}
 if not required <= {path.name for path in root.glob("test_*.py")}:
     raise SystemExit("Required SDK contract suites are missing")
 suite = unittest.defaultTestLoader.discover(str(root))
@@ -74,18 +72,12 @@ PY
 
 create_venv "$work/flight"
 flight="$work/flight/bin/python"
-# Use the official pinned CPU build, not the default GPU dependency chain.
-# Separate the index selection from all other SDK dependency resolution.
-run_pip "$flight" download --index-url "$cpu_index" --no-deps --only-binary=:all: \
-    --dest "$work/torch" 'torch==2.5.1+cpu'
-torch_wheels=("$work"/torch/torch-*.whl)
-[[ "${#torch_wheels[@]}" == 1 && -f "${torch_wheels[0]}" ]]
-run_pip "$flight" install --index-url "$pypi" "${torch_wheels[0]}" 'pyarrow==20.0.0'
-# No SDK is installed yet: test the exact source (including spawned torch workers).
+run_pip "$flight" install --index-url "$pypi" 'pyarrow==20.0.0'
+# No SDK is installed yet: test the exact source.
 PYTHONPATH="$sdk/src" run_contract_tests "$flight"
 
 # Exercise dependency metadata and run the same suite from the installed wheel.
-run_pip "$flight" install --index-url "$pypi" "$wheel[pytorch]"
+run_pip "$flight" install --index-url "$pypi" "$wheel[arrow]"
 run_pip "$flight" check
 "$flight" -I - <<'PY'
 import importlib.metadata as metadata
@@ -93,9 +85,8 @@ from pathlib import Path
 import sys
 import pangrova
 import pyarrow
-import torch
 
 assert Path(pangrova.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
-print(f"Installed SDK {metadata.version('pangrova')}; Arrow {pyarrow.__version__}; torch {torch.__version__}")
+print(f"Installed SDK {metadata.version('pangrova')}; Arrow {pyarrow.__version__}")
 PY
 run_contract_tests "$flight" -I

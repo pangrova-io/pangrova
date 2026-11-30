@@ -18,10 +18,8 @@ from uuid import uuid4
 
 from pangrova import Client
 from pangrova.errors import RequestError
-from pangrova.training import TrainingCheckpoint, TrainingReadRequest, TrainingSpec
-from pangrova.training_client import get_training_manifest, open_training_range, TrainingClientReader
-from pangrova.pytorch import TrainingIterableDataset
-from torch.utils.data import DataLoader
+from pangrova.dataset import DatasetRangeRequest
+from pangrova.dataset_client import get_materialized_dataset_manifest, open_dataset_range, iter_dataset_range
 
 
 def require(condition, message):
@@ -36,7 +34,7 @@ def identifier(value):
 
 
 def connect():
-    """Module-level factory: spawned workers independently obtain credentials."""
+    """Each range page independently obtains current credentials."""
     token = os.environ.get("PANGROVA_TOKEN")
     username = os.environ.get("PANGROVA_USERNAME")
     password = os.environ.get("PANGROVA_PASSWORD")
@@ -71,10 +69,10 @@ def tuples(rows, columns):
 
 
 def dataset_rows(client, manifest, columns):
-    request = TrainingReadRequest(manifest, "all", 0, 0, manifest.rows("all"), columns)
-    with open_training_range(client, request) as session:
-        values = [row for batch in session.batches for row in batch.to_pylist()]
-    require(len(values) == manifest.rows("all"), "Training stream row count differs from manifest")
+    request = DatasetRangeRequest(manifest, 0, manifest.row_count, columns)
+    with iter_dataset_range(connect, request) as stream:
+        values = [row for _, _, batch in stream for row in batch.to_pylist()]
+    require(len(values) == manifest.row_count, "Training stream row count differs from manifest")
     return tuples(values, columns)
 
 
@@ -122,28 +120,6 @@ def create_version(client, name, version, source, snapshot, source_query, retent
         require(monotonic() < deadline, "Publication did not converge before deadline")
         sleep(min(0.2, max(0.0, deadline - monotonic())))
     run_sql(client, f"DESCRIBE TRAINING DATASET {name} VERSION {version}")
-
-
-def read_loader(spec, checkpoint, *, stop_after_first=False):
-    dataset = TrainingIterableDataset(spec, checkpoint, TrainingClientReader(connect),
-                                      rank=0, prefetch_batches=1)
-    loader = DataLoader(dataset, batch_size=None, num_workers=spec.worker_count,
-                        prefetch_factor=1, multiprocessing_context="spawn")
-    delivered = []
-    iterator = iter(loader)
-    try:
-        for positioned in iterator:
-            rows = tuples(positioned.payload.to_pylist(), spec.columns)
-            delivered.extend(rows)
-            checkpoint = checkpoint.acknowledge(positioned.cursor)
-            if stop_after_first:
-                break
-    finally:
-        # Public DataLoader ownership: dropping the only iterator shuts down
-        # non-persistent spawned workers. No private torch method is invoked.
-        del iterator
-        del loader
-    return delivered, checkpoint
 
 
 def main():
@@ -218,8 +194,8 @@ def main():
         print("PASS active cancellation, terminal state and physical drain", flush=True)
 
         create_version(client, fqn, 1, source, args.snapshot_token, source_query, retention)
-        v1 = get_training_manifest(client, *namespace, name, 1)
-        require(v1.columns == ("id", "label") and v1.rows("all") == 9, "Version 1 metadata mismatch")
+        v1 = get_materialized_dataset_manifest(client, *namespace, name, 1)
+        require(v1.columns == ("id", "label") and v1.row_count == 9, "Version 1 metadata mismatch")
         ordered = dataset_rows(client, v1, ("id", "label"))
         require(Counter(ordered) == Counter(tuples(before, ("id", "label"))), "Version 1 rows mismatch")
         projected = dataset_rows(client, v1, ("label",))
@@ -227,34 +203,40 @@ def main():
         print("PASS published manifest and exact projected Flight range", flush=True)
 
         create_version(client, fqn, 2, source, args.snapshot_token, source_query + " WHERE id <= 4", retention)
-        v2 = get_training_manifest(client, *namespace, name, 2)
-        require(v2.rows("all") == 4 and v2.manifest_sha256 != v1.manifest_sha256,
+        v2 = get_materialized_dataset_manifest(client, *namespace, name, 2)
+        require(v2.row_count == 4 and v2.manifest_sha256 != v1.manifest_sha256,
                 "Version 2 was not independently published")
         require(Counter(dataset_rows(client, v2, ("id", "label"))) ==
                 Counter((index, f"label-{index}") for index in range(1, 5)), "Version 2 rows mismatch")
-        require(get_training_manifest(client, *namespace, name, 1) == v1, "Version 1 identity changed")
+        require(get_materialized_dataset_manifest(client, *namespace, name, 1) == v1, "Version 1 identity changed")
         require(dataset_rows(client, v1, ("id", "label")) == ordered, "Version 1 read changed")
         print("PASS independently published immutable versions", flush=True)
 
-        spec = TrainingSpec(v1, "all", ("id",), world_size=1, worker_count=2)
-        first, checkpoint = read_loader(spec, TrainingCheckpoint.initial(spec), stop_after_first=True)
-        require(0 < len(first) < v1.rows("all"), "Checkpoint interruption did not split traversal")
-        restored = TrainingCheckpoint.from_dict(json.loads(json.dumps(checkpoint.to_dict())))
-        remaining, done = read_loader(spec, restored)
+        request = DatasetRangeRequest(v1, 0, v1.row_count, ("id",))
+        # Interrupt an explicitly bounded prefix rather than depending on the
+        # server's Arrow batch size; storage cursor belongs to the caller.
+        prefix = DatasetRangeRequest(v1, 0, 3, ("id",))
+        with iter_dataset_range(connect, prefix) as stream:
+            first = []
+            for _, position, batch in stream:
+                first.extend(tuples(batch.to_pylist(), request.columns))
+        saved = json.loads(json.dumps({"manifestSha256": v1.manifest_sha256, "next": position}))
+        require(saved["manifestSha256"] == v1.manifest_sha256, "Cursor manifest changed")
+        remainder = DatasetRangeRequest(v1, saved["next"], v1.row_count, request.columns)
+        with iter_dataset_range(connect, remainder) as stream:
+            remaining = [row for _, _, batch in stream for row in tuples(batch.to_pylist(), request.columns)]
         require(Counter(first + remaining) == Counter((index,) for index in range(1, 10)),
-                "Checkpoint resume lost or repeated rows")
-        require(all(position == spec.bounds(shard)[1] for shard, position in enumerate(done.positions)),
-                "Final checkpoint did not reach all shard boundaries")
-        print("PASS spawned PyTorch workers, bounded projection and checkpoint resume", flush=True)
+                "Ordinal resume lost or repeated rows")
+        print("PASS exact range and caller-owned ordinal resume", flush=True)
 
         for manifest in (v1, v2):
             version = manifest.version
             run_sql(client, f"ALTER TRAINING DATASET {fqn} RETIRE VERSION {version}")
             require(version_state(client, fqn, version) in {"RETIRING", "RETIRED"},
                     "Retirement did not close admission")
-            request = TrainingReadRequest(manifest, "all", 0, 0, 1, ("id",))
+            request = DatasetRangeRequest(manifest, 0, 1, ("id",))
             try:
-                with open_training_range(client, request):
+                with open_dataset_range(client, request):
                     raise AssertionError("Retired version still available for new reads")
             except RequestError as exc:
                 require(exc.status in (404, 409, 410), "Unexpected retired read response")

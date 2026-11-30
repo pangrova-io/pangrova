@@ -27,9 +27,9 @@ python="$work/venv/bin/python"
 "$python" -m pip wheel --no-deps --wheel-dir "$work/wheel" "$package"
 wheels=("$work"/wheel/*.whl)
 [[ "${#wheels[@]}" == 1 && -f "${wheels[0]}" ]]
-"$python" -m pip install "${wheels[0]}[pytorch]"
+"$python" -m pip install "${wheels[0]}[arrow]"
 "$python" -m pip check
-"$python" -I -c 'import importlib.metadata as m; import pangrova, torch, pyarrow; print("Installed wheel:", m.version("pangrova"), "PyTorch:", torch.__version__, "PyArrow:", pyarrow.__version__)'
+"$python" -I -c 'import importlib.metadata as m; import pangrova, pyarrow; print("Installed wheel:", m.version("pangrova"), "PyArrow:", pyarrow.__version__)'
 # -I prevents caller PYTHONPATH or user-site import shadowing. The driver's
-# top-level functions remain importable by torch multiprocessing spawn.
+# imports resolve against the installed wheel only.
 "$python" -I "$here/live.py" "$@"

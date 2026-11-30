@@ -13,8 +13,8 @@ import pyarrow.flight as flight
 
 from pangrova.client import Client
 from pangrova.errors import ProtocolError, RequestError
-from pangrova.training import TrainingCheckpoint, TrainingRangeExpired, TrainingReadError, TrainingReadRequest, TrainingSpec, iter_training_shard
-from pangrova.training_client import TrainingClientReader, get_training_manifest, open_training_range
+from pangrova.dataset import DatasetRangeExpired, DatasetReadError, DatasetRangeRequest
+from pangrova.dataset_client import get_materialized_dataset_manifest, open_dataset_range, iter_dataset_range
 
 
 class FixtureFlight(flight.FlightServerBase):
@@ -128,7 +128,7 @@ class FixtureRest:
         return Client(f"http://127.0.0.1:{self.http.server_port}", token=token, allow_insecure=True)
 
 
-class TrainingClientTest(unittest.TestCase):
+class DatasetClientTest(unittest.TestCase):
     def setUp(self):
         self.flight_server = FixtureFlight()
         self.flight_thread = Thread(target=self.flight_server.serve)
@@ -141,20 +141,17 @@ class TrainingClientTest(unittest.TestCase):
         self.flight_server.shutdown()
         self.flight_thread.join()
 
-    def _spec(self):
+    def _request(self):
         with self.rest.client() as client:
-            manifest = get_training_manifest(client, "lake", "training", "samples", 7)
-        return TrainingSpec(manifest, "all", ("id",))
+            manifest = get_materialized_dataset_manifest(client, "lake", "training", "samples", 7)
+        return DatasetRangeRequest(manifest, 0, manifest.row_count, ("id",))
 
     def test_exact_manifest_read_and_close_intent_via_real_http_flight(self):
-        spec = self._spec()
-        checkpoint = TrainingCheckpoint.initial(spec)
-        reader = TrainingClientReader(self.rest.client)
-        batches = list(iter_training_shard(spec, checkpoint, 0, 0, reader, prefetch_batches=0))
-        self.assertEqual([x for b in batches for x in b.payload.column("id").to_pylist()], [0, 1, 2])
-        for batch in batches:
-            checkpoint = checkpoint.acknowledge(batch.cursor)
-        self.assertEqual(checkpoint.positions, (3,))
+        request = self._request()
+        with iter_dataset_range(self.rest.client, request) as stream:
+            batches = list(stream)
+        self.assertEqual([x for b in batches for x in b[2].column("id").to_pylist()], [0, 1, 2])
+        self.assertEqual(batches[-1][1], 3)
         self.assertEqual(self.flight_server.calls, 1)
         self.assertEqual([x[0] for x in self.rest.events], ["GET", "POST", "POST", "DELETE"])
         body = self.rest.events[1][2]
@@ -164,12 +161,12 @@ class TrainingClientTest(unittest.TestCase):
                                "columns": ["id"]})
 
     def test_direct_range_rejects_short_stream_and_closes_exact_read(self):
-        spec = self._spec()
+        request = self._request()
         self.flight_server.rows = [0, 1]
-        request = TrainingReadRequest(spec.manifest, "all", 0, 0, 3, ("id",))
+        request = replace(request, stop=3)
         with self.rest.client() as client:
-            with self.assertRaisesRegex(TrainingReadError, "ended before the exact requested range"):
-                with open_training_range(client, request) as session:
+            with self.assertRaisesRegex(DatasetReadError, "ended before the exact requested range"):
+                with open_dataset_range(client, request) as session:
                     # Already delivered prefix is not recalled; incomplete page
                     # cannot pass clean EOF as successful completion.
                     stream = iter(session.batches)
@@ -178,79 +175,85 @@ class TrainingClientTest(unittest.TestCase):
         self.assertEqual(self.rest.events[-1], ("DELETE", "/v1/training-datasets/reads/fixture-read-1"))
 
     def test_direct_range_withholds_final_batch_when_flight_has_extra_rows(self):
-        spec = self._spec()
+        request = self._request()
         self.flight_server.extra_rows = [999]
-        request = TrainingReadRequest(spec.manifest, "all", 0, 0, 2, ("id",))
+        request = replace(request, stop=2)
         with self.rest.client() as client:
-            with self.assertRaisesRegex(TrainingReadError, "contains extra rows"):
-                with open_training_range(client, request) as session:
+            with self.assertRaisesRegex(DatasetReadError, "contains extra rows"):
+                with open_dataset_range(client, request) as session:
                     # First matching-size final batch must not be exposed if
                     # its exact EOF probe discovers an unexpected next batch.
                     next(session.batches)
         self.assertEqual(self.rest.events[-1], ("DELETE", "/v1/training-datasets/reads/fixture-read-1"))
 
     def test_direct_range_rejects_expiry_before_batch_delivery(self):
-        spec = self._spec()
+        request = self._request()
         self.rest.read_expiry = int((datetime.now(timezone.utc) + timedelta(seconds=2)).timestamp() * 1000)
-        request = TrainingReadRequest(spec.manifest, "all", 0, 0, 3, ("id",))
+        request = replace(request, stop=3)
         with self.rest.client() as client:
-            with self.assertRaises(TrainingRangeExpired):
-                with open_training_range(client, request) as session:
+            with self.assertRaises(DatasetRangeExpired):
+                with open_dataset_range(client, request) as session:
                     remaining = (session.expires_at - datetime.now(timezone.utc)).total_seconds()
                     sleep(max(0, remaining) + 0.02)
                     next(session.batches)
         self.assertEqual(self.rest.events[-1], ("DELETE", "/v1/training-datasets/reads/fixture-read-1"))
 
     def test_interrupted_flight_read_closes_exact_read_id(self):
-        spec = self._spec()
-        checkpoint = TrainingCheckpoint.initial(spec)
-        stream = iter_training_shard(spec, checkpoint, 0, 0, TrainingClientReader(self.rest.client), prefetch_batches=0)
-        batch = next(stream)
-        self.assertEqual(batch.payload.column("id").to_pylist(), [0, 1])
-        stream.close()
+        request = self._request()
+        with iter_dataset_range(self.rest.client, request) as stream:
+            start, stop, batch = next(stream)
+            self.assertEqual((start, stop), (0, 2))
+            self.assertEqual(batch.column("id").to_pylist(), [0, 1])
         self.assertEqual(self.rest.events[-1], ("DELETE", "/v1/training-datasets/reads/fixture-read-1"))
-        self.assertEqual(checkpoint.positions, (0,))
 
     def test_mismatched_echo_and_expiry_fail_before_flight_and_still_close_read(self):
-        spec = self._spec()
-        checkpoint = TrainingCheckpoint.initial(spec)
-        reader = TrainingClientReader(self.rest.client)
+        request = self._request()
         self.rest.echo_changes = {"manifestSha256": "f" * 64}
         with self.assertRaisesRegex(ProtocolError, "exact immutable range"):
-            list(iter_training_shard(spec, checkpoint, 0, 0, reader))
+            with iter_dataset_range(self.rest.client, request) as stream:
+                list(stream)
         self.assertEqual(self.rest.events[-1][0], "DELETE")
         self.assertEqual(self.flight_server.calls, 0)
         self.rest.echo_changes = {}
         self.rest.read_expiry = int((datetime.now(timezone.utc) - timedelta(seconds=1)).timestamp() * 1000)
-        with self.assertRaises(TrainingRangeExpired):
-            list(iter_training_shard(spec, checkpoint, 0, 0, reader))
+        with self.assertRaises(DatasetRangeExpired):
+            with iter_dataset_range(self.rest.client, request) as stream:
+                list(stream)
         self.assertEqual(self.rest.events[-1][0], "DELETE")
         self.assertEqual(self.flight_server.calls, 0)
-        self.assertEqual(checkpoint.positions, (0,))
         self.rest.read_expiry = self.rest.retention + 1
         with self.assertRaisesRegex(ProtocolError, "retention"):
-            list(iter_training_shard(spec, checkpoint, 0, 0, reader))
+            with iter_dataset_range(self.rest.client, request) as stream:
+                list(stream)
         self.assertEqual(self.rest.events[-1][0], "DELETE")
 
     def test_failed_close_preserves_diagnostic_without_retry_or_false_success(self):
-        spec = self._spec()
-        checkpoint = TrainingCheckpoint.initial(spec)
-        reader = TrainingClientReader(self.rest.client)
+        request = self._request()
         self.rest.close_status = 503
-        stream = iter_training_shard(spec, checkpoint, 0, 0, reader, prefetch_batches=0)
-        next(stream)
         with self.assertRaises(RequestError) as failure:
-            stream.close()
+            with iter_dataset_range(self.rest.client, request) as stream:
+                next(stream)
         self.assertEqual(failure.exception.status, 503)
         self.assertEqual([x[0] for x in self.rest.events], ["GET", "POST", "POST", "DELETE"])
-        self.assertEqual(checkpoint.positions, (0,))
 
         self.rest.echo_changes = {"manifestSha256": "f" * 64}
         with self.assertRaisesRegex(ProtocolError, "exact immutable range") as primary:
-            list(iter_training_shard(spec, checkpoint, 0, 0, reader))
+            with iter_dataset_range(self.rest.client, request) as stream:
+                list(stream)
         self.assertIsInstance(primary.exception.__cause__, RequestError)
         self.assertEqual(primary.exception.__cause__.status, 503)
         self.assertEqual([x[0] for x in self.rest.events], ["GET", "POST", "POST", "DELETE", "POST", "POST", "DELETE"])
+
+    def test_application_failure_remains_primary_when_exact_read_close_fails(self):
+        request = self._request()
+        self.rest.close_status = 503
+        with self.assertRaisesRegex(ValueError, "consumer failure") as primary:
+            with iter_dataset_range(self.rest.client, request) as stream:
+                next(stream)
+                raise ValueError("consumer failure")
+        self.assertIsInstance(primary.exception.__cause__, RequestError)
+        self.assertEqual(primary.exception.__cause__.status, 503)
+        self.assertEqual(self.rest.events[-1], ("DELETE", "/v1/training-datasets/reads/fixture-read-1"))
 
     def _configure_segments(self, rows, segments):
         self.flight_server.rows = list(range(rows))
@@ -261,20 +264,17 @@ class TrainingClientTest(unittest.TestCase):
         mib = 1024 * 1024
         self._configure_segments(11, [(0, 2, 40 * mib), (2, 5, 30 * mib),
                                       (5, 6, 20 * mib), (6, 11, 50 * mib)])
-        spec = self._spec()
-        checkpoint = TrainingCheckpoint.initial(spec)
+        request = self._request()
         factories = []
         def connect():
             token = f"page-token-{len(factories) + 1}"
             factories.append(token)
             return self.rest.client(token=token)
-        batches = list(iter_training_shard(spec, checkpoint, 0, 0,
-                                           TrainingClientReader(connect), prefetch_batches=1))
-        self.assertEqual([row for batch in batches for row in batch.payload.column("id").to_pylist()],
+        with iter_dataset_range(connect, request) as stream:
+            batches = list(stream)
+        self.assertEqual([row for batch in batches for row in batch[2].column("id").to_pylist()],
                          list(range(11)))
-        for batch in batches:
-            checkpoint = checkpoint.acknowledge(batch.cursor)
-        self.assertEqual(checkpoint.positions, (11,))
+        self.assertEqual(batches[-1][1], 11)
         plans = [event[2] for event in self.rest.events if event[1] == "/v1/training-datasets/next-page"]
         opens = [event[2] for event in self.rest.events if event[1] == "/v1/training-datasets/open-range"]
         self.assertEqual([(p["start"], p["stop"]) for p in plans], [(0, 11), (2, 11), (6, 11)])
@@ -287,76 +287,68 @@ class TrainingClientTest(unittest.TestCase):
     def test_interruption_inside_page_replans_from_durable_global_cursor(self):
         mib = 1024 * 1024
         self._configure_segments(9, [(0, 5, 50 * mib), (5, 9, 30 * mib)])
-        spec = self._spec()
-        checkpoint = TrainingCheckpoint.initial(spec)
-        reader = TrainingClientReader(self.rest.client)
-        stream = iter_training_shard(spec, checkpoint, 0, 0, reader, prefetch_batches=0)
-        first = next(stream)
-        self.assertEqual(first.payload.column("id").to_pylist(), [0, 1])
-        checkpoint = checkpoint.acknowledge(first.cursor)
-        stream.close()
+        request = self._request()
+        with iter_dataset_range(self.rest.client, request) as stream:
+            start, next_position, batch = next(stream)
+            self.assertEqual(batch.column("id").to_pylist(), [0, 1])
         self.assertEqual(self.rest.events[-1][0], "DELETE")
-        saved = TrainingCheckpoint.from_dict(checkpoint.to_dict())
-        resumed = list(iter_training_shard(spec, saved, 0, 0, reader, prefetch_batches=0))
-        self.assertEqual([row for batch in resumed for row in batch.payload.column("id").to_pylist()],
+        with iter_dataset_range(self.rest.client, replace(request, start=next_position)) as stream:
+            resumed = list(stream)
+        self.assertEqual([row for batch in resumed for row in batch[2].column("id").to_pylist()],
                          list(range(2, 9)))
         plans = [event[2] for event in self.rest.events if event[1] == "/v1/training-datasets/next-page"]
         opens = [event[2] for event in self.rest.events if event[1] == "/v1/training-datasets/open-range"]
         self.assertEqual([(p["start"], p["stop"]) for p in plans], [(0, 9), (2, 9), (5, 9)])
         self.assertEqual([(p["start"], p["stop"]) for p in opens], [(0, 5), (2, 5), (5, 9)])
-        self.assertEqual(checkpoint.positions, (2,))  # no implicit acknowledgement
+        self.assertEqual(next_position, 2)  # caller-persisted position
 
     def test_expired_later_page_is_closed_without_retry_then_resumes_acknowledged_cursor(self):
         mib = 1024 * 1024
         self._configure_segments(7, [(0, 2, 60 * mib), (2, 4, 60 * mib), (4, 7, 60 * mib)])
-        spec = self._spec()
-        checkpoint = TrainingCheckpoint.initial(spec)
-        reader = TrainingClientReader(self.rest.client)
+        request = self._request()
         self.rest.read_expiry_overrides[2] = int((datetime.now(timezone.utc) - timedelta(seconds=1)).timestamp() * 1000)
-        stream = iter_training_shard(spec, checkpoint, 0, 0, reader, prefetch_batches=0)
-        first = next(stream)
-        self.assertEqual(first.payload.column("id").to_pylist(), [0, 1])
-        checkpoint = checkpoint.acknowledge(first.cursor)
-        with self.assertRaises(TrainingRangeExpired):
-            next(stream)
+        with iter_dataset_range(self.rest.client, request) as stream:
+            start, next_position, batch = next(stream)
+            self.assertEqual(batch.column("id").to_pylist(), [0, 1])
+            with self.assertRaises(DatasetRangeExpired):
+                next(stream)
         self.assertEqual(self.rest.opened, 2)
         self.assertEqual(self.flight_server.calls, 1)
         self.assertEqual(self.rest.events[-1], ("DELETE", "/v1/training-datasets/reads/fixture-read-2"))
-        self.assertEqual(checkpoint.positions, (2,))
         self.rest.read_expiry_overrides.clear()
-        resumed = list(iter_training_shard(spec, TrainingCheckpoint.from_dict(checkpoint.to_dict()),
-                                            0, 0, reader, prefetch_batches=0))
-        self.assertEqual([row for batch in resumed for row in batch.payload.column("id").to_pylist()],
+        with iter_dataset_range(self.rest.client, replace(request, start=next_position)) as stream:
+            resumed = list(stream)
+        self.assertEqual([row for batch in resumed for row in batch[2].column("id").to_pylist()],
                          list(range(2, 7)))
         self.assertEqual(self.flight_server.calls, 3)
 
     def test_invalid_page_echo_progress_or_bounds_never_opens_flight(self):
-        spec = self._spec()
-        checkpoint = TrainingCheckpoint.initial(spec)
-        reader = TrainingClientReader(self.rest.client)
+        request = self._request()
         for changes in ({"pageStop": 0}, {"pageStop": 4}, {"pageStop": True},
                         {"fullObjectBytes": 0}, {"fullObjectBytes": 64 * 1024 * 1024 + 1},
                         {"objectCount": 0}, {"objectCount": 257}, {"uri": "unexpected"}):
             with self.subTest(changes=changes):
                 self.rest.plan_changes = changes
                 with self.assertRaises(ProtocolError):
-                    list(iter_training_shard(spec, checkpoint, 0, 0, reader))
+                    with iter_dataset_range(self.rest.client, request) as stream:
+                        list(stream)
                 self.assertEqual(self.rest.events[-1][1], "/v1/training-datasets/next-page")
         self.rest.plan_changes = {}
         self.rest.plan_echo_changes = {"manifestSha256": "f" * 64}
         with self.assertRaisesRegex(ProtocolError, "exact immutable range"):
-            list(iter_training_shard(spec, checkpoint, 0, 0, reader))
+            with iter_dataset_range(self.rest.client, request) as stream:
+                list(stream)
         self.assertEqual(self.rest.opened, 0)
         self.assertEqual(self.flight_server.calls, 0)
 
     def test_pending_or_changed_manifest_is_not_admitted(self):
         self.rest.manifest["state"] = "RETIRED"
         with self.assertRaisesRegex(ProtocolError, "not published"):
-            self._spec()
+            self._request()
         self.rest.manifest["state"] = "PUBLISHED"
         self.rest.manifest["version"] = 8
         with self.assertRaisesRegex(ProtocolError, "identity differs"):
-            self._spec()
+            self._request()
         self.assertEqual([x[0] for x in self.rest.events], ["GET", "GET"])
 
 

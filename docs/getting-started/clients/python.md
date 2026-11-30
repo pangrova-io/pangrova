@@ -148,8 +148,8 @@ Java Arrow artifact version is not by itself production-interoperability
 evidence; qualify the supported server and PyArrow build through actual
 distributed smoke and integration runs.
 
-For published training data and the optional PyTorch adapter, see
-[Python training datasets](python-training.md).
+For authenticated versioned data reads, see
+[Python Dataset reader](python-training.md).
 
 ## Local validation
 

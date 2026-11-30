@@ -12,7 +12,6 @@ readme = "README.md"
 
 [project.optional-dependencies]
 arrow = ["pyarrow>=20,<21"]
-pytorch = ["pyarrow>=20,<21", "torch>=2.5,<3"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

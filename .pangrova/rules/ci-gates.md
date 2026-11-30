@@ -18,7 +18,7 @@ Runtime PRs also select Python SDK checks: the public SQL/REST/Flight contracts
 can change outside the Python package. Ordinary docs-only PRs remain lightweight.
 The Python matrix builds a fresh wheel, verifies a standard-library-only install,
 then tests source and the isolated installed wheel with Flight-capable PyArrow
-20.0.0 and the pinned CPU PyTorch 2.5.1 build. Missing tests, skips, dependency
+20.0.0. Missing tests, skips, dependency
 resolution failure and any selected matrix failure fail the aggregate. These are
 local protocol fixtures, not a live Pangrova deployment: real cluster
 qualification uses the opt-in Python acceptance driver.

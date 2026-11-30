@@ -6,7 +6,7 @@ description: "Qualify an installed Python wheel against a same-revision distribu
 # Live Python SDK acceptance
 
 This is the opt-in P1 acceptance procedure, separate from the Python SDK and
-PyTorch contract-fixture tests in the source repository. It requires a real
+Dataset range contract-fixture tests in the source repository. It requires a real
 Pangrova Coordinator, at least two independent Worker processes, native
 execution and durable Training Dataset lifecycle storage. It does not create or
 start infrastructure or substitute a loopback Flight server for Pangrova.
@@ -88,7 +88,7 @@ From the clean repository root:
 ```
 
 The launcher builds a wheel, creates an isolated virtual environment, installs
-the wheel's declared PyTorch/Arrow dependencies, verifies dependency consistency
+the wheel's declared Arrow dependencies, verifies dependency consistency
 and uses Python isolated mode to prevent importing a source-tree SDK instead of
 the installed package. Use an approved package mirror or pre-provisioned wheel
 directory if the acceptance host has no public package access. It requires the
@@ -105,9 +105,8 @@ The driver uses the actual authenticated SQL and Flight entry points to verify:
   authorized manifest and range reads; exact row count, row order and projection.
 - A second immutable published version with a different row subset, without
   changing or losing the first version.
-- A real PyTorch DataLoader with two spawned workers and bounded prefetch,
-  interruption after one acknowledged batch, JSON checkpoint restoration and
-  exact duplicate-free coverage on resume.
+- Caller-owned ordinal resume across independently authenticated bounded ranges,
+  with exact duplicate-free coverage.
 - Retirement of both test versions and rejection of further range reads.
 
 Only `LIVE P1 ACCEPTANCE PASSED` with a successful process exit constitutes

@@ -19,6 +19,9 @@ behavior, support limits, and release evidence.
 
 ## Product scope
 
+The [Product Boundary](../architecture/product-boundary.md) defines mandatory
+core ownership, external integration seams and architecture admission criteria.
+
 | Pangrova owns | External platforms own |
 |---|---|
 | Connector access, table and file metadata, snapshot identity, ingestion and publication | Source-specific business workflows and application logic |
