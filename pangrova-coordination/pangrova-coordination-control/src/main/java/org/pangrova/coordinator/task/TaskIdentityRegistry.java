@@ -165,18 +165,53 @@ final class TaskIdentityRegistry {
         return fact == null || fact.notificationsCompleted;
     }
 
+    /** Atomically claims the retained physical receipt's observer fanout. No external I/O runs under this lock. */
+    synchronized org.pangrova.protocol.v2.TaskReport claimDrainNotification(String taskId) {
+        Identity identity = identities.get(taskId);
+        if (identity == null || identity.drainReceipt() == null) return null;
+        Scope scope = scopes.get(identity.drainReceipt().getAttempt().getQueryOrJobId());
+        if (scope == null) return null;
+        var pending = scope.pendingDrainNotifications.get(taskId);
+        if (pending == null || !scope.notifyingDrains.add(taskId)) return null;
+        if (!sameExecutionDrain(identity.drainReceipt(), pending)) {
+            scope.notifyingDrains.remove(taskId);
+            throw new IllegalStateException("Execution drain notification differs from its retained physical receipt");
+        }
+        return pending;
+    }
+
+    synchronized void finishDrainNotification(org.pangrova.protocol.v2.TaskReport receipt, boolean completed) {
+        String taskId = receipt.getAttempt().getTaskId();
+        Identity identity = identities.get(taskId);
+        Scope scope = scopes.get(receipt.getAttempt().getQueryOrJobId());
+        if (identity == null || identity.drainReceipt() == null
+                || !sameExecutionDrain(identity.drainReceipt(), receipt) || scope == null
+                || !receipt.equals(scope.pendingDrainNotifications.get(taskId))
+                || !scope.notifyingDrains.remove(taskId)) {
+            throw new IllegalStateException("Execution drain notification lost its exact retained claim");
+        }
+        if (completed) scope.pendingDrainNotifications.remove(taskId);
+    }
+
+    /** A report without physical drain needs no notification; an in-flight claim never counts as completed. */
+    synchronized boolean drainNotificationCompleted(String taskId) {
+        Identity identity = identities.get(taskId);
+        if (identity == null || identity.drainReceipt() == null) return true;
+        Scope scope = scopes.get(identity.drainReceipt().getAttempt().getQueryOrJobId());
+        return scope != null && !scope.pendingDrainNotifications.containsKey(taskId);
+    }
+
     synchronized boolean finishedPublicationComplete(org.pangrova.protocol.v2.TaskReport receipt) {
         String taskId = receipt.getAttempt().getTaskId();
         Identity identity = identities.get(taskId);
-        if (identity == null || !receipt.equals(identity.drainReceipt())) return false;
+        if (identity == null || !receipt.equals(identity.drainReceipt())
+                || !drainNotificationCompleted(taskId)) return false;
         Scope scope = scopes.get(receipt.getAttempt().getQueryOrJobId());
         Fact fact = scope == null ? null : scope.publications.get(taskId);
         return fact != null && fact.notificationsCompleted && fact.operations == 0
                 && "FINISHED".equals(fact.state)
                 && fact.attempt.equals(TaskAttemptDescriptor.from(receipt.getAttempt()))
-                && fact.canonicalDigest != null
-                && fact.canonicalDigest.equals(org.pangrova.protocol.checksum.ProtocolChecksums
-                        .sha256(receipt.toByteString()).getDigest());
+                && fact.terminalDrain != null && sameExecutionDrain(fact.terminalDrain, receipt);
     }
 
     synchronized void registerRequest(String taskId, SubmitTaskRequest request) {
@@ -401,7 +436,8 @@ final class TaskIdentityRegistry {
     }
 
     private static boolean hasPendingReport(Scope scope) {
-        return scope.publications.values().stream().anyMatch(fact -> !fact.notificationsCompleted);
+        return !scope.pendingDrainNotifications.isEmpty()
+                || scope.publications.values().stream().anyMatch(fact -> !fact.notificationsCompleted);
     }
 
     private String taskWithoutDrain(Scope scope) {
@@ -425,7 +461,7 @@ final class TaskIdentityRegistry {
 
     synchronized boolean acknowledgesDrain(org.pangrova.protocol.rest.task.TaskStatusReport report) {
         Identity identity = identities.get(report.taskId());
-        if (!hasLiveDrainReceipt(report, identity)) {
+        if (!hasLiveDrainReceipt(report, identity) || !drainNotificationCompleted(report.taskId())) {
             return false;
         }
         Scope scope = scopes.get(report.queryId());
@@ -546,8 +582,10 @@ final class TaskIdentityRegistry {
                 requireRetirable(existing);
                 Scope scope = scopes.get(request.taskRequest().getAttempt().getQueryOrJobId());
                 Fact publication = scope.publications.get(taskId);
-                if (publication != null && !publication.notificationsCompleted) {
-                    throw new IllegalStateException("Task still owns required report publication");
+                if ((publication != null && !publication.notificationsCompleted)
+                        || scope.pendingDrainNotifications.containsKey(taskId)) {
+                    throw new IllegalStateException(
+                            "Task still owns required report publication or drain notification");
                 }
                 if (existing.drainReceipt() == null) releaseWorkerLoad(existing);
                 scope.tasks.remove(taskId);
@@ -645,7 +683,13 @@ final class TaskIdentityRegistry {
             Identity drained = new Identity(existing.attempt(), existing.request(), report, existing.worker(),
                     existing.entered(), existing.workerId(), existing.deadline(), ackDeadline,
                     existing.directReadResult());
+            Scope scope = scopes.get(report.getAttempt().getQueryOrJobId());
+            if (scope == null || scope.retired || scope.cleanupClaimed) {
+                throw new IllegalStateException("Execution drain has no live observer ownership scope");
+            }
+            // Keep physical drain and observer acceptance as separate obligations.
             releaseWorkerLoad(existing);
+            scope.pendingDrainNotifications.put(taskId, report);
             return drained;
         });
     }
@@ -723,6 +767,9 @@ final class TaskIdentityRegistry {
         private int operations;
         private boolean cleanupClaimed;
         private final HashMap<String, Fact> publications = new HashMap<>();
+        // Retain the exact receipt until required observers complete.
+        private final HashMap<String, org.pangrova.protocol.v2.TaskReport> pendingDrainNotifications = new HashMap<>();
+        private final Set<String> notifyingDrains = new HashSet<>();
 
         private Scope(String queryId) {
             connectorAuthority = new IssuedConnectorAuthority(queryId, this);

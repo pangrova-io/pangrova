@@ -1,6 +1,5 @@
 package org.pangrova.coordinator.scheduler;
 
-import java.io.IOException;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.http.HttpClient;
@@ -9,6 +8,8 @@ import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeoutException;
 
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.protocol.task.TaskRuntimeFilterWire;
@@ -22,7 +23,7 @@ import org.slf4j.LoggerFactory;
 
 /** Sends task control-plane requests after a task has been dispatched. */
 final class WorkerTaskControlClient {
-    private static final int HTTP_TIMEOUT_SECONDS = 30;
+    static final Duration CANCEL_TIMEOUT = Duration.ofSeconds(30);
     private static final Duration RECOVERY_TIMEOUT = Duration.ofSeconds(3);
 
     private static final Logger LOG = LoggerFactory.getLogger(
@@ -68,17 +69,24 @@ final class WorkerTaskControlClient {
         });
     }
 
-    SchedulerCancelResult cancelTask(TaskAdmissionSealRequest seal, String workerHost, int httpPort) {
+    SchedulerCancelResult cancelTask(TaskAdmissionSealRequest seal, String workerHost, int httpPort,
+            Duration timeout) {
         String taskId = seal.getAttempt().getTaskId();
+        var response = httpClient.sendAsync(cancelRequest(seal, workerHost, httpPort, timeout),
+                HttpResponse.BodyHandlers.ofByteArray());
         try {
-            HttpResponse<byte[]> response = httpClient.send(
-                    cancelRequest(seal, workerHost, httpPort, Duration.ofSeconds(HTTP_TIMEOUT_SECONDS)),
-                    HttpResponse.BodyHandlers.ofByteArray());
-            return mapCancelResponse(response, seal.getAttempt());
-        } catch (IOException failure) {
-            LOG.warn("event=task_cancel_io_error taskId={} error={}", taskId, failure.getMessage());
-            return SchedulerCancelResult.failed("IO error: " + failure.getMessage(), true);
+            // The complete body must fit the caller's deadline, not just the HTTP headers.
+            return mapCancelResponse(response.get(timeout.toNanos(), TimeUnit.NANOSECONDS), seal.getAttempt());
+        } catch (TimeoutException failure) {
+            response.cancel(true);
+            LOG.warn("event=task_cancel_timeout taskId={}", taskId);
+            return SchedulerCancelResult.failed("Cancellation transport deadline expired", true);
+        } catch (ExecutionException failure) {
+            Throwable cause = failure.getCause();
+            LOG.warn("event=task_cancel_io_error taskId={} error={}", taskId, cause.getMessage());
+            return SchedulerCancelResult.failed("IO error: " + cause.getMessage(), true);
         } catch (InterruptedException failure) {
+            response.cancel(true);
             Thread.currentThread().interrupt();
             LOG.warn("event=task_cancel_interrupted taskId={}", taskId);
             return SchedulerCancelResult.failed("Interrupted", false);

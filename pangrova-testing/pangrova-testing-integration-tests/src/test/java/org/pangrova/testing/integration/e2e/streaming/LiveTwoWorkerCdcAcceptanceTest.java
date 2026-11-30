@@ -95,7 +95,6 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.awaitility.Awaitility.await;
 
 /**
  * Live acceptance for two Worker CDC execution.
@@ -330,14 +329,8 @@ class LiveTwoWorkerCdcAcceptanceTest extends ContainerTestBase {
 
     private void recreateEmptyTopic() throws Exception {
         try (var admin = AdminClient.create(Map.of("bootstrap.servers", KAFKA.getBootstrapServers()))) {
-            var previous = admin.describeTopics(List.of(TOPIC)).allTopicNames()
-                    .get(10, TimeUnit.SECONDS).get(TOPIC).topicId();
-            admin.deleteTopics(List.of(TOPIC)).all().get(30, TimeUnit.SECONDS);
-            await().atMost(Duration.ofSeconds(30))
-                    .until(() -> !admin.listTopics().names().get(10, TimeUnit.SECONDS).contains(TOPIC));
-            admin.createTopics(List.of(new NewTopic(TOPIC, 2, (short) 1))).all().get(30, TimeUnit.SECONDS);
-            assertThat(admin.describeTopics(List.of(TOPIC)).allTopicNames()
-                    .get(10, TimeUnit.SECONDS).get(TOPIC).topicId()).isNotEqualTo(previous);
+            KafkaTopicGeneration.recreateEmpty(admin, new NewTopic(TOPIC, 2, (short) 1),
+                    Duration.ofSeconds(30));
         }
     }
 

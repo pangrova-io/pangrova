@@ -601,6 +601,13 @@ public class RemoteTaskDispatcher implements TaskDispatcher, AutoCloseable {
 
     @Override
     public SchedulerCancelResult cancelTask(SubmitTaskRequest request, String workerHost, int httpPort) {
+        return cancelTask(request, workerHost, httpPort, WorkerTaskControlClient.CANCEL_TIMEOUT);
+    }
+
+    @Override
+    public SchedulerCancelResult cancelTask(SubmitTaskRequest request, String workerHost, int httpPort,
+            Duration timeout) {
+        org.pangrova.common.validation.Preconditions.requirePositiveDuration(timeout, "Cancellation timeout");
         if (!request.taskRequest().getAttempt().hasWorkerExecutionIdentity()) {
             return SchedulerCancelResult.failed("Issued task has no physical Worker execution identity", false);
         }
@@ -610,7 +617,7 @@ public class RemoteTaskDispatcher implements TaskDispatcher, AutoCloseable {
             return SchedulerCancelResult.failed("Ambiguous current Worker admission domain", true);
         }
         var address = destinations.get(0);
-        return taskControlClient.cancelTask(seal, address.host(), address.port());
+        return taskControlClient.cancelTask(seal, address.host(), address.port(), timeout);
     }
 
     /** Sends the original canonical seal and validates an exit-only response for that exact attempt. */

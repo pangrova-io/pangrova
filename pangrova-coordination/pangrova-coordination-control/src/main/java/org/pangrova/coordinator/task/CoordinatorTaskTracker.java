@@ -463,7 +463,11 @@ public class CoordinatorTaskTracker {
         // The publication exit owns the notification claim and still holds its query-operation lease.
         // Rechecking completed notifications here would block the very callback that completes them.
         return taskIdentityStore.enterReport(request, report, resourceOnly,
-                () -> publishExecutionDrain(report.taskId()),
+                () -> {
+                    if (!publishExecutionDrain(report.taskId())) {
+                        throw new IllegalStateException("Execution drain notification still has an active owner");
+                    }
+                },
                 () -> notifyQueryDrainProgress(report.queryId()));
     }
 
@@ -648,17 +652,40 @@ public class CoordinatorTaskTracker {
     public void recordExecutionDrain(SubmitTaskRequest request, org.pangrova.protocol.v2.TaskReport report) {
         taskIdentityStore.recordExecutionDrain(request, report);
         var attempt = report.getAttempt();
-        if (taskIdentityStore.drainNotificationReady(attempt.getTaskId())) {
-            publishExecutionDrain(attempt.getTaskId());
-            // Cancel responses can retain exact drain evidence outside a report publication.
+        if (taskIdentityStore.drainNotificationReady(attempt.getTaskId())
+                && publishExecutionDrain(attempt.getTaskId())) {
+            // Cancel responses own their notification even outside a report publication.
             notifyQueryDrainProgress(attempt.getQueryOrJobId());
         }
     }
 
     private final TaskExecutionDrainNotifications executionDrainListeners = new TaskExecutionDrainNotifications();
 
-    private void publishExecutionDrain(String taskId) {
-        taskIdentityStore.executionDrainReceipt(taskId).ifPresent(executionDrainListeners::publish);
+    private boolean publishExecutionDrain(String taskId) {
+        var receipt = taskIdentityStore.claimDrainNotification(taskId);
+        if (receipt == null) return taskIdentityStore.drainNotificationCompleted(taskId);
+        boolean completed = false;
+        try {
+            executionDrainListeners.publish(receipt);
+            completed = true;
+            return true;
+        } finally {
+            taskIdentityStore.finishDrainNotification(receipt, completed);
+        }
+    }
+
+    /** Replays the exact retained observer fact, never another remote cancellation. */
+    public boolean retryRetainedExecutionDrain(String taskId, String queryId) {
+        var receipt = taskIdentityStore.executionDrainReceipt(taskId)
+                .filter(value -> value.getAttempt().getQueryOrJobId().equals(queryId));
+        if (receipt.isEmpty()) return false;
+        // Normal report publication owns its notification until it exits. Do
+        // not bypass its ordering by retrying a direct cancellation concurrently.
+        if (!taskIdentityStore.drainNotificationReady(taskId)) return false;
+        boolean pending = !taskIdentityStore.drainNotificationCompleted(taskId);
+        if (!publishExecutionDrain(taskId)) return false;
+        if (pending) notifyQueryDrainProgress(queryId);
+        return true;
     }
 
     /**
