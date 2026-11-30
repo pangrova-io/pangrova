@@ -408,6 +408,10 @@ public class TaskManager implements AutoCloseable {
         return cancellation.cancelTask(taskId);
     }
 
+    void cancelForAdmissionSeal(String taskId) {
+        cancellation.cancelTask(taskId, true);
+    }
+
     /** Seals an exact canonical admission; empty means real resource exit remains unproven. */
     public Optional<org.pangrova.protocol.v2.TaskReport> sealAdmission(
             org.pangrova.protocol.v2.TaskAdmissionSealRequest request) {

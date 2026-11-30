@@ -14,6 +14,7 @@ import org.pangrova.common.concurrency.ThreadSafe;
 
 import org.pangrova.worker.jni.NativeRuntime;
 import org.pangrova.worker.exception.NativeRuntimeException;
+import org.pangrova.worker.exception.NativeOperationRetiredException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -225,7 +226,7 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
             }
             var owner = creationOwners.forHandle(executorHandle);
             if (owner == null || !creationOwners.contains(owner)) {
-                throw new IllegalStateException("Handle " + executorHandle + " is not tracked");
+                throw new NativeOperationRetiredException("Handle " + executorHandle + " is not tracked");
             }
             return owner.operations.enter();
         } finally {

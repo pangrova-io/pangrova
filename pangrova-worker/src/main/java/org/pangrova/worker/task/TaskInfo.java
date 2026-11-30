@@ -207,6 +207,14 @@ public final class TaskInfo {
         return execution.claimExecutorRelease(candidate);
     }
 
+    boolean hasExecutorReleaseOwner() {
+        return execution.hasExecutorReleaseOwner();
+    }
+
+    boolean releasingResources() {
+        return execution.releasingResources();
+    }
+
     TaskReportEvidence executorReleaseReceipt() {
         return execution.executorReleaseReceipt();
     }

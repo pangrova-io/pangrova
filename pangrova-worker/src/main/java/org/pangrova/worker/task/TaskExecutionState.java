@@ -138,6 +138,17 @@ final class TaskExecutionState {
         return claimRelease(executorRelease, candidate);
     }
 
+    // A release claim can explain rejected JNI entry, but is never evidence of physical drain.
+    boolean hasExecutorReleaseOwner() {
+        var release = executorRelease.get();
+        return release != null && !release.isCompletedExceptionally();
+    }
+
+    boolean releasingResources() {
+        var release = resourcesRelease.get();
+        return release != null && !release.isDone();
+    }
+
     TaskReportEvidence executorReleaseReceipt() {
         var release = executorRelease.get();
         return release == null ? null : release.join();
