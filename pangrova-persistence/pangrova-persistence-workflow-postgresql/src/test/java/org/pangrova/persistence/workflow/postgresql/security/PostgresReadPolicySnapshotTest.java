@@ -9,12 +9,12 @@ import org.pangrova.security.api.authorization.TableReadPolicySource.Target;
 import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import org.pangrova.security.api.mask.ColumnMask;
 import org.pangrova.security.api.rowfilter.RowPolicy;
-import org.pangrova.table.api.enums.GovernanceBindingType;
+import org.pangrova.table.api.enums.TablePolicyAssignmentType;
 import org.pangrova.table.api.enums.OwnershipMode;
 import org.pangrova.table.api.enums.TableControlProvenance;
 import org.pangrova.table.api.enums.TableControlState;
 import org.pangrova.table.api.ownership.TableControlRecord;
-import org.pangrova.table.api.policy.GovernanceBinding;
+import org.pangrova.table.api.policy.TablePolicyAssignment;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 
 import javax.sql.DataSource;
@@ -51,13 +51,13 @@ class PostgresReadPolicySnapshotTest {
         masks.saveColumnMask(new ColumnMask(0, "other_table", "cat", "db", "other_table", "payload",
                 "'hidden'", List.of("reader"), List.of(), true, null));
 
-        var expected = new GovernanceBinding(UUID.randomUUID(), current, GovernanceBindingType.COLUMN_TAG,
+        var expected = new TablePolicyAssignment(UUID.randomUUID(), current, TablePolicyAssignmentType.COLUMN_TAG,
                 "email", Map.of("column", "email", "tagKey", "pii_type", "value", "PII_EMAIL"),
                 "alice", NOW, NOW);
         var bindings = new PostgresTablePolicyRepository(source);
         bindings.save(expected);
-        bindings.save(new GovernanceBinding(UUID.randomUUID(), UUID.randomUUID(), GovernanceBindingType.COLUMN_TAG,
-                "foreign", Map.of(), "alice", NOW, NOW));
+        bindings.save(new TablePolicyAssignment(UUID.randomUUID(), UUID.randomUUID(),
+                TablePolicyAssignmentType.COLUMN_TAG, "foreign", Map.of(), "alice", NOW, NOW));
 
         var orders = new Target("cat", "db", "orders");
         var other = new Target("cat", "db", "other_table");

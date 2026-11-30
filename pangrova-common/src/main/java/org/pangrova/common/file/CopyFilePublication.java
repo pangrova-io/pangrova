@@ -9,7 +9,7 @@ import java.util.Objects;
 /** Verified Iceberg snapshot publication for one immutable COPY file generation. */
 @Experimental
 public record CopyFilePublication(
-        CopyFileCommitBinding binding,
+        CopyFileCommitClaim binding,
         String executionId,
         String commitFingerprint,
         long snapshotId) {

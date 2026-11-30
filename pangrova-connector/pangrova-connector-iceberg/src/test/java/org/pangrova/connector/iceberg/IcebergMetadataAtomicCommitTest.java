@@ -597,7 +597,7 @@ class IcebergMetadataAtomicCommitTest {
             IcebergOutputTableHandle handle,
             List<byte[]> fragments) {
         String tenantId = SESSION.getProperties().get("tenant_id");
-        byte[] binding = IcebergWriteBindingFixtures.binding(handle);
+        byte[] binding = IcebergCommitHandleFixtures.binding(handle);
         String fingerprint = WriteCommitFingerprint.compute(
                 new org.pangrova.persistence.query.api.commit.WriteCommitFingerprint.Intent(
                         executionId,
@@ -627,7 +627,7 @@ class IcebergMetadataAtomicCommitTest {
     private DistributedWriteCommitContext copyContext(String executionId,
             IcebergOutputTableHandle handle, List<byte[]> fragments, CopyFileClaim claim) {
         String tenantId = SESSION.getProperties().get("tenant_id");
-        byte[] binding = IcebergWriteBindingFixtures.binding(handle);
+        byte[] binding = IcebergCommitHandleFixtures.binding(handle);
         String fingerprint = WriteCommitFingerprint.compute(
                 new WriteCommitFingerprint.Intent(executionId, tenantId, CATALOG_NAME,
                         new SchemaTableName(handle.schemaName(), handle.tableName()).toString(),

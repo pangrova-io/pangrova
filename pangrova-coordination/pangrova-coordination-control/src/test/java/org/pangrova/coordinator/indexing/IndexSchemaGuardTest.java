@@ -5,7 +5,7 @@ import org.pangrova.connector.api.enums.FieldIdStability;
 import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.connector.api.enums.TableDeclarationEvidence;
 import org.pangrova.connector.api.metadata.Constraint;
-import org.pangrova.connector.api.metadata.table.ConnectorReadBinding;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSchemaIdentity;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
@@ -54,7 +54,7 @@ class IndexSchemaGuardTest {
         var identity = Optional.of(new ConnectorReadSchemaIdentity(
                 new TableIdentity("TEST", "table-uuid", "file:///items", "schema-1"),
                 "test-field-namespace", List.of(value, other), FieldIdStability.SELECTED_SOURCE));
-        var binding = new ConnectorReadBinding(new ConnectorTableHandle() {},
+        var binding = new ConnectorReadSelection(new ConnectorTableHandle() {},
                 new ConnectorTableReadMetadata(metadata, TableDeclarationEvidence.EXACT),
                 TableStatistics.UNKNOWN, ReadSnapshotState.SNAPSHOT, OptionalLong.of(1), "source-1",
                 identity, Optional.empty());
@@ -136,7 +136,7 @@ class IndexSchemaGuardTest {
         var identity = Optional.of(new ConnectorReadSchemaIdentity(
                 new TableIdentity("TEST", "table-uuid", "file:///items", "schema-2"),
                 "test-field-namespace", List.of(otherColumn), FieldIdStability.SELECTED_SOURCE));
-        var binding = new ConnectorReadBinding(
+        var binding = new ConnectorReadSelection(
                 new ConnectorTableHandle() {}, new ConnectorTableReadMetadata(metadata, TableDeclarationEvidence.EXACT),
                 TableStatistics.UNKNOWN, ReadSnapshotState.SNAPSHOT, OptionalLong.of(1), "source-2",
                 identity, Optional.empty());
@@ -183,7 +183,7 @@ class IndexSchemaGuardTest {
                 : Optional.empty();
         var declaration = new ConnectorTableReadMetadata(metadata, TableDeclarationEvidence.EXACT);
         // Exact selected snapshot declaration, not a live observation.
-        var binding = new ConnectorReadBinding(
+        var binding = new ConnectorReadSelection(
                 new ConnectorTableHandle() {}, declaration, TableStatistics.UNKNOWN,
                 ReadSnapshotState.SNAPSHOT, OptionalLong.of(1), "source-1", identity, capturedVersion);
         return new SplitSourceDescriptor(

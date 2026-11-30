@@ -27,7 +27,7 @@ import org.pangrova.connector.api.metadata.ConnectorReadDiscovery;
 import org.pangrova.connector.api.metadata.ConnectorSystemTable;
 import org.pangrova.connector.api.metadata.SnapshotReference;
 import org.pangrova.connector.api.metadata.table.ColumnHandle;
-import org.pangrova.connector.api.metadata.table.ConnectorReadBinding;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata;
@@ -291,12 +291,12 @@ abstract class IcebergReadMetadata implements ConnectorMetadata, QuerySnapshotRe
     }
 
     @Override
-    public ConnectorReadBinding bindRead(ConnectorSession session, ConnectorTableHandle table) {
+    public ConnectorReadSelection bindRead(ConnectorSession session, ConnectorTableHandle table) {
         return IcebergReadBinder.bind(catalogTables, table);
     }
 
     @Override
-    public ConnectorReadBinding bindReadWithIdentityCheck(ConnectorSession session, ConnectorTableHandle liveTable,
+    public ConnectorReadSelection bindReadWithIdentityCheck(ConnectorSession session, ConnectorTableHandle liveTable,
             ConnectorTableHandle selector, Consumer<Optional<TableIdentity>> beforeSnapshotBinding) {
         if (liveTable instanceof IcebergTableHandle live && selector instanceof IcebergTableHandle selected) {
             requireSameTable(live, selected);
@@ -313,7 +313,7 @@ abstract class IcebergReadMetadata implements ConnectorMetadata, QuerySnapshotRe
 
     @Override
     public void validateReadBinding(ConnectorSession session,
-            org.pangrova.connector.api.metadata.table.ConnectorReadBinding binding) {
+            org.pangrova.connector.api.metadata.table.ConnectorReadSelection binding) {
         IcebergReadBinder.validate(catalogTables, binding);
     }
 

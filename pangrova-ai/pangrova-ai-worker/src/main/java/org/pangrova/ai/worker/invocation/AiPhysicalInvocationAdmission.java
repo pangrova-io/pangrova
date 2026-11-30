@@ -13,7 +13,7 @@ import static org.pangrova.ai.worker.invocation.AiInvocationBudgetManager.budget
 /** Logical invocation lifetime; each send has independent physical resource ownership. */
 final class AiPhysicalInvocationAdmission implements AutoCloseable {
     private final AiTaskBudget task;
-    private final AiTaskBudget.Binding budgets;
+    private final AiTaskBudget.BudgetReservation budgets;
     private final AiModelBudgetRegistry.Lease model;
     private final AiInvocationReservation reservation;
     private final AiRequestConstraints constraints;
@@ -26,7 +26,7 @@ final class AiPhysicalInvocationAdmission implements AutoCloseable {
 
     AiPhysicalInvocationAdmission(
             AiTaskBudget task,
-            AiTaskBudget.Binding budgets,
+            AiTaskBudget.BudgetReservation budgets,
             AiModelBudgetRegistry.Lease model,
             AiInvocationReservation reservation,
             AiRequestConstraints constraints,

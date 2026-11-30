@@ -3,12 +3,12 @@ package org.pangrova.persistence.table.memory.ownership;
 import org.pangrova.table.ownership.TableControlService;
 
 import org.pangrova.table.config.TableControlSettings;
-import org.pangrova.table.policy.TableControlPolicyBinder;
+import org.pangrova.table.policy.TablePolicyAssignmentService;
 
 import org.pangrova.table.api.identity.CatalogDeploymentIdentity;
 import org.pangrova.table.api.ownership.TableControlRecord;
 import org.pangrova.table.api.enums.TableControlState;
-import org.pangrova.table.api.enums.GovernanceBindingType;
+import org.pangrova.table.api.enums.TablePolicyAssignmentType;
 import org.pangrova.table.statistics.TableControlStatisticsService;
 import org.pangrova.persistence.table.memory.policy.InMemoryTablePolicyRepository;
 import org.pangrova.persistence.table.memory.statistics.InMemoryTableControlStatisticsStore;
@@ -167,8 +167,8 @@ class TableControlCatalogDeploymentTest {
                 .isInstanceOf(AccessDeniedException.class).hasMessageContaining("catalog deployment");
         assertThatThrownBy(() -> control.registrations().markDropped(record))
                 .isInstanceOf(AccessDeniedException.class).hasMessageContaining("catalog deployment");
-        var binder = new TableControlPolicyBinder(control, new InMemoryTablePolicyRepository());
-        assertThatThrownBy(() -> binder.bind("cat", "db", "t", GovernanceBindingType.COLUMN_MASK,
+        var binder = new TablePolicyAssignmentService(control, new InMemoryTablePolicyRepository());
+        assertThatThrownBy(() -> binder.assignPolicy("cat", "db", "t", TablePolicyAssignmentType.COLUMN_MASK,
                 "mask", Map.of(), "alice")).isInstanceOf(AccessDeniedException.class)
                 .hasMessageContaining("catalog deployment");
         var statistics = new TableControlStatisticsService(control, new InMemoryTableControlStatisticsStore());

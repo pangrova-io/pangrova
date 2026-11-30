@@ -13,7 +13,7 @@ import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
 import org.pangrova.connector.api.metadata.NativeWriteAllocation;
 import org.pangrova.connector.api.commit.NativeWriteFinalization;
 import org.pangrova.connector.api.metadata.table.ColumnHandle;
-import org.pangrova.connector.api.metadata.table.ConnectorReadBinding;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata;
@@ -125,10 +125,10 @@ public final class LanceMetadata implements ConnectorMetadata {
         return new TableStatistics(snapshots.resolve(session, requireTable(session, table)).rowCount(),
                 -1, -1, java.util.Map.of());
     }
-    @Override public ConnectorReadBinding bindRead(
+    @Override public ConnectorReadSelection bindRead(
             ConnectorSession session, ConnectorTableHandle table) {
         var selected = snapshots.resolve(session, requireTable(session, table));
-        return new ConnectorReadBinding(selected,
+        return new ConnectorReadSelection(selected,
                 new ConnectorTableReadMetadata(declaration(selected), TableDeclarationEvidence.EXACT),
                 new TableStatistics(selected.rowCount(), -1, -1, java.util.Map.of()),
                 selected.version() == 0
@@ -138,7 +138,7 @@ public final class LanceMetadata implements ConnectorMetadata {
                 selected.tableId() + ":" + selected.version(), Optional.empty(), Optional.of(version(selected)));
     }
     @Override public void validateReadBinding(ConnectorSession session,
-            org.pangrova.connector.api.metadata.table.ConnectorReadBinding binding) {
+            org.pangrova.connector.api.metadata.table.ConnectorReadSelection binding) {
         var selected = requireTable(session, binding.handle());
         LanceSessionIdentity.requireTenant(session, selected.tenantId());
         if (!binding.sourceIdentity().equals(selected.tableId() + ":" + selected.version())) {

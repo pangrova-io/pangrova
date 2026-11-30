@@ -13,14 +13,14 @@ import org.pangrova.protocol.v2.RetryClass;
 
 /** Mutable traversal state scoped to one Top-K plan-binding operation. */
 final class RetrievalTopKBindingCursor {
-    private final List<RetrievalTopKBinding> bindings;
+    private final List<RetrievalTopKSpec> bindings;
     private final String idPrefix;
     private final Map<Integer, String> functionNames;
     private final List<OperatorBinding> operatorBindings = new ArrayList<>();
     private int index;
 
     RetrievalTopKBindingCursor(
-            List<RetrievalTopKBinding> bindings,
+            List<RetrievalTopKSpec> bindings,
             String idPrefix,
             Map<Integer, String> functionNames) {
         this.bindings = List.copyOf(bindings);
@@ -35,7 +35,7 @@ final class RetrievalTopKBindingCursor {
         return index < bindings.size();
     }
 
-    RetrievalTopKBinding peek() {
+    RetrievalTopKSpec peek() {
         return bindings.get(index);
     }
 
@@ -56,7 +56,7 @@ final class RetrievalTopKBindingCursor {
     }
 
     void advance(RetrievalSourceDetail detail) {
-        RetrievalTopKBinding binding = bindings.get(index);
+        RetrievalTopKSpec binding = bindings.get(index);
         var policy = ExecutionPolicy.newBuilder()
                 .setCoveragePolicy(CoveragePolicy.COVERAGE_POLICY_REQUIRE_COMPLETE)
                 .setFallbackPolicy(FallbackPolicy.FALLBACK_POLICY_FORBID)

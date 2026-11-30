@@ -113,7 +113,7 @@ public final class IndexAwareSplitFetcher implements org.pangrova.coordinator.qu
         String resolvedColumn;
         try {
             var fields = source.orElseThrow().readBinding()
-                    .flatMap(org.pangrova.connector.api.metadata.table.ConnectorReadBinding::schemaIdentity)
+                    .flatMap(org.pangrova.connector.api.metadata.table.ConnectorReadSelection::schemaIdentity)
                     .orElseThrow().fields();
             resolvedColumn = org.pangrova.indexing.api.descriptor.IndexSchemaFingerprint
                     .resolveColumn(columnName, fields).name();
@@ -287,13 +287,13 @@ public final class IndexAwareSplitFetcher implements org.pangrova.coordinator.qu
             return Optional.empty();
         }
         var schema = matching.get(0).readBinding()
-                .flatMap(org.pangrova.connector.api.metadata.table.ConnectorReadBinding::schemaIdentity);
+                .flatMap(org.pangrova.connector.api.metadata.table.ConnectorReadSelection::schemaIdentity);
         if (schema.isEmpty()) {
             return Optional.empty();
         }
         var fields = schema.orElseThrow().fields();
         if (matching.stream().anyMatch(source -> source.readBinding()
-                .flatMap(org.pangrova.connector.api.metadata.table.ConnectorReadBinding::schemaIdentity)
+                .flatMap(org.pangrova.connector.api.metadata.table.ConnectorReadSelection::schemaIdentity)
                 .map(identity -> !identity.fields().equals(fields)).orElse(true))) {
             return Optional.empty();
         }
@@ -307,7 +307,7 @@ public final class IndexAwareSplitFetcher implements org.pangrova.coordinator.qu
             return false;
         }
         var schema = source.readBinding()
-                .flatMap(org.pangrova.connector.api.metadata.table.ConnectorReadBinding::schemaIdentity);
+                .flatMap(org.pangrova.connector.api.metadata.table.ConnectorReadSelection::schemaIdentity);
         if (schema.isEmpty()) {
             return false;
         }

@@ -914,7 +914,7 @@ class WorkflowPolicyTest(unittest.TestCase):
             source = (ROOT / 'pangrova-planner/src/test/java/org/pangrova/planner/analysis' / f'{name}.java').read_text()
             self.assertIn('.isRegularFile()', source)
             self.assertIn('.isEqualTo(expectedPlan)', source)
-        for name in ['SpiWiringVerificationTest', 'BootstrapReachabilityTest']:
+        for name in ['SpiReachabilityTest', 'BootstrapReachabilityTest']:
             source = (ROOT / 'pangrova-testing/pangrova-testing-integration-tests/src/test/java/'
                       'org/pangrova/testing/integration/e2e/arch' / f'{name}.java').read_text()
             self.assertNotIn('@Tag(', source)

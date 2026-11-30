@@ -70,7 +70,7 @@ struct ResourceLimitConfig {
 
 // Write configuration forwarded via v2 TaskExecutionOptions.WriteTaskOptions.
 struct WriteConfigInfo {
-  struct LanceOutputBinding {
+  struct LanceWriteTarget {
     std::string dataset_uri;
     pangrova::protocol::v2::LanceWriteOperation operation =
         pangrova::protocol::v2::LANCE_WRITE_OPERATION_UNSPECIFIED;
@@ -86,7 +86,7 @@ struct WriteConfigInfo {
     std::string storage_binding;
   };
 
-  struct PhysicalOutputBinding {
+  struct PhysicalFileWriteTarget {
     pangrova::protocol::v2::PhysicalFileWriteBinding binding;
     // Deterministically serialized complete canonical TaskAttemptId.
     std::vector<uint8_t> task_attempt;
@@ -99,8 +99,8 @@ struct WriteConfigInfo {
   std::string transaction_id;
   split::FileFormatType file_format = split::FileFormatType::PARQUET;
   int64_t target_file_size = 0;
-  std::optional<LanceOutputBinding> lance_output;
-  std::optional<PhysicalOutputBinding> physical_output;
+  std::optional<LanceWriteTarget> lance_output;
+  std::optional<PhysicalFileWriteTarget> physical_output;
 };
 
 // A canonical v2 shuffle service endpoint after task admission.

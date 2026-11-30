@@ -44,8 +44,8 @@ final class QueryMaterializationFactory {
     }
 
     GeneratedValueMaterializationCoordinator createGeneratedValue(CatalogRegistry catalog) {
-        IndexingBootstrap indexing = dependencies.moduleWiring() == null
-                ? null : dependencies.moduleWiring().getIndexingBootstrap();
+        IndexingBootstrap indexing = dependencies.moduleBootstrap() == null
+                ? null : dependencies.moduleBootstrap().getIndexingBootstrap();
         if (catalog == null || dependencies.metadataDataSource() == null
                 || dependencies.artifactBuildStore() == null || indexing == null) {
             LOG.info("event=generated_value_materialization_inactive "
@@ -83,8 +83,8 @@ final class QueryMaterializationFactory {
     Function<FeatureSourceCompiler, FeatureViewStatementService> createFeatureView(CatalogRegistry catalog) {
         if (catalog == null || dependencies.artifactBuildStore() == null
                 || dependencies.aiInfrastructureStores() == null
-                || dependencies.moduleWiring() == null
-                || dependencies.moduleWiring().getIndexingBootstrap() == null) {
+                || dependencies.moduleBootstrap() == null
+                || dependencies.moduleBootstrap().getIndexingBootstrap() == null) {
             return null;
         }
         var exportService = new DurableFeatureExportService(
@@ -99,8 +99,8 @@ final class QueryMaterializationFactory {
     Function<FeatureSourceCompiler, TrainingDatasetStatementService> createTrainingDataset(CatalogRegistry catalog) {
         if (catalog == null || dependencies.artifactBuildStore() == null || dependencies.metadataDataSource() == null
                 || dependencies.aiInfrastructureStores() == null || dependencies.accessControl() == null
-                || dependencies.moduleWiring() == null
-                || dependencies.moduleWiring().getIndexingBootstrap() == null) {
+                || dependencies.moduleBootstrap() == null
+                || dependencies.moduleBootstrap().getIndexingBootstrap() == null) {
             return null;
         }
         var database = dependencies.metadataDataSource();
@@ -122,7 +122,7 @@ final class QueryMaterializationFactory {
 
     record Dependencies(
             CoordinatorBootstrapConfig config,
-            ModuleIntegrationBootstrap moduleWiring,
+            ModuleIntegrationBootstrap moduleBootstrap,
             DataSource metadataDataSource,
             GenerationJobStore artifactBuildStore,
             WorkerManager workerManager,

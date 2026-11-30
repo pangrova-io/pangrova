@@ -31,7 +31,7 @@ import org.pangrova.connector.api.metadata.Constraint;
 import org.pangrova.connector.api.metadata.DynamicFilter;
 import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 import org.pangrova.connector.runtime.scan.FixedSplitSource;
-import org.pangrova.connector.api.metadata.table.ConnectorReadBinding;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.SnapshotRange;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
@@ -79,7 +79,7 @@ public class PaimonSplitManager implements ConnectorSplitManager {
 
     @Override
     public ConnectorSplitSource getBoundSplits(ConnectorTransactionHandle transaction,
-            ConnectorSession session, ConnectorMetadata metadata, ConnectorReadBinding binding,
+            ConnectorSession session, ConnectorMetadata metadata, ConnectorReadSelection binding,
             DynamicFilter dynamicFilter, Constraint constraint, SplitPlanningBudget budget) {
         budget.check(0);
         if (binding.state() == ReadSnapshotState.EMPTY) {

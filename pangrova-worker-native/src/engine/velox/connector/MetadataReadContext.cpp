@@ -4,7 +4,7 @@
 #include <stdexcept>
 
 #include "engine/resource/TaskBudgetReadFile.h"
-#include "engine/resource/WorkerStorageBinding.h"
+#include "engine/resource/WorkerStorageAuthority.h"
 #include "velox/common/config/Config.h"
 #include "engine/split/PathUtils.h"
 #include "velox/common/file/FileSystems.h"

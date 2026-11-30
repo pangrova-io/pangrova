@@ -2,7 +2,7 @@ package org.pangrova.coordinator.generation;
 
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
-import org.pangrova.coordinator.query.execution.split.NativeReadSplitBinding;
+import org.pangrova.coordinator.query.execution.split.NativeSplitAuthorizer;
 import org.pangrova.generation.api.page.GenerationSplit;
 import org.pangrova.metadata.api.catalog.CatalogHandle;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
@@ -90,7 +90,7 @@ public final class SnapshotGenerationSplitPlanner {
             ConnectorSession session,
             ConnectorTableHandle pinned,
             String snapshotToken) {
-        var nativeBinding = NativeReadSplitBinding.prepare(catalog, session);
+        var nativeBinding = NativeSplitAuthorizer.prepare(catalog, session);
         ConnectorSplitSource source = catalog.getSplitManager().getSplits(
                 ConnectorTransactionHandle.empty(),
                 session,

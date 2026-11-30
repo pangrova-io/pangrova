@@ -46,7 +46,7 @@ artifact names distinct from validation artifacts.
 | Instruction layout | `.pangrova/setup.sh --check` | Lint |
 | Proto descriptors | `proto-descriptor-diff.sh` (exact drift, not compatibility proof) | Runtime CI |
 | Stub patterns | `detect-dead-stubs.sh` (heuristic) | Runtime CI |
-| Wiring and reachability | `SpiWiringVerificationTest`, `BootstrapReachabilityTest` | Maven tests |
+| Wiring and reachability | `SpiReachabilityTest`, `BootstrapReachabilityTest` | Maven tests |
 | Golden plans | `TpchPlanStabilityTest`, `TpcdsPlanStabilityTest`; review changed goldens | Maven tests |
 | Java structure and bugs | One `verify -Pstatic-analysis` (Checkstyle, SpotBugs/FindSecBugs) | Static analysis job |
 | Native build and tests | Warnings as errors, CTest, `check-native-boundaries.sh`, `jni-symbol-symmetry.sh` | Native jobs |

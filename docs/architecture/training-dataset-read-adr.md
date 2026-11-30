@@ -43,7 +43,7 @@ or explicitly named realization, never silently changes an existing cursor.
 
 | Existing code | Reuse | What it does not yet prove |
 |---|---|---|
-| `ConnectorReadBinding`, `SplitFetcher`, `NativeReadSplitBinding` | Exact snapshot, connector schema, deployment and ordinary split dispatch | Stable logical row order inside a split across independent reads |
+| `ConnectorReadSelection`, `SplitFetcher`, `NativeSplitAuthorizer` | Exact snapshot, connector schema, deployment and ordinary split dispatch | Stable logical row order inside a split across independent reads |
 | `SnapshotGenerationSplitPlanner`, `DataSplitProtoCodec` | Canonical split bytes and immutable split identity | Exhaustive ordered live-row ordinals after filtering/deletes; generic split ID alone omits some file/manifest detail |
 | `LanceSnapshotResolver`, accepted source membership, connector `SnapshotPinProvider` | Managed Lance manifest/schema/version proof; Iceberg physical tags | External Lance retention, an accepted source's physical row count equalling visible projected rows |
 | `PhysicalRowLocatorPlanAugmenter` and the Native physical row locator | A proven connector-specific physical locator for eligible plans | A dense cross-file ordinal or deterministic output from a general relational plan |

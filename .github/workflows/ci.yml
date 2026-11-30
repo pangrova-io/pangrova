@@ -642,6 +642,9 @@ jobs:
             exit 1
           fi
 
+      - name: Verify domain source and type names
+        run: python3 .pangrova/scripts/check_domain_names.py
+
       - name: Verify module manifest and source baseline
         run: bash .pangrova/scripts/check-module-manifest.sh
 

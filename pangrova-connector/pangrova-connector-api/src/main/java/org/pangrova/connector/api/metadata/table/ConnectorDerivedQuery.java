@@ -18,7 +18,7 @@ import org.pangrova.common.api.annotation.Experimental;
 @Experimental
 public record ConnectorDerivedQuery(String sql, List<Input> inputs) {
     /** A definition-local alias with its exact selected source and declaration. */
-    public record Input(String alias, ConnectorReadBinding binding) {
+    public record Input(String alias, ConnectorReadSelection binding) {
         public Input {
             Objects.requireNonNull(alias, "alias");
             Objects.requireNonNull(binding, "binding");

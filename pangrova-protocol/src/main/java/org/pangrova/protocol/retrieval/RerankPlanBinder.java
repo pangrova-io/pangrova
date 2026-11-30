@@ -39,7 +39,7 @@ public final class RerankPlanBinder {
      * pre-rerank candidate pool and applies the final governed rerank above it.
      */
     public static BoundExecutionPlan bindFinalTopKExecution(
-            byte[] planBytes, RerankBinding binding, String planNodeId) {
+            byte[] planBytes, RerankSpec binding, String planNodeId) {
         try {
             Plan plan = org.pangrova.protocol.substrait.SubstraitPlanCodec.parse(planBytes);
             if (plan.getRelationsCount() != 1 || !plan.getRelations(0).hasRoot()) {
@@ -79,7 +79,7 @@ public final class RerankPlanBinder {
      * @return rewritten plan and task-level operator binding
      */
     public static BoundExecutionPlan bindExecution(
-            byte[] planBytes, RerankBinding binding, String planNodeId) {
+            byte[] planBytes, RerankSpec binding, String planNodeId) {
         if (planNodeId == null || planNodeId.isBlank()) {
             throw new IllegalArgumentException("rerank plan node ID is required");
         }
@@ -94,7 +94,7 @@ public final class RerankPlanBinder {
     }
 
     private static BoundExecutionPlan bindParsed(
-            Plan plan, RerankBinding binding, String planNodeId)
+            Plan plan, RerankSpec binding, String planNodeId)
             throws InvalidProtocolBufferException {
         if (plan.getRelationsCount() != 1 || !plan.getRelations(0).hasRoot()) {
             throw new IllegalArgumentException("rerank requires exactly one rooted fragment");
@@ -124,7 +124,7 @@ public final class RerankPlanBinder {
     }
 
     private static RerankDetail buildDetail(
-            RerankBinding binding, NamedStruct schema,
+            RerankSpec binding, NamedStruct schema,
             org.pangrova.protocol.v2.CandidateIdentityKind identityKind, String planNodeId) {
         ModelRef model = ModelRef.newBuilder()
                 .setModelId(binding.modelId())
@@ -155,7 +155,7 @@ public final class RerankPlanBinder {
     }
 
     private static void validateSchema(
-            RerankBinding binding, NamedStruct schema) {
+            RerankSpec binding, NamedStruct schema) {
         int fields = schema.getStruct().getTypesCount();
         if (schema.getNamesCount() != fields
                 || binding.scoreFieldIndex() >= fields
@@ -172,7 +172,7 @@ public final class RerankPlanBinder {
     }
 
     private static OperatorBinding operatorBinding(
-            RerankDetail detail, RerankBinding binding) {
+            RerankDetail detail, RerankSpec binding) {
         VersionedRef modelRef = VersionedRef.newBuilder()
                 .setId(binding.modelId())
                 .setVersion(binding.modelVersion())

@@ -66,7 +66,7 @@ final class QueryBootstrap {
     private final MetricsProvider metricsProvider;
     private final AccessControl accessControl;
     private final MetadataBootstrap metadataBootstrap;
-    private final ModuleIntegrationBootstrap moduleWiring;
+    private final ModuleIntegrationBootstrap moduleBootstrap;
     private final javax.sql.DataSource metadataDataSource;
     private final StreamingBootstrap streamingBootstrap;
     private final HighAvailabilityCoordinationService coordinationService;
@@ -114,14 +114,14 @@ final class QueryBootstrap {
     private QueryDispatcher queryDispatcher;
     private org.pangrova.persistence.query.api.state.QueryStateJournal stateJournal;
     private CoordinatorSpeculativeTaskRegistry speculativeTaskRegistry;
-    private QueryExecutionBootstrap executionWiring;
+    private QueryExecutionBootstrap queryExecutionBootstrap;
     private org.pangrova.coordinator.feature.TrainingDatasetReadService trainingDatasetReads;
     private java.util.concurrent.ScheduledFuture<?> trainingReadPoll;
     private StageImportRuntime stageImports;
     private java.util.concurrent.ScheduledFuture<?> stageImportPoll;
 
-    QueryExecutionBootstrap executionWiring() {
-        return executionWiring;
+    QueryExecutionBootstrap queryExecutionBootstrap() {
+        return queryExecutionBootstrap;
     }
     private org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker writeCommitTracker;
     private org.pangrova.persistence.query.api.commit.WriteCommitJournal writeCommitJournal;
@@ -138,17 +138,17 @@ final class QueryBootstrap {
 
     QueryBootstrap(CoordinatorBootstrapConfig config, TracingProvider tracingProvider,
                    MetricsProvider metricsProvider, AccessControl accessControl,
-                   MetadataBootstrap metadataBootstrap, ModuleIntegrationBootstrap moduleWiring,
+                   MetadataBootstrap metadataBootstrap, ModuleIntegrationBootstrap moduleBootstrap,
                    javax.sql.DataSource metadataDataSource, CurrentModelAuthority modelAuthority) {
         this(config, tracingProvider, metricsProvider, accessControl,
-                metadataBootstrap, moduleWiring, metadataDataSource, null, null, null, null, modelAuthority);
+                metadataBootstrap, moduleBootstrap, metadataDataSource, null, null, null, null, modelAuthority);
     }
 
     // The bootstrap assembles these lifecycle owners exactly once at process startup.
     @SuppressWarnings("checkstyle:ParameterNumber")
     QueryBootstrap(CoordinatorBootstrapConfig config, TracingProvider tracingProvider,
                    MetricsProvider metricsProvider, AccessControl accessControl,
-                   MetadataBootstrap metadataBootstrap, ModuleIntegrationBootstrap moduleWiring,
+                   MetadataBootstrap metadataBootstrap, ModuleIntegrationBootstrap moduleBootstrap,
                    javax.sql.DataSource metadataDataSource, StreamingBootstrap streamingBootstrap,
                    HighAvailabilityCoordinationService coordinationService,
                    org.pangrova.security.api.secret.SecretResolver secretResolver,
@@ -159,7 +159,7 @@ final class QueryBootstrap {
         this.metricsProvider = metricsProvider;
         this.accessControl = accessControl;
         this.metadataBootstrap = metadataBootstrap;
-        this.moduleWiring = moduleWiring;
+        this.moduleBootstrap = moduleBootstrap;
         this.metadataDataSource = metadataDataSource;
         // Audit must survive restarts; the in-memory store drops entries at its
         // size cap and loses everything on restart. Only dev/test setups without a
@@ -184,7 +184,7 @@ final class QueryBootstrap {
     void start(org.pangrova.common.lifecycle.ProcessIncarnationStore.Identity processIdentity) {
         CoordinatorPreflightChecks.validateJdbcConnection(metadataDataSource);
         var runtimeFactory = new QueryRuntimeFactory(new QueryRuntimeFactory.Dependencies(
-                config, tracingProvider, metricsProvider, moduleWiring, metadataDataSource,
+                config, tracingProvider, metricsProvider, moduleBootstrap, metadataDataSource,
                 queryAuditServices.auditService()));
         WorkerRegistry workerRegistry = runtimeFactory.createWorkerRegistry();
         workerManager = new WorkerManager(
@@ -214,7 +214,7 @@ final class QueryBootstrap {
         SqlCompiler compiler = new SqlCompilerFactory(config, metadataBootstrap, readerPinLeases, accessControl)
                 .buildSqlCompiler();
         taskScheduler = QueryPlacementFactory.create(
-                moduleWiring != null ? moduleWiring.getTenantStore() : null, config.query().placementProvider());
+                moduleBootstrap != null ? moduleBootstrap.getTenantStore() : null, config.query().placementProvider());
         if (metadataDataSource != null) {
             artifactBuildStore = artifactStores.builds(
                     metadataDataSource);
@@ -223,8 +223,8 @@ final class QueryBootstrap {
         auditEmitter = runtimeFactory.createAuditEmitter();
         stageImports = StageImportRuntime.create(new StageImportRuntime.Dependencies(
                 metadataDataSource, catalog, accessControl, config, workerManager, auditEmitter,
-                moduleWiring == null ? null : moduleWiring.getTenantResolver(), coordinationService));
-        wireExecutionContext(compiler, createIndexedReads(moduleWiring, catalog), catalog);
+                moduleBootstrap == null ? null : moduleBootstrap.getTenantResolver(), coordinationService));
+        wireExecutionContext(compiler, createIndexedReads(moduleBootstrap, catalog), catalog);
         var queryManagerResult = runtimeFactory.buildQueryManager(
                 queryDispatcher, stateJournal, auditEmitter,
                 java.util.Optional.ofNullable(readerPinLeases)
@@ -238,10 +238,10 @@ final class QueryBootstrap {
             stageImports.start(queryManager, stateJournal, writeCommitJournal,
                     remoteTaskDispatcher);
         }
-        if (executionWiring.trainingDatasetService() != null && moduleWiring != null
-                && moduleWiring.getTenantResolver() != null) {
+        if (queryExecutionBootstrap.trainingDatasetService() != null && moduleBootstrap != null
+                && moduleBootstrap.getTenantResolver() != null) {
             trainingDatasetReads = new org.pangrova.coordinator.feature.TrainingDatasetReadService(
-                    executionWiring.trainingDatasetService(), queryManager, queryDispatcher, taskTracker,
+                    queryExecutionBootstrap.trainingDatasetService(), queryManager, queryDispatcher, taskTracker,
                     stateJournal::appendTaskIssuancesSync,
                     java.time.Duration.ofSeconds(config.effectiveTaskTimeoutSeconds()), java.time.Clock.systemUTC());
         }
@@ -265,12 +265,12 @@ final class QueryBootstrap {
                 java.time.Duration.ofSeconds(config.queryCleanupIntervalSeconds()));
         startSpeculationScheduler();
         selfIntelligence = new SelfIntelligenceBootstrap(
-                config, moduleWiring, schedulerExecutor(), embeddingModelRegistry);
-        selfIntelligence.initialize(executionWiring);
+                config, moduleBootstrap, schedulerExecutor(), embeddingModelRegistry);
+        selfIntelligence.initialize(queryExecutionBootstrap);
         selfIntelligence.wireIntoQueryDispatcher(queryDispatcher);
         // P1-5b: enforce tenant budget limits across coordinators on the submission path.
-        if (moduleWiring != null && moduleWiring.getTenantResolver() != null
-                && moduleWiring.getQuotaChecker() != null) {
+        if (moduleBootstrap != null && moduleBootstrap.getTenantResolver() != null
+                && moduleBootstrap.getQuotaChecker() != null) {
             if (metadataDataSource != null) {
                 JdbcClusterConcurrencySlots.verifyAuthority(metadataDataSource);
                 queryManager.enableDurableTenantCapacity();
@@ -290,7 +290,7 @@ final class QueryBootstrap {
             IndexAwareSplitFetcher indexedReads, CatalogRegistry catalog) {
         var materializationFactory = new QueryMaterializationFactory(
                 new QueryMaterializationFactory.Dependencies(
-                        config, moduleWiring, metadataDataSource, artifactBuildStore,
+                        config, moduleBootstrap, metadataDataSource, artifactBuildStore,
                         workerManager, taskScheduler, cacheAffinityAssigner,
                         aiInfrastructureStores, accessControl, embeddingModelRegistry, modelAuthority, secretResolver));
         generatedValueMaterialization = materializationFactory.createGeneratedValue(catalog);
@@ -304,17 +304,17 @@ final class QueryBootstrap {
                                 metadataDataSource);
         var featureViewService =
                 materializationFactory.createFeatureView(catalog);
-        executionWiring = new QueryExecutionBootstrap(config, tracingProvider, accessControl,
-                metadataBootstrap, moduleWiring, streamingBootstrap, coordinationService,
+        queryExecutionBootstrap = new QueryExecutionBootstrap(config, tracingProvider, accessControl,
+                metadataBootstrap, moduleBootstrap, streamingBootstrap, coordinationService,
                 writeCommitTracker, generatedValueMaterialization, semanticViewStore,
                 featureViewService, materializationFactory.createTrainingDataset(catalog), embeddingModelRegistry,
                 durableRecovery::resolveShuffleOwner, metadataDataSource, auditEmitter, modelAuthority);
-        if (stageImports != null) executionWiring.setStageImportWrites(stageImports.writeAdmission());
-        queryDispatcher = executionWiring.buildQueryDispatcher(workerManager, taskTracker,
+        if (stageImports != null) queryExecutionBootstrap.setStageImportWrites(stageImports.writeAdmission());
+        queryDispatcher = queryExecutionBootstrap.buildQueryDispatcher(workerManager, taskTracker,
                 compiler, taskScheduler, indexedReads, resolveCircuitBreaker(),
                         controlPlaneResultService,
                 cacheAffinityAssigner, speculativeStageHandler, stateJournal, publishedReads, generatedValueReads);
-        this.remoteTaskDispatcher = executionWiring.remoteTaskDispatcher();
+        this.remoteTaskDispatcher = queryExecutionBootstrap.remoteTaskDispatcher();
         if (stateJournal != null) {
             taskTracker.addExecutionDrainListener(actual -> {
                 var receipt = org.pangrova.protocol.task.CanonicalTaskAdmissionSeals
@@ -339,15 +339,15 @@ final class QueryBootstrap {
         }
     }
 
-    static IndexAwareSplitFetcher createIndexedReads(ModuleIntegrationBootstrap moduleWiring,
+    static IndexAwareSplitFetcher createIndexedReads(ModuleIntegrationBootstrap moduleBootstrap,
             CatalogRegistry catalog) {
-        if (moduleWiring == null) return null;
-        var indexing = moduleWiring.getIndexingBootstrap();
+        if (moduleBootstrap == null) return null;
+        var indexing = moduleBootstrap.getIndexingBootstrap();
         if (indexing != null) {
             return new IndexAwareSplitFetcher(catalog, indexing.getSplitFilter(),
                     indexing.getMetadataStore(), indexing.getAccessorResolver());
         }
-        var queryIndexing = moduleWiring.getIndexQueryBootstrap();
+        var queryIndexing = moduleBootstrap.getIndexQueryBootstrap();
         return queryIndexing == null ? null : queryIndexing.createSplitFetcher(catalog);
     }
 
@@ -411,7 +411,7 @@ final class QueryBootstrap {
     private void closeQueryResources(
             org.pangrova.server.coordinator.bootstrap.lifecycle.CoordinatorLifecycleAdmission progress) {
         progress.step("shuffle-coordinator", () -> {
-            if (executionWiring != null) executionWiring.closeShuffleSession();
+            if (queryExecutionBootstrap != null) queryExecutionBootstrap.closeShuffleSession();
         });
         progress.step("audit", () -> CoordinatorShutdownSequence.closeAuditEmitter(auditEmitter));
         progress.step("control-transport", () ->
@@ -472,7 +472,7 @@ final class QueryBootstrap {
                         failure.getMessage(), failure);
             }
         }, 0, 1, java.util.concurrent.TimeUnit.SECONDS);
-        var training = executionWiring.trainingDatasetService();
+        var training = queryExecutionBootstrap.trainingDatasetService();
         if (training != null) {
             trainingRetentionPoll = schedulerExecutor().scheduleWithFixedDelay(() -> {
                 try {
@@ -490,19 +490,19 @@ final class QueryBootstrap {
     private void validateArtifactSnapshot(org.pangrova.generation.api.job.GenerationJob job) {
         if (GenerationOutputTypeIds.TABULAR_EXPORT.equals(job.artifactType())
                 && job.artifactId().startsWith("training-dataset/")) {
-            var training = executionWiring.trainingDatasetService();
+            var training = queryExecutionBootstrap.trainingDatasetService();
             if (training == null) {
                 throw new IllegalStateException("Training Dataset artifact has no durable snapshot lifecycle");
             }
             training.validateExportSnapshot(job);
             return;
         }
-        var indexing = moduleWiring.getIndexingBootstrap();
+        var indexing = moduleBootstrap.getIndexingBootstrap();
         if (indexing != null) {
             indexing.validateSnapshotPin(job);
             return;
         }
-        var queryIndexing = moduleWiring.getIndexQueryBootstrap();
+        var queryIndexing = moduleBootstrap.getIndexQueryBootstrap();
         if (queryIndexing != null) {
             queryIndexing.validateSnapshotPin(job);
             return;
@@ -515,13 +515,13 @@ final class QueryBootstrap {
 
     private void startMaterializationMaintenance(
             HighAvailabilityCoordinationService service) {
-        if (executionWiring == null || executionWiring.materializationKernels() == null
+        if (queryExecutionBootstrap == null || queryExecutionBootstrap.materializationKernels() == null
                 || metadataDataSource == null || queryManager == null) {
             LOG.info("event=materialization_maintenance_unavailable coordinatorId={}",
                     config.coordinatorId());
             return;
         }
-        var kernels = executionWiring.materializationKernels();
+        var kernels = queryExecutionBootstrap.materializationKernels();
         var store = new org.pangrova.coordinator.materialization.CoordinatorPhysicalGenerationStore(
                 kernels.catalogs(), new OtelExecutionTraceContextFactory());
         var recovery = new org.pangrova.coordinator.materialization.NativeCommitRecovery(
@@ -623,8 +623,8 @@ final class QueryBootstrap {
                 WriteCommitComponentFactory.createQuarantineStore(metadataDataSource));
         TaskStatusReceiver receiver = createTaskStatusReceiver(
                 catalog, engine, writeCommitJournal);
-        if (moduleWiring != null && moduleWiring.getWriteQualityGate() != null) {
-            receiver.setWriteQualityGate(moduleWiring.getWriteQualityGate());
+        if (moduleBootstrap != null && moduleBootstrap.getWriteQualityGate() != null) {
+            receiver.setWriteQualityGate(moduleBootstrap.getWriteQualityGate());
         }
         org.pangrova.coordinator.query.task.write.WriteCommitFencer fencer =
                 WriteCommitComponentFactory.createFencer(coordinationService);
@@ -686,14 +686,14 @@ final class QueryBootstrap {
                 speculative ? new DuplicateTaskResolver() : null,
                 speculative ? remoteTaskDispatcher : null,
                 queryManager.getStateJournal(), catalog, writeCommitTracker, stageCallback,
-                moduleWiring != null ? moduleWiring.getLineageEmitter() : null,
+                moduleBootstrap != null ? moduleBootstrap.getLineageEmitter() : null,
                 journal, artifactSink));
         receiver.setOperatorStatsRegistry(queryAuditServices.operatorStatsRegistry());
         return receiver;
     }
 
     private CircuitBreakerPolicy resolveCircuitBreaker() {
-        CircuitBreakerPolicy cb = moduleWiring != null ? moduleWiring.getCircuitBreakerPolicy() : null;
+        CircuitBreakerPolicy cb = moduleBootstrap != null ? moduleBootstrap.getCircuitBreakerPolicy() : null;
         this.circuitBreaker = cb;
         if (cb == null) {
             LOG.debug("event=circuit_breaker_skip reason=resilience_disabled");
@@ -720,7 +720,7 @@ final class QueryBootstrap {
     org.pangrova.server.coordinator.http.endpoint.TrainingDatasetsResource trainingDatasetsResource() {
         if (trainingDatasetReads == null) return null;
         return new org.pangrova.server.coordinator.http.endpoint.TrainingDatasetsResource(
-                trainingDatasetReads, moduleWiring.getTenantResolver(), new OtelExecutionTraceContextFactory(),
+                trainingDatasetReads, moduleBootstrap.getTenantResolver(), new OtelExecutionTraceContextFactory(),
                 java.time.Clock.systemUTC());
     }
 

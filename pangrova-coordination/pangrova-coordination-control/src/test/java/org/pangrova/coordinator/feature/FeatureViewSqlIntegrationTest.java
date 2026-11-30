@@ -183,8 +183,8 @@ class FeatureViewSqlIntegrationTest {
         registry.setTableControlService(new org.pangrova.table.ownership.TableControlService(
                 new org.pangrova.persistence.table.postgresql.control.JdbcTableControlStore(dataSource),
                 registry::requireCurrentCatalogIdentity));
-        registry.setGovernanceBindingStore(new org.pangrova.persistence.table.postgresql.policy.PostgresTablePolicyRepository(
-                dataSource));
+        registry.setTablePolicyRepository(
+                new org.pangrova.persistence.table.postgresql.policy.PostgresTablePolicyRepository(dataSource));
         var source = connectorMetadata.getTableHandle(sourceSession, new SchemaTableName("raw", "customers"));
         registry.tableControl().registrations().adopt("lake", "raw", "customers", USER.principal(),
                 connectorMetadata.getTableIdentity(sourceSession, source),

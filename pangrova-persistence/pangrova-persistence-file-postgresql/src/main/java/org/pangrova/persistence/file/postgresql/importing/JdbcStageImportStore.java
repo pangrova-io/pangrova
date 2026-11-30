@@ -51,7 +51,7 @@ public final class JdbcStageImportStore implements StageImportStore {
                 byte[] canonicalResult, boolean succeeded) throws SQLException;
         void requirePredecessorDrained(Connection connection, StageImportManifest manifest,
                 StageImportAccess.Attempt predecessor, byte[] canonicalDrain) throws SQLException;
-        void requireBinding(Connection connection, State state, WriteBinding binding, UserIdentity identity)
+        void requireBinding(Connection connection, State state, StageWriteIntent binding, UserIdentity identity)
                 throws SQLException;
         void requireCommitted(Connection connection, State state, SnapshotPublication publication,
                 UserIdentity identity) throws SQLException;
@@ -516,7 +516,7 @@ public final class JdbcStageImportStore implements StageImportStore {
     }
 
     @Override
-    public State bindWrite(UUID id, String digest, WriteBinding binding, UserIdentity identity,
+    public State bindWrite(UUID id, String digest, StageWriteIntent binding, UserIdentity identity,
             ExecutionAnchor anchor) {
         return transaction(anchor, connection -> {
             var state = lockedState(connection, id, digest, identity, anchor);
@@ -585,7 +585,7 @@ public final class JdbcStageImportStore implements StageImportStore {
     }
 
     private static void retainRoots(Connection connection, State state, SnapshotPublication publication,
-            WriteBinding binding) throws SQLException {
+            StageWriteIntent binding) throws SQLException {
         try (var insert = connection.prepareStatement("""
                 INSERT INTO stage_import_snapshot_blob_roots
                     (import_id,tenant_id,table_id,snapshot_version,blob_tenant_scope,content_sha256,
@@ -663,7 +663,7 @@ public final class JdbcStageImportStore implements StageImportStore {
         }
     }
 
-    private static void releaseEvidence(Connection connection, UUID id, WriteBinding binding) throws SQLException {
+    private static void releaseEvidence(Connection connection, UUID id, StageWriteIntent binding) throws SQLException {
         try (var delete = connection.prepareStatement("""
                 DELETE FROM query_evidence_retention WHERE execution_id=? AND owner_kind=? AND owner_id=?
                 """)) {
@@ -719,13 +719,14 @@ public final class JdbcStageImportStore implements StageImportStore {
                 }
             }
         }
-        Optional<WriteBinding> binding;
+        Optional<StageWriteIntent> binding;
         try (var query = connection.prepareStatement("""
                 SELECT binding_json::text FROM stage_import_write_bindings WHERE import_id=?
                 """)) {
             query.setObject(1, id);
             try (var rows = query.executeQuery()) {
-                binding = rows.next() ? Optional.of(decode(rows.getString(1), WriteBinding.class)) : Optional.empty();
+                binding = rows.next() ? Optional.of(decode(rows.getString(1), StageWriteIntent.class))
+                        : Optional.empty();
             }
         }
         return new State(manifest, prepared, verified, joined, binding, publication, aborted);

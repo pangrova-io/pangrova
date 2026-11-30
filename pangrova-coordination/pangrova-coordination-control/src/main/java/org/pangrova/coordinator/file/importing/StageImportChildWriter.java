@@ -37,7 +37,7 @@ public final class StageImportChildWriter implements StageImportJobService.Child
 
     @Override
     public Optional<StageImportStore.SnapshotPublication> advance(StageImportStore.State state,
-            StageImportStore.WriteBinding binding, StageImportRows.Plan plan, UserIdentity actor,
+            StageImportStore.StageWriteIntent binding, StageImportRows.Plan plan, UserIdentity actor,
             ExecutionAnchor parent, boolean allowSubmission) {
         var manifest = state.manifest();
         String childId = binding.childExecutionId();
@@ -68,7 +68,7 @@ public final class StageImportChildWriter implements StageImportJobService.Child
     }
 
     private Optional<StageImportStore.SnapshotPublication> publication(StageImportStore.State state,
-            StageImportStore.WriteBinding binding) {
+            StageImportStore.StageWriteIntent binding) {
         return writes.getReceipt(binding.childExecutionId()).flatMap(receipt -> {
             if (receipt.state() != WriteCommitState.COMMITTED) return Optional.empty();
             var actual = receipt.publication();
@@ -88,12 +88,12 @@ public final class StageImportChildWriter implements StageImportJobService.Child
     }
 
     @Override
-    public void requestCancellation(StageImportStore.WriteBinding binding) {
+    public void requestCancellation(StageImportStore.StageWriteIntent binding) {
         queries.cancelQuery(binding.childExecutionId());
     }
 
     @Override
-    public boolean terminalFailure(StageImportStore.WriteBinding binding) {
+    public boolean terminalFailure(StageImportStore.StageWriteIntent binding) {
         String id = binding.childExecutionId();
         return writes.getReceipt(id).filter(receipt -> receipt.state() == WriteCommitState.ABORTED).isPresent()
                 || queryJournal.latestQueryEvent(id).filter(event ->

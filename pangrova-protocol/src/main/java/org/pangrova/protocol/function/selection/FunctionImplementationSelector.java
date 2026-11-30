@@ -20,7 +20,8 @@ public final class FunctionImplementationSelector {
     private static final int MAX_IMPLEMENTATIONS = 4096;
     private static final int MAX_PHYSICAL_PATTERN_NODES = 4096;
 
-    public record Selection(FunctionImplementationContract implementation, FunctionSignatureBinder.Binding binding) {}
+    public record Selection(FunctionImplementationContract implementation,
+                            FunctionSignatureBinder.ResolvedTypes binding) {}
 
     private record Entry(FunctionImplementationContract contract) implements GeneratedExecutionSelection.Entry {
         @Override
@@ -76,7 +77,7 @@ public final class FunctionImplementationSelector {
     }
 
     private boolean matchesPhysical(FunctionImplementationContract implementation, NamedStruct arguments,
-                                    FunctionSignatureBinder.Binding binding) {
+                                    FunctionSignatureBinder.ResolvedTypes binding) {
         if (implementation.getFamily() != FunctionImplementationFamily.FUNCTION_IMPLEMENTATION_FAMILY_SCALAR) {
             return true;
         }

@@ -17,7 +17,7 @@ import org.pangrova.metadata.api.exception.CatalogProviderNotFoundException;
 import org.pangrova.table.api.identity.CatalogDeploymentIdentity;
 import org.pangrova.persistence.table.api.provider.TableStores;
 import org.pangrova.table.maintenance.TableControlMaintenanceService;
-import org.pangrova.table.policy.TableControlPolicyBinder;
+import org.pangrova.table.policy.TablePolicyAssignmentService;
 import org.pangrova.table.ownership.TableControlService;
 import org.pangrova.table.api.ownership.TableControlRecord;
 import org.pangrova.table.api.ownership.TableReadOwnerStore;
@@ -79,7 +79,7 @@ public class CatalogRegistry implements CatalogReadAccess {
     private final MetadataEventDispatcher eventDispatcher;
     // Ownership and write admission share this authority with DDL and resolution.
     private final TableControlService tableControl;
-    private final TableControlPolicyBinder governance;
+    private final TablePolicyAssignmentService governance;
     private final TableControlMaintenanceService tableMaintenance;
     // ANALYZE results bound to a controlled table's stable ID and version token.
     private final TableControlStatisticsService tableStatistics;
@@ -118,7 +118,7 @@ public class CatalogRegistry implements CatalogReadAccess {
         this.tableStatistics = new TableControlStatisticsService(this.tableControl, stores.statistics(),
                 java.time.Clock.systemUTC(), statisticsSnapshots == null ? null
                         : owners -> identities.observePlanningStatistics(statisticsSnapshots, owners));
-        this.governance = new TableControlPolicyBinder(tableControl, stores.governance());
+        this.governance = new TablePolicyAssignmentService(tableControl, stores.governance());
         this.tableMaintenance = new TableControlMaintenanceService(stores.maintenance());
     }
 
@@ -351,7 +351,7 @@ public class CatalogRegistry implements CatalogReadAccess {
     }
 
     /** Shares the stable-identity governance authority with metadata DDL and replay. */
-    public TableControlPolicyBinder tableGovernance() {
+    public TablePolicyAssignmentService tableGovernance() {
         return governance;
     }
 

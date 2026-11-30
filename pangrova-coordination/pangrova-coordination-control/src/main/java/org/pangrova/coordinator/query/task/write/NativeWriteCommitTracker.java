@@ -4,7 +4,7 @@ import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.commit.WriteAuthorizationReceipt;
-import org.pangrova.common.file.CopyFileCommitBinding;
+import org.pangrova.common.file.CopyFileCommitClaim;
 import org.pangrova.persistence.query.api.commit.CdcSourceIdentity;
 
 import org.slf4j.Logger;
@@ -77,7 +77,7 @@ public class NativeWriteCommitTracker {
                                      byte[] writeOutputBinding,
                                      WriteAuthorizationReceipt authorizationReceipt,
                                      WriteAllocationIntent allocationIntent,
-                                     CopyFileCommitBinding copyFile,
+                                     CopyFileCommitClaim copyFile,
                                      CdcSourceIdentity cdcSource) {
         checkNotNull(queryId, "queryId must not be null");
         checkNotNull(catalogName, "catalogName must not be null");
@@ -324,7 +324,7 @@ public class NativeWriteCommitTracker {
         private final byte[] writeOutputBinding;
         private final WriteAuthorizationReceipt authorizationReceipt;
         private final WriteAllocationIntent allocationIntent;
-        private final CopyFileCommitBinding copyFile;
+        private final CopyFileCommitClaim copyFile;
         private final CdcSourceIdentity cdcSource;
         private final List<byte[]> fragments = new ArrayList<>();
         private volatile long lastUpdateTimeMs;
@@ -332,7 +332,7 @@ public class NativeWriteCommitTracker {
         WriteCommitState(String catalogName, ConnectorOutputTableHandle outputHandle,
                          ConnectorSession session, byte[] writeOutputBinding,
                          WriteAuthorizationReceipt authorizationReceipt,
-                         WriteAllocationIntent allocationIntent, CopyFileCommitBinding copyFile,
+                         WriteAllocationIntent allocationIntent, CopyFileCommitClaim copyFile,
                          CdcSourceIdentity cdcSource) {
             this.catalogName = catalogName;
             this.outputHandle = outputHandle;
@@ -376,7 +376,7 @@ public class NativeWriteCommitTracker {
 
         public WriteAllocationIntent allocationIntent() { return allocationIntent; }
 
-        public CopyFileCommitBinding copyFile() { return copyFile; }
+        public CopyFileCommitClaim copyFile() { return copyFile; }
 
         public CdcSourceIdentity cdcSource() { return cdcSource; }
 

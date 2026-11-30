@@ -20,7 +20,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.paimon.handle.PaimonFilesTableHandle;
 import org.pangrova.protocol.v2.PaimonFilesReadContext;
 import org.pangrova.protocol.v2.PinnedMetadataObject;
-import org.pangrova.connector.api.metadata.table.ConnectorReadBinding;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
@@ -42,7 +42,7 @@ import java.util.TreeSet;
 final class PaimonFilesReadBinder {
     private PaimonFilesReadBinder() {}
 
-    static ConnectorReadBinding bind(Catalog catalog, PaimonFilesTableHandle selector) {
+    static ConnectorReadSelection bind(Catalog catalog, PaimonFilesTableHandle selector) {
         if (selector.bound()) {
             var binding = declaration(selector);
             validate(catalog, binding);
@@ -138,7 +138,7 @@ final class PaimonFilesReadBinder {
         };
     }
 
-    static void validate(Catalog catalog, ConnectorReadBinding binding) {
+    static void validate(Catalog catalog, ConnectorReadSelection binding) {
         var handle = (PaimonFilesTableHandle) binding.handle();
         var table = load(catalog, handle);
         if (!table.uuid().equals(handle.tableUuid())) {
@@ -200,14 +200,14 @@ final class PaimonFilesReadBinder {
         return Sha256Digests.sha256Hex(evidence.toString());
     }
 
-    private static ConnectorReadBinding declaration(PaimonFilesTableHandle handle) {
+    private static ConnectorReadSelection declaration(PaimonFilesTableHandle handle) {
         var columns = handle.typedColumns();
         var schema = new ConnectorTableReadMetadata(new ConnectorTableMetadata(
                 new SchemaTableName(handle.baseTable().schemaName(), handle.tableName()),
                 columns.stream().map(ConnectorTableMetadata.Column::name).toList(), columns, Map.of()),
                 TableDeclarationEvidence.EXACT);
         long count = handle.manifests().stream().mapToLong(source -> source.context().getFilesCount()).sum();
-        return new ConnectorReadBinding(handle, schema, new TableStatistics(count, -1, -1, Map.of()),
+        return new ConnectorReadSelection(handle, schema, new TableStatistics(count, -1, -1, Map.of()),
                 handle.snapshotId() == 0 ? ReadSnapshotState.EMPTY
                         : ReadSnapshotState.SNAPSHOT,
                 handle.snapshotId() == 0 ? OptionalLong.empty() : OptionalLong.of(handle.snapshotId()),

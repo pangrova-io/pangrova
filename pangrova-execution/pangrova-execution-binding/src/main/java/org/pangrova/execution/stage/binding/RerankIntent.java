@@ -14,7 +14,7 @@ public record RerankIntent(
 
     public RerankIntent {
         if (inputLimit <= 0
-                || inputLimit > org.pangrova.protocol.retrieval.RerankBinding.MAX_INPUT_ROWS
+                || inputLimit > org.pangrova.protocol.retrieval.RerankSpec.MAX_INPUT_ROWS
                 || outputLimit <= 0 || outputLimit > inputLimit
                 || blank(modelId) || blank(modelVersion)
                 || modelSignature == null || modelSignature.length != 32

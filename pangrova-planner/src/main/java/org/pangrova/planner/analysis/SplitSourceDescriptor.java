@@ -1,7 +1,7 @@
 package org.pangrova.planner.analysis;
 
 import org.pangrova.connector.api.metadata.Constraint;
-import org.pangrova.connector.api.metadata.table.ConnectorReadBinding;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 
 import java.util.List;
 import java.util.Optional;
@@ -28,7 +28,7 @@ public record SplitSourceDescriptor(
         String tableName,
         Constraint constraint,
         List<String> tableColumns,
-        Optional<ConnectorReadBinding> readBinding) {
+        Optional<ConnectorReadSelection> readBinding) {
 
     public SplitSourceDescriptor {
         tableColumns = tableColumns != null ? List.copyOf(tableColumns) : List.of();

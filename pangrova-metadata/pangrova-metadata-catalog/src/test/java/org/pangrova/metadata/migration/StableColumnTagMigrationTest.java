@@ -1,9 +1,9 @@
 package org.pangrova.metadata.migration;
 
-import org.pangrova.table.api.policy.GovernanceBinding;
+import org.pangrova.table.api.policy.TablePolicyAssignment;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
-import org.pangrova.table.api.enums.GovernanceBindingType;
+import org.pangrova.table.api.enums.TablePolicyAssignmentType;
 import org.pangrova.persistence.table.postgresql.policy.PostgresTablePolicyRepository;
 import org.pangrova.testing.testkit.postgres.SharedPostgresContainer;
 
@@ -25,7 +25,7 @@ class StableColumnTagMigrationTest {
 
         migrate(source, "98");
 
-        var binding = store.find(tableId, GovernanceBindingType.COLUMN_TAG, "5:emailpii_type").orElseThrow();
+        var binding = store.find(tableId, TablePolicyAssignmentType.COLUMN_TAG, "5:emailpii_type").orElseThrow();
         assertThat(binding.bindingId()).isEqualTo(original);
         assertThat(binding.createdBy()).isEqualTo("alice");
         assertThat(binding.config()).containsAllEntriesOf(Map.of(
@@ -99,8 +99,8 @@ class StableColumnTagMigrationTest {
 
     private static java.util.UUID historicalBinding(DataSource source, java.util.UUID tableId, String value) {
         var id = java.util.UUID.randomUUID();
-        new PostgresTablePolicyRepository(source).save(new org.pangrova.table.api.policy.GovernanceBinding(
-                id, tableId, GovernanceBindingType.COLUMN_TAG, "email:pii_type", Map.of("value", value), "alice",
+        new PostgresTablePolicyRepository(source).save(new org.pangrova.table.api.policy.TablePolicyAssignment(
+                id, tableId, TablePolicyAssignmentType.COLUMN_TAG, "email:pii_type", Map.of("value", value), "alice",
                 java.time.Instant.now(), java.time.Instant.now()));
         return id;
     }

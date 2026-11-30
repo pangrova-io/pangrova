@@ -21,7 +21,7 @@ import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.planner.sqlnode.PangrovaParserFactory;
 import org.pangrova.planner.validation.PangrovaSqlOperatorTable;
 import org.pangrova.connector.api.metadata.table.ConnectorDerivedTableHandle;
-import org.pangrova.connector.api.metadata.table.ConnectorReadBinding;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.planner.metadata.catalog.MetadataResolvedTable;
 
 /** Expands frozen connector definitions before policy application, without consulting a live catalog. */
@@ -50,11 +50,11 @@ final class DerivedQueryExpansion extends RelShuttleImpl {
         var physical = table.unwrap(MetadataResolvedTable.class);
         // Compilation can inspect the selected shape. A derived relation is
         // expanded away, so it must still verify its owner before expansion.
-        if (physical != null && physical.selectedReadBinding().map(ConnectorReadBinding::handle)
+        if (physical != null && physical.selectedReadBinding().map(ConnectorReadSelection::handle)
                 .filter(ConnectorDerivedTableHandle.class::isInstance).isEmpty()) {
             return scan;
         }
-        var binding = table.unwrap(ConnectorReadBinding.class);
+        var binding = table.unwrap(ConnectorReadSelection.class);
         if (binding == null || !(binding.handle() instanceof ConnectorDerivedTableHandle derived)) return scan;
         binding.declaration().requireExactDeclaration();
         var identity = new Identity(List.copyOf(table.getQualifiedName()), binding.sourceIdentity());
@@ -110,7 +110,7 @@ final class DerivedQueryExpansion extends RelShuttleImpl {
 
     private static boolean containsFrozenInput(RelNode relation) {
         if (relation instanceof TableScan scan) {
-            return PlanTable.require(scan).unwrap(ConnectorReadBinding.class) != null;
+            return PlanTable.require(scan).unwrap(ConnectorReadSelection.class) != null;
         }
         return relation.getInputs().stream().anyMatch(DerivedQueryExpansion::containsFrozenInput);
     }

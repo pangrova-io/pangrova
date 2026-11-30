@@ -41,13 +41,13 @@ class RemoteShuffleReadRenewalTest extends ContainerTestBase {
             var consumer = ActualExternalShuffleTask.consumer(producer);
             var actual = service.delegateRead(producer, consumer);
             var shortGrant = service.shortReadGrant(producer, consumer);
-            var binding = new ActualShuffleService.ReadBinding(
+            var binding = new ActualShuffleService.DelegatedShuffleRead(
                     actual.input().toBuilder().setReadCapability(shortGrant).build(), actual.consumerAttempt());
             verifyRollover(service, binding, first, second, shortGrant);
         }
     }
 
-    private static void verifyRollover(ActualShuffleService service, ActualShuffleService.ReadBinding binding,
+    private static void verifyRollover(ActualShuffleService service, ActualShuffleService.DelegatedShuffleRead binding,
             byte[] first, byte[] second, org.pangrova.protocol.v2.ShuffleAccessCapability shortGrant) {
         try (var pool = service.clientPool();
              var source = new RemoteShuffleExchangeSource(ActualShuffleService.partitionRead(binding), binding.readAccess(), pool.borrow(binding.selectedEndpoint()))) {

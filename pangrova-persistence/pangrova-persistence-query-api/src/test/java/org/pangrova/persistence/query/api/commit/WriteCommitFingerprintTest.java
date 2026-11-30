@@ -10,7 +10,7 @@ import java.util.List;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import org.pangrova.common.file.CopyFileCommitBinding;
+import org.pangrova.common.file.CopyFileCommitClaim;
 
 class WriteCommitFingerprintTest {
 
@@ -38,15 +38,15 @@ class WriteCommitFingerprintTest {
     void ordinaryAndCopyWritesUseOneCanonicalFingerprintWithDistinctClaimPresence() {
         var fragments = List.of(new byte[]{1});
         String ordinary = insertFingerprint(null, fragments);
-        var binding = new CopyFileCommitBinding("a".repeat(64), 0,
+        var binding = new CopyFileCommitClaim("a".repeat(64), 0,
                 "b".repeat(64), "00000000-0000-0000-0000-000000000001");
         String copy = insertFingerprint(binding, fragments);
 
         assertThat(copy).hasSize(64).isNotEqualTo(ordinary);
         assertThat(insertFingerprint(binding, fragments)).isEqualTo(copy);
-        assertThat(insertFingerprint(new CopyFileCommitBinding(binding.fileKey(), 1,
+        assertThat(insertFingerprint(new CopyFileCommitClaim(binding.fileKey(), 1,
                 binding.claimDigest(), binding.tableUuid()), fragments)).isNotEqualTo(copy);
-        assertThat(insertFingerprint(new CopyFileCommitBinding(binding.fileKey(), 0,
+        assertThat(insertFingerprint(new CopyFileCommitClaim(binding.fileKey(), 0,
                 "c".repeat(64), binding.tableUuid()), fragments)).isNotEqualTo(copy);
     }
 
@@ -178,7 +178,7 @@ class WriteCommitFingerprintTest {
                 fragments);
     }
 
-    private static String insertFingerprint(CopyFileCommitBinding binding, List<byte[]> fragments) {
+    private static String insertFingerprint(CopyFileCommitClaim binding, List<byte[]> fragments) {
         return WriteCommitFingerprint.compute(
                 new WriteCommitFingerprint.Intent("q1", "tenant-a", "iceberg", "sales.orders",
                         "INSERT", 10L, WRITE_BINDING, "alice",

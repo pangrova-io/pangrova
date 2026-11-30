@@ -88,7 +88,7 @@ public final class ReadBindingSdkFixture implements AutoCloseable {
     }
 
     public List<org.pangrova.connector.api.metadata.ConnectorSplit> splits(
-            org.pangrova.connector.api.metadata.table.ConnectorReadBinding binding,
+            org.pangrova.connector.api.metadata.table.ConnectorReadSelection binding,
             Map<String, Long> overrides) {
         var descriptor = new org.pangrova.planner.analysis.SplitSourceDescriptor("bound", "db",
                 binding.declaration().metadata().table().table(), org.pangrova.connector.api.metadata.Constraint.EMPTY,

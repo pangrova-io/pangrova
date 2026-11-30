@@ -11,7 +11,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.coordinator.query.statement.DdlExecutor;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
-import org.pangrova.table.api.enums.GovernanceBindingType;
+import org.pangrova.table.api.enums.TablePolicyAssignmentType;
 import org.pangrova.metadata.api.object.QualifiedTableRef;
 import org.pangrova.metadata.api.session.MetadataSessionContext;
 import org.pangrova.parser.api.ast.statement.AlterTableStatement;
@@ -113,7 +113,7 @@ class DdlColumnTagGovernanceSdkIntegrationTest extends ContainerTestBase {
                         .singleElement()
                         .satisfies(binding -> {
                             assertThat(binding.bindingType())
-                                    .isEqualTo(GovernanceBindingType.COLUMN_TAG);
+                                    .isEqualTo(TablePolicyAssignmentType.COLUMN_TAG);
                             assertThat(binding.bindingRef()).isEqualTo("5:emailpii_type");
                             assertThat(binding.config()).containsEntry("value", "PII_EMAIL");
                         });

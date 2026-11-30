@@ -25,7 +25,7 @@ import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.paimon.handle.PaimonBranchTableHandle;
 import org.pangrova.connector.api.exception.ConnectorException;
-import org.pangrova.connector.api.metadata.table.ConnectorReadBinding;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
@@ -35,7 +35,7 @@ import org.pangrova.connector.api.metadata.table.TableStatistics;
 final class PaimonBranchReadBinder {
     private PaimonBranchReadBinder() {}
 
-    static ConnectorReadBinding bind(Catalog catalog, PaimonBranchTableHandle selector) {
+    static ConnectorReadSelection bind(Catalog catalog, PaimonBranchTableHandle selector) {
         PaimonBranchTableHandle pinned = selector;
         if (!selector.bound()) {
             var table = load(catalog, selector);
@@ -52,7 +52,7 @@ final class PaimonBranchReadBinder {
                 new SchemaTableName(pinned.baseTable().schemaName(), pinned.tableName()),
                 columns.stream().map(ConnectorTableMetadata.Column::name).toList(),
                 columns, java.util.Map.of()), TableDeclarationEvidence.EXACT);
-        var binding = new ConnectorReadBinding(pinned, declaration,
+        var binding = new ConnectorReadSelection(pinned, declaration,
                 new TableStatistics(pinned.directories().size(), -1, -1, java.util.Map.of()),
                 ReadSnapshotState.METADATA, OptionalLong.empty(),
                 pinned.sourceIdentity(), java.util.Optional.empty(), java.util.Optional.empty());
@@ -62,7 +62,7 @@ final class PaimonBranchReadBinder {
         return binding;
     }
 
-    static void validate(Catalog catalog, ConnectorReadBinding binding) {
+    static void validate(Catalog catalog, ConnectorReadSelection binding) {
         var pinned = (PaimonBranchTableHandle) binding.handle();
         if (!pinned.bound()) {
             throw new IllegalStateException("Paimon branches read is not bound");

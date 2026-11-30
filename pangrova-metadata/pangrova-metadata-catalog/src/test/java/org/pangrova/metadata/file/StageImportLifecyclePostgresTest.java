@@ -207,7 +207,7 @@ class StageImportLifecyclePostgresTest {
         }
     }
 
-    private static StageImportStore.WriteBinding prepare(JdbcStageImportStore store, StageImportManifest manifest,
+    private static StageImportStore.StageWriteIntent prepare(JdbcStageImportStore store, StageImportManifest manifest,
             ExecutionAnchor anchor, CurrentAuthority current, long base, String child, String content) {
         assertThat(store.seal(manifest, USER, anchor).manifest()).isEqualTo(manifest);
         var source = manifest.sources().get(0);
@@ -233,7 +233,8 @@ class StageImportLifecyclePostgresTest {
                 .hasMessageContaining("no joined worker");
         current.joined = true;
         store.join(request, new byte[]{1}, true, USER, anchor);
-        var binding = new StageImportStore.WriteBinding(child, "table-uuid", "catalog", "schema", "table", "attachment",
+        var binding = new StageImportStore.StageWriteIntent(child, "table-uuid", "catalog", "schema", "table",
+                "attachment",
                 "physical", "catalog-incarnation", 1, base, "b".repeat(64), "c".repeat(64), 1);
         assertThat(store.bindWrite(manifest.importId(), manifest.sha256(), binding, USER, anchor).writeBinding())
                 .contains(binding);
@@ -277,7 +278,7 @@ class StageImportLifecyclePostgresTest {
             if (!joined) throw new IllegalStateException("no predecessor drain proof");
         }
         @Override public void requireBinding(Connection c, StageImportStore.State state,
-                StageImportStore.WriteBinding b, UserIdentity u) { }
+                StageImportStore.StageWriteIntent b, UserIdentity u) { }
         @Override public void requireCommitted(Connection c, StageImportStore.State state,
                 StageImportStore.SnapshotPublication p, UserIdentity u) {
             if (!committed) throw new IllegalStateException("no accepted source proof");

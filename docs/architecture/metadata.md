@@ -820,11 +820,11 @@ Pangrova may write, drop, or maintain it.
   an exact match use case-insensitive resolution. The query reuses each named
   check during compilation. Explicit schema listing still enumerates the catalog.
   The selected source proceeds through ownership, snapshot and split validation.
-- `TableControlPolicyBinder` stores governance artifacts (column tag, column mask, row filter,
+- `TablePolicyAssignmentService` stores governance artifacts (column tag, column mask, row filter,
   quality rule, lineage) in `table_control_governance_binding`, keyed by `table_id` and the
   artifact reference. Binding requires an `ACTIVE` `LINKED`/`MANAGED` record: an `OBSERVED`
   table has no stable identity, and a `QUARANTINED`/`STALE` record may describe a replaced
-  table. `requireCurrentBinding` re-resolves the live record and rejects a binding
+  table. `requireCurrentAssignment` re-resolves the live record and rejects a binding
   left over from a dropped/recreated table even though the name matches; callers that
   resolve a binding by name use it instead of trusting the name. Query-time tag and
   mask enforcement is name-keyed, so a recreated table can only inherit over-masking

@@ -25,7 +25,7 @@ import org.pangrova.connector.api.metadata.table.ColumnHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata;
-import org.pangrova.connector.api.metadata.table.ConnectorReadBinding;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
@@ -276,7 +276,7 @@ public class PaimonMetadata implements ConnectorMetadata,
     }
 
     @Override
-    public ConnectorReadBinding bindRead(ConnectorSession session, ConnectorTableHandle table) {
+    public ConnectorReadSelection bindRead(ConnectorSession session, ConnectorTableHandle table) {
         if (table instanceof PaimonFilesTableHandle files) return PaimonFilesReadBinder.bind(catalog, files);
         if (table instanceof PaimonBranchTableHandle branches) {
             return PaimonBranchReadBinder.bind(catalog, branches);
@@ -292,7 +292,7 @@ public class PaimonMetadata implements ConnectorMetadata,
 
     @Override
     public void validateReadBinding(ConnectorSession session,
-            ConnectorReadBinding binding) {
+            ConnectorReadSelection binding) {
         if (binding.handle() instanceof PaimonBranchTableHandle) {
             PaimonBranchReadBinder.validate(catalog, binding);
             return;

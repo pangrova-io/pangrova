@@ -315,7 +315,7 @@ class WriteCommitJournalIdempotencyTest {
     // --- Helpers ---
 
     private byte[] binding() {
-        return CanonicalWriteCommitTestBinding.create(
+        return WriteCommitTestFixture.create(
                 catalogRegistry.getCatalog(CATALOG_NAME), new TestOutputTableHandle());
     }
 
@@ -538,7 +538,7 @@ class WriteCommitJournalIdempotencyTest {
 
         @Override
         public ConnectorOutputHandleCodec getOutputHandleCodec() {
-            return CanonicalWriteCommitTestBinding.codec();
+            return WriteCommitTestFixture.codec();
         }
 
         @Override

@@ -239,7 +239,7 @@ class BootstrapAssemblyCompletenessTest extends org.pangrova.server.coordinator.
         coordinatorBootstrap = new CoordinatorBootstrap(withAuthority(buildAllModulesEnabled()));
         coordinatorBootstrap.start();
 
-        // QueryDispatcherContext receives lineageEmitter from moduleWiring
+        // QueryDispatcherContext receives lineageEmitter from moduleBootstrap
         // Verified by successful bootstrap + query submission
         assertThat(coordinatorBootstrap.getQueryManager()).isNotNull();
     }

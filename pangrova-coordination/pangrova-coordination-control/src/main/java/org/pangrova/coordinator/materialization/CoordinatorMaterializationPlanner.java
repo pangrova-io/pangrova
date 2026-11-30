@@ -15,7 +15,7 @@ import java.util.Set;
 import java.util.stream.IntStream;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
-import org.pangrova.materialization.api.domain.Binding;
+import org.pangrova.materialization.api.domain.DefinitionFingerprint;
 import org.pangrova.materialization.api.domain.ColumnDefinition;
 import org.pangrova.materialization.api.domain.Dependency;
 import org.pangrova.materialization.api.enums.DependencyKind;
@@ -39,7 +39,7 @@ import org.pangrova.planner.analysis.SplitSourceDescriptor;
 import org.pangrova.planner.analysis.SqlCompiler;
 import org.pangrova.planner.api.lineage.ColumnDerivation;
 import org.pangrova.connector.api.session.ConnectorSession;
-import org.pangrova.connector.api.metadata.table.ConnectorReadBinding;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.enums.ChangeSetMode;
 import org.pangrova.connector.api.materialization.MaterializationCapabilities;
 import org.pangrova.connector.api.exception.MaterializationSourceException;
@@ -105,7 +105,7 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
                 policyFingerprints(snapshots.keySet(), request, planned));
         PartitionAlignment alignment = partitionAlignment(planned);
         return new PlannedDefinition(
-                new Binding(request.definitionSql(), planDigest),
+                new DefinitionFingerprint(request.definitionSql(), planDigest),
                 schema,
                 new SourceVector(snapshots, VECTOR_VERSION),
                 dependencies(planned, request),
@@ -227,7 +227,7 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
     private void pinSources(PlannedQuery planned, PlanningRequest request,
             Map<SourceRef, SourceSnapshotRef> snapshots, Set<SourceRef> fullOnlySources) {
         for (SplitSourceDescriptor descriptor : planned.splitSources()) {
-            ConnectorReadBinding binding = descriptor.readBinding().orElseThrow(() ->
+            ConnectorReadSelection binding = descriptor.readBinding().orElseThrow(() ->
                     MaterializationException.capabilityUnavailable(
                             "source " + descriptor.qualifiedName()
                                     + " cannot be pinned for materialization"));
@@ -346,7 +346,7 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
         return List.copyOf(columns);
     }
 
-    private static String snapshotToken(ConnectorReadBinding binding) {
+    private static String snapshotToken(ConnectorReadSelection binding) {
         return binding.snapshotId().isPresent()
                 ? Long.toString(binding.snapshotId().getAsLong())
                 : binding.sourceIdentity();

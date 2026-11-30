@@ -42,9 +42,9 @@ public final class QueryOwnershipTracker {
     private final AtomicReference<OwnershipSnapshot> ownershipSnapshot = new AtomicReference<>();
     private final ConcurrentHashMap<String, ConnectorMetadataScope> queryAuthorities =
             new ConcurrentHashMap<>();
-    private volatile CleanupBinding shuffleCleanup;
+    private volatile ShuffleCleanupServices shuffleCleanup;
 
-    private record CleanupBinding(ShuffleCleanupIntentStore intents, ShuffleCleanupRecovery recovery) {}
+    private record ShuffleCleanupServices(ShuffleCleanupIntentStore intents, ShuffleCleanupRecovery recovery) {}
 
     /** Immutable snapshot for atomic HA ownership reads. */
     record OwnershipSnapshot(
@@ -85,7 +85,7 @@ public final class QueryOwnershipTracker {
     public void setShuffleCleanup(
             ShuffleCleanupIntentStore intents,
             ShuffleCleanupRecovery recovery) {
-        shuffleCleanup = new CleanupBinding(checkNotNull(intents, "intents must not be null"),
+        shuffleCleanup = new ShuffleCleanupServices(checkNotNull(intents, "intents must not be null"),
                 checkNotNull(recovery, "recovery must not be null"));
     }
 
@@ -154,7 +154,7 @@ public final class QueryOwnershipTracker {
     }
 
     private void cleanupShuffle(String queryId, ExecutionAnchor grant) {
-        CleanupBinding cleanup = shuffleCleanup;
+        ShuffleCleanupServices cleanup = shuffleCleanup;
         if (cleanup == null) return;
         checkNotNull(grant, "Remote Shuffle cleanup requires its original query grant");
         var ownership = checkNotNull(ownershipSnapshot.get(), "Remote Shuffle cleanup requires ownership");

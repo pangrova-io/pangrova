@@ -69,7 +69,7 @@ public final class TaskResource implements Closeable {
     private final org.pangrova.worker.result.ResultReadTickets resultTickets;
     private final org.pangrova.observability.api.tracing.TracingProvider tracingProvider;
 
-    public record ResultBinding(
+    public record ResultTicketTransport(
             String protocol, org.pangrova.worker.result.ResultReadTickets tickets) {}
 
     /** Creates task endpoints with the supplied actual manager and transport owners. */
@@ -99,7 +99,7 @@ public final class TaskResource implements Closeable {
                 workerHost,
                 transportPort,
                 tracingProvider,
-                new ResultBinding(ResultProtocol.GRPC.value(), null));
+                new ResultTicketTransport(ResultProtocol.GRPC.value(), null));
     }
 
     /** Creates the result-producing resource with explicit process-local signing authority. */
@@ -109,7 +109,7 @@ public final class TaskResource implements Closeable {
             String workerHost,
             int transportPort,
             org.pangrova.observability.api.tracing.TracingProvider tracingProvider,
-            ResultBinding resultBinding) {
+            ResultTicketTransport resultBinding) {
         this.taskManager = checkNotNull(taskManager, "taskManager must not be null");
         this.exchangeTransport =
                 checkNotNull(exchangeTransport, "exchangeTransport must not be null");

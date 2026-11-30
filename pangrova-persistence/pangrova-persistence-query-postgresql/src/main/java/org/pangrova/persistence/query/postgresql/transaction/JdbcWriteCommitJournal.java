@@ -10,7 +10,7 @@ import org.pangrova.persistence.query.api.commit.CdcWriteCheckpoint;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.persistence.query.api.commit.WriteCommitJournal;
 import org.pangrova.persistence.query.api.commit.WriteCommitReceipt;
-import org.pangrova.common.file.CopyFileCommitBinding;
+import org.pangrova.common.file.CopyFileCommitClaim;
 import org.pangrova.common.file.CopyFilePublication;
 import org.pangrova.connector.api.commit.NativeWriteFinalization;
 import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec;
@@ -266,7 +266,7 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
                 ps.setLong(parameter++, entry.publication().publishedVersion());
                 ps.setBytes(parameter++, entry.publication().manifestSha256());
             }
-            CopyFileCommitBinding copyFile = entry.copyFile();
+            CopyFileCommitClaim copyFile = entry.copyFile();
             if (copyFile == null) {
                 ps.setNull(parameter++, java.sql.Types.CHAR);
                 ps.setNull(parameter++, java.sql.Types.BIGINT);
@@ -362,7 +362,7 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
 
     private static Optional<CopyFilePublication> readCopyPublication(
             Connection connection, WriteCommitEntry entry) throws SQLException {
-        CopyFileCommitBinding binding = entry.copyFile();
+        CopyFileCommitClaim binding = entry.copyFile();
         try (PreparedStatement statement = connection.prepareStatement(SELECT_COPY_PUBLICATION)) {
             statement.setString(1, binding.fileKey());
             statement.setLong(2, binding.loadGeneration());
@@ -377,7 +377,7 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
 
     private static CopyFilePublication copyPublicationFromRow(WriteCommitEntry entry, ResultSet result)
             throws SQLException {
-        CopyFileCommitBinding binding = entry.copyFile();
+        CopyFileCommitClaim binding = entry.copyFile();
         long snapshot = result.getLong("snapshot_id");
         if (!binding.claimDigest().equals(result.getString("claim_digest"))
                 || !entry.queryId().equals(result.getString("execution_id"))
@@ -856,12 +856,12 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
         }
     }
 
-    private static CopyFileCommitBinding readCopyFile(ResultSet result) throws SQLException {
+    private static CopyFileCommitClaim readCopyFile(ResultSet result) throws SQLException {
         String key = result.getString("copy_claim_key");
         if (key == null) {
             return null;
         }
-        return new CopyFileCommitBinding(key, result.getLong("copy_load_generation"),
+        return new CopyFileCommitClaim(key, result.getLong("copy_load_generation"),
                 result.getString("copy_claim_digest"),
                 result.getObject("copy_table_uuid", UUID.class).toString());
     }

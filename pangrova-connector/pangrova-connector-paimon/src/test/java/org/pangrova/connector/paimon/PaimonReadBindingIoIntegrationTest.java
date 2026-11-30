@@ -23,7 +23,7 @@ import org.pangrova.connector.api.metadata.Constraint;
 import org.pangrova.connector.api.metadata.Domain;
 import org.pangrova.connector.api.metadata.DynamicFilter;
 import org.pangrova.connector.api.metadata.SplitPlanningBudget;
-import org.pangrova.connector.api.metadata.table.ConnectorReadBinding;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.connector.api.query.ConnectorQueryOperation;
@@ -133,7 +133,7 @@ class PaimonReadBindingIoIntegrationTest {
     }
 
     private static List<PaimonSplit> plan(PaimonSplitManager splits, PaimonMetadata metadata,
-            ConnectorReadBinding binding, ConnectorSession session, Constraint constraint) {
+            ConnectorReadSelection binding, ConnectorSession session, Constraint constraint) {
         return splits.getBoundSplits(null, session, metadata, binding, DynamicFilter.ALL,
                         constraint, SplitPlanningBudget.standard())
                 .getNextBatch(8).stream().map(PaimonSplit.class::cast).toList();

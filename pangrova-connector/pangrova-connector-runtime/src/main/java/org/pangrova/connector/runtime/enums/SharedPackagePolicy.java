@@ -75,7 +75,7 @@ public enum SharedPackagePolicy {
             "org.pangrova.common.enums.StorageType",
             "org.pangrova.common.exception.PangrovaException",
             "org.pangrova.common.exception.StaleEpochException",
-            "org.pangrova.common.file.CopyFileCommitBinding",
+            "org.pangrova.common.file.CopyFileCommitClaim",
             "org.pangrova.common.file.CopyFilePublication",
             "org.pangrova.common.session.SessionContext",
             "org.pangrova.execution.api.identity.QueryId",

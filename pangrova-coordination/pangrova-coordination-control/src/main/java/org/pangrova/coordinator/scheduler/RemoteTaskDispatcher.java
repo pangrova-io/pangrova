@@ -42,7 +42,7 @@ import org.pangrova.protocol.rest.task.ExecutionOwnerIdentity;
 import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.query.api.journal.TaskStateEvent;
-import org.pangrova.execution.binding.TaskControlBinding;
+import org.pangrova.execution.binding.TaskDispatchAuthority;
 import org.pangrova.observability.api.tracing.TracingProvider;
 import org.pangrova.common.resilience.CircuitBreakerPolicy;
 import org.slf4j.Logger;
@@ -156,7 +156,7 @@ public class RemoteTaskDispatcher implements TaskDispatcher, AutoCloseable {
      */
     @Override
     public SubmitTaskRequest bindControlIdentity(SubmitTaskRequest request) {
-        return TaskControlBinding.bind(request, controlEpochSupplier, executionOwnerResolver);
+        return TaskDispatchAuthority.bind(request, controlEpochSupplier, executionOwnerResolver);
     }
 
     private volatile java.util.function.Supplier<java.util.List<WorkerInfo>> recoveryWorkers;

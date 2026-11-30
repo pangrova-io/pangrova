@@ -15,7 +15,7 @@ import org.pangrova.connector.paimon.handle.PaimonTableHandleFactory;
 import org.pangrova.connector.paimon.scan.PaimonReadSchema;
 import org.pangrova.connector.paimon.type.PaimonTypeMapper;
 import org.pangrova.connector.api.exception.ConnectorException;
-import org.pangrova.connector.api.metadata.table.ConnectorReadBinding;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
@@ -31,7 +31,7 @@ import java.util.OptionalLong;
 final class PaimonReadBinder {
     private PaimonReadBinder() {}
 
-    static ConnectorReadBinding bind(Catalog catalog, PaimonTableHandle selector) {
+    static ConnectorReadSelection bind(Catalog catalog, PaimonTableHandle selector) {
         FileStoreTable table = load(catalog, selector);
         Snapshot snapshot = selectedSnapshot(table, selector);
         String identity = identity(table, snapshot);
@@ -55,7 +55,7 @@ final class PaimonReadBinder {
         var statistics = snapshot != null && selector.incrementalRange().isPresent()
                 ? TableStatistics.UNKNOWN : PaimonTableStatisticsReader.build(table, snapshot, schema.rowType());
         validateSelected(table, bound);
-        return new ConnectorReadBinding(bound, declaration, statistics,
+        return new ConnectorReadSelection(bound, declaration, statistics,
                 snapshot == null ? ReadSnapshotState.EMPTY
                         : ReadSnapshotState.SNAPSHOT,
                 snapshot == null ? OptionalLong.empty() : OptionalLong.of(snapshot.id()), identity,
@@ -75,7 +75,7 @@ final class PaimonReadBinder {
                 Long.toString(table.schema().id()), Sha256Digests.sha256Hex(table.location().toString()));
     }
 
-    static void validate(Catalog catalog, ConnectorReadBinding binding) {
+    static void validate(Catalog catalog, ConnectorReadSelection binding) {
         var handle = (PaimonTableHandle) binding.handle();
         var table = load(catalog, handle);
         var snapshot = binding.state() == ReadSnapshotState.EMPTY

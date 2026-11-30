@@ -1,6 +1,6 @@
 // Deserializes the canonical v2 TaskRequest into Native executor configuration.
 #include "command/task/TaskRequestParser.h"
-#include "engine/resource/WorkerStorageBinding.h"
+#include "engine/resource/WorkerStorageAuthority.h"
 #include "engine/split/PathUtils.h"
 #include "velox/common/config/Config.h"
 #include "command/task/PhysicalWriteAdmission.h"
@@ -1504,7 +1504,7 @@ void validateOperatorBindings(
         if (output.artifact_type() != "TABULAR_EXPORT") {
           throw std::runtime_error("Scoped storage authority is currently supported only for TABULAR_EXPORT");
         }
-        config.artifact_output_storage_binding = resource::artifactStorageBinding(
+        config.artifact_output_storage_binding = resource::resolveArtifactStorage(
             request.worker_local_storage_bindings(), output.storage_authority(),
             request.security().tenant_id(), output.staging_uri(), true);
       }
@@ -1740,7 +1740,7 @@ executor::WriteConfigInfo parseWriteOptions(
         "Lance output operation does not match canonical write_mode");
   }
 
-  executor::WriteConfigInfo::LanceOutputBinding binding;
+  executor::WriteConfigInfo::LanceWriteTarget binding;
   binding.dataset_uri = lance.dataset_uri();
   binding.operation = lance.operation();
   binding.expected_read_version = lance.expected_read_version();
@@ -2096,7 +2096,7 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request) {
         envelope.has_training_read() && envelope.training_read().has_storage_authority()) {
       const auto& read = envelope.training_read();
       for (const auto& range : read.object_ranges()) {
-        auto resolved = resource::artifactStorageBinding(request.worker_local_storage_bindings(),
+        auto resolved = resource::resolveArtifactStorage(request.worker_local_storage_bindings(),
             read.storage_authority(), request.security().tenant_id(),
             range.object().opaque_uri(), false);
         if (!config.training_read_storage_binding.empty() &&

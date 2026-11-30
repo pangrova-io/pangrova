@@ -14,7 +14,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
-import org.pangrova.common.file.CopyFileCommitBinding;
+import org.pangrova.common.file.CopyFileCommitClaim;
 
 /** Computes the canonical, fragment-order-independent identity of a distributed write commit. */
 @Experimental
@@ -66,7 +66,7 @@ public final class WriteCommitFingerprint {
                 writeDeclaration(out, intent.authorizationReceipt().declaration());
                 out.writeInt(writeOutputBinding.length);
                 out.write(writeOutputBinding);
-                CopyFileCommitBinding copyFile = intent.copyFile();
+                CopyFileCommitClaim copyFile = intent.copyFile();
                 out.writeBoolean(copyFile != null);
                 if (copyFile != null) {
                     writeString(out, copyFile.fileKey());
@@ -100,13 +100,13 @@ public final class WriteCommitFingerprint {
     public record Intent(String executionId, String tenantId, String catalogName, String tableName,
                          String writeMode, long baseSnapshotId, byte[] writeOutputBinding,
                          String principal, WriteAuthorizationReceipt authorizationReceipt,
-                         CopyFileCommitBinding copyFile, CdcSourceIdentity cdcSource) {
+                         CopyFileCommitClaim copyFile, CdcSourceIdentity cdcSource) {
 
         /** Ordinary non-CDC intent. */
         public Intent(String executionId, String tenantId, String catalogName, String tableName,
                       String writeMode, long baseSnapshotId, byte[] writeOutputBinding,
                       String principal, WriteAuthorizationReceipt authorizationReceipt,
-                      CopyFileCommitBinding copyFile) {
+                      CopyFileCommitClaim copyFile) {
             this(executionId, tenantId, catalogName, tableName, writeMode, baseSnapshotId,
                     writeOutputBinding, principal, authorizationReceipt, copyFile, null);
         }

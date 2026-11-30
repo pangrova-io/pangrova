@@ -10,7 +10,7 @@ import java.util.function.Consumer;
 
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.table.ColumnHandle;
-import org.pangrova.connector.api.metadata.table.ConnectorReadBinding;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata;
@@ -86,16 +86,16 @@ public interface ConnectorMetadata
      * Snapshot-capable connectors override this method; the default claims no
      * snapshot or cardinality evidence and does not grant native-read capability.
      */
-    default org.pangrova.connector.api.metadata.table.ConnectorReadBinding bindRead(
+    default org.pangrova.connector.api.metadata.table.ConnectorReadSelection bindRead(
             ConnectorSession session, ConnectorTableHandle table) {
-        return new org.pangrova.connector.api.metadata.table.ConnectorReadBinding(table,
+        return new org.pangrova.connector.api.metadata.table.ConnectorReadSelection(table,
                 getTableReadMetadata(session, table), TableStatistics.UNKNOWN,
                 org.pangrova.connector.api.enums.ReadSnapshotState.UNVERSIONED,
                 java.util.OptionalLong.empty(), "", java.util.Optional.empty(), java.util.Optional.empty());
     }
 
     /** Checks the current physical identity before binding the selected snapshot. */
-    default ConnectorReadBinding bindReadWithIdentityCheck(ConnectorSession session, ConnectorTableHandle liveTable,
+    default ConnectorReadSelection bindReadWithIdentityCheck(ConnectorSession session, ConnectorTableHandle liveTable,
             ConnectorTableHandle selector, Consumer<Optional<TableIdentity>> beforeSnapshotBinding) {
         beforeSnapshotBinding.accept(getTableIdentity(session, liveTable));
         return bindRead(session, selector);
@@ -107,7 +107,7 @@ public interface ConnectorMetadata
      * the connector's split-manager capability, not an inference from statistics.
      */
     default void validateReadBinding(ConnectorSession session,
-            org.pangrova.connector.api.metadata.table.ConnectorReadBinding binding) {
+            org.pangrova.connector.api.metadata.table.ConnectorReadSelection binding) {
         if (binding.state() != org.pangrova.connector.api.enums.ReadSnapshotState.UNVERSIONED) {
             throw new UnsupportedOperationException("Connector cannot validate selected read evidence");
         }

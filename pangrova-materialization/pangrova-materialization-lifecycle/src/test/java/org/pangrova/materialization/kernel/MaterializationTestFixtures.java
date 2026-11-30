@@ -10,7 +10,7 @@ import java.util.Set;
 import java.util.UUID;
 import org.pangrova.connector.api.enums.MaterializationSourceFailureReason;
 import org.pangrova.materialization.api.domain.AttemptId;
-import org.pangrova.materialization.api.domain.Binding;
+import org.pangrova.materialization.api.domain.DefinitionFingerprint;
 import org.pangrova.materialization.api.domain.ColumnDefinition;
 import org.pangrova.materialization.api.domain.Dependency;
 import org.pangrova.materialization.api.enums.DependencyKind;
@@ -109,8 +109,8 @@ public final class MaterializationTestFixtures {
                 new ColumnDefinition("name", "VARCHAR", true, 1)));
     }
 
-    public static Binding binding(String sql) {
-        return new Binding(sql, "plan-fingerprint");
+    public static DefinitionFingerprint binding(String sql) {
+        return new DefinitionFingerprint(sql, "plan-fingerprint");
     }
 
     public static PolicySnapshot policies(Set<SourceRef> sources) {

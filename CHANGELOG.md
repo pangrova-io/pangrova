@@ -29,6 +29,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Comprehensive testing: E2E with TestContainers, property-based tests with jqwik, TPC-H/DS benchmarks
 
 ### Changed
+- **BREAKING (Java source and binary compatibility)**: external plugins must recompile against the
+  matching release. Connector read snapshot selection now uses `ConnectorReadSelection`;
+  managed copy commit claims use `CopyFileCommitClaim`; table policies use
+  `TablePolicyAssignment`, `TablePolicyAssignmentType` and `TablePolicyAssignmentAuthority`;
+  shuffle channel allocation uses `ShuffleChannelAllocation`; normalized materialization definitions
+  use `DefinitionFingerprint`; stage import write intent uses `StageWriteIntent`. The table policy
+  port now uses explicit assignment operations rather than generic names. These changes retain the
+  Java package layout, persisted record fields, SQL schema, Protobuf identities and `Any` type URLs.
 - **BREAKING** Common Java utilities now use responsibility-specific packages. JDBC helpers
   use `jdbc.datasource`, `jdbc.migration` and `jdbc.operation` while retaining the Maven
   coordinates and automatic module name. Recompile external Java plugins against the

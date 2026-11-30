@@ -18,7 +18,7 @@
 #include "capabilities/capability/NativeCapabilityCatalog.h"
 #include "capabilities/capability/LogicalTypeContract.h"
 #include "command/task/TaskRequestParser.h"
-#include "engine/resource/WorkerStorageBinding.h"
+#include "engine/resource/WorkerStorageAuthority.h"
 #include "command/task/WorkerLocalCopyInput.h"
 #include "lance/LanceDatasetTestFixture.h"
 
@@ -48,14 +48,14 @@ TEST(ParseTaskConfigTest, ArtifactStorageIsBoundToExactGenerationCatalogAndTenan
   authority.set_root_uri("s3://bucket/warehouse/generation");
   authority.set_require_s3_version(true);
   const auto resolve = [&](const std::string& uri, bool root = false) {
-    return pangrova::resource::artifactStorageBinding(bindings, authority, "tenant", uri, root);
+    return pangrova::resource::resolveArtifactStorage(bindings, authority, "tenant", uri, root);
   };
   EXPECT_EQ(resolve("s3://bucket/warehouse/generation/object"), binding->SerializeAsString());
   EXPECT_EQ(resolve(authority.root_uri(), true), binding->SerializeAsString());
   EXPECT_THROW(resolve(authority.root_uri()), std::invalid_argument);
   EXPECT_THROW(resolve("s3://bucket/warehouse/generation-other/object"), std::invalid_argument);
   EXPECT_THROW(resolve("s3://bucket/warehouse/generation/../other"), std::invalid_argument);
-  EXPECT_THROW(pangrova::resource::artifactStorageBinding(bindings, authority,
+  EXPECT_THROW(pangrova::resource::resolveArtifactStorage(bindings, authority,
       "other-tenant", "s3://bucket/warehouse/generation/object", false), std::invalid_argument);
   authority.mutable_catalog()->set_catalog_revision(3);
   EXPECT_THROW(resolve("s3://bucket/warehouse/generation/object"), std::invalid_argument);

@@ -426,7 +426,7 @@ class IcebergJdbcSchemaIsolationIntegrationTest extends ContainerTestBase {
                     .withFileSizeInBytes(128).withRecordCount(1).build();
             var fragments = emptyInsert ? List.<byte[]>of() : List.of(
                     ("[" + ContentFileParser.toJson(data, table.spec()) + "]").getBytes(StandardCharsets.UTF_8));
-            var binding = IcebergWriteBindingFixtures.binding(handle);
+            var binding = IcebergCommitHandleFixtures.binding(handle);
             var receipt = IcebergWriteReceiptFixtures.receipt();
             var tenant = READER.getProperties().get("tenant_id");
             var fingerprint = WriteCommitFingerprint.compute(new WriteCommitFingerprint.Intent(

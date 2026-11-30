@@ -175,7 +175,7 @@ public final class WorkerHttpServer {
         this.taskResource = new TaskResource(
                 taskManager, exchangeTransport,
                 config.workerHost(), config.transportPort(), null,
-                new TaskResource.ResultBinding(config.resultProtocol(), resultTickets));
+                new TaskResource.ResultTicketTransport(config.resultProtocol(), resultTickets));
         ResourceConfig resourceConfig = buildResourceConfig(
                 healthCheckEndpoint, taskResource, config.internalAuthSecret(), datasetControl,
                 copyStageLeases == null ? null

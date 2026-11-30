@@ -14,14 +14,14 @@ import org.apache.calcite.schema.Statistics;
 import org.apache.calcite.schema.TranslatableTable;
 import org.apache.calcite.schema.impl.AbstractTable;
 import org.pangrova.planner.type.ConnectorColumnTypeMapper;
-import org.pangrova.connector.api.metadata.table.ConnectorReadBinding;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 
 /** A definition-local alias becomes an ordinary scan of its exact physical identity. */
 final class DerivedQueryInputTable extends AbstractTable implements TranslatableTable {
-    private final ConnectorReadBinding binding;
+    private final ConnectorReadSelection binding;
     private final ImmutableList<String> qualifiedName;
 
-    DerivedQueryInputTable(ConnectorReadBinding binding, List<String> catalogPath) {
+    DerivedQueryInputTable(ConnectorReadSelection binding, List<String> catalogPath) {
         this.binding = binding;
         var name = binding.declaration().metadata().table();
         qualifiedName = ImmutableList.<String>builder().addAll(catalogPath)

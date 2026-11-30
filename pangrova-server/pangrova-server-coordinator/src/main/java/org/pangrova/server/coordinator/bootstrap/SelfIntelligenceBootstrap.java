@@ -44,7 +44,7 @@ final class SelfIntelligenceBootstrap {
     private static final long INDEX_RECOMMENDATION_INTERVAL_MINUTES = 60;
 
     private final CoordinatorBootstrapConfig config;
-    private final ModuleIntegrationBootstrap moduleWiring;
+    private final ModuleIntegrationBootstrap moduleBootstrap;
     private final ScheduledExecutorService schedulerExecutor;
     private final org.pangrova.ai.control.embedding.EmbeddingModelRegistry
             embeddingModelRegistry;
@@ -60,24 +60,24 @@ final class SelfIntelligenceBootstrap {
 
     SelfIntelligenceBootstrap(
             CoordinatorBootstrapConfig config,
-            ModuleIntegrationBootstrap moduleWiring,
+            ModuleIntegrationBootstrap moduleBootstrap,
             ScheduledExecutorService schedulerExecutor,
             org.pangrova.ai.control.embedding.EmbeddingModelRegistry
                     embeddingModelRegistry) {
         this.config = config;
-        this.moduleWiring = moduleWiring;
+        this.moduleBootstrap = moduleBootstrap;
         this.schedulerExecutor = schedulerExecutor;
         this.embeddingModelRegistry = embeddingModelRegistry;
     }
 
-    void initialize(QueryExecutionBootstrap executionWiring) {
+    void initialize(QueryExecutionBootstrap queryExecutionBootstrap) {
         patternRecorder = new org.pangrova.planner.advisor.QueryPatternRecorder(PATTERN_CAPACITY);
         layoutAdvisor = new org.pangrova.coordinator.ai.layout.DataLayoutAdvisor(patternRecorder);
         vectorIndexHealthAssessor = new VectorIndexHealthAssessor();
         indexRecommendationEngine = new IndexRecommendationEngine();
         initIndexRebuildScheduler();
-        if (executionWiring != null && embeddingModelRegistry != null) {
-            executionWiring.registerEmbeddingModelTasks(embeddingModelRegistry);
+        if (queryExecutionBootstrap != null && embeddingModelRegistry != null) {
+            queryExecutionBootstrap.registerEmbeddingModelTasks(embeddingModelRegistry);
             LOG.info("event=embedding_model_tasks_registered");
         }
         scheduleLayoutAdvisor();
@@ -95,10 +95,10 @@ final class SelfIntelligenceBootstrap {
     }
 
     private void initIndexRebuildScheduler() {
-        org.pangrova.persistence.coordination.api.lease.DistributedLease lease = moduleWiring != null
-                ? moduleWiring.getDistributedLease() : null;
+        org.pangrova.persistence.coordination.api.lease.DistributedLease lease = moduleBootstrap != null
+                ? moduleBootstrap.getDistributedLease() : null;
         String coordId = config.coordinatorId();
-        IndexingBootstrap indexing = moduleWiring != null ? moduleWiring.getIndexingBootstrap() : null;
+        IndexingBootstrap indexing = moduleBootstrap != null ? moduleBootstrap.getIndexingBootstrap() : null;
         java.util.function.BiFunction<org.pangrova.indexing.api.descriptor.IndexDescriptor,
                 org.pangrova.coordinator.enums.IndexRebuildAction,
                 java.util.concurrent.CompletableFuture<Void>> rebuildFn = buildRebuildFunction(indexing);
@@ -134,7 +134,7 @@ final class SelfIntelligenceBootstrap {
         if (layoutAdvisor == null || patternRecorder == null || patternRecorder.size() == 0) {
             return;
         }
-        IndexingBootstrap indexing = moduleWiring != null ? moduleWiring.getIndexingBootstrap() : null;
+        IndexingBootstrap indexing = moduleBootstrap != null ? moduleBootstrap.getIndexingBootstrap() : null;
         if (indexing == null || indexing.getMetadataStore() == null) {
             return;
         }
@@ -180,7 +180,7 @@ final class SelfIntelligenceBootstrap {
     }
 
     private void runIndexHealthCheck() {
-        IndexingBootstrap indexing = moduleWiring != null ? moduleWiring.getIndexingBootstrap() : null;
+        IndexingBootstrap indexing = moduleBootstrap != null ? moduleBootstrap.getIndexingBootstrap() : null;
         if (indexing == null || indexing.getMetadataStore() == null || vectorIndexHealthAssessor == null) {
             LOG.debug("event=index_health_assessment_skip reason=missing_dependencies");
             return;
@@ -227,7 +227,7 @@ final class SelfIntelligenceBootstrap {
     }
 
     private void runIndexRecommendation() {
-        IndexingBootstrap indexing = moduleWiring != null ? moduleWiring.getIndexingBootstrap() : null;
+        IndexingBootstrap indexing = moduleBootstrap != null ? moduleBootstrap.getIndexingBootstrap() : null;
         if (indexing == null || indexing.getMetadataStore() == null || indexRecommendationEngine == null) {
             LOG.debug("event=index_recommendation_skip reason=missing_dependencies");
             return;

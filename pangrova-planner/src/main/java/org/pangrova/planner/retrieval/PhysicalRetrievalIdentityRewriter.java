@@ -1,7 +1,7 @@
 package org.pangrova.planner.retrieval;
 import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.connector.api.enums.TableDeclarationEvidence;
-import org.pangrova.connector.api.metadata.table.ConnectorReadBinding;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -63,7 +63,7 @@ public final class PhysicalRetrievalIdentityRewriter {
         if (table == null) {
             return false;
         }
-        var binding = table.unwrap(ConnectorReadBinding.class);
+        var binding = table.unwrap(ConnectorReadSelection.class);
         if (binding == null
                 || binding.state() != ReadSnapshotState.SNAPSHOT
                 || binding.sourceIdentity().isBlank()

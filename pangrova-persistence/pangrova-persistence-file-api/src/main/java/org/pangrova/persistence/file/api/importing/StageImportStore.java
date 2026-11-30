@@ -57,7 +57,7 @@ public interface StageImportStore {
     void closePredecessor(UUID id, String manifestSha256, StageImportAccess.Attempt predecessor,
             byte[] canonicalDrain, UserIdentity identity, ExecutionAnchor anchor);
     /** Freezes the exact trusted row-emission and child query identity before dispatch. */
-    State bindWrite(UUID id, String manifestSha256, WriteBinding binding, UserIdentity identity,
+    State bindWrite(UUID id, String manifestSha256, StageWriteIntent binding, UserIdentity identity,
             ExecutionAnchor anchor);
     /** Associates exact accepted physical snapshot evidence and retains its content roots. */
     State publish(UUID id, String manifestSha256, SnapshotPublication publication,
@@ -65,11 +65,11 @@ public interface StageImportStore {
     /** Establishes an unpublished terminal barrier only after actual owner drain. */
     State abort(UUID id, String manifestSha256, UserIdentity identity, ExecutionAnchor anchor);
 
-    record WriteBinding(String childExecutionId, String destinationTableId, String catalogName, String schemaName,
+    record StageWriteIntent(String childExecutionId, String destinationTableId, String catalogName, String schemaName,
                         String tableName, String fileColumn, String physicalTableId, String catalogIncarnation,
                         long catalogRevision,
                         long baseVersion, String rowManifestSha256, String sqlSha256, int expectedRows) {
-        public WriteBinding {
+        public StageWriteIntent {
             for (String value : List.of(childExecutionId, destinationTableId, catalogName, schemaName, tableName,
                     fileColumn, physicalTableId, catalogIncarnation)) {
                 if (value.isBlank()) throw new IllegalArgumentException("Incomplete Stage write binding");
@@ -95,7 +95,7 @@ public interface StageImportStore {
 
     record State(StageImportManifest manifest, List<StageImportManifest.CopyReceipt> prepared,
                  List<StageImportManifest.VerifiedCopy> verified, Set<String> joinedSources,
-                 Optional<WriteBinding> writeBinding, Optional<SnapshotPublication> published, boolean aborted) {
+                 Optional<StageWriteIntent> writeBinding, Optional<SnapshotPublication> published, boolean aborted) {
         public State {
             Objects.requireNonNull(manifest);
             prepared = List.copyOf(prepared);

@@ -5,7 +5,7 @@ import org.pangrova.persistence.table.postgresql.policy.PostgresTablePolicyRepos
 import org.pangrova.security.api.authorization.TableReadPolicySource.Target;
 import org.pangrova.security.api.mask.ColumnMask;
 import org.pangrova.security.api.rowfilter.RowPolicy;
-import org.pangrova.table.api.policy.GovernanceBinding;
+import org.pangrova.table.api.policy.TablePolicyAssignment;
 
 import javax.sql.DataSource;
 import java.sql.Array;
@@ -123,7 +123,7 @@ final class PostgresReadPolicySnapshot extends JdbcPolicyStoreBase {
         private Optional<PostgresPolicyTableIdentity.VerifiedTable> identity = Optional.empty();
         private final List<RowPolicy> rows = new ArrayList<>();
         private final List<ColumnMask> masks = new ArrayList<>();
-        private final List<GovernanceBinding> bindings = new ArrayList<>();
+        private final List<TablePolicyAssignment> bindings = new ArrayList<>();
 
         private void append(ResultSet result) throws SQLException {
             switch (result.getInt("entry_kind")) {
@@ -145,7 +145,7 @@ final class PostgresReadPolicySnapshot extends JdbcPolicyStoreBase {
     }
 
     record Snapshot(Optional<PostgresPolicyTableIdentity.VerifiedTable> identity,
-            List<RowPolicy> rows, List<ColumnMask> masks, List<GovernanceBinding> bindings) {
+            List<RowPolicy> rows, List<ColumnMask> masks, List<TablePolicyAssignment> bindings) {
         private static final Snapshot EMPTY = new Snapshot(Optional.empty(), List.of(), List.of(), List.of());
     }
 }

@@ -32,7 +32,7 @@ import org.pangrova.materialization.api.domain.ReaderId;
 import org.pangrova.materialization.api.domain.ReaderPin;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.materialization.api.domain.AttemptId;
-import org.pangrova.materialization.api.domain.Binding;
+import org.pangrova.materialization.api.domain.DefinitionFingerprint;
 import org.pangrova.materialization.api.domain.ColumnDefinition;
 import org.pangrova.materialization.api.domain.CommandId;
 import org.pangrova.materialization.api.domain.DefinitionRevision;
@@ -323,7 +323,7 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
             Instant redefinedAt) {
         var object = head.id();
         var sql = definition.sql() + " WHERE total IS NOT NULL";
-        var replacement = new DefinitionRevision(object, 2, sql, new Binding(sql, "d".repeat(64)),
+        var replacement = new DefinitionRevision(object, 2, sql, new DefinitionFingerprint(sql, "d".repeat(64)),
                 definition.outputSchema(), definition.sources(), Set.of(), definition.policySnapshot(),
                 definition.securityMode(), definition.definer(), definition.sessionProperties(), redefinedAt);
         var redefined = head.withDefinitionRevision(2, head.revision(), redefinedAt);
@@ -504,7 +504,7 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
                 event(MaterializationEventType.OBJECT_CREATED, upstream, requester, definer, now));
         DefinitionRevision downstreamDefinition = new DefinitionRevision(downstream, 1,
                 "SELECT * FROM " + upstream.name(),
-                new Binding("SELECT * FROM " + upstream.name(), "e".repeat(64)),
+                new DefinitionFingerprint("SELECT * FROM " + upstream.name(), "e".repeat(64)),
                 new OutputSchema(List.of(
                         new ColumnDefinition("order_id", "BIGINT", false, 0))),
                 Set.of(source),
@@ -666,7 +666,7 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
                 event(MaterializationEventType.OBJECT_CREATED, upstream, requester, definer, now));
         DefinitionRevision downstreamDefinition = new DefinitionRevision(downstream, 1,
                 "SELECT * FROM " + upstream.name(),
-                new Binding("SELECT * FROM " + upstream.name(), "d".repeat(64)),
+                new DefinitionFingerprint("SELECT * FROM " + upstream.name(), "d".repeat(64)),
                 new OutputSchema(List.of(
                         new ColumnDefinition("order_id", "BIGINT", false, 0))),
                 Set.of(source),
@@ -755,7 +755,7 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
         return new DefinitionRevision(object, 1,
                 "SELECT order_id, total FROM " + source.catalog() + "." + source.schema() + "."
                         + source.table(),
-                new Binding(
+                new DefinitionFingerprint(
                         "SELECT order_id, total FROM " + source.catalog() + "." + source.schema()
                                 + "." + source.table(),
                         "a".repeat(64)),

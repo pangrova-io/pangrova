@@ -30,7 +30,7 @@ public final class DecimalAggregateExchange {
     private DecimalAggregateExchange() {}
 
     /** Selects bindings when the exchange can reduce Native input traffic. */
-    public static List<AggregateExchangeBinding> select(LogicalAggregate aggregate,
+    public static List<DistributedAggregateSignature> select(LogicalAggregate aggregate,
             Supplier<List<FunctionCatalogView>> catalogueSource, int producers, int maxDrivers) {
         var calls = aggregate.getAggCallList();
         if (producers <= 1 || maxDrivers <= 0 || aggregate.getGroupCount() != 0
@@ -64,7 +64,7 @@ public final class DecimalAggregateExchange {
             return List.of();
         }
         var converter = new TypeProtoConverter(new ExtensionCollector());
-        var bindings = new ArrayList<AggregateExchangeBinding>(calls.size());
+        var bindings = new ArrayList<DistributedAggregateSignature>(calls.size());
         for (var call : calls) {
             var inputType = inputFields.get(call.getArgList().get(0)).getType();
             var raw = NamedStruct.newBuilder().addNames("argument_0")
@@ -75,7 +75,7 @@ public final class DecimalAggregateExchange {
             var declaration = FunctionBindingDeclarations.sqlBinding(kind, "", call.getAggregation().getKind().name())
                     .orElseThrow();
             var urn = FunctionBindingDeclarations.canonicalUrn(kind, declaration.namespace(), declaration.name());
-            var binding = AggregateExchangeBinding.select(catalogues, urn, declaration.name(), raw);
+            var binding = DistributedAggregateSignature.select(catalogues, urn, declaration.name(), raw);
             if (binding.isEmpty()) {
                 return List.of();
             }

@@ -468,7 +468,7 @@ cancellation, and resource release.
   involved; mark a component decoupled only after mutually reachable paths
   disappear from the component graph. Lance and task commands both validate the
   repository path, Catalog, and tenant through
-  `engine/resource/WorkerStorageBinding`. The Native include gate blocks the
+  `engine/resource/WorkerStorageAuthority`. The Native include gate blocks the
   removed direct `lance → command`, `lance → jni`, `engine → command`, and
   `udf → command` edges. The Lance schema-fingerprint command borrows the memory
   governor provided by the command entry. JNI binds the execution error-reporting

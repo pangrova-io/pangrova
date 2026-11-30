@@ -187,7 +187,7 @@ public final class SplitFetcher {
                 fileGranularity = FileGranularity.WHOLE_OBJECT;
             }
         }
-        var nativeBinding = NativeReadSplitBinding.prepare(catalog, session);
+        var nativeBinding = NativeSplitAuthorizer.prepare(catalog, session);
         ConnectorSplitSource source = catalog.getSplitManager().getBoundSplits(
                 ConnectorTransactionHandle.empty(), session, metadata, binding,
                 DynamicFilter.ALL, desc.constraint(),

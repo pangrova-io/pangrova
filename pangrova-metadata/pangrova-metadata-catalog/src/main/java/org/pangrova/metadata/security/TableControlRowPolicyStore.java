@@ -39,7 +39,7 @@ public final class TableControlRowPolicyStore implements RowPolicyStore {
 
     @Override
     public void savePolicy(RowPolicy policy) {
-        var current = tables.requireBindable(
+        var current = tables.requireAssignableTable(
                 policy.catalogName(), policy.schemaName(), policy.tableName());
         if (policy.tableId() != null && !policy.tableId().equals(current.tableId())) {
             throw new AccessDeniedException("Row policy belongs to a replaced table identity");

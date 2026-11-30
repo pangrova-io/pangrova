@@ -58,7 +58,7 @@ public final class StageImportWriteAdmission {
                 || !session.userIdentity().groups().isEmpty() || job.manifest().isEmpty()) throw denied();
     }
 
-    private static void requirePlan(StageImportWritePermit permit, StageImportStore.WriteBinding binding,
+    private static void requirePlan(StageImportWritePermit permit, StageImportStore.StageWriteIntent binding,
             org.pangrova.file.api.importing.StageImportManifest manifest, StageImportRows.Plan plan,
             QuerySession session, String originalSql, InsertStatement statement) {
         if (!permit.equals(permit(binding, manifest.importId(), manifest.sha256(), permit.parentAnchor()))
@@ -69,7 +69,7 @@ public final class StageImportWriteAdmission {
                 || statement.values().size() != binding.expectedRows()) throw denied();
     }
 
-    static StageImportWritePermit permit(StageImportStore.WriteBinding binding, java.util.UUID importId,
+    static StageImportWritePermit permit(StageImportStore.StageWriteIntent binding, java.util.UUID importId,
                                          String manifestSha256,
                                          org.pangrova.execution.api.ownership.ExecutionAnchor parent) {
         return new StageImportWritePermit(importId, binding.childExecutionId(), manifestSha256,

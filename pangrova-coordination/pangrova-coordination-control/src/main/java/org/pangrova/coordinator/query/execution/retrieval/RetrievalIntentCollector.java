@@ -22,7 +22,7 @@ import org.pangrova.coordinator.worker.WorkerManager;
 import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
 import org.pangrova.planner.rerank.RerankerPlanNode;
 import org.pangrova.protocol.capability.BuiltInCapabilityCatalog;
-import org.pangrova.protocol.retrieval.RetrievalMergeBinding;
+import org.pangrova.protocol.retrieval.RetrievalMergeSpec;
 import org.pangrova.protocol.v2.CapabilityRef;
 import org.pangrova.protocol.v2.LogicalType;
 import org.pangrova.protocol.v2.NamedValue;
@@ -281,7 +281,7 @@ public final class RetrievalIntentCollector {
             RerankerPlanNode plan,
             RerankerPlanNode.RetrievalSource source) {
         int sourceCount = plan.sources().size();
-        int perSourceLimit = RetrievalMergeBinding.MAX_CANDIDATE_ROWS / sourceCount;
+        int perSourceLimit = RetrievalMergeSpec.MAX_CANDIDATE_ROWS / sourceCount;
         int mergeLimit = preRerankLimit(plan);
         if (mergeLimit > perSourceLimit) {
             throw new PangrovaException(

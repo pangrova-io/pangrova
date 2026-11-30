@@ -14,7 +14,7 @@ import java.util.Optional;
 import java.util.UUID;
 import org.pangrova.materialization.api.domain.AttemptId;
 import org.pangrova.materialization.api.enums.AttemptState;
-import org.pangrova.materialization.api.domain.Binding;
+import org.pangrova.materialization.api.domain.DefinitionFingerprint;
 import org.pangrova.materialization.api.domain.DefinitionRevision;
 import org.pangrova.materialization.api.domain.Dependency;
 import org.pangrova.materialization.api.enums.DependencyKind;
@@ -156,7 +156,7 @@ final class JdbcMaterializationRows {
             }
         }
         return new DefinitionRevision(object, revision, result.getString("definition_sql"),
-                new Binding(result.getString("canonical_sql"),
+                new DefinitionFingerprint(result.getString("canonical_sql"),
                         result.getString("plan_fingerprint").trim()),
                 outputSchema, sources, java.util.Set.copyOf(dependencies), policy,
                 SecurityMode.valueOf(result.getString("security_mode")),

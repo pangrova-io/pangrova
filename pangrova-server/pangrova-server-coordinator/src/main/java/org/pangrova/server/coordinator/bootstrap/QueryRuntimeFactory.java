@@ -92,18 +92,18 @@ final class QueryRuntimeFactory {
         QueryManager queryManager;
         try {
             var admission = org.pangrova.coordinator.query.QueryManagerCollaborators.admission(
-                    dependencies.moduleWiring().getResilienceRegistry(),
+                    dependencies.moduleBootstrap().getResilienceRegistry(),
                     new org.pangrova.planner.throttle.QueryThrottlingService(
                             1000, 100.0, DEFAULT_THROTTLE_BURST));
             var audit = org.pangrova.coordinator.query.QueryManagerCollaborators.audit(
                     auditEmitter, dependencies.queryAuditService(),
-                    dependencies.moduleWiring().getLineageEmitter(),
+                    dependencies.moduleBootstrap().getLineageEmitter(),
                     queryDispatcher, null, stateJournal.commitsLineageFacts());
             QueryManagerContext context = new QueryManagerContext(
                     queryDispatcher, dependencies.tracingProvider(), dependencies.metricsProvider(),
                     org.pangrova.coordinator.query.QueryManagerCollaborators.tenant(
-                            dependencies.moduleWiring().getTenantResolver(),
-                            dependencies.moduleWiring().getQuotaChecker()),
+                            dependencies.moduleBootstrap().getTenantResolver(),
+                            dependencies.moduleBootstrap().getQuotaChecker()),
                     admission, audit,
                     org.pangrova.coordinator.query.QueryManagerCollaborators.journal(
                             stateJournal, audit),
@@ -130,7 +130,7 @@ final class QueryRuntimeFactory {
             CoordinatorBootstrapConfig config,
             TracingProvider tracingProvider,
             MetricsProvider metricsProvider,
-            ModuleIntegrationBootstrap moduleWiring,
+            ModuleIntegrationBootstrap moduleBootstrap,
             DataSource metadataDataSource,
             QueryAuditService queryAuditService) {
     }

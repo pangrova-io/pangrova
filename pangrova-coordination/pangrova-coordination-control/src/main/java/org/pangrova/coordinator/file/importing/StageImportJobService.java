@@ -75,10 +75,10 @@ public final class StageImportJobService implements AutoCloseable {
     /** The normal query/commit authority owns actual child execution, acceptance and retirement. */
     public interface ChildWriter {
         Optional<StageImportStore.SnapshotPublication> advance(StageImportStore.State state,
-                StageImportStore.WriteBinding binding, StageImportRows.Plan plan,
+                StageImportStore.StageWriteIntent binding, StageImportRows.Plan plan,
                 UserIdentity actor, ExecutionAnchor parent, boolean allowSubmission);
-        void requestCancellation(StageImportStore.WriteBinding binding);
-        boolean terminalFailure(StageImportStore.WriteBinding binding);
+        void requestCancellation(StageImportStore.StageWriteIntent binding);
+        boolean terminalFailure(StageImportStore.StageWriteIntent binding);
     }
 
     /** Reuses actual HA ownership; no extra poller lease or fabricated fencing token. */
@@ -337,10 +337,10 @@ public final class StageImportJobService implements AutoCloseable {
         ownership.release(owner);
     }
 
-    private static StageImportStore.WriteBinding binding(StageImportJobStore.Submission submission,
+    private static StageImportStore.StageWriteIntent binding(StageImportJobStore.Submission submission,
                                                          StageImportRows.Plan plan, long baseVersion) {
         var target = submission.destination();
-        return new StageImportStore.WriteBinding(plan.childExecutionId(), target.tableId(),
+        return new StageImportStore.StageWriteIntent(plan.childExecutionId(), target.tableId(),
                 target.target().catalog(), target.target().schema(), target.target().table(),
                 target.target().fileColumn(),
                 target.physicalTableId(),

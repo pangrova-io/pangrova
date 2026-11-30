@@ -37,7 +37,7 @@ final class CoordinatorShutdownSequence {
             MaintenanceLeadershipBootstrap maintenanceLeadership,
             org.pangrova.coordinator.ai.branch.BranchTtlCleanupTask branchTtlCleanupTask,
             JournaledCdcRuntime cdcRuntime,
-            HttpBootstrap http, ModuleIntegrationBootstrap moduleWiring,
+            HttpBootstrap http, ModuleIntegrationBootstrap moduleBootstrap,
             NativeDatasetControlBootstrap nativeDatasetControl, MetadataBootstrap metadataBootstrap,
             PluginConnectorHandleFactory connectorHandleFactory,
             org.pangrova.coordinator.coordination.CoordinatorExecutionAuthority executionAuthority,
@@ -89,7 +89,7 @@ final class CoordinatorShutdownSequence {
             ShutdownOwners owners, Throwable primary) {
         // All query writers/readers and HTTP entries have actually exited before any shared backend retires.
         lifecycle.step("ha", present(owners.ha(), HighAvailabilityBootstrap::shutdown));
-        lifecycle.step("modules", present(owners.moduleWiring(), CoordinatorShutdownSequence::closeModules));
+        lifecycle.step("modules", present(owners.moduleBootstrap(), CoordinatorShutdownSequence::closeModules));
         lifecycle.step("dataset-control", present(owners.nativeDatasetControl(), NativeDatasetControlBootstrap::close));
         lifecycle.step("metadata", present(owners.metadataBootstrap(), MetadataBootstrap::shutdown));
         lifecycle.step("connectors", present(owners.connectorHandleFactory(), PluginConnectorHandleFactory::shutdown));

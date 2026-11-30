@@ -32,13 +32,13 @@ class RetrievalFanOutPlanBinderTest {
     @Test
     void createsIndependentVectorAndBm25BranchesBelowOneExchange() throws Exception {
         NamedStruct schema = candidateSchema();
-        RetrievalTopKBinding vector = RetrievalTopKBinding.exact(
+        RetrievalTopKSpec vector = RetrievalTopKSpec.exact(
                 1, 40, ScoreDirection.SCORE_DIRECTION_LOWER_IS_BETTER,
                 List.of(0), schema.toByteArray());
-        RetrievalTopKBinding text = RetrievalTopKBinding.artifact(
+        RetrievalTopKSpec text = RetrievalTopKSpec.artifact(
                 1, 10, 80, ScoreDirection.SCORE_DIRECTION_HIGHER_IS_BETTER,
                 List.of(0), schema.toByteArray(),
-                new RetrievalTopKBinding.PublishedGenerationInput(
+                new RetrievalTopKSpec.PublishedGenerationInput(
                         "catalog.schema.docs",
                         BuiltInCapabilityCatalog.bm25RetrievalPlanRef(),
                         bm25Options(), ArtifactBinding.getDefaultInstance(),
@@ -46,9 +46,9 @@ class RetrievalFanOutPlanBinderTest {
 
         BoundExecutionPlan bound = RetrievalFanOutPlanBinder.bindExecution(
                 producerPlan(schema),
-                new RetrievalFanOutBinding(List.of(
-                        new RetrievalFanOutBinding.Source("vector", vector),
-                        new RetrievalFanOutBinding.Source("text", text))),
+                new RetrievalFanOutSpec(List.of(
+                        new RetrievalFanOutSpec.Source("vector", vector),
+                        new RetrievalFanOutSpec.Source("text", text))),
                 "query-1-stage-0");
 
         Rel exchange = Plan.parseFrom(bound.planBytes()).getRelations(0)
@@ -92,12 +92,12 @@ class RetrievalFanOutPlanBinderTest {
     void rejectsUnspecifiedScoreNullabilityBeforeRewritingBranches() {
         var schema = candidateSchema().toBuilder().setStruct(candidateSchema().getStruct()
                 .toBuilder().setTypes(1, Type.newBuilder().setFp64(Type.FP64.newBuilder()))).build();
-        var first = RetrievalTopKBinding.exact(1, 40, ScoreDirection.SCORE_DIRECTION_LOWER_IS_BETTER,
+        var first = RetrievalTopKSpec.exact(1, 40, ScoreDirection.SCORE_DIRECTION_LOWER_IS_BETTER,
                 List.of(0), schema.toByteArray());
-        var second = RetrievalTopKBinding.exact(1, 80, ScoreDirection.SCORE_DIRECTION_LOWER_IS_BETTER,
+        var second = RetrievalTopKSpec.exact(1, 80, ScoreDirection.SCORE_DIRECTION_LOWER_IS_BETTER,
                 List.of(0), schema.toByteArray());
-        var fanOut = new RetrievalFanOutBinding(List.of(new RetrievalFanOutBinding.Source("first", first),
-                new RetrievalFanOutBinding.Source("second", second)));
+        var fanOut = new RetrievalFanOutSpec(List.of(new RetrievalFanOutSpec.Source("first", first),
+                new RetrievalFanOutSpec.Source("second", second)));
         assertThatThrownBy(() -> RetrievalFanOutPlanBinder.bindExecution(producerPlan(schema), fanOut, "query"))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("explicit compatible nullability");
     }

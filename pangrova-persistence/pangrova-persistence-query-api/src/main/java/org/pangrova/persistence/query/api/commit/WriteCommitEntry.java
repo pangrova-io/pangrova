@@ -10,7 +10,7 @@ import org.pangrova.common.api.annotation.Stable;
 
 import java.util.List;
 import java.util.Objects;
-import org.pangrova.common.file.CopyFileCommitBinding;
+import org.pangrova.common.file.CopyFileCommitClaim;
 
 import static org.pangrova.common.validation.Preconditions.requireText;
 
@@ -69,7 +69,7 @@ public record WriteCommitEntry(
         String ownerIncarnation,
         long executionFencingToken,
         NativeWriteFinalization publication,
-        CopyFileCommitBinding copyFile,
+        CopyFileCommitClaim copyFile,
         CdcSourceIdentity cdcSource) {
 
     public WriteCommitEntry {

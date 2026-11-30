@@ -10,7 +10,7 @@ import org.apache.calcite.rex.RexBuilder;
 import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.connector.api.enums.TableDeclarationEvidence;
-import org.pangrova.connector.api.metadata.table.ConnectorReadBinding;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata;
@@ -86,10 +86,10 @@ class StageSplitFetcherTest {
         assertThatThrownBy(result.sources()::requireCurrent).hasMessageContaining("split source binding changed");
     }
 
-    private static ConnectorReadBinding snapshotBinding(long snapshot) {
+    private static ConnectorReadSelection snapshotBinding(long snapshot) {
         var declaration = new ConnectorTableMetadata(new SchemaTableName("public", "items"),
                 List.of("id"), List.of(new ConnectorTableMetadata.Column("id", PangrovaType.BIGINT)), Map.of());
-        return new ConnectorReadBinding(new ConnectorTableHandle() {},
+        return new ConnectorReadSelection(new ConnectorTableHandle() {},
                 new ConnectorTableReadMetadata(declaration, TableDeclarationEvidence.EXACT),
                 TableStatistics.UNKNOWN, ReadSnapshotState.SNAPSHOT, OptionalLong.of(snapshot), "selected-items",
                 Optional.empty(), Optional.empty());

@@ -49,7 +49,7 @@ class StageImportAbortAuthorityPostgresTest {
                 + receipt.object().tenantScope() + "/" + "a".repeat(64) + "/" + receipt.object().checksum());
         var plan = StageImportRows.plan(manifest, List.of(verified), Set.of(source.sha256()),
                 new StageImportRows.Target("catalog", "schema", "table", "file"));
-        var binding = new StageImportStore.WriteBinding(plan.childExecutionId(), "table", "catalog", "schema",
+        var binding = new StageImportStore.StageWriteIntent(plan.childExecutionId(), "table", "catalog", "schema",
                 "table", "file", "physical", "catalog-incarnation", 1, 7, plan.rowManifestSha256(),
                 plan.sqlSha256(), plan.expectedRows());
         var state = new StageImportStore.State(manifest, List.of(receipt), List.of(verified), Set.of(source.sha256()),

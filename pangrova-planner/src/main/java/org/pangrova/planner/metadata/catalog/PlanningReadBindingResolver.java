@@ -6,7 +6,7 @@ import org.pangrova.metadata.api.exception.MetadataResolutionException;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorReadDiscovery;
-import org.pangrova.connector.api.metadata.table.ConnectorReadBinding;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSchemaIdentity;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
@@ -53,11 +53,11 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
     }
 
     /** Resolves once; the winning owner performs actual connector I/O without a cache lock. */
-    public Optional<ConnectorReadBinding> resolve(String catalog, String schema, String table) {
+    public Optional<ConnectorReadSelection> resolve(String catalog, String schema, String table) {
         return resolve(new QualifiedTableName(catalog, schema, table), null);
     }
 
-    Optional<ConnectorReadBinding> resolve(QualifiedTableName table, ConnectorReadDiscovery discovery) {
+    Optional<ConnectorReadSelection> resolve(QualifiedTableName table, ConnectorReadDiscovery discovery) {
         var admitted = resolveAdmitted(table, discovery);
         requireCurrentOwnership(table, admitted.owner());
         return admitted.binding();
@@ -123,7 +123,7 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
     }
 
     /** Supplies the immutable declaration and cardinality for this compilation. */
-    ConnectorReadBinding selectedRead(QualifiedTableName table, ConnectorReadDiscovery discovery) {
+    ConnectorReadSelection selectedRead(QualifiedTableName table, ConnectorReadDiscovery discovery) {
         return resolveAdmitted(table, discovery).binding()
                 .orElseThrow(() -> new IllegalStateException("Selected table disappeared"));
     }
@@ -194,12 +194,12 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
                 && estimate.matchesVersion(owner.versionToken())) {
             return estimate.statistics();
         }
-        return admitted.binding().map(ConnectorReadBinding::statistics).orElse(TableStatistics.UNKNOWN);
+        return admitted.binding().map(ConnectorReadSelection::statistics).orElse(TableStatistics.UNKNOWN);
     }
 
     private static TableControlRecord statisticsOwner(AdmittedRead admitted) {
         var owner = admitted.owner().orElse(null);
-        var version = admitted.binding().flatMap(ConnectorReadBinding::statisticsVersion).orElse(null);
+        var version = admitted.binding().flatMap(ConnectorReadSelection::statisticsVersion).orElse(null);
         return owner != null && owner.state() == TableControlState.ACTIVE && version != null
                 && version.format().equals(owner.format())
                 && version.token().equals(owner.versionToken()) ? owner : null;
@@ -265,7 +265,7 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
         }
         if (snapshot.isPresent()) handle = handle.withTimeTravelSnapshot(Long.toString(snapshot.getAsLong()));
         if (range.isPresent()) handle = handle.withIncrementalRange(range.orElseThrow());
-        ConnectorReadBinding binding;
+        ConnectorReadSelection binding;
         if (controlled.isPresent()) {
             var record = controlled.orElseThrow();
             binding = discovered.binder().bind(session, handle,
@@ -308,9 +308,9 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
         }
     }
 
-    private record AdmittedRead(Optional<ConnectorReadBinding> binding, Optional<TableControlRecord> owner,
+    private record AdmittedRead(Optional<ConnectorReadSelection> binding, Optional<TableControlRecord> owner,
             AtomicReference<CompletableFuture<TableStatistics>> statistics) {
-        private AdmittedRead(Optional<ConnectorReadBinding> binding, Optional<TableControlRecord> owner) {
+        private AdmittedRead(Optional<ConnectorReadSelection> binding, Optional<TableControlRecord> owner) {
             this(binding, owner, new AtomicReference<>());
         }
     }

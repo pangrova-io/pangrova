@@ -17,7 +17,7 @@ import org.pangrova.connector.api.enums.FieldIdStability;
 import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.connector.api.enums.TableDeclarationEvidence;
 import org.pangrova.connector.api.metadata.Constraint;
-import org.pangrova.connector.api.metadata.table.ConnectorReadBinding;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSchemaIdentity;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
@@ -152,7 +152,7 @@ class DispatchContextEnricherTest {
                 new TableIdentity("TEST", "table-uuid", "file:///docs", "schema-1"),
                 "test-field-namespace", List.of(column), FieldIdStability.SELECTED_SOURCE);
         var declaration = new ConnectorTableReadMetadata(metadata, TableDeclarationEvidence.EXACT);
-        var binding = new ConnectorReadBinding(
+        var binding = new ConnectorReadSelection(
                 new ConnectorTableHandle() {}, declaration, TableStatistics.UNKNOWN,
                 ReadSnapshotState.SNAPSHOT, OptionalLong.of(11), "source-1",
                 Optional.of(identity), Optional.empty());

@@ -34,7 +34,7 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
 
     private final WorkerCatalogRegistry catalogs;
     private final ConnectorPluginInventory plugins;
-    private final ConcurrentHashMap<String, TaskBinding> taskBindings = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, TaskCatalogResources> taskBindings = new ConcurrentHashMap<>();
 
     /** Creates a runtime from trusted deployment and plugin inventories. */
     private WorkerCatalogRuntime(
@@ -106,10 +106,10 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
             CatalogResources resources =
                     taskResources(runtime, session, outputHandle, serialized, nativeSink);
             catalogs.publish(() -> {
-                TaskBinding previous =
+                TaskCatalogResources previous =
                         taskBindings.putIfAbsent(
                                 taskId,
-                                new TaskBinding(entry, resources));
+                                new TaskCatalogResources(entry, resources));
                 if (previous != null) {
                     throw new IllegalStateException(
                             "Task connector binding already exists: " + taskId);
@@ -163,7 +163,7 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
 
     @Override
     public CatalogResources resolve(String taskId) {
-        TaskBinding binding = taskBindings.get(taskId);
+        TaskCatalogResources binding = taskBindings.get(taskId);
         if (binding == null) {
             throw new IllegalStateException("Task connector binding not found: " + taskId);
         }
@@ -176,7 +176,7 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
 
     @Override
     public void releaseTask(String taskId) {
-        TaskBinding binding = taskBindings.remove(taskId);
+        TaskCatalogResources binding = taskBindings.remove(taskId);
         if (binding != null) {
             catalogs.releaseCatalog(binding.entry());
         }
@@ -324,5 +324,5 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         }
     }
 
-    private record TaskBinding(CatalogEntry entry, CatalogResources resources) {}
+    private record TaskCatalogResources(CatalogEntry entry, CatalogResources resources) {}
 }

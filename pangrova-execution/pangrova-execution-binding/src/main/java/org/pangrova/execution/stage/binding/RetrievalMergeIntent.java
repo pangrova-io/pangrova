@@ -18,7 +18,7 @@ public record RetrievalMergeIntent(
     public RetrievalMergeIntent {
         if (strategy == null || outputLimit <= 0 || sources == null
                 || sources.size() < 2
-                || sources.size() > org.pangrova.protocol.retrieval.RetrievalMergeBinding.MAX_FAN_IN
+                || sources.size() > org.pangrova.protocol.retrieval.RetrievalMergeSpec.MAX_FAN_IN
                 || sources.stream().map(Source::sourceId).distinct().count()
                         != sources.size()
                 || (strategy == RetrievalMergeStrategy.RRF && rrfK <= 0)) {
@@ -42,7 +42,7 @@ public record RetrievalMergeIntent(
                     || !Double.isFinite(weight) || weight <= 0.0
                     || candidateLimit <= 0
                     || candidateLimit
-                            > org.pangrova.protocol.retrieval.RetrievalMergeBinding
+                            > org.pangrova.protocol.retrieval.RetrievalMergeSpec
                                     .MAX_CANDIDATE_ROWS) {
                 throw new IllegalArgumentException(
                         "retrieval merge source intent is invalid");

@@ -202,7 +202,7 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     private Table requireDistributedWriteTarget(String tenantId, IcebergOutputTableHandle handle,
             List<byte[]> fragments, DistributedWriteCommitContext context) {
         if (context != null) {
-            IcebergWriteBinding.requireMatches(handle, context);
+            IcebergCommitHandleVerifier.requireMatches(handle, context);
             if (!tenantId.equals(context.tenantId())) {
                 throw new IllegalArgumentException(
                         "Distributed write tenant does not match durable commit context");

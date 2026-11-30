@@ -24,7 +24,7 @@ import org.apache.paimon.types.DataTypes;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.protocol.v2.DataSplit;
-import org.pangrova.connector.api.metadata.table.ConnectorReadBinding;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.testing.testkit.ContainerTestBase;
 
 import java.nio.file.Path;
@@ -52,7 +52,7 @@ class PlanningReadBindingResolverIntegrationTest extends ContainerTestBase {
                     .buildRootSchema(fixture.session, owner);
             var table = schema.plus().getSubSchema("bound").getSubSchema("db").getTable("rows");
             assertThat(table).isInstanceOf(MetadataResolvedTable.class);
-            var binding = ((MetadataResolvedTable) table).unwrap(ConnectorReadBinding.class);
+            var binding = ((MetadataResolvedTable) table).unwrap(ConnectorReadSelection.class);
             assertThat(table.getStatistic().getRowCount()).isEqualTo(3.0);
             assertThat(owner.statistics(new QualifiedTableName("bound", "db", "rows"))).isSameAs(binding.statistics());
             var plan = new org.pangrova.planner.analysis.PangrovaPlanner(schema, List.of("bound", "db"))
@@ -127,7 +127,7 @@ class PlanningReadBindingResolverIntegrationTest extends ContainerTestBase {
                     .getTable("cached_owner");
             var types = new JavaTypeFactoryImpl();
             var selectedType = calciteTable.getRowType(types);
-            long selectedUnits = calciteTable.unwrap(ConnectorReadBinding.class).statistics().sourceWorkUnits();
+            long selectedUnits = calciteTable.unwrap(ConnectorReadSelection.class).statistics().sourceWorkUnits();
             assertThat(calciteTable.getStatistic().getRowCount()).isEqualTo(1.0);
             registry.tableControl().registrations().unlink("bound", "db", "cached_owner");
             var replacement = registry.tableControl().registrations().adopt("bound", "db", "cached_owner", "reader", identity, version);
@@ -138,7 +138,7 @@ class PlanningReadBindingResolverIntegrationTest extends ContainerTestBase {
             assertThat(calciteTable.getStatistic().getRowCount()).isEqualTo(1.0);
             assertThat(calciteTable.getRowType(types)).isEqualTo(selectedType);
             assertThat(calciteTable.selectedSourceWorkUnits()).isEqualTo(selectedUnits);
-            assertThatThrownBy(() -> calciteTable.unwrap(ConnectorReadBinding.class))
+            assertThatThrownBy(() -> calciteTable.unwrap(ConnectorReadSelection.class))
                     .hasMessageContaining("ownership or namespace changed");
             assertThat(registry.tableControl().findById(replacement.tableId()).orElseThrow().state())
                     .isEqualTo(org.pangrova.table.api.enums.TableControlState.ACTIVE);

@@ -5,7 +5,7 @@ import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.connector.api.query.ConnectorQueryOperation;
 import org.pangrova.connector.paimon.handle.PaimonTableHandle;
-import org.pangrova.connector.api.metadata.table.ConnectorReadBinding;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.reader.RecordReader;
@@ -84,11 +84,11 @@ public final class PaimonSplitRegistry implements AutoCloseable {
         requireActive(requireScope(authority));
     }
 
-    ConnectorReadBinding bindRead(ConnectorQueryAuthority authority, PaimonTableHandle selector,
-            Supplier<ConnectorReadBinding> resolve) {
+    ConnectorReadSelection bindRead(ConnectorQueryAuthority authority, PaimonTableHandle selector,
+            Supplier<ConnectorReadSelection> resolve) {
         try (var permit = authority.enterOperation()) {
-            var proposed = new ReadBinding(selector);
-            ReadBinding retained;
+            var proposed = new PendingReadSelection(selector);
+            PendingReadSelection retained;
             synchronized (this) {
                 requireOpen();
                 QueryScope scope = requireScope(authority);
@@ -109,13 +109,13 @@ public final class PaimonSplitRegistry implements AutoCloseable {
             requireSameSelector(retained.selector, selector, binding);
             var selected = (PaimonTableHandle) binding.handle();
             if (selected.pushedLimit() == selector.pushedLimit()) return binding;
-            return new ConnectorReadBinding(selected.withLimit(selector.pushedLimit()), binding.declaration(),
+            return new ConnectorReadSelection(selected.withLimit(selector.pushedLimit()), binding.declaration(),
                     binding.statistics(), binding.state(), binding.snapshotId(), binding.sourceIdentity(),
                     binding.schemaIdentity(), binding.statisticsVersion());
         }
     }
 
-    private static ConnectorReadBinding awaitBinding(CompletableFuture<ConnectorReadBinding> completed) {
+    private static ConnectorReadSelection awaitBinding(CompletableFuture<ConnectorReadSelection> completed) {
         try {
             return completed.join();
         } catch (CompletionException failure) {
@@ -126,7 +126,7 @@ public final class PaimonSplitRegistry implements AutoCloseable {
     }
 
     private static void requireSameSelector(PaimonTableHandle first, PaimonTableHandle requested,
-            ConnectorReadBinding binding) {
+            ConnectorReadSelection binding) {
         boolean sameSnapshot = first.snapshotId().equals(requested.snapshotId());
         boolean sameBoundSource = binding.sourceIdentity().equals(
                 requested.properties().get(PaimonTableHandle.SOURCE_IDENTITY_PROPERTY))
@@ -304,7 +304,7 @@ public final class PaimonSplitRegistry implements AutoCloseable {
         private final ConnectorQueryAuthority authority;
         private final Set<Long> ids = new HashSet<>();
         private final Map<Long, ReadLease> readers = new HashMap<>();
-        private final Map<SchemaTableName, ReadBinding> bindings = new HashMap<>();
+        private final Map<SchemaTableName, PendingReadSelection> bindings = new HashMap<>();
         private boolean closing;
 
         private QueryScope(ConnectorQueryAuthority authority) {
@@ -313,11 +313,11 @@ public final class PaimonSplitRegistry implements AutoCloseable {
         }
     }
 
-    private static final class ReadBinding {
+    private static final class PendingReadSelection {
         private final PaimonTableHandle selector;
-        private final CompletableFuture<ConnectorReadBinding> completed = new CompletableFuture<>();
+        private final CompletableFuture<ConnectorReadSelection> completed = new CompletableFuture<>();
 
-        private ReadBinding(PaimonTableHandle selector) {
+        private PendingReadSelection(PaimonTableHandle selector) {
             this.selector = selector;
         }
     }

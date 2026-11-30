@@ -39,7 +39,7 @@ public record RetrievalGenerationIntent(
         }
         if (candidateLimit <= 0
                 || candidateLimit
-                        > org.pangrova.protocol.retrieval.RetrievalMergeBinding
+                        > org.pangrova.protocol.retrieval.RetrievalMergeSpec
                                 .MAX_CANDIDATE_ROWS) {
             throw new IllegalArgumentException("candidateLimit is outside the bounded range");
         }

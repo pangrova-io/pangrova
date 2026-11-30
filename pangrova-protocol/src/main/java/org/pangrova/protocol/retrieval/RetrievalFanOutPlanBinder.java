@@ -20,7 +20,7 @@ import io.substrait.proto.SetRel;
 import io.substrait.proto.SimpleExtensionDeclaration;
 import io.substrait.proto.SortField;
 import io.substrait.proto.Type;
-import org.pangrova.protocol.retrieval.RetrievalFanOutBinding.Source;
+import org.pangrova.protocol.retrieval.RetrievalFanOutSpec.Source;
 import org.pangrova.protocol.v2.OperatorBinding;
 import org.pangrova.common.api.annotation.Internal;
 
@@ -42,7 +42,7 @@ public final class RetrievalFanOutPlanBinder {
      * @return rewritten plan and all branch operator bindings
      */
     public static BoundExecutionPlan bindExecution(
-            byte[] planBytes, RetrievalFanOutBinding fanOut, String idPrefix) {
+            byte[] planBytes, RetrievalFanOutSpec fanOut, String idPrefix) {
         if (idPrefix == null || idPrefix.isBlank()) {
             throw new IllegalArgumentException("fan-out relation ID prefix is required");
         }
@@ -56,7 +56,7 @@ public final class RetrievalFanOutPlanBinder {
     }
 
     private static BoundExecutionPlan bindParsed(
-            Plan original, RetrievalFanOutBinding fanOut, String idPrefix)
+            Plan original, RetrievalFanOutSpec fanOut, String idPrefix)
             throws InvalidProtocolBufferException {
         requireSingleRootedExchange(original);
         RetrievalFanOutScoreContract.validate(fanOut);
@@ -86,7 +86,7 @@ public final class RetrievalFanOutPlanBinder {
 
     private static Rel bindBranches(
             Plan original,
-            RetrievalFanOutBinding fanOut,
+            RetrievalFanOutSpec fanOut,
             String idPrefix,
             Map<Integer, String> functions,
             List<Rel> branches,
@@ -125,7 +125,7 @@ public final class RetrievalFanOutPlanBinder {
     }
 
     /** Schema transported through the singleton exchange after source tagging. */
-    public static NamedStruct candidateSchema(RetrievalTopKBinding binding) {
+    public static NamedStruct candidateSchema(RetrievalTopKSpec binding) {
         try {
             NamedStruct schema = NamedStruct.parseFrom(binding.candidateSchema());
             return schema.toBuilder()
@@ -146,7 +146,7 @@ public final class RetrievalFanOutPlanBinder {
      * physical project output makes exchange deserialization fail closed on a
      * real contract mismatch instead of relying on a Coordinator-only alias.
      */
-    public static String sourceFieldName(RetrievalTopKBinding binding) {
+    public static String sourceFieldName(RetrievalTopKSpec binding) {
         try {
             return sourceFieldName(NamedStruct.parseFrom(binding.candidateSchema()));
         } catch (InvalidProtocolBufferException failure) {
@@ -168,7 +168,7 @@ public final class RetrievalFanOutPlanBinder {
 
     private static Plan prepareBranch(
             Plan original,
-            RetrievalTopKBinding binding,
+            RetrievalTopKSpec binding,
             Map<Integer, String> functions) {
         BranchRewriter rewriter = new BranchRewriter(binding, functions);
         var root = original.getRelations(0).getRoot();
@@ -191,7 +191,7 @@ public final class RetrievalFanOutPlanBinder {
     }
 
     private static Rel appendSourceId(
-            Rel input, String sourceId, RetrievalTopKBinding binding) {
+            Rel input, String sourceId, RetrievalTopKSpec binding) {
         NamedStruct schema;
         try {
             schema = NamedStruct.parseFrom(binding.candidateSchema());
@@ -221,13 +221,13 @@ public final class RetrievalFanOutPlanBinder {
     }
 
     private static final class BranchRewriter {
-        private final RetrievalTopKBinding binding;
+        private final RetrievalTopKSpec binding;
         private final Map<Integer, String> functions;
         private int rewritten;
         private int bm25FunctionAnchor = -1;
 
         private BranchRewriter(
-                RetrievalTopKBinding binding, Map<Integer, String> functions) {
+                RetrievalTopKSpec binding, Map<Integer, String> functions) {
             this.binding = binding;
             this.functions = functions;
         }

@@ -76,7 +76,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * from task status reports and calls finishDistributedWrite on query completion.
  *
  * <p>Uses hand-written test doubles (no mock frameworks) per pangrova-rules §12.
- * Follows wiring patterns from {@code SpeculativeExecutionWiringTest}.</p>
+ * Follows wiring patterns from {@code SpeculativeTaskLifecycleTest}.</p>
  */
 class TaskStatusReceiverWriteCommitTest {
 
@@ -711,7 +711,7 @@ class TaskStatusReceiverWriteCommitTest {
     // --- Helpers ---
 
     private byte[] binding() {
-        return CanonicalWriteCommitTestBinding.create(
+        return WriteCommitTestFixture.create(
                 catalogRegistry.getCatalog(CATALOG_NAME), new TestOutputTableHandle());
     }
 
@@ -909,7 +909,7 @@ class TaskStatusReceiverWriteCommitTest {
 
         @Override
         public ConnectorOutputHandleCodec getOutputHandleCodec() {
-            return CanonicalWriteCommitTestBinding.codec();
+            return WriteCommitTestFixture.codec();
         }
 
         @Override

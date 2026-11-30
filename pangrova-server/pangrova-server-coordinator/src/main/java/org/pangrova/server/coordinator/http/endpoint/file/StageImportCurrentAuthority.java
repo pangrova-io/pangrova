@@ -371,7 +371,7 @@ public final class StageImportCurrentAuthority
 
     @Override
     public void requireBinding(Connection connection, StageImportStore.State state,
-            StageImportStore.WriteBinding binding, UserIdentity identity) throws SQLException {
+            StageImportStore.StageWriteIntent binding, UserIdentity identity) throws SQLException {
         var source = resolveStage(state.manifest(), identity);
         var target = resolveDestination(state.manifest(), source.identity());
         requireTarget(target, binding);
@@ -463,7 +463,7 @@ public final class StageImportCurrentAuthority
 
     /** A retired child can fail before write intent exists. V143 reserves the compact receipt with redo admission. */
     private static boolean requireAbortReceipt(Connection connection, StageImportStore.State state,
-            StageImportStore.WriteBinding binding) throws SQLException {
+            StageImportStore.StageWriteIntent binding) throws SQLException {
         boolean receiptExists;
         try (var query = connection.prepareStatement("""
                 SELECT state,tenant_id,catalog_name,table_name,base_snapshot_id,write_mode
@@ -509,7 +509,7 @@ public final class StageImportCurrentAuthority
     }
 
     private static void requireAcceptedSql(Connection connection, StageImportStore.State state,
-            StageImportStore.WriteBinding binding) throws SQLException {
+            StageImportStore.StageWriteIntent binding) throws SQLException {
         var plan = requireRows(state, binding);
         try (var query = connection.prepareStatement("""
                 SELECT sql_text,principal,idempotency_key_digest,request_fingerprint
@@ -530,7 +530,7 @@ public final class StageImportCurrentAuthority
     }
 
     private static StageImportRows.Plan requireRows(StageImportStore.State state,
-            StageImportStore.WriteBinding binding) {
+            StageImportStore.StageWriteIntent binding) {
         var plan = StageImportRows.plan(state.manifest(), state.verified(), state.joinedSources(),
                 new StageImportRows.Target(binding.catalogName(), binding.schemaName(), binding.tableName(),
                         binding.fileColumn()));
@@ -542,7 +542,7 @@ public final class StageImportCurrentAuthority
         return plan;
     }
 
-    private static void requireTarget(TableControlRecord target, StageImportStore.WriteBinding binding) {
+    private static void requireTarget(TableControlRecord target, StageImportStore.StageWriteIntent binding) {
         if (!target.tableId().toString().equals(binding.destinationTableId())
                 || !target.catalog().equals(binding.catalogName()) || !target.schema().equals(binding.schemaName())
                 || !target.table().equals(binding.tableName())

@@ -1,7 +1,7 @@
 package org.pangrova.materialization.api.port;
 
 import java.util.Set;
-import org.pangrova.materialization.api.domain.Binding;
+import org.pangrova.materialization.api.domain.DefinitionFingerprint;
 import org.pangrova.materialization.api.domain.Dependency;
 import org.pangrova.materialization.api.domain.OutputSchema;
 import org.pangrova.materialization.api.domain.PartitionAlignment;
@@ -26,7 +26,7 @@ import org.pangrova.connector.api.materialization.SourceRef;
  * @param partitionAlignment source partition columns exposed by the definition
  */
 public record PlannedDefinition(
-        Binding binding,
+        DefinitionFingerprint binding,
         OutputSchema outputSchema,
         SourceVector sourceVector,
         Set<Dependency> dependencies,

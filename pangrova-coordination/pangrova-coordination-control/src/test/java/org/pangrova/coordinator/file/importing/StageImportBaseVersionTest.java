@@ -40,7 +40,7 @@ class StageImportBaseVersionTest {
                 Optional.empty());
         var anchor = new ExecutionAnchor(submission.executionId(), "coordinator", "incarnation", 1,
                 Instant.EPOCH, Instant.EPOCH.plusSeconds(600));
-        var binding = new AtomicReference<StageImportStore.WriteBinding>();
+        var binding = new AtomicReference<StageImportStore.StageWriteIntent>();
         var baseCalls = new java.util.concurrent.atomic.AtomicInteger();
         var failedJob = new AtomicReference<StageImportJobStore.Job>();
         var jobs = port(StageImportJobStore.class, (proxy, method, args) -> switch (method.getName()) {
@@ -53,7 +53,7 @@ class StageImportBaseVersionTest {
         var imports = port(StageImportStore.class, (proxy, method, args) -> switch (method.getName()) {
             case "seal" -> state(manifest, receipt, verified, binding.get());
             case "bindWrite" -> {
-                var next = (StageImportStore.WriteBinding) args[2];
+                var next = (StageImportStore.StageWriteIntent) args[2];
                 var previous = binding.getAndSet(next);
                 if (previous != null) assertThat(next).isEqualTo(previous);
                 yield state(manifest, receipt, verified, next);
@@ -102,7 +102,7 @@ class StageImportBaseVersionTest {
     }
 
     private static StageImportStore.State state(StageImportManifest manifest, StageImportManifest.CopyReceipt receipt,
-            StageImportManifest.VerifiedCopy verified, StageImportStore.WriteBinding binding) {
+            StageImportManifest.VerifiedCopy verified, StageImportStore.StageWriteIntent binding) {
         return new StageImportStore.State(manifest, List.of(receipt), List.of(verified),
                 Set.of(receipt.sourceSha256()), Optional.ofNullable(binding), Optional.empty(), false);
     }

@@ -4,7 +4,7 @@ import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.connector.api.transaction.ConnectorTransactionHandle;
 import org.pangrova.common.api.annotation.Stable;
-import org.pangrova.connector.api.metadata.table.ConnectorReadBinding;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 
 /**
@@ -41,7 +41,7 @@ public interface ConnectorSplitManager {
      * override this operation and perform the two steps together.
      */
     default ConnectorSplitSource getBoundSplits(ConnectorTransactionHandle transaction,
-            ConnectorSession session, ConnectorMetadata metadata, ConnectorReadBinding binding,
+            ConnectorSession session, ConnectorMetadata metadata, ConnectorReadSelection binding,
             DynamicFilter dynamicFilter, Constraint constraint, SplitPlanningBudget budget) {
         budget.check(0);
         if (binding.state() == ReadSnapshotState.EMPTY) {

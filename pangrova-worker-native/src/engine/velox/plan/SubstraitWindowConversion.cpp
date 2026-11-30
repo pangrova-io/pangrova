@@ -2,7 +2,7 @@
 #include "engine/velox/plan/VeloxPlanConverter.h"
 
 #include "engine/velox/plan/CanonicalOrdinalIdentity.h"
-#include "capabilities/capability/RegisteredFunctionBinding.h"
+#include "capabilities/capability/RegisteredFunctionResolver.h"
 #include "capabilities/capability/RegisteredWindowOptions.h"
 #include "engine/velox/window/DistinctAggregateWindow.h"
 #include "engine/velox/window/WindowRangeBounds.h"

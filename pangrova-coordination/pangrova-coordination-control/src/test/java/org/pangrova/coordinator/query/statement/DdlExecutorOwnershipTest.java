@@ -17,11 +17,11 @@ import org.pangrova.metadata.api.catalog.ConnectorHandleFactory;
 import org.pangrova.persistence.table.memory.maintenance.InMemoryTableControlMaintenanceStore;
 import org.pangrova.persistence.table.memory.policy.InMemoryTablePolicyRepository;
 import org.pangrova.persistence.table.memory.control.InMemoryTableControlStore;
-import org.pangrova.table.api.enums.GovernanceBindingType;
+import org.pangrova.table.api.enums.TablePolicyAssignmentType;
 import org.pangrova.table.api.enums.MaintenanceOperation;
 import org.pangrova.table.api.enums.OwnershipMode;
 import org.pangrova.table.maintenance.TableControlMaintenanceService;
-import org.pangrova.table.policy.TableControlPolicyBinder;
+import org.pangrova.table.policy.TablePolicyAssignmentService;
 import org.pangrova.table.ownership.TableControlService;
 import org.pangrova.table.config.TableControlSettings;
 import org.pangrova.governance.api.classification.TagChangedEvent;
@@ -72,7 +72,7 @@ class DdlExecutorOwnershipTest {
     private DdlExecutor ddlExecutor;
     private TableControlMaintenanceService maintenanceService;
     private InMemoryTablePolicyRepository bindingStore;
-    private TableControlPolicyBinder policyBinder;
+    private TablePolicyAssignmentService policyBinder;
     private AuditEventEmitter auditEmitter;
 
     @BeforeEach
@@ -93,7 +93,7 @@ class DdlExecutorOwnershipTest {
                 new InMemoryTableControlMaintenanceStore());
         ddlExecutor.setMaintenancePolicyService(maintenanceService);
         bindingStore = new InMemoryTablePolicyRepository();
-        registry.setGovernanceBindingStore(bindingStore);
+        registry.setTablePolicyRepository(bindingStore);
         policyBinder = registry.tableGovernance();
     }
 
@@ -327,7 +327,7 @@ class DdlExecutorOwnershipTest {
                 .isEqualTo(org.pangrova.table.api.enums.TableControlState.RENAMING);
         assertThatThrownBy(() -> registry.tableControl().registrations().requireCreatableName("test_cat", "default", "users"))
                 .isInstanceOf(AccessDeniedException.class);
-        assertThatThrownBy(() -> registry.tableGovernance().requireBindable("test_cat", "default", "users"))
+        assertThatThrownBy(() -> registry.tableGovernance().requireAssignableTable("test_cat", "default", "users"))
                 .isInstanceOf(AccessDeniedException.class);
     }
 
@@ -504,15 +504,15 @@ class DdlExecutorOwnershipTest {
     }
 
     @Test
-    void unlinkPurgesGovernanceBindingsForTheRetiredTable() {
+    void unlinkPurgesPolicyAssignmentsForTheRetiredTable() {
         ddlExecutor.executeAlterTable(
                 (org.pangrova.parser.api.ast.statement.AlterTableStatement) parser.parse(
                         "ALTER TABLE test_cat.default.users ADOPT"),
                 context());
         var tableId = registry.tableControl()
                 .find("test_cat", "default", "users").orElseThrow().tableId();
-        policyBinder.bind("test_cat", "default", "users",
-                GovernanceBindingType.COLUMN_TAG, "classification", Map.of(), "alice");
+        policyBinder.assignPolicy("test_cat", "default", "users",
+                TablePolicyAssignmentType.COLUMN_TAG, "classification", Map.of(), "alice");
 
         ddlExecutor.executeAlterTable(
                 (org.pangrova.parser.api.ast.statement.AlterTableStatement) parser.parse(
@@ -523,12 +523,12 @@ class DdlExecutorOwnershipTest {
     }
 
     @Test
-    void dropPurgesGovernanceBindingsForTheRetiredTable() {
+    void dropPurgesPolicyAssignmentsForTheRetiredTable() {
         registerManaged("users");
         var tableId = registry.tableControl()
                 .find("test_cat", "default", "users").orElseThrow().tableId();
-        policyBinder.bind("test_cat", "default", "users",
-                GovernanceBindingType.COLUMN_MASK, "email_mask", Map.of(), "alice");
+        policyBinder.assignPolicy("test_cat", "default", "users",
+                TablePolicyAssignmentType.COLUMN_MASK, "email_mask", Map.of(), "alice");
 
         ddlExecutor.executeDropTable((DropTableStatement) parser.parse(
                 "DROP TABLE test_cat.default.users"), context());
@@ -561,7 +561,7 @@ class DdlExecutorOwnershipTest {
                 "test_cat", "default", "users", "id", "classification", null, "sensitive", tableId));
         assertThat(bindingStore.list(tableId)).singleElement()
                 .satisfies(binding -> {
-                    assertThat(binding.bindingType()).isEqualTo(GovernanceBindingType.COLUMN_TAG);
+                    assertThat(binding.bindingType()).isEqualTo(TablePolicyAssignmentType.COLUMN_TAG);
                     assertThat(binding.bindingRef()).isEqualTo("2:idclassification");
                     assertThat(binding.config()).containsEntry("value", "sensitive");
                 });

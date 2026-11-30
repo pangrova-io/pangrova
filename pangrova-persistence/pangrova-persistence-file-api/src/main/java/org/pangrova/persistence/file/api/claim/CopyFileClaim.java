@@ -10,7 +10,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.HexFormat;
 import java.util.UUID;
-import org.pangrova.common.file.CopyFileCommitBinding;
+import org.pangrova.common.file.CopyFileCommitClaim;
 
 import static org.pangrova.common.validation.Preconditions.requireText;
 
@@ -74,8 +74,8 @@ public record CopyFileClaim(
     }
 
     /** One claim generation; generation zero is the normal first load. */
-    public CopyFileCommitBinding commitBinding() {
-        return new CopyFileCommitBinding(claimKey(), loadGeneration, claimDigest(), tableUuid);
+    public CopyFileCommitClaim commitBinding() {
+        return new CopyFileCommitClaim(claimKey(), loadGeneration, claimDigest(), tableUuid);
     }
 
     private static void requireSourceUrl(String value) {

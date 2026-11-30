@@ -78,7 +78,7 @@ class TaskManagerMemoryAllocationTest {
                                 "127.0.0.1",
                                 runtime.resultPort(),
                                 null,
-                                new TaskResource.ResultBinding("grpc", runtime.resultTickets()))) {
+                                new TaskResource.ResultTicketTransport("grpc", runtime.resultTickets()))) {
             var response = resource.submitTask(new ByteArrayInputStream(SubmitTaskRequest.from(runtime.bindWorker(request(100 * MB, 60 * MB))).encode()), null).toCompletableFuture().join();
             assertThat(response.getStatus()).isEqualTo(503);
             assertUnregistered(tasks);

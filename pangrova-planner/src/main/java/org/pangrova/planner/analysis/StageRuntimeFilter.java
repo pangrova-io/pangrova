@@ -1,13 +1,13 @@
 package org.pangrova.planner.analysis;
 
-import org.pangrova.connector.api.metadata.table.ConnectorReadBinding;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
 
 import java.util.List;
 
 /** Exact exchanged build keys and the selected data scan they can restrict. */
 public record StageRuntimeFilter(int buildStageId, String buildExchangeId,
-        int probeStageId, ConnectorReadBinding probeRead, List<ProbeKey> keys) {
+        int probeStageId, ConnectorReadSelection probeRead, List<ProbeKey> keys) {
     public StageRuntimeFilter {
         keys = List.copyOf(keys);
         if (keys.isEmpty()) throw new IllegalArgumentException("Runtime-filter build keys are required");

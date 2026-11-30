@@ -56,7 +56,7 @@ final class QueryExecutionBootstrap {
     private final TracingProvider tracingProvider;
     private final AccessControl accessControl;
     private final MetadataBootstrap metadataBootstrap;
-    private final ModuleIntegrationBootstrap moduleWiring;
+    private final ModuleIntegrationBootstrap moduleBootstrap;
     private final StreamingBootstrap streamingBootstrap;
     private final HighAvailabilityCoordinationService coordinationService;
     private final org.pangrova.shuffle.api.ShuffleExecutionOwnerResolver shuffleOwnerResolver;
@@ -98,7 +98,7 @@ final class QueryExecutionBootstrap {
     @SuppressWarnings("checkstyle:ParameterNumber")
     QueryExecutionBootstrap(CoordinatorBootstrapConfig config, TracingProvider tracingProvider,
                          AccessControl accessControl, MetadataBootstrap metadataBootstrap,
-                         ModuleIntegrationBootstrap moduleWiring, StreamingBootstrap streamingBootstrap,
+                         ModuleIntegrationBootstrap moduleBootstrap, StreamingBootstrap streamingBootstrap,
                          HighAvailabilityCoordinationService coordinationService,
                          org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker writeCommitTracker,
                          org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator
@@ -120,7 +120,7 @@ final class QueryExecutionBootstrap {
         this.tracingProvider = tracingProvider;
         this.accessControl = accessControl;
         this.metadataBootstrap = metadataBootstrap;
-        this.moduleWiring = moduleWiring;
+        this.moduleBootstrap = moduleBootstrap;
         this.streamingBootstrap = streamingBootstrap;
         this.coordinationService = coordinationService;
         this.shuffleOwnerResolver = shuffleOwnerResolver;
@@ -198,12 +198,12 @@ final class QueryExecutionBootstrap {
                 rtd, taskScheduler, wm, tt,
                 cacheAffinityAssigner, speculativeStageHandler,
                 config.spillBudget(),
-                moduleWiring != null ? moduleWiring.getResilienceRegistry() : null);
+                moduleBootstrap != null ? moduleBootstrap.getResilienceRegistry() : null);
         QueryDispatcherContext deps = new QueryDispatcherContext(
                 scopedCompiler,
                 security, scheduling,
                 metadataBootstrap == null ? null : metadataBootstrap.catalogRegistry(),
-                moduleWiring != null ? moduleWiring.getLineageEmitter() : null,
+                moduleBootstrap != null ? moduleBootstrap.getLineageEmitter() : null,
                 config.effectiveTaskTimeoutSeconds(),
                 org.pangrova.planner.adaptivequery.AdaptiveQueryConfig.ENABLED,
                 shuffleSession, coordinationService,
@@ -242,9 +242,9 @@ final class QueryExecutionBootstrap {
             return null;
         }
         CatalogRegistry catalog = metadataBootstrap.catalogRegistry();
-        IndexingBootstrap indexing = moduleWiring != null ? moduleWiring.getIndexingBootstrap() : null;
+        IndexingBootstrap indexing = moduleBootstrap != null ? moduleBootstrap.getIndexingBootstrap() : null;
         Consumer<String> writeCallback = buildWriteCompleteCallback(
-                moduleWiring != null ? moduleWiring.getMaintenanceScheduler() : null);
+                moduleBootstrap != null ? moduleBootstrap.getMaintenanceScheduler() : null);
 
         // DML dispatch function: compiles statement SQL to RelNode, dispatches
         // through QueryDispatcher pipeline. Late-bound via queryDispatcherRef
@@ -280,7 +280,7 @@ final class QueryExecutionBootstrap {
         var controlledMaintenance =
                 new org.pangrova.coordinator.query.statement.ControlledTableMaintenance(
                         catalog, maintenancePolicyService,
-                        moduleWiring != null ? moduleWiring.getDistributedLease() : null,
+                        moduleBootstrap != null ? moduleBootstrap.getDistributedLease() : null,
                         config.coordinatorId(), new OtelExecutionTraceContextFactory());
         if (config.internalAuthSecret() != null && !config.internalAuthSecret().isBlank()) {
             controlledMaintenance.setReclusterDispatcher(
