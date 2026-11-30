@@ -74,7 +74,7 @@ final class TrainingDatasetReadPlan {
         var read = TrainingReadDetail.newBuilder()
                 .setPlanNodeId("training-read").setReadId(readId).setGeneration(manifest.generation())
                 .setManifestSha256(digest(manifest.manifestSha256()))
-                .setSchemaSha256(digest(manifest.schemaSha256()))
+                .setSchemaSha256(digest(publication.version().published().orElseThrow().schemaSha256()))
                 .setSourceSchema(source).setOutputSchema(output).addAllProjection(columns)
                 .setSplitRowCount(manifest.rowCount()).setRangeStart(start).setRangeStop(stop)
                 .setFormat(BuiltInCapabilityCatalog.tabularExportFormat())
@@ -133,7 +133,8 @@ final class TrainingDatasetReadPlan {
             String schemaSha256 = Sha256Digests.sha256Hex(source.toByteArray());
             if (!source.getNamesList().equals(publication.version().definition().columns())
                     || source.getStruct().getTypesCount() != source.getNamesCount()
-                    || !schemaSha256.equals(publication.manifest().schemaSha256())
+                    || !publication.manifest().dependencySet().hasOutputSchema(publication.manifest().sourceId(),
+                            publication.manifest().sourceSnapshot(), schemaSha256)
                     || !schemaSha256.equals(publication.version().definition().outputSchemaSha256())
                     || !schemaSha256.equals(publication.version().published().orElseThrow().schemaSha256())) {
                 throw new IllegalArgumentException("Phase-one training reads require an exact scalar schema");

@@ -3,6 +3,7 @@
 #include "capabilities/artifact/VerifiedTabularRangeReader.h"
 
 #include <arrow/buffer.h>
+#include <arrow/array.h>
 #include <arrow/io/file.h>
 #include <arrow/ipc/reader.h>
 #include <arrow/util/byte_size.h>
@@ -11,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <iterator>
 #include <unordered_set>
 #include <utility>
 
@@ -31,9 +33,10 @@ VerifiedTabularRangeReader::VerifiedTabularRangeReader(
     std::shared_ptr<arrow::Schema> source_schema, std::vector<int> included,
     std::vector<int> reorder, std::shared_ptr<arrow::Schema> output_schema,
     uint64_t maximum_batch_bytes, arrow::MemoryPool* pool,
-    std::function<bool()> cancelled)
+    std::function<bool()> cancelled, std::vector<int> required_source_fields)
     : source_schema_(std::move(source_schema)), included_(std::move(included)),
-      reorder_(std::move(reorder)), output_schema_(std::move(output_schema)),
+      reorder_(std::move(reorder)), required_source_fields_(std::move(required_source_fields)),
+      output_schema_(std::move(output_schema)),
       maximum_batch_bytes_(maximum_batch_bytes), pool_(pool),
       cancelled_(std::move(cancelled)) {}
 
@@ -48,10 +51,19 @@ arrow::Result<std::unique_ptr<VerifiedTabularRangeReader>> VerifiedTabularRangeR
     std::vector<TabularRangeFile> objects, std::shared_ptr<arrow::Schema> source_schema,
     std::vector<std::string> projection, uint64_t expected_rows,
     uint64_t maximum_object_bytes, uint64_t maximum_batch_bytes,
-    arrow::MemoryPool* pool, std::function<bool()> cancelled) {
+    arrow::MemoryPool* pool, std::function<bool()> cancelled,
+    std::vector<int> required_source_fields) {
   if (!pool || !source_schema || projection.empty() || objects.empty() ||
       objects.size() > kMaximumObjects || maximum_object_bytes == 0 || maximum_batch_bytes == 0) {
     return arrow::Status::Invalid("Training range lacks bounded objects, schema, projection or memory owner");
+  }
+  std::sort(required_source_fields.begin(), required_source_fields.end());
+  if ((!required_source_fields.empty() &&
+      (required_source_fields.front() < 0 ||
+       required_source_fields.back() >= source_schema->num_fields())) ||
+      std::adjacent_find(required_source_fields.begin(), required_source_fields.end()) !=
+          required_source_fields.end()) {
+    return arrow::Status::Invalid("Invalid required Training Dataset source fields");
   }
   uint64_t bytes = 0;
   uint64_t rows = 0;
@@ -93,7 +105,8 @@ arrow::Result<std::unique_ptr<VerifiedTabularRangeReader>> VerifiedTabularRangeR
   auto output = arrow::schema(std::move(fields), source_schema->metadata());
   auto result = std::unique_ptr<VerifiedTabularRangeReader>(new VerifiedTabularRangeReader(
       std::move(source_schema), std::move(included), std::move(reorder),
-      std::move(output), maximum_batch_bytes, pool, std::move(cancelled)));
+      std::move(output), maximum_batch_bytes, pool, std::move(cancelled),
+      std::move(required_source_fields)));
   for (auto& descriptor : objects) {
     ARROW_RETURN_NOT_OK(result->live());
     ARROW_ASSIGN_OR_RAISE(auto file, arrow::io::ReadableFile::Open(descriptor.local_path, pool));
@@ -141,8 +154,13 @@ arrow::Status VerifiedTabularRangeReader::verify(OpenedFile& object) {
   }
   full_reader.reset();
   full_stream.reset();
+  // Required fields are validated before exposing ANY row, even if they are
+  // not selected by the caller. This extra verification remains task-bounded.
+  std::vector<int> verification_fields;
+  std::set_union(included_.begin(), included_.end(), required_source_fields_.begin(),
+      required_source_fields_.end(), std::back_inserter(verification_fields));
   auto options = readOptions(pool_);
-  options.included_fields = included_;
+  options.included_fields = verification_fields;
   ARROW_ASSIGN_OR_RAISE(auto stream, arrow::io::RandomAccessFile::GetStream(object.file, 0, size));
   ARROW_ASSIGN_OR_RAISE(auto reader, arrow::ipc::RecordBatchStreamReader::Open(stream, options));
   uint64_t rows = 0;
@@ -150,7 +168,7 @@ arrow::Status VerifiedTabularRangeReader::verify(OpenedFile& object) {
     ARROW_RETURN_NOT_OK(live());
     ARROW_ASSIGN_OR_RAISE(auto batch, reader->Next());
     if (!batch) break;
-    ARROW_RETURN_NOT_OK(validateBatch(*batch));
+    ARROW_RETURN_NOT_OK(validateBatch(*batch, verification_fields));
     if (static_cast<uint64_t>(batch->num_rows()) > object.descriptor.row_count - rows) {
       return arrow::Status::Invalid("Training object contains more rows than its immutable receipt");
     }
@@ -163,14 +181,19 @@ arrow::Status VerifiedTabularRangeReader::verify(OpenedFile& object) {
   return live();
 }
 
-arrow::Status VerifiedTabularRangeReader::validateBatch(const arrow::RecordBatch& batch) const {
-  if (batch.num_rows() <= 0 || batch.num_columns() != static_cast<int>(included_.size()) ||
+arrow::Status VerifiedTabularRangeReader::validateBatch(const arrow::RecordBatch& batch,
+    const std::vector<int>& included) const {
+  if (batch.num_rows() <= 0 || batch.num_columns() != static_cast<int>(included.size()) ||
       static_cast<uint64_t>(arrow::util::TotalBufferSize(batch)) > maximum_batch_bytes_) {
     return arrow::Status::Invalid("Training IPC batch is empty or exceeds the admitted buffer bound");
   }
-  for (size_t i = 0; i < included_.size(); ++i) {
-    if (!batch.schema()->field(static_cast<int>(i))->Equals(*source_schema_->field(included_[i]), true)) {
+  for (size_t i = 0; i < included.size(); ++i) {
+    if (!batch.schema()->field(static_cast<int>(i))->Equals(*source_schema_->field(included[i]), true)) {
       return arrow::Status::Invalid("Training IPC projection schema drift");
+    }
+    if (std::binary_search(required_source_fields_.begin(), required_source_fields_.end(), included[i]) &&
+        batch.column(static_cast<int>(i))->null_count() != 0) {
+      return arrow::Status::Invalid("Training IPC contains null in a required source field");
     }
   }
   return batch.ValidateFull();
@@ -213,7 +236,7 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>> VerifiedTabularRangeReader::n
     }
     ARROW_ASSIGN_OR_RAISE(auto batch, current_reader_->Next());
     if (!batch) return arrow::Status::Invalid("Verified training stream ended before its requested range");
-    ARROW_RETURN_NOT_OK(validateBatch(*batch));
+    ARROW_RETURN_NOT_OK(validateBatch(*batch, included_));
     if (static_cast<uint64_t>(batch->num_rows()) > object.descriptor.row_count - object_position_) {
       return arrow::Status::Invalid("Verified training stream row count changed");
     }

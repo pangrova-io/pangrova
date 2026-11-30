@@ -93,10 +93,11 @@ Do not treat an ETag as SHA-256 or a transport byte count as model consumption.
 
 - `FileSpaceFileResource` already streams a provider InputStream to HTTP and
   checks transferred length. `FileReadPreconditions` and `FileReadWatchdog`
-  preserve the observed identity and absolute ticket deadline. The current
-  code does not by itself establish an explicit full-transfer concurrency
-  bound before provider open or a total deadline for HEAD/open. Qualify and
-  close those admission/resource gaps.
+  preserve the observed identity and absolute ticket deadline. A bounded admission lease is acquired before provider open; it remains
+  held through provider close and HTTP delivery. The same deadline owns HEAD
+  and open. Local regression has qualified this contract; actual provider
+  cancellation, process RSS and multi-client soak still require deployment
+  evidence.
 - The Native `ResultPayloadProducer` validates a batch, computes exact IPC
   size and splits oversized frames, rejecting a single row above the wire
   ceiling. `ResultPayloadQueue` accounts admitted ready/in-flight frames,
@@ -105,8 +106,9 @@ Do not treat an ETag as SHA-256 or a transport byte count as model consumption.
   accounting together; do not report the queue window as the process memory
   ceiling.
 - Python Flight batch stream consumes chunks instead of a whole Table.
-  General Flight and file APIs require explicit receive/retained-byte bounds,
-  exact terminal/close semantics and a bounded file iterator/sink.
+  The development candidate adds explicit receive/retained-byte bounds,
+  exact terminal/close semantics and a bounded file iterator/sink. Local
+  protocol and installed-wheel tests do not qualify a full remote deployment.
 - The existing managed Stage copy candidate reads/hashes through bounded
   buffers and a file-backed draft, but single PUT publication must not be
   presented as unrestricted multi-GiB managed import. Extend the shared

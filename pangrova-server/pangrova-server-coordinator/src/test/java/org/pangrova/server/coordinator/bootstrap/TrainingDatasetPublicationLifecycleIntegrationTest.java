@@ -151,7 +151,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
         var lifecycle = AiInfrastructureStores.trainingDatasets(ds, jobs, artifacts.authority(),
                 new JdbcExecutionTransactionFence());
         var intent = new Intent("alice", scope);
-        byte[] schema = {1,2,3};
+        byte[] schema = trainingSchema().toByteArray();
         var definition = new Definition(key, new Source("lake.raw.source", "42", "ICEBERG", "source-uuid",
                 "s3://warehouse/source", "schema-fingerprint"), List.of("label"),
                 Base64.getEncoder().encodeToString(schema), Sha256Digests.sha256Hex(schema),
@@ -198,6 +198,16 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                     "TABULAR_DATA", "terminal-0", 1, GenerationOutputScope.WORK_UNIT, 9, 4, SHA, "", "version-two");
             var outputs = List.of(first, second);
             byte[] report = report(job, lease, owner, outputs);
+            // A validly checksummed receipt for another logical schema is still invalid.
+            var wrongReport = TaskReport.parseFrom(report).toBuilder();
+            var wrongWork = wrongReport.getArtifactWork().toBuilder().clearReportChecksum()
+                    .setTabularOutputSchemaSha256(ByteString.copyFrom(new byte[32]));
+            wrongWork.setReportChecksum(checksum(Sha256Digests.sha256().digest(wrongWork.build().toByteArray())));
+            byte[] wrongReceipt = wrongReport.setArtifactWork(wrongWork).build().toByteArray();
+            assertThatThrownBy(() -> jobs.completePage(new GenerationPageCompletion(job.tenantId(), job.jobId(),
+                    lease.pageId(), lease.fencingToken(), lease.ownerEpoch(), wrongReceipt,
+                    Sha256Digests.sha256Hex(wrongReceipt), outputs, Instant.now(), owner)))
+                    .hasMessageContaining("physical schema");
             // The original complete evidence cannot be made into an accepted prefix.
             assertThatThrownBy(() -> jobs.completePage(new GenerationPageCompletion(job.tenantId(), job.jobId(),
                     lease.pageId(), lease.fencingToken(), lease.ownerEpoch(), report, Sha256Digests.sha256Hex(report),
@@ -225,7 +235,10 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                     .containsExactly(new TabularExportManifestCodec.ObjectRange(first, 2, 3),
                             new TabularExportManifestCodec.ObjectRange(second, 0, 2));
             assertThat(lifecycle.publicationCandidates(10, now)).contains(key);
-            assertThat(lifecycle.markPublished(key, manifest, intent, Instant.now()).state()).isEqualTo(State.PUBLISHED);
+            var published = lifecycle.markPublished(key, manifest, intent, Instant.now());
+            assertThat(published.state()).isEqualTo(State.PUBLISHED);
+            assertThat(published.published().orElseThrow().schemaSha256())
+                    .isEqualTo(definition.outputSchemaSha256()).isNotEqualTo(manifest.schemaSha256());
             var indexed = lifecycle.indexedPage(key, manifest, intent, 2, 7, 16, 2, Instant.now());
             assertThat(indexed.stop()).isEqualTo(7);
             assertThat(indexed.fullObjectBytes()).isEqualTo(16);
@@ -298,18 +311,22 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
         var catalog = CatalogExecutionBinding.newBuilder().setCatalogName("lake").setConnectorProvider("iceberg")
                 .setCatalogIncarnationId("source-catalog").setCatalogRevision(1)
                 .setConfigurationFingerprint(checksum(java.util.HexFormat.of().parseHex(SHA))).build();
-        return ArtifactWriteBinding.newBuilder().setArtifactId(job.artifactId()).setArtifactType(job.artifactType())
+        var output = ArtifactWriteBinding.newBuilder().setArtifactId(job.artifactId()).setArtifactType(job.artifactType())
                 .setGeneration(job.stagingGeneration()).setSourceId(job.sourceId()).setSourceSnapshot(job.sourceSnapshot())
                 .setStagingUri(job.stagingUri()).setStorageAuthority(ArtifactStorageAuthority.newBuilder()
                         .setCatalog(catalog).setRootUri(job.stagingUri()).setRequireS3Version(true))
                 .setTabularOutputCohort(TabularOutputCohort.TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1)
+                .setTabularOutputSchema(trainingSchema())
                 .setExecutionKind(ArtifactExecutionKind.ARTIFACT_EXECUTION_KIND_EXPORT)
                 .setEmptyPartitionPolicy(ArtifactEmptyPartitionPolicy.ARTIFACT_EMPTY_PARTITION_POLICY_ALLOW_ZERO_ROWS)
                 .setFormat(ArtifactFormatRef.newBuilder().setFormatId(job.formatId()).setMajorVersion(job.formatMajor())
                         .setMinorVersion(job.formatMinor()).setSchemaSha256(ByteString.copyFrom(
                                 java.util.HexFormat.of().parseHex(job.schemaSha256()))).setWriterBuildId(job.writerBuildId()))
-                .setDependencySetChecksum(checksum(java.util.HexFormat.of().parseHex(job.dependencySet().sha256())))
-                .build();
+                .setDependencySetChecksum(checksum(java.util.HexFormat.of().parseHex(job.dependencySet().sha256())));
+        job.dependencySet().dependencies().forEach(dependency -> output.addDependencies(
+                org.pangrova.protocol.v2.ArtifactDependency.newBuilder().setKind(dependency.kind())
+                        .setId(dependency.id()).setVersion(dependency.version())));
+        return output.build();
     }
 
     private static Checksum checksum(byte[] digest) {
@@ -322,7 +339,9 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
         String execution = new GenerationJobKey(job.tenantId(), job.jobId()).executionId();
         var work = ArtifactWorkReport.newBuilder().setJobId(execution).setPageId(lease.pageId())
                 .setFencingToken(lease.fencingToken()).setSourceId(job.sourceId())
-                .setSourceSnapshot(job.sourceSnapshot()).setStagingGeneration(job.stagingGeneration());
+                .setSourceSnapshot(job.sourceSnapshot()).setStagingGeneration(job.stagingGeneration())
+                .setTabularOutputSchemaSha256(ByteString.copyFrom(
+                        Sha256Digests.sha256().digest(trainingSchema().toByteArray())));
         for (var output : outputs) {
             work.addOutputs(ArtifactObject.newBuilder().setObjectId(output.objectId()).setOpaqueUri(output.opaqueUri())
                     .setObjectRole(output.objectRole()).setSourceObjectId(output.sourceObjectId())
@@ -342,12 +361,24 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                 .setArtifactWork(work).build().toByteArray();
     }
 
+    private static io.substrait.proto.NamedStruct trainingSchema() {
+        return io.substrait.proto.NamedStruct.newBuilder().addNames("label")
+                .setStruct(io.substrait.proto.Type.Struct.newBuilder()
+                        .setNullability(io.substrait.proto.Type.Nullability.NULLABILITY_REQUIRED)
+                        .addTypes(io.substrait.proto.Type.newBuilder().setI64(io.substrait.proto.Type.I64.newBuilder()
+                                .setNullability(io.substrait.proto.Type.Nullability.NULLABILITY_NULLABLE))))
+                .build();
+    }
+
     private static GenerationJob job(TrainingDatasetId id, Instant now) {
         return new GenerationJob(id.tenantId(), "training-export-job", "training-dataset/" + SHA,
                 GenerationOutputTypeIds.TABULAR_EXPORT, "generation", "lake.raw.source", "42",
-                GenerationExecutionKind.EXPORT, GenerationDependencySet.sourceSnapshot("lake.raw.source", "42"),
+                GenerationExecutionKind.EXPORT, GenerationDependencySet.sourceSnapshotWithOutputSchema("lake.raw.source", "42",
+                        Sha256Digests.sha256Hex(trainingSchema().toByteArray())),
                 GenerationEmptyPartitionPolicy.ALLOW_ZERO_ROWS, "s3://warehouse/training-generation",
-                "pangrova.tabular-export.arrow-stream", 1, 0, Sha256Digests.sha256Hex(new byte[]{1,2,3}),
+                "pangrova.tabular-export.arrow-stream", 1, 0, java.util.HexFormat.of().formatHex(
+                        org.pangrova.protocol.capability.BuiltInCapabilityCatalog.tabularExportFormat()
+                                .getSchemaSha256().toByteArray()),
                 "native-build", "", "training-export-job",
                 1, 0, GenerationJobState.QUEUED, 0, now, now, now);
     }

@@ -4419,6 +4419,7 @@ artifacts:
         - pangrova-security-api
         - pangrova-security-auth-builtin
         - pangrova-security-auth-oauth2
+        - pangrova-security-codec
         - pangrova-security-policy-builtin
         - pangrova-security-secrets
         - pangrova-server-bootstrap

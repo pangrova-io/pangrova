@@ -3,6 +3,7 @@
 #include "capabilities/artifact/BoundedTabularOutputStream.h"
 
 #include <arrow/io/file.h>
+#include <arrow/array.h>
 #include <arrow/ipc/dictionary.h>
 #include <arrow/type.h>
 
@@ -28,16 +29,25 @@ uint64_t payloadSize(const arrow::ipc::IpcPayload& payload, const arrow::ipc::Ip
 OrderedTabularChunkWriter::OrderedTabularChunkWriter(std::filesystem::path directory,
     std::shared_ptr<arrow::Schema> schema, arrow::MemoryPool* pool,
     uint64_t maximum_object_bytes, uint64_t maximum_total_bytes,
-    uint32_t maximum_objects, std::function<bool()> cancelled)
+    uint32_t maximum_objects, std::function<bool()> cancelled,
+    std::vector<int> required_source_fields)
     : directory_(std::move(directory)), schema_(std::move(schema)),
       maximum_object_bytes_(maximum_object_bytes), maximum_total_bytes_(maximum_total_bytes),
       maximum_objects_(maximum_objects), cancelled_(std::move(cancelled)),
+      required_source_fields_(std::move(required_source_fields)),
       options_(arrow::ipc::IpcWriteOptions::Defaults()) {
   if (!schema_ || !pool || directory_.empty() || maximum_object_bytes_ == 0 ||
       maximum_object_bytes_ > kTabularChunkMaximumBytes || maximum_total_bytes_ == 0 ||
       maximum_total_bytes_ > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
       maximum_objects_ == 0 || maximum_objects_ > kTabularCohortMaximumObjects) {
     throw std::invalid_argument("Tabular chunk cohort requires bounded storage, schema and allocator");
+  }
+  std::sort(required_source_fields_.begin(), required_source_fields_.end());
+  if ((!required_source_fields_.empty() &&
+      (required_source_fields_.front() < 0 || required_source_fields_.back() >= schema_->num_fields())) ||
+      std::adjacent_find(required_source_fields_.begin(), required_source_fields_.end()) !=
+          required_source_fields_.end()) {
+    throw std::invalid_argument("Invalid required tabular output fields");
   }
   options_.memory_pool = pool;
   options_.use_threads = false;
@@ -128,6 +138,11 @@ void OrderedTabularChunkWriter::append(const std::shared_ptr<arrow::RecordBatch>
       throw std::invalid_argument("Tabular chunk batch differs from its declared physical schema");
     }
     check(batch->ValidateFull());
+    for (int column : required_source_fields_) {
+      if (batch->column(column)->null_count() != 0) {
+        throw std::invalid_argument("Tabular export contains null in a required column");
+      }
+    }
     int64_t position = 0;
     while (position < batch->num_rows()) {
       requireLive();

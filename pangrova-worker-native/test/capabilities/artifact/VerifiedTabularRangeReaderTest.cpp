@@ -99,6 +99,26 @@ TEST(VerifiedTabularRangeReaderTest, VerifiesEveryObjectBeforeExposingFirstBatch
   EXPECT_NE(result.status().ToString().find("SHA-256 mismatch"), std::string::npos);
 }
 
+TEST(VerifiedTabularRangeReaderTest, VerifiesRequiredUnprojectedFieldsBeforeAnyRows) {
+  pangrova::test::TestTempDirectory directory;
+  auto first = writeObject(directory.path() / "a.arrow", 0, 2, 0, 2);
+  auto second = writeObject(directory.path() / "b.arrow", 2, 4, 0, 2);
+  auto invalid = VerifiedTabularRangeReader::open({first, second}, sourceSchema(), {"id"},
+      4, kBound, kBound, arrow::default_memory_pool(), {}, {1});
+  ASSERT_FALSE(invalid.ok());
+  EXPECT_NE(invalid.status().ToString().find("null in a required source field"), std::string::npos);
+  auto valid = VerifiedTabularRangeReader::open({first, second}, sourceSchema(), {"id"},
+      4, kBound, kBound, arrow::default_memory_pool(), {}, {0, 2});
+  ASSERT_TRUE(valid.ok()) << valid.status();
+  EXPECT_EQ((*valid)->schema()->field_names(), (std::vector<std::string>{"id"}));
+  auto next = (*valid)->next(2);
+  ASSERT_TRUE(next.ok()) << next.status();
+  ASSERT_TRUE(*next);
+  EXPECT_EQ((*next)->num_columns(), 1);
+  EXPECT_FALSE(VerifiedTabularRangeReader::open({first}, sourceSchema(), {"id"},
+      2, kBound, kBound, arrow::default_memory_pool(), {}, {3}).ok());
+}
+
 TEST(VerifiedTabularRangeReaderTest, RejectsReceiptRowCountSchemaExtentAndBudgetDrift) {
   pangrova::test::TestTempDirectory directory;
   auto object = writeObject(directory.path() / "a.arrow", 0, 4, 0, 3);

@@ -6,13 +6,12 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadStrategy;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.planner.analysis.AuthorizedRelation;
-import org.pangrova.protocol.substrait.SubstraitPlanCodec;
-import org.pangrova.protocol.substrait.SubstraitRelationLayout;
 import org.pangrova.types.enums.PangrovaType;
 
 import java.nio.charset.StandardCharsets;
@@ -28,16 +27,26 @@ final class TrainingDatasetDefinitionValidator {
     private static final ObjectMapper STRICT = new ObjectMapper()
             .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
-    private static final Set<String> FIELDS = Set.of("source_snapshots", "source_query", "feature_versions",
+    private static final Set<String> LEGACY_FIELDS = Set.of("source_snapshots", "source_query", "feature_versions",
             "label", "schema", "split", "lineage", "retention_until_epoch_ms");
+    private static final Set<String> DATASET_FIELDS = Set.of("source_snapshots", "source_query", "schema",
+            "lineage", "retention_until_epoch_ms", "read_strategy");
 
     record Definition(QualifiedTableName source, String snapshot, String query, String label,
                       String schemaJson, String lineageJson, Instant retentionUntil, String canonicalJson,
-                      String sha256) {}
+                      String sha256, ReadStrategy strategy) {}
 
     record OutputSchema(String base64, String sha256) {}
 
+    Definition validateNew(String raw) {
+        return validate(raw, true);
+    }
+
     Definition validate(String raw) {
+        return validate(raw, false);
+    }
+
+    private Definition validate(String raw, boolean requireExplicitStrategy) {
         if (raw == null || raw.isBlank() || raw.getBytes(StandardCharsets.UTF_8).length > MAX_BYTES) {
             throw invalid("Training Dataset definition must be non-empty and at most 1 MiB");
         }
@@ -48,13 +57,17 @@ final class TrainingDatasetDefinitionValidator {
             }
             var fields = new HashSet<String>();
             root.fieldNames().forEachRemaining(fields::add);
-            if (!FIELDS.equals(fields)) {
-                throw invalid("Training Dataset definition must contain only and all supported fields");
+            var legacyFields = new HashSet<>(fields);
+            legacyFields.remove("read_strategy");
+            boolean legacy = LEGACY_FIELDS.equals(legacyFields);
+            if (!DATASET_FIELDS.equals(fields) && !legacy) {
+                throw invalid("Dataset definition must contain only and all supported fields");
             }
+            var strategy = strategy(root, requireExplicitStrategy);
             var selected = requireSource(root);
             String query = text(root, "source_query");
-            String label = text(root, "label");
-            requireSplit(root);
+            String label = legacy ? text(root, "label") : null;
+            if (legacy) requireSplit(root);
             requireSchema(root.path("schema"), label);
             requireLineage(root.path("lineage"), selected.name());
             Instant deadline = retentionDeadline(root.path("retention_until_epoch_ms"));
@@ -63,9 +76,25 @@ final class TrainingDatasetDefinitionValidator {
             return new Definition(selected.name(), selected.snapshot(), query, label,
                     canonical.path("schema").toString(),
                     canonical.path("lineage").toString(), deadline,
-                    canonicalJson, Sha256Digests.sha256Hex(canonicalJson));
+                    canonicalJson, Sha256Digests.sha256Hex(canonicalJson), strategy);
         } catch (JsonProcessingException invalidJson) {
             throw invalid("Training Dataset definition is not strict JSON");
+        }
+    }
+
+    private static ReadStrategy strategy(
+            JsonNode root, boolean requireExplicitStrategy) {
+        if (!root.has("read_strategy")) {
+            if (requireExplicitStrategy) {
+                throw invalid("Dataset requires explicit read_strategy SNAPSHOT or MATERIALIZED");
+            }
+            return ReadStrategy.MATERIALIZED;
+        }
+        try {
+            return ReadStrategy.valueOf(
+                    text(root, "read_strategy"));
+        } catch (IllegalArgumentException unknown) {
+            throw invalid("Unsupported Dataset read_strategy");
         }
     }
 
@@ -96,8 +125,8 @@ final class TrainingDatasetDefinitionValidator {
     }
 
     private static void requireSchema(JsonNode schema, String label) {
-        if (!schema.isObject() || schema.isEmpty() || !schema.has(label)) {
-            throw invalid("Training Dataset schema must declare the label column");
+        if (!schema.isObject() || schema.isEmpty() || (label != null && !schema.has(label))) {
+            throw invalid("Dataset schema must be nonempty and include any declared label column");
         }
         schema.fields().forEachRemaining(field -> {
             if (field.getKey().isBlank() || !field.getValue().isTextual()) {
@@ -139,6 +168,11 @@ final class TrainingDatasetDefinitionValidator {
         }
         try {
             FeatureExportStageGraph.requireAdmitted(relation.stageGraph(), definition.source().toString());
+            if (definition.strategy() == ReadStrategy.SNAPSHOT
+                    && (!relation.splitIndependent() || relation.stageGraph().stages().size() != 1
+                        || !relation.stageGraph().transfers().isEmpty())) {
+                throw invalid("Snapshot Dataset requires a proven deterministic single-source projection/filter");
+            }
             JsonNode declared = CanonicalJsonMapper.readTree(definition.schemaJson());
             if (declared.size() != relation.outputNames().size()) {
                 throw invalid("Training Dataset declared schema differs from compiled source");
@@ -150,14 +184,7 @@ final class TrainingDatasetDefinitionValidator {
                     throw invalid("Training Dataset declared column differs from compiled output: " + name);
                 }
             }
-            var plan = SubstraitPlanCodec.parse(relation.planBytes());
-            if (plan.getRelationsCount() != 1 || !plan.getRelations(0).hasRoot()) {
-                throw invalid("Training Dataset requires one canonical root schema");
-            }
-            var outputSchema = SubstraitRelationLayout.rootSchema(plan.getRelations(0).getRoot());
-            if (!outputSchema.getNamesList().equals(relation.outputNames())) {
-                throw invalid("Training Dataset actual output schema differs from the authenticated column order");
-            }
+            var outputSchema = DurableTabularExportPlanner.trainingOutputSchema(relation);
             byte[] bytes = outputSchema.toByteArray();
             return new OutputSchema(Base64.getEncoder().encodeToString(bytes), Sha256Digests.sha256Hex(bytes));
         } catch (java.io.IOException | IllegalArgumentException invalidPlan) {

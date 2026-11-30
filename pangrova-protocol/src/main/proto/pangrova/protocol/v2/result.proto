@@ -297,6 +297,9 @@ message ArtifactWorkReport {
   ResourceUsage usage = 8;
   ExecutionError error = 9;
   Checksum report_checksum = 10;
+  // SHA-256 of the exact frozen canonical NamedStruct, attested after
+  // the Native writer validates physical schema and completes the cohort.
+  bytes tabular_output_schema_sha256 = 11;
 }
 
 // Execution-owner evidence, not publication authority or result consumption.

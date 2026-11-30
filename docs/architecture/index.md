@@ -61,6 +61,8 @@ Roadmap material lives in the [public roadmap](../getting-started/roadmap.md).
 | [Streaming & CDC](./streaming.md) | CDC, incremental query, streaming writes, watermarks |
 | [Distributed Write](./distributed-writes.md) | Distributed write design, transaction atomicity, two-phase commit |
 | [File & Blob Storage](./file-storage.md) | Filesystem artifacts, blob transfer, directory projection, and remaining file-plane gaps |
+| [Large-object Streaming](./large-object-streaming.md) | Bounded streaming, transport ownership and exact versioned access |
+| [Dataset Read Strategy](./training-dataset-read-adr.md) | Logical versions, reference and explicit materialized reads, separate resume qualification |
 
 ### Platform Services
 | Document | Scope |
@@ -74,10 +76,11 @@ Roadmap material lives in the [public roadmap](../getting-started/roadmap.md).
 | [Data Governance](./data-governance.md) | Data lineage, data quality, data classification |
 | [Query Lineage](./query-lineage.md) | Logical query START/terminal publication and ownership |
 
-### AI-Native
+### Retrieval and Derived Data
 | Document | Scope |
 |---|---|
-| [AI-Native Architecture](./ai-native.md) | Vector search, AI functions, semantic cache, intelligent optimization |
+| [Retrieval and Derived Data](./ai-native.md) | Snapshot-aware search, optional external model SQL, and durable derived data |
+| [Product Boundary](./product-boundary.md) | Storage ownership, external platform responsibilities, and scope controls |
 
 ### Internals & Reference
 | Document | Scope |

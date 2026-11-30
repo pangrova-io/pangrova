@@ -350,7 +350,8 @@ class VeloxPlanConverter {
   convertArtifactBuild(
       const pangrova::protocol::v2::ArtifactBuildDetail& detail,
       std::shared_ptr<const facebook::velox::core::PlanNode> input,
-      const facebook::velox::RowTypePtr& input_type);
+      const facebook::velox::RowTypePtr& input_type,
+      const substrait::NamedStruct& input_schema);
 
   // Exact generated-value sidecar join expressed through the canonical generic
   // table-function envelope on an ExtensionSingleRel.

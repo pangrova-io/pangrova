@@ -462,35 +462,52 @@ transactionally; zero-row input publishes the schema-bearing empty object and
 manifest. These general derived-data capabilities are not a commitment to
 build a separate online Feature Store or model-serving system.
 
-The current materialized Training Dataset cohort reuses the relational export graph, rather
-than adding another SQL compiler, task scheduler, or Arrow Flight service. It
-defines an immutable version with one explicit Iceberg snapshot, one
-authenticated source query and a scalar output schema. The initial deterministic
-split is explicitly `ALL`: it does not imply random, temporal, entity or
-cross-source split semantics.
+A Dataset version is a logical retained source selection, not a training job.
+The existing SQL command name remains compatible, but new definitions choose
+an explicit read strategy. `SNAPSHOT` publishes retained logical metadata
+without an artifact warehouse or export job; ordinary authenticated query,
+Native execution and Flight deliver the selected source. The initial SNAPSHOT
+cohort is one retained Iceberg source and a proven deterministic projection or
+filter. It does not promise dense row ordinals, total rows, shuffle or resumable
+split ordering. Managed Lance direct reads require the generic accepted-source
+execution-retirement proof before activation. External training/data loaders
+own their own sampling and checkpoint semantics.
 
 ```sql
-CREATE TRAINING DATASET lake.ml.customer_training VERSION 1 AS
+CREATE TRAINING DATASET lake.ml.customer_dataset VERSION 1 AS
 '{"source_snapshots":{"lake.raw.customers":"42"},
   "source_query":"SELECT customer_id, label FROM lake.raw.customers",
-  "feature_versions":{},"label":"label","split":{"kind":"ALL"},
   "schema":{"customer_id":"BIGINT","label":"VARCHAR"},
-  "lineage":["lake.raw.customers"],"retention_until_epoch_ms":1893456000000}';
+  "lineage":["lake.raw.customers"],"retention_until_epoch_ms":1893456000000,
+  "read_strategy":"SNAPSHOT"}';
 
-ALTER TRAINING DATASET lake.ml.customer_training PUBLISH VERSION 1;
-DESCRIBE TRAINING DATASET lake.ml.customer_training VERSION 1;
-ALTER TRAINING DATASET lake.ml.customer_training RETIRE VERSION 1;
+ALTER TRAINING DATASET lake.ml.customer_dataset PUBLISH VERSION 1;
+DESCRIBE TRAINING DATASET lake.ml.customer_dataset VERSION 1;
+ALTER TRAINING DATASET lake.ml.customer_dataset RETIRE VERSION 1;
 ```
 
-The actual snapshot ID and retention deadline must be selected from the source
-catalog; the example values are illustrative. Publication submits the durable
-Native export asynchronously. Bounded background reconciliation (and authenticated
-inspection) observes terminal jobs; `PUBLISHED` requires the exact authenticated
-export's committed manifest and checksummed, schema-bearing output objects. The
-logical dataset source UUID/location, snapshot token, column order, canonical
-output schema digest, publication principal/policies and generation are durably
-bound. The current cohort requires the original owner and current source SELECT
-and target ALTER authorization; publishing never creates a new public data share.
+The actual snapshot and retention deadline must be selected from the source
+catalog; the values are illustrative. The version's logical fingerprint commits
+the exact source/catalog deployment, selected connector binding, compiled
+projection, source and output schema, definition, authorization and retention.
+Snapshot reads reauthorize before ordinary query submission and verify the
+actual ordinary compilation and split binding before dispatch. The version's
+source pin remains held until retention, retirement and normal durable query
+retirement conditions all converge.
+
+Select `"read_strategy":"MATERIALIZED"` explicitly for a reusable tabular
+realization. This strategy submits the generic durable Native export
+asynchronously; `PUBLISHED` requires verified checksummed objects and the
+committed generation manifest. The canonical projected NamedStruct digest is
+an independent generation dependency, not the Arrow format ABI signature.
+Native terminal fragments and complete work receipts prove the same projected
+schema. Managed and externally registered Lance are not admitted by this
+cohort until the relevant retained source authority is qualified.
+
+Existing persisted metadata definitions without an explicit strategy retain
+their historical materialized interpretation; no canonical JSON or digest is
+rewritten. New definitions need no training-specific label, feature version
+or split field. All these paths remain subject to actual hosted verification.
 
 The first storage profile is the exact active source catalog revision and
 configuration fingerprint. The configured artifact root must be within that

@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -19,6 +20,9 @@
 #include "capabilities/artifact/ImmutableArtifactWriter.h"
 #include "capabilities/artifact/RowLocatorSidecar.h"
 #include "capabilities/capability/NativeCapabilityCatalog.h"
+#include "capabilities/capability/FunctionContractEncoding.h"
+#include "engine/resource/TaskObjectReadBudget.h"
+#include "pangrova/protocol/v2/runtime.pb.h"
 #include "jni/RuntimeInitializer.h"
 #include "indexing/text/bm25/Bm25Analyzer.h"
 #include "indexing/text/bm25/Bm25CorpusStats.h"
@@ -424,6 +428,7 @@ TEST_F(ArtifactBuildExecutionTest, StreamsImmutableTabularExportAndReport) {
   auto report = config.task.report_state->snapshot();
   ASSERT_TRUE(report.has_value());
   ASSERT_EQ(report->outputs_size(), 1);
+  EXPECT_TRUE(report->tabular_output_schema_sha256().empty());
   const auto& output = report->outputs(0);
   EXPECT_EQ(output.object_role(), "TABULAR_DATA");
   EXPECT_EQ(output.source_object_id(), "page-11");
@@ -510,6 +515,7 @@ TEST_F(ArtifactBuildExecutionTest, PublishesSchemaBearingZeroRowTabularExport) {
   auto report = config.task.report_state->snapshot();
   ASSERT_TRUE(report.has_value());
   ASSERT_EQ(report->outputs_size(), 1);
+  EXPECT_TRUE(report->tabular_output_schema_sha256().empty());
   const auto& output = report->outputs(0);
   EXPECT_EQ(output.object_role(), "TABULAR_DATA");
   EXPECT_EQ(output.source_object_id(), "page-empty");
@@ -527,6 +533,88 @@ TEST_F(ArtifactBuildExecutionTest, PublishesSchemaBearingZeroRowTabularExport) {
   auto batch = (*reader)->Next();
   ASSERT_TRUE(batch.ok()) << batch.status().ToString();
   EXPECT_EQ(*batch, nullptr);
+}
+
+TEST_F(ArtifactBuildExecutionTest, OrderedTabularSchemaProofRequiresExactPhysicalRows) {
+  for (const auto& scenario : {"valid", "empty", "wrong-name", "required-null"}) {
+    SCOPED_TRACE(scenario);
+    pangrova::test::TestTempDirectory directory;
+    facebook::velox::test::VectorMaker maker(pool_.get());
+    const std::string kind = scenario;
+    std::vector<std::optional<int64_t>> ids;
+    if (kind != "empty") ids = {kind == "required-null" ? std::nullopt : std::optional<int64_t>(17)};
+    auto input = maker.rowVector({"customer_id"}, {maker.flatVectorNullable<int64_t>(ids)});
+    auto values = std::make_shared<facebook::velox::core::ValuesNode>(
+        "training-export-values", std::vector<facebook::velox::RowVectorPtr>{input}, true);
+
+    ArtifactBuildConfig config;
+    config.kind = ArtifactBuildKind::TABULAR_EXPORT;
+    config.output.set_artifact_id("training-export");
+    config.output.set_artifact_type("TABULAR_EXPORT");
+    config.output.set_generation("13");
+    config.output.set_source_id("lake.raw.customers");
+    config.output.set_source_snapshot("43");
+    config.output.set_staging_uri((directory.path() / "objects").string());
+    *config.output.mutable_format() = capability::tabularExportFormat();
+    config.output.set_work_kind(protocol::v2::ARTIFACT_WORK_KIND_RELATIONAL_PARTITION);
+    config.output.set_output_scope_id("page-training");
+    config.output.set_publication_fencing_token(33);
+    config.output.set_work_unit_id("page-training");
+    config.output.set_idempotency_key("job-training:page-training:generation-13");
+    config.output.set_tabular_output_cohort(protocol::v2::TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1);
+    auto* frozen = config.output.mutable_tabular_output_schema();
+    frozen->add_names(kind == "wrong-name" ? "another_id" : "customer_id");
+    frozen->mutable_struct_()->set_nullability(substrait::Type::NULLABILITY_REQUIRED);
+    frozen->mutable_struct_()->add_types()->mutable_i64()->set_nullability(
+        substrait::Type::NULLABILITY_REQUIRED);
+    auto* authority = config.output.mutable_storage_authority();
+    authority->set_root_uri(config.output.staging_uri());
+    authority->mutable_catalog()->set_catalog_name("lake");
+    protocol::v2::ObjectStoreExecutionBinding scoped;
+    *scoped.mutable_catalog() = authority->catalog();
+    scoped.set_tenant_id("tenant");
+    scoped.set_warehouse_uri(directory.path().string());
+    config.task.storage_binding = scoped.SerializeAsString();
+    config.task.job_id = "job-training";
+    config.task.page_id = "page-training";
+    config.task.fencing_token = 33;
+    config.task.scratch_directory = (directory.path() / "scratch").string();
+    config.task.max_input_bytes = 8 * 1024 * 1024;
+    config.task.max_spill_bytes = 8 * 1024 * 1024;
+    config.task.max_object_store_write_bytes = 8 * 1024 * 1024;
+    config.task.read_budget = std::make_shared<resource::TaskObjectReadBudget>(8 * 1024 * 1024);
+    config.task.deadline_epoch_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count() + 60'000;
+    config.task.report_state = std::make_shared<artifact::ArtifactWorkReportState>();
+    config.max_rows = 100;
+
+    auto sink = std::make_shared<ArtifactBuildNode>("training-export", config, values);
+    auto query_context = facebook::velox::core::QueryCtx::create(
+        pangrova::jni::globalExecutor().get(),
+        facebook::velox::core::QueryConfig({{"require_function_registry_snapshot", "true"}},
+            facebook::velox::exec::FunctionRegistrySnapshot::capture()));
+    auto task = facebook::velox::exec::Task::create(
+        "training-export-schema-proof-test",
+        facebook::velox::core::PlanFragment{sink}, 0, std::move(query_context),
+        facebook::velox::exec::Task::ExecutionMode::kParallel,
+        [](facebook::velox::RowVectorPtr, bool, facebook::velox::ContinueFuture*) {
+          return facebook::velox::exec::BlockingReason::kNotBlocked;
+        });
+    task->start(1);
+    task->taskCompletionFuture().wait();
+    auto report = config.task.report_state->snapshot();
+    if (kind == "wrong-name" || kind == "required-null") {
+      EXPECT_TRUE(task->error());
+      EXPECT_FALSE(report.has_value());
+      continue;
+    }
+    ASSERT_FALSE(task->error()) << task->errorMessage();
+    ASSERT_TRUE(report.has_value());
+    ASSERT_EQ(report->outputs_size(), 1);
+    EXPECT_EQ(report->outputs(0).row_count(), ids.size());
+    EXPECT_EQ(report->tabular_output_schema_sha256(), capability::functionContractDigest(*frozen));
+    EXPECT_NE(report->tabular_output_schema_sha256(), config.output.format().schema_sha256());
+  }
 }
 
 TEST_F(ArtifactBuildExecutionTest, BuildsImmutableBm25WorkPageAndReport) {

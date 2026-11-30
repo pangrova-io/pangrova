@@ -49,6 +49,7 @@ final class GenerationTaskReportValidator {
         var cohort = TabularOutputCohortContract.fromBinding(output);
         if (cohort.isPresent()) {
             TabularOutputCohortContract.requireReportBytes(status.getSerializedSize());
+            cohort.orElseThrow().requireReportSchema(work);
         }
         validateOutputs(work, output, cohort);
         validateUsage(work, expected.taskRequest().hasResourceGrant()

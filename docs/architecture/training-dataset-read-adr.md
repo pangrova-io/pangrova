@@ -5,10 +5,12 @@ description: "Proposed logical dataset versions, reproducible streaming reads, a
 
 # ADR: Logical Dataset Versions and Explicit Read Strategies
 
-Status: proposed; this document is an architecture decision candidate, not an
-implemented or production-qualified feature. The current draft implements the
-materialized export path. This decision supersedes the requirement that every
-Training Dataset publication must first copy its projected rows into Arrow IPC.
+Status: architectural direction and draft implementation, not production
+qualification. The current draft separates explicit materialized reads from
+ordinary reference snapshot SQL reads for retained Iceberg; the reproducible
+within-split streaming cursor below remains a target, not an enabled contract.
+This decision supersedes the requirement that every Dataset publication copy
+its projected rows into Arrow IPC.
 
 ## Decision
 
@@ -176,4 +178,5 @@ verified immutable tabular objects, but does not redefine a v1 checkpoint.
 The minimum coherent implementation is a real versioned query for a retained
 source, with explicit materialized support. Add resumable splits only with
 separate execution evidence; neither an enum alone nor a renamed Arrow export
-is a functional direct snapshot read.
+is a functional direct snapshot read. A normal snapshot SQL stream is useful without a resumable-split
+contract; it must not advertise a training order or checkpoint guarantee.

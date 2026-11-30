@@ -7,6 +7,7 @@ option java_multiple_files = true;
 import "pangrova/protocol/v2/capability.proto";
 import "pangrova/protocol/v2/common.proto";
 import "pangrova/protocol/v2/connector.proto";
+import "substrait/type.proto";
 
 // Scope controls distribution and publication without exposing a
 // feature-specific artifact schema in the task protocol.
@@ -142,6 +143,9 @@ message ArtifactWriteBinding {
   ArtifactEmptyPartitionPolicy empty_partition_policy = 20;
   ArtifactStorageAuthority storage_authority = 21;
   TabularOutputCohort tabular_output_cohort = 22;
+  // Frozen canonical logical schema of all ordered TABULAR_EXPORT chunks.
+  // Distinct from ArtifactFormatRef.schema_sha256 (format ABI signature).
+  substrait.NamedStruct tabular_output_schema = 23;
 }
 
 message ModelBinding {

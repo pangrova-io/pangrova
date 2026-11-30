@@ -53,6 +53,21 @@ public record GenerationDependencySet(List<GenerationDependency> dependencies, S
         return of(List.of(new GenerationDependency("SOURCE_SNAPSHOT", sourceId, snapshot)));
     }
 
+    /** A tabular physical output schema is independent of the artifact format signature. */
+    public static GenerationDependencySet sourceSnapshotWithOutputSchema(
+            String sourceId, String snapshot, String schemaSha256) {
+        if (schemaSha256 == null || !schemaSha256.matches("[0-9a-f]{64}")) {
+            throw new IllegalArgumentException("Tabular output schema requires a canonical SHA-256 digest");
+        }
+        return of(List.of(new GenerationDependency("SOURCE_SNAPSHOT", sourceId, snapshot),
+                new GenerationDependency("TABULAR_OUTPUT_SCHEMA", "named-struct-v1", schemaSha256)));
+    }
+
+    /** Requires the exact canonical tabular schema dependency, not the format contract digest. */
+    public boolean hasOutputSchema(String sourceId, String snapshot, String schemaSha256) {
+        return equals(sourceSnapshotWithOutputSchema(sourceId, snapshot, schemaSha256));
+    }
+
     private static String digest(List<GenerationDependency> dependencies) {
         if (dependencies.isEmpty()) {
             throw new IllegalArgumentException("artifact dependency set must not be empty");

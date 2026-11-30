@@ -2,6 +2,8 @@ package org.pangrova.generation.codec.format;
 
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
+import org.pangrova.generation.api.dependency.GenerationDependencySet;
+import org.pangrova.generation.api.dependency.GenerationDependency;
 import org.pangrova.generation.api.execution.GenerationExecutionOwner;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.generation.api.enums.GenerationOutputScope;
@@ -100,10 +102,11 @@ public final class TabularOutputCohortContract {
                 || target.getExecutionKind() != ArtifactExecutionKind.ARTIFACT_EXECUTION_KIND_EXPORT
                 || target.getEmptyPartitionPolicy() != org.pangrova.protocol.v2.ArtifactEmptyPartitionPolicy
                         .ARTIFACT_EMPTY_PARTITION_POLICY_ALLOW_ZERO_ROWS
-                || !target.hasStorageAuthority() || target.hasRowLocator()
+                || !target.hasStorageAuthority() || !target.hasTabularOutputSchema() || target.hasRowLocator()
                 || !target.getEncryptionKeyRef().isEmpty()) {
             throw invalid("Unsupported or incomplete ordered tabular output cohort");
         }
+        requireSchemaDependency(target);
         ArtifactStorageAuthority storage = target.getStorageAuthority();
         ArtifactStorageAuthorityContract.validate(storage);
         if (!storage.getRootUri().equals(target.getStagingUri())) {
@@ -111,6 +114,21 @@ public final class TabularOutputCohortContract {
         }
         absoluteStorageUri(storage.getRootUri());
         return Optional.of(new TabularOutputCohortContract(target, MAX_PAGE_WRITE_BYTES));
+    }
+
+    private static void requireSchemaDependency(ArtifactWriteBinding target) {
+        String schemaSha256 = Sha256Digests.sha256Hex(target.getTabularOutputSchema().toByteArray());
+        var dependencies = GenerationDependencySet.sourceSnapshotWithOutputSchema(
+                target.getSourceId(), target.getSourceSnapshot(), schemaSha256);
+        var actualDependencies = target.getDependenciesList().stream().map(dependency ->
+                new GenerationDependency(
+                        dependency.getKind(), dependency.getId(), dependency.getVersion())).toList();
+        if (!dependencies.dependencies().equals(actualDependencies)
+                || target.getDependencySetChecksum().getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256
+                || !dependencies.sha256().equals(HexFormat.of().formatHex(
+                        target.getDependencySetChecksum().getDigest().toByteArray()))) {
+            throw invalid("Ordered tabular output schema lacks its canonical dependency commitment");
+        }
     }
 
     /** Binds the opted-in stage to the exact persisted artifact metadata, not a new storage policy. */
@@ -219,6 +237,7 @@ public final class TabularOutputCohortContract {
                         Sha256Digests.sha256().digest(work.toBuilder().clearReportChecksum().build().toByteArray()))) {
             throw invalid("Ordered tabular artifact work report checksum differs");
         }
+        requireReportSchema(work);
         var reported = work.getOutputsList().stream().map(TabularOutputCohortContract::output).toList();
         if (!reported.equals(outputs)) {
             throw invalid("Ordered tabular artifact cohort differs from its original durable report");
@@ -227,6 +246,14 @@ public final class TabularOutputCohortContract {
         long totalBytes = reported.stream().mapToLong(GenerationOutput::sizeBytes).reduce(0L, Math::addExact);
         if (work.getUsage().getSpillBytes() < totalBytes || work.getUsage().getObjectStoreWriteBytes() < totalBytes) {
             throw invalid("Ordered tabular durable receipt exceeds its reported transfer/spill evidence");
+        }
+    }
+
+    /** The Native receipt attests the exact projected schema, not just an Arrow format signature. */
+    public void requireReportSchema(org.pangrova.protocol.v2.ArtifactWorkReport work) {
+        if (!MessageDigest.isEqual(work.getTabularOutputSchemaSha256().toByteArray(),
+                Sha256Digests.sha256().digest(target.getTabularOutputSchema().toByteArray()))) {
+            throw invalid("Ordered tabular report physical schema differs from its frozen output");
         }
     }
 

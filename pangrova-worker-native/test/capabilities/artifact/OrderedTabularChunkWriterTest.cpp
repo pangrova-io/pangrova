@@ -109,6 +109,18 @@ TEST(OrderedTabularChunkWriterTest, GenuineEmptyInputProducesExactlyOneSchemaBea
   EXPECT_FALSE(reader->Next().ValueOrDie());
 }
 
+TEST(OrderedTabularChunkWriterTest, RequiredColumnViolationPoisonsEntireCohort) {
+  pangrova::test::TestTempDirectory directory;
+  auto schema = sourceSchema();
+  OrderedTabularChunkWriter writer(directory.path(), schema, arrow::default_memory_pool(),
+      2048, 1 << 20, 64, {}, {1});
+  writer.append(batch(schema, 1, 6));
+  EXPECT_THROW(writer.append(batch(schema, 7, 1)), std::invalid_argument);
+  EXPECT_THROW(writer.finish(), std::runtime_error);
+  EXPECT_THROW(OrderedTabularChunkWriter(directory.path(), schema, arrow::default_memory_pool(),
+      2048, 1 << 20, 64, {}, {2}), std::invalid_argument);
+}
+
 TEST(OrderedTabularChunkWriterTest, SingleOversizedRowCannotProduceATruncatedCohort) {
   pangrova::test::TestTempDirectory directory;
   auto schema = sourceSchema();

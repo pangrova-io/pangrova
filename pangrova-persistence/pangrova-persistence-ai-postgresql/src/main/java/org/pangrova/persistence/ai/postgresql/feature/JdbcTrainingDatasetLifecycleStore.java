@@ -107,9 +107,10 @@ public final class JdbcTrainingDatasetLifecycleStore implements TrainingDatasetL
         try (var statement = connection.prepareStatement("""
                 INSERT INTO training_dataset_lifecycle (
                     tenant_id,catalog_name,schema_name,dataset_name,version,source_id,source_snapshot,
-                    source_format,source_uuid,source_location,source_schema_fingerprint,columns_json,
+                    source_format,source_uuid,source_location,source_schema_fingerprint,source_catalog_sha256,
+                    read_strategy,columns_json,
                     output_schema_bytes,output_schema_sha256,retention_until,pin_owner,updated_at)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """)) {
             int i = bindKey(statement, definition.key(), 1);
             var source = definition.source();
@@ -119,6 +120,8 @@ public final class JdbcTrainingDatasetLifecycleStore implements TrainingDatasetL
             statement.setString(i++, source.uuid());
             statement.setString(i++, source.location());
             statement.setString(i++, source.schemaFingerprint());
+            statement.setString(i++, definition.sourceCatalogSha256());
+            statement.setString(i++, definition.strategy().name());
             setColumns(statement, i++, definition.columns());
             statement.setBytes(i++, java.util.Base64.getDecoder().decode(definition.outputSchemaBase64()));
             statement.setString(i++, definition.outputSchemaSha256());
@@ -233,6 +236,7 @@ public final class JdbcTrainingDatasetLifecycleStore implements TrainingDatasetL
             if (version.pinState() != PinState.PINNED) {
                 return Optional.empty();
             }
+            JdbcTrainingReadLeases.reconcileSnapshotVersion(connection, key, now);
             try (var statement = connection.prepareStatement("""
                     UPDATE training_dataset_lifecycle d SET pin_state='RELEASING',updated_at=?
                     """ + WHERE_KEY + """
@@ -444,6 +448,9 @@ public final class JdbcTrainingDatasetLifecycleStore implements TrainingDatasetL
         return transaction(connection -> {
             authority.requireCurrent(connection, dispatch);
             Version version = require(connection, key, true);
+            if (version.definition().strategy() != ReadStrategy.MATERIALIZED) {
+                throw new IllegalStateException("Snapshot Dataset cannot bind an export realization");
+            }
             requireIntent(version, new Intent(dispatch.principal(), dispatch.authorizationScope()));
             requireUnexpired(version, now);
             var export = new Export(job.artifactId(), job.stagingGeneration(), job.jobId(), storageAuthorityBase64);
@@ -509,7 +516,63 @@ public final class JdbcTrainingDatasetLifecycleStore implements TrainingDatasetL
 
     private static boolean matchesPinnedSource(Version version, GenerationJob job) {
         return version.definition().source().id().equals(job.sourceId())
-                && version.definition().source().snapshot().equals(job.sourceSnapshot());
+                && version.definition().source().snapshot().equals(job.sourceSnapshot())
+                && job.dependencySet().hasOutputSchema(job.sourceId(), job.sourceSnapshot(),
+                        version.definition().outputSchemaSha256());
+    }
+
+    @Override
+    public Version markSnapshotPublished(Key key, SnapshotPublication publication, Intent intent, Instant now) {
+        return transaction(connection -> {
+            authorize(connection, key, intent);
+            var version = require(connection, key, true);
+            requireIntent(version, intent);
+            requireUnexpired(version, now);
+            if (version.definition().strategy() != ReadStrategy.SNAPSHOT || version.export().isPresent()
+                    || version.pinState() != PinState.PINNED) {
+                throw new IllegalStateException("Snapshot publication requires its exact retained logical source");
+            }
+            requireSnapshotManifest(connection, version, publication, intent);
+            if (version.state() == State.PUBLISHED) {
+                if (!version.snapshot().orElseThrow().manifestSha256().equals(publication.manifestSha256())
+                        || !version.snapshot().orElseThrow().sourceReadIdentity()
+                                .equals(publication.sourceReadIdentity())) {
+                    throw new IllegalStateException("Published snapshot Dataset identity changed");
+                }
+                return version;
+            }
+            if (version.state() != State.PUBLISHING) {
+                throw new IllegalStateException("Snapshot publication is no longer open");
+            }
+            try (var statement = connection.prepareStatement("UPDATE training_dataset_lifecycle SET state='PUBLISHED',"
+                    + "snapshot_manifest_sha256=?,snapshot_source_identity=?,snapshot_published_at=?,updated_at=?"
+                    + WHERE_KEY)) {
+                statement.setString(1, publication.manifestSha256());
+                statement.setString(2, publication.sourceReadIdentity());
+                setInstant(statement, 3, publication.publishedAt());
+                setInstant(statement, 4, now);
+                bindKey(statement, key, 5);
+                one(statement, "publish retained snapshot Dataset");
+            }
+            return require(connection, key, false);
+        });
+    }
+
+    private static void requireSnapshotManifest(Connection connection, Version version,
+            SnapshotPublication publication, Intent intent) throws SQLException {
+        try (var statement = connection.prepareStatement("SELECT * FROM training_dataset_versions" + WHERE_KEY)) {
+            bindKey(statement, version.definition().key(), 1);
+            try (var rows = statement.executeQuery()) {
+                if (!rows.next()) throw new IllegalStateException("Logical Dataset definition disappeared");
+                var logical = JdbcFeatureCatalogStore.mapDataset(rows);
+                String expected = TrainingDatasetLifecycleStore.snapshotManifestSha256(version.definition(), logical,
+                        intent.principal(), DeferredAuthorizationScopeCodec.sha256(intent.authorizationScope()),
+                        publication.sourceReadIdentity());
+                if (!expected.equals(publication.manifestSha256())) {
+                    throw new IllegalStateException("Logical Dataset manifest differs from exact persisted definition");
+                }
+            }
+        }
     }
 
     @Override
@@ -521,7 +584,7 @@ public final class JdbcTrainingDatasetLifecycleStore implements TrainingDatasetL
             requireUnexpired(version, now);
             var export = version.export().orElseThrow();
             JdbcTrainingReadIndex.requirePublishedIdentity(connection, key, version, export, manifest);
-            var publication = new Published(manifest.manifestSha256(), manifest.schemaSha256(),
+            var publication = new Published(manifest.manifestSha256(), version.definition().outputSchemaSha256(),
                     manifest.rowCount(), manifest.objectCount(), manifest.totalBytes(), manifest.publishedAt());
             if (version.state() == State.PUBLISHED) {
                 if (!version.published().orElseThrow().equals(publication)) {
@@ -607,6 +670,11 @@ public final class JdbcTrainingDatasetLifecycleStore implements TrainingDatasetL
     }
 
     @Override
+    public boolean reconcileSnapshotRead(ReadRequest request, Instant now) {
+        return reads.reconcileSnapshot(request, now);
+    }
+
+    @Override
     public Optional<ReadLease> findRead(String tenantId, String readId) {
         return reads.find(tenantId, readId);
     }
@@ -682,7 +750,8 @@ public final class JdbcTrainingDatasetLifecycleStore implements TrainingDatasetL
                 row.getString("source_location"), row.getString("source_schema_fingerprint")),
                 columns(row, "columns_json"),
                 java.util.Base64.getEncoder().encodeToString(row.getBytes("output_schema_bytes")),
-                row.getString("output_schema_sha256"), getInstant(row, "retention_until"), row.getString("pin_owner"));
+                row.getString("output_schema_sha256"), getInstant(row, "retention_until"), row.getString("pin_owner"),
+                ReadStrategy.valueOf(row.getString("read_strategy")), row.getString("source_catalog_sha256"));
         var bytes = row.getBytes("authorization_scope_bytes");
         Optional<Intent> intent = bytes == null ? Optional.empty() : Optional.of(new Intent(
                 row.getString("publication_principal"), DeferredAuthorizationScopeCodec.decode(bytes)));
@@ -693,9 +762,12 @@ public final class JdbcTrainingDatasetLifecycleStore implements TrainingDatasetL
                 : Optional.of(new Published(row.getString("manifest_sha256"), row.getString("manifest_schema_sha256"),
                         row.getLong("manifest_row_count"), row.getLong("manifest_object_count"),
                         row.getLong("manifest_total_bytes"), getInstant(row, "published_at")));
+        Optional<SnapshotPublication> snapshot = row.getString("snapshot_manifest_sha256") == null
+                ? Optional.empty() : Optional.of(new SnapshotPublication(row.getString("snapshot_manifest_sha256"),
+                        row.getString("snapshot_source_identity"), getInstant(row, "snapshot_published_at")));
         return new Version(definition, State.valueOf(row.getString("state")),
                 PinState.valueOf(row.getString("pin_state")),
-                intent, export, published);
+                intent, export, published, snapshot);
     }
 
     static int bindKey(PreparedStatement statement, Key key, int i) throws SQLException {

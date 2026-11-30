@@ -32,7 +32,8 @@ class OrderedTabularChunkWriter final {
   OrderedTabularChunkWriter(std::filesystem::path directory,
       std::shared_ptr<arrow::Schema> schema, arrow::MemoryPool* pool,
       uint64_t maximum_object_bytes, uint64_t maximum_total_bytes,
-      uint32_t maximum_objects, std::function<bool()> cancelled);
+      uint32_t maximum_objects, std::function<bool()> cancelled,
+      std::vector<int> required_source_fields = {});
   ~OrderedTabularChunkWriter();
 
   OrderedTabularChunkWriter(const OrderedTabularChunkWriter&) = delete;
@@ -54,6 +55,7 @@ class OrderedTabularChunkWriter final {
   const uint64_t maximum_total_bytes_;
   const uint32_t maximum_objects_;
   const std::function<bool()> cancelled_;
+  std::vector<int> required_source_fields_;
   arrow::ipc::IpcWriteOptions options_;
   arrow::ipc::IpcPayload schema_payload_;
   std::vector<TabularChunk> chunks_;

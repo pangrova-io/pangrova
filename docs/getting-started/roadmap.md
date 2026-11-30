@@ -42,6 +42,8 @@ The foundation takes precedence over adding new modalities or AI workflows.
 Large file and tabular access must use bounded streaming, explicit backpressure,
 exact object versions and recoverable transfer ownership; see
 [Large object and streaming data access](../architecture/large-object-streaming.md).
+Measure the actual packaged runtime using the
+[Multimodal storage performance protocol](../testing/storage-performance-benchmark-methodology.md).
 
 | Area | Existing engineering foundation | Target work |
 |---|---|---|
@@ -63,9 +65,14 @@ JVM, Native, JNI, protocol and packaging paths on the same committed revision.
 
 The Dataset is a storage-native, reusable logical data product, not a training
 job. It captures what data was selected and which versions are retained. The
-current development path includes materialized export and range-read components;
-a reference-first snapshot cursor with proven replay semantics remains a target.
-The presence of SDK or SQL contracts does not establish end-to-end qualification.
+development candidate has two explicit modes: ordinary snapshot SQL and
+materialized export with verified immutable range reads. Ordinary snapshot SQL
+reuses the retained connector source, normal query execution and Flight; it does
+not imply an exact count, stable order or resumable split cursor. The initial
+snapshot cohort is one retained Iceberg source with a deterministic projection
+or filter. Managed Lance and connector-independent replay remain separately
+gated targets. The presence of SDK or SQL contracts does not establish hosted
+end-to-end qualification.
 See the [Dataset read strategy ADR](../architecture/training-dataset-read-adr.md)
 for the proposed contracts and ownership boundaries.
 
@@ -75,10 +82,11 @@ for the proposed contracts and ownership boundaries.
   Publish a new immutable version when those inputs change. Start with one
   proven retained source; add multi-source versions only after exact
   cross-connector retention and selection semantics are established.
-- **Reference-first reads:** freeze an immutable source selection/split plan
-  and use the existing connector, Native execution and Flight stream whenever
-  cursor and ordering guarantees are proven. Do not copy the underlying rows
-  simply to create a version.
+- **Reference-first reads:** bind the exact retained source, compiled selection
+  and current permissions to ordinary connector, Native execution and Flight.
+  Require immutable split membership and stable order only for a separately
+  advertised resumable cursor. Do not copy the underlying rows simply to create
+  a version.
 - **Explicit materialization:** optionally create reusable, verified tabular
   output for expensive transformations, unsupported direct-read semantics or
   independent delivery. Reuse generic durable generation and storage
@@ -87,8 +95,9 @@ for the proposed contracts and ownership boundaries.
 - **Delivery and replay:** provide authenticated, projected and bounded
   streaming reads, immutable version and schema identity, and a versioned
   split/cursor contract where supported. Do not promise an exact global row
-  count or ordering from estimates. Consumers can reopen the same version
-  after interruption while its lifetime and current authorization permit it.
+  count or ordering from estimates. A normal snapshot read reopens from the
+  beginning; a materialized read can reopen an exact ordinal range. Reopening
+  requires the same identity, active retention and current authorization.
 - **Client integration:** an installable Python SDK and Arrow interoperability
   are the priority alongside existing clients. Supply small reference examples
   for external PyTorch, Hugging Face or other data-loading frameworks. Those
@@ -98,8 +107,9 @@ for the proposed contracts and ownership boundaries.
 **Acceptance:** publish and inspect a curated dataset without unnecessary
 copies, read it through public SDK/Flight entry points, and reproduce its
 selection after source append, client interruption and Coordinator restart.
-Test unsupported direct-read semantics explicitly; where materialization is
-selected, prove complete publication and exact output identity. Verify current
+Test unsupported direct-read semantics explicitly; distinguish reopening from
+position-based resume. Where materialization is selected, prove complete
+publication and exact output identity. Verify current
 permissions and source retention through the declared lifetime; never present a
 stale or partial read as the published version.
 

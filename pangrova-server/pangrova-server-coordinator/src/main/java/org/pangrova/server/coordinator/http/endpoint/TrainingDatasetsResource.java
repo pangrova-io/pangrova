@@ -55,8 +55,16 @@ public final class TrainingDatasetsResource {
 
     public record VersionMetadata(String catalog, String schema, String name, long version, String state,
             String generation, String manifestSha256, String schemaSha256, List<String> columns,
-            Map<String, Long> splitRowCounts, String orderVersion, int epoch, long retentionUntilEpochMs,
-            String jobId) {
+            Map<String, Long> splitRowCounts, String orderVersion, Integer epoch, long retentionUntilEpochMs,
+            String jobId, String readStrategy, String readCapability) {
+        public VersionMetadata(String catalog, String schema, String name, long version, String state,
+                String generation, String manifestSha256, String schemaSha256, List<String> columns,
+                Map<String, Long> splitRowCounts, String orderVersion, int epoch, long retentionUntilEpochMs,
+                String jobId) {
+            this(catalog, schema, name, version, state, generation, manifestSha256, schemaSha256,
+                    columns, splitRowCounts, orderVersion, epoch, retentionUntilEpochMs,
+                    jobId, "MATERIALIZED", "MATERIALIZED_RANGE");
+        }
         public VersionMetadata {
             columns = List.copyOf(columns);
             splitRowCounts = splitRowCounts == null ? null : Map.copyOf(splitRowCounts);
@@ -106,10 +114,44 @@ public final class TrainingDatasetsResource {
         });
     }
 
+    /** Ordinary snapshot stream. No dense row count, ordering or resume cursor is implied. */
+    @POST
+    @Path("/{catalog}/{schema}/{name}/versions/{version}/open-snapshot")
+    public void openSnapshot(@PathParam("catalog") String catalog, @PathParam("schema") String schema,
+            @PathParam("name") String name, @PathParam("version") long version, JsonNode request,
+            @Context ContainerRequestContext context, @Suspended AsyncResponse response) {
+        if (request == null || !request.isObject() || request.size() != 1
+                || !request.path("manifestSha256").isTextual()
+                || !request.path("manifestSha256").asText().matches("[0-9a-f]{64}")) {
+            throw new IllegalArgumentException("Snapshot read requires exact logical manifestSha256 only");
+        }
+        var session = session(context);
+        var key = key(session, catalog, schema, name, version);
+        String manifestSha = request.path("manifestSha256").asText();
+        var selected = reads.describe(key, session);
+        if (selected.definition().strategy() != TrainingDatasetLifecycleStore.ReadStrategy.SNAPSHOT
+                || selected.state() != State.PUBLISHED
+                || !selected.definition().retentionUntil().isAfter(clock.instant())
+                || !selected.readManifestSha256().filter(manifestSha::equals).isPresent()) {
+            throw new WebApplicationException("Dataset snapshot version is not readable", Response.Status.CONFLICT);
+        }
+        reads.openSnapshot(key, manifestSha, session).whenComplete((result, failure) -> {
+            if (failure == null) {
+                if (!response.resume(noStore(Response.ok(result)).build())) {
+                    reads.close(session.tenantId(), result.readId(), session.userIdentity().principal());
+                }
+            } else {
+                response.resume(failure instanceof CompletionException && failure.getCause() != null
+                        ? failure.getCause() : failure);
+            }
+        });
+    }
+
     private void requireReadableVersion(TrainingDatasetReadService.Range range, QuerySession session) {
         var version = reads.describe(key(session, range.catalog(), range.schema(), range.name(), range.version()),
                 session);
-        if (version.state() != State.PUBLISHED || !version.definition().retentionUntil().isAfter(clock.instant())
+        if (version.definition().strategy() != TrainingDatasetLifecycleStore.ReadStrategy.MATERIALIZED
+                || version.state() != State.PUBLISHED || !version.definition().retentionUntil().isAfter(clock.instant())
                 || !version.published().orElseThrow().manifestSha256().equals(range.manifestSha256())) {
             throw new WebApplicationException("Training Dataset version is not readable", Response.Status.CONFLICT);
         }
@@ -182,13 +224,14 @@ public final class TrainingDatasetsResource {
         var id = def.key().id();
         var published = version.published().orElse(null);
         var job = version.export().orElse(null);
+        boolean reference = def.strategy() == TrainingDatasetLifecycleStore.ReadStrategy.SNAPSHOT;
         return new VersionMetadata(id.catalogName(), id.schemaName(), id.datasetName(), def.key().version(),
                 version.state().name(), job == null ? null : job.generation(),
-                published == null ? null : published.manifestSha256(),
-                published == null ? null : published.schemaSha256(), def.columns(),
+                version.readManifestSha256().orElse(null), def.outputSchemaSha256(), def.columns(),
                 published == null ? null : Map.of("all", published.rowCount()),
-                TrainingDatasetLifecycleStore.ORDER_VERSION, 0, def.retentionUntil().toEpochMilli(),
-                job == null ? null : job.jobId());
+                reference ? null : TrainingDatasetLifecycleStore.ORDER_VERSION, reference ? null : 0,
+                def.retentionUntil().toEpochMilli(), job == null ? null : job.jobId(),
+                def.strategy().name(), reference ? "SNAPSHOT_SQL" : "MATERIALIZED_RANGE");
     }
 
     private static Response.ResponseBuilder noStore(Response.ResponseBuilder builder) {

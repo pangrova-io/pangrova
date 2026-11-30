@@ -248,7 +248,8 @@ VeloxPlanConverter::convertExtensionSingleRel(
     }
     if (envelope.has_artifact_build()) {
       return convertArtifactBuild(
-          envelope.artifact_build(), input, input_type);
+          envelope.artifact_build(), input, input_type,
+          relation_output_schemas_.at(&ext_rel.input()));
     }
     if (envelope.has_table_function() &&
         pangrova::capability::isGeneratedValuesOverlay(

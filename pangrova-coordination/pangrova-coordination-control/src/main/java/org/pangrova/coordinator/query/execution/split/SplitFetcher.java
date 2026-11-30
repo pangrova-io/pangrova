@@ -145,6 +145,8 @@ public final class SplitFetcher {
         CatalogHandle catalog = registry.getCatalog(desc.catalogName());
         ConnectorSession session = SessionContextConverter.toConnectorSession(
                 context, desc.catalogName(), desc.schemaName());
+        var expectedFence = context.snapshotReadFence();
+        expectedFence.ifPresent(fence -> requireSnapshotCatalog(catalog, desc, fence));
         var metadata = catalog.getMetadata(session);
         var binding = desc.readBinding().orElseGet(() -> metadata.bindRead(session,
                 applySnapshotOverride(resolveTableHandle(catalog, session, desc), desc, snapshotOverrides)));
@@ -155,6 +157,12 @@ public final class SplitFetcher {
             throw new PangrovaException(PangrovaErrorCode.CONNECTOR_SPLIT_FETCH_FAILED,
                     "Selected planning snapshot differs from execution selector: " + desc.qualifiedName());
         }
+        expectedFence.ifPresent(fence -> {
+            if (binding.snapshotId().isEmpty() || binding.snapshotId().orElseThrow() != fence.snapshot()
+                    || !fence.sourceIdentity().equals(binding.sourceIdentity())) {
+                throw new IllegalStateException("Immutable snapshot read lost exact source binding");
+            }
+        });
         ConnectorTableHandle tableHandle = binding.handle();
 
         java.util.Set<String> tableColumnSet = new java.util.LinkedHashSet<>(desc.tableColumns());
@@ -186,7 +194,19 @@ public final class SplitFetcher {
                 stage.forSource(stage.remainingSplits() - splits.size(), fileGranularity));
         int previousCount = splits.size();
         drainSource(source, splits, stage.deadlineNanos(), nativeBinding::bind);
+        expectedFence.ifPresent(fence -> requireSnapshotCatalog(catalog, desc, fence));
         LOG.debug("event=splits_fetched table={} splitCount={}", desc.qualifiedName(), splits.size() - previousCount);
+    }
+
+    private static void requireSnapshotCatalog(CatalogHandle catalog, SplitSourceDescriptor source,
+            QuerySession.SnapshotReadFence fence) {
+        var key = org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors.tableKey(
+                source.catalogName(), source.schemaName(), source.tableName());
+        var binding = org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory.from(catalog.getDescriptor());
+        if (!fence.source().equals(key) || !fence.catalogSha256().equals(
+                org.pangrova.common.crypto.Sha256Digests.sha256Hex(binding.toByteArray()))) {
+            throw new IllegalStateException("Immutable snapshot read catalog deployment changed");
+        }
     }
 
     private static ConnectorTableHandle applySnapshotOverride(

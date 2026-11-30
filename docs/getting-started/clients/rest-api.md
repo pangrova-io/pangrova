@@ -410,28 +410,65 @@ malformed or conflicting replies. Logical outcomes require the exact requested
 contract. `CANCEL_ACCEPTED`, `ALREADY_TERMINAL` and `NOT_FOUND` are not physical
 execution or network-drain evidence; even a 404 from an unrelated proxy is rejected.
 
-## Training Dataset range reads
+## Versioned Dataset reads
 
-Training Dataset lifecycle SQL creates and publishes an explicit version
-asynchronously. A completed PUBLISH statement is a submission acknowledgement,
-not a published manifest. The following routes are available only when the
-Coordinator has durable Training Dataset and tenant authorization services.
-All require the authenticated owning principal and current tenant, resource and
-publication authorization.
+Dataset lifecycle SQL creates a logical version with an explicit read strategy.
+See [Dataset SQL](../../sql-reference/versioning.md#dataset-versions). A completed
+MATERIALIZED PUBLISH statement is a submission acknowledgement, not a published
+artifact manifest. SNAPSHOT publication establishes retained logical identity
+without an export job. In either case, inspect the authoritative state before
+reading. The following legacy-named routes require a Coordinator with durable
+Dataset and tenant authorization services. All require the authenticated owning
+principal and current tenant, resource and publication authorization.
 
 | Method | Route | Result |
 | --- | --- | --- |
 | GET | `/v1/training-datasets/{catalog}/{schema}/{name}/versions/{version}` | Exact version metadata and state |
-| POST | `/v1/training-datasets/next-page` | Authorized bounded prefix of the exact immutable logical range |
+| POST | `/v1/training-datasets/{catalog}/{schema}/{name}/versions/{version}/open-snapshot` | Ordinary authorized snapshot query and Flight endpoint |
+| POST | `/v1/training-datasets/next-page` | Authorized bounded prefix of an immutable materialized range |
 | POST | `/v1/training-datasets/open-range` | One authorized immutable range and signed Worker endpoint |
 | DELETE | `/v1/training-datasets/reads/{readId}` | 204 close/cancel intent; not physical drain evidence |
 
 Version metadata contains `catalog`, `schema`, `name`, positive `version`,
 `state`, `generation`, `manifestSha256`, `schemaSha256`, ordered `columns`,
-`splitRowCounts`, `orderVersion`, `epoch`, `retentionUntilEpochMs` and `jobId`.
-Manifest fields are populated when a durable manifest exists. Only a retained
-`PUBLISHED` version admits new reads. The first contract supports split
-`all`, epoch 0 and order version `artifact-manifest-order-v1`.
+`splitRowCounts`, `orderVersion`, `epoch`, `retentionUntilEpochMs`, `jobId`,
+`readStrategy` and `readCapability`. Manifest fields are populated when a durable
+publication exists. Only an unexpired `PUBLISHED` version admits new reads.
+
+| Strategy | Capability | Published manifest | Physical fields |
+| --- | --- | --- | --- |
+| `SNAPSHOT` | `SNAPSHOT_SQL` | Logical source, selection, schema, policy and retention identity | `generation`, `splitRowCounts`, `orderVersion`, `epoch`, `jobId` have no value |
+| `MATERIALIZED` | `MATERIALIZED_RANGE` | Exact immutable output manifest | Generation, row counts, order, epoch and export job identity |
+
+### Ordinary snapshot read
+
+Send exactly this body to the version-specific `open-snapshot` route:
+
+```json
+{ "manifestSha256": "<exact published logical SHA-256>" }
+```
+
+The response contains `manifestSha256`, `readId` (the normal query ID),
+`resultEndpoint` (the ordinary Flight endpoint), and
+`admissionDeadlineEpochMs`. The client must stop delivery by that deadline;
+it is not a guarantee that Workers have drained. The server reauthorizes the
+current owner, validates the immutable source and plan, and runs the complete
+published projection through ordinary query execution. No client projection,
+ordinal range, epoch or cursor is accepted. Query status at the originating
+ingress must confirm FINISHED after consuming the stream; EOF alone does not
+prove success. If status cannot be confirmed, fail the read rather than silently
+retrying it. Close through the common read DELETE route. The source remains
+held until normal execution retirement proves all participants are drained.
+Snapshot mode exposes no count, stable row order, or resumable position.
+Reopening is a new authorized query beginning at the start of the same logical
+version. Current snapshot eligibility is one retained Iceberg source and a
+deterministic scan/filter/projection.
+
+### Materialized range reads
+
+The materialized wire contract retains split `all`, epoch 0 and order version
+`artifact-manifest-order-v1` as fixed compatibility values, not a training
+policy or schedule.
 
 Submit the exact manifest identity and a nonempty half-open global ordinal
 interval, with a unique ordered column projection:
@@ -502,7 +539,7 @@ sent through a different Coordinator; the execution owner observes durable
 close intent and cancels the exact query. Closing or expiring a ticket is
 never evidence of physical release. Normal and recovered exact Worker drain
 receipts settle the durable read lease before reclamation can advance.
-The initial client is documented in [Python training datasets](python-training.md),
+The client is documented in [Python Dataset reads](python-training.md),
 with a distinct [live acceptance procedure](python-acceptance.md).
 
 ### Troubleshooting

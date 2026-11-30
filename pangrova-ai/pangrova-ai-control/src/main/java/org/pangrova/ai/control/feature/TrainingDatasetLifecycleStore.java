@@ -23,6 +23,8 @@ public interface TrainingDatasetLifecycleStore {
     String ORDER_VERSION = "artifact-manifest-order-v1";
     int MAX_INDEX_PAGE_OBJECTS = 256;
 
+    enum ReadStrategy { SNAPSHOT, MATERIALIZED }
+
     enum State { DEFINED, PUBLISHING, PUBLISHED, FAILED, RETIRING, RETIRED }
 
     enum PinState { ABSENT, INTENDED, PINNED, RELEASING, RELEASED }
@@ -51,7 +53,13 @@ public interface TrainingDatasetLifecycleStore {
     }
 
     record Definition(Key key, Source source, List<String> columns, String outputSchemaBase64,
-                      String outputSchemaSha256, Instant retentionUntil, String pinOwner) {
+                      String outputSchemaSha256, Instant retentionUntil, String pinOwner,
+                      ReadStrategy strategy, String sourceCatalogSha256) {
+        public Definition(Key key, Source source, List<String> columns, String outputSchemaBase64,
+                String outputSchemaSha256, Instant retentionUntil, String pinOwner) {
+            this(key, source, columns, outputSchemaBase64, outputSchemaSha256, retentionUntil, pinOwner,
+                    ReadStrategy.MATERIALIZED, null);
+        }
         public Definition {
             Objects.requireNonNull(key);
             Objects.requireNonNull(source);
@@ -66,6 +74,10 @@ public interface TrainingDatasetLifecycleStore {
             }
             Objects.requireNonNull(retentionUntil);
             requireText(pinOwner, "pin owner");
+            Objects.requireNonNull(strategy);
+            if (strategy == ReadStrategy.SNAPSHOT || sourceCatalogSha256 != null) {
+                requireDigest(sourceCatalogSha256);
+            }
         }
     }
 
@@ -100,8 +112,52 @@ public interface TrainingDatasetLifecycleStore {
         }
     }
 
+    /** Logical reference publication has no object/row counts or artifact realization. */
+    record SnapshotPublication(String manifestSha256, String sourceReadIdentity, Instant publishedAt) {
+        private static final int MAX_SOURCE_READ_IDENTITY_LENGTH = 2048;
+
+        public SnapshotPublication {
+            requireDigest(manifestSha256);
+            requireText(sourceReadIdentity, "source read identity");
+            if (sourceReadIdentity.length() > MAX_SOURCE_READ_IDENTITY_LENGTH) {
+                throw new IllegalArgumentException("Source read identity is oversized");
+            }
+            Objects.requireNonNull(publishedAt);
+        }
+    }
+
+    /** Canonical logical reference identity; format-specific physical manifests stay separate. */
+    static String snapshotManifestSha256(Definition definition, TrainingDatasetVersion version,
+            String principal, String authorizationSha256, String sourceReadIdentity) {
+        if (definition.strategy() != ReadStrategy.SNAPSHOT
+                || !definition.key().equals(new Key(version.id(), version.version()))) {
+            throw new IllegalArgumentException("Snapshot fingerprint requires its exact logical Dataset definition");
+        }
+        requireDigest(authorizationSha256);
+        requireText(sourceReadIdentity, "source read identity");
+        var source = definition.source();
+        var key = definition.key();
+        var fields = List.of("snapshot-dataset-v1", key.id().tenantId(), key.id().catalogName(),
+                key.id().schemaName(), key.id().datasetName(), Long.toString(key.version()), source.id(),
+                source.snapshot(), source.format(), source.uuid(), source.location(), source.schemaFingerprint(),
+                definition.sourceCatalogSha256(), sourceReadIdentity, definition.outputSchemaSha256(),
+                version.definitionSha256(), version.normalizedPlanSha256(), principal, authorizationSha256,
+                Long.toString(definition.retentionUntil().toEpochMilli()));
+        var digest = org.pangrova.common.crypto.Sha256Digests.sha256();
+        for (String field : fields) {
+            byte[] bytes = field.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            digest.update(java.nio.ByteBuffer.allocate(Integer.BYTES).putInt(bytes.length).array());
+            digest.update(bytes);
+        }
+        return java.util.HexFormat.of().formatHex(digest.digest());
+    }
+
     record Version(Definition definition, State state, PinState pinState, Optional<Intent> intent,
-                   Optional<Export> export, Optional<Published> published) {
+                   Optional<Export> export, Optional<Published> published, Optional<SnapshotPublication> snapshot) {
+        public Version(Definition definition, State state, PinState pinState, Optional<Intent> intent,
+                Optional<Export> export, Optional<Published> published) {
+            this(definition, state, pinState, intent, export, published, Optional.empty());
+        }
         public Version {
             Objects.requireNonNull(definition);
             Objects.requireNonNull(state);
@@ -109,27 +165,57 @@ public interface TrainingDatasetLifecycleStore {
             Objects.requireNonNull(intent);
             Objects.requireNonNull(export);
             Objects.requireNonNull(published);
+            Objects.requireNonNull(snapshot);
+            boolean reference = definition.strategy() == ReadStrategy.SNAPSHOT;
+            if ((reference && (export.isPresent() || published.isPresent())) || (!reference && snapshot.isPresent())) {
+                throw new IllegalArgumentException("Dataset publication differs from its read strategy");
+            }
             if (state == State.PUBLISHED && (pinState != PinState.PINNED || intent.isEmpty()
-                    || export.isEmpty() || published.isEmpty())) {
+                    || (reference ? snapshot.isEmpty() : export.isEmpty() || published.isEmpty()))) {
                 throw new IllegalArgumentException("Published Training Dataset authority is incomplete");
             }
+        }
+
+        public Optional<String> readManifestSha256() {
+            return definition.strategy() == ReadStrategy.SNAPSHOT
+                    ? snapshot.map(SnapshotPublication::manifestSha256) : published.map(Published::manifestSha256);
         }
     }
 
     record ReadRequest(Key key, String manifestSha256, String principal, String readId,
-                       long start, long stop, List<String> columns, String workerId,
+                       Long start, Long stop, List<String> columns, String workerId,
                        String workerIncarnation, String ownerId, String ownerIncarnation,
-                       long ownerFence, Instant expiresAt) {
+                       long ownerFence, Instant expiresAt, ReadStrategy strategy) {
+        public ReadRequest(Key key, String manifestSha256, String principal, String readId, long start, long stop,
+                List<String> columns, String workerId, String workerIncarnation, String ownerId,
+                String ownerIncarnation, long ownerFence, Instant expiresAt) {
+            this(key, manifestSha256, principal, readId, start, stop, columns, workerId, workerIncarnation,
+                    ownerId, ownerIncarnation, ownerFence, expiresAt, ReadStrategy.MATERIALIZED);
+        }
+
+        public static ReadRequest snapshot(Key key, String manifestSha256, String principal, String readId,
+                List<String> columns, String ownerId, String ownerIncarnation, long ownerFence, Instant expiresAt) {
+            return new ReadRequest(key, manifestSha256, principal, readId, null, null, columns, null, null,
+                    ownerId, ownerIncarnation, ownerFence, expiresAt, ReadStrategy.SNAPSHOT);
+        }
         public ReadRequest {
             Objects.requireNonNull(key);
             requireDigest(manifestSha256);
             requireText(principal, "read principal");
             requireText(readId, "read id");
-            requireText(workerId, "worker id");
-            requireText(workerIncarnation, "worker incarnation");
+            Objects.requireNonNull(strategy);
+            if (strategy == ReadStrategy.MATERIALIZED) {
+                requireText(workerId, "worker id");
+                requireText(workerIncarnation, "worker incarnation");
+                if (start == null || stop == null || start < 0 || stop < start) {
+                    throw new IllegalArgumentException("Invalid materialized read bounds");
+                }
+            } else if (start != null || stop != null || workerId != null || workerIncarnation != null) {
+                throw new IllegalArgumentException("Snapshot read cannot claim materialized range or Worker identity");
+            }
             requireText(ownerId, "execution owner");
             requireText(ownerIncarnation, "execution owner incarnation");
-            if (start < 0 || stop < start || ownerFence <= 0) {
+            if (ownerFence <= 0) {
                 throw new IllegalArgumentException("Invalid Training Dataset read bounds");
             }
             columns = List.copyOf(columns);
@@ -141,7 +227,11 @@ public interface TrainingDatasetLifecycleStore {
     record ReadLease(ReadRequest request, String generation, ReadState state) {
         public ReadLease {
             Objects.requireNonNull(request);
-            requireText(generation, "generation");
+            if (request.strategy() == ReadStrategy.MATERIALIZED) {
+                requireText(generation, "generation");
+            } else if (generation != null) {
+                throw new IllegalArgumentException("Snapshot read has no artifact generation");
+            }
             Objects.requireNonNull(state);
         }
     }
@@ -206,6 +296,9 @@ public interface TrainingDatasetLifecycleStore {
                        GenerationDispatchSpec dispatch, List<GenerationPage> pages,
                        String storageAuthorityBase64, Instant now);
 
+    /** Publishes a retained logical source identity without creating a physical realization. */
+    Version markSnapshotPublished(Key key, SnapshotPublication publication, Intent intent, Instant now);
+
     /** Marks the dataset published only if the generic export's immutable publication exists. */
     Version markPublished(Key key, GenerationManifest manifest, Intent intent, Instant now);
 
@@ -243,6 +336,9 @@ public interface TrainingDatasetLifecycleStore {
     ReadLease prepareRead(ReadRequest request, Intent intent, Instant now);
 
     Optional<ReadLease> findRead(String tenantId, String readId);
+
+    /** Reconciles exact ordinary query retirement; absence only counts after a fenced durable read admission. */
+    boolean reconcileSnapshotRead(ReadRequest request, Instant now);
 
     /** Internal recovered-drain lookup of the server-generated globally unique execution ID. */
     Optional<ReadLease> findReadByExecution(String readId);

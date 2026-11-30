@@ -1264,6 +1264,23 @@ void validateArtifactWrite(
        !output.has_storage_authority() || !output.encryption_key_ref().empty())) {
     throw std::runtime_error("Invalid ordered tabular output cohort admission");
   }
+  if (output.has_tabular_output_schema() !=
+      (output.tabular_output_cohort() == proto::TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1)) {
+    throw std::runtime_error("Ordered tabular export requires its exact frozen output schema");
+  }
+  if (output.has_tabular_output_schema()) {
+    const auto serialized = output.tabular_output_schema().SerializeAsString();
+    const auto digest = hex(sha256(serialized.data(), serialized.size()));
+    if (output.dependencies_size() != 2 ||
+        output.dependencies(0).kind() != "SOURCE_SNAPSHOT" ||
+        output.dependencies(0).id() != output.source_id() ||
+        output.dependencies(0).version() != output.source_snapshot() ||
+        output.dependencies(1).kind() != "TABULAR_OUTPUT_SCHEMA" ||
+        output.dependencies(1).id() != "named-struct-v1" ||
+        output.dependencies(1).version() != digest) {
+      throw std::runtime_error("Frozen tabular output schema is not bound to exact dependency provenance");
+    }
+  }
   std::unordered_set<std::string> expected_source_ids;
   const bool source_map = output.work_kind() ==
       proto::ARTIFACT_WORK_KIND_SOURCE_MAP;

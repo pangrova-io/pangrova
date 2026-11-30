@@ -228,14 +228,14 @@ class TrainingDatasetReadPlanTest {
         var format = BuiltInCapabilityCatalog.tabularExportFormat();
         var identity = new TabularExportManifestCodec.Identity("tenant", artifact, GenerationOutputTypeIds.TABULAR_EXPORT,
                 "generation", source.id(), source.snapshot(), GenerationExecutionKind.EXPORT,
-                GenerationDependencySet.sourceSnapshot(source.id(), source.snapshot()),
+                GenerationDependencySet.sourceSnapshotWithOutputSchema(source.id(), source.snapshot(), schemaSha),
                 GenerationEmptyPartitionPolicy.ALLOW_ZERO_ROWS, format.getFormatId(), format.getMajorVersion(),
-                format.getMinorVersion(), schemaSha, format.getWriterBuildId());
+                format.getMinorVersion(), java.util.HexFormat.of().formatHex(format.getSchemaSha256().toByteArray()), format.getWriterBuildId());
         var summary = TabularExportManifestCodec.summarize(identity, objects);
         var manifest = new GenerationManifest("tenant", "job", artifact, identity.artifactType(),
                 "generation", source.id(), source.snapshot(), identity.executionKind(), identity.dependencySet(),
                 identity.emptyPartitionPolicy(), identity.formatId(), identity.formatMajor(), identity.formatMinor(),
-                schemaSha, identity.writerBuildId(), summary.manifestUri(), summary.manifestSha256(),
+                identity.schemaSha256(), identity.writerBuildId(), summary.manifestUri(), summary.manifestSha256(),
                 summary.objectCount(), summary.rowCount(), summary.totalBytes(), NOW);
         var version = new TrainingDatasetLifecycleStore.Version(def, TrainingDatasetLifecycleStore.State.PUBLISHED,
                 TrainingDatasetLifecycleStore.PinState.PINNED, Optional.of(intent), Optional.of(export),

@@ -251,10 +251,10 @@ public final class JdbcFeatureCatalogStore implements FeatureCatalogStore {
                         result.getString("dataset_name")),
                 result.getLong("version"), result.getString("owner_principal"),
                 textMap(json, "source_snapshots"), longMap(json, "feature_versions"),
-                text(json, "label"), result.getBytes("normalized_plan"),
+                json.has("label") ? text(json, "label") : null, result.getBytes("normalized_plan"),
                 result.getString("normalized_plan_sha256"),
                 FeatureSplitKind.valueOf(result.getString("split_kind")), result.getLong("split_seed"),
-                json.get("split").toString(), json.get("schema").toString(),
+                json.has("split") ? json.get("split").toString() : "{\"kind\":\"ALL\"}", json.get("schema").toString(),
                 json.get("lineage").toString(), definition,
                 result.getString("definition_sha256"), getInstant(result, "created_at"));
     }

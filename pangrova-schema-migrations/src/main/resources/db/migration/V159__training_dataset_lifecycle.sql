@@ -1,5 +1,5 @@
--- A Training Dataset definition is immutable. Its independent lifecycle owns one
--- exact source incarnation/snapshot, one durable Native export and read leases.
+-- A dataset definition owns a retained logical source. Materialization is an
+-- explicit strategy, not a prerequisite for a versioned snapshot read.
 -- Existing metadata-only versions remain metadata-only until explicitly rebuilt.
 ALTER TABLE training_dataset_versions DROP CONSTRAINT chk_training_dataset_split_kind;
 ALTER TABLE training_dataset_versions ADD CONSTRAINT chk_training_dataset_split_kind
@@ -17,6 +17,8 @@ CREATE TABLE training_dataset_lifecycle (
     source_uuid               VARCHAR(512) NOT NULL,
     source_location           VARCHAR(2048) NOT NULL,
     source_schema_fingerprint VARCHAR(512) NOT NULL,
+    source_catalog_sha256     VARCHAR(64),
+    read_strategy             VARCHAR(16) NOT NULL DEFAULT 'MATERIALIZED',
     columns_json              JSONB NOT NULL,
     output_schema_bytes       BYTEA NOT NULL,
     output_schema_sha256      VARCHAR(64) NOT NULL,
@@ -36,6 +38,9 @@ CREATE TABLE training_dataset_lifecycle (
     manifest_object_count     BIGINT,
     manifest_total_bytes      BIGINT,
     published_at              TIMESTAMPTZ(6),
+    snapshot_manifest_sha256  VARCHAR(64),
+    snapshot_source_identity  VARCHAR(2048),
+    snapshot_published_at     TIMESTAMPTZ(6),
     updated_at                TIMESTAMPTZ(6) NOT NULL,
     cleanup_retry_at          TIMESTAMPTZ(6),
     publication_retry_at      TIMESTAMPTZ(6),
@@ -58,8 +63,18 @@ CREATE TABLE training_dataset_lifecycle (
             AND storage_authority_bytes IS NOT NULL AND octet_length(storage_authority_bytes) > 0)),
     CHECK (state <> 'DEFINED' OR (pin_state = 'ABSENT' AND publication_principal IS NULL AND job_id IS NULL)),
     CHECK (pin_state = 'ABSENT' OR publication_principal IS NOT NULL),
-    CHECK (state <> 'PUBLISHED' OR (pin_state = 'PINNED' AND job_id IS NOT NULL
-        AND manifest_sha256 IS NOT NULL AND published_at IS NOT NULL)),
+    CHECK (read_strategy IN ('SNAPSHOT', 'MATERIALIZED')),
+    CHECK (source_catalog_sha256 IS NULL OR source_catalog_sha256 ~ '^[0-9a-f]{64}$'),
+    CHECK (read_strategy <> 'SNAPSHOT' OR (source_catalog_sha256 IS NOT NULL AND job_id IS NULL
+        AND manifest_sha256 IS NULL)),
+    CHECK ((snapshot_manifest_sha256 IS NULL AND snapshot_source_identity IS NULL AND snapshot_published_at IS NULL)
+        OR (read_strategy='SNAPSHOT' AND snapshot_manifest_sha256 IS NOT NULL AND snapshot_manifest_sha256 ~ '^[0-9a-f]{64}$'
+            AND snapshot_source_identity IS NOT NULL AND snapshot_source_identity <> ''
+            AND snapshot_published_at IS NOT NULL)),
+    CHECK (state <> 'PUBLISHED' OR (pin_state = 'PINNED' AND (
+        (read_strategy='MATERIALIZED' AND job_id IS NOT NULL AND manifest_sha256 IS NOT NULL AND published_at IS NOT NULL)
+        OR (read_strategy='SNAPSHOT' AND snapshot_manifest_sha256 IS NOT NULL AND snapshot_published_at IS NOT NULL)))),
+
     CHECK ((manifest_sha256 IS NULL AND manifest_schema_sha256 IS NULL AND manifest_row_count IS NULL
         AND manifest_object_count IS NULL AND manifest_total_bytes IS NULL AND published_at IS NULL)
         OR (manifest_sha256 IS NOT NULL AND manifest_schema_sha256 IS NOT NULL
@@ -77,11 +92,12 @@ CREATE TABLE training_dataset_read_leases (
     schema_name       VARCHAR(255) NOT NULL,
     dataset_name      VARCHAR(255) NOT NULL,
     version           BIGINT NOT NULL,
-    generation        VARCHAR(128) NOT NULL,
+    generation        VARCHAR(128),
+    read_strategy     VARCHAR(16) NOT NULL DEFAULT 'MATERIALIZED',
     manifest_sha256   VARCHAR(64) NOT NULL,
     principal         VARCHAR(512) NOT NULL,
-    range_start       BIGINT NOT NULL,
-    range_stop        BIGINT NOT NULL,
+    range_start       BIGINT,
+    range_stop        BIGINT,
     projection_json   JSONB NOT NULL,
     state             VARCHAR(16) NOT NULL DEFAULT 'PREPARING',
     worker_id         VARCHAR(255),
@@ -98,11 +114,14 @@ CREATE TABLE training_dataset_read_leases (
     FOREIGN KEY (tenant_id, catalog_name, schema_name, dataset_name, version)
         REFERENCES training_dataset_lifecycle(tenant_id, catalog_name, schema_name, dataset_name, version),
     CHECK (manifest_sha256 ~ '^[0-9a-f]{64}$'),
-    CHECK (range_start >= 0 AND range_stop >= range_start),
+    CHECK ((read_strategy='MATERIALIZED' AND generation IS NOT NULL AND range_start IS NOT NULL
+            AND range_stop IS NOT NULL AND range_start >= 0 AND range_stop >= range_start
+            AND worker_id IS NOT NULL AND worker_incarnation IS NOT NULL)
+        OR (read_strategy='SNAPSHOT' AND generation IS NULL AND range_start IS NULL AND range_stop IS NULL
+            AND worker_id IS NULL AND worker_incarnation IS NULL)),
     CHECK (jsonb_typeof(projection_json) = 'array' AND jsonb_array_length(projection_json) > 0),
     CHECK (state IN ('PREPARING', 'ACTIVE', 'CLOSING', 'DRAINED')),
     CHECK ((worker_id IS NULL) = (worker_incarnation IS NULL)),
-    CHECK (state <> 'ACTIVE' OR worker_id IS NOT NULL),
     CHECK (owner_fence > 0 AND expires_at > created_at),
     CHECK ((state = 'DRAINED') = (drained_at IS NOT NULL))
 );

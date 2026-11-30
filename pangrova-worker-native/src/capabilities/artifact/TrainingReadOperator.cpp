@@ -183,11 +183,18 @@ class TrainingReadOperator final : public facebook::velox::exec::Operator {
       leases_.push_back(std::move(materialized));
     }
     pool_ = std::make_shared<memory::ColumnarMemoryPool>(operatorCtx_->pool()->shared_from_this());
+    const auto fields = velox::schema::fields(detail.source_schema());
+    std::vector<int> required;
+    for (size_t column = 0; column < fields.size(); ++column) {
+      if (!velox::schema::nullable(fields[column].type)) {
+        required.push_back(static_cast<int>(column));
+      }
+    }
     auto result = VerifiedTabularRangeReader::open(std::move(objects),
         tabularExportPhysicalSchema(node_->sourceType(), operatorCtx_->pool()),
         {detail.projection().begin(), detail.projection().end()},
         detail.range_stop() - detail.range_start(), context.max_object_bytes,
-        context.max_batch_bytes, pool_.get(), [this] { return stopped(); });
+        context.max_batch_bytes, pool_.get(), [this] { return stopped(); }, std::move(required));
     if (!result.ok()) throw std::runtime_error("Invalid training range objects");
     reader_ = std::move(*result);
   }

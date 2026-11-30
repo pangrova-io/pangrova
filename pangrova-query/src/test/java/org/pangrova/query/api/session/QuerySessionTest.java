@@ -106,6 +106,26 @@ class QuerySessionTest {
     }
 
     @Test
+    void immutableSnapshotReadFenceBelongsOnlyToIssuedSelectorAndSurvivesCopies() {
+        var session = new QuerySession("query", Map.of(), null, "tenant",
+                Optional.of(new UnusedAuthority("query")), trace)
+                .withSourceSnapshots(Map.of("lake.raw.source", 42L));
+        var fence = new QuerySession.SnapshotReadFence("lake.raw.source", 42, "exact-source",
+                "a".repeat(64), "b".repeat(64));
+        var guarded = session.withSnapshotReadFence(fence);
+        assertThat(guarded.withSessionProperties(Map.of("schema", "raw")).snapshotReadFence()).contains(fence);
+        assertThat(guarded.withTraceContext(trace).snapshotReadFence()).contains(fence);
+        assertThat(guarded.withPublicationRevision(java.util.OptionalLong.of(1)).snapshotReadFence()).contains(fence);
+        assertThatThrownBy(() -> guarded.withTenantId("other")).hasMessageContaining("admitted tenant");
+        assertThatThrownBy(guarded::withInternalMaterializationExecution).hasMessageContaining("issued source selectors");
+        assertThatThrownBy(() -> guarded.withSourceSnapshots(Map.of("lake.raw.source", 43L)))
+                .hasMessageContaining("issued source selectors");
+        assertThatThrownBy(() -> new QuerySession("query", Map.of(), null, "tenant", Optional.empty(), trace)
+                .withSourceSnapshots(Map.of("lake.raw.source", 42L)).withSnapshotReadFence(fence))
+                .hasMessageContaining("issued source selectors");
+    }
+
+    @Test
     void missingCorrelationCannotDiscoverAnImplicitProvider() {
         assertThatThrownBy(() -> new QuerySession("query", Map.of(), null, null, Optional.empty(), null))
                 .isInstanceOf(NullPointerException.class).hasMessageContaining("traceContext");

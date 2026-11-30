@@ -43,7 +43,8 @@ class VerifiedTabularRangeReader final {
       uint64_t maximum_object_bytes,
       uint64_t maximum_batch_bytes,
       arrow::MemoryPool* pool,
-      std::function<bool()> cancelled);
+      std::function<bool()> cancelled,
+      std::vector<int> required_source_fields = {});
 
   ~VerifiedTabularRangeReader();
   VerifiedTabularRangeReader(const VerifiedTabularRangeReader&) = delete;
@@ -62,17 +63,19 @@ class VerifiedTabularRangeReader final {
       std::shared_ptr<arrow::Schema> source_schema, std::vector<int> included,
       std::vector<int> reorder, std::shared_ptr<arrow::Schema> output_schema,
       uint64_t maximum_batch_bytes, arrow::MemoryPool* pool,
-      std::function<bool()> cancelled);
+      std::function<bool()> cancelled, std::vector<int> required_source_fields);
 
   arrow::Status live() const;
   arrow::Status verify(OpenedFile& object);
-  arrow::Status validateBatch(const arrow::RecordBatch& batch) const;
+  arrow::Status validateBatch(const arrow::RecordBatch& batch,
+      const std::vector<int>& included) const;
   arrow::Result<std::shared_ptr<arrow::ipc::RecordBatchStreamReader>> projectedReader(
       const OpenedFile& object) const;
 
   std::shared_ptr<arrow::Schema> source_schema_;
   std::vector<int> included_;
   std::vector<int> reorder_;
+  std::vector<int> required_source_fields_;
   std::shared_ptr<arrow::Schema> output_schema_;
   const uint64_t maximum_batch_bytes_;
   arrow::MemoryPool* const pool_;

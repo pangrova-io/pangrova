@@ -40,17 +40,19 @@ public final class TrainingDatasetMetadataTasks {
 
     private static StatementResult row(Version version, StatementCategory category) {
         var key = version.definition().key();
-        var columns = List.of("catalog_name", "schema_name", "dataset_name", "version", "state", "job_id",
-                "generation", "manifest_sha256", "schema_sha256", "row_count", "retention_until_epoch_ms");
+        var columns = List.of("catalog_name", "schema_name", "dataset_name", "version", "state",
+                "read_strategy", "job_id", "generation", "manifest_sha256", "schema_sha256", "row_count",
+                "retention_until_epoch_ms");
         var result = TypedRow.builder()
                 .putString("catalog_name", key.id().catalogName())
                 .putString("schema_name", key.id().schemaName())
                 .putString("dataset_name", key.id().datasetName())
                 .putLong("version", key.version())
                 .putString("state", version.state().name())
+                .putString("read_strategy", version.definition().strategy().name())
                 .putString("job_id", version.export().map(export -> export.jobId()).orElse(null))
                 .putString("generation", version.export().map(export -> export.generation()).orElse(null))
-                .putString("manifest_sha256", version.published().map(value -> value.manifestSha256()).orElse(null))
+                .putString("manifest_sha256", version.readManifestSha256().orElse(null))
                 .putString("schema_sha256", version.definition().outputSchemaSha256())
                 .putRaw("row_count", version.published().map(value -> value.rowCount()).orElse(null))
                 .putLong("retention_until_epoch_ms", version.definition().retentionUntil().toEpochMilli()).build();

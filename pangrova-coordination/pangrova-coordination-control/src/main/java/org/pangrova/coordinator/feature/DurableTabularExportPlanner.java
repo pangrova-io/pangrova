@@ -23,12 +23,16 @@ import org.pangrova.generation.submission.GenerationDispatchSpecFactory;
 import org.pangrova.generation.api.graph.GenerationStageGraph;
 
 import com.google.protobuf.ByteString;
+import io.substrait.proto.NamedStruct;
+import io.substrait.proto.Type;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner;
 import org.pangrova.coordinator.generation.ProtectedSourceSchemaVerifier;
 import org.pangrova.planner.analysis.AuthorizedRelation;
+import org.pangrova.protocol.substrait.SubstraitPlanCodec;
+import org.pangrova.protocol.substrait.SubstraitRelationLayout;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.generation.api.job.GenerationDispatchSpec;
 import org.pangrova.generation.api.job.GenerationJob;
@@ -126,8 +130,11 @@ final class DurableTabularExportPlanner {
                 : TrainingExportPartitionPlanner.plan(compiled, splits);
         GenerationPlan plan = TabularExportPlanBuilder.build(compiled.planBytes());
         DeferredAuthorizationScope authorizationScope = authorizationScope(feature, compiled);
+        var physicalSchema = storageScope == null ? null : trainingOutputSchema(compiled);
+        String physicalSchemaSha256 = physicalSchema == null ? ""
+                : Sha256Digests.sha256Hex(physicalSchema.toByteArray());
         ExportIdentity identity = exportIdentity(feature, sourceSnapshot, requestedBy, compiled,
-                authorizationScope, storageScopeDigest,
+                authorizationScope, storageScopeDigest, physicalSchemaSha256,
                 allocation.map(TrainingExportPartitionPlanner.Allocation::sha256).orElse("fixed-topology"));
         ArtifactWriteBinding output = outputBinding(
                 plan, identity.artifactId(), identity.generation(), identity.sourceId(),
@@ -141,6 +148,7 @@ final class DurableTabularExportPlanner {
             }
             output = output.toBuilder().setStorageAuthority(storage)
                     .setTabularOutputCohort(TabularOutputCohort.TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1)
+                    .setTabularOutputSchema(physicalSchema)
                     .build();
         }
         var sinkBuilder = OperatorBinding.newBuilder()
@@ -167,9 +175,27 @@ final class DurableTabularExportPlanner {
         return new Prepared(request, job, dispatch, pages, storage);
     }
 
+    static NamedStruct trainingOutputSchema(AuthorizedRelation compiled) {
+        try {
+            var plan = SubstraitPlanCodec.parse(compiled.planBytes());
+            if (plan.getRelationsCount() != 1 || !plan.getRelations(0).hasRoot()) {
+                throw validation("Training export requires exactly one canonical relational root");
+            }
+            var schema = SubstraitRelationLayout.rootSchema(plan.getRelations(0).getRoot());
+            if (!schema.getNamesList().equals(compiled.outputNames())
+                    || schema.getStruct().getNullability() != Type.Nullability.NULLABILITY_REQUIRED) {
+                throw validation("Training physical schema differs from compiled projection");
+            }
+            return schema;
+        } catch (java.io.IOException invalidPlan) {
+            throw validation("Training export physical schema cannot be decoded");
+        }
+    }
+
     private ExportIdentity exportIdentity(
             ExportDefinition feature, String sourceSnapshot, String principal, AuthorizedRelation compiled,
-            DeferredAuthorizationScope authorizationScope, String storageScopeDigest, String allocationDigest) {
+            DeferredAuthorizationScope authorizationScope, String storageScopeDigest, String physicalSchemaSha256,
+            String allocationDigest) {
         String tenantId = feature.tenantId();
         String artifactId = feature.artifactId();
         String generation = Sha256Digests.sha256Hex(
@@ -179,6 +205,7 @@ final class DurableTabularExportPlanner {
                         + "\n" + DeferredAuthorizationScopeCodec.sha256(authorizationScope)
                         + (storageScopeDigest.isEmpty() ? "" : "\ntraining-storage-v1:" + storageScopeDigest
                                 + "\ntraining-tabular-output-ordered-chunks-v1"
+                                + "\ntraining-output-schema-v1:" + physicalSchemaSha256
                                 + "\ntraining-partition-allocation-v1:" + allocationDigest))
                         .getBytes(StandardCharsets.UTF_8));
         String tenantScope = Sha256Digests.sha256Hex(tenantId).substring(0, 32);
@@ -187,8 +214,10 @@ final class DurableTabularExportPlanner {
                 + artifactDigest.substring(0, 32) + ":" + generation;
         String stagingUri = baseArtifactUri + "/v2/tenants/" + tenantScope
                 + "/exports/" + artifactDigest + "/generation-" + generation;
-        GenerationDependencySet dependencies = GenerationDependencySet.sourceSnapshot(
-                feature.sourceTable(), sourceSnapshot);
+        GenerationDependencySet dependencies = physicalSchemaSha256.isEmpty()
+                ? GenerationDependencySet.sourceSnapshot(feature.sourceTable(), sourceSnapshot)
+                : GenerationDependencySet.sourceSnapshotWithOutputSchema(
+                        feature.sourceTable(), sourceSnapshot, physicalSchemaSha256);
         return new ExportIdentity(
                 tenantId, feature.sourceTable(), artifactId, generation,
                 jobId, stagingUri, dependencies);

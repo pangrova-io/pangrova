@@ -4,6 +4,7 @@
 #include "engine/velox/plan/ArtifactBuildOperator.h"
 
 #include <openssl/evp.h>
+#include <arrow/type.h>
 
 #include <algorithm>
 #include <array>
@@ -24,6 +25,10 @@
 #include "engine/memory/ColumnarMemoryPool.h"
 #include "engine/resource/TaskObjectReadBudget.h"
 #include "engine/velox/serde/CanonicalArrowBatchBridge.h"
+#include "engine/velox/plan/CanonicalPlanSchema.h"
+#include "capabilities/capability/CanonicalPhysicalTypes.h"
+#include "capabilities/capability/FunctionContractEncoding.h"
+
 #include "indexing/text/bm25/Bm25CorpusStats.h"
 #include "vector/diskann/DiskAnnBuilder.h"
 #include "vector/hnsw/HnswIndex.h"
@@ -365,11 +370,24 @@ void ArtifactBuildOperator::openExportWriter() {
         "Tabular cohort requires exact scoped Worker storage");
     export_cohort_pool_ = std::make_shared<memory::ColumnarMemoryPool>(
         operatorCtx_->pool()->shared_from_this());
+    VELOX_USER_CHECK(config_.output.has_tabular_output_schema(),
+        "Tabular cohort requires exact frozen output schema");
+    const auto canonical = capability::canonicalPhysicalSchema(config_.output.tabular_output_schema());
+    const auto frozen = artifact::tabularExportPhysicalSchema(canonical, operatorCtx_->pool());
+    const auto actual = artifact::tabularExportPhysicalSchema(export_input_type_, operatorCtx_->pool());
+    VELOX_USER_CHECK(frozen->Equals(*actual, true),
+        "Tabular export Arrow schema differs from frozen output schema");
+    const auto fields = schema::fields(config_.output.tabular_output_schema());
+    std::vector<int> required;
+    for (size_t column = 0; column < fields.size(); ++column) {
+      if (!schema::nullable(fields[column].type)) required.push_back(static_cast<int>(column));
+    }
     export_cohort_writer_ = std::make_unique<artifact::OrderedTabularChunkWriter>(
-        export_scratch_path_, artifact::tabularExportPhysicalSchema(export_input_type_, operatorCtx_->pool()),
+        export_scratch_path_, frozen,
         export_cohort_pool_.get(),
         std::min(artifact::kTabularChunkMaximumBytes, config_.task.max_input_bytes / 2),
-        max_bytes, artifact::kTabularCohortMaximumObjects, [this] { return exportCancelled(); });
+        max_bytes, artifact::kTabularCohortMaximumObjects, [this] { return exportCancelled(); },
+        std::move(required));
     return;
   }
   if (config_.output.has_storage_authority() &&
@@ -481,6 +499,10 @@ void ArtifactBuildOperator::buildAndPublish() {
         VELOX_USER_CHECK_LE(report.ByteSizeLong(), artifact::kTabularCohortMaximumReportBytes,
                             "Tabular export cohort report exceeds its metadata bound");
       }
+    }
+    if (orderedCohort()) {
+      report.set_tabular_output_schema_sha256(
+          capability::functionContractDigest(config_.output.tabular_output_schema()));
     }
     const auto elapsed = std::chrono::steady_clock::now() - export_started_;
     report.mutable_usage()->set_cpu_nanos(

@@ -95,11 +95,12 @@ final class JdbcTrainingReadIndex {
                 || !export.generation().equals(manifest.generation())
                 || !version.definition().source().snapshot().equals(manifest.sourceSnapshot())
                 || !version.definition().source().id().equals(manifest.sourceId())
-                || !version.definition().outputSchemaSha256().equals(manifest.schemaSha256())) {
+                || !manifest.dependencySet().hasOutputSchema(manifest.sourceId(), manifest.sourceSnapshot(),
+                        version.definition().outputSchemaSha256())) {
             throw new IllegalStateException("Training Dataset manifest belongs to a different export");
         }
         try (var statement = connection.prepareStatement("""
-                SELECT g.* FROM tabular_export_generations g JOIN artifact_build_jobs j
+                SELECT g.*,j.dependency_set_sha256 FROM tabular_export_generations g JOIN artifact_build_jobs j
                   ON g.tenant_id=j.tenant_id AND g.job_id=j.job_id
                 WHERE g.tenant_id=? AND g.artifact_id=? AND g.generation=? AND g.job_id=?
                   AND g.state='ACTIVE' AND j.state='PUBLISHED' FOR SHARE OF g,j
@@ -118,6 +119,7 @@ final class JdbcTrainingReadIndex {
 
     private static boolean matchesManifestRow(GenerationManifest manifest, ResultSet rows) throws SQLException {
         return manifest.manifestSha256().equals(rows.getString("manifest_sha256"))
+                && manifest.dependencySet().sha256().equals(rows.getString("dependency_set_sha256"))
                 && manifest.schemaSha256().equals(rows.getString("schema_sha256"))
                 && manifest.sourceId().equals(rows.getString("source_id"))
                 && manifest.sourceSnapshot().equals(rows.getString("source_snapshot"))

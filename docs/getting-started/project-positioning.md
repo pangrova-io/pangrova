@@ -5,9 +5,10 @@ description: "Pangrova's core problems, advantages, target customers, competitiv
 
 # Project Positioning, Value, and Target Customers
 
-Pangrova is a distributed SQL query engine for open lakehouses. It brings business analytics,
-data processing, and AI retrieval into a shared query and governance framework, helping
-enterprises reuse their Apache Iceberg / Apache Paimon data assets.
+Pangrova is an open lakehouse data foundation, built around distributed SQL,
+versioned data access, governed files, durable publication and snapshot-aware
+indexing and retrieval. It helps enterprises reuse open table and object-storage
+assets, including Iceberg, Paimon and managed Lance within their documented limits.
 
 The strongest use case to validate is retrieval over existing lakehouse data constrained by
 business conditions and permissions, followed by relational analysis. The intended value is
@@ -47,16 +48,15 @@ Filtered ANN, hybrid retrieval, and reranking have support and qualification bou
 Syntax examples do not establish support for arbitrary combinations. See the
 [vector search reference](../sql-reference/functions/vector-search.md).
 
-### Separate Scripts and Pipelines for AI Data Processing
+### Fragmented File and Dataset Access
 
-Classification, summarization, extraction, and embedding generation often run in external
-programs before their outputs are written back to the data platform. Pangrova exposes SQL
-functions such as `AI_EMBED` and `AI_COMPLETE` so data engineers can invoke models through
-familiar SQL workflows.
-
-Model serving, credentials, network access, and runtime resources still require configuration.
-Model calls run on the Worker side; the Coordinator handles planning and admission. See the
-[AI function reference](../sql-reference/functions/ai-functions.md).
+Structured tables and large file payloads often have separate discovery, access and
+retention workflows. Pangrova aims to bind typed metadata and governed FILE references
+to reusable snapshot versions, avoiding unnecessary data copies and payload reads.
+External tools own modality-specific processing and training; they consume the
+resulting data through open SQL, Flight and SDK interfaces. Optional external
+model invocation may derive values; it is not a model serving or orchestration
+commitment. See [Product Boundary](../architecture/product-boundary.md).
 
 ### Misaligned Data, Model, and Index Versions
 
@@ -156,9 +156,10 @@ combination is not implied.
 - **Enterprise knowledge and business queries:** retrieve documents within departmental
   permissions and valid versions, then join tickets, customers, or projects. Validate
   permissions, version bindings, retrieval quality, and end-to-end latency.
-- **Feedback and content processing:** classify, summarize, or extract information from
-  reviews, tickets, or documents, then aggregate the results. Validate output quality,
-  model-call failure semantics, resource use, and result publication.
+- **Governed multimodal curation:** join structured records with document or image
+  references, select a retained Dataset version, and deliver its authorized data to an
+  external application. Validate immutable source identity, bounded streaming, retention
+  and repeat reads without requiring the engine to host or train a model.
 
 ## Competitive Positioning
 

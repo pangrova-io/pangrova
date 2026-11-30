@@ -49,6 +49,9 @@ final class FeatureExportStageGraph {
                 .collect(java.util.stream.Collectors.toSet());
         for (var stage : topologicalStages(graph)) {
             boolean terminal = "OUTPUT".equals(stage.taskType());
+            if (terminal && sink.getOutputArtifact().hasTabularOutputSchema()) {
+                requireTrainingSchema(stage, sink);
+            }
             var plan = terminal ? TabularExportPlanBuilder.build(stage.serializedPlan().planBytes()).planBytes()
                     : stage.serializedPlan().planBytes();
             try {
@@ -80,6 +83,20 @@ final class FeatureExportStageGraph {
                 edge.partitionCount(), edge.batchSerde().name(), edge.requireComplete())).toList();
         return new Prepared(new GenerationStageGraph(GenerationStageGraph.FORMAT_VERSION,
                 GenerationGraphPurpose.RELATIONAL_EXPORT, stages, edges, List.of()), List.copyOf(pages));
+    }
+
+    private static void requireTrainingSchema(AuthorizedStageGraph.SerializedStage stage, OperatorBinding sink) {
+        try {
+            var plan = org.pangrova.protocol.substrait.SubstraitPlanCodec.parse(stage.serializedPlan().planBytes());
+            if (plan.getRelationsCount() != 1 || !plan.getRelations(0).hasRoot()
+                    || !SubstraitRelationLayout.rootSchema(plan.getRelations(0).getRoot())
+                            .equals(sink.getOutputArtifact().getTabularOutputSchema())) {
+                throw new IllegalArgumentException(
+                        "Training terminal fragment differs from its frozen physical schema");
+            }
+        } catch (com.google.protobuf.InvalidProtocolBufferException failure) {
+            throw new IllegalArgumentException("Training terminal fragment schema is invalid", failure);
+        }
     }
 
     private static List<AuthorizedStageGraph.SerializedStage> topologicalStages(AuthorizedStageGraph graph) {

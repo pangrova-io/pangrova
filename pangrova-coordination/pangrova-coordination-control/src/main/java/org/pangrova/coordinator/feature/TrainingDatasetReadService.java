@@ -5,6 +5,7 @@ import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadRequest;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadState;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadStrategy;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.enums.ResultDisposition;
@@ -58,6 +59,8 @@ public final class TrainingDatasetReadService {
     private final TrainingDatasetLifecycleStore lifecycle;
     private final ReadSubmitter submitRead;
     private final Consumer<String> cancelRead;
+    private final SnapshotDispatcher dispatchSnapshot;
+    private final java.util.function.Predicate<String> queryRetired;
     private final Function<String, QueryOperation> enterReadOperation;
     private final Supplier<WorkerSelector> workerPlacement;
     private final Supplier<TaskDispatcher> taskDispatch;
@@ -72,6 +75,11 @@ public final class TrainingDatasetReadService {
     private interface ReadSubmitter {
         CompletionStage<QuerySubmissionResult> submit(String readId, String label, QuerySession session,
                 QueryExecutionPort.AdmittedRead read);
+    }
+
+    @FunctionalInterface
+    private interface SnapshotDispatcher {
+        CompletionStage<QueryDispatchOutcome> dispatch(QueryStateMachine state, String sql, QuerySession session);
     }
 
     private static final class PendingRead {
@@ -95,6 +103,8 @@ public final class TrainingDatasetReadService {
         // exact owner instances; cancellation is intent, never drain proof.
         submitRead = queryOwner::submitAdmittedRead;
         cancelRead = queryOwner::cancelQuery;
+        dispatchSnapshot = executionOwner::dispatchAsync;
+        queryRetired = executionOwner::isQueryRetired;
         enterReadOperation = taskOwner::enterQueryOperation;
         workerPlacement = executionOwner::workerSelector;
         taskDispatch = executionOwner::taskDispatcher;
@@ -106,7 +116,8 @@ public final class TrainingDatasetReadService {
             throw new IllegalArgumentException("Invalid training read timeout");
         }
         taskOwner.addExecutionDrainListener(this::localDrained);
-        taskOwner.addQueryRetirementListener(localReads::remove);
+        taskOwner.addQueryRetirementListener(readId -> localReads.computeIfPresent(readId,
+                (id, pending) -> pending.request.strategy() == ReadStrategy.SNAPSHOT ? pending : null));
     }
 
     /** External requests contain exactly version/range/projection, never file locations or execution grants. */
@@ -202,6 +213,78 @@ public final class TrainingDatasetReadService {
         }).whenComplete((result, failure) -> {
             if (failure != null) ResourceCloser.closeAll(failure, () -> cancelRead.accept(readId));
         });
+    }
+
+    /** Ordinary snapshot SQL stream; deliberately no ordinal range or resumable-split guarantee. */
+    public record OpenedSnapshot(String manifestSha256, String readId, ResultEndpoint resultEndpoint,
+                                 long admissionDeadlineEpochMs) { }
+
+    /** Opens an admitted ordinary SQL query against the exact retained source. */
+    public CompletionStage<OpenedSnapshot> openSnapshot(Key key, String manifestSha256, QuerySession caller) {
+        if (!key.id().tenantId().equals(caller.tenantId()) || manifestSha256 == null
+                || !manifestSha256.matches("[0-9a-f]{64}")) {
+            throw new IllegalArgumentException("Invalid Dataset snapshot read identity");
+        }
+        String readId = UUID.randomUUID().toString();
+        return submitRead.submit(readId, "DATASET SNAPSHOT READ", caller.withQueryId(readId),
+                (state, session) -> dispatchSnapshot(key, manifestSha256, state, session))
+                .thenApply(result -> {
+                    if (!readId.equals(result.queryId()) || result.resultDisposition() != ResultDisposition.STREAM
+                            || result.resultEndpoint() == null || result.state() == QueryState.FAILED
+                            || result.state() == QueryState.CANCELLED) {
+                        throw new IllegalStateException("Dataset snapshot did not establish an ordinary query result");
+                    }
+                    var lease = lifecycle.findRead(key.id().tenantId(), readId).orElseThrow();
+                    var request = lease.request();
+                    if (lease.state() != ReadState.ACTIVE || request.strategy() != ReadStrategy.SNAPSHOT
+                            || !request.key().equals(key) || !request.manifestSha256().equals(manifestSha256)
+                            || !request.expiresAt().isAfter(clock.instant())) {
+                        throw new IllegalStateException("Dataset snapshot read lost its exact admission");
+                    }
+                    return new OpenedSnapshot(manifestSha256, readId, result.resultEndpoint(),
+                            request.expiresAt().toEpochMilli());
+                }).whenComplete((result, failure) -> {
+                    if (failure != null) ResourceCloser.closeAll(failure, () -> cancelRead.accept(readId));
+                });
+    }
+
+    private CompletionStage<QueryDispatchOutcome> dispatchSnapshot(Key key, String manifestSha256,
+            QueryStateMachine state, QuerySession session) {
+        var operation = enterReadOperation.apply(session.queryId());
+        try {
+            var anchor = state.journalGrant();
+            if (anchor == null || !state.hasJournalOwnership() || !anchor.executionId().equals(session.queryId())) {
+                throw new IllegalStateException("Dataset snapshot read requires an admitted query owner");
+            }
+            var read = statements.snapshotRead(key, session, manifestSha256);
+            Instant now = clock.instant();
+            Instant expires = Instant.ofEpochMilli(Math.min(now.plus(timeout).toEpochMilli(),
+                    Math.min(anchor.expiresAt().toEpochMilli(),
+                            read.version().definition().retentionUntil().toEpochMilli())));
+            var request = ReadRequest.snapshot(key, manifestSha256, session.userIdentity().principal(),
+                    session.queryId(), read.version().definition().columns(), anchor.ownerId(),
+                    anchor.ownerIncarnation(), anchor.fencingToken(), expires);
+            var pending = new PendingRead(request);
+            if (localReads.putIfAbsent(session.queryId(), pending) != null) {
+                throw new IllegalStateException("Dataset snapshot read identity was already issued");
+            }
+            if (state.isTerminal()) throw new IllegalStateException("Dataset snapshot read was cancelled");
+            var lease = lifecycle.prepareRead(request, read.intent(), now);
+            if (lease.state() != ReadState.PREPARING || !lease.request().equals(request)) {
+                throw new IllegalStateException("Dataset snapshot read preparation differs from exact query owner");
+            }
+            // Reuse normal SQL planning, scheduling, Native execution and result ownership.
+            return dispatchSnapshot.dispatch(state, read.sql(), read.session()).thenApply(outcome -> {
+                if (outcome.resultDisposition() == ResultDisposition.NONE || state.isTerminal()
+                        || !lifecycle.activateRead(request, clock.instant())) {
+                    throw new IllegalStateException("Dataset snapshot read lost its prepared authority");
+                }
+                return outcome;
+            }).whenComplete((result, failure) -> ResourceCloser.closeAll(failure, operation::close));
+        } catch (RuntimeException | Error failure) {
+            ResourceCloser.closeAll(failure, operation::close);
+            throw failure;
+        }
     }
 
     private CompletionStage<QueryDispatchOutcome> dispatch(Range range, QueryStateMachine state, QuerySession session) {
@@ -331,7 +414,11 @@ public final class TrainingDatasetReadService {
         for (PendingRead pending : localReads.values()) {
             var request = pending.request;
             var lease = lifecycle.findRead(request.key().id().tenantId(), request.readId());
-            if (lease.isPresent() && lease.orElseThrow().state() == ReadState.DRAINED) {
+            if (request.strategy() == ReadStrategy.SNAPSHOT && queryRetired.test(request.readId())) {
+                if (lease.isEmpty() || lifecycle.reconcileSnapshotRead(request, clock.instant())) {
+                    localReads.remove(request.readId(), pending);
+                }
+            } else if (lease.isPresent() && lease.orElseThrow().state() == ReadState.DRAINED) {
                 localReads.remove(request.readId(), pending);
             } else if ((lease.isPresent() && lease.orElseThrow().state() == ReadState.CLOSING)
                     || !request.expiresAt().isAfter(clock.instant())) {
@@ -342,7 +429,7 @@ public final class TrainingDatasetReadService {
 
     private void localDrained(TaskReport report) {
         var pending = localReads.get(report.getAttempt().getQueryOrJobId());
-        if (pending == null) return;
+        if (pending == null || pending.request.strategy() == ReadStrategy.SNAPSHOT) return;
         synchronized (pending) {
             var request = pending.request;
             verifyDrain(request, report);
@@ -359,7 +446,8 @@ public final class TrainingDatasetReadService {
     /** The recovery poll calls this only after validating the original exact task admission seal. */
     public void recoveredDrained(TaskReport report) {
         var lease = lifecycle.findReadByExecution(report.getAttempt().getQueryOrJobId());
-        lease.ifPresent(value -> recordDrained(value.request(), report));
+        lease.filter(value -> value.request().strategy() == ReadStrategy.MATERIALIZED)
+                .ifPresent(value -> recordDrained(value.request(), report));
     }
 
     private void recordDrained(ReadRequest request, TaskReport report) {

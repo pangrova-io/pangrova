@@ -30,7 +30,8 @@ public record QuerySession(
         Map<String, Long> sourceSnapshots,
         Map<String, SnapshotRange> sourceIncrementalRanges,
         boolean internalMaterializationExecution,
-        OptionalLong publicationRevision
+        OptionalLong publicationRevision,
+        Optional<SnapshotReadFence> snapshotReadFence
 ) {
 
     public QuerySession {
@@ -48,6 +49,14 @@ public record QuerySession(
         queryAuthority = checkNotNull(queryAuthority, "queryAuthority must not be null");
         traceContext = checkNotNull(traceContext, "traceContext must not be null");
         publicationRevision = checkNotNull(publicationRevision, "publicationRevision");
+        snapshotReadFence = checkNotNull(snapshotReadFence, "snapshotReadFence");
+        if (snapshotReadFence.isPresent()) {
+            var fence = snapshotReadFence.orElseThrow();
+            if (queryAuthority.isEmpty() || !sourceSnapshots.equals(Map.of(fence.source(), fence.snapshot()))
+                    || !sourceIncrementalRanges.isEmpty() || internalMaterializationExecution) {
+                throw new IllegalArgumentException("Snapshot read fence differs from its issued source selectors");
+            }
+        }
         if (publicationRevision.isPresent() && (publicationRevision.getAsLong() < 0 || queryAuthority.isEmpty())) {
             throw new IllegalArgumentException("Publication revision requires a valid admitted query");
         }
@@ -58,6 +67,38 @@ public record QuerySession(
         });
     }
 
+    /** Exact immutable server-authored read guard, not a client property or a cursor. */
+    public record SnapshotReadFence(String source, long snapshot, String sourceIdentity,
+            String catalogSha256, String planSha256) {
+        public SnapshotReadFence {
+            if (source == null || source.isBlank() || snapshot <= 0
+                    || sourceIdentity == null || sourceIdentity.isBlank()
+                    || catalogSha256 == null || !catalogSha256.matches("[0-9a-f]{64}")
+                    || planSha256 == null || !planSha256.matches("[0-9a-f]{64}")) {
+                throw new IllegalArgumentException("Invalid immutable snapshot read fence");
+            }
+        }
+    }
+
+    /** Compatibility constructor for callers without the optional immutable read fence. */
+    public QuerySession(String queryId, Map<String, String> sessionProperties, UserIdentity userIdentity,
+            String tenantId, Optional<ConnectorQueryAuthority> queryAuthority, ExecutionTraceContext traceContext,
+            Map<String, Long> sourceSnapshots, Map<String, SnapshotRange> sourceIncrementalRanges,
+            boolean internalMaterializationExecution, OptionalLong publicationRevision) {
+        this(queryId, sessionProperties, userIdentity, tenantId, queryAuthority, traceContext, sourceSnapshots,
+                sourceIncrementalRanges, internalMaterializationExecution, publicationRevision, Optional.empty());
+    }
+
+    /** Binds the admitted server-authored read to the actual ordinary compilation and split authority. */
+    public QuerySession withSnapshotReadFence(SnapshotReadFence fence) {
+        if (snapshotReadFence.isPresent() && !snapshotReadFence.orElseThrow().equals(fence)) {
+            throw new IllegalStateException("Snapshot read fence cannot be replaced");
+        }
+        return new QuerySession(queryId, sessionProperties, userIdentity, tenantId,
+                queryAuthority, traceContext, sourceSnapshots, sourceIncrementalRanges,
+                internalMaterializationExecution, publicationRevision, Optional.of(fence));
+    }
+
     /** Creates a context without trusted source selectors. */
     public QuerySession(String queryId, Map<String, String> sessionProperties,
             UserIdentity userIdentity, String tenantId, Optional<ConnectorQueryAuthority> queryAuthority,
@@ -66,10 +107,12 @@ public record QuerySession(
                 Map.of(), Map.of(), false, OptionalLong.empty());
     }
 
+    /** Replaces trace context without weakening trusted execution state. */
     public QuerySession withTraceContext(ExecutionTraceContext context) {
         return new QuerySession(
                 queryId, sessionProperties, userIdentity, tenantId, queryAuthority, context,
-                sourceSnapshots, sourceIncrementalRanges, internalMaterializationExecution, publicationRevision);
+                sourceSnapshots, sourceIncrementalRanges, internalMaterializationExecution,
+                publicationRevision, snapshotReadFence);
     }
 
     /**
@@ -84,22 +127,25 @@ public record QuerySession(
     public QuerySession withSessionProperties(Map<String, String> properties) {
         return new QuerySession(queryId, properties, userIdentity, tenantId,
                 queryAuthority, traceContext, sourceSnapshots, sourceIncrementalRanges,
-                internalMaterializationExecution, publicationRevision);
+                internalMaterializationExecution, publicationRevision, snapshotReadFence);
     }
 
     /** Replaces the resolved tenant, dropping any revision for a different tenant. */
     public QuerySession withTenantId(String resolvedTenantId) {
+        if (snapshotReadFence.isPresent() && !Objects.equals(tenantId, resolvedTenantId)) {
+            throw new IllegalStateException("Snapshot read cannot change its admitted tenant");
+        }
         return new QuerySession(queryId, sessionProperties, userIdentity, resolvedTenantId,
                 queryAuthority, traceContext, sourceSnapshots, sourceIncrementalRanges,
                 internalMaterializationExecution, Objects.equals(tenantId, resolvedTenantId)
-                        ? publicationRevision : OptionalLong.empty());
+                        ? publicationRevision : OptionalLong.empty(), snapshotReadFence);
     }
 
     /** Binds the tenant publication revision returned by execution admission. */
     public QuerySession withPublicationRevision(OptionalLong revision) {
         return new QuerySession(queryId, sessionProperties, userIdentity, tenantId,
                 queryAuthority, traceContext, sourceSnapshots, sourceIncrementalRanges,
-                internalMaterializationExecution, revision);
+                internalMaterializationExecution, revision, snapshotReadFence);
     }
 
     /** Binds the actual engine-owned query lifetime without altering the authenticated actor. */
@@ -109,7 +155,7 @@ public record QuerySession(
         }
         return new QuerySession(queryId, sessionProperties, userIdentity, tenantId,
                 Optional.of(authority), traceContext, sourceSnapshots, sourceIncrementalRanges,
-                internalMaterializationExecution, publicationRevision);
+                internalMaterializationExecution, publicationRevision, snapshotReadFence);
     }
 
     /**
@@ -121,7 +167,7 @@ public record QuerySession(
         }
         return new QuerySession(newQueryId, sessionProperties, userIdentity, tenantId, queryAuthority,
                 traceContext, sourceSnapshots, sourceIncrementalRanges,
-                internalMaterializationExecution, publicationRevision);
+                internalMaterializationExecution, publicationRevision, snapshotReadFence);
     }
 
     /**
@@ -137,7 +183,7 @@ public record QuerySession(
     public QuerySession withSourceSnapshots(Map<String, Long> snapshots) {
         return new QuerySession(queryId, sessionProperties, userIdentity, tenantId,
                 queryAuthority, traceContext, snapshots, sourceIncrementalRanges,
-                internalMaterializationExecution, publicationRevision);
+                internalMaterializationExecution, publicationRevision, snapshotReadFence);
     }
 
     /**
@@ -154,15 +200,18 @@ public record QuerySession(
     public QuerySession withSourceIncrementalRanges(Map<String, SnapshotRange> ranges) {
         return new QuerySession(queryId, sessionProperties, userIdentity, tenantId,
                 queryAuthority, traceContext, sourceSnapshots, ranges,
-                internalMaterializationExecution, publicationRevision);
+                internalMaterializationExecution, publicationRevision, snapshotReadFence);
     }
 
     /** Binds the durable definer identity under which kernel-authored execution runs. */
     public QuerySession withUserIdentity(UserIdentity identity) {
+        if (snapshotReadFence.isPresent() && !Objects.equals(userIdentity, identity)) {
+            throw new IllegalStateException("Snapshot read cannot change its admitted actor");
+        }
         return new QuerySession(queryId, sessionProperties,
                 checkNotNull(identity, "identity must not be null"), tenantId, queryAuthority,
                 traceContext, sourceSnapshots, sourceIncrementalRanges,
-                internalMaterializationExecution, publicationRevision);
+                internalMaterializationExecution, publicationRevision, snapshotReadFence);
     }
 
     /**
@@ -178,6 +227,7 @@ public record QuerySession(
      */
     public QuerySession withInternalMaterializationExecution() {
         return new QuerySession(queryId, sessionProperties, userIdentity, tenantId,
-                queryAuthority, traceContext, sourceSnapshots, sourceIncrementalRanges, true, publicationRevision);
+                queryAuthority, traceContext, sourceSnapshots, sourceIncrementalRanges, true,
+                publicationRevision, snapshotReadFence);
     }
 }
