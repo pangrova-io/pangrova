@@ -88,23 +88,54 @@ pangrova hard nproc 65536
 EOF
 ```
 
-### 1.4 Build Pangrova from Source
+### 1.4 Install a Matching Host Distribution or Build from Source {#install-host-distribution}
 
-The host-based instructions below use a built source checkout at
-`/opt/pangrova` on each node. Use the same source revision on all nodes. Follow
+The release pipeline assembles architecture-qualified host archives named
+`pangrova-<tag-version>-<classifier>.tar.gz` for `linux-x86_64`,
+`linux-aarch_64`, `osx-x86_64` and `osx-aarch_64`. Use these assets only when
+a verified release containing them has actually been published. Choose the same
+release and the matching classifier for every node. Check the archive digest
+against the release `SHA256SUMS`, then extract it into a clean directory and check
+its internal file manifest:
+
+```bash
+# Example Linux x86_64 archive; set VERSION to the actual published version.
+CLASSIFIER=linux-x86_64
+ARCHIVE="pangrova-${VERSION}-${CLASSIFIER}.tar.gz"
+grep -F "  ${ARCHIVE}" SHA256SUMS | sha256sum -c -
+tar -xzf "$ARCHIVE"
+cd "pangrova-${VERSION}-${CLASSIFIER}"
+sha256sum -c SHA256SUMS
+bin/pangrova-coordinator.sh --help
+bin/pangrova-worker.sh --help
+```
+
+On macOS use `shasum -a 256 -c` for SHA-256 verification. Install the directory
+as `/opt/pangrova` and make its log directory writable (or set
+`PANGROVA_LOG_DIR`). The archive contains ordered role classpaths, CLI and
+Shuffle executables, launchers, default configuration and a source provenance
+record. No Maven repository or source checkout is required for launch.
+
+The pipeline still runs complete reusable CI before packaging. macOS archives
+reuse the exact tested same-run Native classifier and raw library. Linux retains
+the pinned self-contained production Docker build and ABI checks rather than
+substituting the dev-release Native binary. Each extracted platform archive
+checks the packaged Java entry points and invokes the real Worker Native loader;
+the raw library and classifier resource must be byte-identical. This is
+packaging and load evidence, not full database or cross-platform deployment
+qualification of those separately built Linux binaries. SHA-256 manifests are
+integrity receipts, not signed attestations. Perform the remaining production
+gates, including real SQL, object storage, failover and upgrade/rollback, for the
+actual candidate. A manual Release workflow dispatch assembles and retains the
+verified artifacts without publishing them; only a tag push may publish.
+
+If no compatible release archive is available, use
 [Build from Source](../getting-started/quickstart.md#build-from-source) for the
-pinned Iceberg SDK, native runtime, and Maven packages. Keep the checkout,
-module `target/` outputs, and Maven runtime dependencies available to the
-`pangrova` service user: the launchers use the packaged module JARs and their
-resolved dependency paths. Copying just the JARs or a native library is not
-sufficient. Make the checkout's `logs/` writable by the service user, or set
-`PANGROVA_LOG_DIR` to a writable location.
-
-The release workflow does not assemble a runnable `pangrova-<version>.tar.gz`.
-For a container-based evaluation instead, see
-[Docker Deployment](docker.md#docker--build-image-from-source) for the
-Buildx/Bake source build and Compose instructions. That path is separate from
-the host-based setup below and does not qualify HA or production readiness.
+pinned Iceberg SDK, Native runtime and Maven packages at one source revision.
+Keep the source checkout, module `target/` outputs and Maven runtime dependencies
+available to the service user. Copying just the JARs or a native library is not
+sufficient. For container-based evaluation, see
+[Docker Deployment](docker.md#docker--build-image-from-source).
 
 ```bash
 # Create directories

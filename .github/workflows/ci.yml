@@ -27,6 +27,7 @@ jobs:
       linux_native: ${{ steps.scope.outputs.linux_native || steps.full.outputs.linux_native }}
       native_matrix: ${{ steps.scope.outputs.native_matrix || steps.full.outputs.native_matrix }}
       performance: ${{ steps.scope.outputs.performance || steps.full.outputs.performance }}
+      python_sdk: ${{ steps.scope.outputs.python_sdk || steps.full.outputs.python_sdk }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -42,6 +43,23 @@ jobs:
         if: github.event_name != 'pull_request'
         id: full
         run: python3 .pangrova/scripts/ci_change_scope.py --full >> "$GITHUB_OUTPUT"
+
+  python-sdk:
+    name: Python SDK (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-24.04
+    needs: change-scope
+    if: needs.change-scope.outputs.python_sdk == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.10', '3.12']
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Test source, base wheel and Flight/PyTorch installed wheel
+        run: bash .pangrova/scripts/test-python-sdk.sh
 
   iceberg-sdk:
     name: Build and test pinned Iceberg SDK
@@ -636,7 +654,7 @@ jobs:
     needs: [change-scope, lint, doc-consistency, dead-stub-detection, iceberg-sdk, static-analysis,
             linux-native, native-build, java-build, native-sanitizers, production-image,
             production-regression,
-            tpch-performance, jmh-benchmarks]
+            tpch-performance, jmh-benchmarks, python-sdk]
     if: always()
     steps:
       - name: Require selected checks to succeed
@@ -664,6 +682,13 @@ jobs:
               raise SystemExit('Missing or invalid performance scope')
           if performance == 'true' and runtime != 'true':
               raise SystemExit('Performance checks require the runtime prerequisites')
+          python_sdk = jobs['change-scope']['outputs'].get('python_sdk')
+          if python_sdk not in {'true', 'false'} or (runtime == 'true' and python_sdk != 'true'):
+              raise SystemExit('Missing or inconsistent Python SDK scope')
+          if os.environ['PR_EVENT'] != 'true' and python_sdk != 'true':
+              raise SystemExit('Push/release validation must select Python SDK checks')
+          if python_sdk == 'true':
+              required.add('python-sdk')
           if runtime == 'true':
               required.update({'dead-stub-detection', 'iceberg-sdk', 'static-analysis', 'linux-native',
                                'java-build', 'production-image', 'production-regression'})

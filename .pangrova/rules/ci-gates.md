@@ -11,7 +11,17 @@ owns PR classification and the Native platform matrix. Do not run every gate loc
 | Java runtime/test PR outside JNI, protocol and SPI owners | Above + Linux Native, JDK 17/21 daily tests, static analysis, same-source production full regression |
 | Native, Worker/JNI, protocol/SPI, packaging, build/config or unknown input PR | Above + all four Native platforms and ASan/UBSan |
 | Production, dependency or benchmark input PR | Above + TPC workload/evidence/transport contracts and JMH comparison |
+| Python SDK/package/tests/examples, SDK guides, Python SDK gate tooling | Python 3.10/3.12 source and installed-wheel contract checks in addition to any selected gates |
 | Protected-branch push or release | Full correctness chain regardless of diff |
+
+Runtime PRs also select Python SDK checks: the public SQL/REST/Flight contracts
+can change outside the Python package. Ordinary docs-only PRs remain lightweight.
+The Python matrix builds a fresh wheel, verifies a standard-library-only install,
+then tests source and the isolated installed wheel with Flight-capable PyArrow
+20.0.0 and the pinned CPU PyTorch 2.5.1 build. Missing tests, skips, dependency
+resolution failure and any selected matrix failure fail the aggregate. These are
+local protocol fixtures, not a live Pangrova deployment: real cluster
+qualification uses the opt-in Python acceptance driver.
 
 Runtime and test resources take precedence over Markdown naming; deleted and renamed
 paths count; an invalid comparison base fails. Website build and deployment belong to

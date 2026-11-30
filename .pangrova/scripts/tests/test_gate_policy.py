@@ -142,6 +142,17 @@ class GitGateTest(unittest.TestCase):
         self.assertEqual([outputs[key] for key in ('runtime', 'native', 'performance')],
                          ['true', 'false', 'true'])
 
+    def test_deleted_or_renamed_python_inputs_keep_sdk_validation(self):
+        name = 'pangrova-client/pangrova-client-python/README.md'
+        self.commit_file(name)
+        self.base = self.git('rev-parse', 'HEAD').strip()
+        (self.root / 'docs').mkdir()
+        self.git('mv', name, 'docs/retired.md')
+        self.git('commit', '-qm', 'rename')
+        output = self.selection()
+        self.assertEqual(output.returncode, 0, output.stderr)
+        self.assertIn('python_sdk=true', output.stdout)
+
     def test_missing_base_fails_instead_of_reporting_no_changes(self):
         self.assertNotEqual(self.selection(base='missing-base').returncode, 0)
 
@@ -267,14 +278,14 @@ class StructuralPolicyTest(unittest.TestCase):
         self.assertIn('setup-native-asan-env.sh --check-tools',
                       SANITIZER_WORKFLOW.read_text())
         self.assertIn('20 GB', action)
-        for workflow_name in ('native-sanitizer.yml', 'native-platform.yml', 'release.yml'):
+        for workflow_name in ('native-sanitizer.yml', 'native-platform.yml'):
             workflow = (ROOT / '.github/workflows' / workflow_name).read_text()
             # A whole Velox tree exceeds the 10 GB repository cache limit and a
             # cold build exceeds the runner disk; cache only the install prefixes.
             self.assertIn('~/.pangrova/velox/deps-install', workflow, workflow_name)
             self.assertIn('~/.cache/ccache', workflow, workflow_name)
             self.assertNotRegex(workflow, r'\n\s+~/\.pangrova/velox\n', workflow_name)
-        for workflow_name in ('native-sanitizer.yml', 'native-platform.yml', 'release.yml'):
+        for workflow_name in ('native-sanitizer.yml', 'native-platform.yml'):
             workflow = (ROOT / '.github/workflows' / workflow_name).read_text()
             matches = list(re.finditer(r'\n  [a-z][a-z0-9-]*:\n', workflow))
             jobs = [workflow[m.end():(matches[index + 1].start() if index + 1 < len(matches)
@@ -336,25 +347,27 @@ class StructuralPolicyTest(unittest.TestCase):
         self.assertIn("'--- error diagnostics ---'", action)
         self.assertIn('working-directory: ${{ inputs.working-directory }}', action)
 
-    def test_macos_release_builds_dependencies_before_lance_and_configure(self):
+    def test_release_keeps_production_abi_and_reuses_tested_macos_artifacts(self):
         release = (ROOT / '.github/workflows/release.yml').read_text()
         native = release.split('  native-build:\n', 1)[1].split('\n  release:', 1)[0]
-        steps = re.split(r'\n      - ', native)
-        tools = next(index for index, step in enumerate(steps)
-                     if 'uses: ./.github/actions/setup-native-build' in step)
-        setup = [(index, step) for index, step in enumerate(steps)
-                 if re.search(r'^\s+run: ./pangrova-worker-native/bin/'
-                              r'setup-native-build-env\.sh\s*$', step, re.MULTILINE)]
-        self.assertEqual(len(setup), 1, 'Release must run the full dependency bootstrap')
-        index, step = setup[0]
-        self.assertIn('if: "!matrix.platform.docker-build"', step)
-        lance = next(index for index, step in enumerate(steps)
-                     if 'run: ./pangrova-worker-native/bin/build-lance-ffi.sh' in step)
-        configure = next(index for index, step in enumerate(steps)
-                         if 'cmake --preset dev-release' in step)
-        self.assertLess(tools, index)
-        self.assertLess(index, lance)
-        self.assertLess(lance, configure)
+        self.assertIn('needs: validation', native)
+        self.assertIn('name: native-library-${{ matrix.platform.name }}', native)
+        self.assertIn('name: native-bundle-${{ matrix.platform.classifier }}', native)
+        self.assertEqual(2, native.count("if: runner.os == 'macOS'"))
+        self.assertEqual(2, native.count('digest-mismatch: error'))
+        self.assertNotIn('setup-native-build-env.sh', native)
+        self.assertNotIn('cmake --preset dev-release', native)
+        self.assertIn('deploy/docker/Dockerfile.native-build', native)
+        self.assertIn('--target output', native)
+        docker = (ROOT / 'deploy/docker/Dockerfile.native-build').read_text()
+        self.assertIn('-DPANGROVA_PRODUCTION_BUILD=ON', docker)
+        self.assertIn('package-native-lib.sh --production', docker)
+        self.assertIn('mvn -B -Pnative-runtime -DskipTests', native)
+        self.assertIn('package-release.py assemble', native)
+        for platform in scope.NATIVE_PLATFORMS:
+            self.assertIn(f"name: {platform['name']}\n", native)
+            self.assertIn(f"runner: {platform['runner']}\n", native)
+            self.assertIn(f"classifier: {platform['classifier']}\n", native)
 
     def test_daily_tests_exclude_end_to_end_suites(self):
         pom = (ROOT / 'pom.xml').read_text()
@@ -454,6 +467,40 @@ class StructuralPolicyTest(unittest.TestCase):
                 self.assertIn('-Dpackaging=jar', install)
 
 
+class PythonScopeTest(unittest.TestCase):
+    def test_python_package_examples_docs_and_contract_changes_select_sdk(self):
+        paths = [
+            'pangrova-client/pangrova-client-python/src/pangrova/client.py',
+            'pangrova-client/pangrova-client-python/pyproject.toml',
+            'pangrova-client/pangrova-client-python/README.md',
+            'pangrova-client/pangrova-client-python/tests/test_flight.py',
+            'pangrova-client/pangrova-client-python/acceptance/live.py',
+            'examples/python/pangrova-sdk.ipynb',
+            'docs/getting-started/clients/python.md',
+            'docs/getting-started/clients/python-training.md',
+            '.pangrova/scripts/test-python-sdk.sh',
+            '.github/workflows/ci.yml',
+            'pangrova-protocol/src/main/java/example/QueryStatus.java',
+            'pangrova-server/pangrova-server-coordinator/src/main/java/example/Query.java',
+            'unknown-build-input.lock',
+        ]
+        for path in paths:
+            with self.subTest(path=path):
+                self.assertTrue(scope.needs_python_sdk([path]))
+        self.assertFalse(scope.needs_python_sdk([]))
+        self.assertFalse(scope.needs_python_sdk(['README.md', 'docs/architecture/overview.md']))
+
+    def test_python_ci_job_is_parallel_and_uses_required_matrix(self):
+        workflow = (WORKFLOWS / 'ci.yml').read_text()
+        job = workflow.split('  python-sdk:\n', 1)[1].split('  iceberg-sdk:\n', 1)[0]
+        self.assertIn("needs: change-scope", job)
+        self.assertIn("if: needs.change-scope.outputs.python_sdk == 'true'", job)
+        self.assertIn("python-version: ['3.10', '3.12']", job)
+        self.assertIn('bash .pangrova/scripts/test-python-sdk.sh', job)
+        self.assertNotIn('continue-on-error', job)
+        aggregate = workflow.split('  validation:\n', 1)[1]
+        self.assertIn('jmh-benchmarks, python-sdk]', aggregate)
+
 class RuntimeScopeTest(unittest.TestCase):
     def test_native_fixture_bootstrap_selects_native_checks(self):
         for path in ('.pangrova/scripts/setup-macos-native-test-docker.sh',
@@ -488,6 +535,7 @@ class RuntimeScopeTest(unittest.TestCase):
         self.assertEqual(outputs['runtime'], 'true')
         self.assertEqual(outputs['native'], 'true')
         self.assertEqual(outputs['performance'], 'false')
+        self.assertEqual(outputs['python_sdk'], 'true')
         matrix = [json.loads(outputs['linux_native']), *json.loads(outputs['native_matrix'])]
         self.assertEqual({item['classifier'] for item in matrix},
                          {'linux-x86_64', 'linux-aarch_64', 'osx-x86_64', 'osx-aarch_64'})
@@ -837,7 +885,16 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.assertIn('workflow_call:', self.workflow)
         self.assertIn('uses: ./.github/workflows/ci.yml', release)
         self.assertIn('needs: [native-build, validation]', release)
-        self.assertIn('name: release-native-bundle-', release)
+        self.assertIn('name: release-dist-', release)
+        self.assertIn('package-release.py collect', release)
+        publish = release.split('  publish:\n', 1)[1]
+        self.assertIn("if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')", publish)
+        self.assertIn('needs: release', publish)
+        self.assertIn('sha256sum -c SHA256SUMS', publish)
+        self.assertIn('files: release-assets/*', publish)
+        self.assertIn('fail_on_unmatched_files: true', publish)
+        self.assertIn('workflow_dispatch:', release)
+        self.assertNotIn('contents: write', release.split('  publish:\n', 1)[0])
         self.assertNotIn('runner: macos-13', self.workflow + release)
 
     def test_reference_generator_is_manual_and_no_longer_a_pr_engine_gate(self):
@@ -851,7 +908,8 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.assertIn("if: github.event_name != 'schedule' || vars.TPC_BENCHMARK_CONFIG_DIR != ''",
                       benchmark)
 
-    def result(self, runtime='false', performance='false', native=None, pr=True, overrides=None):
+    def result(self, runtime='false', performance='false', native=None, pr=True, overrides=None,
+               python_sdk=None, absent=()):
         # Execute the workflow's actual final-check program with synthetic GitHub
         # results. This verifies skip/failure semantics without copying its logic.
         final_job = self.workflow.split('  validation:\n', 1)[1]
@@ -859,11 +917,14 @@ class WorkflowPolicyTest(unittest.TestCase):
         jobs = {name: {'result': 'success'} for name in
                 ['change-scope', 'lint', 'doc-consistency', 'dead-stub-detection',
                  'iceberg-sdk', 'static-analysis', 'linux-native', 'native-build', 'java-build', 'native-sanitizers',
-                 'production-image', 'production-regression', 'tpch-performance', 'jmh-benchmarks']}
+                 'production-image', 'production-regression', 'tpch-performance', 'jmh-benchmarks', 'python-sdk']}
         jobs['change-scope']['outputs'] = {'runtime': runtime, 'performance': performance,
-                                         'native': runtime if native is None else native}
+                                         'native': runtime if native is None else native,
+                                         'python_sdk': runtime if python_sdk is None else python_sdk}
         for name, result in (overrides or {}).items():
             jobs[name]['result'] = result
+        for name in absent:
+            jobs.pop(name)
         return subprocess.run([sys.executable, '-c', program], capture_output=True,
                               text=True, env={**os.environ, 'RESULTS': json.dumps(jobs),
                                               'PR_EVENT': str(pr).lower()})
@@ -891,6 +952,17 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.assertNotEqual(self.result(runtime='false', pr=False).returncode, 0)
         self.assertEqual(self.result(runtime='true', pr=False).returncode, 0)
         self.assertNotEqual(self.result(runtime='true', native='false', pr=False).returncode, 0)
+
+    def test_python_scope_is_required_and_aggregate_is_strict(self):
+        for outcome in ('failure', 'cancelled', 'skipped'):
+            with self.subTest(outcome=outcome):
+                self.assertNotEqual(self.result(python_sdk='true', overrides={'python-sdk': outcome}).returncode, 0)
+        self.assertNotEqual(self.result(python_sdk='true', absent=('python-sdk',)).returncode, 0)
+        self.assertNotEqual(self.result(python_sdk='').returncode, 0)
+        self.assertNotEqual(self.result(runtime='true', python_sdk='false').returncode, 0)
+        self.assertNotEqual(self.result(runtime='true', python_sdk='false', pr=False).returncode, 0)
+        self.assertEqual(self.result(python_sdk='true').returncode, 0)
+        self.assertEqual(self.result(python_sdk='false', overrides={'python-sdk': 'skipped'}).returncode, 0)
 
     def test_java_only_changes_may_skip_standalone_native_sanitizers(self):
         result = self.result(runtime='true', native='false',

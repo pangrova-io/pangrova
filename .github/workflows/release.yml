@@ -4,8 +4,15 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      candidate_tag:
+        description: Tag-shaped name for assembly verification (does not publish)
+        required: true
+        type: string
 
 env:
+  RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.candidate_tag || github.ref_name }}
   MAVEN_ARGS: -C --global-settings ${{ github.workspace }}/.mvn/ci-settings.xml
 
 jobs:
@@ -19,139 +26,37 @@ jobs:
     uses: ./.github/workflows/ci.yml
 
   native-build:
-    name: Native Build (${{ matrix.platform.name }})
+    name: Assemble release distribution (${{ matrix.platform.name }})
+    # The full reusable CI is mandatory. macOS reuses its tested Native bytes;
+    # Linux retains the existing self-contained production ABI build.
+    needs: validation
     runs-on: ${{ matrix.platform.runner }}
+    permissions:
+      contents: read
+      actions: read
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         platform:
           - name: linux-x86_64
-            runner: ubuntu-latest
-            os: linux
-            arch: x86_64
-            lib-ext: so
+            runner: ubuntu-24.04
             classifier: linux-x86_64
-            docker-build: true
+            resource-arch: x86_64
             docker-platform: linux/amd64
           - name: linux-aarch_64
             runner: ubuntu-24.04-arm
-            os: linux
-            arch: aarch64
-            lib-ext: so
             classifier: linux-aarch_64
-            docker-build: true
+            resource-arch: aarch64
             docker-platform: linux/arm64
           - name: osx-x86_64
             runner: macos-15-intel
-            os: osx
-            arch: x86_64
-            lib-ext: dylib
             classifier: osx-x86_64
-            docker-build: false
           - name: osx-aarch_64
             runner: macos-15
-            os: osx
-            arch: aarch64
-            lib-ext: dylib
             classifier: osx-aarch_64
-            docker-build: false
     steps:
       - uses: actions/checkout@v7
 
-      # --- Docker reproducible build (Linux) ---
-      - name: Set up QEMU (cross-arch Docker builds)
-        if: matrix.platform.docker-build
-        uses: docker/setup-qemu-action@v4
-
-      - name: Set up Docker Buildx
-        if: matrix.platform.docker-build
-        uses: docker/setup-buildx-action@v4
-
-      - name: Build native library via Docker (reproducible)
-        if: matrix.platform.docker-build
-        run: |
-          docker buildx build \
-            -f deploy/docker/Dockerfile.native-build \
-            --platform ${{ matrix.platform.docker-platform }} \
-            --target output \
-            --output type=local,dest=native-output \
-            .
-          mkdir -p native-lib
-          cp native-output/libpangrova_native.${{ matrix.platform.lib-ext }} native-lib/
-
-      # --- Direct build (macOS — no Docker) ---
-      - name: Cache dependency archives
-        if: "!matrix.platform.docker-build"
-        uses: actions/cache@v6
-        with:
-          path: ~/.pangrova/velox/archive-cache
-          key: pangrova-v1-archives-release-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pangrova-worker-native/dependency-versions.txt') }}
-
-      - name: Cache native dependency prefixes
-        if: "!matrix.platform.docker-build"
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.pangrova/native-deps
-            ~/.pangrova/velox/deps-install
-          key: pangrova-v1-deps-release-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pangrova-worker-native/dependency-versions.txt', '.github/actions/setup-native-build/action.yml', 'pangrova-worker-native/patches/*') }}
-
-      - name: Cache Velox build layer
-        if: "!matrix.platform.docker-build"
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.pangrova/velox/_build/release/_deps
-            ~/.pangrova/velox/_build/release/lib
-            ~/.pangrova/velox/_build/release/CMakeCache.txt
-          key: pangrova-v1-velox-release-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pangrova-worker-native/dependency-versions.txt', 'pangrova-worker-native/patches/velox-*.patch', 'pangrova-protocol/src/main/resources/function-contracts/execution-selection.json') }}
-
-      - name: Cache compiler results (macOS)
-        if: "!matrix.platform.docker-build"
-        uses: actions/cache@v6
-        with:
-          path: ~/.cache/ccache
-          key: pangrova-ccache-release-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
-          restore-keys: |
-            pangrova-ccache-release-${{ runner.os }}-${{ runner.arch }}-
-
-      - name: Set up native build tools (macOS)
-        if: "!matrix.platform.docker-build"
-        uses: ./.github/actions/setup-native-build
-
-      - name: Build native dependencies (macOS)
-        if: "!matrix.platform.docker-build"
-        run: ./pangrova-worker-native/bin/setup-native-build-env.sh
-
-      - name: Build required Lance C FFI (macOS)
-        if: "!matrix.platform.docker-build"
-        run: ./pangrova-worker-native/bin/build-lance-ffi.sh
-
-      - name: CMake configure (macOS)
-        if: "!matrix.platform.docker-build"
-        run: |
-          source ~/.pangrova/env.sh
-          cmake --preset dev-release -DPANGROVA_BUILD_TESTS=OFF
-        working-directory: pangrova-worker-native
-
-      - name: CMake build (macOS)
-        if: "!matrix.platform.docker-build"
-        run: |
-          cmake --build build
-          mkdir -p ../native-lib
-          cp build/libpangrova_native.${{ matrix.platform.lib-ext }} ../native-lib/
-        working-directory: pangrova-worker-native
-
-      # --- Stage native lib into classifier JAR resource path ---
-      - name: Stage native library for Maven packaging
-        run: |
-          RESOURCE_DIR=pangrova-worker/src/main/resources/META-INF/native/${{ matrix.platform.os }}/${{ matrix.platform.arch }}
-          mkdir -p "${RESOURCE_DIR}"
-          cp native-lib/libpangrova_native.${{ matrix.platform.lib-ext }} "${RESOURCE_DIR}/"
-          echo "Staged native library:"
-          find pangrova-worker/src/main/resources -type f
-
-      # --- Build classifier JAR ---
       - name: Set up JDK 17
         uses: actions/setup-java@v6
         with:
@@ -159,62 +64,169 @@ jobs:
           distribution: 'temurin'
           cache: maven
 
-      - name: Build classifier JAR
-        run: |
-          mvn -B package -pl pangrova-native-bundle \
-            -Dnative.platform.classifier=${{ matrix.platform.classifier }} \
-            -Dnative.resource.dir=${{ github.workspace }}/pangrova-worker/src/main/resources/META-INF/native/${{ matrix.platform.os }}/${{ matrix.platform.arch }} \
-            -Dnative.resource.os=${{ matrix.platform.os }} \
-            -Dnative.resource.arch=${{ matrix.platform.arch }} \
-            -Dnative.library.path=${{ github.workspace }}/pangrova-worker/src/main/resources/META-INF/native/${{ matrix.platform.os }}/${{ matrix.platform.arch }}/libpangrova_native.${{ matrix.platform.lib-ext }} \
-            -DskipTests
-
-      - name: Upload classifier JAR
-        uses: actions/upload-artifact@v7
+      - name: Set up packaging Python
+        uses: actions/setup-python@v7
         with:
-          name: release-native-bundle-${{ matrix.platform.classifier }}
-          path: pangrova-native-bundle/target/pangrova-native-bundle-*-${{ matrix.platform.classifier }}.jar
-          retention-days: 1
+          python-version: '3.12'
 
-      - name: Upload raw native library
-        uses: actions/upload-artifact@v7
-        with:
-          name: release-native-lib-${{ matrix.platform.name }}
-          path: native-lib/libpangrova_native.*
-          retention-days: 1
-
-  release:
-    name: Create Release
-    runs-on: ubuntu-latest
-    needs: [native-build, validation]
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Download all artifacts
+      - name: Download exact validated macOS Native library
+        if: runner.os == 'macOS'
         uses: actions/download-artifact@v8
         with:
-          path: artifacts
-          pattern: release-native-*
+          name: native-library-${{ matrix.platform.name }}
+          path: validated-native
+          digest-mismatch: error
 
-      - name: Set up JDK 17
-        uses: actions/setup-java@v6
+      - name: Download exact validated macOS classifier
+        if: runner.os == 'macOS'
+        uses: actions/download-artifact@v8
         with:
-          java-version: '17'
-          distribution: 'temurin'
-          cache: maven
+          name: native-bundle-${{ matrix.platform.classifier }}
+          path: validated-bundle
+          digest-mismatch: error
+
+      - name: Set up QEMU for the Linux production build
+        if: runner.os == 'Linux'
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Buildx for the Linux production build
+        if: runner.os == 'Linux'
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build the self-contained Linux production JNI
+        if: runner.os == 'Linux'
+        env:
+          DOCKER_PLATFORM: ${{ matrix.platform.docker-platform }}
+        run: |
+          # The pinned Dockerfile enables PANGROVA_PRODUCTION_BUILD and runs
+          # package-native-lib.sh --production (architecture and ABI checks).
+          docker buildx build -f deploy/docker/Dockerfile.native-build \
+            --platform "$DOCKER_PLATFORM" --target output \
+            --output type=local,dest=validated-native .
+
+      - name: Build the Linux production classifier from those exact bytes
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          CLASSIFIER: ${{ matrix.platform.classifier }}
+          RESOURCE_ARCH: ${{ matrix.platform.resource-arch }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          mvn -B package -pl pangrova-native-bundle -DskipTests \
+            -Dnative.platform.classifier="$CLASSIFIER" \
+            -Dnative.resource.dir="$GITHUB_WORKSPACE/validated-native" \
+            -Dnative.resource.os=linux -Dnative.resource.arch="$RESOURCE_ARCH" \
+            -Dnative.library.path="$GITHUB_WORKSPACE/validated-native/libpangrova_native.so"
+          bundles=(pangrova-native-bundle/target/pangrova-native-bundle-*-"$CLASSIFIER".jar)
+          test "${#bundles[@]}" -eq 1
+          mkdir validated-bundle
+          cp "${bundles[0]}" validated-bundle/
+
+      - name: Remove stale reactor artifacts from the runner's Maven cache
+        run: rm -rf -- "$HOME/.m2/repository/org/pangrova"
 
       - name: Install same-run Iceberg SDK
         uses: ./.github/actions/restore-iceberg-sdk
 
-      - name: Build Java modules
-        run: mvn -B clean package -DskipTests -pl '!pangrova-native-bundle'
+      - name: Install validated classifier
+        shell: bash
+        env:
+          CLASSIFIER: ${{ matrix.platform.classifier }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          bundles=(validated-bundle/pangrova-native-bundle-*-"$CLASSIFIER".jar)
+          test "${#bundles[@]}" -eq 1
+          mvn -B install:install-file -Dfile="${bundles[0]}" \
+            -DpomFile=pangrova-native-bundle/pom.xml \
+            -Dclassifier="$CLASSIFIER" -Dpackaging=jar
 
+      - name: Build same-source packaged Java roles
+        # All tests were required by the validation job above. This is a
+        # packaging build using its exact validated Native classifier.
+        run: |
+          mvn -B -Pnative-runtime -DskipTests \
+            -pl pangrova-standalone,pangrova-client/pangrova-client-cli,pangrova-shuffle/pangrova-shuffle-service,pangrova-connector/pangrova-connector-iceberg,pangrova-connector/pangrova-connector-paimon,pangrova-connector/pangrova-connector-lance,'!pangrova-native-bundle' \
+            -am install
+
+      - name: Assemble and verify extracted host distribution
+        env:
+          CLASSIFIER: ${{ matrix.platform.classifier }}
+        run: |
+          python3 deploy/release/package-release.py assemble --project . \
+            --source "$GITHUB_SHA" --tag "$RELEASE_TAG" --classifier "$CLASSIFIER" \
+            --native-dir validated-native --bundle-dir validated-bundle \
+            --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" --output release-output
+
+      - name: Upload verified platform distribution
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-dist-${{ matrix.platform.classifier }}
+          path: release-output/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  release:
+    name: Verify complete release package set
+    runs-on: ubuntu-24.04
+    needs: [native-build, validation]
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up packaging Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Download all verified distributions
+        uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          pattern: release-dist-*
+          digest-mismatch: error
+
+      - name: Verify complete unique release asset set
+        run: |
+          python3 deploy/release/package-release.py collect --project . \
+            --artifact-root artifacts --output release-assets \
+            --source "$GITHUB_SHA" --tag "$RELEASE_TAG" --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT"
+
+      - name: Retain the complete verified release asset set
+        uses: actions/upload-artifact@v7
+        with:
+          name: verified-release-assets
+          path: release-assets/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+          compression-level: 0
+
+  publish:
+    name: Publish tag release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Restore verified release asset set
+        uses: actions/download-artifact@v8
+        with:
+          name: verified-release-assets
+          path: release-assets
+          digest-mismatch: error
+      - name: Verify final upload checksums
+        run: (cd release-assets && sha256sum -c SHA256SUMS)
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
-          files: |
-            artifacts/release-native-bundle-*/pangrova-native-bundle-*.jar
-            artifacts/release-native-lib-*/libpangrova_native.*
+          fail_on_unmatched_files: true
+          files: release-assets/*

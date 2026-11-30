@@ -26,12 +26,11 @@
 
     <!--
       This module is a packaging-only module. It does NOT contain Java source code.
-      The release workflow:
-        1. Builds libpangrova_native.{so,dylib} on each platform via CMake
-        2. Stages the library into the bridge-owned resource root
-           pangrova-worker/src/main/resources/META-INF/native/{os}/{arch}/
-        3. Runs: mvn package -pl pangrova-native-bundle -Dnative.resource.dir=...
-        4. Installs/deploys the JAR with classifier matching the build platform
+      The release workflow retains the self-contained Linux production build
+      and packages its exact output. macOS reuses the Native classifier from
+      the same successful CI run. Both verify raw-library byte identity and
+      canonical resource path before staging the matching host distribution.
+
 
       Development builds skip this module (no native lib to bundle).
     -->

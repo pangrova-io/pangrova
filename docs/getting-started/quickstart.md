@@ -378,10 +378,13 @@ docker compose down
 
 ## Packaged Runtime Layout
 
-The release workflow does not assemble a runnable binary tarball. For the
-current launch paths, use the [source build](#build-from-source) or the
+The release pipeline assembles architecture-qualified host archives. Use a
+verified release archive when one is available; see the
+[host deployment guide](../deployment/distributed.md#install-host-distribution)
+for artifact identity and integrity checks. Otherwise use the
+[source build](#build-from-source) or
 [Docker image build](../deployment/docker.md#docker--build-image-from-source).
-If you stage a packaged runtime, the launchers expect this layout:
+The launchers expect this layout:
 
 | Directory | Purpose |
 |-----------|---------|
@@ -389,6 +392,8 @@ If you stage a packaged runtime, the launchers expect this layout:
 | `etc/` | Default launcher configuration directory; override with `PANGROVA_CONF_DIR` |
 | `lib/<role>/` | Application and dependency JARs and an ordered `classpath.list` for `coordinator`, `worker`, or `standalone` |
 | `cli/` | One `pangrova-client-cli-*-exec.jar`, separate from the service classpaths |
+| `lib/shuffle/` | One `pangrova-shuffle-service-*-exec.jar`, separate from Coordinator and Worker classpaths |
+| `release-provenance.json` and `SHA256SUMS` | Archive source/classifier identity and file integrity (release archive only) |
 | `logs/` | Default directory for daemon logs and PID files |
 
 ## Next Steps
