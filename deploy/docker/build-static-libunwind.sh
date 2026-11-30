@@ -4,6 +4,38 @@
 # an AArch64 shared object (R_AARCH64_ADR_PREL_PG_HI21 on __stack_chk_guard).
 set -euo pipefail
 
+fetch_pinned_archive() {
+    local archive="$1" expected="$2"
+    shift 2
+    local partial="${archive}.part" origin
+    for origin in "$@"; do
+        rm -f -- "$partial"
+        if curl --http1.1 --proto '=https' --proto-redir '=https' --tlsv1.2 \
+            -fsSL --retry 2 --retry-all-errors --retry-max-time 120 \
+            --connect-timeout 20 --max-time 90 "$origin" -o "$partial"; then
+            # A successful response with different bytes is an integrity
+            # failure, not a transport failure to be hidden by another source.
+            if ! printf '%s  %s\n' "$expected" "$partial" | sha256sum -c -; then
+                echo "Pinned archive digest mismatch from $origin" >&2
+                rm -f -- "$partial"
+                return 1
+            fi
+            mv -- "$partial" "$archive"
+            return 0
+        fi
+        echo "Pinned archive transport failed from $origin" >&2
+    done
+    rm -f -- "$partial"
+    echo "All pinned archive transports failed" >&2
+    return 1
+}
+
+# Allow the repository tooling tests to execute the download policy separately
+# from the unchanged PIC build and link qualification.
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+    return 0
+fi
+
 version=1.6.2
 sha256=4a6aec666991fb45d0889c44aede8ad6eb108071c3554fcdff671f9c94794976
 prefix="${PANGROVA_DEPS_PREFIX:?PANGROVA_DEPS_PREFIX is required}"
@@ -11,11 +43,11 @@ work_dir="$(mktemp -d)"
 trap 'rm -rf -- "$work_dir"' EXIT
 archive="$work_dir/libunwind-${version}.tar.gz"
 
-curl --http1.1 --proto '=https' --tlsv1.2 -fsSL --retry 6 --retry-all-errors \
-    --connect-timeout 30 --max-time 300 \
-    "https://download.savannah.nongnu.org/releases/libunwind/libunwind-${version}.tar.gz" \
-    -o "$archive"
-printf '%s  %s\n' "$sha256" "$archive" | sha256sum -c -
+# The upstream GitHub release asset and Savannah host the same release
+# tarball. Do not use GitHub's auto-generated source archive or change the pin.
+fetch_pinned_archive "$archive" "$sha256" \
+    "https://github.com/libunwind/libunwind/releases/download/v${version}/libunwind-${version}.tar.gz" \
+    "https://download.savannah.nongnu.org/releases/libunwind/libunwind-${version}.tar.gz"
 tar -xzf "$archive" -C "$work_dir"
 
 mkdir "$work_dir/build"

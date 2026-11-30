@@ -4,6 +4,7 @@ import org.pangrova.connector.api.commit.NativeWriteFinalization;
 import org.pangrova.connector.api.enums.NativeWriteCommitOutcome;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.persistence.jdbc.api.JdbcConnectionSource;
 import org.pangrova.persistence.jdbc.api.query.ExecutionTransactionFence;
 import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
@@ -45,14 +46,14 @@ public final class JdbcPaimonCatalogAuthority {
         }
     }
 
-    private final DataSource data;
+    private final JdbcConnectionSource connections;
     private final SourceCatalogDeployment deployment;
     private final Security security;
     private final JdbcCatalogWriteGuard guard;
 
     /** Borrows the database pool and the authorities from the trusted catalog assembly. */
     public JdbcPaimonCatalogAuthority(DataSource data, SourceCatalogDeployment deployment, Security security) {
-        this.data = Objects.requireNonNull(data);
+        this.connections = Objects.requireNonNull(data)::getConnection;
         this.deployment = Objects.requireNonNull(deployment);
         this.security = Objects.requireNonNull(security);
         this.guard = new JdbcCatalogWriteGuard(deployment, security.models(), security.tables());
@@ -160,7 +161,7 @@ public final class JdbcPaimonCatalogAuthority {
     }
 
     private <T> T transact(ExecutionAnchor owner, Resolver resolver, Decision<T> decision) {
-        try (var connection = data.getConnection()) {
+        try (var connection = connections.open()) {
             connection.setAutoCommit(false);
             try {
                 AuthorizationTransactionGate.lockPublication(connection);

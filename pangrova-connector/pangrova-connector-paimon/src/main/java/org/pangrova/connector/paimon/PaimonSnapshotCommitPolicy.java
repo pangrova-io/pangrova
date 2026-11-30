@@ -267,7 +267,7 @@ public final class PaimonSnapshotCommitPolicy {
     private static void root(Map<String, Long> roots, String directory, String name, Long size) {
         checkedBytes(name);
         if (name.contains("/") || (size != null && size < 0)
-                || roots.putIfAbsent(directory + name, size == null ? -1L : size) != null) {
+                || roots.putIfAbsent(directory + name, size == null ? Long.valueOf(-1L) : size) != null) {
             throw new IllegalArgumentException("Ambiguous or invalid Paimon snapshot root");
         }
     }
