@@ -3350,6 +3350,7 @@ artifacts:
         - pangrova-persistence-table-api
         - pangrova-table
       test:
+        - pangrova-common
         - pangrova-connector-api
         - pangrova-table
         - pangrova-testing-kit
