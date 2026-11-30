@@ -39,6 +39,8 @@ class TransportTest(unittest.TestCase):
                 query_id = ticket.ticket.decode()
                 cls.flight_reads.append(query_id)
                 sql = cls.queries[query_id]
+                if sql == 'SLOW_FLIGHT':
+                    time.sleep(3)
                 table = cls.table.slice(0, 0) if sql == 'EMPTY' else cls.table
                 return flight.RecordBatchStream(table)
         cls.flight = Server(('127.0.0.1', 0))
@@ -140,13 +142,17 @@ class TransportTest(unittest.TestCase):
 
     def test_timeout_and_server_failure_retain_query_identity_and_request_cancel(self):
         client = self.client()
-        for sql, timeout, failure in [('TIMEOUT', 1, 'query-timeout'), ('FAIL', 10, 'server-failed')]:
-            with self.subTest(sql=sql), self.assertRaises(QueryFailure) as context:
-                client.execute(sql, timeout)
-            self.assertEqual(str(context.exception).split(':', 1)[0], failure)
-            self.assertEqual(self.queries[context.exception.query_id], sql)
-            self.assertIn(context.exception.query_id, self.cancellations)
-            self.assertEqual(context.exception.cancellation, 'CANCEL_ACCEPTED')
+        for sql, timeout, failure in [('TIMEOUT', 1, 'query-timeout'), ('SLOW_FLIGHT', 2, 'query-timeout'),
+                                      ('FAIL', 10, 'server-failed')]:
+            with self.subTest(sql=sql):
+                with self.assertRaises(QueryFailure) as context:
+                    client.execute(sql, timeout)
+                self.assertEqual(str(context.exception).split(':', 1)[0], failure, str(context.exception))
+                self.assertEqual(self.queries[context.exception.query_id], sql)
+                self.assertIn(context.exception.query_id, self.cancellations)
+                self.assertEqual(context.exception.cancellation, 'CANCEL_ACCEPTED')
+                if sql == 'SLOW_FLIGHT':
+                    self.assertIn(context.exception.query_id, self.flight_reads)
 
     def test_wrong_credentials_fail_without_a_successful_execution(self):
         os.environ['TPC_TRANSPORT_TEST_TOKEN'] = 'wrong-fixture-token'

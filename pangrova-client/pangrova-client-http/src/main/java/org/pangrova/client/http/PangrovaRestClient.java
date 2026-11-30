@@ -427,7 +427,8 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
             try {
                 return executor.execute(routing.bind(selected, builder.build()));
             } catch (PangrovaConnectionException failure) {
-                if ("REQUEST_TIMEOUT".equals(failure.errorCode()) && remaining <= config.requestTimeout().toMillis()) {
+                if (queryDeadlineOwnsTimeout(failure.errorCode(), remaining, config.requestTimeout(),
+                        httpOwner.client().connectTimeout())) {
                     throw statusDeadline(failure);
                 }
                 throw failure;
@@ -492,6 +493,17 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
                 return CancelOutcome.NOT_FOUND;
             }
         }
+    }
+
+    /** A request deadline also bounds establishment of a fresh HTTP connection. */
+    static boolean queryDeadlineOwnsTimeout(String errorCode, long remainingMillis, Duration requestTimeout,
+            java.util.Optional<Duration> connectionTimeout) {
+        if (remainingMillis == Long.MAX_VALUE) return false;
+        Duration remaining = Duration.ofMillis(remainingMillis);
+        if (remaining.compareTo(requestTimeout) > 0) return false;
+        return "REQUEST_TIMEOUT".equals(errorCode)
+                || ("CONNECTION_TIMEOUT".equals(errorCode)
+                    && connectionTimeout.map(limit -> remaining.compareTo(limit) <= 0).orElse(true));
     }
 
     private static boolean canFailOver(PangrovaClientException failure) {
