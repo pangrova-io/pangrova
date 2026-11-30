@@ -4,6 +4,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.HexFormat;
 import java.util.Objects;
 import java.util.UUID;
@@ -29,7 +30,8 @@ public record PaimonCatalogProposal(UUID tableUuid, String branch, CatalogObject
         var digest = Sha256Digests.sha256();
         digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(DOMAIN.length).array());
         digest.update(DOMAIN);
-        if (!HexFormat.of().formatHex(digest.digest(requestWire)).equals(requestDigest)) {
+        if (!Sha256Digests.isSha256Hex(requestDigest)
+                || !MessageDigest.isEqual(digest.digest(requestWire), HexFormat.of().parseHex(requestDigest))) {
             throw new IllegalArgumentException("Paimon request bytes differ from the prepared wire digest");
         }
     }
