@@ -581,7 +581,12 @@ public final class CoordinatorBootstrap {
         return observability != null ? observability.tracingProvider() : null;
     }
     public MetadataBootstrap getMetadataBootstrap() { return metadataBootstrap; }
-    /** Explicit backward-compatible Java access; not assembled or exposed by the storage server runtime. */
+    /**
+     * Explicit backward-compatible Java access; not assembled or exposed by the storage server runtime.
+     *
+     * @deprecated Retained for existing Java integrations only. New integrations use the public storage catalog
+     *     and SQL APIs rather than the legacy AI infrastructure.
+     */
     @Deprecated(forRemoval = false)
     public synchronized AiInfrastructureStores getAiInfrastructureStores() {
         if (dataCatalogStores == null) return null;
