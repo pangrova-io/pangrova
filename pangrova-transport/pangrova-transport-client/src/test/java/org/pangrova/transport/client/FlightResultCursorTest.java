@@ -34,6 +34,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class FlightResultCursorTest {
     private static final int BATCHES = 96;
@@ -66,6 +67,19 @@ class FlightResultCursorTest {
                 assertThat(fetcher.peakAllocatedBytes()).isPositive().isLessThan(WINDOW_BYTES);
             }
             assertThat(allocator.getAllocatedMemory()).isZero();
+        }
+    }
+
+    @Test
+    void rejectsOversizedActualFlightMessageDespiteLargerArrowAllocator() throws Exception {
+        try (var allocator = new RootAllocator(32L * 1024 * 1024);
+             var producer = new BatchProducer(allocator, false);
+             var server = server(allocator, producer);
+             var fetcher = new FlightResultFetcher(ResultTransportSecurity.systemTrust(false), WINDOW_BYTES, 32 * 1024)) {
+            assertThatThrownBy(() -> fetcher.open(endpoint(server), deadline()))
+                    .isInstanceOf(org.pangrova.transport.client.exception.TransportException.class)
+                    .hasMessageContaining("gRPC message exceeds maximum size 32768");
+            assertThat(fetcher.peakAllocatedBytes()).isLessThan(WINDOW_BYTES);
         }
     }
 

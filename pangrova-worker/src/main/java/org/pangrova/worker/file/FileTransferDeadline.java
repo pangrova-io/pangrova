@@ -23,16 +23,19 @@ final class FileTransferDeadline extends FilterInputStream {
     private final long deadline;
     private final LongSupplier clock;
     private final FileReadWatchdog owner;
+    private final FileReadWatchdog.Reservation reservation;
     private final AtomicBoolean expired = new AtomicBoolean();
     private final AtomicBoolean closing = new AtomicBoolean();
     private final AtomicReference<ScheduledFuture<?>> alarm = new AtomicReference<>();
     private final CompletableFuture<Void> closeComplete = new CompletableFuture<>();
 
-    FileTransferDeadline(InputStream input, long deadline, LongSupplier clock, FileReadWatchdog owner) {
+    FileTransferDeadline(InputStream input, long deadline, LongSupplier clock, FileReadWatchdog owner,
+            FileReadWatchdog.Reservation reservation) {
         super(java.util.Objects.requireNonNull(input, "input"));
         this.deadline = deadline;
         this.clock = java.util.Objects.requireNonNull(clock, "clock");
         this.owner = java.util.Objects.requireNonNull(owner, "owner");
+        this.reservation = java.util.Objects.requireNonNull(reservation, "reservation");
     }
 
     void arm(ScheduledExecutorService scheduler) throws IOException {
@@ -106,7 +109,7 @@ final class FileTransferDeadline extends FilterInputStream {
         return expired.get() ? new IOException("File delivery authorization expired", failure) : failure;
     }
 
-    private void requireActive() throws IOException {
+    void requireActive() throws IOException {
         if (expired.get() || clock.getAsLong() >= deadline) {
             expired.set(true);
             var denied = new IOException("File delivery authorization expired");
@@ -118,6 +121,15 @@ final class FileTransferDeadline extends FilterInputStream {
             throw denied;
         }
         if (closing.get()) throw new IOException("File read is closed");
+    }
+
+    void beginDelivery() throws IOException {
+        requireActive();
+        reservation.beginDelivery();
+    }
+
+    void finishDelivery() {
+        reservation.finishDelivery();
     }
 
     @Override
@@ -132,6 +144,8 @@ final class FileTransferDeadline extends FilterInputStream {
                 failure = closeFailure;
             }
             owner.released(this, failure);
+            if (failure == null) reservation.close();
+            else reservation.failedCleanup(failure);
             if (failure == null) closeComplete.complete(null);
             else closeComplete.completeExceptionally(failure);
         }

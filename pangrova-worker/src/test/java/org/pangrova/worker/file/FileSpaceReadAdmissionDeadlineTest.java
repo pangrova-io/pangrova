@@ -43,7 +43,8 @@ class FileSpaceReadAdmissionDeadlineTest {
         provider.start();
         worker = new FileSpaceFileResource(new ObjectStoreAccessorFactory(java.util.List.of(new org.pangrova.filesystem.s3.object.S3ObjectStoreAccessorProvider(
                 StaticCredentialsProvider.create(AwsBasicCredentials.create("test-access", "test-secret"))))),
-                SECRET, JsonMapperFactory.create(), now::get, event -> {});
+                SECRET, JsonMapperFactory.create(), now::get, event -> {},
+                new FileReadWatchdog(new ManualFileReadAlarm(), 1));
     }
 
     @AfterEach
@@ -110,6 +111,21 @@ class FileSpaceReadAdmissionDeadlineTest {
             assertThatThrownBy(input::read).isInstanceOf(IOException.class).hasMessageContaining("expired");
         }
         assertThat(gets.get()).isEqualTo(1);
+    }
+
+    @Test
+    void activeReadAdmissionPrecedesProviderHeadAndReleasesOnClose() throws IOException {
+        try (var first = worker.read(descriptor(), 0, -1, null).stream()) {
+            int admittedHeads = heads.get();
+            assertThatThrownBy(() -> worker.read(descriptor(), 0, -1, null))
+                    .isInstanceOf(jakarta.ws.rs.ServiceUnavailableException.class);
+            assertThat(heads.get()).isEqualTo(admittedHeads);
+            assertThat(gets.get()).isEqualTo(1);
+        }
+        try (var next = worker.read(descriptor(), 0, -1, null).stream()) {
+            assertThat(next.readAllBytes()).isEqualTo(CONTENT);
+        }
+        assertThat(gets.get()).isEqualTo(2);
     }
 
     private static void assertDenied(org.assertj.core.api.ThrowableAssert.ThrowingCallable operation) {

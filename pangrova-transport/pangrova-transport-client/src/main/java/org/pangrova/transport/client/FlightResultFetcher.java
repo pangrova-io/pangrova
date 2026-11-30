@@ -103,6 +103,7 @@ public final class FlightResultFetcher implements AutoCloseable {
             });
 
     private final BufferAllocator allocator;
+    private final int maxFlightMessageBytes;
     private final ResultTransportSecurity security;
     private final ResultTransportLifecycle lifecycle = new ResultTransportLifecycle();
 
@@ -121,19 +122,30 @@ public final class FlightResultFetcher implements AutoCloseable {
 
     /**
      * Constructor with a configurable Arrow allocator upper bound. The limit is a
-     * hard cap on client-side result buffering (defaults to 512 MiB via the other
-     * constructors); raise or lower it per deployment to bound client memory. A
+     * hard cap on Arrow-managed decoded result buffers (defaults to 512 MiB).
+     * It is not a total client-process or transport RSS cap. A
      * non-positive value is rejected so the cap can never be silently disabled.
      *
      * @param security immutable result TLS policy and optional PEM material
      * @param allocatorLimitBytes positive hard bound for result buffering
      */
     public FlightResultFetcher(ResultTransportSecurity security, long allocatorLimitBytes) {
-        if (allocatorLimitBytes <= 0) {
-            throw new IllegalArgumentException("allocatorLimitBytes must be positive");
-        }
+        this(security, allocatorLimitBytes, ResultFlightLimits.defaultMessageBytes(allocatorLimitBytes));
+    }
+
+    /**
+     * Opens result streams with separate decoded-buffer and incoming FlightData message bounds.
+     * Neither bound alone represents total process RSS. The message cap can be tightened
+     * below the canonical transport ceiling for deployments with smaller individual batches.
+     */
+    public FlightResultFetcher(ResultTransportSecurity security, long allocatorLimitBytes, int maxFlightMessageBytes) {
+        this.maxFlightMessageBytes = ResultFlightLimits.checkedMessageBytes(allocatorLimitBytes, maxFlightMessageBytes);
         this.security = Objects.requireNonNull(security, "security");
         this.allocator = new RootAllocator(allocatorLimitBytes);
+    }
+
+    int maxFlightMessageBytes() {
+        return maxFlightMessageBytes;
     }
 
     /** The Arrow allocator's hard upper bound in bytes (package-private for tests). */
@@ -433,7 +445,8 @@ public final class FlightResultFetcher implements AutoCloseable {
      * termination is verified before releasing client allocation owners.</p>
      */
     private ResultTransportClientOwner buildClient(Location location) {
-        return ResultTransportClientProvider.open(allocator, location, security, lifecycle::registerClient);
+        return ResultTransportClientProvider.open(allocator, location, security, maxFlightMessageBytes,
+                lifecycle::registerClient);
     }
 
     private Location resolveLocation(ResultEndpoint endpoint) {
