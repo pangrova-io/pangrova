@@ -106,6 +106,13 @@ VeloxPlanConverter::convertArtifactBuild(
         "VeloxPlanConverter: artifact output binding policy mismatch");
   }
   const auto& output = binding.output_artifact();
+  if (output.tabular_output_cohort() != TABULAR_OUTPUT_COHORT_UNSPECIFIED &&
+      (output.tabular_output_cohort() != TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1 ||
+       !is_tabular_export || !output.has_storage_authority() ||
+       artifact_build_context_->storage_binding.empty() ||
+       !artifact_build_context_->read_budget || artifact_build_context_->deadline_epoch_ms <= 0)) {
+    throw std::runtime_error("VeloxPlanConverter: invalid ordered tabular cohort context");
+  }
   const bool source_map = output.work_kind() ==
       ARTIFACT_WORK_KIND_SOURCE_MAP;
   const bool dependency_reduce = output.work_kind() ==

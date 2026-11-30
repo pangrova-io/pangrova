@@ -410,6 +410,101 @@ malformed or conflicting replies. Logical outcomes require the exact requested
 contract. `CANCEL_ACCEPTED`, `ALREADY_TERMINAL` and `NOT_FOUND` are not physical
 execution or network-drain evidence; even a 404 from an unrelated proxy is rejected.
 
+## Training Dataset range reads
+
+Training Dataset lifecycle SQL creates and publishes an explicit version
+asynchronously. A completed PUBLISH statement is a submission acknowledgement,
+not a published manifest. The following routes are available only when the
+Coordinator has durable Training Dataset and tenant authorization services.
+All require the authenticated owning principal and current tenant, resource and
+publication authorization.
+
+| Method | Route | Result |
+| --- | --- | --- |
+| GET | `/v1/training-datasets/{catalog}/{schema}/{name}/versions/{version}` | Exact version metadata and state |
+| POST | `/v1/training-datasets/next-page` | Authorized bounded prefix of the exact immutable logical range |
+| POST | `/v1/training-datasets/open-range` | One authorized immutable range and signed Worker endpoint |
+| DELETE | `/v1/training-datasets/reads/{readId}` | 204 close/cancel intent; not physical drain evidence |
+
+Version metadata contains `catalog`, `schema`, `name`, positive `version`,
+`state`, `generation`, `manifestSha256`, `schemaSha256`, ordered `columns`,
+`splitRowCounts`, `orderVersion`, `epoch`, `retentionUntilEpochMs` and `jobId`.
+Manifest fields are populated when a durable manifest exists. Only a retained
+`PUBLISHED` version admits new reads. The first contract supports split
+`all`, epoch 0 and order version `artifact-manifest-order-v1`.
+
+Submit the exact manifest identity and a nonempty half-open global ordinal
+interval, with a unique ordered column projection:
+
+```json
+{
+  "catalog": "lake",
+  "schema": "training",
+  "name": "samples",
+  "version": 7,
+  "manifestSha256": "<exact published SHA-256>",
+  "split": "all",
+  "epoch": 0,
+  "orderVersion": "artifact-manifest-order-v1",
+  "start": 0,
+  "stop": 128,
+  "columns": ["feature", "label"]
+}
+```
+
+For large logical intervals, submit this same request first to
+`/v1/training-datasets/next-page`. Its response contains only an exact
+`range` echo of the request, `pageStop` (exclusive global row ordinal),
+`fullObjectBytes`, and `objectCount`. A nonempty page is the maximal contiguous
+prefix under both bounds: at most 64 MiB of full referenced immutable object
+bytes and at most 256 objects. Even partially selected objects are charged
+their full bytes because the Worker must verify their checksums. A page may
+end before the requested stop; it is never allowed to skip rows or change
+projection/order. Empty versions have no nonempty read to open.
+
+Open exactly the returned half-open interval using `/open-range`, replacing only
+`stop` with `pageStop`; after complete acknowledged consumption, advance
+`start` to that global row ordinal and discover the next page. An oversized
+open is rejected before Worker dispatch, never silently truncated. Discovery
+creates no lease, ticket, or storage grant. Both discovery and each open
+independently reauthorize the current owner, manifest, retention and storage
+authority and verify immutable manifest metadata. The server does not expose
+object locations or issue an unbounded manifest segment list. Publication
+atomically validates and indexes the complete canonical manifest. Each
+operation uses a bounded row-offset seek and verifies the selected immutable
+object receipts and contiguous range against the exact publication proof.
+The page limits are admission and metadata-work bounds, not a latency SLA.
+An old oversized object cannot be read as a partial-byte page.
+
+The actual admitted Worker must independently advertise the Native-configured
+immutable artifact cache capacity and exact cache/materializer and tabular
+export capabilities. Zero/unadvertised or insufficient capacity cannot qualify.
+The configured capacity is a ceiling, not free cache space or a reservation;
+the Worker still enforces its exact resource grant, physical cache pinning and
+concurrent admission.
+
+The successful open response contains an exact `range` echo, `readId` (the
+actual query execution ID), `resultEndpoint` (host, port, protocol and opaque
+signed Flight ticket), and `expiresAtEpochMs`. The expiry is bounded by the
+request's actual execution owner lease, configured task deadline and version
+retention; no automatic ticket renewals or replays. The Coordinator derives
+object ranges from verified immutable export metadata, not paths supplied by
+clients, and the Worker enforces the exact storage authority and version
+receipts. It uses one Native direct-result task and requires a configured
+immutable artifact cache, sufficient capacity for the selected whole objects,
+and the ordinary Worker admission budget. The Coordinator checks the current
+Native cache capability; exact cache capacity is enforced on the Worker.
+
+A range is not visible until normal query/tenant admission, exact Worker
+issuance, durable read-lease preparation and a real authenticated Worker
+acknowledgement have succeeded. An explicit close is idempotent and can be
+sent through a different Coordinator; the execution owner observes durable
+close intent and cancels the exact query. Closing or expiring a ticket is
+never evidence of physical release. Normal and recovered exact Worker drain
+receipts settle the durable read lease before reclamation can advance.
+The initial client is documented in [Python training datasets](python-training.md),
+with a distinct [live acceptance procedure](python-acceptance.md).
+
 ### Troubleshooting
 
 | Issue | Cause | Fix |

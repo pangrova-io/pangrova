@@ -8,6 +8,8 @@ import org.pangrova.persistence.jdbc.api.generation.GenerationTransactionAuthori
 import org.pangrova.persistence.jdbc.api.generation.GenerationExecutionTransactionFence;
 
 import org.pangrova.generation.api.job.GenerationJob;
+import org.pangrova.generation.codec.format.TabularOutputCohortContract;
+import org.pangrova.generation.api.identity.GenerationJobKey;
 import org.pangrova.generation.api.enums.GenerationPageKind;
 import org.pangrova.generation.api.output.GenerationOutput;
 import org.pangrova.generation.api.page.GenerationSplit;
@@ -108,11 +110,65 @@ final class PostgresGenerationCompletion {
         List<String> expectedSources = page.kind() == GenerationPageKind.RELATIONAL_COMPUTE ? List.of()
                 : INPUTS.loadSplits(connection, completion.tenantId(), completion.jobId(), completion.pageId())
                         .stream().map(GenerationSplit::dataObjectId).toList();
-        PostgresGenerationJobStoreTransitions.validateOutputCoverage(job, page, expectedSources, completion.outputs());
+        var cohort = orderedCohort(connection, job, page, completion.outputs());
+        if (cohort.isPresent()) {
+            var report = new TabularOutputCohortContract.ReportIdentity(
+                    new GenerationJobKey(job.tenantId(), job.jobId()).executionId(),
+                    page.pageId(), job.stagingGeneration(), job.sourceId(), job.sourceSnapshot(),
+                    completion.fencingToken(), completion.ownerEpoch(), completion.executionOwner());
+            cohort.orElseThrow().requireReportEvidence(completion.reportBytes(), completion.reportSha256(),
+                    report, completion.outputs());
+            requireManifestBudget(connection, job, completion.outputs().size());
+        } else {
+            PostgresGenerationJobStoreTransitions.validateOutputCoverage(
+                    job, page, expectedSources, completion.outputs());
+        }
         for (GenerationOutput output : completion.outputs()) {
             PostgresGenerationJobStoreTransitions.insertOutput(
                     connection, completion.tenantId(),
                     completion.jobId(), completion.pageId(), output);
+        }
+    }
+
+    private static java.util.Optional<TabularOutputCohortContract> orderedCohort(
+            Connection connection, GenerationJob job, PostgresGenerationJobStoreMappings.PageRow page,
+            List<GenerationOutput> outputs) throws SQLException {
+        if (page.kind() != GenerationPageKind.RELATIONAL_PARTITION
+                || !TabularOutputCohortContract
+                        .isTrainingArtifact(job.artifactId())) {
+            return java.util.Optional.empty();
+        }
+        var dispatch = INPUTS.findStoredDispatch(connection, job.tenantId(), job.jobId()).orElseThrow().dispatchSpec();
+        var cohort = TabularOutputCohortContract.fromFrozenStage(
+                dispatch.stageGraph().requireStage(page.stageId()), job.artifactId(), job.stagingGeneration(),
+                job.sourceId(), job.sourceSnapshot());
+        cohort.ifPresent(contract -> {
+            contract.requireJob(job);
+            contract.requireWriteBudget(outputs, dispatch.maxSpillBytes());
+        });
+        return cohort;
+    }
+
+    private static void requireManifestBudget(Connection connection, GenerationJob job, int incoming)
+            throws SQLException {
+        // The exact generation job row is already locked by applyCompletion.
+        // Avoid a count scan when the maximum possible prior cohort still fits.
+        long upperBound = Math.addExact(Math.multiplyExact((long) job.completedPages(),
+                TabularOutputCohortContract.MAX_CHUNKS_PER_PAGE), incoming);
+        if (upperBound <= TabularOutputCohortContract.MAX_MANIFEST_OBJECTS) {
+            return;
+        }
+        // Count before any insert so concurrent pages cannot cross the bound.
+        try (var statement = connection.prepareStatement(
+                "SELECT COUNT(*) FROM artifact_build_outputs WHERE tenant_id=? AND job_id=?")) {
+            statement.setString(1, job.tenantId());
+            statement.setString(2, job.jobId());
+            try (var rows = statement.executeQuery()) {
+                if (!rows.next() || Math.addExact(rows.getLong(1), incoming)
+                        > TabularOutputCohortContract.MAX_MANIFEST_OBJECTS) {
+                    throw new IllegalArgumentException("Training Dataset exceeds its bounded manifest object cohort");
+                }
+            }
         }
     }
 

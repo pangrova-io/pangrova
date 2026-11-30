@@ -31,6 +31,39 @@ namespace {
 
 using executor::TaskExecutorConfig;
 
+TEST(ParseTaskConfigTest, ArtifactStorageIsBoundToExactGenerationCatalogAndTenant) {
+  using namespace pangrova::protocol::v2;
+  google::protobuf::RepeatedPtrField<ObjectStoreExecutionBinding> bindings;
+  auto* binding = bindings.Add();
+  binding->mutable_catalog()->set_catalog_name("lake");
+  binding->mutable_catalog()->set_catalog_revision(2);
+  binding->mutable_catalog()->set_catalog_incarnation_id("deployment");
+  binding->mutable_catalog()->set_connector_provider("lance");
+  binding->mutable_catalog()->mutable_configuration_fingerprint()->set_algorithm(Checksum::ALGORITHM_SHA256);
+  binding->mutable_catalog()->mutable_configuration_fingerprint()->set_digest(std::string(32, 'h'));
+  binding->set_tenant_id("tenant");
+  binding->set_warehouse_uri("s3://bucket/warehouse");
+  ArtifactStorageAuthority authority;
+  *authority.mutable_catalog() = binding->catalog();
+  authority.set_root_uri("s3://bucket/warehouse/generation");
+  authority.set_require_s3_version(true);
+  const auto resolve = [&](const std::string& uri, bool root = false) {
+    return pangrova::resource::artifactStorageBinding(bindings, authority, "tenant", uri, root);
+  };
+  EXPECT_EQ(resolve("s3://bucket/warehouse/generation/object"), binding->SerializeAsString());
+  EXPECT_EQ(resolve(authority.root_uri(), true), binding->SerializeAsString());
+  EXPECT_THROW(resolve(authority.root_uri()), std::invalid_argument);
+  EXPECT_THROW(resolve("s3://bucket/warehouse/generation-other/object"), std::invalid_argument);
+  EXPECT_THROW(resolve("s3://bucket/warehouse/generation/../other"), std::invalid_argument);
+  EXPECT_THROW(pangrova::resource::artifactStorageBinding(bindings, authority,
+      "other-tenant", "s3://bucket/warehouse/generation/object", false), std::invalid_argument);
+  authority.mutable_catalog()->set_catalog_revision(3);
+  EXPECT_THROW(resolve("s3://bucket/warehouse/generation/object"), std::invalid_argument);
+  authority.mutable_catalog()->set_catalog_revision(2);
+  authority.set_require_s3_version(false);
+  EXPECT_THROW(resolve("s3://bucket/warehouse/generation/object"), std::invalid_argument);
+}
+
 TEST(ParseTaskConfigTest, EmptyDataFailsClosed) {
   EXPECT_THROW(parseTaskConfig({}), std::runtime_error);
 }

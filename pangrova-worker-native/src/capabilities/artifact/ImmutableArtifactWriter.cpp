@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string_view>
 
+#include "engine/resource/ScopedArtifactStorage.h"
 #include "velox/common/file/File.h"
 #include "velox/common/file/FileSystems.h"
 
@@ -127,7 +128,9 @@ std::string appendPath(std::string base, const std::string& name) {
 ImmutableArtifactObject ImmutableArtifactWriter::putFile(
     const std::string& local_path,
     const std::string& staging_uri,
-    const std::string& object_role) {
+    const std::string& object_role,
+    const std::string& storage_binding,
+    facebook::velox::memory::MemoryPool* task_pool) {
   if (object_role.empty()) {
     throw std::invalid_argument("Artifact object role must not be empty");
   }
@@ -135,6 +138,12 @@ ImmutableArtifactObject ImmutableArtifactWriter::putFile(
   object.uri = appendPath(
       staging_uri, object_role + "-" + toHex(object.sha256) + ".bin");
 
+  if (object.uri.starts_with("s3://") && !storage_binding.empty()) {
+    resource::ScopedArtifactStorage storage(storage_binding);
+    object.s3_version_id = storage.putVersionedFile(local_path, object.uri,
+        object.size_bytes, object.sha256, task_pool);
+    return object;
+  }
   auto fs = facebook::velox::filesystems::getFileSystem(object.uri, nullptr);
   if (!fs) {
     throw std::runtime_error(

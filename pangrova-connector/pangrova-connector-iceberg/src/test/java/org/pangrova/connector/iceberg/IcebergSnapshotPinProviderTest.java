@@ -27,6 +27,55 @@ class IcebergSnapshotPinProviderTest {
     @TempDir Path warehouse;
 
     @Test
+    void datasetRetentionSurvivesRealExpiryAndRejectsWrongIncarnation() throws IOException {
+        HadoopTestGuard.assumeHadoopCompatible();
+        var id = TableIdentifier.of("db", "training");
+        try (var catalog = new HadoopCatalog(new Configuration(), warehouse.toString())) {
+            catalog.createNamespace(Namespace.of("db"));
+            var table = catalog.createTable(id, new Schema(Types.NestedField.required(1, "id", Types.LongType.get())));
+            table.newFastAppend().appendFile(DataFiles.builder(table.spec())
+                    .withPath(table.location() + "/data/first.parquet").withFormat(FileFormat.PARQUET)
+                    .withRecordCount(1).withFileSizeInBytes(32).build()).commit();
+            long old = table.currentSnapshot().snapshotId();
+            String token = Long.toString(old);
+            var operations = ((org.apache.iceberg.HasTableOperations) table).operations();
+            String uuid = operations.current().uuid();
+            var identity = new org.pangrova.connector.api.metadata.table.TableIdentity(
+                    "ICEBERG", uuid, table.location(), "schema-fingerprint");
+            var wrong = new org.pangrova.connector.api.metadata.table.TableIdentity(
+                    "ICEBERG", java.util.UUID.randomUUID().toString(), table.location(), "schema-fingerprint");
+            var dataset = SnapshotPinOwner.forTrainingDataset("a".repeat(64));
+            var index = new SnapshotPinOwner("index-other", 0, "attempt");
+            var pins = new IcebergSnapshotPinProvider(catalog);
+            pins.pinRetainedSnapshot("cat", "db", "training", token, dataset, identity);
+            pins.pinRetainedSnapshot("cat", "db", "training", token, dataset, identity);
+            pins.pinSnapshot("cat", "db", "training", token, index);
+            table.refresh();
+            table.newFastAppend().appendFile(DataFiles.builder(table.spec())
+                    .withPath(table.location() + "/data/second.parquet").withFormat(FileFormat.PARQUET)
+                    .withRecordCount(1).withFileSizeInBytes(32).build()).commit();
+            pins.unpinSnapshot("cat", "db", "training", token, index);
+            table.refresh();
+            table.expireSnapshots().expireOlderThan(System.currentTimeMillis() + 1000)
+                    .retainLast(1).cleanExpiredFiles(false).commit();
+            table.refresh();
+            assertThat(table.snapshot(old)).isNotNull();
+            assertThat(pins.getPinnedSnapshots("cat", "db", "training")).contains(token);
+            pins.validateRetainedSnapshot("cat", "db", "training", token, dataset, identity);
+            assertThatThrownBy(() -> pins.unpinRetainedSnapshot(
+                    "cat", "db", "training", token, dataset, wrong)).isInstanceOf(IllegalStateException.class);
+            pins.validateRetainedSnapshot("cat", "db", "training", token, dataset, identity);
+            pins.unpinRetainedSnapshot("cat", "db", "training", token, dataset, identity);
+            pins.unpinRetainedSnapshot("cat", "db", "training", token, dataset, identity);
+            table.refresh();
+            table.expireSnapshots().expireOlderThan(System.currentTimeMillis() + 1000)
+                    .retainLast(1).cleanExpiredFiles(false).commit();
+            table.refresh();
+            assertThat(table.snapshot(old)).isNull();
+        }
+    }
+
+    @Test
     void droppedSourceMakesItsPinnedSnapshotUnavailable() throws IOException {
         HadoopTestGuard.assumeHadoopCompatible();
         var id = TableIdentifier.of("db", "items");

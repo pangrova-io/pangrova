@@ -358,6 +358,7 @@ TEST_F(NativeCommandGetCapabilitiesTest, OmitsDiskAnnWhenArtifactCacheIsNotReady
   auto inventory = parseInventory(parseResponse(
       dispatchCommand(buildGetCapabilitiesCommand())));
   EXPECT_EQ(inventory.capabilities_size(), 9);
+  EXPECT_EQ(inventory.immutable_artifact_cache_capacity_bytes(), 0u);
   EXPECT_TRUE(std::none_of(
       inventory.capabilities().begin(), inventory.capabilities().end(),
       [](const proto::CapabilityDescriptor& descriptor) {
@@ -381,6 +382,7 @@ TEST_F(NativeCommandGetCapabilitiesTest,
   finalizeCatalogue();
   auto inventory = parseInventory(parseResponse(
       dispatchCommand(buildGetCapabilitiesCommand())));
+  EXPECT_EQ(inventory.immutable_artifact_cache_capacity_bytes(), 1024u * 1024u);
   EXPECT_TRUE(std::any_of(
       inventory.capabilities().begin(), inventory.capabilities().end(),
       [](const proto::CapabilityDescriptor& descriptor) {

@@ -19,6 +19,18 @@ public record SnapshotPinOwner(String indexId, int generation, String attemptId)
         }
     }
 
+    /**
+     * A Training Dataset version owns its own connector hold, outside the index UUID namespace.
+     * Its independent lifecycle ledger, not any index retirement, is the only release authority.
+     * Preserve the existing on-disk pin encoding so connector-wide expiry still recognizes the hold.
+     */
+    public static SnapshotPinOwner forTrainingDataset(String versionDigest) {
+        if (versionDigest == null || !versionDigest.matches("[0-9a-f]{64}")) {
+            throw new IllegalArgumentException("Training Dataset pin identity must be a SHA-256 digest");
+        }
+        return new SnapshotPinOwner("training-dataset:" + versionDigest, 0, "dataset-v1");
+    }
+
     /** Returns the canonical durable identity used by the pin ledger and connector tags. */
     public String id() {
         return indexId + ":generation:" + generation + ":attempt:" + attemptId;

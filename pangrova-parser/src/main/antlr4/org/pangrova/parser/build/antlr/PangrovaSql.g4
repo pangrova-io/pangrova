@@ -41,6 +41,10 @@ statement
     | createFeatureView              #createFeatureViewStatement
     | publishFeatureView             #publishFeatureViewStatement
     | materializeFeatureView         #materializeFeatureViewStatement
+    | createTrainingDataset          #createTrainingDatasetStatement
+    | publishTrainingDataset         #publishTrainingDatasetStatement
+    | describeTrainingDataset        #describeTrainingDatasetStatement
+    | retireTrainingDataset          #retireTrainingDatasetStatement
     | dropView                       #dropViewStatement
     | createSchema                   #createSchemaStatement
     | dropTable                      #dropTableStatement
@@ -665,6 +669,23 @@ publishFeatureView
 materializeFeatureView
     : MATERIALIZE FEATURE VIEW qualifiedName VERSION version=INTEGER_LITERAL
       SNAPSHOT snapshot=STRING_LITERAL
+    ;
+
+createTrainingDataset
+    : CREATE TRAINING DATASET (IF NOT EXISTS)? qualifiedName
+      VERSION version=INTEGER_LITERAL AS definition=STRING_LITERAL
+    ;
+
+publishTrainingDataset
+    : ALTER TRAINING DATASET qualifiedName PUBLISH VERSION version=INTEGER_LITERAL
+    ;
+
+describeTrainingDataset
+    : DESCRIBE TRAINING DATASET qualifiedName VERSION version=INTEGER_LITERAL
+    ;
+
+retireTrainingDataset
+    : ALTER TRAINING DATASET qualifiedName RETIRE VERSION version=INTEGER_LITERAL
     ;
 
 // --- SHOW metadata statements ---
@@ -1311,6 +1332,9 @@ GC          : G C;
 VIEW        : V I E W;
 SEMANTIC    : S E M A N T I C;
 FEATURE     : F E A T U R E;
+TRAINING    : T R A I N I N G;
+DATASET     : D A T A S E T;
+RETIRE      : R E T I R E;
 MATERIALIZE : M A T E R I A L I Z E;
 PUBLISH     : P U B L I S H;
 EXPECTING   : E X P E C T I N G;
@@ -1718,7 +1742,7 @@ fragment LETTER : [a-zA-Z];
 
 // Non-reserved keywords (can be used as identifiers)
 nonReservedKeyword
-    : REFRESH | MATERIALIZED | MATERIALIZE | VIEW | SEMANTIC | FEATURE
+    : REFRESH | MATERIALIZED | MATERIALIZE | VIEW | SEMANTIC | FEATURE | TRAINING | DATASET | RETIRE
     | MATERIALIZATION | MATERIALIZATIONS | HISTORY | DEPENDENCIES | GC
     | INCREMENTAL_STRATEGY | APPEND_ONLY | PARTITION_REPLACE | AFFECTED_KEY
     | UNKNOWN | ROLE | TENANT | OPTION | PRIVILEGES | RESTRICT | PRIVILEGE | MUTATION

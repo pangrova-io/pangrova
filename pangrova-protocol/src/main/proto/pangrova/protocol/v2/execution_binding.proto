@@ -6,6 +6,7 @@ option java_multiple_files = true;
 
 import "pangrova/protocol/v2/capability.proto";
 import "pangrova/protocol/v2/common.proto";
+import "pangrova/protocol/v2/connector.proto";
 
 // Scope controls distribution and publication without exposing a
 // feature-specific artifact schema in the task protocol.
@@ -69,6 +70,8 @@ message ArtifactObject {
   uint64 row_count = 8;
   uint32 ordinal = 9;
   ArtifactObjectScope scope = 10;
+  // Exact write-completion S3 version. Empty implies no proof for physical reclaim.
+  string s3_version_id = 11;
 }
 
 message ArtifactBinding {
@@ -91,6 +94,21 @@ message ArtifactBinding {
   Checksum dependency_set_checksum = 17;
   ArtifactExecutionKind execution_kind = 18;
   ArtifactEmptyPartitionPolicy empty_partition_policy = 19;
+}
+
+// Non-secret scoped backend authority. Resolved only on the Worker into its
+// exact catalog deployment; the root is a strict descendant of that warehouse.
+message ArtifactStorageAuthority {
+  CatalogExecutionBinding catalog = 1;
+  string root_uri = 2;
+  bool require_s3_version = 3;
+}
+
+// Explicit terminal TABULAR_EXPORT publication shape. Default stays the
+// historical one-object work-unit contract.
+enum TabularOutputCohort {
+  TABULAR_OUTPUT_COHORT_UNSPECIFIED = 0;
+  TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1 = 1;
 }
 
 // Write target for an immutable artifact work page. Unlike ArtifactBinding,
@@ -122,6 +140,8 @@ message ArtifactWriteBinding {
   repeated ArtifactDependency dependencies = 18;
   Checksum dependency_set_checksum = 19;
   ArtifactEmptyPartitionPolicy empty_partition_policy = 20;
+  ArtifactStorageAuthority storage_authority = 21;
+  TabularOutputCohort tabular_output_cohort = 22;
 }
 
 message ModelBinding {

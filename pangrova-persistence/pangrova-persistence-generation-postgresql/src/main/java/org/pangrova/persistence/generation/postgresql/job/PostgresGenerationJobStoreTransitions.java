@@ -177,7 +177,7 @@ abstract class PostgresGenerationJobStoreTransitions extends PostgresGenerationJ
         String sql = "INSERT INTO artifact_build_outputs "
                 + "(tenant_id,job_id,page_id,object_id,opaque_uri,"
                 + "object_role,source_object_id,object_ordinal,object_scope,size_bytes,row_count,"
-                + "checksum_sha256,encryption_key_ref) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)";
+                + "checksum_sha256,encryption_key_ref,s3_version_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
         try (PreparedStatement statement = connection.prepareStatement(sql)) {
             int parameter = 1;
             statement.setString(parameter++, tenantId);
@@ -193,7 +193,8 @@ abstract class PostgresGenerationJobStoreTransitions extends PostgresGenerationJ
             statement.setLong(parameter++, output.rowCount());
             statement.setString(parameter++, output.checksumSha256()
                     .toLowerCase(java.util.Locale.ROOT));
-            statement.setString(parameter, output.encryptionKeyRef());
+            statement.setString(parameter++, output.encryptionKeyRef());
+            statement.setString(parameter, output.s3VersionId().isEmpty() ? null : output.s3VersionId());
             statement.executeUpdate();
         }
     }

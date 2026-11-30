@@ -1,0 +1,181 @@
+package org.pangrova.coordinator.feature;
+
+import com.google.protobuf.Any;
+import com.google.protobuf.ByteString;
+import io.substrait.proto.ExtensionLeafRel;
+import io.substrait.proto.NamedStruct;
+import io.substrait.proto.Plan;
+import io.substrait.proto.PlanRel;
+import io.substrait.proto.Rel;
+import io.substrait.proto.RelRoot;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.generation.api.output.GenerationOutput;
+import org.pangrova.generation.codec.format.TabularExportManifestCodec;
+import org.pangrova.protocol.capability.BuiltInCapabilityCatalog;
+import org.pangrova.protocol.substrait.SubstraitProtocolVersion;
+import org.pangrova.protocol.substrait.TrainingReadContract;
+import org.pangrova.protocol.v2.ArtifactObject;
+import org.pangrova.protocol.v2.ArtifactObjectScope;
+import org.pangrova.protocol.v2.ArtifactStorageAuthority;
+import org.pangrova.protocol.v2.Checksum;
+import org.pangrova.protocol.v2.RelationDetailEnvelope;
+import org.pangrova.protocol.v2.TrainingReadDetail;
+import org.pangrova.protocol.v2.TrainingReadObjectRange;
+
+import java.util.Base64;
+import java.util.HashSet;
+import java.util.HexFormat;
+import java.util.List;
+
+/** Builds one Native leaf from a revalidated immutable export, never from caller-supplied paths. */
+final class TrainingDatasetReadPlan {
+    // The export writer bounds each immutable object to 64 MiB; the scheduler
+    // admits only Workers with at least that much per-task object-read capacity.
+    // Count full object bytes, even when a requested page selects only some rows.
+    static final long MAX_PAGE_OBJECT_BYTES = 64L * 1024 * 1024;
+    static final int MAX_PAGE_OBJECTS = TrainingDatasetLifecycleStore.MAX_INDEX_PAGE_OBJECTS;
+
+    private TrainingDatasetReadPlan() { }
+
+    record ReadPlan(byte[] bytes, long objectBytes) {
+        ReadPlan {
+            bytes = bytes.clone();
+        }
+
+        @Override
+        public byte[] bytes() {
+            return bytes.clone();
+        }
+    }
+
+    /** A discovery page is derived from the same immutable metadata as the admitted read. */
+    static TabularExportManifestCodec.Page nextPage(TrainingDatasetStatementService.PublishedPage publication,
+            long start, long stop, List<String> columns) {
+        validateRange(publication, start, stop);
+        validateProjection(sourceSchema(publication), columns);
+        return verifiedPage(publication, start, stop);
+    }
+
+    static ReadPlan create(TrainingDatasetStatementService.PublishedPage publication,
+            String readId, long start, long stop, List<String> columns) {
+        var manifest = publication.manifest();
+        validateRange(publication, start, stop);
+        var source = sourceSchema(publication);
+        var output = projection(source, columns);
+        var page = verifiedPage(publication, start, stop);
+        if (page.stop() != stop) {
+            throw new IllegalArgumentException("Training range exceeds the page limit; discover its next page first");
+        }
+        var ranges = publication.page().ranges();
+        if (ranges.size() != page.objectCount()) {
+            throw new IllegalStateException("Training page differs from verified object ranges");
+        }
+        var read = TrainingReadDetail.newBuilder()
+                .setPlanNodeId("training-read").setReadId(readId).setGeneration(manifest.generation())
+                .setManifestSha256(digest(manifest.manifestSha256()))
+                .setSchemaSha256(digest(manifest.schemaSha256()))
+                .setSourceSchema(source).setOutputSchema(output).addAllProjection(columns)
+                .setSplitRowCount(manifest.rowCount()).setRangeStart(start).setRangeStop(stop)
+                .setFormat(BuiltInCapabilityCatalog.tabularExportFormat())
+                .setStorageAuthority(storageAuthority(publication));
+        for (var range : ranges) {
+            read.addObjectRanges(TrainingReadObjectRange.newBuilder().setObject(object(range.output()))
+                    .setStartRow(range.start()).setStopRow(range.stop()));
+        }
+        var detail = read.build();
+        var validatedOutput = TrainingReadContract.validate(detail);
+        if (TrainingReadContract.objectBytes(detail) != page.fullObjectBytes()) {
+            throw new IllegalStateException("Training page bytes differ from verified object ranges");
+        }
+        var envelope = RelationDetailEnvelope.newBuilder().setSchemaVersion(1).setTrainingRead(detail).build();
+        var leaf = Rel.newBuilder().setExtensionLeaf(ExtensionLeafRel.newBuilder()
+                .setDetail(Any.pack(envelope)));
+        var plan = Plan.newBuilder().setVersion(SubstraitProtocolVersion.build())
+                .addRelations(PlanRel.newBuilder().setRoot(RelRoot.newBuilder()
+                        .setInput(leaf).addAllNames(validatedOutput.getNamesList()))).build();
+        return new ReadPlan(plan.toByteArray(), page.fullObjectBytes());
+    }
+
+    private static TabularExportManifestCodec.Page verifiedPage(
+            TrainingDatasetStatementService.PublishedPage publication, long start, long stop) {
+        var page = publication.page();
+        long rows = page.ranges().stream().mapToLong(range -> range.stop() - range.start())
+                .reduce(0L, Math::addExact);
+        if (page.stop() > stop || page.stop() <= start || rows != page.stop() - start
+                || page.ranges().size() > MAX_PAGE_OBJECTS || page.fullObjectBytes() > MAX_PAGE_OBJECT_BYTES) {
+            throw new IllegalStateException("Training range differs from bounded indexed page");
+        }
+        return new TabularExportManifestCodec.Page(page.stop(), page.fullObjectBytes(), page.ranges().size());
+    }
+
+    private static void validateRange(TrainingDatasetStatementService.PublishedPage publication,
+            long start, long stop) {
+        if (start < 0 || start >= stop || stop > publication.manifest().rowCount()) {
+            throw new IllegalArgumentException("Requested training range is outside published rows");
+        }
+    }
+
+    private static ArtifactStorageAuthority storageAuthority(
+            TrainingDatasetStatementService.PublishedPage publication) {
+        try {
+            return ArtifactStorageAuthority.parseFrom(Base64.getDecoder().decode(
+                    publication.version().export().orElseThrow().storageAuthorityBase64()));
+        } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+            throw new IllegalStateException("Published training storage authority cannot be decoded", malformed);
+        }
+    }
+
+    private static NamedStruct sourceSchema(TrainingDatasetStatementService.PublishedPage publication) {
+        try {
+            var source = NamedStruct.parseFrom(Base64.getDecoder().decode(
+                    publication.version().definition().outputSchemaBase64()));
+            String schemaSha256 = Sha256Digests.sha256Hex(source.toByteArray());
+            if (!source.getNamesList().equals(publication.version().definition().columns())
+                    || source.getStruct().getTypesCount() != source.getNamesCount()
+                    || !schemaSha256.equals(publication.manifest().schemaSha256())
+                    || !schemaSha256.equals(publication.version().definition().outputSchemaSha256())
+                    || !schemaSha256.equals(publication.version().published().orElseThrow().schemaSha256())) {
+                throw new IllegalArgumentException("Phase-one training reads require an exact scalar schema");
+            }
+            return source;
+        } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+            throw new IllegalStateException("Published training schema cannot be decoded", malformed);
+        }
+    }
+
+    private static void validateProjection(NamedStruct source, List<String> columns) {
+        if (columns == null || columns.isEmpty() || new HashSet<>(columns).size() != columns.size()) {
+            throw new IllegalArgumentException("Training projection must contain unique source columns");
+        }
+        if (!source.getNamesList().containsAll(columns)) {
+            throw new IllegalArgumentException("Unknown training projection column");
+        }
+    }
+
+    private static NamedStruct projection(NamedStruct source, List<String> columns) {
+        validateProjection(source, columns);
+        var result = NamedStruct.newBuilder();
+        var types = source.getStruct().toBuilder().clearTypes();
+        for (String column : columns) {
+            int index = source.getNamesList().indexOf(column);
+            result.addNames(column);
+            types.addTypes(source.getStruct().getTypes(index));
+        }
+        return result.setStruct(types).build();
+    }
+
+    private static ArtifactObject object(GenerationOutput output) {
+        return ArtifactObject.newBuilder().setObjectId(output.objectId()).setOpaqueUri(output.opaqueUri())
+                .setObjectRole(output.objectRole()).setSourceObjectId(output.sourceObjectId())
+                .setOrdinal(output.ordinal()).setScope(ArtifactObjectScope.ARTIFACT_OBJECT_SCOPE_WORK_UNIT)
+                .setSizeBytes(output.sizeBytes()).setRowCount(output.rowCount())
+                .setChecksum(Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                        .setDigest(digest(output.checksumSha256())))
+                .setEncryptionKeyRef(output.encryptionKeyRef()).setS3VersionId(output.s3VersionId()).build();
+    }
+
+    private static ByteString digest(String hex) {
+        return ByteString.copyFrom(HexFormat.of().parseHex(hex));
+    }
+}

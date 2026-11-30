@@ -37,7 +37,7 @@ typedef struct LanceCStorage LanceCStorage;
 typedef struct LanceCPhysicalWriter LanceCPhysicalWriter;
 
 /** ABI implemented by the pinned Rust crate and required by Native. */
-#define PANGROVA_LANCE_C_FFI_ABI_VERSION 13u
+#define PANGROVA_LANCE_C_FFI_ABI_VERSION 14u
 #define PANGROVA_LANCE_C_FFI_MAX_BATCH_ROWS 1048576u
 
 typedef enum LanceWriteOperation {
@@ -177,6 +177,14 @@ LanceCReader* lance_ffi_reader_open(const LanceCStorage* storage, const char* ur
 int32_t lance_ffi_reader_last_batch_row_start(const LanceCReader* reader, uint64_t* out_position);
 
 /** Bounded object range read under an exact Worker-local catalog storage authority. */
+// Exact scoped immutable artifact create/read. Create consumes the Native
+// payload owner on entry and returns the actual S3 write-completion version.
+int32_t lance_ffi_artifact_put_versioned(const LanceCStorage* storage,
+    const char* uri, const uint8_t* sha256, LanceCNativePayload payload, LanceCBuffer* out_version);
+int32_t lance_ffi_artifact_read_version_range(const LanceCStorage* storage,
+    const char* uri, const char* version, uint64_t object_size, uint64_t offset,
+    uint64_t length, LanceCBuffer* out_buffer);
+
 int32_t lance_ffi_storage_read_range(const LanceCStorage* storage, const char* uri,
     uint64_t offset, uint64_t length, LanceCBuffer* out_buffer);
 

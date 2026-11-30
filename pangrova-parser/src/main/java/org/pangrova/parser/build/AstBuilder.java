@@ -443,6 +443,26 @@ public class AstBuilder extends PangrovaSqlBaseVisitor<Object> {
             PangrovaSqlParser.MaterializeFeatureViewStatementContext ctx) {
         return withLocation(featureView.visitMaterializeFeatureView(ctx.materializeFeatureView()), ctx);
     }
+    @Override
+    public Statement visitCreateTrainingDatasetStatement(
+            PangrovaSqlParser.CreateTrainingDatasetStatementContext ctx) {
+        return withLocation(featureView.visitCreateTrainingDataset(ctx.createTrainingDataset()), ctx);
+    }
+    @Override
+    public Statement visitPublishTrainingDatasetStatement(
+            PangrovaSqlParser.PublishTrainingDatasetStatementContext ctx) {
+        return withLocation(featureView.visitPublishTrainingDataset(ctx.publishTrainingDataset()), ctx);
+    }
+    @Override
+    public Statement visitDescribeTrainingDatasetStatement(
+            PangrovaSqlParser.DescribeTrainingDatasetStatementContext ctx) {
+        return withLocation(featureView.visitDescribeTrainingDataset(ctx.describeTrainingDataset()), ctx);
+    }
+    @Override
+    public Statement visitRetireTrainingDatasetStatement(
+            PangrovaSqlParser.RetireTrainingDatasetStatementContext ctx) {
+        return withLocation(featureView.visitRetireTrainingDataset(ctx.retireTrainingDataset()), ctx);
+    }
     @Override public Statement visitDropViewStatement(PangrovaSqlParser.DropViewStatementContext ctx) {
         return (DropViewStatement) ddlDml.visitDropView(ctx.dropView());
     }

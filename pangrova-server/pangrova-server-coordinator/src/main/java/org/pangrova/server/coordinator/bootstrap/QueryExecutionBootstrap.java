@@ -68,6 +68,14 @@ final class QueryExecutionBootstrap {
     private final org.pangrova.semantic.api.version.SemanticViewStore semanticViewStore;
     private final java.util.function.Function<org.pangrova.coordinator.feature.FeatureSourceCompiler,
             org.pangrova.coordinator.feature.FeatureViewStatementService> featureViewServiceFactory;
+    private final java.util.function.Function<org.pangrova.coordinator.feature.FeatureSourceCompiler,
+            org.pangrova.coordinator.feature.TrainingDatasetStatementService> trainingDatasetServiceFactory;
+    private org.pangrova.coordinator.feature.TrainingDatasetStatementService trainingDatasetService;
+
+    org.pangrova.coordinator.feature.TrainingDatasetStatementService trainingDatasetService() {
+        return trainingDatasetService;
+    }
+
     private final org.pangrova.ai.control.embedding.EmbeddingModelRegistry
             embeddingModelRegistry;
     private final org.pangrova.security.audit.AuditEventEmitter auditEmitter;
@@ -94,6 +102,9 @@ final class QueryExecutionBootstrap {
                          java.util.function.Function<org.pangrova.coordinator.feature.FeatureSourceCompiler,
                                  org.pangrova.coordinator.feature.FeatureViewStatementService>
                                  featureViewServiceFactory,
+                         java.util.function.Function<org.pangrova.coordinator.feature.FeatureSourceCompiler,
+                                 org.pangrova.coordinator.feature.TrainingDatasetStatementService>
+                                 trainingDatasetServiceFactory,
                          org.pangrova.ai.control.embedding.EmbeddingModelRegistry
                                  embeddingModelRegistry,
                          org.pangrova.shuffle.api.ShuffleExecutionOwnerResolver shuffleOwnerResolver,
@@ -120,6 +131,7 @@ final class QueryExecutionBootstrap {
                                 AuthorizationTransactionGate::lockPublication, CoordinatorTableWriteAuthority.create());
         this.semanticViewStore = semanticViewStore;
         this.featureViewServiceFactory = featureViewServiceFactory;
+        this.trainingDatasetServiceFactory = trainingDatasetServiceFactory;
         this.embeddingModelRegistry = embeddingModelRegistry;
         this.auditEmitter = auditEmitter;
     }
@@ -354,6 +366,17 @@ final class QueryExecutionBootstrap {
             });
             org.pangrova.coordinator.feature.FeatureViewMetadataTasks.register(
                     metadataFactory, featureViewService);
+        }
+        if (trainingDatasetServiceFactory != null) {
+            trainingDatasetService = trainingDatasetServiceFactory.apply((sql, actor) -> {
+                QueryDispatcher dispatcher = queryDispatcherRef.get();
+                if (dispatcher == null) {
+                    throw new IllegalStateException("QueryDispatcher not initialized for Training Dataset compilation");
+                }
+                return dispatcher.compileAuthorizedRelation(sql, actor);
+            });
+            org.pangrova.coordinator.feature.TrainingDatasetMetadataTasks.register(
+                    metadataFactory, trainingDatasetService);
         }
         if (indexing != null && indexing.getDdlExecutor() != null) {
             registerIndexTasks(metadataFactory, indexing.getDdlExecutor());

@@ -24,6 +24,10 @@ import org.pangrova.parser.api.ast.statement.AlterTableStatement;
 import org.pangrova.parser.api.ast.statement.BackfillColumnStatement;
 import org.pangrova.parser.api.ast.statement.CancelBackfillStatement;
 import org.pangrova.parser.api.ast.statement.CreateFeatureViewStatement;
+import org.pangrova.parser.api.ast.statement.CreateTrainingDatasetStatement;
+import org.pangrova.parser.api.ast.statement.PublishTrainingDatasetStatement;
+import org.pangrova.parser.api.ast.statement.DescribeTrainingDatasetStatement;
+import org.pangrova.parser.api.ast.statement.RetireTrainingDatasetStatement;
 import org.pangrova.parser.api.ast.statement.CreateIndexStatement;
 import org.pangrova.parser.api.ast.statement.CreateSchemaStatement;
 import org.pangrova.parser.api.ast.statement.CreateSemanticViewStatement;
@@ -189,6 +193,14 @@ final class StatementPrinter {
                         s -> semanticFeaturePrinter.printPublishFeatureView((PublishFeatureViewStatement) s)),
                 Map.entry(MaterializeFeatureViewStatement.class,
                         s -> semanticFeaturePrinter.printMaterializeFeatureView((MaterializeFeatureViewStatement) s)),
+                Map.entry(CreateTrainingDatasetStatement.class,
+                        s -> semanticFeaturePrinter.printCreateTrainingDataset((CreateTrainingDatasetStatement) s)),
+                Map.entry(PublishTrainingDatasetStatement.class,
+                        s -> semanticFeaturePrinter.printPublishTrainingDataset((PublishTrainingDatasetStatement) s)),
+                Map.entry(DescribeTrainingDatasetStatement.class,
+                        s -> semanticFeaturePrinter.printDescribeTrainingDataset((DescribeTrainingDatasetStatement) s)),
+                Map.entry(RetireTrainingDatasetStatement.class,
+                        s -> semanticFeaturePrinter.printRetireTrainingDataset((RetireTrainingDatasetStatement) s)),
                 // DML
                 Map.entry(InsertStatement.class, s -> printInsert((InsertStatement) s)),
                 Map.entry(InsertSelectStatement.class, s -> printInsertSelect((InsertSelectStatement) s)),

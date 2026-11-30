@@ -127,6 +127,13 @@ NamedStruct extension(const substrait::Rel& relation, const std::vector<NamedStr
     case protocol::v2::RelationDetailEnvelope::kExchangeInput: result = envelope.exchange_input().output_schema(); break;
     case protocol::v2::RelationDetailEnvelope::kTableFunction: result = envelope.table_function().output_schema(); break;
     case protocol::v2::RelationDetailEnvelope::kArtifactBuild: return named({});
+    case protocol::v2::RelationDetailEnvelope::kTrainingRead:
+      if (!relation.has_extension_leaf() || !inputs.empty() ||
+          relation.extension_leaf().common().has_emit()) {
+        throw std::invalid_argument("Training read requires a direct leaf");
+      }
+      result = envelope.training_read().output_schema();
+      break;
     case protocol::v2::RelationDetailEnvelope::kEnforceSingleRow: {
       if (!relation.has_extension_single() || inputs.size() != 1) {
         throw std::invalid_argument("Single-row enforcement requires one complete input");

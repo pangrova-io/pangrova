@@ -51,6 +51,7 @@ class TaskObjectReadBudget final : public std::enable_shared_from_this<TaskObjec
   facebook::velox::IoStats* s3IoStats();
   Attempt begin(uint64_t requested_bytes, Operation operation = Operation::PAYLOAD);
   void requestCancel();
+  bool stopped() const;
   void stopAndDrain();
   // A coherent snapshot of admitted reservations and finished adapter operations.
   Counters snapshot() const;

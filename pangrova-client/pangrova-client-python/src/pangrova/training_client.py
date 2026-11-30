@@ -1,10 +1,10 @@
-"""Authenticated training-manifest discovery and exact authorized range streaming."""
+"""Authenticated training-manifest discovery, page planning and exact range streaming."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from urllib.parse import quote
 
@@ -17,6 +17,8 @@ from .training import (
 )
 
 _ORDER_VERSION = "artifact-manifest-order-v1"
+_MAX_PAGE_OBJECTS = 256
+_MAX_PAGE_BYTES = 64 * 1024 * 1024
 
 
 def _component(value: str) -> str:
@@ -66,9 +68,44 @@ def _wire_range(request: TrainingReadRequest) -> dict:
     }
 
 
+@dataclass(frozen=True, slots=True)
+class TrainingPage:
+    """The immutable prefix and full referenced storage bytes of one page."""
+
+    request: TrainingReadRequest
+    full_object_bytes: int
+    object_count: int
+
+
+def next_training_page(client: Client, request: TrainingReadRequest) -> TrainingPage:
+    """Plan one bounded page in a logical shard without opening a read lease.
+
+    The Coordinator chooses deterministic immutable manifest segment boundaries
+    using full object sizes, count and admitted storage limits. No raw object
+    URI, version identity or Flight ticket is part of this metadata exchange.
+    """
+    body = _wire_range(request)
+    _check_expiry(request.manifest.retention_until)
+    _, response = client._request_json("POST", "/v1/training-datasets/next-page", body=body)
+    if set(response) != {"range", "pageStop", "fullObjectBytes", "objectCount"}:
+        raise ProtocolError("Training page planner returned invalid metadata fields")
+    echo = object_value(response.get("range"), "training page request echo")
+    if echo != body or any(type(echo.get(field)) is not int for field in ("version", "epoch", "start", "stop")):
+        raise ProtocolError("Training page receipt differs from the exact immutable range")
+    page_stop = integer(response.get("pageStop"), "training page stop")
+    full_bytes = integer(response.get("fullObjectBytes"), "training page full object bytes")
+    object_count = integer(response.get("objectCount"), "training page object count")
+    if not request.start < page_stop <= request.stop:
+        raise ProtocolError("Training page does not make contiguous progress within its logical range")
+    if not 0 < full_bytes <= _MAX_PAGE_BYTES or not 0 < object_count <= _MAX_PAGE_OBJECTS:
+        raise ProtocolError("Training page exceeds the immutable storage metadata bounds")
+    _check_expiry(request.manifest.retention_until)
+    return TrainingPage(replace(request, stop=page_stop), full_bytes, object_count)
+
+
 @contextmanager
 def open_training_range(client: Client, request: TrainingReadRequest) -> Iterator[TrainingRangeSession]:
-    """Own one read receipt until explicit idempotent close, even on interruption.
+    """Open exactly one admitted page; own its receipt until idempotent close.
 
     A successful DELETE acknowledges close/cancel intent; physical Worker drain
     remains the server's responsibility. No request or expired ticket is retried.
@@ -120,8 +157,9 @@ def open_training_range(client: Client, request: TrainingReadRequest) -> Iterato
 class TrainingClientReader:
     """Process-local Client factory suitable for pickling into DataLoader workers.
 
-    Supply a top-level callable that builds its own Client (and obtains current
-    authorization locally). Never serialize a live Client or an old read token.
+    Supply a top-level callable that builds a fresh Client for each page (and
+    obtains current authorization locally). Never serialize a live Client or
+    an old read token.
     """
 
     client_factory: Callable[[], Client]
@@ -129,5 +167,6 @@ class TrainingClientReader:
     @contextmanager
     def __call__(self, request: TrainingReadRequest) -> Iterator[TrainingRangeSession]:
         with self.client_factory() as client:
-            with open_training_range(client, request) as session:
+            page = next_training_page(client, request)
+            with open_training_range(client, page.request) as session:
                 yield session

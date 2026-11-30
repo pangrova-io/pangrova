@@ -49,7 +49,8 @@ public record CoordinatorHttpServerContext(
         LongSupplier coordinatorEpochSupplier,
         CopySourceReadResource copySourceReadResource,
         org.pangrova.server.coordinator.http.endpoint.file.FileSpaceFilesResource fileSpaceFilesResource,
-        MetricsProvider metricsProvider) {
+        MetricsProvider metricsProvider,
+        org.pangrova.server.coordinator.http.endpoint.TrainingDatasetsResource trainingDatasetsResource) {
 
     public CoordinatorHttpServerContext {
         checkNotNull(receiver, "receiver must not be null");
@@ -57,6 +58,23 @@ public record CoordinatorHttpServerContext(
                 ? () -> 1L
                 : coordinatorEpochSupplier;
     }
+
+    // CHECKSTYLE.OFF: ParameterNumber
+    /** Existing HTTP context without Training Dataset endpoints. */
+    public CoordinatorHttpServerContext(TaskStatusReceiver receiver, QueryManager queryManager,
+            TracingHttpFilter tracingHttpFilter, AuthenticationManager authenticationManager,
+            HealthCheckEndpoint healthCheckEndpoint, WorkerManager workerManager,
+            ProfilerEndpoint profilerEndpoint, CdcLifecycleManager cdcHandler,
+            QueryProfileService queryProfileService, MetadataService metadataService, String internalAuthSecret,
+            LongSupplier coordinatorEpochSupplier, CopySourceReadResource copySourceReadResource,
+            org.pangrova.server.coordinator.http.endpoint.file.FileSpaceFilesResource fileSpaceFilesResource,
+            MetricsProvider metricsProvider) {
+        this(receiver, queryManager, tracingHttpFilter, authenticationManager,
+                healthCheckEndpoint, workerManager, profilerEndpoint, cdcHandler, queryProfileService, metadataService,
+                internalAuthSecret, coordinatorEpochSupplier, copySourceReadResource, fileSpaceFilesResource,
+                metricsProvider, null);
+    }
+    // CHECKSTYLE.ON: ParameterNumber
 
     // CHECKSTYLE.OFF: ParameterNumber
     /** Existing HTTP context without a COPY source-read endpoint. */

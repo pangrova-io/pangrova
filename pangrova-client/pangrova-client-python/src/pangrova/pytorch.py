@@ -19,7 +19,7 @@ class TrainingIterableDataset(IterableDataset):
     """Yield positioned Arrow batches; use DataLoader(batch_size=None).
 
     Configure rank explicitly before starting workers. The reader must be a
-    picklable callable that opens a fresh process-local authorized range, not a
+    picklable callable that opens fresh process-local authorized pages, not a
     live client connection. This object performs no distributed collective or
     elastic repartitioning; every rank must use the same fixed TrainingSpec and
     a checkpoint corresponding to its model state. Acknowledge batches in the

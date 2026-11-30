@@ -147,13 +147,20 @@ public final class JdbcFeatureCatalogStore implements FeatureCatalogStore {
 
     @Override
     public void createTrainingDataset(TrainingDatasetVersion version) {
+        try (Connection connection = dataSource.getConnection()) {
+            insertTrainingDataset(connection, version);
+        } catch (SQLException failure) {
+            throw new AiControlException("Failed to create Training Dataset version", failure);
+        }
+    }
+
+    static void insertTrainingDataset(Connection connection, TrainingDatasetVersion version) throws SQLException {
         Objects.requireNonNull(version, "version must not be null");
         String sql = "INSERT INTO training_dataset_versions (tenant_id,catalog_name,schema_name,"
                 + "dataset_name,version,owner_principal,definition_json,definition_sha256,"
                 + "normalized_plan,normalized_plan_sha256,split_kind,split_seed,created_at) "
                 + "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)";
-        try (Connection connection = dataSource.getConnection();
-                PreparedStatement statement = connection.prepareStatement(sql)) {
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
             bindDatasetId(statement, version.id(), 1);
             statement.setLong(5, version.version());
             statement.setString(6, version.ownerPrincipal());
@@ -165,8 +172,6 @@ public final class JdbcFeatureCatalogStore implements FeatureCatalogStore {
             statement.setLong(TRAINING_SPLIT_SEED_PARAMETER, version.splitSeed());
             setInstant(statement, TRAINING_CREATED_AT_PARAMETER, version.createdAt());
             statement.executeUpdate();
-        } catch (SQLException failure) {
-            throw new AiControlException("Failed to create Training Dataset version", failure);
         }
     }
 
@@ -237,7 +242,7 @@ public final class JdbcFeatureCatalogStore implements FeatureCatalogStore {
                 getInstant(result, "created_at"));
     }
 
-    private static TrainingDatasetVersion mapDataset(ResultSet result) throws SQLException {
+    static TrainingDatasetVersion mapDataset(ResultSet result) throws SQLException {
         String definition = result.getString("definition_json");
         JsonNode json = parse(definition);
         return new TrainingDatasetVersion(

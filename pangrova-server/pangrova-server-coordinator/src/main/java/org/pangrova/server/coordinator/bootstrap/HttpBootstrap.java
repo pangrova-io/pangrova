@@ -39,6 +39,7 @@ final class HttpBootstrap {
     private final CdcLifecycleManager cdcLifecycleManager;
     private final CoordinatorBootstrap coordinatorBootstrap;
     private final MetadataService metadataService;
+    private final org.pangrova.server.coordinator.http.endpoint.TrainingDatasetsResource trainingDatasetsResource;
 
     private CoordinatorHttpServer httpServer;
     private QueryPeerRouting queryPeers;
@@ -63,6 +64,7 @@ final class HttpBootstrap {
         this.cdcLifecycleManager = cdcLifecycleManager;
         this.coordinatorBootstrap = coordinatorBootstrap;
         this.metadataService = metadataService;
+        this.trainingDatasetsResource = queryBootstrap.trainingDatasetsResource();
     }
 
     int bind() {
@@ -77,7 +79,7 @@ final class HttpBootstrap {
                     config.internalAuthSecret(),
                     coordinatorBootstrap::currentCoordinatorEpoch,
                     coordinatorBootstrap.copySourceReadResource(),
-                    coordinatorBootstrap.fileSpaceFilesResource(), metricsProvider);
+                    coordinatorBootstrap.fileSpaceFilesResource(), metricsProvider, trainingDatasetsResource);
             String peerKey = config.securityConfig() == null ? null : config.securityConfig().queryPeerKey();
             if (peerKey != null) {
                 queryPeers = new QueryPeerRouting(peerKey);

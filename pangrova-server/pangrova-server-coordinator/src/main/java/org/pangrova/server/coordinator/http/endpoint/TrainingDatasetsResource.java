@@ -1,0 +1,197 @@
+package org.pangrova.server.coordinator.http.endpoint;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import jakarta.ws.rs.Consumes;
+import jakarta.ws.rs.DELETE;
+import jakarta.ws.rs.GET;
+import jakarta.ws.rs.POST;
+import jakarta.ws.rs.Path;
+import jakarta.ws.rs.PathParam;
+import jakarta.ws.rs.Produces;
+import jakarta.ws.rs.WebApplicationException;
+import jakarta.ws.rs.container.AsyncResponse;
+import jakarta.ws.rs.container.ContainerRequestContext;
+import jakarta.ws.rs.container.Suspended;
+import jakarta.ws.rs.core.Context;
+import jakarta.ws.rs.core.MediaType;
+import jakarta.ws.rs.core.Response;
+import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.State;
+import org.pangrova.coordinator.feature.TrainingDatasetReadService;
+import org.pangrova.observability.api.tracing.ExecutionTraceContextFactory;
+import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.security.api.exception.AuthenticationRequiredException;
+import org.pangrova.security.api.exception.AuthorizationDeniedException;
+import org.pangrova.security.api.identity.UserIdentity;
+import org.pangrova.security.tenant.TenantResolver;
+
+import java.time.Clock;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.CompletionException;
+
+/** Authenticated manifest discovery and range admission; actual rows travel over Worker Flight. */
+@Path("/v1/training-datasets")
+@Consumes(MediaType.APPLICATION_JSON)
+@Produces(MediaType.APPLICATION_JSON)
+public final class TrainingDatasetsResource {
+    private final TrainingDatasetReadService reads;
+    private final TenantResolver tenants;
+    private final ExecutionTraceContextFactory traces;
+    private final Clock clock;
+
+    /** Binds the read service to authenticated tenant resolution and request tracing. */
+    public TrainingDatasetsResource(TrainingDatasetReadService reads, TenantResolver tenants,
+            ExecutionTraceContextFactory traces, Clock clock) {
+        this.reads = java.util.Objects.requireNonNull(reads);
+        this.tenants = java.util.Objects.requireNonNull(tenants);
+        this.traces = java.util.Objects.requireNonNull(traces);
+        this.clock = java.util.Objects.requireNonNull(clock);
+    }
+
+    public record VersionMetadata(String catalog, String schema, String name, long version, String state,
+            String generation, String manifestSha256, String schemaSha256, List<String> columns,
+            Map<String, Long> splitRowCounts, String orderVersion, int epoch, long retentionUntilEpochMs,
+            String jobId) {
+        public VersionMetadata {
+            columns = List.copyOf(columns);
+            splitRowCounts = splitRowCounts == null ? null : Map.copyOf(splitRowCounts);
+        }
+    }
+
+    @GET
+    @Path("/{catalog}/{schema}/{name}/versions/{version}")
+    public Response version(@PathParam("catalog") String catalog, @PathParam("schema") String schema,
+            @PathParam("name") String name, @PathParam("version") long version,
+            @Context ContainerRequestContext context) {
+        var session = session(context);
+        var result = reads.describe(key(session, catalog, schema, name, version), session);
+        return noStore(Response.ok(metadata(result))).build();
+    }
+
+    /** Discovers one bounded immutable range without issuing a Worker task or read lease. */
+    @POST
+    @Path("/next-page")
+    public Response nextPage(JsonNode request, @Context ContainerRequestContext context) {
+        var range = parseRange(request);
+        var session = session(context);
+        requireReadableVersion(range, session);
+        return noStore(Response.ok(reads.nextPage(range, session))).build();
+    }
+
+    /** Opens the exact requested page or fails without issuing a truncated range. */
+    @POST
+    @Path("/open-range")
+    public void open(JsonNode request, @Context ContainerRequestContext context,
+            @Suspended AsyncResponse response) {
+        var range = parseRange(request);
+        var session = session(context);
+        // Preflight status is not read authority. The admitted dispatch rechecks the
+        // same identity and acquires a durable lease against retirement.
+        requireReadableVersion(range, session);
+        reads.open(range, session).whenComplete((result, failure) -> {
+            if (failure == null) {
+                if (!response.resume(noStore(Response.ok(result)).build())) {
+                    // The sole receipt was not delivered. Persist close intent, not a false drain.
+                    reads.close(session.tenantId(), result.readId(), session.userIdentity().principal());
+                }
+            } else {
+                response.resume(failure instanceof CompletionException && failure.getCause() != null
+                        ? failure.getCause() : failure);
+            }
+        });
+    }
+
+    private void requireReadableVersion(TrainingDatasetReadService.Range range, QuerySession session) {
+        var version = reads.describe(key(session, range.catalog(), range.schema(), range.name(), range.version()),
+                session);
+        if (version.state() != State.PUBLISHED || !version.definition().retentionUntil().isAfter(clock.instant())
+                || !version.published().orElseThrow().manifestSha256().equals(range.manifestSha256())) {
+            throw new WebApplicationException("Training Dataset version is not readable", Response.Status.CONFLICT);
+        }
+    }
+
+    static TrainingDatasetReadService.Range parseRange(JsonNode request) {
+        var fields = java.util.Set.of("catalog", "schema", "name", "version", "manifestSha256",
+                "split", "epoch", "orderVersion", "start", "stop", "columns");
+        var actual = new java.util.HashSet<String>();
+        if (request == null || !request.isObject()) throw new IllegalArgumentException("Training range is required");
+        request.fieldNames().forEachRemaining(actual::add);
+        if (!fields.equals(actual) || !request.get("columns").isArray()) {
+            throw new IllegalArgumentException("Training range fields differ from the exact version contract");
+        }
+        var columns = new java.util.ArrayList<String>();
+        request.get("columns").forEach(node -> {
+            if (!node.isTextual()) throw new IllegalArgumentException("Training column must be text");
+            columns.add(node.textValue());
+        });
+        if (integer(request, "epoch") != 0) throw new IllegalArgumentException("Unknown training epoch");
+        return new TrainingDatasetReadService.Range(text(request, "catalog"), text(request, "schema"),
+                text(request, "name"), integer(request, "version"), text(request, "manifestSha256"),
+                text(request, "split"), 0,
+                text(request, "orderVersion"), integer(request, "start"), integer(request, "stop"), columns);
+    }
+
+    private static String text(JsonNode body, String name) {
+        JsonNode value = body.get(name);
+        if (!value.isTextual()) throw new IllegalArgumentException("Training range field must be text: " + name);
+        return value.textValue();
+    }
+
+    private static long integer(JsonNode body, String name) {
+        JsonNode value = body.get(name);
+        if (!value.isIntegralNumber() || !value.canConvertToLong()) {
+            throw new IllegalArgumentException("Training range field must be an integer: " + name);
+        }
+        return value.longValue();
+    }
+
+    /** Accepts a close intent without claiming physical Worker drain. */
+    @DELETE
+    @Path("/reads/{readId}")
+    public Response close(@PathParam("readId") String readId, @Context ContainerRequestContext context) {
+        if (!UUID.fromString(readId).toString().equals(readId)) {
+            throw new IllegalArgumentException("Invalid training read identity");
+        }
+        var session = session(context);
+        reads.close(session.tenantId(), readId, session.userIdentity().principal());
+        return noStore(Response.noContent()).build();
+    }
+
+    private QuerySession session(ContainerRequestContext context) {
+        Object property = context == null ? null : context.getProperty(AuthenticationFilter.USER_IDENTITY_PROPERTY);
+        if (!(property instanceof UserIdentity user) || user.principal() == null || user.principal().isBlank()) {
+            throw new AuthenticationRequiredException("Training Dataset requires an authenticated principal");
+        }
+        var tenant = tenants.resolve(user).filter(org.pangrova.security.api.tenant.ResolvedTenantContext::isActive)
+                .orElseThrow(() -> new AuthorizationDeniedException("Active tenant membership is required"));
+        return new QuerySession(UUID.randomUUID().toString(), Map.of(), user, tenant.tenantId(),
+                Optional.empty(), traces.capture());
+    }
+
+    private static Key key(QuerySession session, String catalog, String schema, String name, long version) {
+        return new Key(new TrainingDatasetId(session.tenantId(), catalog, schema, name), version);
+    }
+
+    private static VersionMetadata metadata(TrainingDatasetLifecycleStore.Version version) {
+        var def = version.definition();
+        var id = def.key().id();
+        var published = version.published().orElse(null);
+        var job = version.export().orElse(null);
+        return new VersionMetadata(id.catalogName(), id.schemaName(), id.datasetName(), def.key().version(),
+                version.state().name(), job == null ? null : job.generation(),
+                published == null ? null : published.manifestSha256(),
+                published == null ? null : published.schemaSha256(), def.columns(),
+                published == null ? null : Map.of("all", published.rowCount()),
+                TrainingDatasetLifecycleStore.ORDER_VERSION, 0, def.retentionUntil().toEpochMilli(),
+                job == null ? null : job.jobId());
+    }
+
+    private static Response.ResponseBuilder noStore(Response.ResponseBuilder builder) {
+        return builder.header("Cache-Control", "no-store").header("Referrer-Policy", "no-referrer");
+    }
+}

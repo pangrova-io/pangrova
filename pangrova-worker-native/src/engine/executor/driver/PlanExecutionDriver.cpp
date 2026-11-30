@@ -21,6 +21,7 @@
 #include "velox/exec/Task.h"
 #include "engine/velox/memory/VeloxMemoryGovernor.h"
 #include "engine/velox/plan/VeloxPlanConverter.h"
+#include "engine/velox/plan/TrainingReadTaskContext.h"
 #include "engine/velox/runtime/NativeEngineLifecycle.h"
 
 namespace pangrova::executor {
@@ -74,6 +75,8 @@ PlanExecutionDriver::prepareExecution(observability::SpanScope* span) {
   context->max_object_store_write_bytes = static_cast<uint64_t>(
       std::max<int64_t>(0, config_.resource_limit.max_object_store_write_bytes));
   context->report_state = config_.artifact_report_state;
+  context->storage_binding = config_.artifact_output_storage_binding;
+  context->deadline_epoch_ms = config_.deadline_epoch_ms;
   context->read_budget = std::make_shared<resource::TaskObjectReadBudget>(
       context->max_object_store_read_bytes);
   {
@@ -93,10 +96,18 @@ PlanExecutionDriver::prepareExecution(observability::SpanScope* span) {
           std::max<int64_t>(0, config_.resource_limit.max_object_store_read_bytes)),
       execution->artifactContext->read_budget);
   velox::VeloxPlanConverter converter(config_.function_registry, config_.function_catalog);
+  std::shared_ptr<velox::TrainingReadTaskContext> training_context;
+  if (config_.training_read_admitted) {
+    training_context = std::make_shared<velox::TrainingReadTaskContext>(
+        velox::TrainingReadTaskContext{config_.query_id, config_.deadline_epoch_ms,
+            execution->artifactContext->max_object_store_read_bytes,
+            static_cast<uint64_t>(std::min<int64_t>(config_.resource_limit.max_memory_bytes, 64LL << 20)),
+            execution->artifactContext->read_budget, config_.training_read_storage_binding});
+  }
   auto plan = converter.convertValidatedPlan(substrait_plan, config_.splits,
       config_.operator_bindings,
       execution->artifactContext, execution->retrieval->split_overrides,
-      config_.num_shuffle_partitions);
+      config_.num_shuffle_partitions, std::move(training_context));
   if (!plan) throw std::runtime_error("Failed to convert Substrait plan to Velox PlanNode");
   execution->writeOutputType = plan->outputType();
   execution->singleMatchRequirements = converter.singleMatchJoinRequirements();

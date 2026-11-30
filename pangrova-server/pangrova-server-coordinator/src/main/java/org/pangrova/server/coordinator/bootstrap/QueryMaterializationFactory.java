@@ -15,6 +15,7 @@ import org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner;
 import org.pangrova.coordinator.feature.DurableFeatureExportService;
 import org.pangrova.coordinator.feature.FeatureViewStatementService;
 import org.pangrova.coordinator.feature.FeatureSourceCompiler;
+import org.pangrova.coordinator.feature.TrainingDatasetStatementService;
 import org.pangrova.coordinator.scheduler.placement.DefaultWorkerSelector;
 import org.pangrova.coordinator.scheduler.placement.CacheAffinityAssigner;
 import org.pangrova.scheduler.placement.TaskScheduler;
@@ -95,6 +96,23 @@ final class QueryMaterializationFactory {
                 dependencies.accessControl(), compiler);
     }
 
+    Function<FeatureSourceCompiler, TrainingDatasetStatementService> createTrainingDataset(CatalogRegistry catalog) {
+        if (catalog == null || dependencies.artifactBuildStore() == null || dependencies.metadataDataSource() == null
+                || dependencies.aiInfrastructureStores() == null || dependencies.accessControl() == null
+                || dependencies.moduleWiring() == null
+                || dependencies.moduleWiring().getIndexingBootstrap() == null) {
+            return null;
+        }
+        var database = dependencies.metadataDataSource();
+        var lifecycle = AiInfrastructureStores.trainingDatasets(database, artifactStores.builds(database),
+                artifactStores.authority(),
+                new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence());
+        return compiler -> new TrainingDatasetStatementService(dependencies.aiInfrastructureStores().features(),
+                lifecycle, dependencies.artifactBuildStore(), dependencies.accessControl(), compiler,
+                new SnapshotGenerationSplitPlanner(catalog), dependencies.config().baseIndexPath(), catalog,
+                dependencies.secretResolver());
+    }
+
     private DefaultWorkerSelector workerSelector() {
         return new DefaultWorkerSelector(
                 dependencies.workerManager(), dependencies.taskScheduler(),
@@ -114,6 +132,7 @@ final class QueryMaterializationFactory {
             AccessControl accessControl,
             org.pangrova.ai.control.embedding.EmbeddingModelRegistry
                     embeddingModelRegistry,
-            CurrentModelAuthority modelAuthority) {
+            CurrentModelAuthority modelAuthority,
+            org.pangrova.security.api.secret.SecretResolver secretResolver) {
     }
 }

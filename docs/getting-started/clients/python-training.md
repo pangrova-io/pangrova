@@ -7,7 +7,7 @@ description: "Read an explicitly published Training Dataset through fixed-topolo
 
 The first Training Dataset client contract consumes the immutable `all` split of
 an explicitly published version in its manifest order. It requires a Coordinator
-with the Training Dataset metadata, authorized range read and close endpoints,
+with the Training Dataset metadata, bounded page planning, authorized range read and close endpoints,
 and the matching Worker Flight implementation. The client cannot produce or
 publish a Training Dataset from a live table by itself. Server and independent
 process deployment qualification are separate from the Python client tests.
@@ -75,8 +75,18 @@ if __name__ == "__main__":
 ```
 
 The server accepts the exact manifest digest, order version, projection, and
-half-open global ordinal range. The client verifies the echoed range and
-projection, expiration, row count and stream EOF. The Worker performs the
+half-open global ordinal range. The client first asks the Coordinator for the
+next bounded, contiguous page of the logical shard. The Coordinator plans
+against the immutable segment boundaries, full referenced object bytes and
+object-count limits, not a fixed row-count heuristic. Protocol v1 admits at
+most 64 MiB of full referenced object bytes and 256 objects per page, subject
+to an eligible Worker's actual resource and cache admission. The page response
+contains only the exact logical request echo, page end ordinal, byte count
+and object count; it exposes no storage URI. The client opens exactly that
+page, verifies the echoed range and projection, expiration, row count and
+stream EOF, closes its read receipt, and only then plans the next page with
+fresh authorization. A page failure never advances the loop or the durable
+consumer checkpoint. The Worker performs the
 actual authorized read; the Python adapter does not download unrelated rows
 and filter them locally. `batch_size=None` keeps the positioned Arrow batch
 intact. Convert its selected columns to tensors or apply a training transform
@@ -114,6 +124,10 @@ rank positions itself before treating the combined state as durable.
   received batches above 65,536 rows or 64 MiB of retained Arrow buffers; the server/Flight transport owns
   its own frame size and memory bounds before receipt. This is not a claim that
   application tensor allocation or IPC copies are included in those limits.
+- Paging preserves the fixed global shard boundaries and acknowledged ordinal.
+  Each page has its own current authorization and Flight ticket. A restart from
+  a checkpoint inside a prior page replans from that exact ordinal against the
+  same manifest; no previously acknowledged rows are requested again.
 - Every stream has a ticket expiry no later than the version's immutable
   retention deadline. The reader checks expiry on receipt, after fetching and
   before yielding; `delivered.payload` checks it again in the consuming process

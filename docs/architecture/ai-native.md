@@ -465,10 +465,84 @@ zero-row input publishes a schema-bearing, checksummed empty object and manifest
 Point-in-time multi-source joins, online serving, and CDC watermark publication
 are not complete, so they are not advertised.
 
-Training Dataset currently has catalog records only. It has no SQL entry, durable
-multi-source export wiring, Native generation publication, or streaming reader;
-therefore no Training Dataset execution capability is advertised. Placeholder
-contracts and component-only tests are not completion evidence.
+The initial Training Dataset cohort reuses the relational export graph, rather
+than adding another SQL compiler, task scheduler, or Arrow Flight service. It
+defines an immutable version with one explicit Iceberg snapshot, one
+authenticated source query and a scalar output schema. The initial deterministic
+split is explicitly `ALL`: it does not imply random, temporal, entity or
+cross-source split semantics.
+
+```sql
+CREATE TRAINING DATASET lake.ml.customer_training VERSION 1 AS
+'{"source_snapshots":{"lake.raw.customers":"42"},
+  "source_query":"SELECT customer_id, label FROM lake.raw.customers",
+  "feature_versions":{},"label":"label","split":{"kind":"ALL"},
+  "schema":{"customer_id":"BIGINT","label":"VARCHAR"},
+  "lineage":["lake.raw.customers"],"retention_until_epoch_ms":1893456000000}';
+
+ALTER TRAINING DATASET lake.ml.customer_training PUBLISH VERSION 1;
+DESCRIBE TRAINING DATASET lake.ml.customer_training VERSION 1;
+ALTER TRAINING DATASET lake.ml.customer_training RETIRE VERSION 1;
+```
+
+The actual snapshot ID and retention deadline must be selected from the source
+catalog; the example values are illustrative. Publication submits the durable
+Native export asynchronously. Bounded background reconciliation (and authenticated
+inspection) observes terminal jobs; `PUBLISHED` requires the exact authenticated
+export's committed manifest and checksummed, schema-bearing output objects. The
+logical dataset source UUID/location, snapshot token, column order, canonical
+output schema digest, publication principal/policies and generation are durably
+bound. The current cohort requires the original owner and current source SELECT
+and target ALTER authorization; publishing never creates a new public data share.
+
+The first storage profile is the exact active source catalog revision and
+configuration fingerprint. The configured artifact root must be within that
+catalog's warehouse; it is not silently moved and no URI or credentials are
+accepted from the SQL definition. S3 requires object versioning and the exact
+backend version from the creation acknowledgment. An explicit ordered-chunk
+terminal contract permits up to 1024 independently decodable Arrow IPC objects
+per work unit, each bounded by 64 MiB and the Worker native-memory grant. The
+full staged cohort is bounded by the smaller of the durable spill and write
+allowances (4 GiB per terminal work unit with the current planner defaults).
+Oversized rows or a cohort exceeding those budgets fail before acceptance;
+an incomplete remote write does not produce a partial page receipt.
+The page stores the original bounded Native report (4 MiB), atomically accepts
+all dense chunk ordinals, and revalidates those exact receipts on publication.
+Legacy Feature View exports retain their singleton output layout.
+
+The compiler must prove a single-stage scan/filter/project before the dataset
+planner may increase its independent partition count. It canonically sorts
+source splits, sizes a bounded deterministic weighted cohort at 256 MiB
+estimated scan bytes or 64 splits per page, and binds the exact allocation
+digest into the generation identity. These are sizing targets, not output
+bounds. Aggregate, ordering and exchange topologies remain unchanged; skewed
+or indivisible source objects may still require an explicit different plan.
+The current metadata reader limits a generation to 65,536 objects; it does
+not pretend to provide an unbounded paged manifest index.
+
+The manifest commits the
+receipt along with object size, checksum and canonical object order. The Native
+Worker verifies selected objects before exposing ordered half-open ranges;
+clients acknowledge their own consumed positions rather than inferring server
+consumption. Epoch 0 and `artifact-manifest-order-v1` are the initial order
+contract.
+
+Retirement fences new reads immediately but preserves the retention promise and
+all live read/build ownership. A client close or expiry is not evidence that a
+Worker has drained. Source pin release requires durable drain and the deadline;
+artifact reclaim then verifies the original exact backend version and checksum,
+deletes only that version, and records exact absence. The
+`training_dataset_cleanup_holds` view exposes ambiguous pin mutations, missing
+storage-generation evidence, unproven prior attempts and pending reclaim. Local
+or legacy objects without a durable version receipt are retained, never deleted
+by prefix or inferred current identity. Catalog replacement/change also fails
+closed rather than granting access to a different backend.
+
+Multi-source feature overlays, random/temporal/entity split assignment, elastic
+training and independent artifact storage profiles are not admitted by this
+initial cohort. The production claim remains gated on actual Native distributed
+execution, hosted versioned object-store and end-to-end Flight tests; component
+tests and migration validation alone are not completion evidence.
 
 ## Cache, optimization, governance, and evaluation
 
@@ -529,3 +603,9 @@ Production completion requires all of the following:
 
 Skipped, assumed, constant-true, component-direct, or "runtime unavailable is
 acceptable" tests are not end-to-end evidence.
+
+### Indexed immutable Training Dataset pages
+
+A Training Dataset publication verifies the full canonical export manifest once and atomically commits a bounded row-range index with its lifecycle state. Positive-row segments retain the exact ordered object receipt identity; schema-bearing zero-row objects remain in the original manifest but do not occupy nonempty ranges. The index root commits the version, source incarnation and snapshot, generation, manifest, order version and storage authority. Each selected segment proves its immutable ordinal, global row offsets and complete receipt against that root. Page discovery and range admission use the same indexed seek and contiguous proof validation, charging all bytes of each referenced object. A missing or changed receipt/proof fails closed instead of silently rebuilding or returning a partial page.
+
+The database lookup seeks by (tenant_id, job_id, row_stop) and selects at most the page object limit plus one boundary segment (256 + 1). The one-time publication index construction is bounded by the 65,536-object manifest limit. Pre-index published versions can build the projection once under the exact lifecycle lock after full manifest validation and current authorization. Current reader ownership, source pin, storage authority, publication state and execution/read fences are revalidated independently on every request; this index never caches authorization. Retirement continues to use original generation outputs and physical drain, not the derived range index.

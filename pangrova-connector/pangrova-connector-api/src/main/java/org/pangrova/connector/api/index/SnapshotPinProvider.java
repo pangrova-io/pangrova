@@ -36,6 +36,25 @@ public interface SnapshotPinProvider {
                              String snapshotToken,
                              SnapshotPinOwner owner);
 
+    /**
+     * Reserves a non-index durable hold with a physical table incarnation fence.
+     * Providers without an identity-bound metadata CAS must reject this contract.
+     */
+    default void pinRetainedSnapshot(String catalog, String schema, String table, String snapshot,
+            SnapshotPinOwner owner, org.pangrova.connector.api.metadata.table.TableIdentity expected) {
+        throw new UnsupportedOperationException("Connector does not support incarnation-fenced retained snapshots");
+    }
+
+    default void validateRetainedSnapshot(String catalog, String schema, String table, String snapshot,
+            SnapshotPinOwner owner, org.pangrova.connector.api.metadata.table.TableIdentity expected) {
+        throw new UnsupportedOperationException("Connector does not support incarnation-fenced retained snapshots");
+    }
+
+    default void unpinRetainedSnapshot(String catalog, String schema, String table, String snapshot,
+            SnapshotPinOwner owner, org.pangrova.connector.api.metadata.table.TableIdentity expected) {
+        throw new UnsupportedOperationException("Connector does not support incarnation-fenced retained snapshots");
+    }
+
     /** Returns every distinct opaque snapshot token currently pinned for the table. */
     List<String> getPinnedSnapshots(String catalogName,
                                     String schemaName,

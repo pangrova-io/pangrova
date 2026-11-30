@@ -17,6 +17,12 @@ const protocol::v2::ObjectStoreExecutionBinding& requireWorkerLocalStorage(
     const protocol::v2::CatalogExecutionBinding& catalog,
     const std::string& tenant, const std::string& uri);
 
+// Exact non-secret artifact authority is resolved to Worker-local credentials.
+std::string artifactStorageBinding(
+    const google::protobuf::RepeatedPtrField<protocol::v2::ObjectStoreExecutionBinding>& bindings,
+    const protocol::v2::ArtifactStorageAuthority& authority,
+    const std::string& tenant, const std::string& uri, bool allow_root);
+
 std::string workerLocalStorage(
     const google::protobuf::RepeatedPtrField<protocol::v2::ObjectStoreExecutionBinding>& bindings,
     const protocol::v2::CatalogExecutionBinding& catalog,

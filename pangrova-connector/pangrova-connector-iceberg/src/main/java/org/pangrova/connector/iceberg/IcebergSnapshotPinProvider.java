@@ -6,7 +6,10 @@ import org.pangrova.connector.api.index.SnapshotPinReference;
 import org.pangrova.connector.api.index.SnapshotPinProvider;
 import org.pangrova.connector.api.exception.SnapshotExpiredException;
 
+import org.apache.iceberg.BaseTable;
+import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.SnapshotRef;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.TableIdentifier;
@@ -27,7 +30,10 @@ final class IcebergSnapshotPinProvider implements SnapshotPinProvider {
     @Override
     public void pinSnapshot(String catalogName, String schemaName, String tableName,
                             String snapshotToken, SnapshotPinOwner owner) {
-        Table table = load(schemaName, tableName);
+        pin(load(schemaName, tableName), snapshotToken, owner);
+    }
+
+    private static void pin(Table table, String snapshotToken, SnapshotPinOwner owner) {
         long snapshotId = snapshotId(snapshotToken);
         String tag = tag(owner, snapshotToken);
         if (!exactTags(table, owner, snapshotToken, snapshotId).isEmpty()) {
@@ -44,7 +50,10 @@ final class IcebergSnapshotPinProvider implements SnapshotPinProvider {
     @Override
     public void unpinSnapshot(String catalogName, String schemaName, String tableName,
                               String snapshotToken, SnapshotPinOwner owner) {
-        Table table = load(schemaName, tableName);
+        unpin(load(schemaName, tableName), snapshotToken, owner);
+    }
+
+    private static void unpin(Table table, String snapshotToken, SnapshotPinOwner owner) {
         long snapshotId = snapshotId(snapshotToken);
         List<String> exact = exactTags(table, owner, snapshotToken, snapshotId);
         if (!exact.isEmpty()) {
@@ -73,7 +82,6 @@ final class IcebergSnapshotPinProvider implements SnapshotPinProvider {
     @Override
     public void validateSnapshotPin(String catalogName, String schemaName, String tableName,
                                     String snapshotToken, SnapshotPinOwner owner) {
-        long snapshotId = snapshotId(snapshotToken);
         Table table;
         try {
             table = load(schemaName, tableName);
@@ -83,6 +91,11 @@ final class IcebergSnapshotPinProvider implements SnapshotPinProvider {
             expired.initCause(missing);
             throw expired;
         }
+        validate(table, snapshotToken, owner);
+    }
+
+    private static void validate(Table table, String snapshotToken, SnapshotPinOwner owner) {
+        long snapshotId = snapshotId(snapshotToken);
         if (exactTags(table, owner, snapshotToken, snapshotId).isEmpty()) {
             throw new SnapshotExpiredException(snapshotToken,
                     "Iceberg index snapshot pin is absent for " + owner.id());
@@ -91,6 +104,45 @@ final class IcebergSnapshotPinProvider implements SnapshotPinProvider {
             throw new SnapshotExpiredException(snapshotToken,
                     "Pinned Iceberg snapshot is no longer readable: " + snapshotToken);
         }
+    }
+
+    @Override
+    public void pinRetainedSnapshot(String catalogName, String schemaName, String tableName,
+            String snapshotToken, SnapshotPinOwner owner, TableIdentity expected) {
+        pin(guardedDatasetTable(schemaName, tableName, owner, expected), snapshotToken, owner);
+    }
+
+    @Override
+    public void validateRetainedSnapshot(String catalogName, String schemaName, String tableName,
+            String snapshotToken, SnapshotPinOwner owner, TableIdentity expected) {
+        validate(guardedDatasetTable(schemaName, tableName, owner, expected), snapshotToken, owner);
+    }
+
+    @Override
+    public void unpinRetainedSnapshot(String catalogName, String schemaName, String tableName,
+            String snapshotToken, SnapshotPinOwner owner, TableIdentity expected) {
+        unpin(guardedDatasetTable(schemaName, tableName, owner, expected), snapshotToken, owner);
+    }
+
+    private Table guardedDatasetTable(String schema, String name, SnapshotPinOwner owner, TableIdentity expected) {
+        if (!owner.indexId().matches("training-dataset:[0-9a-f]{64}") || owner.generation() != 0
+                || !owner.attemptId().equals("dataset-v1") || !expected.format().equals("ICEBERG")
+                || !expected.hasFormatUuid()) {
+            throw new IllegalArgumentException("Incarnation-bound snapshot retention requires an exact dataset owner");
+        }
+        Table table = load(schema, name);
+        if (!(table instanceof HasTableOperations operations)) {
+            throw new IllegalStateException("Dataset snapshot retention requires authoritative Iceberg metadata");
+        }
+        var base = operations.operations().current();
+        if (base == null || !expected.formatTableUuid().equals(base.uuid())
+                || !expected.location().equals(base.location())) {
+            throw new IllegalStateException("Dataset snapshot source incarnation changed");
+        }
+        // The CAS guard rejects any SDK refresh against a different metadata base. A benign concurrent
+        // append may cause a retry at the durable dataset intent; a replacement can never inherit this pin mutation.
+        return new BaseTable(new IcebergDeclarationTableOperations(operations.operations(), base, () -> {}),
+                table.name());
     }
 
     @Override

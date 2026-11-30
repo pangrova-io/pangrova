@@ -113,7 +113,8 @@ abstract class PostgresGenerationJobStoreMappings {
                 GenerationOutputScope.valueOf(result.getString("object_scope")),
                 result.getLong("size_bytes"),
                 result.getLong("row_count"), result.getString("checksum_sha256"),
-                result.getString("encryption_key_ref"));
+                result.getString("encryption_key_ref"),
+                java.util.Objects.toString(result.getString("s3_version_id"), ""));
     }
 
     protected static long fencingToken(long ownerEpoch, int attemptId) {

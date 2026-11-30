@@ -76,6 +76,16 @@ public interface ObjectStoreAccessor {
     void delete(ObjectLocation location, String path, String expectedVersion);
 
     /**
+     * Reclaims one exact previously acknowledged immutable storage generation. No latest-version
+     * HEAD, ETag substitution, or path-only deletion is permitted. An already absent exact version
+     * is an idempotent success, but an unversioned backend must fail closed.
+     */
+    default void reclaimExactVersion(ObjectLocation location, String path, String versionId,
+            long sizeBytes, String sha256) throws IOException {
+        throw new UnsupportedOperationException("Exact storage-generation reclaim is unavailable");
+    }
+
+    /**
      * Returns a time-limited URL for one object, or fails when the backend cannot
      * sign URLs.
      *

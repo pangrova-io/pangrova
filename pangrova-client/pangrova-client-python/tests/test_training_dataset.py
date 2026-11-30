@@ -31,13 +31,19 @@ def make_batch(start, stop, columns):
 class MemoryRangeReader:
     """Small deterministic adapter fixture: no network, not a server E2E claim."""
 
-    def __init__(self, events=None, pid_directory=None, batch_rows=2):
+    def __init__(self, events=None, pid_directory=None, batch_rows=2, page_stops=()):
         self.events = events
         self.pid_directory = pid_directory
         self.batch_rows = batch_rows
+        self.page_stops = tuple(page_stops)
 
     @contextmanager
     def __call__(self, request):
+        # Simulated manifest-derived page boundaries (the actual Coordinator
+        # planner is separately tested); no transport retry or row filtering.
+        following = next((stop for stop in self.page_stops if stop > request.start), request.stop)
+        page = replace(request, stop=min(request.stop, following))
+        request = page
         if self.events is not None:
             self.events.append(("open", request))
         if self.pid_directory is not None:
@@ -131,6 +137,51 @@ class TrainingContractTest(unittest.TestCase):
         with self.assertRaises(TrainingRangeExpired):
             _ = expired.payload
 
+    def test_multiple_pages_validate_eof_and_close_before_advancing_delivery(self):
+        spec = TrainingSpec(manifest(11), "train", ("id",))
+        checkpoint = TrainingCheckpoint.initial(spec)
+        events = []
+        reader = MemoryRangeReader(events, page_stops=(3, 4, 8, 11))
+        batches = list(iter_training_shard(spec, checkpoint, 0, 0, reader, prefetch_batches=2))
+        self.assertEqual([row for batch in batches for row in batch.payload.column("id").to_pylist()],
+                         list(range(11)))
+        lifecycle = [(kind, page.start, page.stop) for kind, page in
+                     (event for event in events if event[0] in ("open", "close"))]
+        self.assertEqual(lifecycle, [(kind, start, stop)
+                                    for start, stop in ((0, 3), (3, 4), (4, 8), (8, 11))
+                                    for kind in ("open", "close")])
+        self.assertEqual(checkpoint.positions, (0,))
+        for batch in batches:
+            checkpoint = checkpoint.acknowledge(batch.cursor)
+        self.assertEqual(checkpoint.positions, (11,))
+
+    def test_expired_second_page_does_not_reopen_or_skip_unacknowledged_rows(self):
+        spec = TrainingSpec(manifest(8), "train", ("id",))
+        checkpoint = TrainingCheckpoint.initial(spec)
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        events = []
+        @contextmanager
+        def reader(request):
+            page = replace(request, stop=min(request.stop, 3)) if request.start < 3 else request
+            events.append(("open", page.start, page.stop))
+            expiry = now + timedelta(seconds=1) if page.start == 0 else now
+            try:
+                yield TrainingRangeSession(page, expiry, iter([make_batch(page.start, page.stop, page.columns)]))
+            finally:
+                events.append(("close", page.start, page.stop))
+        stream = iter_training_shard(spec, checkpoint, 0, 0, reader, prefetch_batches=0, _clock=lambda: now)
+        delivered = next(stream)
+        checkpoint = checkpoint.acknowledge(delivered.cursor)
+        with self.assertRaises(TrainingRangeExpired):
+            next(stream)
+        self.assertEqual(events, [("open", 0, 3), ("close", 0, 3),
+                                  ("open", 3, 8), ("close", 3, 8)])
+        self.assertEqual(checkpoint.positions, (3,))
+        resumed = list(iter_training_shard(spec, checkpoint, 0, 0,
+                       MemoryRangeReader(page_stops=(3, 5, 8))))
+        self.assertEqual([row for batch in resumed for row in batch.payload.column("id").to_pylist()],
+                         list(range(3, 8)))
+
     def test_wrong_identity_projection_overflow_and_truncation_fail_closed(self):
         spec = TrainingSpec(manifest(3), "train", ("id",))
         checkpoint = TrainingCheckpoint.initial(spec)
@@ -203,7 +254,9 @@ class PyTorchDataLoaderTest(unittest.TestCase):
         first_pass = []
         with tempfile.TemporaryDirectory() as directory:
             for rank in range(2):
-                dataset = TrainingIterableDataset(spec, initial, MemoryRangeReader(pid_directory=directory), rank=rank)
+                dataset = TrainingIterableDataset(spec, initial,
+                                                  MemoryRangeReader(pid_directory=directory,
+                                                                    page_stops=(2, 5, 7, 10)), rank=rank)
                 loader = DataLoader(dataset, batch_size=None, num_workers=2, prefetch_factor=1,
                                     multiprocessing_context="spawn")
                 seen = []
@@ -219,12 +272,13 @@ class PyTorchDataLoaderTest(unittest.TestCase):
                 expected = [x for worker in range(2) for x in range(*spec.bounds(spec.shard(rank, worker)))]
                 self.assertEqual(sorted(seen), expected)
             opened = [path.name.split("-") for path in Path(directory).iterdir()]
-            self.assertEqual({(int(a), int(b)) for a,b,_ in opened}, {(0,3),(3,6),(6,9),(9,11)})
+            self.assertEqual({(int(a), int(b)) for a,b,_ in opened}, {(0,2),(2,3),(3,5),(5,6),(6,7),(7,9),(9,10),(10,11)})
             self.assertEqual(len({pid for _,_,pid in opened}), 4)
             saved = TrainingCheckpoint.from_dict(checkpoint.to_dict())
             resumed = []
             for rank in range(2):
-                dataset = TrainingIterableDataset(spec, saved, MemoryRangeReader(), rank=rank)
+                dataset = TrainingIterableDataset(spec, saved,
+                                                  MemoryRangeReader(page_stops=(2, 5, 7, 10)), rank=rank)
                 for batch in DataLoader(dataset, batch_size=None, num_workers=2, prefetch_factor=1,
                                         multiprocessing_context="spawn"):
                     resumed.extend(batch.payload.column("id").to_pylist())

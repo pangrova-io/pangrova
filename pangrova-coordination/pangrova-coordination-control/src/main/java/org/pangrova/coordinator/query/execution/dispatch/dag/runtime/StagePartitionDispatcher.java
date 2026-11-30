@@ -42,8 +42,19 @@ public final class StagePartitionDispatcher {
         return dispatchCohort(List.of(new Candidate(request, worker))).get(0);
     }
 
+    /** A server-owned read acquires its durable lease after exact issuance is entered but before network send. */
+    public Issued dispatch(SubmitTaskRequest request, WorkerInfo worker,
+            Consumer<SubmitTaskRequest> beforeSend) {
+        return dispatchCohort(List.of(new Candidate(request, worker)), beforeSend).get(0);
+    }
+
     /** Freezes and durably records a bounded cohort before any Worker receives a request. */
     public List<Issued> dispatchCohort(List<Candidate> candidates) {
+        return dispatchCohort(candidates, ignored -> { });
+    }
+
+    private List<Issued> dispatchCohort(List<Candidate> candidates, Consumer<SubmitTaskRequest> beforeSend) {
+        java.util.Objects.requireNonNull(beforeSend, "beforeSend");
         if (candidates.size() > QueryStateJournal.MAX_TASK_ISSUANCE_BATCH) {
             throw new IllegalArgumentException("Task issuance cohort exceeds its bound");
         }
@@ -64,7 +75,7 @@ public final class StagePartitionDispatcher {
             }
             throw failure;
         }
-        return bound.stream().map(this::send).toList();
+        return bound.stream().map(candidate -> send(candidate, beforeSend)).toList();
     }
 
     public record Candidate(SubmitTaskRequest request, WorkerInfo worker) { }
@@ -80,12 +91,14 @@ public final class StagePartitionDispatcher {
         return new Candidate(bound, worker);
     }
 
-    private Issued send(Candidate candidate) {
+    private Issued send(Candidate candidate, Consumer<SubmitTaskRequest> beforeSend) {
         var bound = candidate.request();
         var worker = candidate.worker();
         try {
             long remaining = remainingMillis(bound);
             canceller.enterTaskDispatch(bound);
+            beforeSend.accept(bound);
+            remaining = remainingMillis(bound);
             var response = dispatcher.dispatchBoundAsync(bound, worker)
                     .orTimeout(remaining, java.util.concurrent.TimeUnit.MILLISECONDS);
             var acknowledged = response.thenApply(result -> {

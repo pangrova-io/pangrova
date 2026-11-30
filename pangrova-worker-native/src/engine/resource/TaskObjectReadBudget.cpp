@@ -59,6 +59,11 @@ void TaskObjectReadBudget::requestCancel() {
   stopped_ = true;
 }
 
+bool TaskObjectReadBudget::stopped() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return stopped_;
+}
+
 void TaskObjectReadBudget::stopAndDrain() {
   std::unique_lock<std::mutex> lock(mutex_);
   stopped_ = true;

@@ -84,6 +84,24 @@ class NativeObjectStoreBindingFactoryTest {
         assertEquals(ordinary, WorkerNativeStorageTasks.prepare(ordinary, null));
     }
 
+    @Test void artifactOutputRequiresResolvedCatalogAndExactVersionCapableAuthority() {
+        var authority = org.pangrova.protocol.v2.ArtifactStorageAuthority.newBuilder()
+                .setCatalog(CATALOG.toBuilder().setConfigurationFingerprint(
+                        org.pangrova.protocol.checksum.ProtocolChecksums.sha256(com.google.protobuf.ByteString.EMPTY)))
+                .setRootUri("s3://bucket/warehouse/generation")
+                .setRequireS3Version(true);
+        var output = org.pangrova.protocol.v2.ArtifactWriteBinding.newBuilder()
+                .setStagingUri(authority.getRootUri()).setStorageAuthority(authority);
+        var request = TaskRequest.newBuilder().addOperatorBindings(
+                org.pangrova.protocol.v2.OperatorBinding.newBuilder().setOutputArtifact(output)).build();
+        // No ambient default credentials are allowed as a fallback.
+        assertThrows(IllegalStateException.class, () -> WorkerNativeStorageTasks.prepare(request, null));
+        output.setStorageAuthority(authority.setRequireS3Version(false));
+        var unsupported = request.toBuilder().setOperatorBindings(0,
+                org.pangrova.protocol.v2.OperatorBinding.newBuilder().setOutputArtifact(output)).build();
+        assertThrows(IllegalArgumentException.class, () -> WorkerNativeStorageTasks.prepare(unsupported, null));
+    }
+
     private static HashMap<String, String> s3Properties() {
         return new HashMap<>(Map.of("warehouse", "s3://bucket/warehouse",
                 "native.storage.s3.endpoint", "http://minio.example.invalid:9000",

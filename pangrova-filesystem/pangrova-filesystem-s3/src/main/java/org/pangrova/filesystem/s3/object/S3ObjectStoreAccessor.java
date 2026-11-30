@@ -380,6 +380,85 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
         }
     }
 
+    @Override
+    public void reclaimExactVersion(ObjectLocation location, String path, String versionId,
+            long sizeBytes, String sha256) throws IOException {
+        String key = location.key(path);
+        if (realVersionId(versionId) == null || sizeBytes <= 0 || sha256 == null
+                || !sha256.matches("[0-9a-f]{64}")) {
+            throw precondition("Exact S3 reclaim requires a real version and immutable byte receipt");
+        }
+        if (!verifyExactStorageGeneration(location, key, versionId, sizeBytes, sha256)) {
+            return;
+        }
+        try {
+            client.deleteObject(DeleteObjectRequest.builder().bucket(location.profile().bucket())
+                    .key(key).versionId(versionId).build());
+        } catch (S3Exception failure) {
+            if (!exactVersionAbsent(failure)) {
+                throw translate("Failed to reclaim exact S3 storage generation", failure);
+            }
+        } catch (SdkException failure) {
+            throw storageFailure("Failed to reclaim exact S3 storage generation", failure);
+        }
+        // Only exact absence closes the durable retirement receipt. Never probe or delete latest.
+        try {
+            client.headObject(HeadObjectRequest.builder().bucket(location.profile().bucket())
+                    .key(key).versionId(versionId).build());
+            throw storageFailure("Exact S3 storage generation is still present after reclaim", null);
+        } catch (S3Exception failure) {
+            if (!exactVersionAbsent(failure)) {
+                throw translate("Failed to confirm exact S3 storage generation reclaim", failure);
+            }
+        }
+    }
+
+    private boolean verifyExactStorageGeneration(ObjectLocation location, String key, String versionId,
+            long sizeBytes, String sha256) throws IOException {
+        var request = GetObjectRequest.builder().bucket(location.profile().bucket()).key(key)
+                .versionId(versionId).build();
+        try (var data = client.getObject(request)) {
+            var response = data.response();
+            if (!versionId.equals(realVersionId(response.versionId())) || response.contentLength() == null
+                    || response.contentLength() != sizeBytes) {
+                abort(data);
+                throw precondition("Exact S3 reclaim object version or size differs");
+            }
+            var digest = org.pangrova.common.crypto.Sha256Digests.sha256();
+            byte[] buffer = new byte[64 * 1024];
+            long count = 0;
+            int read;
+            while ((read = data.read(buffer)) != -1) {
+                count = Math.addExact(count, read);
+                if (count > sizeBytes) {
+                    abort(data);
+                    throw precondition("Exact S3 reclaim object exceeds its immutable size");
+                }
+                digest.update(buffer, 0, read);
+            }
+            if (count != sizeBytes || !java.util.HexFormat.of().formatHex(digest.digest()).equals(sha256)) {
+                throw precondition("Exact S3 reclaim object checksum differs");
+            }
+        } catch (S3Exception failedRead) {
+            if (exactVersionAbsent(failedRead)) {
+                return false;
+            }
+            throw translate("Failed to verify exact S3 storage generation", failedRead);
+        } catch (SdkException failure) {
+            throw storageFailure("Failed to verify exact S3 storage generation", failure);
+        }
+        return true;
+    }
+
+    private static boolean exactVersionAbsent(S3Exception failure) {
+        if (failure.statusCode() != NOT_FOUND) {
+            return false;
+        }
+        String code = failure.awsErrorDetails() == null ? "" : failure.awsErrorDetails().errorCode();
+        return "NoSuchVersion".equals(code) || "NoSuchKey".equals(code) || "NotFound".equals(code)
+                || code == null || code.isEmpty();
+    }
+
     private HeadObjectResponse headObject(ObjectLocation location, String key) {
         try {
             return client.headObject(HeadObjectRequest.builder()

@@ -1,0 +1,296 @@
+package org.pangrova.generation.codec.format;
+
+import com.google.protobuf.InvalidProtocolBufferException;
+import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
+import org.pangrova.generation.api.execution.GenerationExecutionOwner;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.generation.api.enums.GenerationOutputScope;
+import org.pangrova.generation.api.graph.GenerationStageGraph.StagePlan;
+import org.pangrova.generation.api.output.GenerationOutput;
+import org.pangrova.generation.api.job.GenerationJob;
+import org.pangrova.generation.api.enums.GenerationEmptyPartitionPolicy;
+import org.pangrova.generation.api.enums.GenerationExecutionKind;
+import org.pangrova.protocol.constants.BuiltInCapabilityIdentifiers;
+import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
+import org.pangrova.protocol.v2.ArtifactExecutionKind;
+import org.pangrova.protocol.v2.ArtifactObject;
+import org.pangrova.protocol.v2.Checksum;
+import org.pangrova.protocol.v2.TaskReport;
+import org.pangrova.protocol.v2.TaskState;
+import org.pangrova.protocol.v2.ArtifactStorageAuthority;
+import org.pangrova.protocol.v2.ArtifactWriteBinding;
+import org.pangrova.protocol.v2.OperatorBinding;
+import org.pangrova.protocol.v2.OperatorBindingSet;
+import org.pangrova.protocol.v2.TabularOutputCohort;
+
+import java.net.URI;
+import java.security.MessageDigest;
+import java.util.HexFormat;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+
+/** Explicit versioned terminal-page contract; an artifact name alone never enables chunked publication. */
+public final class TabularOutputCohortContract {
+    public static final int MAX_CHUNKS_PER_PAGE = ArtifactStorageAuthorityContract.MAX_TABULAR_COHORT_OBJECTS;
+    // A generation manifest is presently a bounded metadata vector, not a paged range index.
+    public static final int MAX_MANIFEST_OBJECTS = 65_536;
+    public static final long MAX_CHUNK_BYTES = ArtifactStorageAuthorityContract.MAX_VERSIONED_OBJECT_BYTES;
+    public static final long MAX_PAGE_WRITE_BYTES = MAX_CHUNK_BYTES * MAX_CHUNKS_PER_PAGE;
+    public static final int MAX_PAGE_REPORT_BYTES = ArtifactStorageAuthorityContract.MAX_TABULAR_COHORT_REPORT_BYTES;
+
+    private final ArtifactStorageAuthority authority;
+    private final ArtifactWriteBinding target;
+    private final long maxWriteBytes;
+
+    private TabularOutputCohortContract(ArtifactWriteBinding target, long maxWriteBytes) {
+        this.authority = target.getStorageAuthority();
+        this.target = target;
+        this.maxWriteBytes = maxWriteBytes;
+    }
+
+    /** Existing training namespace only routes inspection; ordered output requires explicit frozen opt-in. */
+    public static boolean isTrainingArtifact(String artifactId) {
+        return artifactId != null && artifactId.matches("training-dataset/[0-9a-f]{64}");
+    }
+
+    /** Resolves the exact terminal-stage binding persisted with the generation job. */
+    public static Optional<TabularOutputCohortContract> fromFrozenStage(StagePlan stage,
+            String artifactId, String generation, String sourceId, String snapshot) {
+        if (!isTrainingArtifact(artifactId) || !stage.publicationOutput()) {
+            return Optional.empty();
+        }
+        OperatorBinding output;
+        try {
+            var outputs = OperatorBindingSet.parseFrom(stage.bindingSetBytes()).getBindingsList().stream()
+                    .filter(OperatorBinding::hasOutputArtifact).toList();
+            if (outputs.size() != 1) {
+                throw invalid("Training Dataset terminal stage lacks its exact frozen output binding");
+            }
+            output = outputs.get(0);
+        } catch (InvalidProtocolBufferException invalid) {
+            throw invalid("Training Dataset frozen output binding is invalid");
+        }
+        ArtifactWriteBinding target = output.getOutputArtifact();
+        if (!target.getArtifactId().equals(artifactId) || !target.getGeneration().equals(generation)
+                || !target.getSourceId().equals(sourceId) || !target.getSourceSnapshot().equals(snapshot)) {
+            throw invalid("Training Dataset frozen output binding differs from its exact generation identity");
+        }
+        var contract = fromBinding(target);
+        if (contract.isEmpty()) {
+            return contract;
+        }
+        long writeBytes = output.getResources().getObjectStoreWriteBytes();
+        if (!output.hasResources() || writeBytes <= 0 || writeBytes > MAX_PAGE_WRITE_BYTES) {
+            throw invalid("Ordered tabular terminal stage lacks its bounded persisted write allowance");
+        }
+        return Optional.of(new TabularOutputCohortContract(target, writeBytes));
+    }
+
+    /** Validates canonical opt-in; legacy singleton output remains admitted unchanged. */
+    public static Optional<TabularOutputCohortContract> fromBinding(ArtifactWriteBinding target) {
+        if (target.getTabularOutputCohort() == TabularOutputCohort.TABULAR_OUTPUT_COHORT_UNSPECIFIED) {
+            return Optional.empty();
+        }
+        if (target.getTabularOutputCohort() != TabularOutputCohort.TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1
+                || !isTrainingArtifact(target.getArtifactId())
+                || !GenerationOutputTypeIds.TABULAR_EXPORT.equals(target.getArtifactType())
+                || !BuiltInCapabilityIdentifiers.TABULAR_EXPORT_FORMAT_ID.equals(target.getFormat().getFormatId())
+                || target.getExecutionKind() != ArtifactExecutionKind.ARTIFACT_EXECUTION_KIND_EXPORT
+                || target.getEmptyPartitionPolicy() != org.pangrova.protocol.v2.ArtifactEmptyPartitionPolicy
+                        .ARTIFACT_EMPTY_PARTITION_POLICY_ALLOW_ZERO_ROWS
+                || !target.hasStorageAuthority() || target.hasRowLocator()
+                || !target.getEncryptionKeyRef().isEmpty()) {
+            throw invalid("Unsupported or incomplete ordered tabular output cohort");
+        }
+        ArtifactStorageAuthority storage = target.getStorageAuthority();
+        ArtifactStorageAuthorityContract.validate(storage);
+        if (!storage.getRootUri().equals(target.getStagingUri())) {
+            throw invalid("Ordered tabular cohort storage root differs from its immutable generation");
+        }
+        absoluteStorageUri(storage.getRootUri());
+        return Optional.of(new TabularOutputCohortContract(target, MAX_PAGE_WRITE_BYTES));
+    }
+
+    /** Binds the opted-in stage to the exact persisted artifact metadata, not a new storage policy. */
+    public void requireJob(GenerationJob job) {
+        var format = target.getFormat();
+        if (!job.artifactType().equals(target.getArtifactType()) || !job.stagingUri().equals(authority.getRootUri())
+                || job.executionKind() != GenerationExecutionKind.EXPORT
+                || job.emptyPartitionPolicy() != GenerationEmptyPartitionPolicy.ALLOW_ZERO_ROWS
+                || !job.formatId().equals(format.getFormatId()) || job.formatMajor() != format.getMajorVersion()
+                || job.formatMinor() != format.getMinorVersion()
+                || !job.schemaSha256().equals(HexFormat.of().formatHex(format.getSchemaSha256().toByteArray()))
+                || !job.writerBuildId().equals(format.getWriterBuildId())
+                || !job.encryptionKeyRef().equals(target.getEncryptionKeyRef())
+                || target.getDependencySetChecksum().getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256
+                || !job.dependencySet().sha256().equals(HexFormat.of().formatHex(
+                        target.getDependencySetChecksum().getDigest().toByteArray()))) {
+            throw invalid("Ordered tabular output binding differs from its durable artifact job");
+        }
+    }
+
+    /** Exact frozen write allowance and durable per-attempt spill allowance bound the full staged cohort. */
+    public void requireWriteBudget(List<GenerationOutput> outputs, long maxSpillBytes) {
+        long total = outputs.stream().mapToLong(GenerationOutput::sizeBytes).reduce(0L, Math::addExact);
+        if (total > maxWriteBytes || total > maxSpillBytes) {
+            throw invalid("Ordered tabular terminal cohort exceeds its persisted aggregate write/spill budget");
+        }
+    }
+
+    /** One successful work page commits exactly one complete ordinal-dense cohort, never a partial report. */
+    public void requireOutputs(String workUnitId, List<GenerationOutput> outputs) {
+        if (outputs.isEmpty() || outputs.size() > MAX_CHUNKS_PER_PAGE) {
+            throw invalid("Ordered tabular output cohort exceeds its count bound or is empty");
+        }
+        var ids = new HashSet<String>();
+        var uris = new HashSet<String>();
+        for (int ordinal = 0; ordinal < outputs.size(); ordinal++) {
+            var output = outputs.get(ordinal);
+            requireChunk(output, workUnitId, ordinal, outputs.size());
+            if (!ids.add(output.objectId()) || !uris.add(output.opaqueUri())
+                    || !ownsObject(output.opaqueUri())
+                    || !target.getEncryptionKeyRef().equals(output.encryptionKeyRef())
+                    || authority.getRequireS3Version() != !output.s3VersionId().isEmpty()) {
+                throw invalid("Ordered tabular output differs from exact storage receipt or identity");
+            }
+        }
+    }
+
+    /** Canonical chunk shape shared by publication and manifest readers. */
+    public static void requireChunk(GenerationOutput output, String workUnitId, int ordinal, int count) {
+        if (!output.objectRole().equals("TABULAR_DATA") || output.scope() != GenerationOutputScope.WORK_UNIT
+                || !output.sourceObjectId().equals(workUnitId) || output.ordinal() != ordinal
+                || ordinal < 0 || ordinal >= MAX_CHUNKS_PER_PAGE || output.sizeBytes() > MAX_CHUNK_BYTES
+                || (output.rowCount() == 0 && count != 1)) {
+            throw invalid("Invalid ordered tabular work-unit chunk shape");
+        }
+    }
+
+    /** Full persisted TaskReport evidence, including outer attempt and resource metadata, is bounded. */
+    public static void requireReportBytes(int size) {
+        if (size <= 0 || size > MAX_PAGE_REPORT_BYTES) {
+            throw invalid("Ordered tabular artifact report exceeds its durable metadata budget");
+        }
+    }
+
+    /** Converts the canonical wire receipt without losing its backend version. */
+    public static GenerationOutput output(ArtifactObject object) {
+        if (object.getChecksum().getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256
+                || object.getChecksum().getDigest().size() != 32) {
+            throw invalid("Ordered tabular artifact checksum is not SHA-256");
+        }
+        GenerationOutputScope scope = switch (object.getScope()) {
+            case ARTIFACT_OBJECT_SCOPE_SOURCE_OBJECT -> GenerationOutputScope.SOURCE_OBJECT;
+            case ARTIFACT_OBJECT_SCOPE_WORK_UNIT -> GenerationOutputScope.WORK_UNIT;
+            case ARTIFACT_OBJECT_SCOPE_GENERATION -> GenerationOutputScope.GENERATION;
+            default -> throw invalid("Ordered tabular artifact scope is not explicit");
+        };
+        return new GenerationOutput(object.getObjectId(), object.getOpaqueUri(), object.getObjectRole(),
+                object.getSourceObjectId(), object.getOrdinal(), scope, object.getSizeBytes(), object.getRowCount(),
+                HexFormat.of().formatHex(object.getChecksum().getDigest().toByteArray()),
+                object.getEncryptionKeyRef(), object.getS3VersionId());
+    }
+
+    public record ReportIdentity(String executionId, String pageId, String generation, String sourceId,
+                                 String sourceSnapshot, long fence, long ownerEpoch, GenerationExecutionOwner owner) {}
+
+    /**
+     * Both page acceptance and publication check the exact original report, not a reconstructed
+     * output list. A missing/truncated/substituted chunk cannot be made into a new manifest.
+     */
+    public void requireReportEvidence(byte[] bytes, String reportSha256, ReportIdentity expected,
+            List<GenerationOutput> outputs) {
+        requireReportBytes(bytes.length);
+        if (!Sha256Digests.matchesSha256(bytes, reportSha256)) {
+            throw invalid("Ordered tabular durable report checksum differs");
+        }
+        TaskReport report;
+        try {
+            report = TaskReport.parseFrom(bytes);
+        } catch (InvalidProtocolBufferException invalid) {
+            throw invalid("Ordered tabular durable report is not canonical TaskReport evidence");
+        }
+        requireExactReportIdentity(report, expected);
+        var work = report.getArtifactWork();
+        if (work.getReportChecksum().getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256
+                || !MessageDigest.isEqual(work.getReportChecksum().getDigest().toByteArray(),
+                        Sha256Digests.sha256().digest(work.toBuilder().clearReportChecksum().build().toByteArray()))) {
+            throw invalid("Ordered tabular artifact work report checksum differs");
+        }
+        var reported = work.getOutputsList().stream().map(TabularOutputCohortContract::output).toList();
+        if (!reported.equals(outputs)) {
+            throw invalid("Ordered tabular artifact cohort differs from its original durable report");
+        }
+        requireOutputs(expected.pageId(), reported);
+        long totalBytes = reported.stream().mapToLong(GenerationOutput::sizeBytes).reduce(0L, Math::addExact);
+        if (work.getUsage().getSpillBytes() < totalBytes || work.getUsage().getObjectStoreWriteBytes() < totalBytes) {
+            throw invalid("Ordered tabular durable receipt exceeds its reported transfer/spill evidence");
+        }
+    }
+
+    private static void requireExactReportIdentity(TaskReport report, ReportIdentity expected) {
+        if (!report.hasAttempt() || !report.getAttempt().hasExecutionOwner() || !report.hasArtifactWork()
+                || report.getState() != TaskState.TASK_STATE_FINISHED || report.getArtifactWork().hasError()) {
+            throw invalid("Ordered tabular page requires a finished exact owner report");
+        }
+        var attempt = report.getAttempt();
+        var owner = attempt.getExecutionOwner();
+        if (!attempt.getQueryOrJobId().equals(expected.executionId())
+                || attempt.getFencingToken() != expected.fence() || attempt.getControlEpoch() != expected.ownerEpoch()
+                || !owner.getOwnerId().equals(expected.owner().ownerId())
+                || !owner.getOwnerIncarnation().equals(expected.owner().ownerIncarnation())
+                || owner.getFencingToken() != expected.owner().fencingToken()) {
+            throw invalid("Ordered tabular page report differs from its durable attempt owner");
+        }
+        requireExactWorkIdentity(report.getArtifactWork(), expected);
+    }
+
+    private static void requireExactWorkIdentity(org.pangrova.protocol.v2.ArtifactWorkReport work,
+            ReportIdentity expected) {
+        if (!work.getJobId().equals(expected.executionId()) || !work.getPageId().equals(expected.pageId())
+                || work.getFencingToken() != expected.fence()
+                || !work.getStagingGeneration().equals(expected.generation())
+                || !work.getSourceId().equals(expected.sourceId())
+                || !work.getSourceSnapshot().equals(expected.sourceSnapshot())) {
+            throw invalid("Ordered tabular page report differs from its exact pinned source or generation");
+        }
+    }
+
+    private boolean ownsObject(String uri) {
+        URI root = absoluteStorageUri(authority.getRootUri());
+        URI child = absoluteStorageUri(uri);
+        String prefix = root.getPath().replaceAll("/+$", "") + "/";
+        return root.getScheme().equals(child.getScheme()) && Objects.equals(root.getAuthority(), child.getAuthority())
+                && child.getPath().startsWith(prefix) && child.getPath().length() > prefix.length();
+    }
+
+    private static URI absoluteStorageUri(String raw) {
+        if (raw.isBlank() || raw.indexOf('%') >= 0 || raw.indexOf('\\') >= 0) {
+            throw invalid("Ordered tabular output storage URI is ambiguous");
+        }
+        URI uri = URI.create(raw.startsWith("/") ? "file:" + raw : raw);
+        if (!normalizedAbsolutePath(uri) || !supportedBackend(uri)) {
+            throw invalid("Ordered tabular output storage URI is unsupported or ambiguous");
+        }
+        return uri;
+    }
+
+    private static boolean normalizedAbsolutePath(URI uri) {
+        return uri.getPath() != null && uri.getPath().startsWith("/")
+                && uri.normalize().equals(uri) && !uri.getRawPath().contains("//")
+                && uri.getUserInfo() == null && uri.getQuery() == null && uri.getFragment() == null;
+    }
+
+    private static boolean supportedBackend(URI uri) {
+        if ("s3".equals(uri.getScheme())) {
+            return uri.getHost() != null && uri.getPort() == -1;
+        }
+        return "file".equals(uri.getScheme()) && uri.getAuthority() == null;
+    }
+
+    private static IllegalArgumentException invalid(String message) {
+        return new IllegalArgumentException(message);
+    }
+}

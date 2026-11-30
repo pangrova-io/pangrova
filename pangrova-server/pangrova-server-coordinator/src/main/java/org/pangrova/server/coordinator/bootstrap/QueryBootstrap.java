@@ -115,6 +115,8 @@ final class QueryBootstrap {
     private org.pangrova.persistence.query.api.state.QueryStateJournal stateJournal;
     private CoordinatorSpeculativeTaskRegistry speculativeTaskRegistry;
     private QueryExecutionBootstrap executionWiring;
+    private org.pangrova.coordinator.feature.TrainingDatasetReadService trainingDatasetReads;
+    private java.util.concurrent.ScheduledFuture<?> trainingReadPoll;
 
     QueryExecutionBootstrap executionWiring() {
         return executionWiring;
@@ -125,6 +127,8 @@ final class QueryBootstrap {
             writeCommitRecoveryService;
     private SelfIntelligenceBootstrap selfIntelligence;
     private volatile java.util.concurrent.ScheduledFuture<?> artifactPoll;
+    private static final long TRAINING_RETENTION_POLL_SECONDS = 60;
+    private volatile java.util.concurrent.ScheduledFuture<?> trainingRetentionPoll;
     private final org.pangrova.server.coordinator.bootstrap.lifecycle.QueryShutdownOwnership shutdownOwnership =
             new org.pangrova.server.coordinator.bootstrap.lifecycle.QueryShutdownOwnership(
                     () -> queryManager, () -> stateJournal, this::drainSubmissions,
@@ -225,6 +229,13 @@ final class QueryBootstrap {
         submitDeadlines = queryManagerResult.submitDeadlines();
         durableRecovery.installShuffleCleanup(queryManager, queryDispatcher);
         taskStatusReceiver = buildTaskStatusReceiver();
+        if (executionWiring.trainingDatasetService() != null && moduleWiring != null
+                && moduleWiring.getTenantResolver() != null) {
+            trainingDatasetReads = new org.pangrova.coordinator.feature.TrainingDatasetReadService(
+                    executionWiring.trainingDatasetService(), queryManager, queryDispatcher, taskTracker,
+                    stateJournal::appendTaskIssuancesSync,
+                    java.time.Duration.ofSeconds(config.effectiveTaskTimeoutSeconds()), java.time.Clock.systemUTC());
+        }
         startTimeoutScheduler();
         terminalCleanupExecutor = ManagedExecutorFactory.newBoundedThreadPool(
                 "coordinator-terminal-cleanup", 2, 32);
@@ -232,7 +243,8 @@ final class QueryBootstrap {
                 "coordinator-shuffle-cleanup", 4, 64);
         if (stateJournal instanceof org.pangrova.persistence.query.api.state.RecoveredTaskDrainJournal drainJournal) {
             recoveredTaskDrains = new RecoveredTaskDrainPoll(drainJournal, remoteTaskDispatcher::recoverTaskDrain,
-                    this::releaseDrainedRecovery, shuffleCleanupExecutor, config.workerHealthCheckIntervalMs());
+                    this::releaseDrainedRecovery, shuffleCleanupExecutor, config.workerHealthCheckIntervalMs(),
+                    trainingDatasetReads == null ? ignored -> { } : trainingDatasetReads::recoveredDrained);
         }
         if (readerPinLeases != null) {
             readerPinRenewalExecutor = ManagedExecutorFactory.newBoundedThreadPool(
@@ -271,7 +283,7 @@ final class QueryBootstrap {
                 new QueryMaterializationFactory.Dependencies(
                         config, moduleWiring, metadataDataSource, artifactBuildStore,
                         workerManager, taskScheduler, cacheAffinityAssigner,
-                        aiInfrastructureStores, accessControl, embeddingModelRegistry, modelAuthority));
+                        aiInfrastructureStores, accessControl, embeddingModelRegistry, modelAuthority, secretResolver));
         generatedValueMaterialization = materializationFactory.createGeneratedValue(catalog);
         var generatedValueReads = materializationFactory.createGeneratedValueReads();
         var publishedReads = artifactBuildStore == null ? null
@@ -286,7 +298,7 @@ final class QueryBootstrap {
         executionWiring = new QueryExecutionBootstrap(config, tracingProvider, accessControl,
                 metadataBootstrap, moduleWiring, streamingBootstrap, coordinationService,
                 writeCommitTracker, generatedValueMaterialization, semanticViewStore,
-                featureViewService, embeddingModelRegistry,
+                featureViewService, materializationFactory.createTrainingDataset(catalog), embeddingModelRegistry,
                 durableRecovery::resolveShuffleOwner, metadataDataSource, auditEmitter, modelAuthority);
         queryDispatcher = executionWiring.buildQueryDispatcher(workerManager, taskTracker,
                 compiler, taskScheduler, indexedReads, resolveCircuitBreaker(),
@@ -328,7 +340,9 @@ final class QueryBootstrap {
 
     private void drainSubmissions() {
         sealAdmission();
+        if (trainingReadPoll != null) trainingReadPoll.cancel(false);
         if (artifactPoll != null) artifactPoll.cancel(false);
+        if (trainingRetentionPoll != null) trainingRetentionPoll.cancel(false);
         if (selfIntelligence != null) selfIntelligence.stopScheduling();
         if (asyncSubmitExecutor != null) {
             org.pangrova.common.concurrency.ExecutorDrain.shutdownAndAwait(
@@ -389,6 +403,15 @@ final class QueryBootstrap {
     void startCoordinationLoops() {
         var service = java.util.Objects.requireNonNull(coordinationService, "Query coordination authority");
         if (recoveredTaskDrains != null) recoveredTaskDrains.start(schedulerExecutor());
+        if (trainingDatasetReads != null) {
+            trainingReadPoll = schedulerExecutor().scheduleWithFixedDelay(() -> {
+                try {
+                    trainingDatasetReads.pollCloseRequests();
+                } catch (RuntimeException failure) {
+                    LOG.warn("event=training_read_close_reconcile_failed", failure);
+                }
+            }, 0, config.workerHealthCheckIntervalMs(), java.util.concurrent.TimeUnit.MILLISECONDS);
+        }
         java.util.function.LongSupplier activeControlTerm = service::getCurrentEpoch;
         startMaterializationMaintenance(service);
         if (artifactBuildStore == null || artifactBuildDispatcher != null) {
@@ -416,11 +439,31 @@ final class QueryBootstrap {
                         failure.getMessage(), failure);
             }
         }, 0, 1, java.util.concurrent.TimeUnit.SECONDS);
+        var training = executionWiring.trainingDatasetService();
+        if (training != null) {
+            trainingRetentionPoll = schedulerExecutor().scheduleWithFixedDelay(() -> {
+                try {
+                    training.reconcilePublications();
+                    training.reconcileRetention();
+                } catch (RuntimeException failure) {
+                    LOG.warn("event=training_dataset_retention_poll_failed", failure);
+                }
+            }, 1, TRAINING_RETENTION_POLL_SECONDS, java.util.concurrent.TimeUnit.SECONDS);
+        }
         LOG.info("event=artifact_dispatcher_started coordinatorId={} maxInFlight={}",
                 config.coordinatorId(), config.artifactDispatchMaxInFlight());
     }
 
     private void validateArtifactSnapshot(org.pangrova.generation.api.job.GenerationJob job) {
+        if (GenerationOutputTypeIds.TABULAR_EXPORT.equals(job.artifactType())
+                && job.artifactId().startsWith("training-dataset/")) {
+            var training = executionWiring.trainingDatasetService();
+            if (training == null) {
+                throw new IllegalStateException("Training Dataset artifact has no durable snapshot lifecycle");
+            }
+            training.validateExportSnapshot(job);
+            return;
+        }
         var indexing = moduleWiring.getIndexingBootstrap();
         if (indexing != null) {
             indexing.validateSnapshotPin(job);
@@ -639,6 +682,13 @@ final class QueryBootstrap {
     org.pangrova.persistence.query.api.commit.WriteCommitJournal writeCommitJournal() { return writeCommitJournal; }
     MetricsProvider metricsProvider() {
         return metricsProvider;
+    }
+
+    org.pangrova.server.coordinator.http.endpoint.TrainingDatasetsResource trainingDatasetsResource() {
+        if (trainingDatasetReads == null) return null;
+        return new org.pangrova.server.coordinator.http.endpoint.TrainingDatasetsResource(
+                trainingDatasetReads, moduleWiring.getTenantResolver(), new OtelExecutionTraceContextFactory(),
+                java.time.Clock.systemUTC());
     }
 
     QueryManager queryManager() { return queryManager; }

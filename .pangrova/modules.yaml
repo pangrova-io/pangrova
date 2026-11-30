@@ -405,7 +405,7 @@ artifacts:
     moduleName: org.pangrova.persistence.ai.postgresql
     packageRoots: [org.pangrova.persistence.ai.postgresql]
     exports: [org.pangrova.persistence.ai.postgresql]
-    allowedImports: [pangrova-ai-control, pangrova-ai-api, pangrova-generation-api, pangrova-persistence-jdbc-api, pangrova-persistence-jdbc-support, pangrova-persistence-security-postgresql, pangrova-security-api, pangrova-common]
+    allowedImports: [pangrova-ai-control, pangrova-ai-api, pangrova-generation-api, pangrova-persistence-jdbc-api, pangrova-persistence-jdbc-support, pangrova-persistence-security-postgresql, pangrova-security-api, pangrova-security-codec, pangrova-common]
     forbiddenImports: [pangrova-metadata-catalog, pangrova-coordination-control, pangrova-worker, pangrova-planner]
     providers: {}
 

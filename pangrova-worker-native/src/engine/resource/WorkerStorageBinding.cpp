@@ -87,6 +87,28 @@ const protocol::v2::ObjectStoreExecutionBinding& requireWorkerLocalStorage(
   return *selected;
 }
 
+std::string artifactStorageBinding(
+    const google::protobuf::RepeatedPtrField<protocol::v2::ObjectStoreExecutionBinding>& bindings,
+    const protocol::v2::ArtifactStorageAuthority& authority,
+    const std::string& tenant, const std::string& uri, bool allow_root) {
+  const auto& root = authority.root_uri();
+  const auto& catalog = authority.catalog();
+  if (!authority.has_catalog() || root.empty() ||
+      !authority.GetReflection()->GetUnknownFields(authority).empty() ||
+      catalog.catalog_name().empty() || catalog.connector_provider().empty() ||
+      catalog.catalog_incarnation_id().empty() || catalog.catalog_revision() == 0 ||
+      catalog.configuration_fingerprint().algorithm() != protocol::v2::Checksum::ALGORITHM_SHA256 ||
+      catalog.configuration_fingerprint().digest().size() != 32 ||
+      authority.require_s3_version() != root.starts_with("s3://") ||
+      !(root.starts_with("/") || root.starts_with("file:/") || root.starts_with("s3://"))) {
+    throw std::invalid_argument("Invalid artifact storage authority");
+  }
+  const auto& storage = requireWorkerLocalStorage(bindings, authority.catalog(), tenant, root);
+  if (!allow_root || uri != root) validateStorageLocation(root, uri);
+  validateStorageLocation(storage, uri);
+  return storage.SerializeAsString();
+}
+
 std::string workerLocalStorage(
     const google::protobuf::RepeatedPtrField<protocol::v2::ObjectStoreExecutionBinding>& bindings,
     const protocol::v2::CatalogExecutionBinding& catalog,

@@ -38,6 +38,8 @@
 
 #include "pangrova/protocol/v2/connector.pb.h"
 #include "pangrova/protocol/v2/task.pb.h"
+#include "pangrova/protocol/v2/plan_extension.pb.h"
+#include "substrait/plan.pb.h"
 
 namespace pangrova::jni {
 
@@ -1254,6 +1256,14 @@ void validateArtifactWrite(
     throw std::runtime_error(
         "OperatorBinding output artifact identity, format or fencing is incomplete");
   }
+  if (output.tabular_output_cohort() != proto::TABULAR_OUTPUT_COHORT_UNSPECIFIED &&
+      (output.tabular_output_cohort() != proto::TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1 ||
+       output.artifact_type() != "TABULAR_EXPORT" ||
+       output.work_kind() != proto::ARTIFACT_WORK_KIND_RELATIONAL_PARTITION ||
+       output.execution_kind() != proto::ARTIFACT_EXECUTION_KIND_EXPORT ||
+       !output.has_storage_authority() || !output.encryption_key_ref().empty())) {
+    throw std::runtime_error("Invalid ordered tabular output cohort admission");
+  }
   std::unordered_set<std::string> expected_source_ids;
   const bool source_map = output.work_kind() ==
       proto::ARTIFACT_WORK_KIND_SOURCE_MAP;
@@ -1472,6 +1482,15 @@ void validateOperatorBindings(
       }
       validateArtifactWrite(
           binding.output_artifact(), policy, request.attempt(), request);
+      if (binding.output_artifact().has_storage_authority()) {
+        const auto& output = binding.output_artifact();
+        if (output.artifact_type() != "TABULAR_EXPORT") {
+          throw std::runtime_error("Scoped storage authority is currently supported only for TABULAR_EXPORT");
+        }
+        config.artifact_output_storage_binding = resource::artifactStorageBinding(
+            request.worker_local_storage_bindings(), output.storage_authority(),
+            request.security().tenant_id(), output.staging_uri(), true);
+      }
       const auto kind = binding.output_artifact().work_kind();
       const bool source_map = kind == proto::ARTIFACT_WORK_KIND_SOURCE_MAP;
       const bool relational_partition = kind == proto::ARTIFACT_WORK_KIND_RELATIONAL_PARTITION;
@@ -2037,6 +2056,38 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request) {
     if (config.is_result_task && config.resource_limit.max_shuffle_buffer_bytes <= 0) {
       throw std::runtime_error(
           "Serialized output requires a positive serialized-buffer grant");
+    }
+  }
+  config.training_read_admitted =
+      request.task_kind() == proto::TASK_KIND_READ && config.is_result_task &&
+      !request.execution_options().has_write() && !request.execution_options().has_shuffle() &&
+      request.splits_size() == 0 && request.operator_bindings_size() == 0 &&
+      request.exchange_inputs_size() == 0 && request.initial_runtime_filters_size() == 0 &&
+      request.build_key_ordinals_size() == 0 && !request.has_cdc_ingest() &&
+      !request.has_worker_local_copy_input() &&
+      config.resource_limit.max_object_store_read_bytes > 0 &&
+      config.resource_limit.max_memory_bytes > 0;
+  if (config.training_read_admitted && request.worker_local_storage_bindings_size() > 0) {
+    substrait::Plan plan;
+    if (!plan.ParseFromString(request.substrait_plan())) {
+      throw std::runtime_error("Invalid Native result plan");
+    }
+    proto::RelationDetailEnvelope envelope;
+    if (plan.relations_size() == 1 && plan.relations(0).has_root() &&
+        plan.relations(0).root().input().has_extension_leaf() &&
+        plan.relations(0).root().input().extension_leaf().detail().UnpackTo(&envelope) &&
+        envelope.has_training_read() && envelope.training_read().has_storage_authority()) {
+      const auto& read = envelope.training_read();
+      for (const auto& range : read.object_ranges()) {
+        auto resolved = resource::artifactStorageBinding(request.worker_local_storage_bindings(),
+            read.storage_authority(), request.security().tenant_id(),
+            range.object().opaque_uri(), false);
+        if (!config.training_read_storage_binding.empty() &&
+            config.training_read_storage_binding != resolved) {
+          throw std::runtime_error("Training read spans incompatible storage authorities");
+        }
+        config.training_read_storage_binding = std::move(resolved);
+      }
     }
   }
   if (request.result_column_types_size() > 0 && !config.is_result_task) {

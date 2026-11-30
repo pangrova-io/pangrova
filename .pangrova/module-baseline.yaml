@@ -2356,11 +2356,14 @@ artifacts:
       pangrova-ai-api: compile
       pangrova-ai-control: compile
       pangrova-common: compile
+      pangrova-connector-api: test
       pangrova-generation-api: compile
+      pangrova-generation-codec: compile
       pangrova-persistence-jdbc-api: compile
       pangrova-persistence-jdbc-support: compile
       pangrova-persistence-security-postgresql: compile
       pangrova-security-api: compile
+      pangrova-security-codec: compile
       pangrova-testing-kit: test
     imports:
       main:
@@ -2368,14 +2371,19 @@ artifacts:
         - pangrova-ai-control
         - pangrova-common
         - pangrova-generation-api
+        - pangrova-generation-codec
         - pangrova-persistence-jdbc-api
         - pangrova-persistence-jdbc-support
         - pangrova-persistence-security-postgresql
         - pangrova-security-api
+        - pangrova-security-codec
       test:
         - pangrova-ai-api
         - pangrova-ai-control
         - pangrova-common
+        - pangrova-connector-api
+        - pangrova-generation-api
+        - pangrova-persistence-jdbc-api
         - pangrova-persistence-security-postgresql
         - pangrova-security-api
         - pangrova-testing-kit
@@ -3583,6 +3591,7 @@ artifacts:
       - org.pangrova.protocol.retrieval
       - org.pangrova.protocol.shuffle.codec
       - org.pangrova.protocol.source
+      - org.pangrova.protocol.storage
       - org.pangrova.protocol.substrait
       - org.pangrova.protocol.task
       - org.pangrova.protocol.transport
@@ -3639,6 +3648,7 @@ artifacts:
       - org.pangrova.protocol.retrieval
       - org.pangrova.protocol.shuffle.codec
       - org.pangrova.protocol.source
+      - org.pangrova.protocol.storage
       - org.pangrova.protocol.substrait
       - org.pangrova.protocol.task
       - org.pangrova.protocol.transport
@@ -4188,7 +4198,9 @@ artifacts:
       pangrova-execution-api: compile
       pangrova-file: compile
       pangrova-filesystem-api: compile
+      pangrova-filesystem-s3: runtime
       pangrova-generation-api: compile
+      pangrova-generation-codec: test
       pangrova-generation-workflow: compile
       pangrova-governance-api: compile
       pangrova-governance-lineage-log: runtime
@@ -4346,6 +4358,7 @@ artifacts:
         - pangrova-transport-http
         - pangrova-types
       test:
+        - pangrova-ai-control
         - pangrova-cache-api
         - pangrova-common
         - pangrova-config
@@ -4357,6 +4370,7 @@ artifacts:
         - pangrova-file
         - pangrova-filesystem-api
         - pangrova-generation-api
+        - pangrova-generation-codec
         - pangrova-generation-workflow
         - pangrova-governance-api
         - pangrova-governance-runtime
@@ -4369,6 +4383,7 @@ artifacts:
         - pangrova-observability-sdk
         - pangrova-operations
         - pangrova-parser
+        - pangrova-persistence-ai-postgresql
         - pangrova-persistence-catalog-api
         - pangrova-persistence-catalog-postgresql
         - pangrova-persistence-coordination-api
@@ -4380,6 +4395,7 @@ artifacts:
         - pangrova-persistence-governance-postgresql
         - pangrova-persistence-indexing-api
         - pangrova-persistence-indexing-postgresql
+        - pangrova-persistence-jdbc-api
         - pangrova-persistence-jdbc-support
         - pangrova-persistence-query-api
         - pangrova-persistence-query-memory

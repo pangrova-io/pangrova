@@ -1,5 +1,9 @@
 package org.pangrova.persistence.generation.postgresql.publication;
 
+import org.pangrova.generation.codec.format.TabularOutputCohortContract;
+import org.pangrova.generation.api.identity.GenerationJobKey;
+import org.pangrova.generation.api.execution.GenerationExecutionOwner;
+
 import org.pangrova.generation.api.enums.GenerationGraphPurpose;
 import org.pangrova.generation.api.graph.GenerationStageGraph;
 import org.pangrova.generation.api.graph.GenerationStageGraph.StagePlan;
@@ -37,6 +41,10 @@ final class GenerationPublicationOutputValidator {
         boolean relational = job.artifactType().equals(
                 org.pangrova.generation.api.constants.GenerationOutputTypeIds.TABULAR_EXPORT);
         Map<Integer, StagePlan> stages = relational ? relationalStages(graph) : Map.of();
+        var ordered = orderedCohorts(job, stages);
+        if (!ordered.isEmpty()) {
+            requireManifestBudget(connection, job);
+        }
         List<PageOutput> outputs = loadCompletedOutputs(connection, job, stages);
         if (job.expectedPages() == 0) {
             if (!outputs.isEmpty()) {
@@ -54,7 +62,7 @@ final class GenerationPublicationOutputValidator {
         if (outputs.isEmpty()) {
             throw new IllegalStateException("Complete artifact generation has no objects");
         }
-        validateWorkPages(connection, job, outputs, relational);
+        validateWorkPages(connection, job, outputs, relational, ordered);
         return outputs.stream().map(PageOutput::output)
                 .filter(output -> relational || output.scope() != GenerationOutputScope.WORK_UNIT)
                 .toList();
@@ -67,6 +75,31 @@ final class GenerationPublicationOutputValidator {
         return graph.stages().stream().collect(Collectors.toUnmodifiableMap(StagePlan::stageId, Function.identity()));
     }
 
+    private static Map<Integer, TabularOutputCohortContract> orderedCohorts(
+            GenerationPublicationJob job, Map<Integer, StagePlan> stages) {
+        var result = new HashMap<Integer, TabularOutputCohortContract>();
+        for (var stage : stages.values()) {
+            TabularOutputCohortContract.fromFrozenStage(stage,
+                    job.artifactId(), job.generation(), job.sourceId(), job.sourceSnapshot())
+                    .ifPresent(cohort -> result.put(stage.stageId(), cohort));
+        }
+        return Map.copyOf(result);
+    }
+
+    private static void requireManifestBudget(Connection connection, GenerationPublicationJob job) throws SQLException {
+        try (var statement = connection.prepareStatement(
+                "SELECT COUNT(*) FROM artifact_build_outputs WHERE tenant_id=? AND job_id=?")) {
+            statement.setString(1, job.tenantId());
+            statement.setString(2, job.jobId());
+            try (var rows = statement.executeQuery()) {
+                if (!rows.next() || rows.getLong(1)
+                        > TabularOutputCohortContract.MAX_MANIFEST_OBJECTS) {
+                    throw new IllegalStateException("Training Dataset exceeds its bounded manifest object cohort");
+                }
+            }
+        }
+    }
+
     private static List<PageOutput> loadCompletedOutputs(
             Connection connection, GenerationPublicationJob job, Map<Integer, StagePlan> stages)
             throws SQLException {
@@ -76,7 +109,7 @@ final class GenerationPublicationOutputValidator {
         try (PreparedStatement statement = connection.prepareStatement("""
                 SELECT p.page_id,p.page_kind,o.object_id,o.opaque_uri,o.object_role,
                        o.source_object_id,o.object_ordinal,o.object_scope,o.size_bytes,
-                       o.row_count,o.checksum_sha256,o.encryption_key_ref,p.state,
+                       o.row_count,o.checksum_sha256,o.encryption_key_ref,o.s3_version_id,p.state,
                        p.stage_id,p.partition_id
                 FROM artifact_build_pages p LEFT JOIN artifact_build_outputs o
                   ON p.tenant_id=o.tenant_id AND p.job_id=o.job_id AND p.page_id=o.page_id
@@ -134,20 +167,27 @@ final class GenerationPublicationOutputValidator {
                 result.getString(column++), result.getString(column++),
                 result.getInt(column++), GenerationOutputScope.valueOf(result.getString(column++)),
                 result.getLong(column++), result.getLong(column++),
-                result.getString(column++), result.getString(column));
-        return new PageOutput(pageId, kind, output);
+                result.getString(column++), result.getString(column++),
+                java.util.Objects.toString(result.getString(column), ""));
+        return new PageOutput(pageId, kind, output, result.getInt("stage_id"));
     }
 
     private static void validateWorkPages(
             Connection connection, GenerationPublicationJob job,
-            List<PageOutput> outputs, boolean relational) throws SQLException {
+            List<PageOutput> outputs, boolean relational,
+            Map<Integer, TabularOutputCohortContract> ordered) throws SQLException {
         GenerationOutputFormat contract = BuiltInGenerationOutputFormats.require(
                 job.formatId(), job.artifactType());
         Map<String, List<PageOutput>> pages = outputs.stream().collect(
                 Collectors.groupingBy(PageOutput::pageId, LinkedHashMap::new, Collectors.toList()));
         if (relational) {
             for (List<PageOutput> pageOutputs : pages.values()) {
-                validatePageOutputs(job, pageOutputs.get(0), null, pageOutputs, contract);
+                var cohort = ordered.get(pageOutputs.get(0).stageId());
+                if (cohort == null) {
+                    validatePageOutputs(job, pageOutputs.get(0), null, pageOutputs, contract);
+                } else {
+                    requireExactOrderedReport(connection, job, pageOutputs, cohort);
+                }
             }
             return;
         }
@@ -169,6 +209,35 @@ final class GenerationPublicationOutputValidator {
                     "Artifact generation finalizer count differs from its format contract");
         }
         validatePublishedBundles(job, sourcePages, outputs, contract);
+    }
+
+    private static void requireExactOrderedReport(Connection connection, GenerationPublicationJob job,
+            List<PageOutput> pageOutputs, TabularOutputCohortContract cohort)
+            throws SQLException {
+        String pageId = pageOutputs.get(0).pageId();
+        try (var statement = connection.prepareStatement("""
+                SELECT report_bytes,report_sha256,fencing_token,owner_epoch,execution_owner_id,
+                    execution_owner_incarnation,execution_owner_token
+                FROM artifact_build_pages WHERE tenant_id=? AND job_id=? AND page_id=? AND state='SUCCEEDED'
+                """)) {
+            statement.setString(1, job.tenantId());
+            statement.setString(2, job.jobId());
+            statement.setString(3, pageId);
+            try (var rows = statement.executeQuery()) {
+                if (!rows.next() || rows.getBytes("report_bytes") == null) {
+                    throw new IllegalStateException("Ordered tabular page lacks its admitted durable report");
+                }
+                var owner = new GenerationExecutionOwner(
+                        rows.getString("execution_owner_id"), rows.getString("execution_owner_incarnation"),
+                        rows.getLong("execution_owner_token"));
+                var identity = new TabularOutputCohortContract.ReportIdentity(
+                        new GenerationJobKey(job.tenantId(), job.jobId())
+                                .executionId(), pageId, job.generation(), job.sourceId(), job.sourceSnapshot(),
+                        rows.getLong("fencing_token"), rows.getLong("owner_epoch"), owner);
+                cohort.requireReportEvidence(rows.getBytes("report_bytes"), rows.getString("report_sha256"),
+                        identity, pageOutputs.stream().map(PageOutput::output).toList());
+            }
+        }
     }
 
     private static void validatePageOutputs(
@@ -309,7 +378,7 @@ final class GenerationPublicationOutputValidator {
     }
 
     private record PageOutput(
-            String pageId, GenerationPageKind kind, GenerationOutput output) {}
+            String pageId, GenerationPageKind kind, GenerationOutput output, int stageId) {}
 
     private record PublishedBundles(
             Map<String, Map<String, GenerationOutput>> sources,

@@ -20,6 +20,7 @@
 #include "capabilities/capability/FunctionCatalogPublication.h"
 #include "capabilities/capability/FunctionPlanBindings.h"
 
+#include <algorithm>
 #include <cassert>
 #include <stdexcept>
 #include <unordered_map>
@@ -29,6 +30,7 @@
 
 // Generated Substrait proto headers (from pangrova-worker-native/proto/).
 #include "substrait/plan.pb.h"
+#include "pangrova/protocol/v2/plan_extension.pb.h"
 #include "substrait/algebra.pb.h"
 #include "substrait/extensions/extensions.pb.h"
 
@@ -71,7 +73,8 @@ VeloxPlanConverter::convert(
     const std::unordered_map<
         std::string, std::vector<split::SplitConfig>>&
         retrieval_split_overrides,
-    int32_t shuffle_partition_count) {
+    int32_t shuffle_partition_count,
+    std::shared_ptr<const TrainingReadTaskContext> training_read_context) {
   single_match_join_requirements_.clear();
   if (plan_bytes.empty()) {
     return nullptr;
@@ -88,7 +91,8 @@ VeloxPlanConverter::convert(
   pangrova::plan::validateSubstraitVersion(substrait_plan);
 
   return convertValidatedPlan(substrait_plan, splits, operator_bindings,
-      std::move(artifact_build_context), retrieval_split_overrides, shuffle_partition_count);
+      std::move(artifact_build_context), retrieval_split_overrides, shuffle_partition_count,
+      std::move(training_read_context));
 }
 
 std::shared_ptr<const facebook::velox::core::PlanNode>
@@ -100,7 +104,8 @@ VeloxPlanConverter::convertValidatedPlan(
     std::shared_ptr<ArtifactBuildTaskContext> artifact_build_context,
     const std::unordered_map<
         std::string, std::vector<split::SplitConfig>>& retrieval_split_overrides,
-    int32_t shuffle_partition_count) {
+    int32_t shuffle_partition_count,
+    std::shared_ptr<const TrainingReadTaskContext> training_read_context) {
   single_match_join_requirements_.clear();
   if (substrait_plan.relations_size() == 0) {
     throw std::runtime_error("VeloxPlanConverter: Substrait plan contains no relations");
@@ -131,6 +136,27 @@ VeloxPlanConverter::convertValidatedPlan(
   operator_bindings_ = operator_bindings;
   consumed_operator_bindings_.clear();
   artifact_build_context_ = std::move(artifact_build_context);
+  training_read_context_.reset();
+  // A range source is an entire internally admitted task, not a composable
+  // user relation. Root labels must be the exact declared projection.
+  if (training_read_context && substrait_plan.relations_size() == 1 &&
+      substrait_plan.relations(0).has_root() && splits.empty() &&
+      operator_bindings.empty() && retrieval_split_overrides.empty() &&
+      shuffle_partition_count == 0) {
+    const auto& root = substrait_plan.relations(0).root();
+    protocol::v2::RelationDetailEnvelope envelope;
+    if (root.input().has_extension_leaf() &&
+        root.input().extension_leaf().detail().UnpackTo(&envelope) &&
+        envelope.has_training_read()) {
+      const auto& detail = envelope.training_read();
+      const auto& names = detail.output_schema().names();
+      if (root.names_size() != names.size() ||
+          !std::equal(root.names().begin(), root.names().end(), names.begin())) {
+        throw std::runtime_error("Training read root labels differ from exact projection");
+      }
+      training_read_context_ = std::move(training_read_context);
+    }
+  }
 
   for (const auto& [anchor, definition] : function_declarations_) {
     function_map_.emplace(anchor, definition.implementation_name());

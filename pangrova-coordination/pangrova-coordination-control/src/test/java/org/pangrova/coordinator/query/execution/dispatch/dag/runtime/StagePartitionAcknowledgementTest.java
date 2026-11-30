@@ -81,6 +81,23 @@ class StagePartitionAcknowledgementTest {
     }
 
     @Test
+    void failedDurableReadLeaseAfterEnteringIssuanceRequiresActualDrainWithoutSendingHttp() {
+        var committed = new AtomicReference<List<TaskStateEvent>>();
+        var dispatcher = new StagePartitionDispatcher(transport, new DispatchCanceller(transport, tracker),
+                java.util.function.UnaryOperator.identity(), committed::set);
+        var issued = dispatcher.dispatch(request(5_000), worker, bound -> {
+            assertThat(committed.get()).hasSize(1);
+            assertThat(tracker.getTaskRequest(TASK)).isEqualTo(bound);
+            throw new IllegalStateException("lease transaction uncertain");
+        });
+        assertThatThrownBy(() -> issued.acknowledgement().join())
+                .hasRootCauseMessage("lease transaction uncertain");
+        assertThat(transport.dispatched).isFalse();
+        assertThat(tracker.getTaskRequest(TASK)).isNotNull();
+        assertThatThrownBy(() -> tracker.requireQueryExecutionDrained(QUERY)).isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
     void lateAcknowledgementPreservesTheAcceptedTerminalAttemptBeforePublishingItsFuture() {
         var issued = partitions.dispatch(request(5_000), worker);
         assertThat(tracker.updateTaskState(QUERY, TASK, "FINISHED")).isTrue();

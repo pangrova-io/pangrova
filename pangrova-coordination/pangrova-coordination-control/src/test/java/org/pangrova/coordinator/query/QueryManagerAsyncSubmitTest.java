@@ -153,6 +153,34 @@ class QueryManagerAsyncSubmitTest {
     }
 
     @Test
+    void serverOwnedReadUsesNormalAdmissionAndPublishesOnlyItsRealDispatchOutcome() throws Exception {
+        var endpoint = new ResultEndpoint("localhost", 9090, "training-range", "grpc");
+        var entered = new CountDownLatch(1);
+        var acknowledge = new CompletableFuture<org.pangrova.query.lifecycle.QueryDispatchOutcome>();
+        String queryId = "training-read";
+        var pending = queryManager.submitAdmittedRead(queryId, "TRAINING DATASET RANGE", testSession(queryId),
+                (state, session) -> {
+                    assertThat(queryManager.getStateMachine(queryId)).isSameAs(state);
+                    assertThat(session.queryId()).isEqualTo(queryId);
+                    assertThat(session.queryAuthority()).isPresent();
+                    state.tryTransition(QueryState.PLANNING);
+                    state.tryTransition(QueryState.SCHEDULING);
+                    state.markReadOnlyTaskExecution();
+                    state.tryTransition(QueryState.RUNNING);
+                    entered.countDown();
+                    return acknowledge;
+                }).toCompletableFuture();
+        assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
+        assertThat(pending).isNotDone();
+        assertThat(executionStartedLatch.getCount()).isEqualTo(1L);
+        acknowledge.complete(org.pangrova.query.lifecycle.QueryDispatchOutcome.stream(endpoint));
+        assertThat(pending.get(2, TimeUnit.SECONDS).resultEndpoint()).isEqualTo(endpoint);
+        assertThat(queryManager.getQueryState(queryId)).contains(QueryState.RUNNING);
+        queryManager.cancelQuery(queryId);
+        assertThat(queryManager.getQueryState(queryId)).contains(QueryState.CANCELLED);
+    }
+
+    @Test
     void writeDispatchReturnsPendingBeforeLongCommit() throws Exception {
         CountDownLatch commit = new CountDownLatch(1);
         QueryDispatcher dispatcher = new SlowQueryDispatcher(new CountDownLatch(1), commit) {

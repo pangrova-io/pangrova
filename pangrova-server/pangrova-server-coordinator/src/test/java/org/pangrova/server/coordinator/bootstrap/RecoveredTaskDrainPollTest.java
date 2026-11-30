@@ -115,6 +115,45 @@ class RecoveredTaskDrainPollTest {
     }
 
     @Test
+    void requiredDrainObserverMustSucceedBeforeJournalReceiptAndRetirement() {
+        var claim = claim("training-read", 2);
+        var journal = new SingleAttemptJournal();
+        var attempts = new java.util.concurrent.atomic.AtomicInteger();
+        var secondEntered = new CompletableFuture<Void>();
+        var release = new CompletableFuture<Void>();
+        var retired = new CompletableFuture<Void>();
+        var scheduler = Executors.newSingleThreadScheduledExecutor();
+        var executor = Executors.newSingleThreadExecutor();
+        var receipt = TaskReport.newBuilder()
+                .setExecutionDrainState(ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED).build();
+        try (var poll = new RecoveredTaskDrainPoll(journal,
+                event -> CompletableFuture.completedFuture(SchedulerCancelResult.drained(receipt)),
+                anchor -> {
+                    retired.complete(null);
+                    return true;
+                }, executor, 25, proof -> {
+                    assertThat(proof).isEqualTo(receipt);
+                    if (attempts.incrementAndGet() == 1) throw new IllegalStateException("lease store unavailable");
+                    secondEntered.complete(null);
+                    release.join();
+                })) {
+            poll.start(scheduler);
+            poll.track(List.of(claim));
+            await().atMost(Duration.ofSeconds(5)).until(secondEntered::isDone);
+            assertThat(journal.retained).isEmpty();
+            assertThat(retired).isNotDone();
+            release.complete(null);
+            await().atMost(Duration.ofSeconds(5)).until(retired::isDone);
+            assertThat(journal.retained).containsExactly(claim);
+            assertThat(attempts.get()).isEqualTo(2);
+        } finally {
+            release.complete(null);
+            executor.shutdownNow();
+            scheduler.shutdownNow();
+        }
+    }
+
+    @Test
     void newerClaimQueuesBehindOnlyItsOwnInFlightPage() {
         var older = claim("same-query", 2);
         var newer = claim("same-query", 3);

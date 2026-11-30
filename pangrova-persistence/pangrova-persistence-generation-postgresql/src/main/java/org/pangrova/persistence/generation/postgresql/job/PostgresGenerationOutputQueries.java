@@ -74,7 +74,7 @@ final class PostgresGenerationOutputQueries {
         try (PreparedStatement statement = connection.prepareStatement(
                 "SELECT o.object_id,o.opaque_uri,o.object_role,o.source_object_id,"
                         + "o.object_ordinal,o.object_scope,o.size_bytes,o.row_count,o.checksum_sha256,"
-                        + "o.encryption_key_ref FROM artifact_build_outputs o "
+                        + "o.encryption_key_ref,o.s3_version_id FROM artifact_build_outputs o "
                         + "JOIN artifact_build_pages p ON p.tenant_id=o.tenant_id "
                         + "AND p.job_id=o.job_id AND p.page_id=o.page_id "
                         + "WHERE o.tenant_id=? AND o.job_id=? "
@@ -129,7 +129,7 @@ final class PostgresGenerationOutputQueries {
         try (PreparedStatement statement = connection.prepareStatement(
                 "SELECT object_id,opaque_uri,object_role,source_object_id,"
                         + "object_ordinal,object_scope,size_bytes,row_count,checksum_sha256,"
-                        + "encryption_key_ref FROM artifact_build_outputs "
+                        + "encryption_key_ref,s3_version_id FROM artifact_build_outputs "
                         + "WHERE tenant_id=? AND job_id=? AND object_scope='SOURCE_OBJECT' "
                         + "AND source_object_id IN (" + placeholders(batch.size()) + ") "
                         + "ORDER BY source_object_id,object_ordinal,object_id")) {
@@ -145,7 +145,7 @@ final class PostgresGenerationOutputQueries {
         try (PreparedStatement statement = connection.prepareStatement(
                 "SELECT object_id,opaque_uri,object_role,source_object_id,"
                         + "object_ordinal,object_scope,size_bytes,row_count,checksum_sha256,"
-                        + "encryption_key_ref FROM artifact_build_outputs "
+                        + "encryption_key_ref,s3_version_id FROM artifact_build_outputs "
                         + "WHERE tenant_id=? AND job_id=? AND object_scope='GENERATION' "
                         + "ORDER BY object_ordinal,object_id")) {
             statement.setString(1, tenantId);

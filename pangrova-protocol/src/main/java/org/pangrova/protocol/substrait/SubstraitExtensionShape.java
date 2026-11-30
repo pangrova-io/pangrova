@@ -32,6 +32,13 @@ final class SubstraitExtensionShape {
             case AI_INVOKE -> envelope.getAiInvoke().getOutputSchema();
             case EXCHANGE_INPUT -> envelope.getExchangeInput().getOutputSchema();
             case TABLE_FUNCTION -> envelope.getTableFunction().getOutputSchema();
+            case TRAINING_READ -> {
+                if (!relation.hasExtensionLeaf() || !inputs.isEmpty()
+                        || relation.getExtensionLeaf().getCommon().hasEmit()) {
+                    throw new IllegalArgumentException("Training read requires a direct, zero-input extension leaf");
+                }
+                yield TrainingReadContract.validate(envelope.getTrainingRead());
+            }
             case ARTIFACT_BUILD -> SubstraitRelationShapes.concatenate(List.of());
             case ENFORCE_SINGLE_ROW -> enforceSingleRow(
                     relation, inputs, envelope.getEnforceSingleRow().getInputOrdinal());

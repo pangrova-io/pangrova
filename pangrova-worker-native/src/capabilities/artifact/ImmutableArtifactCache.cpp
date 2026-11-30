@@ -3,6 +3,8 @@
 
 #include "capabilities/artifact/ImmutableArtifactCache.h"
 #include "engine/resource/TaskBudgetReadFile.h"
+#include "engine/resource/TaskObjectReadBudget.h"
+#include "engine/resource/ScopedArtifactStorage.h"
 
 #include <openssl/evp.h>
 
@@ -305,7 +307,9 @@ uint64_t ImmutableArtifactCache::usedBytes() const {
 MaterializedArtifact ImmutableArtifactCache::materialize(
     const protocol::v2::ArtifactObject& object,
     uint64_t remaining_object_store_read_bytes,
-    std::shared_ptr<resource::TaskObjectReadBudget> task_budget) {
+    std::shared_ptr<resource::TaskObjectReadBudget> task_budget,
+    const std::string& storage_binding,
+    const std::string& storage_authority) {
   if (object.opaque_uri().empty() || object.size_bytes() == 0 ||
       !object.has_checksum() ||
       object.checksum().algorithm() !=
@@ -316,7 +320,22 @@ MaterializedArtifact ImmutableArtifactCache::materialize(
         "Artifact materialization requires an unencrypted immutable SHA-256 object");
   }
   const std::string expected_digest = object.checksum().digest();
-  const std::string key = toHex(expected_digest);
+  const bool versioned = !object.s3_version_id().empty();
+  if (versioned && (storage_binding.empty() || storage_authority.empty() || !task_budget ||
+      !object.opaque_uri().starts_with("s3://") || object.s3_version_id() == "null" ||
+      object.s3_version_id().size() > 1024)) {
+    throw std::invalid_argument("Versioned artifact read requires exact scoped storage authority");
+  }
+  // A versioned receipt cannot be satisfied by a cache hit populated under
+  // another catalog/backend or object incarnation (even byte-identical).
+  std::string key = toHex(expected_digest);
+  if (versioned) {
+    Sha256 identity;
+    const auto bytes = object.SerializeAsString();
+    const auto prefix = std::to_string(storage_authority.size()) + ":" + storage_authority + bytes;
+    identity.update(prefix.data(), prefix.size());
+    key = toHex(identity.finish());
+  }
   std::shared_ptr<State::LoadState> load;
   std::string root;
   {
@@ -419,20 +438,18 @@ MaterializedArtifact ImmutableArtifactCache::materialize(
           std::filesystem::remove(path, ignored);
         }
       } temp_guard{temp_path};
-      auto fs = facebook::velox::filesystems::getFileSystem(
-          object.opaque_uri(), nullptr);
-      if (!fs) {
-        throw std::runtime_error(
-            "No registered filesystem for artifact URI: " + object.opaque_uri());
-      }
       std::shared_ptr<facebook::velox::ReadFile> input;
-      if (task_budget) {
-        input = resource::TaskBudgetReadFile::open(*fs, object.opaque_uri(), task_budget, {});
+      std::unique_ptr<resource::ScopedArtifactStorage> versioned_storage;
+      if (versioned) {
+        versioned_storage = std::make_unique<resource::ScopedArtifactStorage>(storage_binding);
       } else {
-        input = fs->openFileForRead(object.opaque_uri());
-      }
-      if (input->size() != object.size_bytes()) {
-        throw std::runtime_error("Remote artifact object size mismatch");
+        auto fs = facebook::velox::filesystems::getFileSystem(object.opaque_uri(), nullptr);
+        if (!fs) throw std::runtime_error("No registered filesystem for artifact object");
+        if (task_budget) input = resource::TaskBudgetReadFile::open(*fs, object.opaque_uri(), task_budget, {});
+        else input = fs->openFileForRead(object.opaque_uri());
+        if (input->size() != object.size_bytes()) {
+          throw std::runtime_error("Remote artifact object size mismatch");
+        }
       }
       std::ofstream output(temp_path, std::ios::binary | std::ios::trunc);
       if (!output) {
@@ -445,7 +462,15 @@ MaterializedArtifact ImmutableArtifactCache::materialize(
       for (uint64_t offset = 0; offset < object.size_bytes();) {
         const uint64_t count = std::min<uint64_t>(
             buffer.size(), object.size_bytes() - offset);
-        input->pread(offset, count, buffer.data());
+        if (versioned) {
+          auto attempt = task_budget->begin(count);
+          attempt.startCall();
+          versioned_storage->readVersionRange(object.opaque_uri(), object.s3_version_id(),
+              object.size_bytes(), offset, count, buffer.data());
+          attempt.completeCall(count);
+        } else {
+          input->pread(offset, count, buffer.data());
+        }
         hash.update(buffer.data(), static_cast<size_t>(count));
         output.write(buffer.data(), static_cast<std::streamsize>(count));
         if (!output) {

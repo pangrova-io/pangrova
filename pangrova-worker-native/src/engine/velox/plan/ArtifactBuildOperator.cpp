@@ -20,6 +20,10 @@
 #include "capabilities/artifact/ImmutableArtifactWriter.h"
 #include "capabilities/artifact/RowLocatorSidecar.h"
 #include "capabilities/artifact/TabularExportWriter.h"
+#include "capabilities/artifact/OrderedTabularChunkWriter.h"
+#include "engine/memory/ColumnarMemoryPool.h"
+#include "engine/resource/TaskObjectReadBudget.h"
+#include "engine/velox/serde/CanonicalArrowBatchBridge.h"
 #include "indexing/text/bm25/Bm25CorpusStats.h"
 #include "vector/diskann/DiskAnnBuilder.h"
 #include "vector/hnsw/HnswIndex.h"
@@ -87,6 +91,10 @@ void populateObject(protocol::v2::ArtifactObject* output,
   append_identity_field(binding.generation());
   append_identity_field(scope_id);
   append_identity_field(role);
+  if (binding.tabular_output_cohort() == protocol::v2::TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1) {
+    append_identity_field("ordered-chunks-v1");
+    append_identity_field(std::to_string(ordinal));
+  }
   append_identity_field(stored.sha256);
   output->set_object_id("artifact-object-sha256:" + toHex(sha256(identity)));
   output->set_opaque_uri(stored.uri);
@@ -100,6 +108,7 @@ void populateObject(protocol::v2::ArtifactObject* output,
   output->set_row_count(rows);
   output->set_ordinal(ordinal);
   output->set_scope(scope);
+  output->set_s3_version_id(stored.s3_version_id);
 }
 
 void writeRawVectors(const std::string& path,
@@ -134,6 +143,8 @@ ArtifactBuildOperator::ArtifactBuildOperator(
 
 ArtifactBuildOperator::~ArtifactBuildOperator() {
   export_writer_.reset();
+  export_cohort_writer_.reset();
+  export_cohort_pool_.reset();
   if (!export_scratch_path_.empty()) {
     std::error_code ignored;
     std::filesystem::remove_all(export_scratch_path_, ignored);
@@ -157,10 +168,9 @@ void ArtifactBuildOperator::addInput(facebook::velox::RowVectorPtr input) {
           std::min<uint64_t>(config_.max_rows, row_positions_.size()),
       "ArtifactBuild row limit exceeded");
   const uint64_t batch_bytes = input->estimateFlatSize();
-  VELOX_USER_CHECK_LE(batch_bytes,
-                      config_.task.max_input_bytes -
-                          std::min(config_.task.max_input_bytes, input_bytes_),
-                      "ArtifactBuild input byte grant exceeded");
+  const auto available_input = orderedCohort() ? config_.task.max_input_bytes :
+      config_.task.max_input_bytes - std::min(config_.task.max_input_bytes, input_bytes_);
+  VELOX_USER_CHECK_LE(batch_bytes, available_input, "ArtifactBuild input byte grant exceeded");
   if (config_.kind == ArtifactBuildKind::HNSW) {
     const uint64_t next_rows =
         row_positions_.size() + static_cast<uint64_t>(input->size());
@@ -181,12 +191,22 @@ void ArtifactBuildOperator::addInput(facebook::velox::RowVectorPtr input) {
         config_.max_rows - std::min(config_.max_rows, export_rows_),
         "Tabular export row limit exceeded");
     openExportWriter();
-    export_writer_->write(input);
+    if (orderedCohort()) {
+      VELOX_USER_CHECK(!exportCancelled(), "Tabular export cohort cancelled");
+      velox::validateArrowExportTypes(input);
+      export_cohort_writer_->append(velox::exportArrowRecordBatch(input, operatorCtx_->pool()));
+    } else {
+      export_writer_->write(input);
+    }
     export_rows_ += static_cast<uint64_t>(input->size());
+    VELOX_USER_CHECK_LE(batch_bytes, std::numeric_limits<uint64_t>::max() - input_bytes_,
+                        "Tabular export input byte count overflow");
     input_bytes_ += batch_bytes;
     export_peak_batch_bytes_ = std::max(export_peak_batch_bytes_, batch_bytes);
-    VELOX_USER_CHECK_LE(input_bytes_, config_.task.max_input_bytes,
-                        "Tabular export input byte grant exceeded");
+    if (!orderedCohort()) {
+      VELOX_USER_CHECK_LE(input_bytes_, config_.task.max_input_bytes,
+                          "Tabular export input byte grant exceeded");
+    }
     return;
   }
   facebook::velox::DecodedVector row_positions(
@@ -309,22 +329,56 @@ void ArtifactBuildOperator::appendVectors(
   }
 }
 
+bool ArtifactBuildOperator::orderedCohort() const {
+  return config_.kind == ArtifactBuildKind::TABULAR_EXPORT &&
+      config_.output.tabular_output_cohort() == protocol::v2::TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1;
+}
+
+bool ArtifactBuildOperator::exportCancelled() const {
+  const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
+  return (config_.task.read_budget && config_.task.read_budget->stopped()) ||
+      (config_.task.deadline_epoch_ms > 0 && now >= config_.task.deadline_epoch_ms);
+}
+
 void ArtifactBuildOperator::openExportWriter() {
-  if (export_writer_) {
+  if (export_writer_ || export_cohort_writer_) {
     return;
   }
   VELOX_USER_CHECK(
       config_.kind == ArtifactBuildKind::TABULAR_EXPORT && export_input_type_,
       "Tabular export requires an exact Native input schema");
   export_started_ = std::chrono::steady_clock::now();
-  const auto scratch_name =
-      "artifact-" + toHex(sha256(config_.output.idempotency_key()));
-  export_scratch_path_ =
-      std::filesystem::path(config_.task.scratch_directory) / scratch_name;
-  std::filesystem::create_directories(export_scratch_path_);
+  // A retry cannot share or clean the previous still-running attempt's scratch.
+  const auto scratch_name = "artifact-" + toHex(sha256(config_.output.idempotency_key() +
+      ":" + config_.task.page_id + ":" + std::to_string(config_.task.fencing_token)));
+  const auto scratch = std::filesystem::path(config_.task.scratch_directory) / scratch_name;
+  std::filesystem::create_directories(scratch.parent_path());
+  if (!std::filesystem::create_directory(scratch)) {
+    throw std::runtime_error("Tabular export attempt scratch already exists");
+  }
+  export_scratch_path_ = scratch;
+  auto max_bytes = std::min(config_.task.max_spill_bytes,
+      config_.task.max_object_store_write_bytes);
+  if (orderedCohort()) {
+    VELOX_USER_CHECK(config_.output.has_storage_authority() && !config_.task.storage_binding.empty(),
+        "Tabular cohort requires exact scoped Worker storage");
+    export_cohort_pool_ = std::make_shared<memory::ColumnarMemoryPool>(
+        operatorCtx_->pool()->shared_from_this());
+    export_cohort_writer_ = std::make_unique<artifact::OrderedTabularChunkWriter>(
+        export_scratch_path_, artifact::tabularExportPhysicalSchema(export_input_type_, operatorCtx_->pool()),
+        export_cohort_pool_.get(),
+        std::min(artifact::kTabularChunkMaximumBytes, config_.task.max_input_bytes / 2),
+        max_bytes, artifact::kTabularCohortMaximumObjects, [this] { return exportCancelled(); });
+    return;
+  }
+  if (config_.output.has_storage_authority() &&
+      config_.output.storage_authority().require_s3_version()) {
+    max_bytes = std::min<uint64_t>(max_bytes, 64ULL << 20);
+  }
   export_writer_ = std::make_unique<artifact::TabularExportWriter>(
       (export_scratch_path_ / "segment.arrow").string(), operatorCtx_->pool(),
-      export_input_type_);
+      export_input_type_, max_bytes);
 }
 
 facebook::velox::RowVectorPtr ArtifactBuildOperator::getOutput() {
@@ -357,15 +411,38 @@ void ArtifactBuildOperator::buildAndPublish() {
             !config_.output.has_row_locator(),
         "Tabular export requires an exact relational work-unit scope");
     openExportWriter();
-    export_writer_->finish();
-    const auto output_path = export_writer_->path();
-    const uint64_t output_bytes = std::filesystem::file_size(output_path);
-    VELOX_USER_CHECK_LE(output_bytes, config_.task.max_spill_bytes,
-                        "Tabular export exceeds spill grant");
-    VELOX_USER_CHECK_LE(output_bytes, config_.task.max_object_store_write_bytes,
-                        "Tabular export exceeds object-store write grant");
-    const auto stored = artifact::ImmutableArtifactWriter::putFile(
-        output_path, config_.output.staging_uri(), "TABULAR_DATA");
+    std::vector<artifact::TabularChunk> chunks;
+    if (orderedCohort()) {
+      chunks = export_cohort_writer_->finish();
+    } else {
+      export_writer_->finish();
+      const auto path = export_writer_->path();
+      chunks.push_back({path, std::filesystem::file_size(path), export_rows_, 0});
+    }
+    uint64_t output_bytes = 0, output_rows = 0, maximum_object_bytes = 0;
+    for (const auto& chunk : chunks) {
+      VELOX_USER_CHECK_LE(chunk.size_bytes, config_.task.max_spill_bytes - output_bytes,
+                          "Tabular export exceeds spill grant");
+      VELOX_USER_CHECK_LE(chunk.size_bytes, config_.task.max_object_store_write_bytes - output_bytes,
+                          "Tabular export exceeds object-store write grant");
+      VELOX_USER_CHECK_LE(chunk.row_count, export_rows_ - output_rows,
+                          "Tabular export chunk rows exceed exact input count");
+      output_bytes += chunk.size_bytes;
+      output_rows += chunk.row_count;
+      maximum_object_bytes = std::max(maximum_object_bytes, chunk.size_bytes);
+    }
+    VELOX_USER_CHECK_EQ(output_rows, export_rows_, "Tabular export chunk row count differs");
+    VELOX_USER_CHECK(!chunks.empty(), "Tabular export requires complete output");
+    auto staging = config_.output.staging_uri();
+    const bool versioned = config_.output.has_storage_authority() &&
+        config_.output.storage_authority().require_s3_version();
+    if (versioned || orderedCohort()) {
+      VELOX_USER_CHECK(!config_.task.storage_binding.empty(),
+          "Scoped TABULAR_EXPORT requires scoped Worker storage");
+      if (!staging.ends_with('/')) staging += '/';
+      staging += "attempt-" + toHex(sha256(config_.task.page_id + ":" +
+          std::to_string(config_.task.fencing_token)));
+    }
     protocol::v2::ArtifactWorkReport report;
     report.set_job_id(config_.task.job_id);
     report.set_page_id(config_.task.page_id);
@@ -373,24 +450,62 @@ void ArtifactBuildOperator::buildAndPublish() {
     report.set_source_id(config_.output.source_id());
     report.set_source_snapshot(config_.output.source_snapshot());
     report.set_staging_generation(config_.output.generation());
-    populateObject(report.add_outputs(), config_.output, stored, "TABULAR_DATA",
-                   config_.output.output_scope_id(),
-                   protocol::v2::ARTIFACT_OBJECT_SCOPE_WORK_UNIT, 0,
-                   export_rows_);
+    if (orderedCohort()) {
+      // Conservatively budget the maximum possible version strings and all
+      // object identity/path metadata before any backend create is attempted.
+      const auto fixed = report.ByteSizeLong() + 1024;
+      VELOX_USER_CHECK_LT(fixed, artifact::kTabularCohortMaximumReportBytes,
+                          "Tabular export cohort metadata exceeds its bound");
+      const auto per_object = (artifact::kTabularCohortMaximumReportBytes - fixed) / chunks.size();
+      VELOX_USER_CHECK(per_object >= 2048 && staging.size() <= per_object - 2048 &&
+          config_.output.output_scope_id().size() <= per_object - 2048 - staging.size(),
+          "Tabular export cohort metadata exceeds its bound before upload");
+    }
+    for (size_t index = 0; index < chunks.size(); ++index) {
+      const auto& chunk = chunks[index];
+      VELOX_USER_CHECK(chunk.ordinal == index && (chunk.row_count > 0 || chunks.size() == 1),
+          "Tabular export requires an ordered, complete chunk cohort");
+      VELOX_USER_CHECK(!exportCancelled(), "Tabular export cancelled before cohort publication");
+      const auto object_scope = orderedCohort() ?
+          staging + "/chunk-" + std::to_string(chunk.ordinal) : staging;
+      const auto stored = artifact::ImmutableArtifactWriter::putFile(
+          chunk.path, object_scope, "TABULAR_DATA", config_.task.storage_binding,
+          operatorCtx_->pool());
+      VELOX_USER_CHECK(stored.size_bytes == chunk.size_bytes &&
+          (!versioned || !stored.s3_version_id.empty()), "Tabular export object receipt differs");
+      populateObject(report.add_outputs(), config_.output, stored, "TABULAR_DATA",
+                     config_.output.output_scope_id(),
+                     protocol::v2::ARTIFACT_OBJECT_SCOPE_WORK_UNIT, chunk.ordinal,
+                     chunk.row_count);
+      if (orderedCohort()) {
+        VELOX_USER_CHECK_LE(report.ByteSizeLong(), artifact::kTabularCohortMaximumReportBytes,
+                            "Tabular export cohort report exceeds its metadata bound");
+      }
+    }
     const auto elapsed = std::chrono::steady_clock::now() - export_started_;
     report.mutable_usage()->set_cpu_nanos(
         std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
     report.mutable_usage()->set_peak_native_memory_bytes(
-        export_peak_batch_bytes_);
+        versioned ? std::max(export_peak_batch_bytes_, maximum_object_bytes) :
+            export_peak_batch_bytes_);
     report.mutable_usage()->set_spill_bytes(output_bytes);
     report.mutable_usage()->set_object_store_write_bytes(output_bytes);
     auto checksum_input = report.SerializeAsString();
     report.mutable_report_checksum()->set_algorithm(
         protocol::v2::Checksum::ALGORITHM_SHA256);
     report.mutable_report_checksum()->set_digest(sha256(checksum_input));
+    if (orderedCohort()) {
+      VELOX_USER_CHECK_LE(report.ByteSizeLong(), artifact::kTabularCohortMaximumReportBytes,
+                          "Tabular export cohort report exceeds its metadata bound");
+    }
+    VELOX_USER_CHECK(!exportCancelled(), "Tabular export cancelled before terminal receipt");
+    // Only the exact full cohort is visible to the durable page-fencing path.
+    // An ambiguous/failed PUT leaves prior uploaded objects unclaimed and held.
     config_.task.report_state->publish(report);
     published_ = true;
     export_writer_.reset();
+    export_cohort_writer_.reset();
+    export_cohort_pool_.reset();
     std::error_code ignored;
     std::filesystem::remove_all(export_scratch_path_, ignored);
     export_scratch_path_.clear();

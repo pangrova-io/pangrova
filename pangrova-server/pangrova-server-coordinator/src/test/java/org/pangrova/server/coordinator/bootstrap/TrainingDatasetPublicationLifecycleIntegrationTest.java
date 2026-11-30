@@ -1,0 +1,354 @@
+package org.pangrova.server.coordinator.bootstrap;
+
+import org.junit.jupiter.api.Test;
+import org.pangrova.ai.control.enums.CatalogExportKind;
+import org.pangrova.ai.control.enums.FeatureSplitKind;
+import org.pangrova.ai.control.feature.CatalogExportRequest;
+import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
+import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersion;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ArtifactReclaim;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Definition;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Intent;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.PinState;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.State;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.coordinator.testinfra.CoordinatorGenerationExecutionFixtures;
+import org.pangrova.coordinator.testinfra.ModelAuthorityFixtures;
+import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
+import org.pangrova.generation.api.dependency.GenerationDependencySet;
+import org.pangrova.generation.api.enums.GenerationEmptyPartitionPolicy;
+import org.pangrova.generation.api.enums.GenerationExecutionKind;
+import org.pangrova.generation.api.enums.GenerationGraphPurpose;
+import org.pangrova.generation.api.enums.GenerationJobState;
+import org.pangrova.generation.api.enums.GenerationOutputScope;
+import org.pangrova.generation.api.enums.GenerationPageKind;
+import org.pangrova.generation.api.graph.GenerationStageGraph;
+import org.pangrova.generation.api.graph.template.GenerationStageTemplate;
+import org.pangrova.generation.api.identity.GenerationJobKey;
+import org.pangrova.generation.api.job.GenerationDispatchSpec;
+import org.pangrova.generation.api.job.GenerationJob;
+import org.pangrova.generation.api.output.GenerationOutput;
+import org.pangrova.generation.api.page.GenerationPage;
+import org.pangrova.generation.api.page.GenerationPageCompletion;
+import org.pangrova.generation.codec.format.TabularExportManifestCodec;
+import org.pangrova.generation.api.execution.GenerationExecutionOwner;
+import org.pangrova.generation.api.page.GenerationLease;
+import org.pangrova.protocol.v2.ArtifactWriteBinding;
+import org.pangrova.protocol.v2.ArtifactStorageAuthority;
+import org.pangrova.protocol.v2.ArtifactFormatRef;
+import org.pangrova.protocol.v2.ArtifactExecutionKind;
+import org.pangrova.protocol.v2.ArtifactEmptyPartitionPolicy;
+import org.pangrova.protocol.v2.ArtifactObject;
+import org.pangrova.protocol.v2.ArtifactObjectScope;
+import org.pangrova.protocol.v2.ArtifactWorkReport;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.Checksum;
+import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
+import org.pangrova.protocol.v2.OperatorBinding;
+import org.pangrova.protocol.v2.OperatorBindingSet;
+import org.pangrova.protocol.v2.OperatorResourceRequirement;
+import org.pangrova.protocol.v2.ResourceUsage;
+import org.pangrova.protocol.v2.TabularOutputCohort;
+import org.pangrova.protocol.v2.TaskAttemptId;
+import org.pangrova.protocol.v2.TaskReport;
+import org.pangrova.protocol.v2.TaskState;
+import com.google.protobuf.ByteString;
+import org.pangrova.generation.submission.GenerationDispatchSpecFactory;
+import org.pangrova.metadata.testinfra.GenerationAuthorityFixtures;
+import org.pangrova.persistence.ai.postgresql.controlplane.AiInfrastructureStores;
+import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
+import org.pangrova.testing.testkit.ContainerTestBase;
+import org.pangrova.testing.testkit.postgres.MigratedPostgres;
+
+import javax.sql.DataSource;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Base64;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/** Real cross-domain transaction path with fixture connector/Native work receipts. */
+class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBase {
+    private static final String SHA = "a".repeat(64);
+
+    @Test
+    void exactGenericPublicationReadAndRetirementPersistTheirActualReceipts() throws Exception {
+        verifyPublicationLifecycle(MigratedPostgres.create());
+    }
+
+    @Test
+    void legacyFeatureViewStillRejectsMultiObjectWorkUnit() throws Exception {
+        verifyLegacySingleton(MigratedPostgres.create());
+    }
+
+    static void verifyLegacySingleton(DataSource ds) throws Exception {
+        Instant now = Instant.ofEpochMilli(System.currentTimeMillis());
+        String tenant = "legacy-export-tenant";
+        var scope = DeferredAuthorizationScope.raw(new QualifiedTableName("lake", "raw", "source"),
+                Set.of("label"), new QualifiedTableName("lake", "ml", "features"));
+        GenerationAuthorityFixtures.provision(ds, tenant, "alice", scope);
+        var artifacts = ModelAuthorityFixtures.artifacts();
+        var jobs = artifacts.builds(ds);
+        var job = new GenerationJob(tenant, "legacy-feature-job", "feature-view/legacy",
+                GenerationOutputTypeIds.TABULAR_EXPORT, "legacy-generation", "lake.raw.source", "42",
+                GenerationExecutionKind.EXPORT, GenerationDependencySet.sourceSnapshot("lake.raw.source", "42"),
+                GenerationEmptyPartitionPolicy.ALLOW_ZERO_ROWS, "s3://warehouse/legacy-generation",
+                "pangrova.tabular-export.arrow-stream", 1, 0, SHA, "native-build", "", "legacy-feature-job",
+                1, 0, GenerationJobState.QUEUED, 0, now, now, now);
+        var stage = GenerationStageGraph.StagePlan.of(0, 1, GenerationPageKind.RELATIONAL_PARTITION,
+                new byte[]{1}, GenerationStageTemplate.of(new byte[]{2}, List.of(), List.of()),
+                List.of(), List.of(), true);
+        var graph = new GenerationStageGraph(GenerationStageGraph.FORMAT_VERSION,
+                GenerationGraphPurpose.RELATIONAL_EXPORT, List.of(stage), List.of(), List.of());
+        var dispatch = GenerationDispatchSpecFactory.create(job.jobId(), graph, tenant, "alice", scope,
+                new GenerationDispatchSpec.ResourceGrant(4096, 1, 4096, 60_000));
+        jobs.createJob(job, dispatch, List.of(new GenerationPage(job.jobId(), "terminal-0", 0, 0, 0,
+                GenerationPageKind.RELATIONAL_PARTITION, List.of(), List.of(), 3)));
+        try (var executions = new CoordinatorGenerationExecutionFixtures(ds)) {
+            var anchor = executions.takeOwnership(tenant, job.jobId(), "legacy-dispatcher", 1);
+            var lease = jobs.claimNextPage(tenant, job.jobId(), anchor, 1, Duration.ofSeconds(30), now).orElseThrow();
+            var owner = executions.reportedOwner(tenant, job.jobId(), 1);
+            var first = new GenerationOutput("legacy-one", job.stagingUri() + "/one", "TABULAR_DATA", "terminal-0",
+                    0, GenerationOutputScope.WORK_UNIT, 7, 3, SHA, "");
+            var second = new GenerationOutput("legacy-two", job.stagingUri() + "/two", "TABULAR_DATA", "terminal-0",
+                    1, GenerationOutputScope.WORK_UNIT, 9, 4, SHA, "");
+            byte[] report = {1,2};
+            assertThatThrownBy(() -> jobs.completePage(new GenerationPageCompletion(tenant, job.jobId(),
+                    lease.pageId(), lease.fencingToken(), lease.ownerEpoch(), report, Sha256Digests.sha256Hex(report),
+                    List.of(first, second), Instant.now(), owner))).hasMessageContaining("role contract");
+            assertThat(jobs.completePage(new GenerationPageCompletion(tenant, job.jobId(), lease.pageId(),
+                    lease.fencingToken(), lease.ownerEpoch(), report, Sha256Digests.sha256Hex(report),
+                    List.of(first), Instant.now(), owner))).isTrue();
+            var publisher = executions.takeOwnership(tenant, job.jobId(), "legacy-publisher", 2);
+            var claim = jobs.claimReadyForPublication(tenant, job.jobId(), publisher, 2,
+                    Duration.ofSeconds(30), Instant.now()).orElseThrow();
+            artifacts.tabularPublications(ds).publishClaimed(claim, "legacy-publisher", 2, Instant.now());
+            var manifest = jobs.findPublishedGeneration(tenant, job.artifactId(), job.stagingGeneration(),
+                    job.sourceSnapshot()).orElseThrow();
+            assertThat(manifest.rowCount()).isEqualTo(3);
+            assertThat(TabularExportManifestCodec.verifyAndOrder(manifest,
+                    jobs.loadCompleteOutputs(tenant, job.jobId()))).containsExactly(first);
+        }
+    }
+
+    static void verifyPublicationLifecycle(DataSource ds) throws Exception {
+        Instant now = Instant.ofEpochMilli(System.currentTimeMillis());
+        var id = new TrainingDatasetId("training-tenant", "lake", "ml", "dataset");
+        var key = new Key(id, 1);
+        var scope = DeferredAuthorizationScope.raw(new QualifiedTableName("lake", "raw", "source"),
+                Set.of("label"), new QualifiedTableName("lake", "ml", "dataset"));
+        GenerationAuthorityFixtures.provision(ds, id.tenantId(), "alice", scope);
+        var artifacts = ModelAuthorityFixtures.artifacts();
+        var jobs = artifacts.builds(ds);
+        var lifecycle = AiInfrastructureStores.trainingDatasets(ds, jobs, artifacts.authority(),
+                new JdbcExecutionTransactionFence());
+        var intent = new Intent("alice", scope);
+        byte[] schema = {1,2,3};
+        var definition = new Definition(key, new Source("lake.raw.source", "42", "ICEBERG", "source-uuid",
+                "s3://warehouse/source", "schema-fingerprint"), List.of("label"),
+                Base64.getEncoder().encodeToString(schema), Sha256Digests.sha256Hex(schema),
+                now.plusSeconds(60), "fixture-pin");
+        String definitionJson = """
+                {"source_snapshots":{"lake.raw.source":"42"},"source_query":"SELECT label FROM lake.raw.source",
+                 "feature_versions":{},"label":"label","split":{"kind":"ALL"},"schema":{"label":"BIGINT"},
+                 "lineage":["lake.raw.source"],"retention_until_epoch_ms":1893456000000}
+                """;
+        lifecycle.create(new TrainingDatasetVersion(id, 1, "alice", Map.of("lake.raw.source", "42"),
+                Map.of(), "label", new byte[]{1}, SHA, FeatureSplitKind.ALL, 0, "{\"kind\":\"ALL\"}",
+                "{\"label\":\"BIGINT\"}", "[\"lake.raw.source\"]", definitionJson, SHA, now),
+                definition, false, now);
+        lifecycle.reservePublication(key, intent, now);
+        lifecycle.markPinned(key, intent, ignored -> {}, now);
+        var job = job(id, now);
+        var binding = binding(job);
+        var bindings = OperatorBindingSet.newBuilder().addBindings(OperatorBinding.newBuilder()
+                .setOutputArtifact(binding).setResources(OperatorResourceRequirement.newBuilder()
+                        .setObjectStoreWriteBytes(4096))).build();
+        var stage = GenerationStageGraph.StagePlan.of(0, 1, GenerationPageKind.RELATIONAL_PARTITION,
+                new byte[]{1}, GenerationStageTemplate.of(bindings.toByteArray(), List.of(), List.of()),
+                List.of(), List.of(), true);
+        var graph = new GenerationStageGraph(GenerationStageGraph.FORMAT_VERSION,
+                GenerationGraphPurpose.RELATIONAL_EXPORT, List.of(stage), List.of(), List.of());
+        var dispatch = GenerationDispatchSpecFactory.create(job.jobId(), graph, id.tenantId(), "alice", scope,
+                new GenerationDispatchSpec.ResourceGrant(4096, 1, 4096, 60_000));
+        var request = new CatalogExportRequest(id.tenantId(), CatalogExportKind.TRAINING_DATASET, id.catalogName(),
+                id.schemaName(), id.datasetName(), 1, job.stagingGeneration(), job.artifactId(), job.jobId(),
+                job.dependencySet().sha256(), "alice", now);
+        var page = new GenerationPage(job.jobId(), "terminal-0", 0, 0, 0, GenerationPageKind.RELATIONAL_PARTITION,
+                List.of(), List.of(), 3);
+        assertThat(lifecycle.bindExport(key, request, job, dispatch, List.of(page),
+                Base64.getEncoder().encodeToString(binding.getStorageAuthority().toByteArray()), now).state())
+                .isEqualTo(State.PUBLISHING);
+        try (var executions = new CoordinatorGenerationExecutionFixtures(ds)) {
+            var anchor = executions.takeOwnership(id.tenantId(), job.jobId(), "dispatcher", 1);
+            var lease = jobs.claimNextPage(id.tenantId(), job.jobId(), anchor, 1,
+                    Duration.ofSeconds(30), now).orElseThrow();
+            var owner = executions.reportedOwner(job.tenantId(), job.jobId(), 1);
+            var first = new GenerationOutput("object-terminal-0", job.stagingUri() + "/terminal-0",
+                    "TABULAR_DATA", "terminal-0", 0, GenerationOutputScope.WORK_UNIT, 7, 3, SHA, "", "version-one");
+            var second = new GenerationOutput("object-terminal-1", job.stagingUri() + "/terminal-1",
+                    "TABULAR_DATA", "terminal-0", 1, GenerationOutputScope.WORK_UNIT, 9, 4, SHA, "", "version-two");
+            var outputs = List.of(first, second);
+            byte[] report = report(job, lease, owner, outputs);
+            // The original complete evidence cannot be made into an accepted prefix.
+            assertThatThrownBy(() -> jobs.completePage(new GenerationPageCompletion(job.tenantId(), job.jobId(),
+                    lease.pageId(), lease.fencingToken(), lease.ownerEpoch(), report, Sha256Digests.sha256Hex(report),
+                    List.of(first), Instant.now(), owner))).hasMessageContaining("cohort differs");
+            assertThat(jobs.findJob(job.tenantId(), job.jobId()).orElseThrow().completedPages()).isZero();
+            assertThat(jobs.completePage(new GenerationPageCompletion(job.tenantId(), job.jobId(), lease.pageId(),
+                    lease.fencingToken(), lease.ownerEpoch(), report, Sha256Digests.sha256Hex(report),
+                    outputs, Instant.now(), owner))).isTrue();
+            var publisher = executions.takeOwnership(id.tenantId(), job.jobId(), "publisher", 2);
+            var claim = jobs.claimReadyForPublication(id.tenantId(), job.jobId(), publisher, 2,
+                    Duration.ofSeconds(30), Instant.now()).orElseThrow();
+            // Publication independently validates the original accepted report, not only cached output rows.
+            changeSecondRows(ds, 5);
+            assertThatThrownBy(() -> artifacts.tabularPublications(ds).publishClaimed(claim, "publisher", 2, Instant.now()))
+                    .hasMessageContaining("cohort differs");
+            changeSecondRows(ds, 4);
+            artifacts.tabularPublications(ds).publishClaimed(claim, "publisher", 2, Instant.now());
+            var manifest = jobs.findPublishedGeneration(job.tenantId(), job.artifactId(), job.stagingGeneration(),
+                    job.sourceSnapshot()).orElseThrow();
+            assertThat(TabularExportManifestCodec.verifyAndOrder(manifest,
+                    jobs.loadCompleteOutputs(job.tenantId(), job.jobId()))).containsExactly(first, second);
+            assertThat(manifest.rowCount()).isEqualTo(7);
+            assertThat(manifest.objectCount()).isEqualTo(2);
+            assertThat(TabularExportManifestCodec.planRange(manifest, outputs, 2, 5))
+                    .containsExactly(new TabularExportManifestCodec.ObjectRange(first, 2, 3),
+                            new TabularExportManifestCodec.ObjectRange(second, 0, 2));
+            assertThat(lifecycle.publicationCandidates(10, now)).contains(key);
+            assertThat(lifecycle.markPublished(key, manifest, intent, Instant.now()).state()).isEqualTo(State.PUBLISHED);
+            var indexed = lifecycle.indexedPage(key, manifest, intent, 2, 7, 16, 2, Instant.now());
+            assertThat(indexed.stop()).isEqualTo(7);
+            assertThat(indexed.fullObjectBytes()).isEqualTo(16);
+            assertThat(indexed.ranges()).containsExactly(new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore
+                    .IndexedRange(first, 2, 3), new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore
+                    .IndexedRange(second, 0, 4));
+            var pageOne = lifecycle.indexedPage(key, manifest, intent, 2, 7, 8, 2, Instant.now());
+            assertThat(pageOne.stop()).isEqualTo(3);
+            assertThat(lifecycle.indexedPage(key, manifest, intent, pageOne.stop(), 7, 9, 2, Instant.now())
+                    .ranges()).containsExactly(new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore
+                    .IndexedRange(second, 0, 4));
+            // An indexed read revalidates the selected receipt and rejects mutated metadata.
+            changeSecondRows(ds, 5);
+            assertThatThrownBy(() -> lifecycle.indexedPage(key, manifest, intent, 3, 7, 16, 2, Instant.now()))
+                    .isInstanceOf(RuntimeException.class);
+            changeSecondRows(ds, 4);
+            try (var connection = ds.getConnection(); var mutation = connection.createStatement()) {
+                // Simulate a pre-V164 published version: one authorized first read rebuilds atomically.
+                mutation.executeUpdate("DELETE FROM training_dataset_read_segments WHERE tenant_id='training-tenant'");
+                mutation.executeUpdate("UPDATE training_dataset_lifecycle SET range_index_root=NULL,"
+                        + "range_index_segments=NULL WHERE tenant_id='training-tenant'");
+            }
+            assertThat(lifecycle.indexedPage(key, manifest, intent, 2, 7, 16, 2, Instant.now())).isEqualTo(indexed);
+            try (var connection = ds.getConnection(); var mutation = connection.createStatement()) {
+                // A missing segment must not silently trigger a rebuild or expose a noncontiguous range.
+                mutation.executeUpdate("DELETE FROM training_dataset_read_segments WHERE tenant_id='training-tenant'"
+                        + " AND segment_index=0");
+            }
+            assertThatThrownBy(() -> lifecycle.indexedPage(key, manifest, intent, 2, 7, 16, 2, Instant.now()))
+                    .hasMessageContaining("missing or reordered segment");
+            lifecycle.retire(key, now);
+            assertThatThrownBy(() -> lifecycle.indexedPage(key, manifest, intent, 3, 7, 16, 2, Instant.now()))
+                    .hasMessageContaining("no longer readable");
+            assertThat(lifecycle.claimSourceRelease(key, now.plusSeconds(61))).isEmpty();
+            executions.ownership("publisher").release(new GenerationJobKey(job.tenantId(), job.jobId()));
+            var released = lifecycle.claimSourceRelease(key, now.plusSeconds(61)).orElseThrow();
+            assertThat(released.pinState()).isEqualTo(PinState.RELEASING);
+            try (var c = ds.getConnection(); var query = c.createStatement(); var rows = query.executeQuery(
+                    "SELECT state FROM tabular_export_generations WHERE tenant_id='training-tenant'")) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getString(1)).isEqualTo("RETIRED");
+            }
+            lifecycle.markSourceReleased(key, definition.pinOwner(), now.plusSeconds(61));
+            var reclaims = lifecycle.artifactReclaimCandidates(key, 10, now.plusSeconds(61));
+            assertThat(reclaims).hasSize(2);
+            var output = reclaims.get(0);
+            assertThat(output.s3VersionId()).isEqualTo("version-one");
+            assertThat(lifecycle.recordArtifactReclaimed(key, new ArtifactReclaim(output.jobId(), output.pageId(),
+                    output.objectId(), output.uri(), output.sizeBytes(), output.checksumSha256(), "wrong-version"),
+                    now.plusSeconds(61))).isFalse();
+            assertThat(lifecycle.finishRetirement(key, now.plusSeconds(61)).state()).isEqualTo(State.RETIRING);
+            // Simulates the exact provider's deletion/absence ACK; separate S3 SDK fixture tests the actual mutation.
+            assertThat(lifecycle.recordArtifactReclaimed(key, output, now.plusSeconds(61))).isTrue();
+            assertThat(lifecycle.finishRetirement(key, now.plusSeconds(61)).state()).isEqualTo(State.RETIRING);
+            assertThat(lifecycle.recordArtifactReclaimed(key, reclaims.get(1), now.plusSeconds(61))).isTrue();
+            assertThat(lifecycle.finishRetirement(key, now.plusSeconds(61)).state()).isEqualTo(State.RETIRED);
+            assertThat(lifecycle.artifactReclaimCandidates(key, 10, now.plusSeconds(61))).isEmpty();
+        }
+    }
+
+    private static void changeSecondRows(DataSource source, long rows) throws Exception {
+        try (var c = source.getConnection(); var update = c.prepareStatement(
+                "UPDATE artifact_build_outputs SET row_count=? WHERE tenant_id='training-tenant' AND object_ordinal=1")) {
+            update.setLong(1, rows);
+            assertThat(update.executeUpdate()).isEqualTo(1);
+        }
+    }
+
+    private static ArtifactWriteBinding binding(GenerationJob job) {
+        var catalog = CatalogExecutionBinding.newBuilder().setCatalogName("lake").setConnectorProvider("iceberg")
+                .setCatalogIncarnationId("source-catalog").setCatalogRevision(1)
+                .setConfigurationFingerprint(checksum(java.util.HexFormat.of().parseHex(SHA))).build();
+        return ArtifactWriteBinding.newBuilder().setArtifactId(job.artifactId()).setArtifactType(job.artifactType())
+                .setGeneration(job.stagingGeneration()).setSourceId(job.sourceId()).setSourceSnapshot(job.sourceSnapshot())
+                .setStagingUri(job.stagingUri()).setStorageAuthority(ArtifactStorageAuthority.newBuilder()
+                        .setCatalog(catalog).setRootUri(job.stagingUri()).setRequireS3Version(true))
+                .setTabularOutputCohort(TabularOutputCohort.TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1)
+                .setExecutionKind(ArtifactExecutionKind.ARTIFACT_EXECUTION_KIND_EXPORT)
+                .setEmptyPartitionPolicy(ArtifactEmptyPartitionPolicy.ARTIFACT_EMPTY_PARTITION_POLICY_ALLOW_ZERO_ROWS)
+                .setFormat(ArtifactFormatRef.newBuilder().setFormatId(job.formatId()).setMajorVersion(job.formatMajor())
+                        .setMinorVersion(job.formatMinor()).setSchemaSha256(ByteString.copyFrom(
+                                java.util.HexFormat.of().parseHex(job.schemaSha256()))).setWriterBuildId(job.writerBuildId()))
+                .setDependencySetChecksum(checksum(java.util.HexFormat.of().parseHex(job.dependencySet().sha256())))
+                .build();
+    }
+
+    private static Checksum checksum(byte[] digest) {
+        return Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                .setDigest(ByteString.copyFrom(digest)).build();
+    }
+
+    private static byte[] report(GenerationJob job, GenerationLease lease, GenerationExecutionOwner owner,
+            List<GenerationOutput> outputs) {
+        String execution = new GenerationJobKey(job.tenantId(), job.jobId()).executionId();
+        var work = ArtifactWorkReport.newBuilder().setJobId(execution).setPageId(lease.pageId())
+                .setFencingToken(lease.fencingToken()).setSourceId(job.sourceId())
+                .setSourceSnapshot(job.sourceSnapshot()).setStagingGeneration(job.stagingGeneration());
+        for (var output : outputs) {
+            work.addOutputs(ArtifactObject.newBuilder().setObjectId(output.objectId()).setOpaqueUri(output.opaqueUri())
+                    .setObjectRole(output.objectRole()).setSourceObjectId(output.sourceObjectId())
+                    .setOrdinal(output.ordinal()).setScope(ArtifactObjectScope.ARTIFACT_OBJECT_SCOPE_WORK_UNIT)
+                    .setSizeBytes(output.sizeBytes()).setRowCount(output.rowCount())
+                    .setChecksum(checksum(java.util.HexFormat.of().parseHex(output.checksumSha256())))
+                    .setS3VersionId(output.s3VersionId()));
+        }
+        long bytes = outputs.stream().mapToLong(GenerationOutput::sizeBytes).sum();
+        work.setUsage(ResourceUsage.newBuilder().setSpillBytes(bytes).setObjectStoreWriteBytes(bytes));
+        work.setReportChecksum(checksum(Sha256Digests.sha256().digest(work.build().toByteArray())));
+        return TaskReport.newBuilder().setState(TaskState.TASK_STATE_FINISHED)
+                .setAttempt(TaskAttemptId.newBuilder().setQueryOrJobId(execution).setFencingToken(lease.fencingToken())
+                        .setControlEpoch(lease.ownerEpoch()).setExecutionOwner(ExecutionOwnerIdentity.newBuilder()
+                                .setOwnerId(owner.ownerId()).setOwnerIncarnation(owner.ownerIncarnation())
+                                .setFencingToken(owner.fencingToken())))
+                .setArtifactWork(work).build().toByteArray();
+    }
+
+    private static GenerationJob job(TrainingDatasetId id, Instant now) {
+        return new GenerationJob(id.tenantId(), "training-export-job", "training-dataset/" + SHA,
+                GenerationOutputTypeIds.TABULAR_EXPORT, "generation", "lake.raw.source", "42",
+                GenerationExecutionKind.EXPORT, GenerationDependencySet.sourceSnapshot("lake.raw.source", "42"),
+                GenerationEmptyPartitionPolicy.ALLOW_ZERO_ROWS, "s3://warehouse/training-generation",
+                "pangrova.tabular-export.arrow-stream", 1, 0, Sha256Digests.sha256Hex(new byte[]{1,2,3}),
+                "native-build", "", "training-export-job",
+                1, 0, GenerationJobState.QUEUED, 0, now, now, now);
+    }
+}

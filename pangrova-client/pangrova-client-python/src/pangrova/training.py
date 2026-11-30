@@ -1,15 +1,16 @@
 """Fixed-topology training reads over an immutable, authorized published manifest.
 
 This module defines the client-side range/acknowledgement contract. An actual
-transport must open exactly the requested range, return the verified echoed
-identity and expiration, and own the lifetime of the Arrow stream.
+transport must open an exact manifest-derived page of the requested logical
+range, return the verified echoed identity and expiration, and own the
+lifetime of that page's Arrow stream.
 """
 
 from __future__ import annotations
 
 from collections import deque
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from re import fullmatch
 from typing import Any, ContextManager, Protocol
@@ -155,7 +156,7 @@ class TrainingSpec:
 
 @dataclass(frozen=True, slots=True)
 class TrainingReadRequest:
-    """An exact global ordinal range in the published split's declared order."""
+    """A half-open global ordinal range in the published split's declared order."""
 
     manifest: TrainingManifest
     split: str
@@ -188,7 +189,11 @@ class RecordBatch(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class TrainingRangeSession:
-    """A verified read receipt with a closeable, ordered Arrow batch stream."""
+    """A verified page receipt with a closeable, ordered Arrow batch stream.
+
+    request is the exact admitted nonempty prefix of the logical request,
+    after server-side manifest-derived page planning.
+    """
 
     request: TrainingReadRequest
     expires_at: datetime
@@ -196,7 +201,12 @@ class TrainingRangeSession:
 
 
 class TrainingRangeReader(Protocol):
-    """Open a fresh authorized read in the current process; release it on exit."""
+    """Plan and open a fresh authorized page; release it on exit.
+
+    The returned request must be an exact nonempty prefix of the requested
+    logical range with every identity, projection and ordering field unchanged.
+    A reader may return the whole requested range when it fits one page.
+    """
 
     def __call__(self, request: TrainingReadRequest) -> ContextManager[TrainingRangeSession]: ...
 
@@ -320,8 +330,10 @@ def iter_training_shard(
     The transport must itself enforce its negotiated frame/request limits. This
     layer bounds retained Arrow batches and rejects oversized received batches;
     it cannot bound bytes allocated by an incompatible transport before receipt.
-    Read-ahead is synchronous; DataLoader workers provide independent process
-    prefetch. No ticket is renewed implicitly and no data is acknowledged here.
+    Read-ahead is synchronous and page-local; DataLoader workers provide
+    independent process prefetch. Each page is independently authorized and
+    closed before the next is opened. No failed/expired page is automatically
+    retried, no ticket is renewed and no data is acknowledged here.
     """
     if checkpoint.spec != spec:
         raise ValueError("checkpoint identity, projection and topology must match exactly")
@@ -335,27 +347,34 @@ def iter_training_shard(
     start = checkpoint.positions[shard]
     if start == stop:
         return
-    _check_expiry(spec.manifest.retention_until, _clock)
-    request = TrainingReadRequest(spec.manifest, spec.split, spec.epoch, start, stop, spec.columns)
-    with reader(request) as session:
-        if session.request != request:
-            raise TrainingReadError("training range receipt differs from the exact immutable request")
-        _check_expiry(session.expires_at, _clock)
-        if session.expires_at > spec.manifest.retention_until:
-            raise TrainingReadError("training read expiry exceeds the immutable retention deadline")
-        batches = _checked_batches(spec, shard, request, session, max_batch_bytes, max_batch_rows, _clock)
-        pending: deque[TrainingBatch] = deque()
-        exhausted = False
-        while pending or not exhausted:
-            while len(pending) <= prefetch_batches and not exhausted:
-                batch = next(batches, None)
-                if batch is None:
-                    exhausted = True
-                else:
-                    pending.append(batch)
-            if pending:
-                _check_expiry(session.expires_at, _clock)
-                yield pending.popleft()
+    while start < stop:
+        _check_expiry(spec.manifest.retention_until, _clock)
+        logical_range = TrainingReadRequest(spec.manifest, spec.split, spec.epoch, start, stop, spec.columns)
+        with reader(logical_range) as session:
+            page = session.request
+            if (not isinstance(page, TrainingReadRequest)
+                    or not start < page.stop <= stop
+                    or page != replace(logical_range, stop=page.stop)):
+                raise TrainingReadError("training range receipt differs from the exact immutable request prefix")
+            _check_expiry(session.expires_at, _clock)
+            if session.expires_at > spec.manifest.retention_until:
+                raise TrainingReadError("training read expiry exceeds the immutable retention deadline")
+            batches = _checked_batches(spec, shard, page, session, max_batch_bytes, max_batch_rows, _clock)
+            pending: deque[TrainingBatch] = deque()
+            exhausted = False
+            while pending or not exhausted:
+                while len(pending) <= prefetch_batches and not exhausted:
+                    batch = next(batches, None)
+                    if batch is None:
+                        exhausted = True
+                    else:
+                        pending.append(batch)
+                if pending:
+                    _check_expiry(session.expires_at, _clock)
+                    yield pending.popleft()
+        # Advance the delivery loop only after exact EOF and successful close.
+        # The durable consumer checkpoint remains independent of delivery.
+        start = page.stop
 
 
 def _checked_batches(

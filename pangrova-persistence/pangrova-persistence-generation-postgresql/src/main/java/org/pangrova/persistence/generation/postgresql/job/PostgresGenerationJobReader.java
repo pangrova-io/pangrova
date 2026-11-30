@@ -85,15 +85,25 @@ final class PostgresGenerationJobReader extends PostgresGenerationJobStoreTransi
             List<GenerationOutput> outputs = new ArrayList<>();
             try (PreparedStatement statement = connection.prepareStatement(
                     "SELECT object_id,opaque_uri,object_role,source_object_id,object_ordinal,object_scope,"
-                            + "size_bytes,row_count,checksum_sha256,encryption_key_ref "
+                            + "size_bytes,row_count,checksum_sha256,encryption_key_ref,s3_version_id "
                             + "FROM artifact_build_outputs WHERE tenant_id=? AND job_id=? "
                             + "ORDER BY page_id,object_ordinal")) {
                 statement.setString(1, tenantId);
                 statement.setString(2, jobId);
+                boolean training = org.pangrova.generation.codec.format.TabularOutputCohortContract
+                        .isTrainingArtifact(job.artifactId());
+                if (training) {
+                    statement.setMaxRows(org.pangrova.generation.codec.format.TabularOutputCohortContract
+                            .MAX_MANIFEST_OBJECTS + 1);
+                }
                 try (ResultSet result = statement.executeQuery()) {
                     while (result.next()) {
                         outputs.add(mapOutput(result));
                     }
+                }
+                if (training && outputs.size() > org.pangrova.generation.codec.format.TabularOutputCohortContract
+                        .MAX_MANIFEST_OBJECTS) {
+                    throw new IllegalStateException("Training Dataset exceeds its bounded manifest object cohort");
                 }
             }
             if (outputs.isEmpty() && job.expectedPages() != 0) {

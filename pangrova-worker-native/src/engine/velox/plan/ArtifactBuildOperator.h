@@ -24,7 +24,10 @@
 
 namespace pangrova::artifact {
 class TabularExportWriter;
+class OrderedTabularChunkWriter;
 }
+
+namespace pangrova::memory { class ColumnarMemoryPool; }
 
 namespace pangrova::velox {
 
@@ -39,6 +42,8 @@ struct ArtifactBuildTaskContext {
   uint64_t max_object_store_write_bytes{0};
   std::shared_ptr<artifact::ArtifactWorkReportState> report_state;
   std::shared_ptr<resource::TaskObjectReadBudget> read_budget;
+  std::string storage_binding{};
+  int64_t deadline_epoch_ms{0};
 };
 
 enum class ArtifactBuildKind : uint8_t {
@@ -120,6 +125,8 @@ class ArtifactBuildOperator final : public facebook::velox::exec::Operator {
 
  private:
   void openExportWriter();
+  bool orderedCohort() const;
+  bool exportCancelled() const;
   void appendVectors(const facebook::velox::RowVectorPtr& input);
   void buildAndPublish();
   void mergeBm25Statistics();
@@ -138,6 +145,8 @@ class ArtifactBuildOperator final : public facebook::velox::exec::Operator {
   std::chrono::steady_clock::time_point export_started_{};
   std::filesystem::path export_scratch_path_;
   std::unique_ptr<pangrova::artifact::TabularExportWriter> export_writer_;
+  std::shared_ptr<memory::ColumnarMemoryPool> export_cohort_pool_;
+  std::unique_ptr<pangrova::artifact::OrderedTabularChunkWriter> export_cohort_writer_;
   bool published_{false};
 };
 

@@ -26,11 +26,23 @@ final class FeatureExportStageGraph {
     record Prepared(GenerationStageGraph graph, List<GenerationPage> pages) {}
 
     static Prepared prepare(AuthorizedStageGraph graph, String jobId, String sourceId,
-            List<GenerationSplit> splits, OperatorBinding sink, int maxAttempts) {
+            List<GenerationSplit> splits, OperatorBinding sink, int maxAttempts,
+            java.util.Optional<TrainingExportPartitionPlanner.Allocation> independentAllocation) {
         requireAdmitted(graph, sourceId);
         if (splits.stream().map(GenerationSplit::canonicalSplitBase64).distinct().count() != splits.size()) {
             throw new IllegalArgumentException("Feature export repeats a canonical source split");
         }
+        independentAllocation.ifPresent(allocation -> {
+            if (graph.stages().size() != 1 || !graph.transfers().isEmpty()) {
+                throw new IllegalArgumentException(
+                        "Independent Training Dataset partitions cannot change a shuffle topology");
+            }
+            var allocated = allocation.pages().stream().flatMap(List::stream).toList();
+            if (allocated.size() != splits.size() || !new java.util.HashSet<>(allocated)
+                    .equals(new java.util.HashSet<>(splits))) {
+                throw new IllegalArgumentException("Independent Training Dataset allocation changes source coverage");
+            }
+        });
         var stages = new ArrayList<GenerationStageGraph.StagePlan>();
         var pages = new ArrayList<GenerationPage>();
         var consumers = graph.transfers().stream().map(transfer -> transfer.downstreamStageId())
@@ -52,12 +64,15 @@ final class FeatureExportStageGraph {
             }
             var bound = new BoundExecutionPlan(plan, terminal ? List.of(sink) : List.of());
             var kind = terminal ? GenerationPageKind.RELATIONAL_PARTITION : GenerationPageKind.RELATIONAL_COMPUTE;
-            stages.add(GenerationStageGraph.StagePlan.of(stage.stageId(), stage.parallelism(), kind, plan,
+            int parallelism = independentAllocation.map(value -> value.pages().size()).orElse(stage.parallelism());
+            stages.add(GenerationStageGraph.StagePlan.of(stage.stageId(), parallelism, kind, plan,
                     GenerationStageTemplateCodec.freeze(bound, List.of()),
                     stage.sources().stream().map(source -> source.qualifiedName()).toList(),
                     stage.outputNames(), terminal, stage.coalescibleHashInputs(), stage.splittableHashInputs()));
-            pages.addAll(pages(stage, jobId, consumers.contains(stage.stageId()) ? List.of() : splits,
-                    kind, maxAttempts, pages.size()));
+            var allocations = independentAllocation.map(TrainingExportPartitionPlanner.Allocation::pages)
+                    .orElseGet(() -> allocate(stage.parallelism(),
+                            consumers.contains(stage.stageId()) ? List.of() : splits));
+            pages.addAll(pages(stage.stageId(), jobId, allocations, kind, maxAttempts, pages.size()));
         }
         var edges = graph.transfers().stream().map(edge -> new GenerationStageGraph.Exchange(edge.exchangeId(),
                 edge.upstreamStageId(), edge.downstreamStageId(),
@@ -92,15 +107,18 @@ final class FeatureExportStageGraph {
         return List.copyOf(ordered);
     }
 
-    private static List<GenerationPage> pages(AuthorizedStageGraph.SerializedStage stage,
-            String job, List<GenerationSplit> splits, GenerationPageKind kind, int maxAttempts, int ordinalBase) {
-        var allocations = splits.isEmpty()
-                ? java.util.Collections.nCopies(stage.parallelism(), List.<GenerationSplit>of())
-                : StageSplitPartitions.partitionSplits(splits, stage.parallelism(), ignored -> 1L);
-        var result = new ArrayList<GenerationPage>(stage.parallelism());
-        for (int partition = 0; partition < stage.parallelism(); partition++) {
-            result.add(new GenerationPage(job, pageId(job, stage.stageId(), partition),
-                    stage.stageId(), partition, Math.addExact(ordinalBase, partition), kind,
+    private static List<List<GenerationSplit>> allocate(int parallelism, List<GenerationSplit> splits) {
+        return splits.isEmpty()
+                ? java.util.Collections.nCopies(parallelism, List.<GenerationSplit>of())
+                : StageSplitPartitions.partitionSplits(splits, parallelism, ignored -> 1L);
+    }
+
+    private static List<GenerationPage> pages(int stageId, String job, List<List<GenerationSplit>> allocations,
+            GenerationPageKind kind, int maxAttempts, int ordinalBase) {
+        var result = new ArrayList<GenerationPage>(allocations.size());
+        for (int partition = 0; partition < allocations.size(); partition++) {
+            result.add(new GenerationPage(job, pageId(job, stageId, partition),
+                    stageId, partition, Math.addExact(ordinalBase, partition), kind,
                     allocations.get(partition), List.of(), maxAttempts));
         }
         return List.copyOf(result);

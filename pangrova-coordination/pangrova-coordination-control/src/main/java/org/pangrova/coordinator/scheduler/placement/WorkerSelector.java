@@ -19,6 +19,16 @@ public interface WorkerSelector {
     /** Selects a Worker for the given tenant. */
     WorkerInfo select(String tenantId);
 
+    /** Selects an eligible Worker satisfying an exact server-owned capability predicate. */
+    default WorkerInfo selectMatching(String tenantId, java.util.function.Predicate<WorkerInfo> requirement) {
+        WorkerInfo selected = select(tenantId);
+        if (!requirement.test(selected)) {
+            throw new org.pangrova.scheduler.api.exception.NoAvailableWorkerException(
+                    "Selected Worker does not satisfy the required capability");
+        }
+        return selected;
+    }
+
     /** Binds a stage's placement scope before any task in its cohort is submitted. */
     default WorkerSelector bindStagePlacement(String tenantId) { return this; }
 

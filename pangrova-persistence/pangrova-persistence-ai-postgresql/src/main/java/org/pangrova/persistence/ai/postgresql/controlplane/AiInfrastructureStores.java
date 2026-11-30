@@ -20,10 +20,13 @@ package org.pangrova.persistence.ai.postgresql.controlplane;
 import org.pangrova.ai.control.evaluation.EvaluationStore;
 import org.pangrova.ai.control.feature.FeatureCatalogStore;
 import org.pangrova.ai.control.feature.CatalogExportBuildStore;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.persistence.ai.postgresql.evaluation.JdbcEvaluationStore;
 import org.pangrova.persistence.ai.postgresql.feature.JdbcFeatureCatalogStore;
 import org.pangrova.persistence.ai.postgresql.feature.JdbcCatalogExportBuildStore;
+import org.pangrova.persistence.ai.postgresql.feature.JdbcTrainingDatasetLifecycleStore;
 import org.pangrova.persistence.jdbc.api.generation.GenerationJobSubmissionTransactions;
+import org.pangrova.persistence.jdbc.api.generation.GenerationTransactionAuthority;
 
 import javax.sql.DataSource;
 import java.util.Objects;
@@ -49,5 +52,11 @@ public record AiInfrastructureStores(
                 new JdbcEvaluationStore(dataSource),
                 new JdbcFeatureCatalogStore(dataSource),
                 new JdbcCatalogExportBuildStore(dataSource, jobSubmissions));
+    }
+    /** Training publication/read operations require the same current transaction authority as artifact jobs. */
+    public static TrainingDatasetLifecycleStore trainingDatasets(DataSource dataSource,
+            GenerationJobSubmissionTransactions jobSubmissions, GenerationTransactionAuthority authority,
+            org.pangrova.persistence.jdbc.api.query.ExecutionTransactionFence executionFence) {
+        return new JdbcTrainingDatasetLifecycleStore(dataSource, jobSubmissions, authority, executionFence);
     }
 }

@@ -96,7 +96,7 @@ public final class DurableGenerationWorkReportSink implements GenerationWorkRepo
                 object.getObjectId(), object.getOpaqueUri(), object.getObjectRole(),
                 object.getSourceObjectId(), object.getOrdinal(), scope(object), object.getSizeBytes(),
                 object.getRowCount(), checksumHex(object.getChecksum()),
-                object.getEncryptionKeyRef());
+                object.getEncryptionKeyRef(), object.getS3VersionId());
     }
 
     private static GenerationOutputScope scope(ArtifactObject object) {

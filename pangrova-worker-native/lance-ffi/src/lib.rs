@@ -75,6 +75,7 @@ macro_rules! ffi_guard {
 }
 
 mod physical_payload;
+mod artifact_storage_ffi;
 mod physical_stage;
 mod physical_write;
 mod physical_write_ffi;
@@ -1031,7 +1032,7 @@ pub extern "C" fn lance_ffi_last_error() -> *const c_char {
 /// Exact ABI implemented by this pinned Rust crate.
 #[no_mangle]
 pub extern "C" fn lance_ffi_abi_version() -> u32 {
-    13
+    14
 }
 
 // =============================================================================

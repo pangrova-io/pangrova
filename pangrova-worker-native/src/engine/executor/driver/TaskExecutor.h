@@ -184,6 +184,10 @@ struct TaskExecutorConfig {
   // plan root with a PartitionedOutputNode so Velox serializes output via
   // the canonical batch serde and routes it through OutputBufferManager.
   bool is_result_task = false;
+  bool training_read_admitted = false;
+  // Only locally resolved Worker->JNI secrets, never a network task property.
+  std::string artifact_output_storage_binding;
+  std::string training_read_storage_binding;
   std::string trace_id;  // Propagated from Java via JNI for tracing.
   std::string span_id;   // Parent span ID from Java for trace chain continuity.
   // Trusted coordinator identity propagated by the internally authenticated
