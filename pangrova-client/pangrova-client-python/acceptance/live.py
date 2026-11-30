@@ -19,7 +19,7 @@ from uuid import uuid4
 from pangrova import Client
 from pangrova.errors import RequestError
 from pangrova.dataset import DatasetRangeRequest
-from pangrova.dataset_client import get_materialized_dataset_manifest, open_dataset_range, iter_dataset_range, get_snapshot_dataset_manifest, open_snapshot_dataset
+from pangrova.dataset_client import get_materialized_dataset_manifest, open_dataset_range, iter_dataset_range, get_snapshot_dataset_manifest, open_snapshot_dataset, get_dataset_version_status
 
 
 def require(condition, message):
@@ -95,9 +95,7 @@ def verify_deployment(path):
 
 
 def version_state(client, name, version):
-    _, body = client._request_json("GET", "/v1/training-datasets/" + name.replace(".", "/")
-                                   + f"/versions/{version}")
-    return body["state"]
+    return get_dataset_version_status(client, *name.split("."), version).state
 
 
 def create_version(client, name, version, source, snapshot, source_query, retention, strategy="MATERIALIZED"):

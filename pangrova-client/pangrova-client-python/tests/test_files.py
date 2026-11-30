@@ -10,7 +10,7 @@ import unittest
 from urllib.parse import parse_qs, urlsplit
 
 from pangrova import Client, ProtocolError, RequestError
-from pangrova.files import FileClient, FileLocation
+from pangrova.files import FileClient, FileLocation, FileSpace
 from test_client import CoordinatorFixture, coordinator
 
 
@@ -33,12 +33,50 @@ class FileFixture:
             def do_POST(self):
                 owner.requests.append((self.command, self.path, dict(self.headers)))
                 import json
+                if self.path == "/v1/file-space/list":
+                    body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                    owner.requests[-1] = (self.command, self.path, body)
+                    data = json.dumps({"files": [
+                        {"path": "images/item.png", "size": owner.size, "providerVersion": owner.etag,
+                         "etag": owner.etag, "contentType": None, "lastModified": "2026-11-30T00:00:00Z"}],
+                        "nextPageToken": "page-2" if body["pageToken"] is None else None}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
                 data = json.dumps({"path": "images/item.png", "size": owner.size, "providerVersion": owner.version,
-                                   "etag": owner.etag, "contentType": "image/png"}).encode()
+                                   "etag": owner.etag, "contentType": "image/png", "lastModified": "2026-11-30T00:00:00Z"}).encode()
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(data) + (5 if owner.response_mode == "truncated-stat" else 0)))
                 self.end_headers()
                 self.wfile.write(data)
+
+            def do_PUT(self):
+                import json
+                size = int(self.headers["Content-Length"])
+                count = 0
+                while count < size:
+                    data = self.rfile.read(min(64 * 1024, size - count))
+                    if not data:
+                        self.send_error(400)
+                        return
+                    count += len(data)
+                owner.requests.append((self.command, self.path, dict(self.headers)))
+                data = json.dumps({"path": "images/item.png", "size": count, "providerVersion": "put-version",
+                                   "etag": "put-tag", "contentType": "application/octet-stream",
+                                   "lastModified": "2026-11-30T00:00:00Z"}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_DELETE(self):
+                import json
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                owner.requests.append((self.command, self.path, body))
+                self.send_response(204)
+                self.end_headers()
 
             def do_GET(self):
                 owner.requests.append((self.command, self.path, dict(self.headers)))
@@ -93,6 +131,55 @@ class FileFixture:
 
 class FileClientTest(unittest.TestCase):
     location = FileLocation("stages", "lake", "data", "incoming", "images/item.png")
+
+    def test_bounded_listing_metadata_single_put_and_conditional_delete(self):
+        import io
+        fixture = FileFixture(3)
+        with fixture.worker() as origin:
+            coord = fixture.coord(origin)
+            with coordinator(coord) as url, Client(url, token="coordinator", allow_insecure=True) as client:
+                files = FileClient(client, worker_origins=[origin], allow_insecure=True)
+                space = FileSpace("stages", "lake", "data", "incoming")
+                first = files.list_page(space, prefix="images", page_size=1)
+                self.assertEqual(first.files[0].location, self.location)
+                self.assertEqual(first.files[0].provider_version, fixture.etag)
+                with self.assertRaisesRegex(ProtocolError, "fresh HEAD"):
+                    first.files[0].require_version()
+                second = files.list_page(space, prefix="images", page_token=first.next_page_token, page_size=1)
+                self.assertIsNone(second.next_page_token)
+                root = files.list_page(space, page_size=1)
+                self.assertEqual(root.files[0].location, self.location)
+                exact = files.list_page(space, prefix=self.location.path, page_size=1)
+                self.assertEqual(exact.files[0].location, self.location)
+                entry = files.metadata(self.location)
+                self.assertEqual(entry.provider_version, fixture.version)
+                version = files.put_file(self.location, io.BytesIO(b"abc"), size=3)
+                self.assertEqual(version.version, "put-version")
+                self.assertEqual(version.size, 3)
+                files.delete(version)
+                self.assertEqual(fixture.requests[-1][2], {"expectedVersion": "put-version"})
+                put = next(r for r in fixture.requests if r[0] == "PUT")
+                self.assertIn("X-Pangrova-File-Descriptor", put[2])
+                self.assertNotIn("Authorization", put[2])
+                self.assertEqual([r[3]["operation"] for r in coord.requests],
+                                 ["list", "list", "list", "list", "head", "write", "delete"])
+
+    def test_provider_and_stable_stage_url_receipts_are_not_followed(self):
+        fixture = CoordinatorFixture()
+        with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
+            def response(method, path, body):
+                if path.endswith("/presign"):
+                    return 200, {"url": "https://store.example.test/object?signature=opaque",
+                                 "path": body["path"], "mode": "presigned-read",
+                                 "expiresAtEpochMillis": int((datetime.now(timezone.utc) + timedelta(minutes=1)).timestamp() * 1000)}
+                return 200, {"url": url + "/v1/stage-files/00000000-0000-0000-0000-000000000001?path=images%2Fitem.png"}
+            fixture.override = response
+            files = FileClient(client, worker_origins=["http://127.0.0.1:1"], allow_insecure=True)
+            signed = files.presign(self.location, read=True)
+            self.assertEqual(signed.mode, "presigned-read")
+            self.assertNotIn("signature=opaque", repr(signed))
+            self.assertTrue(files.stage_url(self.location).startswith(url))
+            self.assertEqual(len(fixture.requests), 2)
 
     def test_large_file_range_stream_is_bounded_and_no_auth_forwarded(self):
         fixture = FileFixture(96 * 1024 * 1024)

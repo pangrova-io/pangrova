@@ -29,4 +29,7 @@ does not claim a query succeeded. Use `query.cancel()` then
 `query.wait("DRAINED")` when physical release evidence is needed.
 
 See the repository's [Python SDK guide](../../docs/getting-started/clients/python.md)
-for authentication, compatibility, lifecycle and local validation instructions.
+for authentication, SQL/session/query-control, client parity and local validation.
+The same guide links the governed FILE/Stage and immutable Dataset readers.
+PyTorch and other training frameworks are optional application integrations,
+not SDK runtime dependencies.

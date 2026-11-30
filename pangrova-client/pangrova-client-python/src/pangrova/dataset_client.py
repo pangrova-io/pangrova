@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from re import fullmatch
 from datetime import datetime, timezone
 from urllib.parse import quote
 
@@ -12,8 +13,8 @@ from .client import Client, QueryBatchStream
 from .errors import ProtocolError
 from .models import ResultEndpoint, integer, object_value, text
 from .dataset import (
-    SnapshotDatasetManifest, MaterializedDatasetManifest, DatasetRangeExpired, DatasetRangeSession, DatasetRangeRequest, DatasetReadError,
-    _check_expiry, _epoch_ms,
+    DatasetVersionStatus, SnapshotDatasetManifest, MaterializedDatasetManifest, DatasetRangeExpired, DatasetRangeSession, DatasetRangeRequest, DatasetReadError,
+    _check_expiry, _epoch_ms, _projection,
 )
 
 _ORDER_VERSION = "artifact-manifest-order-v1"
@@ -36,54 +37,80 @@ def _version_path(catalog: str, schema: str, name: str, version: int) -> str:
     return "/v1/training-datasets/" + "/".join(_component(x) for x in (catalog, schema, name)) + f"/versions/{version}"
 
 
-def _published(client: Client, catalog: str, schema: str, name: str, version: int) -> dict:
+def get_dataset_version_status(client: Client, catalog: str, schema: str, name: str, version: int) -> DatasetVersionStatus:
+    """Inspect any retained lifecycle state, including pending/failed/retired versions."""
     _, response = client._request_json("GET", _version_path(catalog, schema, name, version))
     if (response.get("catalog"), response.get("schema"), response.get("name"), response.get("version")) != (
         catalog, schema, name, version
     ) or type(response.get("version")) is not int:
         raise ProtocolError("Dataset identity differs from requested version")
-    if response.get("state") != "PUBLISHED":
+    state = response.get("state")
+    if state not in ("DEFINED", "PUBLISHING", "PUBLISHED", "FAILED", "RETIRING", "RETIRED"):
+        raise ProtocolError("Unknown Dataset lifecycle state")
+    strategy, capability = response.get("readStrategy"), response.get("readCapability")
+    if (strategy, capability) not in (("SNAPSHOT", "SNAPSHOT_SQL"), ("MATERIALIZED", "MATERIALIZED_RANGE")):
+        raise ProtocolError("Unknown Dataset read strategy or capability")
+    manifest, schema_digest = response.get("manifestSha256"), response.get("schemaSha256")
+    if (not isinstance(schema_digest, str) or fullmatch(r"[0-9a-f]{64}", schema_digest) is None
+            or (manifest is not None and (not isinstance(manifest, str) or fullmatch(r"[0-9a-f]{64}", manifest) is None))
+            or (state == "PUBLISHED" and manifest is None)):
+        raise ProtocolError("Invalid Dataset manifest or schema digest")
+    if not isinstance(response.get("columns"), list):
+        raise ProtocolError("Dataset columns must be ordered names")
+    try:
+        columns = _projection(response["columns"])
+        retention = integer(response.get("retentionUntilEpochMs"), "Dataset retention")
+        _epoch_ms(retention, "Dataset retention")
+    except (TypeError, ValueError) as exc:
+        raise ProtocolError("Invalid Dataset columns or retention") from exc
+    order, epoch, counts = response.get("orderVersion"), response.get("epoch"), response.get("splitRowCounts")
+    generation, job = response.get("generation"), response.get("jobId")
+    rows = None
+    if strategy == "SNAPSHOT":
+        if any(value is not None for value in (order, epoch, counts, generation, job)):
+            raise ProtocolError("Logical snapshot cannot advertise materialized row order or objects")
+    else:
+        if order != _ORDER_VERSION or type(epoch) is not int or epoch != 0:
+            raise ProtocolError("Unsupported dataset manifest ordering contract")
+        if counts is not None:
+            if not isinstance(counts, dict) or set(counts) != {"all"}:
+                raise ProtocolError("Expected all Dataset row count")
+            rows = integer(counts["all"], "Dataset row count")
+            if rows < 0:
+                raise ProtocolError("Invalid Dataset row count")
+        if any(value is not None and (not isinstance(value, str) or not value.strip()) for value in (generation, job)):
+            raise ProtocolError("Invalid Dataset generation identity")
+        if state == "PUBLISHED" and (rows is None or generation is None or job is None):
+            raise ProtocolError("Published materialization lacks complete generation metadata")
+    return DatasetVersionStatus(catalog, schema, name, version, state, strategy, capability, manifest,
+                                schema_digest, columns, retention, rows, order, generation, job)
+
+
+def _published(client: Client, catalog: str, schema: str, name: str, version: int) -> DatasetVersionStatus:
+    status = get_dataset_version_status(client, catalog, schema, name, version)
+    if status.state != "PUBLISHED":
         raise ProtocolError("Dataset version is not published")
-    return response
+    return status
 
 
 def get_snapshot_dataset_manifest(client: Client, catalog: str, schema: str, name: str, version: int) -> SnapshotDatasetManifest:
     """Load one logical Dataset reference, not an ordered materialized range."""
-    response = _published(client, catalog, schema, name, version)
-    if (response.get("readStrategy"), response.get("readCapability")) != ("SNAPSHOT", "SNAPSHOT_SQL"):
+    status = _published(client, catalog, schema, name, version)
+    if status.read_strategy != "SNAPSHOT":
         raise ProtocolError("Dataset is not a logical snapshot")
-    if any(response.get(field) is not None for field in ("orderVersion", "epoch", "splitRowCounts", "generation", "jobId")):
-        raise ProtocolError("Logical snapshot cannot advertise materialized row order or objects")
-    if not isinstance(response.get("columns"), list):
-        raise ProtocolError("Dataset columns must be ordered names")
-    try:
-        manifest = SnapshotDatasetManifest(catalog, schema, name, version, response.get("manifestSha256"),
-                                           response.get("schemaSha256"), tuple(response["columns"]),
-                                           response.get("retentionUntilEpochMs"))
-    except (TypeError, ValueError) as exc:
-        raise ProtocolError("Invalid immutable snapshot dataset manifest") from exc
+    manifest = SnapshotDatasetManifest(catalog, schema, name, version, status.manifest_sha256,
+                                       status.schema_sha256, status.columns, status.retention_until_epoch_ms)
     _check_expiry(manifest.retention_until)
     return manifest
 
 
 def get_materialized_dataset_manifest(client: Client, catalog: str, schema: str, name: str, version: int) -> MaterializedDatasetManifest:
     """Load an explicitly versioned ordered materialization, never a mutable latest alias."""
-    response = _published(client, catalog, schema, name, version)
-    if (response.get("readStrategy"), response.get("readCapability")) != ("MATERIALIZED", "MATERIALIZED_RANGE"):
+    status = _published(client, catalog, schema, name, version)
+    if status.read_strategy != "MATERIALIZED":
         raise ProtocolError("Dataset is not an ordered materialization")
-    if response.get("orderVersion") != _ORDER_VERSION or type(response.get("epoch")) is not int or response["epoch"] != 0:
-        raise ProtocolError("Unsupported dataset manifest ordering contract")
-    counts = object_value(response.get("splitRowCounts"), "dataset row counts")
-    columns = response.get("columns")
-    if set(counts) != {"all"} or not isinstance(columns, list):
-        raise ProtocolError("Phase one requires the published all split and ordered columns")
-    try:
-        manifest = MaterializedDatasetManifest(
-            catalog, schema, name, version, response.get("manifestSha256"), response.get("schemaSha256"),
-            _ORDER_VERSION, tuple(columns), counts["all"], response.get("retentionUntilEpochMs"),
-        )
-    except (TypeError, ValueError) as exc:
-        raise ProtocolError("Invalid immutable dataset manifest") from exc
+    manifest = MaterializedDatasetManifest(catalog, schema, name, version, status.manifest_sha256,
+        status.schema_sha256, status.order_version, status.columns, status.row_count, status.retention_until_epoch_ms)
     _check_expiry(manifest.retention_until)
     return manifest
 

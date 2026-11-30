@@ -10,7 +10,7 @@ from pathlib import Path
 import unittest
 from urllib.parse import urlsplit
 
-from pangrova import Client, PangrovaError, ProtocolError, RequestError
+from pangrova import Client, ConnectionError, PangrovaError, ProtocolError, RequestError
 
 
 class CoordinatorFixture:
@@ -39,11 +39,17 @@ class CoordinatorFixture:
         if self.override is not None:
             return self.override(method, path, body)
         route = urlsplit(path).path
+        if route == "/v1/health":
+            return 200, {"ready": True, "nodeType": "COORDINATOR"}
+        if route == "/v1/health/live":
+            return 200, {"live": True}
         if route == "/v1/server/info":
             return 200, {"api_version": 2, "min_api_version": 2}
         if route == "/v1/query/submit":
             return 200, self.receipt(body)
         if route.endswith("/state"):
+            if "history=true" in path:
+                return 200, {"query_id": self.query_id, "state": "FINISHED"}
             if self.recovery:
                 return 503, {"error_code": "QUERY_OWNER_UNAVAILABLE", "message": "owner retired"}
             return 200, self.status()
@@ -54,7 +60,9 @@ class CoordinatorFixture:
             status, cancelled, outcome = self.cancel_outcome
             return status, {"query_id": self.query_id, "cancelled": cancelled, "outcome": outcome}
         if route.endswith("/json"):
-            return 200, {"attempts": [{"taskId": "attempt-1"}]}
+            return 200, {"queryId": self.query_id, "attempts": [{"taskId": "attempt-1"}]}
+        if route.startswith("/v1/query/profile/"):
+            return 200, b'<svg xmlns="http://www.w3.org/2000/svg"/>'
         return 404, {"message": "unknown route"}
 
 
@@ -75,9 +83,10 @@ def coordinator(fixture, tls: tuple[str, str] | None = None):
             body = json.loads(raw) if raw else None
             fixture.requests.append((self.command, self.path, dict(self.headers), body))
             status, payload = fixture.response(self.command, self.path, body)
-            contents = b"" if payload is None else json.dumps(payload).encode("utf-8")
+            contents = (payload if isinstance(payload, bytes)
+                        else b"" if payload is None else json.dumps(payload).encode("utf-8"))
             self.send_response(status)
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", "image/svg+xml" if isinstance(payload, bytes) else "application/json")
             self.send_header("Content-Length", str(len(contents)))
             self.end_headers()
             self.wfile.write(contents)
@@ -98,6 +107,143 @@ def coordinator(fixture, tls: tuple[str, str] | None = None):
 
 
 class ClientTest(unittest.TestCase):
+    def test_explicit_signed_receipt_read_failover_and_no_submission_replay(self):
+        fixture = CoordinatorFixture()
+        with coordinator(fixture) as alternate, Client("http://127.0.0.1:1", token="token",
+                allow_insecure=True, failover_urls=[alternate], timeout=1) as client:
+            query = client.resume_query(fixture.receipt(None))
+            self.assertEqual(query.status().state, "RUNNING")
+            self.assertEqual(fixture.requests[-1][2]["Authorization"], "Bearer token")
+            self.assertEqual(fixture.requests[-1][2]["X-Pangrova-Query-Route"], "test-route")
+            self.assertEqual(query.cancel(), "CANCEL_ACCEPTED")
+            self.assertEqual(fixture.requests[-1][1], "/v1/query/query-123/cancel")
+            observed = len(fixture.requests)
+            with self.assertRaises(ConnectionError):
+                client.submit("SELECT 1")
+            self.assertEqual(len(fixture.requests), observed)
+
+    def test_unsigned_query_or_invalid_alternate_never_failovers(self):
+        fixture = CoordinatorFixture()
+        with coordinator(fixture) as alternate, Client("http://127.0.0.1:1", allow_insecure=True,
+                                                        failover_urls=[alternate], timeout=1) as client:
+            receipt = fixture.receipt(None)
+            receipt.pop("owner_endpoint")
+            with self.assertRaises(ConnectionError):
+                client.resume_query(receipt).status()
+            self.assertEqual(fixture.requests, [])
+        with self.assertRaises(ValueError):
+            Client("https://localhost:1", allow_insecure=True, failover_urls=["http://localhost:2"])
+        with self.assertRaises(ValueError):
+            Client("https://localhost:1", failover_urls=["https://localhost:1"])
+
+    def test_tls_verification_failure_never_failovers(self):
+        fixture = CoordinatorFixture()
+        root = Path(__file__).resolve().parents[3]
+        tls = root / "pangrova-testing/pangrova-testing-integration-tests/src/test/resources/shuffle-fixture/tls"
+        cert, key = str(tls / "localhost-cert.pem"), str(tls / "localhost-key.pem")
+        with coordinator(fixture, (cert, key)) as primary, coordinator(fixture, (cert, key)) as alternate:
+            # Trust the same fixture CA, but the certificate is for localhost
+            # and the primary is deliberately addressed by its IP. The
+            # alternate would complete if the client incorrectly failed over.
+            with Client(primary.replace("localhost", "127.0.0.1"), failover_urls=[alternate],
+                        ca_file=cert, timeout=1) as client:
+                with self.assertRaises(ConnectionError):
+                    client.resume_query(fixture.receipt(None)).status()
+        self.assertEqual(fixture.requests, [])
+
+    def test_alternate_owner_unavailable_observes_only_exact_recovered_receipt(self):
+        fixture = CoordinatorFixture()
+        fixture.recovery = True
+        with coordinator(fixture) as alternate, Client("http://127.0.0.1:1", allow_insecure=True,
+                                                        failover_urls=[alternate], timeout=1) as client:
+            query = client.resume_query(fixture.receipt(None))
+            status = query.wait("DRAINED", timeout=3)
+            self.assertTrue(status.drained)
+            self.assertEqual(status.disposition, "UNAVAILABLE")
+        self.assertEqual([path.split("?")[0] for _, path, _, _ in fixture.requests],
+                         ["/v1/query/query-123/state", "/v1/query/query-123/receipt-recovery"])
+        self.assertTrue(all(headers["X-Pangrova-Query-Route"] == "test-route"
+                            for _, _, headers, _ in fixture.requests))
+
+    def test_health_direct_query_control_and_owner_profile(self):
+        fixture = CoordinatorFixture()
+        with coordinator(fixture) as url, Client(url, token="token", allow_insecure=True) as client:
+            self.assertTrue(client.ping())
+            self.assertTrue(client.liveness())
+            self.assertEqual(client.query_status(fixture.query_id).state, "RUNNING")
+            history = client.query_history(fixture.query_id)
+            self.assertEqual(history.state, "FINISHED")
+            self.assertFalse(hasattr(history, "drained"))
+            self.assertEqual(client.cancel_query(fixture.query_id), "CANCEL_ACCEPTED")
+            self.assertEqual(client.query_profile(fixture.query_id)["queryId"], fixture.query_id)
+            self.assertTrue(client.query_profile_svg(fixture.query_id).startswith(b"<svg"))
+            with client.submit("SELECT 1") as query:
+                self.assertTrue(query.profile_svg().startswith(b"<svg"))
+            self.assertEqual(fixture.requests[-1][2]["X-Pangrova-Query-Route"], "test-route")
+        self.assertEqual(sum(path.endswith("/cancel") for _, path, _, _ in fixture.requests), 2)
+
+    def test_session_defaults_and_server_confirmed_branch_routing(self):
+        fixture = CoordinatorFixture()
+        fixture.state = "FINISHED"
+        fixture.drained = True
+        selected = {"table": "lake.raw.table", "branch": "research"}
+        def response(method, path, body):
+            if path == "/v1/query/submit":
+                return 200, fixture.receipt(body)
+            return 200, fixture.status() | {"branch_selection": selected}
+        fixture.override = response
+        with coordinator(fixture) as url, Client(url, allow_insecure=True, catalog="lake", schema="raw",
+                                                session_properties={"timezone": "UTC"}) as client:
+            query = client.submit("USE BRANCH research ON table")
+            self.assertNotIn("branch.routing.lake.raw.table", client.session_properties)
+            query.wait()
+            self.assertEqual(client.session_properties["branch.routing.lake.raw.table"], "research")
+            client.submit("SELECT * FROM table", session_properties={"schema": "other"})
+            self.assertEqual(fixture.requests[-1][3]["session_properties"],
+                             {"catalog": "lake", "schema": "other", "timezone": "UTC",
+                              "branch.routing.lake.raw.table": "research"})
+            selected["branch"] = None
+            client.submit("USE BRANCH MAIN ON table").wait()
+            self.assertNotIn("branch.routing.lake.raw.table", client.session_properties)
+            # Reobservation of the already applied first receipt must not
+            # overwrite the observed current branch.
+            selected["branch"] = "research"
+            query.wait()
+            self.assertNotIn("branch.routing.lake.raw.table", client.session_properties)
+            with Client(url, allow_insecure=True) as independent:
+                self.assertEqual(independent.session_properties, {})
+
+    def test_update_count_resultless_and_no_fabricated_transaction(self):
+        fixture = CoordinatorFixture()
+        fixture.state = "FINISHED"
+        fixture.drained = True
+        fixture.override = lambda method, path, body: (
+            (200, fixture.receipt(body)) if path == "/v1/query/submit"
+            else (200, fixture.status() | {"stats": {"rows_returned": 7}}))
+        with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
+            self.assertEqual(client.execute_update("DELETE FROM table WHERE id = ?", [1]), 7)
+            fixture.override = None
+            self.assertIsNone(client.execute_update("CREATE TABLE example"))
+        self.assertEqual(sum(path.endswith("/cancel") for _, path, _, _ in fixture.requests), 0)
+
+    def test_managed_query_context_does_not_hide_unconfirmed_cancel(self):
+        fixture = CoordinatorFixture()
+        fixture.cancel_outcome = (404, False, "NOT_FOUND")
+        # No signed owner receipt available for recovery in this fixture.
+        original = fixture.receipt
+        fixture.receipt = lambda body: {k: v for k, v in original(body).items() if k != "owner_endpoint"}
+        with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
+            with self.assertRaisesRegex(PangrovaError, "cancellation was not confirmed"):
+                with client.submit("SELECT 1"):
+                    pass
+
+    def test_flight_wire_cap_matches_canonical_ceiling(self):
+        from pangrova._flight import MAXIMUM_FLIGHT_MESSAGE_BYTES, DEFAULT_FLIGHT_MESSAGE_BYTES
+        with Client("https://localhost:1") as client:
+            self.assertEqual(client._max_flight_message_bytes, DEFAULT_FLIGHT_MESSAGE_BYTES)
+        with self.assertRaisesRegex(ValueError, "canonical Flight"):
+            Client("https://localhost:1", max_flight_message_bytes=MAXIMUM_FLIGHT_MESSAGE_BYTES + 1)
+
     def test_authenticated_submission_status_profile_and_cancel(self):
         fixture = CoordinatorFixture()
         with coordinator(fixture) as url, Client(url, token="token", allow_insecure=True) as client:

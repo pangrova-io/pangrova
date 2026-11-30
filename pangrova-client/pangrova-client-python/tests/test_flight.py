@@ -162,6 +162,52 @@ class FlightTest(unittest.TestCase):
                         next(stream)
                 self.assertEqual(client._streams, set())
 
+    def test_managed_query_context_closes_stream_and_requests_cancel(self):
+        fixture = CoordinatorFixture()
+        with result_server() as server:
+            def response(method, path, body):
+                if path == "/v1/query/submit":
+                    return 200, fixture.receipt(body)
+                if path.endswith("/cancel"):
+                    return 202, {"query_id": fixture.query_id, "outcome": "CANCEL_ACCEPTED", "cancelled": True}
+                return 200, streaming_status(fixture, server)
+            fixture.override = response
+            with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
+                with client.submit("SELECT id") as query:
+                    batches = query.batches()
+                    self.assertEqual(next(batches).num_rows, 2)
+                self.assertEqual(client._streams, set())
+                self.assertIsNone(batches.terminal_status)
+                self.assertEqual(fixture.requests[-1][1], "/v1/query/query-123/cancel")
+
+    def test_sql_file_example_writes_actual_arrow_and_success_receipt(self):
+        import importlib.util
+        import hashlib
+        import json
+        import tempfile
+        fixture = CoordinatorFixture()
+        root = Path(__file__).resolve().parents[3]
+        spec = importlib.util.spec_from_file_location("execute_sql_example", root / "examples/python/execute_sql.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with result_server() as server, tempfile.TemporaryDirectory() as temp:
+            fixture.override = lambda method, path, body: (
+                (200, fixture.receipt(body)) if path == "/v1/query/submit"
+                else (200, streaming_status(fixture, server)))
+            source, output, receipt = (Path(temp) / name for name in ("query.sql", "result.arrow", "receipt.json"))
+            source.write_text("SELECT id FROM table", encoding="utf-8")
+            with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
+                actual = module.execute(client, source, output, receipt)
+                with output.open("rb") as payload, pa.ipc.open_stream(payload) as batches:
+                    self.assertEqual([x for batch in batches for x in batch.column("id").to_pylist()], [1, 2, 3])
+                self.assertEqual(json.loads(receipt.read_text()), actual)
+                self.assertEqual(actual["sqlSha256"], hashlib.sha256(source.read_bytes()).hexdigest())
+                self.assertTrue(actual["resultConsumed"])
+                previous = len(fixture.requests)
+                with self.assertRaises(FileExistsError):
+                    module.execute(client, source, output, receipt)
+                self.assertEqual(len(fixture.requests), previous)
+
     def test_independent_range_transport_releases_client_resources(self):
         with result_server() as server:
             endpoint = ResultEndpoint("127.0.0.1", server.port, "range-ticket", "grpc")
@@ -181,6 +227,63 @@ class FlightTest(unittest.TestCase):
                 with client.open_result(endpoint) as stream:
                     self.assertEqual(sum(batch.num_rows for batch in stream), 3)
             self.assertEqual(server.tickets, [b"tls-ticket"])
+
+    def test_public_metadata_helpers_and_patterns_use_sql_and_arrow(self):
+        fixture = CoordinatorFixture()
+        with result_server() as server:
+            expected = {
+                'SHOW SCHEMAS IN "lake"': {"schema_name": ["raw", "research", "other"]},
+                'SHOW TABLES IN "lake"."raw"': {"table_name": ["sample_1", "sampleX1", "other"]},
+                'DESCRIBE TABLE "lake"."raw"."sample_1"': {"column_name": ["id", "feature", "label"],
+                                                         "data_type": ["BIGINT", "DOUBLE", "VARCHAR"]},
+                'SHOW STAGES IN "lake"."raw"': {"name": ["landing"]},
+                'SHOW VOLUMES FROM "lake"."raw"': {"name": ["managed"]},
+                'SHOW VIEWS FROM "lake"."raw"': {"name": ["view"]},
+                'DESCRIBE CATALOG "lake"': {"name": ["lake"]},
+                'DESCRIBE STAGE "lake"."raw"."landing"': {"name": ["landing"]},
+                'DESCRIBE VOLUME "lake"."raw"."managed"': {"name": ["managed"]},
+                'SHOW SNAPSHOTS FROM "lake"."raw"."sample_1"': {"snapshot_id": [7]},
+                'SHOW FILES FROM "lake"."raw"."sample_1"': {"path": ["file"]},
+                'SHOW MANIFESTS FROM "lake"."raw"."sample_1"': {"path": ["manifest"]},
+                'SHOW INDEXES FROM "lake"."raw"."sample_1"': {"name": ["index"]},
+                'SHOW PARTITIONS FROM "lake"."raw"."sample_1"': {"partition": ["part"]},
+                'SHOW TABLE CONTROLS FROM "lake"."raw"': {"table_name": ["sample_1"]},
+                'SHOW STREAMS': {"name": ["stream"]},
+                'DESCRIBE STREAM "stream"': {"name": ["stream"]},
+                'SHOW BRANCHES ON "lake"."raw"."sample_1"': {"name": ["main"]},
+                'SHOW TAGS ON "lake"."raw"."sample_1"': {"name": ["stable"]},
+            }
+            def response(method, path, body):
+                if path == "/v1/query/submit":
+                    batch = pa.record_batch(expected[body["query"]])
+                    server.schema, server.batches = batch.schema, [batch]
+                    server.eof.clear()
+                    return 200, fixture.receipt(body)
+                return 200, streaming_status(fixture, server)
+            fixture.override = response
+            ns = ("lake", "raw")
+            table = (*ns, "sample_1")
+            with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
+                self.assertEqual(client.list_schemas("lake", pattern="r%"), ["raw", "research"])
+                self.assertEqual(client.list_tables(ns, table_pattern=r"sample\_1"), [(ns, "sample_1")])
+                self.assertEqual(client.list_columns(ns, "sample_1", pattern="f%"), [{"column_name": "feature", "data_type": "DOUBLE"}])
+                self.assertEqual(client.list_stages(ns), [{"name": "landing"}])
+                self.assertEqual(client.list_volumes(ns), [{"name": "managed"}])
+                self.assertEqual(client.list_views(ns), [{"name": "view"}])
+                self.assertEqual(client.describe_catalog("lake"), [{"name": "lake"}])
+                self.assertEqual(client.describe_stage((*ns, "landing")), [{"name": "landing"}])
+                self.assertEqual(client.describe_volume((*ns, "managed")), [{"name": "managed"}])
+                self.assertEqual(client.list_snapshots(table), [{"snapshot_id": 7}])
+                self.assertEqual(client.list_data_files(table), [{"path": "file"}])
+                self.assertEqual(client.list_manifests(table), [{"path": "manifest"}])
+                self.assertEqual(client.list_indexes(table), [{"name": "index"}])
+                self.assertEqual(client.list_partitions(table), [{"partition": "part"}])
+                self.assertEqual(client.list_table_controls(ns), [{"table_name": "sample_1"}])
+                self.assertEqual(client.list_streams(), [{"name": "stream"}])
+                self.assertEqual(client.describe_stream("stream"), [{"name": "stream"}])
+                self.assertEqual(client.list_branches(table), [{"name": "main"}])
+                self.assertEqual(client.list_tags(table), [{"name": "stable"}])
+        self.assertEqual(len(server.tickets), len(expected))
 
     def test_catalog_metadata_uses_sql_and_real_flight(self):
         fixture = CoordinatorFixture()

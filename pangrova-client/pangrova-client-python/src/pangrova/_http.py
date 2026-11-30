@@ -101,7 +101,24 @@ class RestTransport:
     def request(self, method: str, path: str, body: dict | None, timeout: float,
                 headers: dict[str, str] | None = None,
                 accepted: tuple[int, ...] = (200,)) -> tuple[int, dict]:
-        request_headers = {"Accept": "application/json", "X-Pangrova-Api-Version": "2"}
+        status, raw, _ = self._request(method, path, body, timeout, headers, accepted, "application/json")
+        if status == 204:
+            if raw:
+                raise ProtocolError("No-content response contains a body")
+            return status, {}
+        return status, self._decode(raw)
+
+    def get_bytes(self, path: str, timeout: float, headers: dict[str, str] | None,
+                  content_type: str) -> bytes:
+        _, raw, actual = self._request("GET", path, None, timeout, headers, (200,), content_type)
+        if actual != content_type:
+            raise ProtocolError("Coordinator response content type differs from requested representation")
+        return raw
+
+    def _request(self, method: str, path: str, body: dict | None, timeout: float,
+                 headers: dict[str, str] | None, accepted: tuple[int, ...],
+                 accept: str) -> tuple[int, bytes, str | None]:
+        request_headers = {"Accept": accept, "X-Pangrova-Api-Version": "2"}
         if self._auth is not None:
             request_headers["Authorization"] = self._auth
         if headers:
@@ -117,10 +134,12 @@ class RestTransport:
                 with self._opener.open(request, timeout=timeout) as response:
                     status = response.status
                     raw = self._read(response)
+                    actual = response.headers.get_content_type()
             except HTTPError as exc:
                 with exc:
                     status = exc.code
                     raw = self._read(exc)
+                    actual = exc.headers.get_content_type()
         except (URLError, OSError, TimeoutError, HTTPException) as exc:
             raise ConnectionError(f"Coordinator {method} request could not complete") from exc
         if status not in accepted:
@@ -141,11 +160,7 @@ class RestTransport:
             except ProtocolError:
                 pass
             raise RequestError(status, code, message)
-        if status == 204:
-            if raw:
-                raise ProtocolError("No-content response contains a body")
-            return status, {}
-        return status, self._decode(raw)
+        return status, raw, actual
 
     def _read(self, response) -> bytes:
         return _read_bounded(response, self._max_bytes, "Coordinator")

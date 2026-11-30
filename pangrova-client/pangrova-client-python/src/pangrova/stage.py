@@ -12,7 +12,7 @@ from .errors import ProtocolError
 from .files import FileLocation
 from .models import integer
 
-_STATES = frozenset({"DISCOVERING", "PREPARING", "WRITING", "CANCEL_REQUESTED", "PUBLISHED", "ABORTED"})
+_STATES = frozenset({"DISCOVERING", "PREPARING", "WRITING", "CANCEL_REQUESTED", "PUBLISHED", "ABORTED", "FAILED"})
 
 
 def _uuid(value: str) -> str:
@@ -54,10 +54,11 @@ class StageImportStatus:
     requested_sources: int
     discovered_sources: int
     manifest_sha256: str | None
+    failure_code: str | None = None
 
     @property
     def terminal(self) -> bool:
-        return self.state in {"PUBLISHED", "ABORTED"}
+        return self.state in {"PUBLISHED", "ABORTED", "FAILED"}
 
     @classmethod
     def from_wire(cls, body: dict, import_id: str) -> StageImportStatus:
@@ -74,7 +75,15 @@ class StageImportStatus:
             raise ProtocolError("Invalid Stage import manifest digest")
         if state == "PUBLISHED" and (discovered != requested or digest is None):
             raise ProtocolError("Published Stage import lacks complete source evidence")
-        return cls(import_id, state, requested, discovered, digest)
+        failure = body.get("failureCode")
+        if failure is not None and (type(failure) is not str or not failure.strip() or len(failure) > 128
+                                    or not failure.isprintable()):
+            raise ProtocolError("Invalid Stage import failure code")
+        if state == "FAILED" and failure is None:
+            raise ProtocolError("Failed Stage import requires its failure code")
+        if state not in {"FAILED", "ABORTED"} and failure is not None:
+            raise ProtocolError("Unexpected Stage import failure code")
+        return cls(import_id, state, requested, discovered, digest, failure)
 
 
 class StageClient:

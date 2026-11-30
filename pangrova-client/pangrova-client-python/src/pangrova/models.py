@@ -93,6 +93,45 @@ class QueryOwner:
 
 
 @dataclass(frozen=True)
+class BranchSelection:
+    """Server-confirmed connection-scoped table branch selection."""
+
+    table: str
+    branch: str | None
+
+    @classmethod
+    def from_wire(cls, payload: Any) -> BranchSelection:
+        obj = object_value(payload, "branch selection")
+        table = text(obj.get("table"), "branch table")
+        branch = obj.get("branch")
+        if branch is not None:
+            branch = text(branch, "selected branch")
+        return cls(table, branch)
+
+    @property
+    def property_key(self) -> str:
+        return "branch.routing." + self.table
+
+
+@dataclass(frozen=True)
+class QueryHistoryStatus:
+    """Diagnostic state only: no result endpoint or physical-drain assertion."""
+
+    query_id: str
+    state: str
+
+    @classmethod
+    def from_wire(cls, payload: Any) -> QueryHistoryStatus:
+        obj = object_value(payload, "query history")
+        query_id = text(obj.get("query_id"), "query ID")
+        state = text(obj.get("state"), "query state")
+        if state not in STATES or any(obj.get(key) is not None for key in
+                ("result_disposition", "result_endpoint", "version", "drained", "stats", "error", "branch_selection")):
+            raise ProtocolError("Invalid historical query status")
+        return cls(query_id, state)
+
+
+@dataclass(frozen=True)
 class QueryStatus:
     query_id: str
     state: str
@@ -102,6 +141,7 @@ class QueryStatus:
     drained: bool | None = None
     error: dict | None = None
     stats: dict | None = None
+    branch_selection: BranchSelection | None = None
 
     @property
     def terminal(self) -> bool:
@@ -126,6 +166,9 @@ class QueryStatus:
             error = object_value(error, "query error")
         if stats is not None:
             stats = object_value(stats, "query stats")
+        branch = None if obj.get("branch_selection") is None else BranchSelection.from_wire(obj["branch_selection"])
+        if branch is not None and (state != "FINISHED" or disposition != "NONE" or receipt):
+            raise ProtocolError("Branch selection requires successful resultless completion")
         version, drained = obj.get("version"), obj.get("drained")
         if drained is True and state not in TERMINAL:
             raise ProtocolError("Nonterminal query claimed physical drain")
@@ -142,4 +185,4 @@ class QueryStatus:
         elif not receipt:
             if integer(version, "query version") < 0 or type(drained) is not bool:
                 raise ProtocolError("Live status requires a valid version and drain flag")
-        return cls(query_id, state, disposition, endpoint, version, drained, error, stats)
+        return cls(query_id, state, disposition, endpoint, version, drained, error, stats, branch)

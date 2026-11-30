@@ -35,6 +35,17 @@ class StageClientTest(unittest.TestCase):
         self.assertEqual(calls[0], calls[-1])
         self.assertEqual(calls[1][1], "/v1/stage-imports/" + request.import_id)
 
+    def test_failed_child_is_terminal_with_bounded_failure_code(self):
+        request = StageImportRequest(str(uuid4()), str(uuid4()), str(uuid4()), ("a.png",))
+        fixture = CoordinatorFixture()
+        fixture.override = lambda *_: (200, {"importId": request.import_id, "state": "FAILED",
+                                             "requestedSources": 1, "discoveredSources": 1,
+                                             "manifestSha256": None, "failureCode": "STAGE_CHILD_WRITE_FAILED"})
+        with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
+            result = StageClient(client).wait(request.import_id)
+            self.assertTrue(result.terminal)
+            self.assertEqual(result.failure_code, "STAGE_CHILD_WRITE_FAILED")
+
     def test_incomplete_publication_not_success(self):
         request = StageImportRequest(str(uuid4()), str(uuid4()), str(uuid4()), ("a.png",))
         fixture = CoordinatorFixture()

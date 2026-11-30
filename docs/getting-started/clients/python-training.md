@@ -22,6 +22,17 @@ authorities and connector configuration. They have distinct read strategies:
 
 The SDK does not install or import PyTorch.
 
+## Inspect lifecycle state
+
+`get_dataset_version_status(client, catalog, schema, name, version)` reads
+the exact public version metadata even during DEFINED/PUBLISHING, FAILED
+or retirement states. It exposes the strategy, capability, schema and
+retention identity, optional manifest/generation/count, and current state.
+Absence of a manifest/count never means an empty published dataset.
+The published manifest helpers additionally require PUBLISHED and unexpired
+retention before attempting a read. Lifecycle mutations use the normal
+authorized SQL commands.
+
 ## Logical retained snapshot
 
 ```python

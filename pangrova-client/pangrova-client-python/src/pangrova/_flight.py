@@ -12,6 +12,13 @@ if TYPE_CHECKING:
     from pyarrow import RecordBatch, Schema
 
 
+# Native's canonical IPC ceiling plus a bounded FlightData envelope, aligned
+# with the Java client's ResultFlightLimits. Conservative Python default
+# remains 64 MiB payload plus framing; clients may tighten it.
+MAXIMUM_FLIGHT_MESSAGE_BYTES = 256 * 1024 * 1024 + 64 * 1024
+DEFAULT_FLIGHT_MESSAGE_BYTES = 64 * 1024 * 1024 + 64 * 1024
+
+
 class FlightBatchStream:
     """A context-managed Flight reader; no automatic materialization or ticket retry."""
 
@@ -19,8 +26,10 @@ class FlightBatchStream:
                  allow_insecure: bool, root_certificates: bytes | None,
                  certificate_chain: bytes | None, private_key: bytes | None,
                  on_close: Callable[[FlightBatchStream], None],
-                 max_message_bytes: int = 64 * 1024 * 1024,
+                 max_message_bytes: int = DEFAULT_FLIGHT_MESSAGE_BYTES,
                  max_batch_bytes: int = 64 * 1024 * 1024, max_batch_rows: int = 65_536):
+        if type(max_message_bytes) is not int or not 0 < max_message_bytes <= MAXIMUM_FLIGHT_MESSAGE_BYTES:
+            raise ValueError("Flight message limit exceeds the canonical envelope")
         if endpoint.protocol == "grpc" and not allow_insecure:
             raise ValueError("Plain Flight transport requires allow_insecure=True")
         if endpoint.protocol == "grpc" and any(x is not None for x in (

@@ -226,22 +226,14 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def put_versioned(client, stage, path, item, upload_hosts):
-    # Actual public Stage authority signs an exact object operation; no backend
-    # credential is read or stored by the acceptance client.
-    endpoint = "/v1/stages/" + stage.replace(".", "/") + "/files/presign"
-    _, grant = client._request_json("POST", endpoint, body={"path": path, "read": False, "ttlSeconds": 120})
-    require(grant.get("path") == path and grant.get("mode") == "presigned-write",
-            "Stage PUT capability differs from requested source path")
-    url = grant.get("url")
-    require(isinstance(url, str), "Missing signed Stage PUT URL")
+def put_versioned(files, location, item, upload_hosts):
+    # Public SDK signs one exact operation. The fixture sends its tiny known
+    # bytes only to the explicit approved HTTPS provider, without user auth.
+    grant = files.presign(location, read=False, ttl_seconds=120)
+    url = grant.url
     parsed = urlsplit(url)
-    require(parsed.scheme == "https" and parsed.hostname in upload_hosts and parsed.username is None
-            and parsed.password is None and not parsed.fragment,
-            "Stage PUT target is not an approved HTTPS test object-store host")
-    require(type(grant.get("expiresAtEpochMillis")) is int
-            and grant["expiresAtEpochMillis"] > int(datetime.now(timezone.utc).timestamp() * 1000),
-            "Stage PUT capability expired")
+    require(parsed.hostname in upload_hosts, "Stage PUT target is not an approved HTTPS test object-store host")
+    require(grant.expires_at > datetime.now(timezone.utc), "Stage PUT capability expired")
     context = ssl.create_default_context(cafile=os.environ.get("PANGROVA_STAGE_CA"))
     opener = build_opener(ProxyHandler({}), HTTPSHandler(context=context), NoRedirect())
     try:
@@ -262,7 +254,9 @@ def stage_import(client, request):
     status = jobs.submit_import(request)
     if not status.terminal:
         status = jobs.wait(request.import_id, timeout=PHASE_TIMEOUT)
-    require(status.state == "PUBLISHED", "Stage import did not converge to publication")
+    require(status.state == "PUBLISHED",
+            "Stage import did not converge to publication" +
+            (" (code=" + status.failure_code + ")" if status.failure_code else ""))
     return status.manifest_sha256
 
 
@@ -292,13 +286,8 @@ def verify_rows(rows, expected):
     return observed
 
 
-def verify_source(client, args, path, item, provider_version, metrics):
-    from pangrova.files import FileClient, FileLocation
-    files = FileClient(client, worker_origins=args.worker_origin,
-                       ca_file=os.environ.get("PANGROVA_FILE_CA"),
-                       allow_insecure=os.environ.get("PANGROVA_ALLOW_INSECURE") == "1")
-    catalog, schema, name = args.stage.split(".")
-    observed = files.stat(FileLocation("stages", catalog, schema, name, path))
+def verify_source(files, location, item, provider_version, metrics):
+    observed = files.stat(location)
     require(observed.version == provider_version and observed.size == len(item.data),
             "Stage provider version or size differs from the upload receipt")
     digest = hashlib.sha256()
@@ -321,6 +310,15 @@ def verify_source(client, args, path, item, provider_version, metrics):
 
 def stage_replay(client, args, workers, items, metrics):
     from pangrova.stage import StageImportRequest
+    from pangrova.files import FileClient, FileLocation
+    files = FileClient(client, worker_origins=args.worker_origin,
+                       ca_file=os.environ.get("PANGROVA_FILE_CA"),
+                       allow_insecure=os.environ.get("PANGROVA_ALLOW_INSECURE") == "1")
+    stage = tuple(args.stage.split("."))
+
+    def location(path):
+        return FileLocation("stages", *stage, path)
+
     prefix = "pilot-" + args.run_id
     expected = {prefix + "/" + item.name: item for item in items}
     catalog, schema, destination_name = args.destination.split(".")
@@ -332,8 +330,8 @@ def stage_replay(client, args, workers, items, metrics):
     versions = {}
     for path, item in expected.items():
         with metrics.phase("stage_put"):
-            version = put_versioned(client, args.stage, path, item, args.upload_host)
-        versions[path] = verify_source(client, args, path, item, version, metrics)
+            version = put_versioned(files, location(path), item, args.upload_host)
+        versions[path] = verify_source(files, location(path), item, version, metrics)
     request = StageImportRequest(args.run_id, args.stage_id, args.destination_id, tuple(expected))
     with metrics.phase("stage_import_publish"):
         manifest = stage_import(client, request)
@@ -342,9 +340,9 @@ def stage_replay(client, args, workers, items, metrics):
     identities = verify_rows(original, items)
     replacement_path = prefix + "/images/red-square.png"
     replacement = Item("images/red-square.png", "image/png", png("green"))
-    replacement_version = put_versioned(client, args.stage, replacement_path, replacement, args.upload_host)
+    replacement_version = put_versioned(files, location(replacement_path), replacement, args.upload_host)
     require(replacement_version != versions[replacement_path].version, "Source overwrite reused an immutable version")
-    verify_source(client, args, replacement_path, replacement, replacement_version, metrics)
+    verify_source(files, location(replacement_path), replacement, replacement_version, metrics)
     # Original exact request is an idempotency replay, even after replacement.
     with metrics.phase("stage_import_replay"):
         require(stage_import(client, request) == manifest, "Exact Stage replay changed its manifest")

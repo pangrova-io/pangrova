@@ -57,6 +57,45 @@ does not itself read media bytes. The
 bounded multipart writer described next uses the same governed FILE plane;
 the small live fixture below does not qualify arbitrary large uploads.
 
+## Governed object metadata and operations
+
+`FileClient` also exposes bounded directory pages and object metadata,
+single-request binary uploads (including empty objects, maximum 5 GiB),
+explicit conditional version deletion, short-lived provider URLs and stable
+role-authorized Stage links:
+
+```python
+import os
+from pangrova import Client
+from pangrova.files import FileClient, FileSpace
+
+with Client(os.environ["PANGROVA_URL"], token=os.environ["PANGROVA_TOKEN"]) as client:
+    files = FileClient(client, worker_origins=["https://worker.example.test:8081"],
+                       ca_file=os.environ.get("PANGROVA_FILE_CA"))
+    space = FileSpace("stages", "lake", "media", "landing")
+    page = files.list_page(space, prefix="images", page_size=100)
+    for entry in page.files:
+        print(entry.location.path, entry.size, entry.provider_version)
+    # Use page.next_page_token for the next explicit authorized page.
+```
+
+A listing is not a snapshot; its provider identity may be absent or only an
+ETag rather than an actual current-object version. Even a nonempty listing
+identity is not HEAD proof, and `entry.require_version()` rejects it. Use `metadata`
+for actual object observations and `stat` before a version-conditional
+operation. `delete(version)` is an explicit mutation with that expected
+current version; it does not delete arbitrary historical versions. Single
+`put_file(location, source, size=...)` streams generic binary octet data;
+multipart supports explicit media content types. A failed or uncertain write
+must be reconciled before another write.
+
+`presign(location, read=True)` returns a redacted-repr HTTPS bearer URL
+and provider expiry; anyone holding the URL can use it until expiry. The SDK
+does not follow it automatically or pass Coordinator credentials to the
+provider. `stage_url(location)` returns a stable link scoped to the configured
+Coordinator origin and current object path; access requires authorization
+again. Neither URL is an immutable historical-version receipt.
+
 ## Upload a large file without collecting it in memory
 
 The executable example `examples/python/stream_file.py` supports an explicit
@@ -144,7 +183,9 @@ with Client(os.environ["PANGROVA_URL"], token=os.environ["PANGROVA_TOKEN"]) as c
 The job stores immutable source discovery and exact publication evidence. This
 cohort does not synthesize source-lineage columns in the managed table or
 expose a publication snapshot ID in the public job status. Cancellation
-requests are intent acknowledgments rather than physical drain evidence.
+requests are intent acknowledgments rather than physical drain evidence. A
+known child failure is terminal `FAILED` with its bounded failure code; it is
+not a successful partial publication.
 
 ## Run the independent live storage gate
 

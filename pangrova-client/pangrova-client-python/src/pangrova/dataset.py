@@ -60,6 +60,27 @@ def _check_expiry(expires_at: datetime, clock: Callable[[], datetime] = _now) ->
 
 
 @dataclass(frozen=True, slots=True)
+class DatasetVersionStatus:
+    """Exact lifecycle metadata, not authority to open a read."""
+
+    catalog: str
+    schema: str
+    name: str
+    version: int
+    state: str
+    read_strategy: str
+    read_capability: str
+    manifest_sha256: str | None
+    schema_sha256: str
+    columns: tuple[str, ...]
+    retention_until_epoch_ms: int
+    row_count: int | None = None
+    order_version: str | None = None
+    generation: str | None = None
+    job_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class SnapshotDatasetManifest:
     """An immutable logical Dataset snapshot, without a row ordinal contract."""
 

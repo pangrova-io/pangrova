@@ -111,7 +111,8 @@ query success; explicitly cancel the query if required. A recovered
 retried.
 
 The SDK pulls one batch at a time and applies a gRPC inbound message bound
-(`max_flight_message_bytes`, default 64 MiB) and decoded Arrow acceptance bounds
+(`max_flight_message_bytes`, default 64 MiB plus 64 KiB framing, maximum
+256 MiB plus 64 KiB matching the Native/Java wire ceiling) and decoded Arrow acceptance bounds
 (`max_batch_bytes`, default 64 MiB retained buffers, and `max_batch_rows`,
 default 65,536 rows). These are not a strict process memory/RSS or allocator
 cap: decompression and Arrow/transport internals can allocate before decoded
@@ -127,6 +128,97 @@ guaranteed process-wide wall-clock deadline for a slow response. The REST respon
 Flight readers. A failed stream is closed; neither the query nor its ticket
 is transparently retried. The caller may submit an explicitly new query or
 use a saved receipt to observe its original outcome.
+
+## Session defaults, health and execution
+
+A Client can carry request-scoped defaults, like the CLI catalog/schema and
+JDBC connection settings. Individual submissions can override them:
+
+```python
+with Client(os.environ["PANGROVA_URL"], token=os.environ["PANGROVA_TOKEN"],
+            catalog="lake", schema="analytics",
+            session_properties={"timezone": "UTC", "locale": "en"}) as client:
+    assert client.ping()                  # readiness, not SQL
+    print(client.liveness())              # process liveness
+    affected = client.execute_update("DELETE FROM events WHERE id = ?", [42])
+    # None when the current server does not report actual affected rows.
+    print(affected)
+```
+
+Only server-supported session properties have an effect. `SET` is not an
+implemented persistent server session. The engine uses auto-commit semantics;
+the SDK does not simulate transactions, savepoints, rollback or batch
+transactionality.
+
+A successfully observed terminal `USE BRANCH` applies the exact
+`branch_selection` returned by the server to subsequent statements on that
+Client. MAIN clears its table route; separate Clients have independent
+defaults. Do not concurrently mutate branch selection in a single Client.
+Observe the selection before submitting a dependent query; merely submitting
+it does not change routing.
+
+```python
+with Client(os.environ["PANGROVA_URL"], token=os.environ["PANGROVA_TOKEN"]) as client:
+    with client.submit("USE BRANCH research ON lake.analytics.events") as selection:
+        assert selection.wait().state == "FINISHED"
+    # Following requests on this same open Client use the confirmed route.
+    with client.submit("SELECT id FROM lake.analytics.events").batches() as batches:
+        for batch in batches:
+            print(batch)
+```
+
+A managed `with client.submit(...) as query` closes its opened result and
+requests cancellation on abandonment of a nonterminal query. Cancellation
+remains intent, not physical drain; use `query.wait("DRAINED")` explicitly.
+Ordinary detached `submit()` and `resume_query()` remain available for
+durable receipt workflows; closing the Client alone closes open transport
+streams without automatically cancelling detached queries.
+
+Use `client.query_status(query_id)`, `client.cancel_query(query_id)`,
+`client.query_history(query_id)`, `client.query_profile(query_id)` and
+`client.query_profile_svg(query_id)` to access your own query from the
+configured ingress. Historical state has no result ticket or drain proof.
+Use the original signed receipt with `resume_query()` for owner-aware
+routing/recovery. SVG is bounded raw bytes from the live endpoint, not
+rendered HTML or retained historical telemetry.
+
+The default is one Coordinator origin. For an HA deployment, configure
+explicit approved alternate origins of the same HTTP(S) scheme:
+
+```python
+client = Client(
+    "https://coordinator-1.example.com:8080",
+    token=os.environ["PANGROVA_TOKEN"],
+    failover_urls=["https://coordinator-2.example.com:8080"],
+)
+```
+
+Only signed owner-bound status and receipt-recovery GETs can fail over after
+a known transport failure. Every alternate uses the same configured TLS
+verification and authentication, and a matching owner receipt is required.
+Certificate or protocol errors, unsigned query handles, and arbitrary
+receipt-supplied hosts do not trigger alternate access. Submission and
+mutation requests are never automatically replayed. After a validated
+alternate status, explicit query cancel/profile operations use that selected
+ingress once. Owner-unavailable receipt recovery polling is bounded to the
+remaining query deadline and at most 60 seconds per wait.
+
+## Execute a SQL file
+
+The runnable `examples/python/execute_sql.py` mirrors the CLI's single SQL
+file workflow with a bounded Arrow IPC stream sink rather than terminal UI:
+
+```bash
+python examples/python/execute_sql.py --catalog lake --schema analytics \
+  --file /approved/query.sql --output /approved/new-result.arrow \
+  --execution-receipt /approved/new-receipt.json
+```
+
+The output and non-sensitive success receipt use new paths. A resultless
+statement creates an empty output when requested. On failure, partial output
+is not presented as a successful execution; the receipt is written only after
+actual stream EOF, FINISHED status and successful output close. This is not a
+signed recovery receipt and contains no result ticket.
 
 ## Catalog discovery
 
@@ -144,8 +236,36 @@ with Client(os.environ["PANGROVA_URL"], token=os.environ["PANGROVA_TOKEN"]) as c
 ```
 
 Catalog-only `list_tables(("lakehouse",))` enumerates visible schemas first.
-The returned names and column rows reflect the server's SQL metadata contracts,
-not reconstructed local schema guesses.
+Optional `pattern`, `schema_pattern` and `table_pattern` use JDBC-style
+case-sensitive `%`, `_` and backslash escape, applied to actual returned
+names. `list_columns(namespace, table, pattern=...)` filters DESCRIBE columns;
+it does not invent JDBC nullability or field identifiers not returned by SQL.
+
+Additional governed metadata methods: `describe_catalog`, `list_views`,
+`list_stages`, `describe_stage`, `list_volumes`, `describe_volume`,
+`list_table_controls`, `list_snapshots`, `list_data_files`, `list_manifests`,
+`list_partitions`, `list_indexes`, `list_branches`, `list_tags`,
+`list_streams` and `describe_stream`. Table-scoped methods take the three
+identifier components; namespace-scoped methods take catalog and schema.
+Connector-specific unsupported metadata raises the actual server error.
+These convenience methods collect metadata rows; use `submit().batches()`
+for arbitrarily large metadata or data queries.
+
+## Supported capability parity
+
+| JDBC / REST / CLI capability | Python equivalent | Actual boundary |
+| --- | --- | --- |
+| Authenticated SQL, DDL, DML, value parameters | `submit`, `execute_update` | One server-parsed statement; parameters encoded as typed SQL literals, not server prepared state |
+| Forward-only results and resultless completion | Arrow `batches`, `update_count` | Actual terminal success; affected rows unknown unless reported |
+| Default context, USE BRANCH | Constructor/per-request properties, confirmed branch routes | No persistent SET or explicit transactions |
+| Query control, timeout, cancel, receipt | Query managed context, wait/status/cancel/recover | No retries of uncertain submission or consumed tickets; owner-aware signed receipt |
+| Query diagnostics, health | Own query profile JSON/SVG, history, health/liveness | No global unscoped query/task management |
+| JDBC catalog/schema/table/column discovery and patterns | Authorized SQL metadata helpers | No fabricated fields from incomplete legacy REST catalog adapter |
+| CLI SQL file, output, success receipt | Executable Arrow IPC file example | No terminal UI, Java-specific formatter, or multi-statement script parser |
+| Stage/Volume FILE data plane | `FileClient` metadata, bounded listing, conditional range, single/multipart write, exact-version delete, URL grants | Signed Worker data-plane only, explicit TLS and allowed origins; no internal Worker RPC |
+| Stage imports / versioned Dataset | `StageClient`, Dataset snapshot / materialized range interfaces | Enabled same-revision cohorts and actual server connector limits |
+| Java driver-only interfaces | Not applicable | No JDBC ResultSet scrolling, callable statements, generated keys, batch execution or Java trust-store formats |
+| Unsupported server features | Not emulated | Explicit transactions, persistent SET, incomplete catalog REST CRUD, unqualified OAuth token issuance and unscoped diagnostics are not promoted into SDK APIs |
 
 ## Client/server compatibility
 

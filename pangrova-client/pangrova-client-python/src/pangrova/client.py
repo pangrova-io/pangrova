@@ -4,18 +4,22 @@ from __future__ import annotations
 
 import copy
 import math
+import re
+import socket
+import ssl
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 from time import monotonic, sleep
 from uuid import uuid4
 from urllib.parse import quote, urlencode
+from urllib.error import URLError
 
-from ._flight import FlightBatchStream
+from ._flight import FlightBatchStream, DEFAULT_FLIGHT_MESSAGE_BYTES, MAXIMUM_FLIGHT_MESSAGE_BYTES
 from ._http import RestTransport
 from ._sql import bind_parameters
-from .errors import PangrovaError, ProtocolError, RequestError, QueryError, _close_preserving
-from .models import QueryOwner, QueryStatus, ResultEndpoint, authority, integer, object_value, text
+from .errors import ConnectionError, PangrovaError, ProtocolError, RequestError, QueryError, _close_preserving
+from .models import BranchSelection, QueryHistoryStatus, QueryOwner, QueryStatus, ResultEndpoint, authority, integer, object_value, text
 
 if TYPE_CHECKING:
     from pyarrow import RecordBatch
@@ -47,6 +51,67 @@ def _array(payload: dict, name: str) -> list:
     return value
 
 
+def _properties(value: Mapping[str, str] | None) -> dict[str, str]:
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping) or any(type(k) is not str or type(v) is not str for k, v in value.items()):
+        raise TypeError("Session properties must map text keys to text values")
+    return dict(value)
+
+
+def _matches_pattern(value: str, pattern: str | None) -> bool:
+    """JDBC metadata pattern semantics: %, _, backslash escape; case-sensitive."""
+    if pattern is None:
+        return True
+    if type(pattern) is not str:
+        raise TypeError("Metadata pattern must be text")
+    expression = []
+    escaped = False
+    for char in pattern:
+        if escaped:
+            expression.append(re.escape(char))
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        elif char == "%":
+            expression.append(".*")
+        elif char == "_":
+            expression.append(".")
+        else:
+            expression.append(re.escape(char))
+    if escaped:
+        expression.append(re.escape("\\"))
+    return re.fullmatch("".join(expression), value, re.DOTALL) is not None
+
+
+def _query_path(query_id: str) -> str:
+    if (type(query_id) is not str or not query_id.strip() or query_id in (".", "..")
+            or any(c in "/\\?#" or ord(c) < 32 or ord(c) == 127 for c in query_id)):
+        raise ValueError("Query ID must be one nonempty path component")
+    return "/v1/query/" + quote(query_id, safe="")
+
+
+def _cancel_outcome(query_id: str, status: int, payload: dict) -> str:
+    expected = {200: "ALREADY_TERMINAL", 202: "CANCEL_ACCEPTED", 404: "NOT_FOUND"}[status]
+    if (payload.get("query_id") != query_id or payload.get("outcome") != expected
+            or payload.get("cancelled") is not (status == 202)):
+        raise ProtocolError("Cancellation result does not match requested query or status")
+    return expected
+
+
+def _safe_read_failover(failure: ConnectionError) -> bool:
+    """Only known transport failures permit another approved GET ingress.
+
+    Certificate/hostname failures, HTTP errors, malformed responses and
+    non-owner-bound operations are deliberately not retried.
+    """
+    cause = failure.__cause__
+    if isinstance(cause, URLError):
+        cause = cause.reason
+    if isinstance(cause, ssl.SSLError):
+        return False
+    return isinstance(cause, (TimeoutError, ConnectionRefusedError, ConnectionResetError,
+                              ConnectionAbortedError, BrokenPipeError, socket.gaierror))
 
 
 class Client:
@@ -60,9 +125,12 @@ class Client:
                  flight_certificate_file: str | None = None,
                  flight_key_file: str | None = None,
                  max_response_bytes: int = 16 * 1024 * 1024,
-                 max_flight_message_bytes: int = 64 * 1024 * 1024,
+                 max_flight_message_bytes: int = DEFAULT_FLIGHT_MESSAGE_BYTES,
                  max_batch_bytes: int = 64 * 1024 * 1024,
-                 max_batch_rows: int = 65_536):
+                 max_batch_rows: int = 65_536,
+                 catalog: str | None = None, schema: str | None = None,
+                 session_properties: Mapping[str, str] | None = None,
+                 failover_urls: Sequence[str] = ()):
         self.timeout = _positive(timeout, "timeout")
         self.query_timeout = _positive(query_timeout, "query_timeout")
         if type(max_response_bytes) is not int or max_response_bytes <= 0:
@@ -71,6 +139,8 @@ class Client:
                             ("max_batch_bytes", max_batch_bytes), ("max_batch_rows", max_batch_rows)):
             if type(value) is not int or not 0 < value <= 2_147_483_647:
                 raise ValueError(f"{name} must be a positive signed 32-bit integer")
+        if max_flight_message_bytes > MAXIMUM_FLIGHT_MESSAGE_BYTES:
+            raise ValueError("max_flight_message_bytes exceeds the canonical Flight envelope")
         self._max_flight_message_bytes = max_flight_message_bytes
         self._max_batch_bytes = max_batch_bytes
         self._max_batch_rows = max_batch_rows
@@ -78,10 +148,27 @@ class Client:
             raise ValueError("Flight mutual TLS requires both certificate and private key")
         self._rest = RestTransport(coordinator_url, token, username, password,
                                    ca_file, allow_insecure, max_response_bytes)
+        if isinstance(failover_urls, (str, bytes)) or not isinstance(failover_urls, Sequence) or len(failover_urls) > 16:
+            raise ValueError("Configure at most 16 explicit Coordinator alternate origins")
+        transports = [self._rest]
+        for alternate in failover_urls:
+            transport = RestTransport(alternate, token, username, password, ca_file,
+                                      allow_insecure, max_response_bytes)
+            if (transport.origin.split("://", 1)[0] != self._rest.origin.split("://", 1)[0]
+                    or any(transport.origin == current.origin for current in transports)):
+                raise ValueError("Coordinator alternates must be distinct and use the primary transport scheme")
+            transports.append(transport)
+        self._transports = tuple(transports)
         self._allow_insecure = allow_insecure
         self._flight_ca = Path(flight_ca_file).read_bytes() if flight_ca_file else None
         self._flight_certificate = Path(flight_certificate_file).read_bytes() if flight_certificate_file else None
         self._flight_key = Path(flight_key_file).read_bytes() if flight_key_file else None
+        self._defaults = _properties(session_properties)
+        for key, value in (("catalog", catalog), ("schema", schema)):
+            if value is not None:
+                _identifier(value)
+                self._defaults[key] = value
+        self._branch_routes: dict[str, str | None] = {}
         self._streams: set[FlightBatchStream] = set()
         self._closed = False
 
@@ -113,11 +200,17 @@ class Client:
                       headers: dict[str, str] | None = None,
                       timeout: float | None = None,
                       accepted: tuple[int, ...] = (200,)) -> tuple[int, dict]:
+        return self._request_json_at(self._rest, method, path, body=body, headers=headers,
+                                     timeout=timeout, accepted=accepted)
+
+    def _request_json_at(self, transport: RestTransport, method: str, path: str, *,
+                         body: dict | None = None, headers: dict[str, str] | None = None,
+                         timeout: float | None = None, accepted: tuple[int, ...] = (200,)) -> tuple[int, dict]:
         self._require_open()
-        if not path.startswith("/v1/"):
-            raise ValueError("REST request must target the Coordinator API")
+        if transport not in self._transports or not path.startswith("/v1/"):
+            raise ValueError("REST request must target an approved Coordinator API")
         effective = self.timeout if timeout is None else min(self.timeout, _positive(timeout, "timeout"))
-        return self._rest.request(method, path, body, effective, headers, accepted)
+        return transport.request(method, path, body, effective, headers, accepted)
 
     def server_info(self) -> dict:
         """Check the service's advertised REST API compatibility."""
@@ -128,13 +221,90 @@ class Client:
             raise ProtocolError("Coordinator does not support REST API version 2")
         return payload
 
+    def health(self) -> dict:
+        """Read readiness; a real 503 is not success and does not issue SQL."""
+        status, payload = self._request_json("GET", "/v1/health", accepted=(200, 503))
+        if payload.get("ready") is not (status == 200):
+            raise ProtocolError("Coordinator readiness disagrees with HTTP status")
+        return payload
+
+    def ping(self) -> bool:
+        """Return actual Coordinator readiness; transport errors propagate."""
+        return self.health()["ready"]
+
+    def liveness(self) -> bool:
+        status, payload = self._request_json("GET", "/v1/health/live", accepted=(200, 503))
+        if payload.get("live") is not (status == 200):
+            raise ProtocolError("Coordinator liveness disagrees with HTTP status")
+        return payload["live"]
+
+    @property
+    def session_properties(self) -> dict[str, str]:
+        """Copy of current request defaults and server-confirmed branch routing."""
+        properties = self._defaults.copy()
+        for key, value in self._branch_routes.items():
+            if value is None:
+                properties.pop(key, None)
+            else:
+                properties[key] = value
+        return properties
+
+    def _apply_branch(self, selection: BranchSelection) -> None:
+        self._branch_routes[selection.property_key] = selection.branch
+
+    def query_status(self, query_id: str) -> QueryStatus:
+        """Read own live query by ID on this ingress, without inventing a receipt."""
+        _, payload = self._request_json("GET", _query_path(query_id) + "/state")
+        status = QueryStatus.from_wire(payload)
+        if status.query_id != query_id:
+            raise ProtocolError("Query status identity changed")
+        return status
+
+    def query_history(self, query_id: str) -> QueryHistoryStatus:
+        """Read authorized diagnostic history, not a recoverable result."""
+        _, payload = self._request_json("GET", _query_path(query_id) + "/state?history=true")
+        status = QueryHistoryStatus.from_wire(payload)
+        if status.query_id != query_id:
+            raise ProtocolError("Query history identity changed")
+        return status
+
+    def cancel_query(self, query_id: str) -> str:
+        """Cancel an own query by ID on this ingress; not physical drain."""
+        status, payload = self._request_json("POST", _query_path(query_id) + "/cancel", accepted=(200, 202, 404))
+        return _cancel_outcome(query_id, status, payload)
+
+    def _query_profile(self, query_id: str, headers: dict[str, str] | None = None, *, history=False,
+                       transport: RestTransport | None = None) -> dict:
+        path = "/v1/query/profile/" + _query_path(query_id).rsplit("/", 1)[-1] + "/json"
+        if history:
+            path += "?history=true"
+        _, payload = self._request_json_at(transport or self._rest, "GET", path, headers=headers)
+        if payload.get("queryId") != query_id:
+            raise ProtocolError("Query profile identity changed")
+        return payload
+
+    def query_profile(self, query_id: str, *, history: bool = False) -> dict:
+        return self._query_profile(query_id, history=history)
+
+    def _query_profile_svg(self, query_id: str, headers: dict[str, str] | None = None,
+                           transport: RestTransport | None = None) -> bytes:
+        self._require_open()
+        path = "/v1/query/profile/" + _query_path(query_id).rsplit("/", 1)[-1]
+        target = transport or self._rest
+        if target not in self._transports:
+            raise ValueError("Unapproved Coordinator origin")
+        return target.get_bytes(path, self.timeout, headers, "image/svg+xml")
+
+    def query_profile_svg(self, query_id: str) -> bytes:
+        """Bounded raw SVG from the authorized live profile endpoint; no rendering."""
+        return self._query_profile_svg(query_id)
+
     def submit(self, sql: str, parameters: Sequence[object] = (), *,
                session_properties: Mapping[str, str] | None = None,
                idempotency_key: str | None = None) -> Query:
         rendered = bind_parameters(sql, parameters)
-        properties = dict(session_properties or {})
-        if any(type(k) is not str or type(v) is not str for k, v in properties.items()):
-            raise TypeError("Session properties must map text keys to text values")
+        properties = self.session_properties
+        properties.update(_properties(session_properties))
         request_id = str(uuid4())
         key = request_id if idempotency_key is None else idempotency_key
         if not isinstance(key, str) or not key or not key.isascii() or not key.isprintable() or any(c.isspace() for c in key):
@@ -143,6 +313,14 @@ class Client:
             body={"query": rendered, "session_properties": properties},
             headers={"X-Pangrova-Request-Id": request_id, "Idempotency-Key": key})
         return self.resume_query(payload)
+
+    def execute_update(self, sql: str, parameters: Sequence[object] = (), *,
+                       session_properties: Mapping[str, str] | None = None,
+                       idempotency_key: str | None = None, timeout: float | None = None) -> int | None:
+        """Execute one resultless statement; return actual affected rows if supplied."""
+        with self.submit(sql, parameters, session_properties=session_properties,
+                         idempotency_key=idempotency_key) as query:
+            return query.update_count(timeout=timeout)
 
     def resume_query(self, receipt: dict) -> Query:
         """Resume a saved acceptance receipt without resubmitting SQL."""
@@ -163,27 +341,34 @@ class Client:
     def _metadata_rows(self, sql: str) -> list[dict]:
         # Native SQL SHOW/DESCRIBE returns the connector metadata under the
         # submitting identity, unlike the simplified open-table REST catalog.
-        with self.submit(sql).batches() as stream:
+        with self.submit(sql) as query, query.batches() as stream:
+            if stream.schema is None:
+                raise ProtocolError("Metadata statement returned no result schema")
             return [row for batch in stream for row in batch.to_pylist()]
 
     def list_catalogs(self) -> list[str]:
         return sorted({text(row.get("catalog_name"), "catalog name")
                        for row in self._metadata_rows("SHOW CATALOGS")})
 
-    def list_schemas(self, catalog: str) -> list[str]:
-        return sorted({text(row.get("schema_name"), "schema name")
-                       for row in self._metadata_rows("SHOW SCHEMAS IN " + _identifier(catalog))})
+    def list_schemas(self, catalog: str, *, pattern: str | None = None) -> list[str]:
+        names = {text(row.get("schema_name"), "schema name")
+                 for row in self._metadata_rows("SHOW SCHEMAS IN " + _identifier(catalog))}
+        return sorted(name for name in names if _matches_pattern(name, pattern))
 
-    def list_tables(self, namespace: Sequence[str]) -> list[tuple[tuple[str, ...], str]]:
+    def list_tables(self, namespace: Sequence[str], *, schema_pattern: str | None = None,
+                    table_pattern: str | None = None) -> list[tuple[tuple[str, ...], str]]:
         if isinstance(namespace, (str, bytes)) or len(namespace) not in {1, 2}:
             raise ValueError("Namespace must contain a catalog and optional schema")
         _qualified_name(namespace)
         schemas = [namespace[1]] if len(namespace) == 2 else self.list_schemas(namespace[0])
         result = []
         for schema in schemas:
+            if not _matches_pattern(schema, schema_pattern):
+                continue
             parts = (namespace[0], schema)
             rows = self._metadata_rows("SHOW TABLES IN " + _qualified_name(parts))
-            result.extend((parts, text(row.get("table_name"), "table name")) for row in rows)
+            names = {text(row.get("table_name"), "table name") for row in rows}
+            result.extend((parts, name) for name in sorted(names) if _matches_pattern(name, table_pattern))
         return result
 
     def describe_table(self, namespace: Sequence[str], table: str) -> list[dict]:
@@ -196,11 +381,76 @@ class Client:
         return rows
 
 
+    def list_columns(self, namespace: Sequence[str], table: str, *, pattern: str | None = None) -> list[dict]:
+        """Filter actual DESCRIBE columns; add no fabricated nullability or JDBC type."""
+        return [row for row in self.describe_table(namespace, table)
+                if _matches_pattern(row["column_name"], pattern)]
+
+    def describe_catalog(self, catalog: str) -> list[dict]:
+        return self._metadata_rows("DESCRIBE CATALOG " + _identifier(catalog))
+
+    def _schema_metadata(self, command: str, namespace: Sequence[str]) -> list[dict]:
+        if isinstance(namespace, (str, bytes)) or len(namespace) != 2:
+            raise ValueError("Metadata requires catalog and schema")
+        return self._metadata_rows(command + _qualified_name(namespace))
+
+    def list_views(self, namespace: Sequence[str]) -> list[dict]:
+        return self._schema_metadata("SHOW VIEWS FROM ", namespace)
+
+    def list_stages(self, namespace: Sequence[str]) -> list[dict]:
+        return self._schema_metadata("SHOW STAGES IN ", namespace)
+
+    def list_volumes(self, namespace: Sequence[str]) -> list[dict]:
+        return self._schema_metadata("SHOW VOLUMES FROM ", namespace)
+
+    def _table_metadata(self, command: str, table: Sequence[str]) -> list[dict]:
+        if isinstance(table, (str, bytes)) or len(table) != 3:
+            raise ValueError("Metadata requires catalog, schema, and object name")
+        return self._metadata_rows(command + _qualified_name(table))
+
+    def describe_stage(self, stage: Sequence[str]) -> list[dict]:
+        return self._table_metadata("DESCRIBE STAGE ", stage)
+
+    def describe_volume(self, volume: Sequence[str]) -> list[dict]:
+        return self._table_metadata("DESCRIBE VOLUME ", volume)
+
+    def list_snapshots(self, table: Sequence[str]) -> list[dict]:
+        return self._table_metadata("SHOW SNAPSHOTS FROM ", table)
+
+    def list_data_files(self, table: Sequence[str]) -> list[dict]:
+        return self._table_metadata("SHOW FILES FROM ", table)
+
+    def list_manifests(self, table: Sequence[str]) -> list[dict]:
+        return self._table_metadata("SHOW MANIFESTS FROM ", table)
+
+    def list_partitions(self, table: Sequence[str]) -> list[dict]:
+        return self._table_metadata("SHOW PARTITIONS FROM ", table)
+
+    def list_table_controls(self, namespace: Sequence[str]) -> list[dict]:
+        return self._schema_metadata("SHOW TABLE CONTROLS FROM ", namespace)
+
+    def list_streams(self) -> list[dict]:
+        return self._metadata_rows("SHOW STREAMS")
+
+    def describe_stream(self, name: str) -> list[dict]:
+        return self._metadata_rows("DESCRIBE STREAM " + _identifier(name))
+
+    def list_indexes(self, table: Sequence[str]) -> list[dict]:
+        return self._table_metadata("SHOW INDEXES FROM ", table)
+
+    def list_branches(self, table: Sequence[str]) -> list[dict]:
+        return self._table_metadata("SHOW BRANCHES ON ", table)
+
+    def list_tags(self, table: Sequence[str]) -> list[dict]:
+        return self._table_metadata("SHOW TAGS ON ", table)
+
+
 class Query:
     """A single query identity bound to its original acceptance and control ingress."""
 
     def __init__(self, client: Client, receipt: dict):
         self._client = client
+        self._transport = client._rest
         self._receipt = QueryStatus.from_wire(receipt, receipt=True)
         self._receipt_json = copy.deepcopy(receipt)
         owner = receipt.get("owner_endpoint")
@@ -209,6 +459,48 @@ class Query:
         self._recovered: QueryStatus | None = None
         self._observer = str(uuid4())
         self._opened = False
+        self._terminal_observed = self._receipt.terminal
+        self._cancel_requested = False
+        self._branch_applied = False
+        self._batch_stream: QueryBatchStream | None = None
+        self._closed = False
+
+    def __enter__(self) -> Query:
+        if self._closed:
+            raise PangrovaError("Query handle is closed")
+        return self
+
+    def __exit__(self, exc_type, exc, traceback) -> None:
+        _close_preserving(self.close, exc)
+
+    def close(self) -> None:
+        """Close this managed handle and request cancel if not terminal.
+
+        Closing a Client alone does not implicitly cancel detached submitted
+        queries. A managed Query context opts into abandonment cleanup.
+        """
+        if self._closed:
+            return
+        self._closed = True
+        primary = None
+        try:
+            if self._batch_stream is not None:
+                self._batch_stream.close()
+        except BaseException as failure:
+            primary = failure
+        if not self._terminal_observed and not self._cancel_requested:
+            def cancel_abandoned():
+                if self.cancel() == "NOT_FOUND":
+                    raise PangrovaError("Abandoned query cancellation was not confirmed; reconcile its receipt")
+            _close_preserving(cancel_abandoned, primary)
+        if primary is not None:
+            raise primary
+
+    def _observe(self, status: QueryStatus) -> None:
+        self._terminal_observed |= status.terminal
+        if status.branch_selection is not None and not self._branch_applied:
+            self._client._apply_branch(status.branch_selection)
+            self._branch_applied = True
 
     @property
     def query_id(self) -> str:
@@ -219,21 +511,56 @@ class Query:
         """Copy the original receipt for durable application storage; contains sensitive tickets."""
         return copy.deepcopy(self._receipt_json)
 
-    def _route_headers(self, *, recovery: bool = False) -> dict[str, str]:
+    def _route_headers(self, *, recovery: bool = False, transport: RestTransport | None = None) -> dict[str, str]:
         if self._owner is None or self._owner.route_ticket is None:
             if recovery:
                 raise ProtocolError("Receipt recovery requires a signed route ticket")
             return {}
         # Never send credentials to a new origin supplied by a receipt. Use
         # the signed route ticket on the configured ingress when necessary.
-        owner_origin = self._client._rest.origin.split("://", 1)[0] + "://" + authority(self._owner.host, self._owner.port)
-        if not recovery and owner_origin == self._client._rest.origin:
+        target = transport or self._transport
+        owner_origin = target.origin.split("://", 1)[0] + "://" + authority(self._owner.host, self._owner.port)
+        if not recovery and owner_origin == target.origin:
             return {}
         return {"X-Pangrova-Query-Route": self._owner.route_ticket}
 
+    def _owner_get(self, path: str, *, recovery: bool = False, observer: bool = False,
+                   timeout: float | None = None) -> tuple[dict, RestTransport]:
+        """One read-only observation with optional signed, approved failover."""
+        total = self._client.timeout if timeout is None else _positive(timeout, "timeout")
+        deadline = monotonic() + total
+        signed = self._owner is not None and self._owner.route_ticket is not None
+        choices = [self._transport]
+        if signed:
+            choices.extend(t for t in self._client._transports if t is not self._transport)
+        first_failure = None
+        for candidate in choices:
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"Query {self.query_id} status deadline exceeded") from first_failure
+            headers = self._route_headers(recovery=recovery, transport=candidate)
+            if observer:
+                headers["X-Pangrova-Query-Observer"] = self._observer
+            try:
+                _, payload = self._client._request_json_at(candidate, "GET", path, headers=headers, timeout=remaining)
+                return payload, candidate
+            except ConnectionError as failure:
+                if not signed or not _safe_read_failover(failure):
+                    raise
+                if first_failure is None:
+                    first_failure = failure
+            except RequestError as failure:
+                # A reachable trusted ingress may report that the original
+                # owner is unavailable. Preserve it for exact receipt recovery.
+                if failure.code == "QUERY_OWNER_UNAVAILABLE":
+                    self._transport = candidate
+                raise
+        assert first_failure is not None
+        raise first_failure
+
     @property
     def _path(self) -> str:
-        return "/v1/query/" + quote(self.query_id, safe="")
+        return _query_path(self.query_id)
 
     def _read_status(self, target: str | None, wait_ms: int, timeout: float | None) -> QueryStatus:
         if self._recovered is not None:
@@ -241,14 +568,13 @@ class Query:
         options = {"afterVersion": self._version or 0, "waitMs": wait_ms}
         if target is not None:
             options["until"] = target
-        headers = self._route_headers()
-        headers["X-Pangrova-Query-Observer"] = self._observer
-        _, payload = self._client._request_json("GET", self._path + "/state?" + urlencode(options),
-            headers=headers, timeout=timeout)
+        payload, candidate = self._owner_get(self._path + "/state?" + urlencode(options), observer=True, timeout=timeout)
         status = QueryStatus.from_wire(payload)
         if status.query_id != self.query_id or (self._version is not None and status.version < self._version):
             raise ProtocolError("Query status identity or version changed")
+        self._transport = candidate
         self._version = status.version
+        self._observe(status)
         return status
 
     def status(self) -> QueryStatus:
@@ -259,12 +585,13 @@ class Query:
         """Read the durable terminal receipt, not the original result stream."""
         if self._recovered is not None:
             return self._recovered
-        _, payload = self._client._request_json("GET", self._path + "/receipt-recovery",
-            headers=self._route_headers(recovery=True), timeout=timeout)
+        payload, candidate = self._owner_get(self._path + "/receipt-recovery", recovery=True, timeout=timeout)
         status = QueryStatus.from_wire(payload, recovered=True)
         if status.query_id != self.query_id:
             raise ProtocolError("Recovered query identity changed")
+        self._transport = candidate
         self._recovered = status
+        self._observe(status)
         return status
 
     def wait(self, target: str = "TERMINAL", *, timeout: float | None = None) -> QueryStatus:
@@ -285,6 +612,7 @@ class Query:
             except RequestError as exc:
                 if not recovering and exc.code == "QUERY_OWNER_UNAVAILABLE" and self._owner is not None and self._owner.route_ticket:
                     recovering = True
+                    deadline = min(deadline, monotonic() + 60.0)
                     continue
                 if recovering and exc.code == "QUERY_RECOVERY_PENDING":
                     sleep(min(1.0, max(0.0, deadline - monotonic())))
@@ -310,7 +638,7 @@ class Query:
             return "ALREADY_TERMINAL"
         signed = self._owner is not None and self._owner.route_ticket is not None
         try:
-            status, payload = self._client._request_json("POST", self._path + "/cancel",
+            status, payload = self._client._request_json_at(self._transport, "POST", self._path + "/cancel",
                 headers=self._route_headers(), accepted=(200, 202, 404))
         except RequestError as exc:
             if signed and exc.code == "QUERY_OWNER_UNAVAILABLE":
@@ -321,10 +649,11 @@ class Query:
                     if recovery.status != 404:
                         raise
             raise
-        expected = {200: "ALREADY_TERMINAL", 202: "CANCEL_ACCEPTED", 404: "NOT_FOUND"}[status]
-        if (payload.get("query_id") != self.query_id or payload.get("outcome") != expected
-                or payload.get("cancelled") is not (status == 202)):
-            raise ProtocolError("Cancellation result does not match requested query or status")
+        expected = _cancel_outcome(self.query_id, status, payload)
+        if expected == "ALREADY_TERMINAL":
+            self._terminal_observed = True
+        elif expected == "CANCEL_ACCEPTED":
+            self._cancel_requested = True
         if expected == "NOT_FOUND" and signed:
             try:
                 self.recover()
@@ -335,17 +664,37 @@ class Query:
         return expected
 
     def profile(self, *, history: bool = False) -> dict:
-        path = "/v1/query/profile/" + quote(self.query_id, safe="") + "/json"
-        if history:
-            path += "?history=true"
-        _, payload = self._client._request_json("GET", path, headers=self._route_headers())
-        return payload
+        return self._client._query_profile(self.query_id, self._route_headers(), history=history,
+                                           transport=self._transport)
+
+    def profile_svg(self) -> bytes:
+        return self._client._query_profile_svg(self.query_id, self._route_headers(), self._transport)
+
+    def update_count(self, *, timeout: float | None = None) -> int | None:
+        """Require resultless terminal success; no reported count means unknown."""
+        deadline = monotonic() + (self._client.query_timeout if timeout is None else _positive(timeout, "timeout"))
+        ready = self._wait_deadline("RESULT_OR_TERMINAL", deadline)
+        _require_success(ready)
+        if ready.disposition != "NONE":
+            raise PangrovaError("Statement returns a result set; use batches()")
+        terminal = ready if ready.terminal else self._wait_deadline("TERMINAL", deadline)
+        _require_success(terminal)
+        if terminal.disposition != "NONE":
+            raise ProtocolError("Resultless statement changed disposition")
+        if terminal.stats is None:
+            return None
+        count = integer(terminal.stats.get("rows_returned"), "affected row count")
+        if count < 0:
+            raise ProtocolError("Invalid affected row count")
+        return count
 
     def task_attempts(self, *, history: bool = False) -> list[dict]:
         return [object_value(x, "task attempt") for x in _array(self.profile(history=history), "attempts")]
 
     def batches(self, *, timeout: float | None = None) -> QueryBatchStream:
         """Open a query's one-shot result; exhaust it to establish terminal success."""
+        if self._closed:
+            raise PangrovaError("Query handle is closed")
         if self._opened:
             raise PangrovaError("Query result has already been opened")
         deadline = monotonic() + (self._client.query_timeout if timeout is None else _positive(timeout, "timeout"))
@@ -362,14 +711,16 @@ class Query:
         if status.disposition == "NONE":
             terminal = self._wait_deadline("TERMINAL", deadline)
             _require_success(terminal)
-            return QueryBatchStream(self, None, deadline, terminal)
+            self._batch_stream = QueryBatchStream(self, None, deadline, terminal)
+            return self._batch_stream
         if status.endpoint is None:
             raise ProtocolError("Readable query result has no endpoint")
         remaining = deadline - monotonic()
         if remaining <= 0:
             raise TimeoutError(f"Query {self.query_id} result deadline exceeded")
         stream = self._client.open_result(status.endpoint, timeout=remaining)
-        return QueryBatchStream(self, stream, deadline, None)
+        self._batch_stream = QueryBatchStream(self, stream, deadline, None)
+        return self._batch_stream
 
 
 def _require_success(status: QueryStatus) -> None:

@@ -9,7 +9,8 @@ from datetime import datetime, timezone
 import json
 from typing import BinaryIO
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
+from uuid import UUID
 from urllib.request import HTTPSHandler, ProxyHandler, Request, build_opener
 from http.client import HTTPException
 import ssl
@@ -24,17 +25,26 @@ _MAX_CHUNK_BYTES = 8 * 1024 * 1024
 _MAX_PART_BYTES = 64 * 1024 * 1024
 _MAX_PARTS = 10_000
 _MAX_CONTROL_BYTES = 4 * 1024 * 1024
+_MAX_SINGLE_PUT_BYTES = 5 * 1024 * 1024 * 1024
+
+
+def _relative(value: str, *, allow_empty: bool = False) -> None:
+    if allow_empty and value == "":
+        return
+    if (type(value) is not str or not value or value != value.strip()
+            or any(c in "%\\?#" or ord(c) < 32 or ord(c) == 127 for c in value)
+            or any(part in ("", ".", "..") for part in value.split("/"))):
+        raise ValueError("FILE path must be a normalized relative object path")
 
 
 @dataclass(frozen=True, slots=True)
-class FileLocation:
-    """One relative path in a named Stage or Volume."""
+class FileSpace:
+    """An authenticated named Stage or Volume."""
 
     kind: str
     catalog: str
     schema: str
     space: str
-    path: str
 
     def __post_init__(self) -> None:
         if self.kind not in ("stages", "volumes"):
@@ -43,14 +53,31 @@ class FileLocation:
             if (type(value) is not str or not value.strip() or value in (".", "..")
                     or any(c in "/\\?#" or ord(c) < 32 or ord(c) == 127 for c in value)):
                 raise ValueError("Invalid file-space identifier")
-        if (type(self.path) is not str or any(c == "\\" or ord(c) < 32 or ord(c) == 127 for c in self.path)
-                or any(part in ("", ".", "..") for part in self.path.split("/"))):
-            raise ValueError("File path must be a nonempty relative object path")
 
     @property
     def access_path(self) -> str:
         return "/v1/" + "/".join(quote(value, safe="") for value in (
             self.kind, self.catalog, self.schema, self.space)) + "/files/access"
+
+
+@dataclass(frozen=True, slots=True)
+class FileLocation(FileSpace):
+    """One relative object path in a Stage or Volume."""
+
+    path: str
+
+    def __post_init__(self) -> None:
+        FileSpace.__post_init__(self)
+        _relative(self.path)
+
+
+@dataclass(frozen=True, slots=True)
+class _ListingPrefix(FileSpace):
+    path: str
+
+    def __post_init__(self) -> None:
+        FileSpace.__post_init__(self)
+        _relative(self.path, allow_empty=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,6 +107,59 @@ class FileVersion:
         if self.etag is None or self.etag.startswith('W/"'):
             return None
         return self.etag if self.etag.startswith('"') else '"' + self.etag + '"'
+
+
+@dataclass(frozen=True, slots=True)
+class FileEntry:
+    """Observed metadata; a provider version may be absent from listings."""
+
+    location: FileLocation
+    size: int
+    last_modified: str
+    etag: str | None
+    content_type: str | None
+    provider_version: str | None
+    md5: str | None
+    head_observed: bool = False
+
+    @classmethod
+    def from_wire(cls, space: FileSpace, body: dict, *, head_observed: bool = False) -> FileEntry:
+        try:
+            path = text(body.get("path"), "FILE path")
+            location = FileLocation(space.kind, space.catalog, space.schema, space.space, path)
+            size = integer(body.get("size"), "FILE size")
+            if size < 0:
+                raise ProtocolError("Invalid FILE size")
+            values = [body.get(key) for key in ("etag", "contentType", "providerVersion", "md5")]
+            if any(value is not None and (type(value) is not str or not value.strip()) for value in values):
+                raise ProtocolError("Invalid FILE metadata field")
+            return cls(location, size, text(body.get("lastModified"), "FILE modification time"), *values, head_observed)
+        except ValueError as exc:
+            raise ProtocolError("Invalid FILE entry identity") from exc
+
+    def require_version(self) -> FileVersion:
+        if not self.head_observed:
+            raise ProtocolError("FILE listing identity requires a fresh HEAD observation")
+        try:
+            return FileVersion(self.location, self.provider_version, self.size, self.etag, self.content_type)
+        except ValueError as exc:
+            raise ProtocolError("FILE backend did not prove an immutable current version") from exc
+
+
+@dataclass(frozen=True, slots=True)
+class FilePage:
+    files: tuple[FileEntry, ...]
+    next_page_token: str | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderUrl:
+    """Short-lived bearer URL, returned explicitly and never followed by this SDK."""
+
+    url: str = field(repr=False)
+    location: FileLocation
+    mode: str
+    expires_at: datetime
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,7 +209,7 @@ class FileClient:
         context = ssl.create_default_context(cafile=ca_file)
         self._opener = build_opener(ProxyHandler({}), _NoRedirect(), HTTPSHandler(context=context))
 
-    def _grant(self, location: FileLocation, operation: str) -> _Grant:
+    def _grant(self, location: FileLocation | _ListingPrefix, operation: str) -> _Grant:
         _, payload = self._client._request_json("POST", location.access_path,
                                                 body={"path": location.path, "operation": operation})
         if payload.get("path") != location.path or payload.get("operation") != operation:
@@ -187,21 +267,129 @@ class FileClient:
             # Do not chain URLs or signed descriptor-bearing exceptions.
             raise ConnectionError("FILE Worker stream could not complete") from None
 
-    def stat(self, location: FileLocation) -> FileVersion:
-        """Observe the current version; fail if backend cannot prove a version."""
+    def metadata(self, location: FileLocation) -> FileEntry:
+        """Observe actual object metadata, including unavailable provider versions."""
         grant = self._grant(location, "head")
         with self._request(grant, "head", "POST", headers={"Accept": "application/json"}) as response:
-            if response.status != 200:
-                raise ProtocolError("Unexpected FILE metadata status")
             body = self._json_response(response, limit=64 * 1024)
-        if body.get("path") != location.path:
+        entry = FileEntry.from_wire(location, body, head_observed=True)
+        if entry.location != location:
             raise ProtocolError("FILE metadata path differs from authorized path")
-        try:
-            version = FileVersion(location, text(body.get("providerVersion"), "FILE provider version"),
-                                  integer(body.get("size"), "FILE size"), body.get("etag"), body.get("contentType"))
-        except ValueError as exc:
-            raise ProtocolError("FILE backend did not prove an immutable current version") from exc
         self._remaining(grant)
+        return entry
+
+    def stat(self, location: FileLocation) -> FileVersion:
+        """Observe current object identity; fail if no real version is available."""
+        return self.metadata(location).require_version()
+
+    def list_page(self, space: FileSpace, *, prefix: str = "", page_token: str | None = None,
+                  page_size: int = 1000) -> FilePage:
+        """One bounded authorized recursive page. Listings are not snapshots."""
+        if type(page_size) is not int or not 1 <= page_size <= 1000:
+            raise ValueError("FILE listing page size must be between 1 and 1000")
+        if page_token is not None and (type(page_token) is not str or not page_token or len(page_token) > 8192):
+            raise ValueError("Invalid FILE listing continuation token")
+        scoped = _ListingPrefix(space.kind, space.catalog, space.schema, space.space, prefix)
+        grant = self._grant(scoped, "list")
+        body = self._control_payload(grant, {"pageToken": page_token, "pageSize": page_size})
+        payload = self._control(grant, "list", body)
+        files = payload.get("files")
+        if not isinstance(files, list) or len(files) > page_size:
+            raise ProtocolError("FILE listing exceeds requested page")
+        entries = []
+        names = set()
+        for value in files:
+            if not isinstance(value, dict):
+                raise ProtocolError("Invalid FILE listing entry")
+            entry = FileEntry.from_wire(space, value)
+            path = entry.location.path
+            if path in names or (prefix and path != prefix and not path.startswith(prefix + "/")):
+                raise ProtocolError("FILE listing duplicated or escaped its prefix")
+            names.add(path)
+            entries.append(entry)
+        token = payload.get("nextPageToken")
+        if token is not None and (type(token) is not str or not token or len(token) > 8192 or token == page_token):
+            raise ProtocolError("Invalid FILE listing continuation")
+        return FilePage(tuple(entries), token)
+
+    def delete(self, version: FileVersion) -> None:
+        """Explicit conditional delete; no path-only delete or automatic replay."""
+        if not isinstance(version, FileVersion):
+            raise TypeError("An observed FileVersion is required")
+        grant = self._grant(version.location, "delete")
+        body = json.dumps({"expectedVersion": version.version}, separators=(",", ":")).encode("utf-8")
+        with self._request(grant, "object", "DELETE", data=body, headers={"Content-Type": "application/json"}) as response:
+            if response.status != 204:
+                raise ProtocolError("Unexpected FILE delete response")
+
+    def presign(self, location: FileLocation, *, read: bool, ttl_seconds: int = 120) -> ProviderUrl:
+        """Return an explicitly requested bearer URL; never transfer user credentials to it."""
+        if type(read) is not bool or type(ttl_seconds) is not int or not 1 <= ttl_seconds <= 604800:
+            raise ValueError("Explicit read mode and TTL of 1–604800 seconds required")
+        path = location.access_path.removesuffix("/access") + "/presign"
+        _, body = self._client._request_json("POST", path,
+                                            body={"path": location.path, "read": read, "ttlSeconds": ttl_seconds})
+        mode = "presigned-read" if read else "presigned-write"
+        if body.get("path") != location.path or body.get("mode") != mode:
+            raise ProtocolError("Presigned URL differs from authorized file operation")
+        url = text(body.get("url"), "provider URL")
+        try:
+            parsed = urlsplit(url)
+            if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
+                    or parsed.password is not None or parsed.fragment or any(c.isspace() for c in url)):
+                raise ValueError("Invalid provider URL")
+            expiry = _epoch_ms(integer(body.get("expiresAtEpochMillis"), "provider URL expiry"), "provider URL expiry")
+        except ValueError as exc:
+            raise ProtocolError("Invalid provider URL receipt") from exc
+        if expiry <= datetime.now(timezone.utc):
+            raise ProtocolError("Presigned URL expired")
+        return ProviderUrl(url, location, mode, expiry)
+
+    def stage_url(self, location: FileLocation) -> str:
+        """Return a stable authenticated Stage link, not a historical object ticket."""
+        if location.kind != "stages":
+            raise ValueError("Stable Stage URL requires a Stage object")
+        path = location.access_path.removesuffix("/access") + "/stage-url"
+        _, body = self._client._request_json("POST", path, body={"path": location.path})
+        url = text(body.get("url"), "Stage URL")
+        try:
+            parsed = urlsplit(url)
+            origin = parsed.scheme + "://" + parsed.netloc
+            if (origin != self._client._rest.origin or parsed.fragment or parsed.username is not None
+                    or parsed.password is not None or not parsed.path.startswith("/v1/stage-files/")
+                    or parse_qs(parsed.query, strict_parsing=True) != {"path": [location.path]}):
+                raise ValueError("Invalid Stage URL")
+            UUID(parsed.path.removeprefix("/v1/stage-files/"))
+        except ValueError as exc:
+            raise ProtocolError("Stage URL differs from requested Coordinator and object") from exc
+        return url
+
+    def put_file(self, location: FileLocation, source: BinaryIO, *, size: int) -> FileVersion:
+        """Single-request bounded binary upload (up to 5 GiB; MIME octet-stream).
+
+        Larger/non-generic MIME payloads use the explicit multipart interface.
+        No retry of an uncertain write; reconcile provider evidence instead.
+        """
+        if type(size) is not int or not 0 <= size <= _MAX_SINGLE_PUT_BYTES:
+            raise ValueError("Single PUT size must be between zero and 5 GiB")
+        if not source.seekable() or source.tell() != 0:
+            raise ValueError("Single PUT source must be seekable at its beginning")
+        source.seek(0, 2)
+        actual = source.tell()
+        source.seek(0)
+        if actual != size:
+            raise ValueError("Single PUT source size differs from declared size")
+        grant = self._grant(location, "write")
+        stream = _PartStream(source, size, self._chunk_bytes)
+        with self._request(grant, "object", "PUT", query={"length": str(size)}, query_grant=False, data=stream,
+                           headers={"X-Pangrova-File-Descriptor": grant.descriptor,
+                                    "X-Pangrova-File-Signature": grant.signature,
+                                    "Content-Type": "application/octet-stream",
+                                    "Content-Length": str(size)}) as response:
+            result = self._json_response(response)
+        version = _version_from_stat(location, result)
+        if stream.remaining or version.size != size:
+            raise ProtocolError("Single PUT receipt differs from exact declared length")
         return version
 
     @contextmanager
@@ -262,7 +450,7 @@ class FileClient:
         payload = {"descriptor": grant.descriptor, "signature": grant.signature} | body
         data = json.dumps(payload, allow_nan=False, separators=(",", ":")).encode("utf-8")
         if len(data) > _MAX_CONTROL_BYTES:
-            raise ValueError("Multipart control request exceeds its byte bound")
+            raise ValueError("FILE control request exceeds its byte bound")
         return data
 
     def _control(self, grant: _Grant, resource: str, data: bytes) -> dict:

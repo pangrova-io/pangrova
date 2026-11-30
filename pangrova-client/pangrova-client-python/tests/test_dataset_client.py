@@ -14,7 +14,7 @@ import pyarrow.flight as flight
 from pangrova.client import Client
 from pangrova.errors import ProtocolError, RequestError, QueryError
 from pangrova.dataset import DatasetRangeExpired, DatasetReadError, DatasetRangeRequest
-from pangrova.dataset_client import get_materialized_dataset_manifest, open_dataset_range, iter_dataset_range, get_snapshot_dataset_manifest, open_snapshot_dataset
+from pangrova.dataset_client import get_materialized_dataset_manifest, open_dataset_range, iter_dataset_range, get_snapshot_dataset_manifest, open_snapshot_dataset, get_dataset_version_status
 
 
 class FixtureFlight(flight.FlightServerBase):
@@ -52,6 +52,7 @@ class FixtureRest:
             "state": "PUBLISHED", "readStrategy": "MATERIALIZED", "readCapability": "MATERIALIZED_RANGE", "manifestSha256": "a" * 64, "schemaSha256": "b" * 64,
             "columns": ["id", "label"], "splitRowCounts": {"all": 3},
             "orderVersion": "artifact-manifest-order-v1", "epoch": 0,
+            "generation": "fixture-generation", "jobId": "fixture-job",
             "retentionUntilEpochMs": self.retention,
         }
         self.echo_changes = {}
@@ -356,7 +357,7 @@ class DatasetClientTest(unittest.TestCase):
 
     def _snapshot(self, client):
         self.rest.manifest.update(readStrategy="SNAPSHOT", readCapability="SNAPSHOT_SQL",
-                                  orderVersion=None, epoch=None, splitRowCounts=None, columns=["id"])
+                                  orderVersion=None, epoch=None, splitRowCounts=None, generation=None, jobId=None, columns=["id"])
         return get_snapshot_dataset_manifest(client, "lake", "training", "samples", 7)
 
     def test_snapshot_stream_has_no_ordinal_contract_and_confirms_actual_query_terminal(self):
@@ -398,6 +399,18 @@ class DatasetClientTest(unittest.TestCase):
             snapshot = self._snapshot(client)
             with self.assertRaisesRegex(ValueError, "ordered materialized"):
                 DatasetRangeRequest(snapshot, 0, 1, ("id",))
+
+    def test_public_lifecycle_status_without_fabricated_read_manifest(self):
+        self.rest.manifest.update(state="DEFINED", manifestSha256=None, splitRowCounts=None,
+                                  generation=None, jobId=None)
+        with self.rest.client() as client:
+            status = get_dataset_version_status(client, "lake", "training", "samples", 7)
+            self.assertEqual(status.state, "DEFINED")
+            self.assertEqual(status.read_strategy, "MATERIALIZED")
+            self.assertIsNone(status.row_count)
+            self.assertIsNone(status.manifest_sha256)
+            with self.assertRaisesRegex(ProtocolError, "not published"):
+                get_materialized_dataset_manifest(client, "lake", "training", "samples", 7)
 
     def test_pending_or_changed_manifest_is_not_admitted(self):
         self.rest.manifest["state"] = "RETIRED"
