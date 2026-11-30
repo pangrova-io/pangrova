@@ -29,9 +29,18 @@ public final class ObjectStoreS3ClientPolicy {
 
     /** Applies the bounded call, attempt, connection and socket timeouts used for object-store clients. */
     public static void configure(S3ClientBuilder builder) {
-        builder.overrideConfiguration(config -> config
-                .apiCallTimeout(CALL_TIMEOUT)
-                .apiCallAttemptTimeout(ATTEMPT_TIMEOUT));
+        configure(builder, false);
+    }
+
+    /** Conditional create uses exactly one transport attempt; ambiguous responses remain failures. */
+    static void configure(S3ClientBuilder builder, boolean singleAttempt) {
+        builder.overrideConfiguration(config -> {
+            config.apiCallTimeout(CALL_TIMEOUT).apiCallAttemptTimeout(ATTEMPT_TIMEOUT);
+            if (singleAttempt) {
+                config.retryStrategy(software.amazon.awssdk.retries.StandardRetryStrategy.builder()
+                        .maxAttempts(1).build());
+            }
+        });
         builder.httpClientBuilder(ApacheHttpClient.builder()
                 .maxConnections(MAX_CONNECTIONS)
                 .connectionTimeout(CONNECT_TIMEOUT)

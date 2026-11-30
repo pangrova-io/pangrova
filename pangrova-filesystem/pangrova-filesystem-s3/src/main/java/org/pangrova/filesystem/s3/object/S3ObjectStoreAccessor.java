@@ -61,6 +61,8 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
     private final S3Client client;
     private final S3Presigner presigner;
     private final java.util.Set<String> conditionalDeleteEndpoints;
+    private final java.util.function.Supplier<S3Client> conditionalCreateClient;
+    private final java.util.Set<String> conditionalCreateEndpoints;
 
     public S3ObjectStoreAccessor(S3Client client) {
         this(client, null);
@@ -80,9 +82,18 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
      */
     public S3ObjectStoreAccessor(S3Client client, S3Presigner presigner,
             java.util.Set<String> conditionalDeleteEndpoints) {
+        this(client, presigner, conditionalDeleteEndpoints, null, java.util.Set.of());
+    }
+
+    S3ObjectStoreAccessor(S3Client client, S3Presigner presigner,
+            java.util.Set<String> conditionalDeleteEndpoints,
+            java.util.function.Supplier<S3Client> conditionalCreateClient,
+            java.util.Set<String> conditionalCreateEndpoints) {
         this.client = java.util.Objects.requireNonNull(client, "client");
         this.presigner = presigner;
         this.conditionalDeleteEndpoints = java.util.Set.copyOf(conditionalDeleteEndpoints);
+        this.conditionalCreateClient = conditionalCreateClient;
+        this.conditionalCreateEndpoints = java.util.Set.copyOf(conditionalCreateEndpoints);
     }
 
     @Override
@@ -134,48 +145,69 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
         if (expectedVersion != null && !expectedVersion.equals(current.providerVersion())) {
             throw precondition("Version precondition failed for '" + path + "'");
         }
-        if (offset < 0 || offset > current.size() || length < -1 || length > current.size() - offset) {
-            throw new PangrovaException(PangrovaErrorCode.FILE_PATH_INVALID,
-                    "Requested range is outside '" + path + "'");
+        return openPinnedRange(location, current, offset, length);
+    }
+
+    @Override
+    public InputStream openExactVersionRange(ObjectLocation location, FileStat admitted,
+            long offset, long length) throws IOException {
+        if (admitted.immutableVersionId() == null) {
+            throw precondition("Exact S3 range requires an immutable provider version");
         }
-        long expectedLength = length < 0 ? current.size() - offset : length;
+        return openPinnedRange(location, admitted, offset, length);
+    }
+
+    private InputStream openPinnedRange(ObjectLocation location, FileStat current, long offset, long length)
+            throws IOException {
+        String path = current.path();
+        String key = location.key(path);
+        long expectedLength = checkedRangeLength(current, offset, length);
         if (expectedLength == 0) return InputStream.nullInputStream();
-        GetObjectRequest.Builder request = GetObjectRequest.builder()
-                .bucket(location.profile().bucket())
-                .key(key);
-        String versionId = realVersionId(pinned.versionId());
-        if (versionId != null) {
-            request.versionId(versionId);
+        long end = offset + expectedLength - 1;
+        var request = GetObjectRequest.builder().bucket(location.profile().bucket()).key(key)
+                .range("bytes=" + offset + "-" + end);
+        if (current.immutableVersionId() != null) {
+            request.versionId(current.immutableVersionId());
         } else if (current.etag() != null) {
             request.ifMatch(current.etag());
         }
-        long end = length < 0 ? current.size() - 1 : offset + length - 1;
-        if (current.size() > 0) {
-            request.range("bytes=" + offset + "-" + end);
-        }
         try {
-            ResponseInputStream<GetObjectResponse> stream =
-                    client.getObject(request.build());
-            GetObjectResponse response = stream.response();
-            if (versionId != null && !versionId.equals(response.versionId())) {
-                abort(stream);
-                throw precondition("Object version changed while opening '" + path + "'");
-            }
-            if (versionId == null && current.etag() != null
-                    && response.eTag() != null && !current.etag().equals(response.eTag())) {
-                abort(stream);
-                throw precondition("Object ETag changed while opening '" + path + "'");
-            }
-            if (!Long.valueOf(expectedLength).equals(response.contentLength())
-                    || !matchesRange(response.contentRange(), offset, end, current.size())) {
-                abort(stream);
-                throw precondition("Object response did not prove the requested byte window");
-            }
+            ResponseInputStream<GetObjectResponse> stream = client.getObject(request.build());
+            verifyRangeResponse(stream, current, offset, end, expectedLength);
             return new S3ObjectReadStream(stream, expectedLength);
         } catch (S3Exception failure) {
             throw translate("Failed to read '" + path + "'", failure);
         } catch (SdkException failure) {
             throw storageFailure("Failed to read '" + path + "'", failure);
+        }
+    }
+
+    private static long checkedRangeLength(FileStat current, long offset, long length) {
+        if (offset < 0 || offset > current.size() || length < -1 || length > current.size() - offset) {
+            throw new PangrovaException(PangrovaErrorCode.FILE_PATH_INVALID,
+                    "Requested range is outside '" + current.path() + "'");
+        }
+        return length < 0 ? current.size() - offset : length;
+    }
+
+    private static void verifyRangeResponse(ResponseInputStream<GetObjectResponse> stream, FileStat current,
+            long offset, long end, long expectedLength) {
+        GetObjectResponse response = stream.response();
+        String versionId = current.immutableVersionId();
+        if (Boolean.TRUE.equals(response.deleteMarker())
+                || (versionId != null && !versionId.equals(response.versionId()))) {
+            abort(stream);
+            throw precondition("Object version changed while opening '" + current.path() + "'");
+        }
+        if (versionId == null && current.etag() != null
+                && response.eTag() != null && !current.etag().equals(response.eTag())) {
+            abort(stream);
+            throw precondition("Object ETag changed while opening '" + current.path() + "'");
+        }
+        if (!Long.valueOf(expectedLength).equals(response.contentLength())
+                || !matchesRange(response.contentRange(), offset, end, current.size())) {
+            abort(stream);
+            throw precondition("Object response did not prove the requested byte window");
         }
     }
 
@@ -188,6 +220,67 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
                     && Long.parseLong(range.group(3)) == size;
         } catch (NumberFormatException invalid) {
             return false;
+        }
+    }
+
+    @Override
+    public boolean supportsExactConditionalCreate(ObjectLocation location) {
+        return conditionalCreateClient != null
+                && qualifiesConditionalCreate(location.profile(), conditionalCreateEndpoints);
+    }
+
+    static boolean qualifiesConditionalCreate(org.pangrova.filesystem.api.profile.StorageProfile profile,
+            java.util.Set<String> qualifiedEndpoints) {
+        if (profile.type() != StorageType.S3) return false;
+        String endpoint = profile.endpoint();
+        String region = profile.region().isEmpty() ? "us-east-1" : profile.region();
+        return endpoint.isEmpty() || endpoint.equals("https://s3." + region + ".amazonaws.com")
+                || (region.equals("us-east-1") && endpoint.equals("https://s3.amazonaws.com"))
+                || qualifiedEndpoints.contains(endpoint);
+    }
+
+    @Override
+    public java.util.Optional<FileStat> createIfAbsent(ObjectLocation location, String path,
+            InputStream data, long size, String contentType) throws IOException {
+        if (!supportsExactConditionalCreate(location)) {
+            throw new UnsupportedOperationException("S3 endpoint lacks qualified immutable conditional create");
+        }
+        if (size < 0) throw new IllegalArgumentException("Conditional object size must be known");
+        String key = location.key(path);
+        requireVersionedBucket(location);
+        var request = software.amazon.awssdk.services.s3.model.PutObjectRequest.builder()
+                .bucket(location.profile().bucket()).key(key).contentLength(size).ifNoneMatch("*");
+        if (contentType != null && !contentType.isBlank()) request.contentType(contentType);
+        PutObjectResponse response;
+        try {
+            // The owner supplies a dedicated no-retry client. A lost response
+            // must not turn a replay's 412 into a false first-attempt conflict.
+            response = conditionalCreateClient.get().putObject(
+                    request.build(), RequestBody.fromInputStream(data, size));
+        } catch (S3Exception failure) {
+            if (failure.statusCode() == PRECONDITION_FAILED) return java.util.Optional.empty();
+            throw storageFailure("S3 conditional creation is unacknowledged", failure);
+        } catch (SdkException failure) {
+            throw storageFailure("S3 conditional creation is unacknowledged", failure);
+        }
+        if (realVersionId(response.versionId()) == null) {
+            throw storageFailure("S3 conditional creation returned no immutable version", null);
+        }
+        var result = committedStat(location, path, response.versionId(), response.eTag());
+        if (result.size() != size || result.immutableVersionId() == null) {
+            throw storageFailure("S3 conditional creation did not prove the acknowledged version and length", null);
+        }
+        return java.util.Optional.of(result);
+    }
+
+    private void requireVersionedBucket(ObjectLocation location) {
+        try {
+            var versioning = client.getBucketVersioning(request -> request.bucket(location.profile().bucket()));
+            if (versioning.status() != software.amazon.awssdk.services.s3.model.BucketVersioningStatus.ENABLED) {
+                throw storageFailure("S3 conditional creation requires enabled bucket versioning", null);
+            }
+        } catch (SdkException failure) {
+            throw storageFailure("S3 versioning status unavailable", failure);
         }
     }
 
@@ -334,18 +427,34 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
             if (pageToken != null && !pageToken.isEmpty()) {
                 request.continuationToken(pageToken);
             }
-            ListObjectsV2Response response = client.listObjectsV2(request.build());
-            List<FileStat> files = response.contents().stream()
-                    .filter(object -> !object.key().equals(scopedPrefix))
-                    .map(object -> listing(location, object))
-                    .toList();
-            return new FileListing(files, response.isTruncated() != null
-                    && response.isTruncated() ? response.nextContinuationToken() : null);
+            return validatedListing(location, scopedPrefix, pageSize, client.listObjectsV2(request.build()));
         } catch (S3Exception failure) {
             throw translate("Failed to list '" + scopedPrefix + "'", failure);
         } catch (SdkException failure) {
             throw storageFailure("Failed to list '" + scopedPrefix + "'", failure);
         }
+    }
+
+    private static FileListing validatedListing(ObjectLocation location, String scopedPrefix, int pageSize,
+            ListObjectsV2Response response) {
+        if (response.contents().size() > pageSize) {
+            throw storageFailure("S3 list exceeded its requested page size", null);
+        }
+        var files = new ArrayList<FileStat>();
+        for (S3Object object : response.contents()) {
+            if (!object.key().startsWith(scopedPrefix)) {
+                throw storageFailure("S3 list returned an object outside its exact scope", null);
+            }
+            if (!object.key().endsWith("/")) {
+                files.add(listing(location, object));
+            }
+        }
+        boolean truncated = Boolean.TRUE.equals(response.isTruncated());
+        String next = truncated ? response.nextContinuationToken() : null;
+        if (truncated && (next == null || next.isBlank())) {
+            throw storageFailure("S3 list returned no continuation token", null);
+        }
+        return new FileListing(files, next);
     }
 
     @Override
@@ -520,7 +629,13 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
     private static FileStat listing(ObjectLocation location, S3Object object) {
         String key = object.key();
         String base = location.baseKey();
+        if (!base.isEmpty() && !key.startsWith(base + "/")) {
+            throw storageFailure("S3 list returned an object outside its warehouse", null);
+        }
         String path = base.isEmpty() ? key : key.substring(base.length() + 1);
+        if (!location.key(path).equals(key)) {
+            throw storageFailure("S3 list returned an invalid object key", null);
+        }
         // ListObjectsV2 does not report version ids, so the ETag is the only
         // provider identity available for recovery until a HEAD pins one.
         return new FileStat(path, object.size(), object.lastModified(), object.eTag(),

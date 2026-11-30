@@ -161,3 +161,40 @@ budget. SQL INSERT wrote an attempt-specific Lance file. Its byte count and
 SHA-256 matched the Worker fragment, and the published Paimon snapshot named
 that file. After a journal confirmation failure, a new Coordinator confirmed
 the original fingerprint and the same row remained readable.
+
+### Qualifying catalog-managed snapshot writes on S3 and OSS
+
+The pinned [1.4.1 commit request](https://github.com/apache/paimon/blob/release-1.4.1/paimon-api/src/main/java/org/apache/paimon/rest/requests/CommitTableRequest.java)
+carries a table ID, snapshot and partition statistics. It does **not** carry a
+base snapshot UUID. A server returning success to that request, a numeric
+snapshot ID, a filesystem rename, or a client reading the current head before
+sending the request does not prove that the original parent is still current.
+
+The internal `PaimonSnapshotCommitPolicy` checks the catalog-issued table incarnation,
+branch, immutable storage namespace, table directory, expected snapshot number
+and a catalog reference revision that must change on schema, route or branch changes,
+including rollback to an earlier snapshot. A prepared
+write seals the whole typed SDK request, including statistics, against its
+journal fingerprint. Snapshot properties can carry the parent and membership
+commitments; properties are not conditions unless the authoritative server
+enforces them. Reject unsealed writes and alternate writers that bypass this
+condition. No new public API, database catalog or storage route is installed.
+
+Exact object membership is shared with other formats at the level where the
+semantics really match: ordered object identity, acknowledged immutable backend
+version, byte length and content checksum within an independently identified
+storage namespace. The table format, not the byte store, determines which
+objects are actually reachable. Paimon's closure includes its branch schema,
+base/delta manifests and any changelog, index, statistics and selected data
+objects. Verify the sorted closure against trusted receipts in bounded memory
+and retain those rows. A digest alone is not enough to open a historical version.
+
+A PostgreSQL conformance test models **one** authoritative transaction over
+the head, accepted SDK request and immutable member rows. It checks competing
+writers, rollback before commit and lost-response recovery for separate S3 and
+OSS identities. It does not send cloud requests or qualify an external REST
+server. Production still requires a real catalog to enforce that same decision
+with the existing fenced write intent, complete SDK traversal, all writer paths
+and historical Native readers using the retained versions. Never run a shadow
+catalog beside a separately writable Paimon head. Both public object routes
+remain disabled until the independent deployment and recovery tests pass.

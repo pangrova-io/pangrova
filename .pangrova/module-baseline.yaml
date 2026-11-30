@@ -672,6 +672,7 @@ artifacts:
       pangrova-common: compile
       pangrova-connector-api: compile
       pangrova-connector-runtime: compile
+      pangrova-filesystem-api: compile
       pangrova-generation-codec: compile
       pangrova-persistence-query-api: compile
       pangrova-protocol: compile
@@ -682,6 +683,7 @@ artifacts:
         - pangrova-common
         - pangrova-connector-api
         - pangrova-connector-runtime
+        - pangrova-filesystem-api
         - pangrova-generation-codec
         - pangrova-persistence-query-api
         - pangrova-protocol
@@ -690,6 +692,7 @@ artifacts:
         - pangrova-batch
         - pangrova-common
         - pangrova-connector-api
+        - pangrova-filesystem-api
         - pangrova-generation-codec
         - pangrova-persistence-query-api
         - pangrova-protocol

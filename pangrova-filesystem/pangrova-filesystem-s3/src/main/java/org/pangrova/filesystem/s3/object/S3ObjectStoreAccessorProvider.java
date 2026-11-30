@@ -40,11 +40,13 @@ public final class S3ObjectStoreAccessorProvider implements ObjectStoreAccessorP
     private final AwsCredentialsProvider defaultCredentials;
     private final boolean ownsCredentials;
     private final java.util.Set<String> conditionalDeleteEndpoints;
+    private final java.util.Set<String> conditionalCreateEndpoints;
     private final ReentrantReadWriteLock lifecycle = new ReentrantReadWriteLock();
     private final CompletableFuture<Void> closeComplete = new CompletableFuture<>();
     private boolean closed;
     private final Map<StorageProfile, ObjectStoreAccessor> accessors = new ConcurrentHashMap<>();
     private final Map<StorageProfile, S3Client> clients = new ConcurrentHashMap<>();
+    private final Map<StorageProfile, S3Client> conditionalCreateClients = new ConcurrentHashMap<>();
     private final Map<StorageProfile, S3Presigner> presigners = new ConcurrentHashMap<>();
 
     /** Borrows the caller's credential provider; only this factory's clients are owned. */
@@ -64,7 +66,19 @@ public final class S3ObjectStoreAccessorProvider implements ObjectStoreAccessorP
 
     private S3ObjectStoreAccessorProvider(AwsCredentialsProvider defaultCredentials, boolean ownsCredentials,
             java.util.Set<String> conditionalDeleteEndpoints) {
+        this(defaultCredentials, ownsCredentials, conditionalDeleteEndpoints, java.util.Set.of());
+    }
+
+    /** Separately qualified custom endpoint cohorts; DELETE qualification does not prove CREATE. */
+    public S3ObjectStoreAccessorProvider(AwsCredentialsProvider defaultCredentials,
+            java.util.Set<String> conditionalDeleteEndpoints, java.util.Set<String> conditionalCreateEndpoints) {
+        this(defaultCredentials, false, conditionalDeleteEndpoints, conditionalCreateEndpoints);
+    }
+
+    private S3ObjectStoreAccessorProvider(AwsCredentialsProvider defaultCredentials, boolean ownsCredentials,
+            java.util.Set<String> conditionalDeleteEndpoints, java.util.Set<String> conditionalCreateEndpoints) {
         this.conditionalDeleteEndpoints = java.util.Set.copyOf(conditionalDeleteEndpoints);
+        this.conditionalCreateEndpoints = java.util.Set.copyOf(conditionalCreateEndpoints);
         this.defaultCredentials = Objects.requireNonNull(defaultCredentials,
                 "defaultCredentials must not be null");
         this.ownsCredentials = ownsCredentials;
@@ -98,11 +112,27 @@ public final class S3ObjectStoreAccessorProvider implements ObjectStoreAccessorP
             throw new PangrovaException(PangrovaErrorCode.FILE_STORAGE_UNAVAILABLE,
                     "S3 accessor provider cannot serve " + profile.type());
         }
-        return new S3ObjectStoreAccessor(s3Client(profile), s3Presigner(profile), conditionalDeleteEndpoints);
+        // Allocate a no-retry client only for an independently qualified endpoint.
+        java.util.function.Supplier<S3Client> conditional =
+                S3ObjectStoreAccessor.qualifiesConditionalCreate(profile, conditionalCreateEndpoints)
+                        ? () -> conditionalCreateClient(profile) : null;
+        return new S3ObjectStoreAccessor(s3Client(profile), s3Presigner(profile), conditionalDeleteEndpoints,
+                conditional, conditionalCreateEndpoints);
+    }
+
+    private S3Client conditionalCreateClient(StorageProfile profile) {
+        var lock = lifecycle.readLock();
+        lock.lock();
+        try {
+            if (closed) throw new IllegalStateException("Object store accessor factory is closed");
+            return conditionalCreateClients.computeIfAbsent(profile, value -> buildS3Client(value, true));
+        } finally {
+            lock.unlock();
+        }
     }
 
     private S3Client s3Client(StorageProfile profile) {
-        return clients.computeIfAbsent(profile, this::buildS3Client);
+        return clients.computeIfAbsent(profile, value -> buildS3Client(value, false));
     }
 
     private S3Presigner s3Presigner(StorageProfile profile) {
@@ -119,7 +149,7 @@ public final class S3ObjectStoreAccessorProvider implements ObjectStoreAccessorP
         return builder.build();
     }
 
-    private S3Client buildS3Client(StorageProfile profile) {
+    private S3Client buildS3Client(StorageProfile profile, boolean singleAttempt) {
         var builder = S3Client.builder()
                 .region(Region.of(profile.region().isEmpty() ? DEFAULT_REGION : profile.region()))
                 .credentialsProvider(credentials(profile))
@@ -128,7 +158,7 @@ public final class S3ObjectStoreAccessorProvider implements ObjectStoreAccessorP
         if (!profile.endpoint().isEmpty()) {
             builder.endpointOverride(URI.create(profile.endpoint()));
         }
-        ObjectStoreS3ClientPolicy.configure(builder);
+        ObjectStoreS3ClientPolicy.configure(builder, singleAttempt);
         return builder.build();
     }
 
@@ -186,9 +216,11 @@ public final class S3ObjectStoreAccessorProvider implements ObjectStoreAccessorP
             closed = true;
             owned.addAll(presigners.values());
             owned.addAll(clients.values());
+            owned.addAll(conditionalCreateClients.values());
             if (ownsCredentials && defaultCredentials instanceof AutoCloseable closeable) owned.add(closeable);
             presigners.clear();
             clients.clear();
+            conditionalCreateClients.clear();
             accessors.clear();
         } finally {
             lock.unlock();

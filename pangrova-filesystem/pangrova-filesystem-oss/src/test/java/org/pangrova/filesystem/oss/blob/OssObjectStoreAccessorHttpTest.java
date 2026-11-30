@@ -55,6 +55,14 @@ class OssObjectStoreAccessorHttpTest {
             try (var input = accessor.openRange(location, "part", 1, 2, original.immutableVersionId())) {
                 assertThat(input.readAllBytes()).containsExactly(2, 3);
             }
+            try (var input = accessor.openExactVersionRange(location, original, 1, 2)) {
+                assertThat(input.readAllBytes()).containsExactly(2, 3);
+            }
+            int writes = http.puts.get();
+            assertThat(accessor.supportsExactConditionalCreate(location)).isFalse();
+            assertThatThrownBy(() -> accessor.createIfAbsent(location, "new", new ByteArrayInputStream(first),
+                    first.length, null)).isInstanceOf(UnsupportedOperationException.class);
+            assertThat(http.puts).hasValue(writes);
             assertThatThrownBy(() -> accessor.delete(location, "part", null)).isInstanceOf(PangrovaException.class);
             assertThatThrownBy(() -> accessor.reclaimExactVersion(location, "part",
                     original.immutableVersionId(), 4, digest(second))).isInstanceOf(PangrovaException.class);

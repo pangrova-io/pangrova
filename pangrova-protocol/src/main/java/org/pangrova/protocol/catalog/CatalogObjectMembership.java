@@ -1,0 +1,112 @@
+package org.pangrova.protocol.catalog;
+
+import org.pangrova.common.crypto.Sha256Digests;
+
+import java.net.URI;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.Arrays;
+import java.util.HexFormat;
+import java.util.Iterator;
+import java.util.Objects;
+
+/**
+ * Versioned commitment to a format-selected set of immutable objects. This is neither a
+ * publication authority nor a complete manifest traversal; formats supply the required keys,
+ * and the catalog supplies independently acknowledged receipts. No SDK or credentials enter the wire identity.
+ */
+public final class CatalogObjectMembership {
+    private static final int MAX_TEXT = 8192;
+    private final Scope scope;
+    private final String digest;
+
+    private CatalogObjectMembership(Scope scope, String digest) {
+        this.scope = scope;
+        this.digest = digest;
+    }
+
+    /** Immutable storage deployment identity, excluding renewable credentials, and one exact table directory. */
+    public record Scope(String namespaceId, String tableRoot) {
+        public Scope {
+            bytes(namespaceId);
+            bytes(tableRoot);
+            CatalogObjectScope.canonical(URI.create(tableRoot).getScheme(), tableRoot);
+            if (tableRoot.endsWith("/")) throw new IllegalArgumentException("Expected an exact table directory");
+        }
+    }
+
+    /** Exact format-selected object. A size of -1 means the source metadata did not specify a size. */
+    public record Required(String uri, long expectedBytes) {
+        public Required {
+            bytes(uri);
+            if (expectedBytes < -1) throw new IllegalArgumentException("Invalid selected object size");
+        }
+    }
+
+    /** Storage acknowledgment in an explicit deployment; version IDs are opaque, not ETags or current key metadata. */
+    public record Receipt(String namespaceId, String uri, String version, long bytes, String sha256) {
+        public Receipt {
+            CatalogObjectMembership.bytes(namespaceId);
+            CatalogObjectMembership.bytes(uri);
+            CatalogObjectMembership.bytes(version);
+            if (version.equals("null") || bytes < 0 || !Sha256Digests.isSha256Hex(sha256)) {
+                throw new IllegalArgumentException("Invalid immutable object receipt");
+            }
+        }
+    }
+
+    /** Only reveal the seal for the same authority and root that supplied the admitted rows. */
+    public String digest(Scope expected) {
+        if (!scope.equals(expected)) throw new IllegalArgumentException("Membership belongs to another namespace");
+        return digest;
+    }
+
+    /**
+     * Both cursors are unique URIs sorted by unsigned UTF-8 bytes. No complete list or object is buffered.
+     * Canonical v1: big-endian u32-length-prefixed UTF-8 domain, namespace, root, then for each required
+     * object its length-prefixed URI and version, u64 byte size, and 32 raw SHA-256 bytes.
+     */
+    public static CatalogObjectMembership verify(Scope scope, Iterator<Required> selected, Iterator<Receipt> trusted) {
+        Objects.requireNonNull(scope);
+        String scheme = URI.create(scope.tableRoot()).getScheme();
+        var hash = Sha256Digests.sha256();
+        field(hash, bytes("pangrova-catalog-object-members-v1"));
+        field(hash, bytes(scope.namespaceId()));
+        field(hash, bytes(scope.tableRoot()));
+        byte[] previous = null;
+        while (selected.hasNext()) {
+            Required item = selected.next();
+            byte[] path = bytes(CatalogObjectScope.object(scheme, scope.tableRoot(), item.uri()));
+            if (previous != null && Arrays.compareUnsigned(previous, path) >= 0) {
+                throw new IllegalArgumentException("Closure must contain unique ordered object identities");
+            }
+            if (!trusted.hasNext()) throw new IllegalArgumentException("Missing immutable object receipt");
+            var member = trusted.next();
+            if (!scope.namespaceId().equals(member.namespaceId()) || !item.uri().equals(member.uri())
+                    || (item.expectedBytes() >= 0 && item.expectedBytes() != member.bytes())) {
+                throw new IllegalArgumentException("Object receipt does not match closure or namespace");
+            }
+            field(hash, path);
+            field(hash, bytes(member.version()));
+            hash.update(ByteBuffer.allocate(Long.BYTES).putLong(member.bytes()).array());
+            hash.update(HexFormat.of().parseHex(member.sha256()));
+            previous = path;
+        }
+        if (trusted.hasNext()) throw new IllegalArgumentException("Unselected immutable object receipts");
+        return new CatalogObjectMembership(scope, HexFormat.of().formatHex(hash.digest()));
+    }
+
+    private static byte[] bytes(String text) {
+        if (text == null || text.isBlank() || text.length() > MAX_TEXT || text.indexOf('\0') >= 0
+                || !StandardCharsets.UTF_8.newEncoder().canEncode(text)) {
+            throw new IllegalArgumentException("Invalid object identity component");
+        }
+        return text.getBytes(StandardCharsets.UTF_8);
+    }
+
+    private static void field(MessageDigest hash, byte[] bytes) {
+        hash.update(ByteBuffer.allocate(Integer.BYTES).putInt(bytes.length).array());
+        hash.update(bytes);
+    }
+}

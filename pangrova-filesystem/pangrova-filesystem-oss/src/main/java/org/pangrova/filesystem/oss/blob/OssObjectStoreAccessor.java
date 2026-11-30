@@ -111,6 +111,16 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
                                  String expectedVersion) throws IOException {
         String expected = expectedVersion == null ? null : requireVersion(expectedVersion);
         FileStat pinned = stat(location, path, expected);
+        return openExactVersionRange(location, pinned, offset, length);
+    }
+
+    @Override
+    public InputStream openExactVersionRange(ObjectLocation location, FileStat pinned,
+            long offset, long length) throws IOException {
+        String path = pinned.path();
+        requireVersion(pinned.immutableVersionId());
+        // Bind location before the empty-range shortcut as well.
+        String key = objectKey(location, path);
         long size = pinned.size();
         if (offset < 0 || offset > size || length < -1 || length > size - offset) {
             throw new PangrovaException(PangrovaErrorCode.FILE_PATH_INVALID, "OSS range is outside the object");
@@ -120,7 +130,7 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
         long end = offset + count - 1;
         try {
             var result = client.getObject(GetObjectRequest.newBuilder().bucket(profile.bucket())
-                    .key(objectKey(location, path)).versionId(pinned.immutableVersionId())
+                    .key(key).versionId(pinned.immutableVersionId())
                     .range("bytes=" + offset + "-" + end).build(), ONCE);
             return verifiedBody(result, pinned.immutableVersionId(), count,
                     "bytes " + offset + "-" + end + "/" + size);

@@ -97,6 +97,63 @@ their provider identity through receipts, and never infer exact version from the
 current object name or ETag. REST-vended credentials require an independently
 qualified authority path.
 
+#### Immutable versions and conditional publication are separate capabilities
+
+A versioned object is not automatically a conditional commit primitive. Amazon
+S3 permits a conditional PUT against the current live key and returns an
+immutable version in a version-enabled bucket. A delete marker can make the key
+appear absent, so catalog ownership must still prohibit reusing a retained
+metadata identity. Pangrova's exact conditional-create candidate checks bucket
+versioning, disables write replay after an uncertain response, and verifies the
+acknowledged version rather than a later current HEAD.
+
+OSS versioning is equally important for historical reads and retention, but its
+native PUT does not support standard conditional request headers; the OSS
+forbid-overwrite option is ineffective when versioning is enabled or suspended.
+Never approximate this capability with HEAD followed by PUT, rename/copy/delete,
+or an S3 protocol alias. Versioned OSS table publication requires a separate
+authoritative catalog/commit decision with unique staged object identity,
+acknowledged version receipts and fenced pointer publication. External writers
+must participate in the same format/catalog commit authority.
+
+A provider-neutral Paimon FileIO candidate reuses the common object accessor
+for bounded metadata staging, exact version-pinned seek/range reads and genuine
+S3 conditional create. OSS conditional metadata creation is rejected without
+issuing a write. The candidate does not provide mutable hint replacement,
+atomic rename, empty directory creation or destructive metadata cleanup. Its
+per-open version pin prevents a read from mixing object replacements but is
+not a durable historical table-version proof; retained metadata object
+membership and full commit/recovery qualification remain required. Both public
+Paimon object-storage routes remain gated.
+
+Do not enable Paimon object storage from SDK construction or a local wire test.
+Require the following complete chain on the same committed revision:
+
+1. One authoritative catalog snapshot CAS with exact table incarnation, base
+   snapshot, commit identity and accepted manifest membership. For versioned
+   OSS, a database lock alone is insufficient if a stale writer can still
+   overwrite a metadata path after losing ownership.
+2. Durable binding of every retained snapshot's selected metadata/data
+   objects to their acknowledged immutable backend versions; historical
+   reads use those versions, not a newly observed current key.
+3. Fenced recovery of uncertain writes and snapshot commits, current catalog
+   authorization at admission, and physical query/Worker drain before source
+   release. Reclaim only proven unreachable exact versions.
+4. Independent Coordinator and Native Workers with real configured S3 and
+   OSS. Exercise concurrent writers, process loss after object PUT and
+   before catalog CAS, replay of ambiguous commits, credential rotation,
+   object replacement, retained historical reads, and safe retirement.
+   External writers must use the same publication authority.
+
+The upstream [Paimon 1.4 concurrency contract](https://paimon.apache.org/docs/1.4/concepts/concurrency-control/)
+distinguishes object-store rename from atomic filesystem rename; catalog
+locking or a qualified catalog-managed commit mechanism is required rather
+than assuming a filesystem rename preserves snapshot concurrency.
+
+Provider references: [Amazon S3 conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html),
+[OSS PutObject](https://www.alibabacloud.com/help/en/oss/developer-reference/putobject),
+and [OSS unsupported PUT conditions](https://www.alibabacloud.com/help/en/oss/user-guide/0017-00000245).
+
 Upstream references: [Iceberg SDK OSSFileIO](https://iceberg.apache.org/javadoc/nightly/org/apache/iceberg/aliyun/oss/OSSFileIO.html),
 [Paimon 1.4 filesystem plugins](https://paimon.apache.org/docs/1.4/maintenance/filesystems/),
 [Lance object-store configuration](https://lance.org/guide/object_store/), and

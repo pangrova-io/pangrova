@@ -638,7 +638,7 @@ artifacts:
     packageRoots: [org.pangrova.connector.paimon]
     testPackageRoots: [org.pangrova.testfixtures.tableformat]
     exports: [org.pangrova.connector.paimon]
-    allowedImports: [pangrova-common, pangrova-protocol, pangrova-types, pangrova-batch, pangrova-connector-api, pangrova-persistence-query-api, pangrova-connector-runtime, pangrova-generation-codec]
+    allowedImports: [pangrova-common, pangrova-protocol, pangrova-types, pangrova-batch, pangrova-connector-api, pangrova-persistence-query-api, pangrova-connector-runtime, pangrova-generation-codec, pangrova-filesystem-api]
     forbiddenImports: [pangrova-coordination-control, pangrova-worker, pangrova-planner, pangrova-metadata-catalog, pangrova-materialization-lifecycle]
     providers:
       org.pangrova.connector.api.plugin.ConnectorFactory:

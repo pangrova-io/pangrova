@@ -38,6 +38,32 @@ public interface ObjectStoreAccessor {
     InputStream openRange(ObjectLocation location, String path, long offset, long length,
             String expectedVersion) throws IOException;
 
+    /**
+     * Opens bytes of an already admitted immutable provider generation. Never
+     * substitutes the current object or an ETag for the exact version.
+     */
+    default InputStream openExactVersionRange(ObjectLocation location, FileStat admitted,
+            long offset, long length) throws IOException {
+        throw new UnsupportedOperationException("Exact immutable range reads are unavailable");
+    }
+
+    /** Reports a qualified immutable conditional-create contract, not generic PUT support. */
+    default boolean supportsExactConditionalCreate(ObjectLocation location) {
+        return false;
+    }
+
+    /**
+     * Creates an object atomically only when there is no current live object
+     * at the key and returns its acknowledged immutable provider version.
+     * Historical versions or delete markers do not prove the key was never used.
+     * Empty means a definitive first-attempt precondition
+     * conflict only; an uncertain write throws. Never implement as HEAD+PUT.
+     */
+    default java.util.Optional<FileStat> createIfAbsent(ObjectLocation location, String path,
+            InputStream data, long size, String contentType) throws IOException {
+        throw new UnsupportedOperationException("Exact immutable conditional create is unavailable");
+    }
+
     /** Writes a complete object and returns its observed metadata. */
     FileStat put(ObjectLocation location, String path, InputStream data, long size,
             String contentType) throws IOException;
