@@ -220,7 +220,9 @@ does not establish immutable Native storage authority.
 
 The OSS provider is separate from Native Iceberg table storage. This scoped
 Iceberg deployment does not qualify OSS-backed reads/writes or exact-version
-Training Dataset artifacts.
+Training Dataset artifacts. Native OSS locations are rejected rather than
+translated into S3 by the Worker, including metadata and prefetch. Provider
+connectivity alone does not establish Native SQL read/write acceptance.
 
 ### Option C: MinIO (Self-Hosted)
 
@@ -611,9 +613,6 @@ DROP SCHEMA lakehouse.test;
 # Check that files were created in the object store
 # AWS S3:
 aws s3 ls s3://my-lakehouse-bucket/warehouse/test/hello/ --recursive
-
-# OSS:
-ossutil ls oss://my-oss-bucket/warehouse/test/hello/ -s
 
 # MinIO:
 mc ls myminio/pangrova-data/warehouse/test/hello/

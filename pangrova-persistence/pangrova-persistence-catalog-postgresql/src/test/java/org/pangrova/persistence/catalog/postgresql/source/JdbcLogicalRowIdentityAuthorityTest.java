@@ -25,6 +25,95 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /** Real PostgreSQL allocator test; the epoch is fixture-only, not a qualified Native activation. */
 class JdbcLogicalRowIdentityAuthorityTest {
     @Test
+    void legacyPublicationAndEpochCannotCrossEachOtherAndIdsCannotBeForgotten() throws Exception {
+        var source = MigratedPostgres.create();
+        String fingerprint = "a".repeat(64);
+        String epoch = "INSERT INTO managed_source_logical_row_epochs VALUES ('c','inc','t','id',1,1,'"
+                + fingerprint + "',1,'_pangrova_logical_row_id',7,decode(repeat('ab',32),'hex'),4)";
+        try (var connection = source.getConnection(); var statement = connection.createStatement()) {
+            statement.execute("INSERT INTO managed_source_schemas VALUES ('c','inc','t','db')");
+            statement.execute("INSERT INTO managed_source_heads VALUES ('c','inc','t','db','items','id',"
+                    + "'/tmp/items.lance',1,2,1,3,decode(repeat('ab',32),'hex'),decode('01','hex'))");
+            statement.execute("INSERT INTO managed_source_publications(fingerprint,execution_id,catalog_name,"
+                    + "catalog_incarnation,catalog_revision,tenant_id,schema_name,table_name,table_id,dataset_uri,"
+                    + "generation,base_revision,base_version,state,manifest_relative_path,published_version,"
+                    + "schema_sha256,manifest_sha256,manifest_size,naming_scheme,row_count,payload,"
+                    + "intent_owner_id,intent_owner_incarnation,intent_owner_token) VALUES ('" + fingerprint
+                    + "','first','c','inc',1,'t','db','items','id','/tmp/items.lance',1,1,0,'ACCEPTED',"
+                    + "'_pangrova/first.manifest',1,decode(repeat('ab',32),'hex'),decode(repeat('cd',32),'hex'),"
+                    + "1024,'V2',3,decode('01','hex'),'owner','process',1)");
+            String pending = "INSERT INTO managed_source_publications(fingerprint,execution_id,catalog_name,"
+                    + "catalog_incarnation,catalog_revision,tenant_id,schema_name,table_name,table_id,dataset_uri,"
+                    + "generation,base_revision,base_version,state,manifest_relative_path,published_version,"
+                    + "schema_sha256,intent_owner_id,intent_owner_incarnation,intent_owner_token) VALUES "
+                    + "(repeat('b',64),'legacy','c','inc',1,'t','db','items','id','/tmp/items.lance',1,2,1,"
+                    + "'PREPARING','_pangrova/legacy.manifest',2,decode(repeat('ab',32),'hex'),'owner','process',1)";
+            requireSerializedRejection(source, pending, epoch, "unpublished source candidate");
+            statement.execute("UPDATE managed_source_publications SET state='ABORTED' WHERE execution_id='legacy'");
+            requireSerializedRejection(source, epoch, pending.replace("'legacy'", "'new-legacy'")
+                    .replace("repeat('b',64)", "repeat('c',64)"), "logical row identity proof");
+            assertThatThrownBy(() -> statement.execute("UPDATE managed_source_publications SET state='PREPARING' "
+                    + "WHERE execution_id='legacy'")).isInstanceOf(java.sql.SQLException.class)
+                    .hasMessageContaining("logical row identity proof");
+            statement.execute("UPDATE managed_source_publications SET state='ACCEPTED' WHERE execution_id='first'");
+            statement.execute("UPDATE managed_source_logical_row_epochs SET next_row_id=5");
+            assertThatThrownBy(() -> statement.execute("UPDATE managed_source_logical_row_epochs SET next_row_id=4"))
+                    .isInstanceOf(java.sql.SQLException.class).hasMessageContaining("immutable");
+            assertThatThrownBy(() -> statement.execute("DELETE FROM managed_source_logical_row_epochs"))
+                    .isInstanceOf(java.sql.SQLException.class).hasMessageContaining("cannot be removed");
+        }
+    }
+
+    private static void requireSerializedRejection(javax.sql.DataSource source, String winnerSql, String loserSql,
+            String reason) throws Exception {
+        var executor = Executors.newSingleThreadExecutor();
+        try (var winner = source.getConnection(); var observe = source.getConnection();
+                var winningSql = winner.createStatement()) {
+            winner.setAutoCommit(false);
+            winningSql.execute(winnerSql);
+            var pid = new java.util.concurrent.CompletableFuture<Integer>();
+            var losing = executor.submit(() -> {
+                try (var loser = source.getConnection(); var sql = loser.createStatement()) {
+                    try (var id = sql.executeQuery("SELECT pg_backend_pid()")) {
+                        id.next();
+                        pid.complete(id.getInt(1));
+                    }
+                    sql.execute(loserSql);
+                    throw new AssertionError("Conflicting logical row operation unexpectedly succeeded");
+                } catch (java.sql.SQLException failure) {
+                    return failure.getMessage();
+                }
+            });
+            try {
+                int loserPid = pid.get(10, TimeUnit.SECONDS);
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                boolean blocked = false;
+                try (var query = observe.prepareStatement("SELECT cardinality(pg_blocking_pids(?))")) {
+                    query.setInt(1, loserPid);
+                    while (System.nanoTime() < deadline) {
+                        try (var rows = query.executeQuery()) {
+                            if (rows.next() && rows.getInt(1) > 0) {
+                                blocked = true;
+                                break;
+                            }
+                        }
+                        if (losing.isDone()) break;
+                        TimeUnit.MILLISECONDS.sleep(20);
+                    }
+                }
+                assertThat(blocked).as("competing transaction waits for the same source head").isTrue();
+                winner.commit();
+                assertThat(losing.get(10, TimeUnit.SECONDS)).contains(reason);
+            } finally {
+                winner.rollback();
+            }
+        } finally {
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test
     void concurrentRangesAreDisjointAndReplayIsExactAcrossOwnerAndHeadChanges() throws Exception {
         var source = MigratedPostgres.create();
         var deployment = new SourceCatalogDeployment("rowids", UUID.randomUUID().toString(), 1);

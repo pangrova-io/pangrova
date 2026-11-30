@@ -10,6 +10,9 @@ import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadStrategy;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSchemaIdentity;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import java.util.Objects;
 import java.util.Map;
 import java.util.Optional;
@@ -24,24 +27,39 @@ final class TrainingDatasetSourceRetention {
         this.catalogs = Objects.requireNonNull(catalogs);
     }
 
-    Source observe(QualifiedTableName name, String snapshot, ConnectorSession session) {
-        ConnectorMetadata metadata = metadata(name, session);
-        TableIdentity identity = identity(metadata, name, session);
-        // The first supported cohort uses Iceberg's durable format UUID and physical tags.
-        // Do not advertise a connector based only on a name-derived or unqualified token.
-        if (!identity.format().equals("ICEBERG") || !identity.hasFormatUuid()) {
-            throw new IllegalStateException("Training Dataset retained-source cohort requires an Iceberg UUID");
+    Source observe(QualifiedTableName name, String snapshot, ConnectorSession session,
+            ReadStrategy strategy, ConnectorReadSelection selected) {
+        var metadata = metadata(name, session);
+        if (!selected.declaration().metadata().table().equals(new SchemaTableName(name.schema(), name.table()))
+                || selected.snapshotId().isEmpty()
+                || !Long.toString(selected.snapshotId().getAsLong()).equals(snapshot)) {
+            throw new IllegalStateException("Dataset read selection does not match its declared source version");
         }
-        provider(metadata);
+        metadata.validateReadBinding(session, selected);
+        var identity = selected.schemaIdentity().map(ConnectorReadSchemaIdentity::tableIdentity)
+                .or(() -> selected.handle().tableIdentity()).orElseThrow(
+                        () -> new IllegalStateException("Dataset selection lacks exact physical table identity"));
+        requireSupported(strategy, identity.format());
+        if (!identity.hasFormatUuid() || ("LANCE".equals(identity.format())
+                && !selected.sourceIdentity().matches("lance-v1:[0-9a-f]{64}:[0-9a-f]{64}"))) {
+            throw new IllegalStateException("Dataset source lacks accepted incarnation or manifest evidence");
+        }
+        provider(metadata, session);
         return new Source(name.toString(), snapshot, identity.format(), identity.formatTableUuid(),
                 identity.location(), identity.schemaFingerprint());
+    }
+
+    static void requireSupported(ReadStrategy strategy, String format) {
+        if (!"ICEBERG".equals(format) && !(strategy == ReadStrategy.SNAPSHOT && "LANCE".equals(format))) {
+            throw new IllegalStateException("Dataset retained read strategy is not qualified for this source format");
+        }
     }
 
     void pin(Source source, String ownerId, ConnectorSession session) {
         QualifiedTableName name = name(source);
         ConnectorMetadata metadata = metadata(name, session);
         requireIncarnation(source, identity(metadata, name, session));
-        SnapshotPinProvider provider = provider(metadata);
+        SnapshotPinProvider provider = provider(metadata, session);
         SnapshotPinOwner owner = SnapshotPinOwner.fromId(ownerId);
         provider.pinRetainedSnapshot(name.catalog(), name.schema(), name.table(),
                 source.snapshot(), owner, expected(source));
@@ -54,7 +72,7 @@ final class TrainingDatasetSourceRetention {
         QualifiedTableName name = name(source);
         ConnectorMetadata metadata = metadata(name, session);
         requireIncarnation(source, identity(metadata, name, session));
-        provider(metadata).validateRetainedSnapshot(name.catalog(), name.schema(), name.table(),
+        provider(metadata, session).validateRetainedSnapshot(name.catalog(), name.schema(), name.table(),
                 source.snapshot(), SnapshotPinOwner.fromId(ownerId), expected(source));
         requireIncarnation(source, identity(metadata, name, session));
     }
@@ -62,9 +80,18 @@ final class TrainingDatasetSourceRetention {
     void unpin(Source source, String ownerId, ConnectorSession session) {
         QualifiedTableName name = name(source);
         ConnectorMetadata metadata = metadata(name, session);
-        requireIncarnation(source, identity(metadata, name, session));
-        provider(metadata).unpinRetainedSnapshot(name.catalog(), name.schema(), name.table(),
+        // The provider owns the exact physical guard; a same-name replacement is not the owner of this hold.
+        provider(metadata, session).unpinRetainedSnapshot(name.catalog(), name.schema(), name.table(),
                 source.snapshot(), SnapshotPinOwner.fromId(ownerId), expected(source));
+    }
+
+    boolean revokeUnconfirmed(Version version) {
+        var source = version.definition().source();
+        var name = name(source);
+        var session = retainedSession(version);
+        return provider(metadata(name, session), session).revokeUnconfirmedRetainedSnapshot(
+                name.catalog(), name.schema(), name.table(), source.snapshot(),
+                SnapshotPinOwner.fromId(version.definition().pinOwner()), expected(source));
     }
 
     private static TableIdentity expected(Source source) {
@@ -79,8 +106,8 @@ final class TrainingDatasetSourceRetention {
         return catalogs.getCatalog(name.catalog()).getMetadata(session);
     }
 
-    private static SnapshotPinProvider provider(ConnectorMetadata metadata) {
-        return metadata.getIndexSupport().flatMap(support -> support.getSnapshotPinProvider())
+    private static SnapshotPinProvider provider(ConnectorMetadata metadata, ConnectorSession session) {
+        return metadata.getRetainedSnapshotPinProvider(session)
                 .orElseThrow(() -> new IllegalStateException("Connector does not provide durable snapshot holds"));
     }
 

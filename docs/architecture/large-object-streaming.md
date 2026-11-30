@@ -113,6 +113,17 @@ Do not treat an ETag as SHA-256 or a transport byte count as model consumption.
   buffers and a file-backed draft, but single PUT publication must not be
   presented as unrestricted multi-GiB managed import. Extend the shared
   provider multipart publication contract rather than build a second uploader.
+- Native OSS has an opt-in range reader under
+  `pangrova-worker-native/test-tools/oss-range-qualification`. It matches an
+  admitted split to its exact Worker-local tenant/catalog authority and bounds
+  bytes, calls and deadline through lease retirement. Each admitted range
+  consumes the existing Native task-wide object-read budget, including
+  failed attempts, and task cancellation drains across credential generations.
+  Its loopback TLS suite checks immutable reads, shared budget accounting
+  and local cancellation/drain.
+  Public Native dispatch remains off pending pinned full Worker, actual
+  provider and format qualification. Read receipts confer no retention,
+  catalog publication or delete authority.
 - Current pinned Lance writer compatibility is narrower than Blob v2. Keep
   unsupported file versions or retention semantics disabled until real
   Native SDK, object identity, and maintenance compatibility are qualified.

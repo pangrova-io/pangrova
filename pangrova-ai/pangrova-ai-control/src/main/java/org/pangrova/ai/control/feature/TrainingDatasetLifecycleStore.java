@@ -282,6 +282,12 @@ public interface TrainingDatasetLifecycleStore {
     /** Transitions after the retention deadline and only when all known read/build ownership has drained. */
     Optional<Version> claimSourceRelease(Key key, Instant now);
 
+    /** Applies a terminal connector proof only under the retired, never-published version's row lock. */
+    default boolean revokeUnconfirmedSource(Key key, Instant now,
+            java.util.function.Predicate<Version> terminalRevoke) {
+        return false;
+    }
+
     /** Records the exact completed source mutation; artifact reclaim remains a separate obligation. */
     Version markSourceReleased(Key key, String pinOwner, Instant now);
 

@@ -24,7 +24,19 @@ final class LanceSnapshotResolver {
         this.warehouse = Objects.requireNonNull(warehouse);
     }
 
+    record Selection(LanceTableHandle table,
+            Optional<org.pangrova.connector.api.metadata.AcceptedSourceSnapshot> publication) {
+        String sourceIdentity() {
+            return publication.map(reference -> "lance-v1:" + reference.membershipId() + ":"
+                    + LanceTableHandle.hex(reference.manifestSha256())).orElseGet(() -> table.tableId() + ":0");
+        }
+    }
+
     LanceTableHandle resolve(ConnectorSession session, LanceTableHandle selector) {
+        return select(session, selector).table();
+    }
+
+    Selection select(ConnectorSession session, LanceTableHandle selector) {
         if (!catalog.equals(selector.catalog()) || !selector.datasetUri().startsWith(warehouse + "/")) {
             throw new IllegalArgumentException("Lance snapshot belongs to another catalog or warehouse");
         }
@@ -37,7 +49,7 @@ final class LanceSnapshotResolver {
         if (selector.version() == 0) {
             // EMPTY is a selected snapshot, not a request to refresh to the latest publication.
             // The incarnation check above still rejects a dropped or replaced table.
-            return selector;
+            return new Selection(selector, Optional.empty());
         }
         var evidence = store.get().loadSnapshot(selector);
         var historical = evidence.table();
@@ -49,7 +61,7 @@ final class LanceSnapshotResolver {
                 || !MessageDigest.isEqual(page.manifestSha256(), evidence.manifestDigest())) {
             throw new IllegalStateException("Lance Native manifest differs from historical publication evidence");
         }
-        return historical;
+        return new Selection(historical, Optional.of(evidence.reference()));
     }
 
     private static void requireHistoricalIdentity(

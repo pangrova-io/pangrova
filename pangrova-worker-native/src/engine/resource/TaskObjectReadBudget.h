@@ -1,15 +1,32 @@
 #pragma once
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 
 namespace facebook::velox {
 class IoStats;
 }
 
 namespace pangrova::resource {
+
+// Atomic grant admission reports a typed refusal without a check-then-charge race.
+class ObjectReadRejected final : public std::runtime_error {
+ public:
+  enum class Reason { CANCELLED, EXHAUSTED };
+  explicit ObjectReadRejected(Reason reason)
+      : std::runtime_error(reason == Reason::CANCELLED ? "Task object read cancelled or released"
+                                                       : "Task object-store requested-read grant exhausted"),
+        reason_(reason) {}
+  Reason reason() const noexcept { return reason_; }
+
+ private:
+  const Reason reason_;
+};
 
 /** One admitted task grant. Counts backend requested ranges, including failed attempts. */
 class TaskObjectReadBudget final : public std::enable_shared_from_this<TaskObjectReadBudget> {
@@ -36,6 +53,7 @@ class TaskObjectReadBudget final : public std::enable_shared_from_this<TaskObjec
     Attempt& operator=(const Attempt&) = delete;
     void startCall() noexcept { ++calls_; }
     void completeCall(uint64_t bytes);
+
    private:
     friend class TaskObjectReadBudget;
     Attempt(std::shared_ptr<TaskObjectReadBudget> owner, uint64_t bytes, Operation operation) noexcept;
@@ -51,21 +69,25 @@ class TaskObjectReadBudget final : public std::enable_shared_from_this<TaskObjec
   facebook::velox::IoStats* s3IoStats();
   Attempt begin(uint64_t requested_bytes, Operation operation = Operation::PAYLOAD);
   void requestCancel();
-  bool stopped() const;
+  bool stopped() const noexcept;
   void stopAndDrain();
   // A coherent snapshot of admitted reservations and finished adapter operations.
   Counters snapshot() const;
   uint64_t requestedBytes() const { return snapshot().requested_bytes; }
   uint64_t completedReturnedBytes() const { return snapshot().returned_bytes; }
   uint64_t activeReads() const;
+
  private:
   const uint64_t limit_;
   mutable std::mutex mutex_;
   std::condition_variable drained_;
   Counters counters_;
-  std::unique_ptr<facebook::velox::IoStats> s3_io_stats_;
+  // SDK-specific telemetry is an optional extension. The cumulative accounting
+  // and drain fence do not depend on a Velox or provider SDK type definition.
+  std::shared_ptr<facebook::velox::IoStats> s3_io_stats_;
+  std::function<void(Counters&)> s3_metrics_;
   uint64_t active_ = 0;
-  bool stopped_ = false;
+  std::atomic_bool stopped_{false};
 };
 
 }  // namespace pangrova::resource

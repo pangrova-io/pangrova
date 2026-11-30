@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <stdexcept>
 #include <string_view>
 #include <unordered_map>
@@ -21,11 +22,14 @@ struct Aggregate {
 struct SourceStats {
   ScoreDirection direction;
   double weight;
+  std::vector<size_t> ordinals;
+  std::unordered_set<std::string_view> keys;
   double min_score{std::numeric_limits<double>::infinity()};
   double max_score{-std::numeric_limits<double>::infinity()};
 };
 
-using SourceMap = std::unordered_map<std::string, SourceStats>;
+// Lexicographic source order fixes floating-point addition and equal-rank payload selection.
+using SourceMap = std::map<std::string, SourceStats>;
 
 SourceMap validateInputs(
     const std::vector<Candidate>& candidates,
@@ -44,7 +48,6 @@ SourceMap validateInputs(
   }
 
   SourceMap source_map;
-  source_map.reserve(sources.size());
   for (const auto& source : sources) {
     if (source.source_id.empty() || !std::isfinite(source.weight) ||
         source.weight <= 0.0) {
@@ -52,16 +55,15 @@ SourceMap validateInputs(
     }
     if (!source_map.emplace(
             source.source_id,
-            SourceStats{source.score_direction, source.weight})
+            SourceStats{source.score_direction, source.weight, {}, {}})
              .second) {
       throw std::invalid_argument(
           "duplicate retrieval source configuration: " + source.source_id);
     }
   }
 
-  std::unordered_set<std::string> source_key_pairs;
-  source_key_pairs.reserve(candidates.size());
-  for (const auto& candidate : candidates) {
+  for (size_t i = 0; i < candidates.size(); ++i) {
+    const auto& candidate = candidates[i];
     if (candidate.stable_key.empty() || candidate.source_id.empty() ||
         !std::isfinite(candidate.score)) {
       throw std::invalid_argument("retrieval candidate contract violation");
@@ -71,77 +73,50 @@ SourceMap validateInputs(
       throw std::invalid_argument(
           "candidate references undeclared source: " + candidate.source_id);
     }
-    std::string pair_key;
-    pair_key.reserve(
-        candidate.source_id.size() + candidate.stable_key.size() + 1);
-    pair_key.append(candidate.source_id);
-    pair_key.push_back('\0');
-    pair_key.append(candidate.stable_key);
-    if (!source_key_pairs.emplace(std::move(pair_key)).second) {
+    if (!source->second.keys.emplace(candidate.stable_key).second) {
       throw std::invalid_argument(
           "duplicate candidate stable key within retrieval source");
     }
+    source->second.ordinals.push_back(i);
     source->second.min_score =
         std::min(source->second.min_score, candidate.score);
     source->second.max_score =
         std::max(source->second.max_score, candidate.score);
   }
+  for (auto& [id, source] : source_map) {
+    std::sort(source.ordinals.begin(), source.ordinals.end(), [&](size_t left, size_t right) {
+      const auto& a = candidates[left];
+      const auto& b = candidates[right];
+      if (a.score == b.score) return a.stable_key < b.stable_key;
+      return source.direction == ScoreDirection::kHigherIsBetter ? a.score > b.score : a.score < b.score;
+    });
+  }
   return source_map;
 }
 
-std::vector<uint64_t> globalSourceRanks(
+template <typename Contribution>
+std::unordered_map<std::string, Aggregate> accumulate(
     const std::vector<Candidate>& candidates,
-    const SourceMap& sources) {
-  std::vector<size_t> order(candidates.size());
-  for (size_t index = 0; index < order.size(); ++index) {
-    order[index] = index;
+    const SourceMap& sources,
+    Contribution contribution) {
+  std::unordered_map<std::string, Aggregate> aggregates;
+  aggregates.reserve(candidates.size());
+  for (const auto& [id, source] : sources) {
+    uint64_t rank = 0;
+    for (size_t index : source.ordinals) {
+      const auto& row = candidates[index];
+      auto& aggregate = aggregates[row.stable_key];
+      aggregate.score += contribution(source, row.score, ++rank);
+      // At equal rank the first (lexicographically least) source owns the payload,
+      // not the first worker batch to arrive.
+      if (!aggregate.initialized || rank < aggregate.representative_rank) {
+        aggregate.initialized = true;
+        aggregate.representative_rank = rank;
+        aggregate.representative_ordinal = row.input_ordinal;
+      }
+    }
   }
-  std::sort(order.begin(), order.end(), [&](size_t left, size_t right) {
-    const auto& lhs = candidates[left];
-    const auto& rhs = candidates[right];
-    if (lhs.source_id != rhs.source_id) {
-      return lhs.source_id < rhs.source_id;
-    }
-    if (lhs.score != rhs.score) {
-      return sources.at(lhs.source_id).direction ==
-              ScoreDirection::kHigherIsBetter
-          ? lhs.score > rhs.score
-          : lhs.score < rhs.score;
-    }
-    if (lhs.stable_key != rhs.stable_key) {
-      return lhs.stable_key < rhs.stable_key;
-    }
-    return lhs.input_ordinal < rhs.input_ordinal;
-  });
-
-  std::vector<uint64_t> ranks(candidates.size());
-  std::string current_source;
-  uint64_t rank = 0;
-  for (size_t index : order) {
-    const auto& source = candidates[index].source_id;
-    if (source != current_source) {
-      current_source = source;
-      rank = 1;
-    } else {
-      ++rank;
-    }
-    ranks[index] = rank;
-  }
-  return ranks;
-}
-
-void considerRepresentative(
-    Aggregate& aggregate,
-    const Candidate& candidate,
-    uint64_t source_rank) {
-  if (!aggregate.initialized ||
-      source_rank < aggregate.representative_rank ||
-      (source_rank == aggregate.representative_rank &&
-       candidate.input_ordinal < aggregate.representative_ordinal)) {
-    aggregate.representative_rank = source_rank;
-    aggregate.representative_ordinal = candidate.input_ordinal;
-    aggregate.initialized = true;
-  }
+  return aggregates;
 }
 
 std::vector<FusedCandidate> finish(
@@ -214,17 +189,9 @@ std::vector<FusedCandidate> RetrievalFusion::rrf(
     throw std::invalid_argument("RRF k must be positive");
   }
 
-  auto ranks = globalSourceRanks(candidates, source_map);
-  std::unordered_map<std::string, Aggregate> aggregates;
-  aggregates.reserve(candidates.size());
-  for (size_t index = 0; index < candidates.size(); ++index) {
-    const auto& candidate = candidates[index];
-    auto& aggregate = aggregates[candidate.stable_key];
-    long double denominator = static_cast<long double>(rrf_k) +
-        static_cast<long double>(ranks[index]);
-    aggregate.score += static_cast<double>(1.0L / denominator);
-    considerRepresentative(aggregate, candidate, ranks[index]);
-  }
+  auto aggregates = accumulate(candidates, source_map, [rrf_k](const SourceStats&, double, uint64_t rank) {
+    return static_cast<double>(1.0L / (static_cast<long double>(rrf_k) + static_cast<long double>(rank)));
+  });
   return finish(std::move(aggregates), output_limit);
 }
 
@@ -236,7 +203,6 @@ std::vector<FusedCandidate> RetrievalFusion::linear(
     size_t max_fan_in) {
   SourceMap source_map = validateInputs(
       candidates, sources, output_limit, max_candidate_rows, max_fan_in);
-  auto ranks = globalSourceRanks(candidates, source_map);
   double max_weight = 0.0;
   for (const auto& [source_id, source] : source_map) {
     (void)source_id;
@@ -254,17 +220,9 @@ std::vector<FusedCandidate> RetrievalFusion::linear(
     throw std::invalid_argument("retrieval fusion weights are invalid");
   }
 
-  std::unordered_map<std::string, Aggregate> aggregates;
-  aggregates.reserve(candidates.size());
-  for (size_t index = 0; index < candidates.size(); ++index) {
-    const auto& candidate = candidates[index];
-    const auto& source = source_map.at(candidate.source_id);
-    auto& aggregate = aggregates[candidate.stable_key];
-    aggregate.score +=
-        ((source.weight / max_weight) / total_scaled_weight) *
-        normalizedScore(candidate.score, source);
-    considerRepresentative(aggregate, candidate, ranks[index]);
-  }
+  auto aggregates = accumulate(candidates, source_map, [&](const SourceStats& source, double value, uint64_t) {
+    return ((source.weight / max_weight) / total_scaled_weight) * normalizedScore(value, source);
+  });
   return finish(std::move(aggregates), output_limit);
 }
 

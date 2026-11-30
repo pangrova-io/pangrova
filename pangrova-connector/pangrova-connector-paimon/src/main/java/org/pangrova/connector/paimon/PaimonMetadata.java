@@ -62,10 +62,14 @@ public class PaimonMetadata implements ConnectorMetadata,
 
     /** Creates a metadata instance with a catalog borrowed from its owning connector. */
     public PaimonMetadata(Catalog catalog, String catalogName, PaimonSplitRegistry splitRegistry) {
+        this(catalog, catalogName, splitRegistry, PaimonConnectorFactory.defaultTempDir());
+    }
+
+    PaimonMetadata(Catalog catalog, String catalogName, PaimonSplitRegistry splitRegistry, String tempDir) {
         this.catalog = catalog;
         this.splitRegistry = java.util.Objects.requireNonNull(splitRegistry, "splitRegistry");
         this.catalogName = catalogName;
-        this.procedures = new PaimonProcedureExecutor(catalog);
+        this.procedures = new PaimonProcedureExecutor(catalog, tempDir);
         this.commitNotifier = new PaimonCommitNotifier(catalogName);
         this.writes = new PaimonWriteLifecycle(catalog, catalogName, commitNotifier);
     }

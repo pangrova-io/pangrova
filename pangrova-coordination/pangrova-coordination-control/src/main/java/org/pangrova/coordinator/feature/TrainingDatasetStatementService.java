@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.feature;
 
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+
 import org.pangrova.ai.control.enums.CatalogExportKind;
 import org.pangrova.ai.control.enums.FeatureSplitKind;
 import org.pangrova.ai.control.feature.FeatureCatalogStore;
@@ -56,9 +58,8 @@ public final class TrainingDatasetStatementService {
     private final FeatureSourceCompiler compiler;
     private final DurableTabularExportPlanner planner;
     private final TrainingDatasetSourceRetention retention;
-    private final ProtectedSourceSchemaVerifier schemaVerifier;
     private final StorageAuthorityResolver storageAuthority;
-    private final java.util.function.Function<Source, String> sourceCatalogFingerprint;
+    private final java.util.function.Function<QualifiedTableName, String> sourceCatalogFingerprint;
     private final TrainingDatasetArtifactReclaimer reclaimer;
     private final TrainingDatasetDefinitionValidator validator = new TrainingDatasetDefinitionValidator();
     private final Clock clock;
@@ -80,11 +81,10 @@ public final class TrainingDatasetStatementService {
         this.compiler = Objects.requireNonNull(compiler);
         planner = new DurableTabularExportPlanner(splitPlanner, artifactUri, catalogs);
         retention = new TrainingDatasetSourceRetention(catalogs);
-        schemaVerifier = new ProtectedSourceSchemaVerifier(catalogs);
         storageAuthority = version -> TrainingDatasetStorageAuthority.requireCurrent(catalogs, version);
         sourceCatalogFingerprint = source -> Sha256Digests.sha256Hex(
                 org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory.from(catalogs.getCatalog(
-                        TrainingDatasetSourceRetention.name(source).catalog()).getDescriptor()).toByteArray());
+                        source.catalog()).getDescriptor()).toByteArray());
         reclaimer = new TrainingDatasetArtifactReclaimer(catalogs, secrets);
         clock = Clock.systemUTC();
     }
@@ -106,17 +106,19 @@ public final class TrainingDatasetStatementService {
         QuerySession sourceSession = sourceSession(session, definition);
         var connector = SessionContextConverter.toConnectorSession(sourceSession, definition.source().catalog(),
                 definition.source().schema());
-        Source source = retention.observe(definition.source(), definition.snapshot(), connector);
-        String sourceDeployment = sourceCatalogFingerprint.apply(source);
+        String sourceDeployment = sourceCatalogFingerprint.apply(definition.source());
         var compiled = compiler.compile(definition.query(), sourceSession);
         var output = validator.verifyCompiled(definition, compiled);
-        schemaVerifier.verify(definition.source(), definition.snapshot(), connector, compiled);
+        var selected = exactSelection(compiled, definition.snapshot());
+        ProtectedSourceSchemaVerifier.verifySelected(definition.source(), selected, compiled);
+        Source source = retention.observe(definition.source(), definition.snapshot(), connector,
+                definition.strategy(), selected);
         var candidate = new TrainingDatasetVersion(id, key.version(), principal(session),
                 Map.of(source.id(), source.snapshot()), Map.of(), definition.label(), compiled.planBytes(),
                 Sha256Digests.sha256Hex(compiled.planBytes()), FeatureSplitKind.ALL, 0, "{\"kind\":\"ALL\"}",
                 definition.schemaJson(), definition.lineageJson(), definition.canonicalJson(), definition.sha256(),
                 clock.instant());
-        if (!sourceDeployment.equals(sourceCatalogFingerprint.apply(source))) {
+        if (!sourceDeployment.equals(sourceCatalogFingerprint.apply(definition.source()))) {
             throw invalid("Dataset source deployment changed during definition");
         }
         var durable = new Definition(key, source, compiled.outputNames(), output.base64(), output.sha256(),
@@ -160,9 +162,8 @@ public final class TrainingDatasetStatementService {
                 definition.source().schema());
         if (definition.strategy() == ReadStrategy.MATERIALIZED) {
             planner.validateTrainingStorage(definition.source(), connector);
-        } else if (!"ICEBERG".equals(version.definition().source().format())) {
-            throw invalid("Snapshot Dataset read is initially admitted only for retained Iceberg sources");
         }
+        TrainingDatasetSourceRetention.requireSupported(definition.strategy(), version.definition().source().format());
         var compiled = compiler.compile(definition.query(), sourceSession);
         var outputSchema = validator.verifyCompiled(definition, compiled);
         if (!outputSchema.sha256().equals(version.definition().outputSchemaSha256())
@@ -185,7 +186,12 @@ public final class TrainingDatasetStatementService {
         if (version.export().isPresent()) {
             return refresh(version);
         }
-        schemaVerifier.verify(definition.source(), definition.snapshot(), connector, compiled);
+        var selectedAtPublication = exactSelection(compiled, definition.snapshot());
+        if (!version.definition().source().equals(retention.observe(definition.source(), definition.snapshot(),
+                connector, definition.strategy(), selectedAtPublication))) {
+            throw invalid("Dataset selected physical source differs from definition");
+        }
+        ProtectedSourceSchemaVerifier.verifySelected(definition.source(), selectedAtPublication, compiled);
         requireSourceDeployment(version);
         retention.validate(version.definition().source(), version.definition().pinOwner(), connector);
         if (definition.strategy() == ReadStrategy.SNAPSHOT) {
@@ -270,6 +276,12 @@ public final class TrainingDatasetStatementService {
                 Version version = lifecycle.retire(key, now);
                 version.export().ifPresent(export -> jobs.cancelJob(key.id().tenantId(), export.jobId(),
                         "Training Dataset retention elapsed", now));
+                if (version.pinState() == TrainingDatasetLifecycleStore.PinState.INTENDED) {
+                    lifecycle.revokeUnconfirmedSource(key, now, claim -> {
+                        requireSourceDeployment(claim);
+                        return retention.revokeUnconfirmed(claim);
+                    });
+                }
                 lifecycle.claimSourceRelease(key, now).ifPresent(claim -> {
                     requireSourceDeployment(claim);
                     retention.unpin(claim.definition().source(), claim.definition().pinOwner(),
@@ -362,7 +374,8 @@ public final class TrainingDatasetStatementService {
 
     private void requireSourceDeployment(Version version) {
         String expected = version.definition().sourceCatalogSha256();
-        if (expected != null && !expected.equals(sourceCatalogFingerprint.apply(version.definition().source()))) {
+        var source = TrainingDatasetSourceRetention.name(version.definition().source());
+        if (expected != null && !expected.equals(sourceCatalogFingerprint.apply(source))) {
             throw invalid("Dataset source catalog deployment changed");
         }
     }
@@ -417,12 +430,17 @@ public final class TrainingDatasetStatementService {
     /** Length-framed logical manifest: source/catalog/selection/policy/retention, never object counts. */
     private static String snapshotReadIdentity(org.pangrova.planner.analysis.AuthorizedRelation relation,
             String snapshot) {
+        return exactSelection(relation, snapshot).sourceIdentity();
+    }
+
+    private static org.pangrova.connector.api.metadata.table.ConnectorReadSelection exactSelection(
+            org.pangrova.planner.analysis.AuthorizedRelation relation, String snapshot) {
         var binding = relation.sources().get(0).readBinding().orElseThrow(
                 () -> invalid("Dataset snapshot has no exact connector read binding"));
         if (binding.snapshotId().isEmpty() || binding.snapshotId().orElseThrow() != Long.parseLong(snapshot)) {
             throw invalid("Dataset selected connector snapshot differs from its definition");
         }
-        return binding.sourceIdentity();
+        return binding;
     }
 
     private static String snapshotFingerprint(Definition definition, TrainingDatasetVersion catalogVersion,

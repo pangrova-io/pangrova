@@ -29,31 +29,48 @@ import static org.awaitility.Awaitility.await;
 @E2ETest
 class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
     private static final ResultProtocol FLIGHT = ResultProtocol.GRPC_TLS;
-    private static final String SOURCE = "spec_catalog.default.reference_source";
     private static final String DATASET = "spec_catalog.default.reference_dataset";
     private static final String API = "/v1/training-datasets/spec_catalog/default/reference_dataset/versions/1";
 
     @Test
     void snapshotDatasetPublishesAndReadsOldSourceWithoutMaterializationOrOrdinalClaim() throws Exception {
+        verifySnapshot(false);
+    }
+
+    @Test
+    void managedLanceReadsRetainedManifestAndReleasesOnlyTheOriginalIncarnation() throws Exception {
+        verifySnapshot(true);
+    }
+
+    private static void verifySnapshot(boolean lance) throws Exception {
+        String source = (lance ? "dataset_lance" : "spec_catalog") + ".default.reference_source";
         try (var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
             try {
                 processes.startCoordinatorAndFirstWorker();
                 // The default local artifact root is distinct from this source
                 // warehouse: the snapshot strategy must not require artifact scope.
                 processes.createSourceCatalog();
+                if (lance) {
+                    processes.command("CREATE CATALOG dataset_lance WITH ('connector'='lance','warehouse'='"
+                            + processes.warehouse().resolve("lance").toString().replace("'", "''") + "')", FLIGHT);
+                    processes.command("CREATE SCHEMA IF NOT EXISTS dataset_lance.default", FLIGHT);
+                }
                 processes.startSecondWorker();
                 assertThat(Set.of(processes.coordinatorPid(), processes.pid("local-worker-1"),
                         processes.pid("local-worker-2"), ProcessHandle.current().pid())).hasSize(4);
-                processes.command("CREATE TABLE " + SOURCE + " (id BIGINT, score BIGINT)", FLIGHT);
-                processes.command("INSERT INTO " + SOURCE + " VALUES (1, 14), (7, 28), (9, 35)", FLIGHT);
-                long snapshot = scalar(processes, "SELECT snapshot_id FROM " + SOURCE + "$refs WHERE name='main'");
+                processes.command("CREATE TABLE " + source + " (id BIGINT, score BIGINT)", FLIGHT);
+                processes.command("INSERT INTO " + source + " VALUES (1, 14), (7, 28), (9, 35)", FLIGHT);
+                String incarnation = lance ? lanceIncarnation(processes) : "";
+                long snapshot = lance ? metadataScalar(processes, "SELECT visible_version FROM managed_source_heads "
+                        + "WHERE table_id=?", incarnation)
+                        : scalar(processes, "SELECT snapshot_id FROM " + source + "$refs WHERE name='main'");
                 assertThat(snapshot).isPositive();
-                processes.command("INSERT INTO " + SOURCE + " VALUES (11, 56)", FLIGHT);
+                processes.command("INSERT INTO " + source + " VALUES (11, 56)", FLIGHT);
                 Instant retention = Instant.now().plus(Duration.ofMinutes(3));
                 String definition = JsonMapperFactory.shared().writeValueAsString(Map.of(
-                        "source_snapshots", Map.of(SOURCE, Long.toString(snapshot)),
-                        "source_query", "SELECT id, score FROM " + SOURCE + " WHERE score >= 28",
-                        "schema", Map.of("id", "BIGINT", "score", "BIGINT"), "lineage", List.of(SOURCE),
+                        "source_snapshots", Map.of(source, Long.toString(snapshot)),
+                        "source_query", "SELECT id, score FROM " + source + " WHERE score >= 28",
+                        "schema", Map.of("id", "BIGINT", "score", "BIGINT"), "lineage", List.of(source),
                         "retention_until_epoch_ms", retention.toEpochMilli(), "read_strategy", "SNAPSHOT"));
                 processes.query("CREATE TRAINING DATASET " + DATASET + " VERSION 1 AS '"
                         + definition.replace("'", "''") + "'", FLIGHT);
@@ -67,8 +84,7 @@ class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
                     assertThat(metadata.path(absent).isNull() || metadata.path(absent).isMissingNode()).isTrue();
                 }
                 assertThat(metadata.path("manifestSha256").asText()).matches("[0-9a-f]{64}");
-                assertThat(scalar(processes, "SELECT COUNT(*) FROM " + SOURCE + "$refs WHERE type='TAG' "
-                        + "AND snapshot_id=" + snapshot)).isPositive();
+                assertThat(activeHolds(processes, source, snapshot, incarnation)).isPositive();
 
                 var request = JsonMapperFactory.shared().valueToTree(Map.of(
                         "manifestSha256", metadata.path("manifestSha256").asText()));
@@ -94,18 +110,66 @@ class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
                         .isEqualTo(204);
                 await("whole ordinary execution retires").atMost(Duration.ofSeconds(60)).untilAsserted(() ->
                         assertThat(readState(processes, readId)).isEqualTo("DRAINED"));
+                if (lance) {
+                    processes.command("DROP TABLE " + source, FLIGHT);
+                    processes.command("CREATE TABLE " + source + " (id BIGINT, score BIGINT)", FLIGHT);
+                    processes.command("INSERT INTO " + source + " VALUES (999, 999)", FLIGHT);
+                    assertThat(lanceIncarnation(processes)).isNotEqualTo(incarnation);
+                    assertThat(api.request("POST", API + "/open-snapshot", request).statusCode())
+                            .isBetween(400, 599);
+                    assertThat(activeHolds(processes, source, snapshot, incarnation)).isEqualTo(1);
+                }
                 processes.query("ALTER TRAINING DATASET " + DATASET + " RETIRE VERSION 1", FLIGHT);
                 assertThat(api.request("POST", API + "/open-snapshot", request).statusCode()).isEqualTo(409);
                 await("logical source retention and release").pollInterval(Duration.ofSeconds(2))
                         .atMost(Duration.ofMinutes(4)).untilAsserted(() ->
                                 assertThat(api.get(API).path("state").asText()).isEqualTo("RETIRED"));
                 assertThat(Instant.now()).isAfterOrEqualTo(retention);
-                assertThat(scalar(processes, "SELECT COUNT(*) FROM " + SOURCE + "$refs WHERE type='TAG' "
-                        + "AND snapshot_id=" + snapshot)).isZero();
+                assertThat(activeHolds(processes, source, snapshot, incarnation)).isZero();
+                if (lance) {
+                    assertThat(metadataScalar(processes, "SELECT COUNT(*) FROM managed_source_retained_snapshot_pins "
+                            + "WHERE table_id=? AND released_at IS NOT NULL", incarnation)).isEqualTo(1);
+                    assertThat(scalar(processes, "SELECT id FROM " + source)).isEqualTo(999);
+                }
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException("Dataset snapshot E2E diagnostics retained at "
                         + processes.retainDiagnostics()));
                 throw failure;
+            }
+        }
+    }
+
+    private static String lanceIncarnation(IndependentLocalProcesses processes) throws Exception {
+        try (var c = processes.metadataDataSource().getConnection(); var query = c.createStatement();
+             var rows = query.executeQuery("SELECT table_id FROM managed_source_heads"
+                     + " WHERE catalog_name='dataset_lance'"
+                     + " AND schema_name='default' AND table_name='reference_source'")) {
+            assertThat(rows.next()).isTrue();
+            String id = rows.getString(1);
+            assertThat(rows.next()).isFalse();
+            return id;
+        }
+    }
+
+    private static long activeHolds(IndependentLocalProcesses processes, String source, long snapshot,
+            String incarnation) throws Exception {
+        if (!incarnation.isEmpty()) {
+            return metadataScalar(processes, "SELECT COUNT(*) FROM managed_source_retained_snapshot_pins "
+                    + "WHERE published_version=" + snapshot + " AND released_at IS NULL AND table_id=?", incarnation);
+        }
+        return scalar(processes, "SELECT COUNT(*) FROM " + source + "$refs WHERE type='TAG' AND snapshot_id="
+                + snapshot);
+    }
+
+    private static long metadataScalar(IndependentLocalProcesses processes, String sql, String incarnation)
+            throws Exception {
+        try (var c = processes.metadataDataSource().getConnection(); var query = c.prepareStatement(sql)) {
+            query.setString(1, incarnation);
+            try (var rows = query.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                long value = rows.getLong(1);
+                assertThat(rows.next()).isFalse();
+                return value;
             }
         }
     }

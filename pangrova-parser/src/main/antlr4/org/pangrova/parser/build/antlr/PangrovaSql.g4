@@ -720,7 +720,10 @@ createDynamicTable
 
 // A continuous query is a dynamic table refreshed on a durable interval schedule.
 createContinuousQuery
-    : CREATE CONTINUOUS QUERY qualifiedName REFRESH EVERY STRING_LITERAL AS query
+    : CREATE CONTINUOUS QUERY qualifiedName REFRESH EVERY STRING_LITERAL
+      (REFRESH_MODE EQ dtRefreshMode)?
+      (INCREMENTAL_STRATEGY EQ incrementalStrategy)?
+      AS query
     ;
 
 dtRefreshMode

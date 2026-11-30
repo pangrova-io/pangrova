@@ -7,10 +7,17 @@ description: "Proposed logical dataset versions, reproducible streaming reads, a
 
 Status: architectural direction and draft implementation, not production
 qualification. The current draft separates explicit materialized reads from
-ordinary reference snapshot SQL reads for retained Iceberg; the reproducible
+ordinary reference snapshot SQL reads for retained Iceberg or accepted managed Lance.
+Neither an external Lance registration nor Paimon currently qualifies. The reproducible
 within-split streaming cursor below remains a target, not an enabled contract.
 This decision supersedes the requirement that every Dataset publication copy
 its projected rows into Arrow IPC.
+
+Snapshot reads pin the physical source incarnation and exact version. Managed Lance
+binds the accepted membership and manifest digest; compilation and split enumeration
+must agree. A same-name replacement cannot satisfy the original read. Retiring the
+original Dataset can release only that incarnation’s hold, after its retention and
+reader-drain barriers. Session/clock-dependent SQL does not qualify for replay.
 
 ## Decision
 

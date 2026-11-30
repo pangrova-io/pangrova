@@ -16,7 +16,6 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.utils.JsonSerdeUtil;
-import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.paimon.handle.PaimonFilesTableHandle;
 import org.pangrova.protocol.v2.PaimonFilesReadContext;
 import org.pangrova.protocol.v2.PinnedMetadataObject;
@@ -145,18 +144,22 @@ final class PaimonFilesReadBinder {
             throw new IllegalStateException("Paimon file source incarnation changed");
         }
         try {
-            if (handle.snapshotId() > 0 && !pin(table, table.snapshotManager().snapshotPath(handle.snapshotId()))
-                    .equals(handle.snapshot())) {
-                throw new IllegalStateException("Pinned Paimon snapshot changed");
-            }
+            var snapshot = handle.snapshotId() == 0 ? PinnedMetadataObject.getDefaultInstance()
+                    : pin(table, table.snapshotManager().snapshotPath(handle.snapshotId()));
+            if (!snapshot.equals(handle.snapshot())) throw new IllegalStateException("Pinned Paimon snapshot changed");
             for (var manifest : handle.manifests()) {
-                if (!pin(table, new Path(manifest.uri())).getSha256()
-                        .equals(ByteString.copyFrom(HexFormat.of().parseHex(manifest.sha256())))) {
+                if (manifest.snapshotId() != handle.snapshotId()
+                        || !manifest.context().getSnapshot().equals(snapshot)) {
+                    throw new IllegalStateException("Pinned Paimon snapshot changed");
+                }
+                var path = table.store().pathFactory().toManifestFilePath(new Path(manifest.uri()).getName());
+                if (!path.toString().equals(manifest.uri())) {
                     throw new IllegalStateException("Pinned Paimon manifest changed");
                 }
-                var snapshot = manifest.context().getSnapshot();
-                if (!pin(table, table.snapshotManager().snapshotPath(manifest.snapshotId())).equals(snapshot)) {
-                    throw new IllegalStateException("Pinned Paimon snapshot changed");
+                var object = pin(table, path);
+                if (object.getLength() != manifest.length() || !object.getSha256()
+                        .equals(ByteString.copyFrom(HexFormat.of().parseHex(manifest.sha256())))) {
+                    throw new IllegalStateException("Pinned Paimon manifest changed");
                 }
             }
         } catch (IOException failure) {
@@ -191,13 +194,7 @@ final class PaimonFilesReadBinder {
 
     private static String identity(FileStoreTable table, List<PaimonFilesTableHandle.Manifest> manifests,
             PinnedMetadataObject snapshot) {
-        var evidence = new StringBuilder("pangrova-paimon-files-v1\0").append(table.uuid()).append('\0')
-                .append(table.location()).append('\0').append(HexFormat.of().formatHex(snapshot.toByteArray()));
-        for (var source : manifests) {
-            evidence.append('\0').append(source.uri()).append('\0').append(source.sha256()).append('\0')
-                    .append(HexFormat.of().formatHex(source.context().toByteArray()));
-        }
-        return Sha256Digests.sha256Hex(evidence.toString());
+        return PaimonFilesEvidence.identity(table.uuid(), table.location().toString(), manifests, snapshot);
     }
 
     private static ConnectorReadSelection declaration(PaimonFilesTableHandle handle) {

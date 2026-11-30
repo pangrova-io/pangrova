@@ -54,6 +54,10 @@ public class PaimonConnectorFactory implements ConnectorFactory {
         }
     }
 
+    static String defaultTempDir() {
+        return java.nio.file.Path.of(System.getProperty("java.io.tmpdir"), "paimon-io").toString();
+    }
+
     @Override
     public String getName() {
         return "paimon";
@@ -62,8 +66,7 @@ public class PaimonConnectorFactory implements ConnectorFactory {
     @Override
     public Connector create(String catalogName, Map<String, String> config, ConnectorContext context) {
         validateConfiguration(config);
-        String tempDir = config.getOrDefault("temp-dir",
-                System.getProperty("java.io.tmpdir") + "/paimon-io");
+        String tempDir = config.getOrDefault("temp-dir", defaultTempDir());
         Catalog catalog = buildCatalog(config);
         try {
             return new PaimonConnector(catalogName, catalog, tempDir);
@@ -102,7 +105,7 @@ public class PaimonConnectorFactory implements ConnectorFactory {
             options.setString("warehouse", System.getProperty("java.io.tmpdir") + "/paimon-warehouse");
         }
         if (!config.containsKey("temp-dir")) {
-            options.setString("temp-dir", System.getProperty("java.io.tmpdir") + "/paimon-temp");
+            options.setString("temp-dir", defaultTempDir());
         }
         CatalogContext context = CatalogContext.create(options);
         return CatalogFactory.createCatalog(context);

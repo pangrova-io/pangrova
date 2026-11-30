@@ -107,6 +107,22 @@ class JdbcTrainingDatasetLifecycleStoreTest extends ContainerTestBase {
         store.retire(second, NOW);
         assertThat(store.claimSourceRelease(second, NOW.plusSeconds(61))).isEmpty();
         assertThat(store.find(second).orElseThrow().pinState()).isEqualTo(PinState.INTENDED);
+        var afterDeadline = NOW.plusSeconds(61);
+        assertThat(store.retentionCandidates(10, afterDeadline)).contains(second);
+        assertThat(store.revokeUnconfirmedSource(second, NOW, ignored -> {
+            throw new AssertionError("No revocation before the retention deadline");
+        })).isFalse();
+        assertThat(store.revokeUnconfirmedSource(second, afterDeadline, ignored -> false)).isFalse();
+        assertThatThrownBy(() -> store.revokeUnconfirmedSource(second, afterDeadline, ignored -> {
+            throw new IllegalStateException("unknown connector commit");
+        })).isInstanceOf(IllegalStateException.class);
+        assertThat(store.find(second).orElseThrow().pinState()).isEqualTo(PinState.INTENDED);
+        assertThat(store.revokeUnconfirmedSource(second, afterDeadline, claim -> {
+            assertThat(claim.definition().key()).isEqualTo(second);
+            assertThat(claim.definition().pinOwner()).isEqualTo(definition(second).pinOwner());
+            return true;
+        })).isTrue();
+        assertThat(store.find(second).orElseThrow().state()).isEqualTo(State.RETIRED);
         assertThat(store.find(new Key(new TrainingDatasetId("tenant-b", "lake", "ml", "training"), 3))).isEmpty();
     }
 

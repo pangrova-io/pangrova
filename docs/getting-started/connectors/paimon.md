@@ -198,3 +198,13 @@ with the existing fenced write intent, complete SDK traversal, all writer paths
 and historical Native readers using the retained versions. Never run a shadow
 catalog beside a separately writable Paimon head. Both public object routes
 remain disabled until the independent deployment and recovery tests pass.
+
+### File metadata snapshot evidence
+
+The `<table>$files` relation selects the active files of a single Paimon
+snapshot. A read validates one snapshot object and verifies each selected
+manifest's location under this table, length, and SHA-256 digest. A manifest
+from another snapshot is not interchangeable even when its bytes match.
+Evidence hashing streams the original wire transcript rather than copying
+all manifest contexts into a second aggregate buffer. Planning still retains
+active file identifiers; this is not a constant-memory planning guarantee.

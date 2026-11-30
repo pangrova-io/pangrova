@@ -5,8 +5,9 @@ import http.server
 import os
 import subprocess
 import sys
-import threading
 import urllib.parse
+
+from loopback_tls import server
 
 size = (1 << 37) + 5
 span = f"{size - 4}-{size - 1}"
@@ -16,8 +17,18 @@ seen, bad = [], []
 class Service(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         route = urllib.parse.urlsplit(self.path)
-        bucket, key = route.path.strip("/").split("/", 1)
+        parts = urllib.parse.unquote(route.path).strip("/").split("/")
         try:
+            if len(parts) == 2:
+                warehouse, key = parts
+                assert (
+                    key == "virtual"
+                    and self.headers["Host"].split(":")[0] == "fixture-bucket.localhost"
+                )
+                bucket = "fixture-bucket"
+            else:
+                bucket, warehouse, key = parts
+            assert warehouse == "warehouse owned"
             assert bucket == "fixture-bucket" and key not in seen
             seen.append(key)
             q = urllib.parse.parse_qs(route.query)
@@ -58,6 +69,8 @@ class Service(http.server.BaseHTTPRequestHandler):
             response, count, content_range, body = 416, 0, None, b""
         elif key == "error-body":
             response, count, content_range = 503, 1024 * 1024, None
+        if key == "denied":
+            response = 403
         if key == "redirect":
             response = 302
         if key == "other203":
@@ -92,23 +105,29 @@ class Service(http.server.BaseHTTPRequestHandler):
         pass
 
 
-with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Service) as server:
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
+with server(Service) as (port, ca):
     env = {
         **os.environ,
-        "NO_PROXY": "127.0.0.1",
-        "no_proxy": "127.0.0.1",
+        "NO_PROXY": "",
+        "no_proxy": "",
+        "https_proxy": "http://127.0.0.1:1",
+        "HTTPS_PROXY": "http://127.0.0.1:1",
         "OSS_ACCESS_KEY_ID": "ambient-must-not-be-used",
         "OSS_ACCESS_KEY_SECRET": "unused",
+        "OSS_SDK_LOG_LEVEL": "all",
     }
     ret = subprocess.run(
-        [sys.argv[1], str(server.server_address[1])], env=env, timeout=55
+        [sys.argv[1], port, ca], env=env, capture_output=True, timeout=55
     )
-    server.shutdown()
-    thread.join()
-assert ret.returncode == 0, (ret.returncode, bad, seen)
-assert not bad and len(seen) == 15, (bad, seen)
-print(
-    "PASS stable OSS SDK signed only exact version GET; libcurl rejected bad status/headers before payload. No redirects, retries, or credentials from ambient environment."
-)
+    assert not any(
+        x in ret.stdout + ret.stderr
+        for x in (
+            b"fixture-secret",
+            b"fixture-sts",
+            b"x-oss-signature=",
+            b"fixture-access",
+        )
+    ), "unsafe SDK log"
+    assert ret.returncode == 0, (ret.returncode, bad, seen)
+    print(ret.stdout.decode().rstrip())
+assert not bad and len(seen) == 17, (bad, seen)

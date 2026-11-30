@@ -295,9 +295,11 @@ final class StatementPrinter {
     }
 
     private String printCreateContinuousQuery(CreateContinuousQueryStatement s) {
-        return "CREATE CONTINUOUS QUERY " + printer.printId(s.name())
-                + " REFRESH EVERY '" + s.refreshInterval() + "' AS "
-                + printer.printQuery(s.query());
+        var sb = new StringBuilder("CREATE CONTINUOUS QUERY ").append(printer.printId(s.name()))
+                .append(" REFRESH EVERY '").append(s.refreshInterval()).append("'");
+        s.refreshMode().ifPresent(mode -> sb.append(" REFRESH_MODE = ").append(mode.name()));
+        s.incrementalStrategy().ifPresent(strategy -> sb.append(" INCREMENTAL_STRATEGY = ").append(strategy.name()));
+        return sb.append(" AS ").append(printer.printQuery(s.query())).toString();
     }
 
     private String printCreateMaterializedView(CreateMaterializedViewStatement s) {

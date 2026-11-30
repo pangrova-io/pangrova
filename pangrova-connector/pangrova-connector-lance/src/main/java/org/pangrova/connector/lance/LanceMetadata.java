@@ -127,7 +127,8 @@ public final class LanceMetadata implements ConnectorMetadata {
     }
     @Override public ConnectorReadSelection bindRead(
             ConnectorSession session, ConnectorTableHandle table) {
-        var selected = snapshots.resolve(session, requireTable(session, table));
+        var evidence = snapshots.select(session, requireTable(session, table));
+        var selected = evidence.table();
         return new ConnectorReadSelection(selected,
                 new ConnectorTableReadMetadata(declaration(selected), TableDeclarationEvidence.EXACT),
                 new TableStatistics(selected.rowCount(), -1, -1, java.util.Map.of()),
@@ -135,22 +136,15 @@ public final class LanceMetadata implements ConnectorMetadata {
                         ? org.pangrova.connector.api.enums.ReadSnapshotState.EMPTY
                         : org.pangrova.connector.api.enums.ReadSnapshotState.SNAPSHOT,
                 selected.version() == 0 ? OptionalLong.empty() : OptionalLong.of(selected.version()),
-                selected.tableId() + ":" + selected.version(), Optional.empty(), Optional.of(version(selected)));
+                evidence.sourceIdentity(), Optional.empty(), Optional.of(version(selected)));
     }
     @Override public void validateReadBinding(ConnectorSession session,
             org.pangrova.connector.api.metadata.table.ConnectorReadSelection binding) {
         var selected = requireTable(session, binding.handle());
-        LanceSessionIdentity.requireTenant(session, selected.tenantId());
-        if (!binding.sourceIdentity().equals(selected.tableId() + ":" + selected.version())) {
-            throw new IllegalStateException("Selected dataset identity differs");
-        }
-        var current = store.get().load(catalog, selected.tenantId(), selected.table());
-        if (current == null || !current.tableId().equals(selected.tableId())
-                || !current.datasetUri().equals(selected.datasetUri())) {
-            throw new IllegalStateException("Selected dataset was dropped or replaced");
-        }
-        if (binding.state() != org.pangrova.connector.api.enums.ReadSnapshotState.EMPTY) {
-            snapshots.resolve(session, selected);
+        var verified = snapshots.select(session, selected);
+        if (!binding.sourceIdentity().equals(verified.sourceIdentity())
+                || !binding.declaration().metadata().equals(declaration(verified.table()))) {
+            throw new IllegalStateException("Selected Lance manifest or declaration differs");
         }
     }
     @Override public ConnectorOutputTableHandle createTable(ConnectorSession session, ConnectorTableMetadata metadata) {

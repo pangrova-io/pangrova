@@ -156,7 +156,7 @@ class JdbcManagedFileInventoryAuthorityTest {
             statement.setString(1, purged.entry().queryId());
             assertThat(statement.executeUpdate()).isEqualTo(1);
         }
-        var migration = Flyway.configure().dataSource(source).locations("classpath:db/migration").load().migrate();
+        var migration = Flyway.configure().dataSource(source).locations("classpath:db/migration").target("171").load().migrate();
         assertThat(migration.migrationsExecuted).isEqualTo(1);
         assertThat(coverage(source, "write", legacy.entry().commitFingerprint())).isEqualTo("UNKNOWN");
         assertThat(coverage(source, "write", pending.entry().commitFingerprint())).isEqualTo("UNKNOWN");
@@ -171,7 +171,113 @@ class JdbcManagedFileInventoryAuthorityTest {
             assertThat(result.getBoolean(2)).isFalse();
         }
         assertThat(Flyway.configure().dataSource(source).locations("classpath:db/migration")
-                .load().migrate().migrationsExecuted).isZero();
+                .target("171").load().migrate().migrationsExecuted).isZero();
+    }
+
+    @Test
+    void stageChildRootsSurviveDelayedCallbackAndOrdinaryAppendWithoutPromotingCoverage() throws Exception {
+        var source = MigratedPostgres.create();
+        String incarnation = UUID.randomUUID().toString();
+        var first = intent(source, "stage-child", 0, "INSERT", new byte[]{11});
+        stageCopy(source, first, incarnation, "physical-a", true);
+        publish(source, incarnation, first, "physical-a", 1, null);
+        String stage = first.entry().commitFingerprint();
+        assertThat(roots(source, stage)).containsExactly(A);
+        assertThat(coverage(source, "write", stage)).isEqualTo("UNKNOWN");
+        assertThat(coverage(source, "snapshot", stage)).isEqualTo("UNKNOWN");
+        var append = intent(source, "ordinary-append", 1, "INSERT", new byte[]{12});
+        publish(source, incarnation, append, "physical-a", 2, stage);
+        assertThat(roots(source, append.entry().commitFingerprint())).containsExactly(A);
+        var overwrite = intent(source, "ordinary-overwrite", 2, "OVERWRITE", new byte[]{13});
+        publish(source, incarnation, overwrite, "physical-a", 1, null);
+        assertThat(roots(source, overwrite.entry().commitFingerprint())).isEmpty();
+
+        // Contradictory synthetic Native fixture claims no objects; it cannot erase a proved Stage root.
+        var disagreement = intent(source, "disagreement", 0, "INSERT", new byte[]{19});
+        stageCopy(source, disagreement, incarnation, "physical-c", true);
+        verify(source, disagreement, inventory(disagreement, B, 1, List.of()));
+        publish(source, incarnation, disagreement, "physical-c", 1, null);
+        assertThat(roots(source, disagreement.entry().commitFingerprint())).containsExactly(A);
+        assertThat(coverage(source, "snapshot", disagreement.entry().commitFingerprint())).isEqualTo("UNKNOWN");
+        var mismatch = intent(source, "different-physical-id", 0, "INSERT", new byte[]{14});
+        stageCopy(source, mismatch, incarnation, "old-table", true);
+        publish(source, incarnation, mismatch, "recreated-table", 1, null);
+        assertThat(roots(source, mismatch.entry().commitFingerprint())).isEmpty();
+        var noProof = intent(source, "different-sql", 0, "INSERT", new byte[]{15});
+        stageCopy(source, noProof, incarnation, "physical-b", false);
+        publish(source, incarnation, noProof, "physical-b", 1, null);
+        assertThat(roots(source, noProof.entry().commitFingerprint())).isEmpty();
+    }
+
+    @Test
+    void upgradeRetainsPublishedStageAndItsExactAppendDescendantsAfterRedoPurge() throws Exception {
+        var source = SharedPostgres.isolatedDataSource();
+        var flyway = Flyway.configure().dataSource(source).locations("classpath:db/migration");
+        flyway.target("171").load().migrate();
+        String incarnation = UUID.randomUUID().toString();
+        var stage = intent(source, "historical-stage", 0, "INSERT", new byte[]{16});
+        UUID id = stageCopy(source, stage, incarnation, "physical", true);
+        // Simulate a prior receipt under V171 claiming empty inventory despite a joined Stage reference.
+        verify(source, stage, inventory(stage, B, 1, List.of()));
+        publish(source, incarnation, stage, "physical", 1, null);
+        String fingerprint = stage.entry().commitFingerprint();
+        var append = intent(source, "historical-append", 1, "INSERT", new byte[]{17});
+        verify(source, append, inventory(append, C, 1, List.of()));
+        publish(source, incarnation, append, "physical", 2, fingerprint);
+        var overwrite = intent(source, "overwrite", 2, "OVERWRITE", new byte[]{18});
+        publish(source, incarnation, overwrite, "physical", 1, null);
+        execute(source, "UPDATE stage_import_manifests SET snapshot_version=1,commit_identity=?,"
+                + "snapshot_manifest_sha256=? WHERE import_id=?", fingerprint, HexFormat.of().formatHex(MANIFEST), id);
+        execute(source, "DELETE FROM query_evidence_retention WHERE owner_id=?", id.toString());
+        execute(source, "DELETE FROM write_commit_journal WHERE query_id=?", stage.entry().queryId());
+        execute(source, "DELETE FROM query_state_journal WHERE query_id=?", stage.entry().queryId());
+        assertThat(roots(source, fingerprint)).isEmpty();
+        assertThat(coverage(source, "snapshot", append.entry().commitFingerprint())).isEqualTo("COMPLETE");
+        Flyway.configure().dataSource(source).locations("classpath:db/migration").target("172").load().migrate();
+        assertThat(roots(source, fingerprint)).containsExactly(A);
+        assertThat(roots(source, append.entry().commitFingerprint())).containsExactly(A);
+        assertThat(roots(source, overwrite.entry().commitFingerprint())).isEmpty();
+        assertThat(coverage(source, "snapshot", append.entry().commitFingerprint())).isEqualTo("UNKNOWN");
+    }
+
+    /** Durable control facts fixture; no claimed Native inventory, cloud object, or deletion authority. */
+    private static UUID stageCopy(DataSource source, Intent intent, String incarnation, String physicalId,
+            boolean exactSql) throws SQLException {
+        UUID id = UUID.randomUUID();
+        String sql = "test child " + id;
+        String child = intent.entry().queryId();
+        String sqlHash = Sha256Digests.sha256Hex(sql);
+        String nonce = Sha256Digests.sha256Hex("nonce:" + child);
+        execute(source, "INSERT INTO stage_import_manifests(import_id,tenant_id,execution_id,manifest_sha256,"
+                + "manifest_json,table_id) VALUES (?,'tenant',?,?,'{\"principal\":\"principal\"}','control-id')",
+                id, "parent-" + child, C);
+        execute(source, "INSERT INTO stage_import_manifest_sources VALUES (?,?,'source.png','version','etag',7)", id, A);
+        execute(source, "INSERT INTO stage_import_copy_admissions(nonce_sha256,import_id,source_sha256,"
+                + "manifest_sha256,attempt_json,execution_id,task_id,owner_id,owner_incarnation,owner_fencing_token,"
+                + "deadline_epoch_ms,redeemed,closed_result_sha256,closed_succeeded,closed_result_bytes,closed_kind) "
+                + "VALUES (?,?,?,?,'{}',?,'task','owner','inc',1,1,true,?,true,decode('01','hex'),'RESULT')",
+                nonce, id, A, C, "parent-" + child, Sha256Digests.sha256Hex(new byte[]{1}));
+        execute(source, "INSERT INTO stage_import_copy_receipts VALUES (?,'tenant',?,?,?,7,'image/png',?,?,?,"
+                + "'fixture-uri',?,?)", id, A, SCOPE, A, B, nonce, nonce, Sha256Digests.sha256Hex(new byte[]{1}), nonce);
+        execute(source, "INSERT INTO stage_import_write_bindings VALUES (?,?,jsonb_build_object("
+                + "'childExecutionId',?::text,'destinationTableId','control-id','physicalTableId',?::text,"
+                + "'catalogName','files','catalogIncarnation',?::text,'catalogRevision',1,'schemaName','db',"
+                + "'tableName','records','baseVersion',0,'sqlSha256',?::text,'rowManifestSha256',?::text))",
+                id, child, child, physicalId, incarnation, sqlHash, B);
+        execute(source, "INSERT INTO query_evidence_retention VALUES (?,'STAGE_IMPORT',?)", child, id.toString());
+        execute(source, "INSERT INTO query_state_journal(query_id,sql_text,state,timestamp_ms,principal,event_id,"
+                + "idempotency_key_digest,request_fingerprint,acceptance_receipt_json,retention_ms) "
+                + "VALUES (?,?,'QUEUED',1,'principal',gen_random_uuid(),?,?,'{}',1)", child, exactSql ? sql : "different",
+                Sha256Digests.sha256Hex("stage-import-child:" + id),
+                Sha256Digests.sha256Hex("stage-import-child-v1:" + C + ":" + sqlHash + ":" + B));
+        return id;
+    }
+
+    private static void execute(DataSource source, String sql, Object... values) throws SQLException {
+        try (var connection = source.getConnection(); var statement = connection.prepareStatement(sql)) {
+            for (int index = 0; index < values.length; index++) statement.setObject(index + 1, values[index]);
+            statement.executeUpdate();
+        }
     }
 
     private static JdbcManagedFileInventoryAuthority.ContentIdentity object(String hash, long size) {

@@ -157,11 +157,14 @@ AS SELECT * FROM catalog.schema.orders WHERE status = 'ACTIVE';
 
 A continuous query is created as a Dynamic Table whose target lag is the
 `REFRESH EVERY` interval. Creation bootstraps a full generation; the durable
-materialization scheduler refreshes it at that interval with `FULL` refresh mode.
-`PT0S` is rejected. The object is managed through the Dynamic Table lifecycle
-(`ALTER ... SUSPEND`, `RESUME`, `REFRESH`, `DROP`, `DESCRIBE`, and `SHOW DYNAMIC
-TABLES`). Watermark-gated and incremental continuous-query refresh are not
-implemented.
+materialization scheduler refreshes it at that interval. The default remains
+`FULL`. To require proven incremental refresh, specify `REFRESH_MODE = INCREMENTAL`
+after the interval and optionally pin `INCREMENTAL_STRATEGY = APPEND_ONLY` or
+`PARTITION_REPLACE`. Both use the same eligibility and publication rules as a
+Dynamic Table; unsupported changes fail rather than trigger a hidden full refresh.
+`PT0S` is rejected. Manage the object using `ALTER DYNAMIC TABLE`, `DROP DYNAMIC TABLE`,
+`DESCRIBE DYNAMIC TABLE` and `SHOW DYNAMIC TABLES`. Scheduling is interval-driven,
+not watermark-driven; refreshed snapshots describe final state, not a CDC event log.
 
 ### CREATE DYNAMIC TABLE
 

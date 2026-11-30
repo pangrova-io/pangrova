@@ -67,7 +67,8 @@ class LanceCatalogStoreTest extends ContainerTestBase {
         assertThat(fixture.acceptRegistered(prepared.allocation().executionId(), publication)).isEqualTo(accepted);
         var table = prepared.allocation().output().table();
         assertThat(store.load(table.catalog(), table.tenantId(), table.table()).revision()).isEqualTo(2);
-        byte[] changed = accepted.getManifestSha256().getDigest().toByteArray(); changed[0] ^= 1;
+        byte[] changed = accepted.getManifestSha256().getDigest().toByteArray();
+        changed[0] ^= 1;
         var changedReference = accepted.toBuilder().setManifestSha256(Checksum.newBuilder()
                 .setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256).setDigest(com.google.protobuf.ByteString.copyFrom(changed))).build();
         var conflicting = new PreparedSourcePublication(SourceSnapshotCodec.decode(changedReference, fixture.catalog()),
@@ -96,7 +97,8 @@ class LanceCatalogStoreTest extends ContainerTestBase {
         assertThat(historical.table().columns()).containsExactlyElementsOf(initial.columns());
         assertThat(historical.manifestDigest()).containsExactly(firstDigest);
         assertThat(current.rowCount()).isEqualTo(5);
-        byte originalByte = firstDigest[0]; firstDigest[0] ^= 1;
+        byte originalByte = firstDigest[0];
+        firstDigest[0] ^= 1;
         assertThat(historical.manifestDigest()[0]).isEqualTo(originalByte);
         assertThat(first.version()).isEqualTo(1);
         assertThatThrownBy(() -> restarted.loadSnapshot((LanceTableHandle) current.withTimeTravelSnapshot("3")))
@@ -163,6 +165,24 @@ class LanceCatalogStoreTest extends ContainerTestBase {
     }
 
     @Test
+    void revocationBeforeDelayedAcquisitionIsTerminalAcrossRestart() throws Exception {
+        var prepared = prepare("unconfirmed", "revoke-first",
+                LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE, 0, 1, 2);
+        var base = prepared.allocation().output().table();
+        prepared.accept();
+        var visible = store.load(base.catalog(), base.tenantId(), base.table());
+        var key = LanceCatalogStore.state(visible).key();
+        var identity = visible.tableIdentity().orElseThrow();
+        var owner = org.pangrova.connector.api.index.SnapshotPinOwner.forTrainingDataset("c".repeat(64));
+        fixture.authority().unpinRetainedSnapshot(key, 1, identity, owner);
+        var restarted = new LanceManagedSourceFixture(catalog, warehouse).authority();
+        assertThatThrownBy(() -> restarted.pinRetainedSnapshot(key, 1, identity, owner))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("no active pin");
+        assertThatThrownBy(() -> restarted.validateRetainedSnapshot(key, 1, identity, owner))
+                .isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
     void acceptedInsertProofUsesImmutableRedoAndExactHistoricalRowDelta() throws Exception {
         var first = prepare("stage-proof", "proof-create", LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE, 0, 1, 2);
         var initial = first.allocation().output().table();
@@ -200,15 +220,21 @@ class LanceCatalogStoreTest extends ContainerTestBase {
         var leftPublication = fixture.registerObjects(left.allocation().executionId(), left.pages().get(0));
         var rightPublication = fixture.registerObjects(right.allocation().executionId(), right.pages().get(0));
         var executor = ManagedExecutorFactory.newFixedThreadPool("lance-catalog-cas-test", 2);
-        AtomicInteger winners = new AtomicInteger(); AtomicInteger conflicts = new AtomicInteger();
+        AtomicInteger winners = new AtomicInteger();
+        AtomicInteger conflicts = new AtomicInteger();
         try {
             var first = executor.submit(() -> publish(left.allocation().executionId(), leftPublication, winners, conflicts));
             var second = executor.submit(() -> publish(right.allocation().executionId(), rightPublication, winners, conflicts));
-            first.get(30, TimeUnit.SECONDS); second.get(30, TimeUnit.SECONDS);
-            assertThat(winners).hasValue(1); assertThat(conflicts).hasValue(1);
+            first.get(30, TimeUnit.SECONDS);
+            second.get(30, TimeUnit.SECONDS);
+            assertThat(winners).hasValue(1);
+            assertThat(conflicts).hasValue(1);
             var table = left.allocation().output().table();
             assertThat(store.load(table.catalog(), table.tenantId(), table.table()).version()).isEqualTo(1);
-        } finally { executor.shutdownNow(); assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue(); }
+        } finally {
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+        }
     }
 
     @Test
@@ -232,8 +258,10 @@ class LanceCatalogStoreTest extends ContainerTestBase {
                 writeId, operation, version, values);
     }
     private void publish(String execution, PreparedSourcePublication publication, AtomicInteger winners, AtomicInteger conflicts) {
-        try { fixture.acceptRegistered(execution, publication); winners.incrementAndGet(); }
-        catch (IllegalStateException conflict) {
+        try {
+            fixture.acceptRegistered(execution, publication);
+            winners.incrementAndGet();
+        } catch (IllegalStateException conflict) {
             if (!conflict.getMessage().contains("CAS conflict")) throw conflict;
             conflicts.incrementAndGet();
         }

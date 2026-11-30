@@ -11,6 +11,7 @@
 #include "TestTempDirectory.h"
 #include "folly/CancellationToken.h"
 #include "engine/resource/TaskBudgetReadFile.h"
+#include "engine/resource/StorageReadLease.h"
 #include "velox/common/file/FileSystems.h"
 
 namespace pangrova::resource::test {
@@ -96,6 +97,36 @@ TEST_F(TaskObjectReadBudgetTest, DownloadQualificationAndHydrationShareOneActual
   EXPECT_EQ(owner->completedReturnedBytes(), 24);
   EXPECT_THROW(hydration.pread(24, 1, buffer.data()), std::runtime_error);
   EXPECT_EQ(owner->requestedBytes(), 24);
+  EXPECT_EQ(owner->activeReads(), 0);
+}
+
+TEST_F(TaskObjectReadBudgetTest, CredentialRangeAndTaskFileConsumeOneActualGrant) {
+  auto owner = std::make_shared<TaskObjectReadBudget>(8);
+  TaskBudgetReadFile input(open(), owner, {});
+  const auto deadline = StorageReadLease::Clock::now() + std::chrono::seconds(30);
+  auto lease = std::make_shared<StorageReadLease>(owner, deadline, 1, 4);
+  std::array<char, 4> bytes{};
+  ASSERT_EQ(input.pread(0, bytes.size(), bytes.data()), "0123");
+  {
+    auto reservation = lease->admit(4, deadline);
+    ASSERT_EQ(reservation.status(), RangeStatus::OK);
+    EXPECT_EQ(lease->admit(4, deadline).status(), RangeStatus::BUSY);
+    EXPECT_EQ(owner->requestedBytes(), 8);
+    reservation.startCall();
+    auto raw = open();
+    auto exact = raw->pread(4, bytes.size(), bytes.data());
+    ASSERT_EQ(exact, "4567");
+    reservation.completeCall(exact.size());
+  }
+  auto stats = owner->snapshot();
+  EXPECT_EQ(stats.requested_bytes, 8);
+  EXPECT_EQ(stats.returned_bytes, 8);
+  EXPECT_EQ(stats.payload_calls, 2);
+  EXPECT_EQ(stats.failed_calls, 0);
+  EXPECT_EQ(lease->admit(1, deadline).status(), RangeStatus::BUDGET_EXHAUSTED);
+  EXPECT_THROW(input.pread(0, 1, bytes.data()), std::runtime_error);
+  owner->stopAndDrain();
+  EXPECT_EQ(lease->admit(1, deadline).status(), RangeStatus::REVOKED);
   EXPECT_EQ(owner->activeReads(), 0);
 }
 

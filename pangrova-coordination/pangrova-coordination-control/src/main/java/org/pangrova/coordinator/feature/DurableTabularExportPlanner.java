@@ -258,21 +258,13 @@ final class DurableTabularExportPlanner {
 
     static DeferredAuthorizationScope authorizationScope(
             ExportDefinition feature, AuthorizedRelation compiled) {
-        var source = compiled.sources().get(0);
-        Set<String> columns = Set.copyOf(source.tableColumns());
-        var observed = compiled.observedPolicies().get(source.qualifiedName());
-        if (columns.isEmpty() || observed == null || !observed.columnMasks().keySet().containsAll(columns)) {
-            throw new org.pangrova.security.api.exception.AccessDeniedException(
-                    "Tabular export requires the actual complete policy observation from secure compilation");
-        }
-        var read = new DeferredAuthorizationScope.TablePermission(
-                new QualifiedTableName(source.catalogName(), source.schemaName(), source.tableName()),
-                columns, Privilege.SELECT, AuthorizedReadMode.SECURITY_TRANSFORMED, observed);
+        var permissions = new java.util.ArrayList<>(compiled.requireReadPermissions());
         var target = new DeferredAuthorizationScope.TablePermission(
                 new QualifiedTableName(feature.catalog(), feature.schema(), feature.name()),
                 Set.of(), Privilege.ALTER, AuthorizedReadMode.NONE,
                 DeferredAuthorizationScope.PolicySnapshot.empty());
-        return new DeferredAuthorizationScope(List.of(read, target), java.util.Optional.empty());
+        permissions.add(target);
+        return new DeferredAuthorizationScope(permissions, java.util.Optional.empty());
     }
 
     private static CatalogExportRequest exportRequest(

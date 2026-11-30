@@ -6,6 +6,7 @@
 #include <cmath>
 #include <limits>
 #include <map>
+#include <random>
 #include <string>
 #include <utility>
 #include <vector>
@@ -92,6 +93,45 @@ void expectLinearOracle(
               1.0 + 8.0 * std::numeric_limits<double>::epsilon());
     EXPECT_NEAR(candidate.fused_score, rounded, tolerance);
   }
+}
+
+TEST(RetrievalFusionTest, IndependentRankingAndRepresentativeSurviveRepartition) {
+  std::vector<SourceConfig> configs = {
+      {"text", ScoreDirection::kHigherIsBetter, .125},
+      {"image", ScoreDirection::kLowerIsBetter, .25},
+      {"vector", ScoreDirection::kHigherIsBetter, 1.}};
+  std::vector<Candidate> rows;
+  for (const auto& cfg : configs) {
+    for (size_t i = 0; i < 64; ++i) {
+      rows.push_back({"k" + std::to_string(i), cfg.source_id,
+                      cfg.score_direction == ScoreDirection::kLowerIsBetter ? double(i) : -double(i), rows.size()});
+    }
+  }
+  std::mt19937 rng(417);
+  for (int round = 0; round < 100; ++round) {
+    std::shuffle(rows.begin(), rows.end(), rng);
+    std::shuffle(configs.begin(), configs.end(), rng);
+    for (size_t i = 0; i < rows.size(); ++i) rows[i].input_ordinal = i;
+    const auto rrf = RetrievalFusion::rrf(rows, configs, 60, 64, rows.size(), 3);
+    const auto linear = RetrievalFusion::linear(rows, configs, 64, rows.size(), 3);
+    for (size_t i = 0; i < 64; ++i) {
+      EXPECT_EQ(rrf.at(i).stable_key, "k" + std::to_string(i));
+      EXPECT_EQ(linear.at(i).stable_key, rrf[i].stable_key);
+      EXPECT_NEAR(rrf[i].fused_score, 3. / (61. + i), 1e-15);
+      EXPECT_NEAR(linear[i].fused_score, (63. - i) / 63., 1e-15);
+      EXPECT_EQ(rows.at(rrf[i].representative_ordinal).source_id, "image");
+      EXPECT_EQ(rows.at(linear[i].representative_ordinal).source_id, "image");
+    }
+  }
+}
+
+TEST(RetrievalFusionTest, EmbeddedNulCannotAliasAnotherSourceKeyPair) {
+  std::string nested_source("a\0b", 3);
+  std::string nested_key("b\0c", 3);
+  std::vector<Candidate> rows = {{nested_key, "a", 0., 0}, {"c", nested_source, 0., 1}};
+  std::vector<SourceConfig> sources = {{"a", ScoreDirection::kHigherIsBetter},
+                                       {nested_source, ScoreDirection::kHigherIsBetter}};
+  EXPECT_EQ(RetrievalFusion::rrf(rows, sources, 60, 2, 2, 2).size(), 2);
 }
 
 TEST(RetrievalFusionTest, RrfFusesAcrossSourcesDeterministically) {

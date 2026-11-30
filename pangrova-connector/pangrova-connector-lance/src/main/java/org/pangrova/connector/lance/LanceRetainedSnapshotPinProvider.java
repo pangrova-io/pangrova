@@ -53,6 +53,13 @@ final class LanceRetainedSnapshotPinProvider implements SnapshotPinProvider {
                 key(catalogName, schema, table, expected), version(snapshot), expected, owner);
     }
 
+    @Override public boolean revokeUnconfirmedRetainedSnapshot(String catalogName, String schema, String table,
+            String snapshot, SnapshotPinOwner owner, TableIdentity expected) {
+        // V168 records an immutable tombstone, even when the acquisition had not yet reached the catalog.
+        unpinRetainedSnapshot(catalogName, schema, table, snapshot, owner, expected);
+        return true;
+    }
+
     private SourceTableKey key(String catalogName, String schema, String table, TableIdentity expected) {
         LanceSessionIdentity.requireTenant(session, tenant);
         if (!catalog.equals(catalogName) || !session.getCatalog().filter(catalogName::equals).isPresent()

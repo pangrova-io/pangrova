@@ -452,6 +452,30 @@ class PaimonSystemTableSnapshotIntegrationTest {
     }
 
     @Test
+    void mixedSnapshotAndManifestLengthCannotUseOtherwiseValidPinnedBytes() throws Exception {
+        try (var catalog = catalog(); var registry = new PaimonSplitRegistry()) {
+            createTable(catalog);
+            writeRow((FileStoreTable) catalog.getTable(Identifier.create("db", "orders")));
+            var metadata = new PaimonMetadata(catalog, "paimon", registry);
+            var selector = metadata.getTableHandle(SESSION, new SchemaTableName("db", "orders$files"));
+            var bound = (PaimonFilesTableHandle) metadata.bindRead(SESSION, selector).handle();
+            var m = bound.manifests().get(0);
+            for (var wrong : List.of(
+                    new PaimonFilesTableHandle.Manifest(m.uri(), m.length(), m.sha256(), m.snapshotId() + 1,
+                            m.context()),
+                    new PaimonFilesTableHandle.Manifest(m.uri(), m.length() + 1, m.sha256(), m.snapshotId(),
+                            m.context()),
+                    new PaimonFilesTableHandle.Manifest(m.uri(), m.length(), m.sha256(), m.snapshotId(),
+                            m.context().toBuilder().clearSnapshot().build()))) {
+                var handle = new PaimonFilesTableHandle(bound.baseTable(), List.of(wrong), bound.sourceIdentity(),
+                        bound.tableUuid(), bound.snapshotId(), bound.snapshot());
+                assertThatThrownBy(() -> metadata.bindRead(SESSION, handle))
+                        .isInstanceOf(IllegalStateException.class).hasMessageContaining("Pinned Paimon");
+            }
+        }
+    }
+
+    @Test
     void filesBindingFreezesTheHeadWhileLaterCommitsRemainVisibleToNewBindings() throws Exception {
         try (var catalog = catalog(); var registry = new PaimonSplitRegistry()) {
             createTable(catalog);

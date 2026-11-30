@@ -31,9 +31,6 @@ import org.apache.calcite.rel.logical.LogicalProject;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.rel.core.TableModify;
 import org.apache.calcite.rel.core.TableScan;
-import org.apache.calcite.rex.RexCall;
-import org.apache.calcite.rex.RexShuttle;
-import org.apache.calcite.rex.RexSubQuery;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -207,7 +204,7 @@ public final class PlannedQuery {
      * are not represented by relational source invalidation events.
      */
     public boolean isResultCacheSafe() {
-        return isResultCacheSafe(plan);
+        return RelationalReplaySafety.cacheable(plan);
     }
 
     /**
@@ -277,44 +274,6 @@ public final class PlannedQuery {
             count += scanCount(input);
         }
         return count;
-    }
-
-    private static boolean isResultCacheSafe(RelNode node) {
-        if (node instanceof TableModify) {
-            return false;
-        }
-        CacheSafetyInspector inspector = new CacheSafetyInspector();
-        node.accept(inspector);
-        if (!inspector.safe) {
-            return false;
-        }
-        for (RelNode input : node.getInputs()) {
-            if (!isResultCacheSafe(input)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    private static final class CacheSafetyInspector extends RexShuttle {
-        private boolean safe = true;
-
-        @Override
-        public org.apache.calcite.rex.RexNode visitCall(RexCall call) {
-            if (!call.getOperator().isDeterministic()) {
-                safe = false;
-            }
-            String operator = call.getOperator().getName()
-                    .toLowerCase(java.util.Locale.ROOT);
-            if (operator.startsWith("ai_") || operator.startsWith("ai:")
-                    || operator.startsWith("file_") || operator.startsWith("file:")) {
-                safe = false;
-            }
-            if (call instanceof RexSubQuery subQuery && !isResultCacheSafe(subQuery.rel)) {
-                safe = false;
-            }
-            return super.visitCall(call);
-        }
     }
 
     // ── Table reference extraction (for access control, cache, lineage) ──

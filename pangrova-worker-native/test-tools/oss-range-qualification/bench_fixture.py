@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unencrypted loopback component measurement, not live OSS or worker throughput."""
+"""Verified TLS loopback component measurement, not live OSS or worker throughput."""
 
 import hashlib
 import http.server
@@ -10,8 +10,9 @@ import statistics
 import subprocess
 import sys
 import tempfile
-import threading
 import urllib.parse
+
+from loopback_tls import server
 
 mib = 1024**2
 total = 64 * mib
@@ -24,7 +25,7 @@ class Server(http.server.BaseHTTPRequestHandler):
         url = urllib.parse.urlsplit(self.path)
         q = urllib.parse.parse_qs(url.query)
         if (
-            url.path != "/fixture-bucket/bench"
+            urllib.parse.unquote(url.path) != "/fixture-bucket/warehouse owned/bench"
             or q.get("versionId") != ["bench-v1"]
             or q.get("x-oss-signature-version") != ["OSS4-HMAC-SHA256"]
         ):
@@ -65,15 +66,13 @@ with tempfile.TemporaryDirectory() as d:
             b = os.urandom(mib)
             expected.update(b)
             f.write(b)
-    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Server) as server:
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
+    with server(Server) as (port, ca):
         for chunk in (mib, 8 * mib):
             elapsed, rss = [], []
             before = seen
             for _ in range(3):
                 out = subprocess.check_output(
-                    [sys.argv[1], str(server.server_address[1]), str(chunk)],
+                    [sys.argv[1], port, ca, str(chunk)],
                     text=True,
                     timeout=60,
                 )
@@ -86,5 +85,3 @@ with tempfile.TemporaryDirectory() as d:
             print(
                 f"{chunk // mib} MiB/request: 3 x 64 MiB verified SHA-256, {total // chunk} GETs/pass; median {statistics.median(rates):.1f} MiB/s, range {min(rates):.1f}-{max(rates):.1f}; process peak RSS {min(rss) / 1024:.1f}-{max(rss) / 1024:.1f} MiB"
             )
-        server.shutdown()
-        thread.join()

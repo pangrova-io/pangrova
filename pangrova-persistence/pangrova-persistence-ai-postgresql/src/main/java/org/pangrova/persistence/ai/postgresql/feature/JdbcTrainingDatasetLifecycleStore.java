@@ -33,7 +33,7 @@ import static org.pangrova.persistence.jdbc.operation.JdbcOperations.setInstant;
 
 /** PostgreSQL owns immutable training definitions, publish intents and version/read fences. */
 public final class JdbcTrainingDatasetLifecycleStore implements TrainingDatasetLifecycleStore {
-    private static final String WHERE_KEY =
+    static final String WHERE_KEY =
             " WHERE tenant_id=? AND catalog_name=? AND schema_name=? AND dataset_name=? AND version=?";
     private final ConnectionSource connections;
     private final GenerationJobSubmissionTransactions jobs;
@@ -205,7 +205,6 @@ public final class JdbcTrainingDatasetLifecycleStore implements TrainingDatasetL
                     FROM training_dataset_lifecycle d WHERE retention_until<=?
                     AND state<>'RETIRED'
                     AND (cleanup_retry_at IS NULL OR cleanup_retry_at<=?)
-                    AND (pin_state<>'INTENDED' OR state<>'RETIRING')
                     ORDER BY retention_until,tenant_id,catalog_name,schema_name,dataset_name,version LIMIT ?
                     """)) {
                 setInstant(statement, 1, now);
@@ -224,62 +223,19 @@ public final class JdbcTrainingDatasetLifecycleStore implements TrainingDatasetL
 
     @Override
     public Optional<Version> claimSourceRelease(Key key, Instant now) {
-        return transaction(connection -> {
-            Version version = require(connection, key, true);
-            if (version.state() != State.RETIRING || version.definition().retentionUntil().isAfter(now)) {
-                return Optional.empty();
-            }
-            if (version.pinState() == PinState.RELEASING) {
-                return Optional.of(version);
-            }
-            // INTENDED is an uncertain external commit; never race an unknown in-flight connector mutation.
-            if (version.pinState() != PinState.PINNED) {
-                return Optional.empty();
-            }
-            JdbcTrainingReadLeases.reconcileSnapshotVersion(connection, key, now);
-            try (var statement = connection.prepareStatement("""
-                    UPDATE training_dataset_lifecycle d SET pin_state='RELEASING',updated_at=?
-                    """ + WHERE_KEY + """
-                     AND NOT EXISTS (SELECT 1 FROM training_dataset_read_leases r
-                         WHERE r.tenant_id=d.tenant_id AND r.catalog_name=d.catalog_name
-                         AND r.schema_name=d.schema_name AND r.dataset_name=d.dataset_name
-                         AND r.version=d.version AND r.state<>'DRAINED')
-                     AND (job_id IS NULL OR EXISTS (SELECT 1 FROM artifact_build_jobs j
-                        JOIN artifact_execution_routes route ON route.tenant_id=j.tenant_id AND route.job_id=j.job_id
-                        WHERE j.tenant_id=d.tenant_id AND j.job_id=d.job_id
-                        AND j.state IN ('PUBLISHED','FAILED','CANCELLED')
-                        AND NOT EXISTS (SELECT 1 FROM execution_anchor a WHERE a.execution_id=route.execution_id)))
-                    """)) {
-                setInstant(statement, 1, now);
-                bindKey(statement, key, 2);
-                if (statement.executeUpdate() != 1) {
-                    return Optional.empty();
-                }
-            }
-            JdbcTrainingArtifactRetirement.retireExactExportManifest(connection, version);
-            return Optional.of(require(connection, key, false));
-        });
+        return transaction(connection -> JdbcDatasetSourceRetirement.claim(connection, key, now));
+    }
+
+    @Override
+    public boolean revokeUnconfirmedSource(Key key, Instant now,
+            java.util.function.Predicate<Version> terminalRevoke) {
+        return transaction(connection ->
+                JdbcDatasetSourceRetirement.revokeUnconfirmed(connection, key, now, terminalRevoke));
     }
 
     @Override
     public Version markSourceReleased(Key key, String pinOwner, Instant now) {
-        return transaction(connection -> {
-            Version version = require(connection, key, true);
-            if (!version.definition().pinOwner().equals(pinOwner)
-                    || (version.pinState() != PinState.RELEASING && version.pinState() != PinState.RELEASED)) {
-                throw new IllegalStateException("Training Dataset source release differs from exact authorized claim");
-            }
-            if (version.pinState() == PinState.RELEASING) {
-                try (var statement = connection.prepareStatement("UPDATE training_dataset_lifecycle SET "
-                        + "pin_state='RELEASED',state=CASE WHEN job_id IS NULL THEN 'RETIRED' "
-                        + "ELSE 'RETIRING' END,updated_at=?" + WHERE_KEY)) {
-                    setInstant(statement, 1, now);
-                    bindKey(statement, key, 2);
-                    one(statement, "record source release");
-                }
-            }
-            return require(connection, key, false);
-        });
+        return transaction(connection -> JdbcDatasetSourceRetirement.acknowledge(connection, key, pinOwner, now));
     }
 
     @Override
@@ -648,20 +604,7 @@ public final class JdbcTrainingDatasetLifecycleStore implements TrainingDatasetL
 
     @Override
     public Version retire(Key key, Instant now) {
-        return transaction(connection -> {
-            Version version = require(connection, key, true);
-            if (version.state() == State.RETIRING || version.state() == State.RETIRED) {
-                return version;
-            }
-            try (var statement = connection.prepareStatement(
-                    "UPDATE training_dataset_lifecycle SET state=CASE WHEN pin_state='ABSENT' "
-                            + "THEN 'RETIRED' ELSE 'RETIRING' END,updated_at=?" + WHERE_KEY)) {
-                setInstant(statement, 1, now);
-                bindKey(statement, key, 2);
-                one(statement, "retire Training Dataset");
-            }
-            return require(connection, key, false);
-        });
+        return transaction(connection -> JdbcDatasetSourceRetirement.begin(connection, key, now));
     }
 
     @Override

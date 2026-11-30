@@ -7,6 +7,7 @@ import org.pangrova.types.value.TypedRow;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.disk.IOManagerImpl;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.sink.BatchTableCommit;
@@ -43,8 +44,11 @@ final class PaimonProcedureExecutor {
 
     private final Catalog catalog;
 
-    PaimonProcedureExecutor(Catalog catalog) {
+    private final String tempDir;
+
+    PaimonProcedureExecutor(Catalog catalog, String tempDir) {
         this.catalog = catalog;
+        this.tempDir = java.util.Objects.requireNonNull(tempDir, "tempDir");
     }
 
     /** Dispatches a procedure invocation to the matching handler. */
@@ -100,28 +104,26 @@ final class PaimonProcedureExecutor {
                 .build());
     }
 
-    private static int compactSplits(Table compactTable, List<Split> splits) throws Exception {
+    private record PartitionBucket(BinaryRow partition, int bucket) {}
+
+    private int compactSplits(Table compactTable, List<Split> splits) throws Exception {
         BatchWriteBuilder writeBuilder = compactTable.newBatchWriteBuilder();
-        BatchTableWrite tableWrite = writeBuilder.newWrite();
-        BatchTableCommit tableCommit = writeBuilder.newCommit();
-        try {
-            Set<String> compacted = new HashSet<>();
+        try (var io = new IOManagerImpl(tempDir);
+             BatchTableWrite tableWrite = writeBuilder.newWrite();
+             BatchTableCommit tableCommit = writeBuilder.newCommit()) {
+            tableWrite.withIOManager(io);
+            Set<PartitionBucket> compacted = new HashSet<>();
             for (Split split : splits) {
-                if (split instanceof DataSplit dataSplit) {
-                    BinaryRow partition = dataSplit.partition();
-                    int bucket = dataSplit.bucket();
-                    String key = partition.toString() + ":" + bucket;
-                    if (compacted.add(key)) {
-                        tableWrite.compact(partition, bucket, true);
-                    }
+                if (!(split instanceof DataSplit data)) {
+                    throw new IllegalArgumentException(
+                            "Cannot compact unknown Paimon split " + split.getClass().getName());
                 }
+                var key = new PartitionBucket(data.partition().copy(), data.bucket());
+                if (compacted.add(key)) tableWrite.compact(key.partition(), key.bucket(), true);
             }
             List<CommitMessage> messages = tableWrite.prepareCommit();
             tableCommit.commit(messages);
             return compacted.size();
-        } finally {
-            tableWrite.close();
-            tableCommit.close();
         }
     }
 

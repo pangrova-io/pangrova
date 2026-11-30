@@ -55,6 +55,15 @@ public interface SnapshotPinProvider {
         throw new UnsupportedOperationException("Connector does not support incarnation-fenced retained snapshots");
     }
 
+    /**
+     * Revokes a possibly unacknowledged acquisition and fences every future retry for this exact owner.
+     * False means no such irreversible proof; a missing tag or elapsed lease is never a receipt.
+     */
+    default boolean revokeUnconfirmedRetainedSnapshot(String catalog, String schema, String table, String snapshot,
+            SnapshotPinOwner owner, org.pangrova.connector.api.metadata.table.TableIdentity expected) {
+        return false;
+    }
+
     /** Returns every distinct opaque snapshot token currently pinned for the table. */
     List<String> getPinnedSnapshots(String catalogName,
                                     String schemaName,

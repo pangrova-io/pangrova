@@ -73,10 +73,11 @@ development candidate has two explicit modes: ordinary snapshot SQL and
 materialized export with verified immutable range reads. Ordinary snapshot SQL
 reuses the retained connector source, normal query execution and Flight; it does
 not imply an exact count, stable order or resumable split cursor. The initial
-snapshot cohort is one retained Iceberg source with a deterministic projection
-or filter. Managed Lance and connector-independent replay remain separately
-gated targets. The presence of SDK or SQL contracts does not establish hosted
-end-to-end qualification.
+snapshot cohort covers one retained Iceberg source or accepted managed Lance
+source with a deterministic projection or filter. Managed Lance has an
+independently deployed test gate; hosted production qualification is pending.
+Paimon, multiple retained sources, stable split ordering and resumable cursors
+remain separately gated targets.
 See the [Dataset read strategy ADR](../architecture/training-dataset-read-adr.md)
 for the proposed contracts and ownership boundaries.
 
@@ -186,7 +187,7 @@ not claims of Pangrova feature parity or external product integration.
 
 | Direction | Remaining scope |
 |---|---|
-| Continuous queries and CDC | Incremental execution, affected-key refresh, watermark scheduling, partitioned mutation and conflict ordering. |
+| Continuous queries and CDC | Interval-scheduled continuous queries reuse append-only and partition-replacement incremental refresh. Remaining: affected-key refresh, watermark scheduling, partitioned mutation and conflict ordering. |
 | Paimon system tables | Extend file metadata and filesystem coverage; handle quoted table names containing a literal `$`. |
 | Catalog and session management | Durable startup registration, explicit replay/error behavior, server-side `SET` lifetime and client consistency. |
 | Partition-scoped reclustering | Bind `RECLUSTER WHERE` only to eligible partitions and verify preservation of unaffected rows. |

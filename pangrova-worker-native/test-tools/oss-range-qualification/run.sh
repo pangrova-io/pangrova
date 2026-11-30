@@ -22,7 +22,29 @@ build="$cache/build-$sha"
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS=-Wno-error=deprecated-declarations \
     '-DCMAKE_CXX_FLAGS_RELEASE=-O1 -DNDEBUG' -DBUILD_SHARED_LIBS=OFF -DBUILD_SAMPLE=OFF -DBUILD_TESTS=OFF
 "$cmake" --build "$build" --target cpp-sdk --parallel "${JOBS:-3}"
-"${CXX:-c++}" -std=c++20 -O1 -Wall -Wextra -Werror "-I$source/sdk/include" "$here/stable_range.cc" \
-    "$build/lib/libalibabacloud-oss-cpp-sdk.a" -lcurl -lssl -lcrypto -lpthread -o "$cache/oss-range-probe"
+# Compile against canonical current schemas with a matched protoc/header/runtime.
+# This component check is not the hermetic Worker ABI/Native build gate.
+worker=$(cd -- "$here/../.." && pwd)
+proto="$worker/../pangrova-protocol/src/main/proto"
+imports="$proto-imports"
+generated=$(mktemp -d "$cache/proto.XXXXXXXX")
+trap 'rm -rf -- "$generated"' EXIT
+mapfile -d '' idl < <(find "$imports/substrait" "$proto/pangrova/protocol/v2" -name '*.proto' -print0)
+read -ra pb_flags <<< "$(pkg-config --cflags protobuf)"
+read -ra pb_libs <<< "$(pkg-config --libs protobuf)"
+"${PROTOC_BIN:-protoc}" -I"$proto" -I"$imports" -I"$(pkg-config --variable=includedir protobuf)" --cpp_out="$generated" "${idl[@]}"
+mapfile -d '' generated_sources < <(find "$generated" -name '*.pb.cc' -print0)
+objs=()
+for file in "${generated_sources[@]}"; do
+  obj="$file.o"
+  "${CXX:-c++}" -std=c++20 -O0 -I"$generated" "${pb_flags[@]}" -c "$file" -o "$obj"
+  objs+=("$obj")
+done
+"${CXX:-c++}" -std=c++20 -O1 -Wall -Wextra -Werror "-I$worker/src" "-I$generated" "${pb_flags[@]}" \
+    "-I$source/sdk/include" "$worker/src/providers/oss/OssRangeReader.cpp" "$here/stable_range.cc" \
+    "$worker/src/engine/resource/TaskObjectReadBudget.cpp" "${objs[@]}" "$build/lib/libalibabacloud-oss-cpp-sdk.a" "${pb_libs[@]}" -lcurl -lssl -lcrypto -lpthread -o "$cache/oss-range-probe"
+export PYTHONDONTWRITEBYTECODE=1
 python3 "$here/stable_fixture.py" "$cache/oss-range-probe"
+python3 "$here/lifecycle_fixture.py" "$cache/oss-range-probe" lifecycle
+python3 "$here/lifecycle_fixture.py" "$cache/oss-range-probe" task-cancel
 python3 "$here/bench_fixture.py" "$cache/oss-range-probe"
