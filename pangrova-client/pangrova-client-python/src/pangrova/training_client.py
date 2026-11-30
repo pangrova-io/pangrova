@@ -12,13 +12,15 @@ from .client import Client
 from .errors import ProtocolError
 from .models import ResultEndpoint, integer, object_value, text
 from .training import (
-    TrainingManifest, TrainingRangeExpired, TrainingRangeSession, TrainingReadRequest,
+    TrainingManifest, TrainingRangeExpired, TrainingRangeSession, TrainingReadRequest, TrainingReadError,
     _check_expiry, _epoch_ms,
 )
 
 _ORDER_VERSION = "artifact-manifest-order-v1"
 _MAX_PAGE_OBJECTS = 256
 _MAX_PAGE_BYTES = 64 * 1024 * 1024
+_MAX_BATCH_ROWS = 65_536
+_MAX_BATCH_BYTES = 64 * 1024 * 1024
 
 
 def _component(value: str) -> str:
@@ -103,11 +105,52 @@ def next_training_page(client: Client, request: TrainingReadRequest) -> Training
     return TrainingPage(replace(request, stop=page_stop), full_bytes, object_count)
 
 
+def _verified_page_batches(stream, request: TrainingReadRequest, expires: datetime):
+    """Verify the transport page itself, including direct SDK callers.
+
+    Earlier delivered batches cannot be recalled after a later failure. The
+    final batch is withheld until clean EOF proves the exact page cardinality.
+    This iterator retains only the current Arrow batch and the final EOF probe.
+    """
+    position = request.start
+    while position < request.stop:
+        _check_expiry(expires)
+        try:
+            batch = next(stream)
+        except StopIteration as error:
+            raise TrainingReadError("training stream ended before the exact requested range") from error
+        _check_expiry(expires)
+        rows = batch.num_rows
+        retained = batch.get_total_buffer_size()
+        if type(rows) is not int or not 0 < rows <= _MAX_BATCH_ROWS:
+            raise TrainingReadError("training batch row count is empty, invalid or exceeds its bound")
+        if type(retained) is not int or not 0 <= retained <= _MAX_BATCH_BYTES:
+            raise TrainingReadError("training batch exceeds its byte bound")
+        if tuple(batch.schema.names) != request.columns:
+            raise TrainingReadError("training batch schema differs from the exact projection order")
+        end = position + rows
+        if end > request.stop:
+            raise TrainingReadError("training stream exceeds the exact requested range")
+        if end == request.stop:
+            try:
+                next(stream)
+            except StopIteration:
+                if not stream.eof:
+                    raise TrainingReadError("training stream lacks clean Flight EOF")
+            else:
+                raise TrainingReadError("training stream contains extra rows after the requested range")
+            _check_expiry(expires)
+        yield batch
+        position = end
+
+
 @contextmanager
 def open_training_range(client: Client, request: TrainingReadRequest) -> Iterator[TrainingRangeSession]:
     """Open exactly one admitted page; own its receipt until idempotent close.
 
-    A successful DELETE acknowledges close/cancel intent; physical Worker drain
+    Direct callers receive streaming bounded batches; the last one is not
+    exposed until exact cardinality and clean Flight EOF are verified. A
+    successful DELETE acknowledges close/cancel intent; physical Worker drain
     remains the server's responsibility. No request or expired ticket is retried.
     """
     body = _wire_range(request)
@@ -137,7 +180,7 @@ def open_training_range(client: Client, request: TrainingReadRequest) -> Iterato
             _check_expiry(expires)
             if tuple(stream.schema.names) != request.columns:
                 raise ProtocolError("Training result schema differs from the exact projection")
-            yield TrainingRangeSession(request, expires, iter(stream))
+            yield TrainingRangeSession(request, expires, _verified_page_batches(stream, request, expires))
     except BaseException as exc:
         primary = exc
         raise

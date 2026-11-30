@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from threading import Thread
+from time import sleep
 import unittest
 
 import pyarrow as pa
@@ -12,8 +13,8 @@ import pyarrow.flight as flight
 
 from pangrova.client import Client
 from pangrova.errors import ProtocolError, RequestError
-from pangrova.training import TrainingCheckpoint, TrainingRangeExpired, TrainingSpec, iter_training_shard
-from pangrova.training_client import TrainingClientReader, get_training_manifest
+from pangrova.training import TrainingCheckpoint, TrainingRangeExpired, TrainingReadError, TrainingReadRequest, TrainingSpec, iter_training_shard
+from pangrova.training_client import TrainingClientReader, get_training_manifest, open_training_range
 
 
 class FixtureFlight(flight.FlightServerBase):
@@ -21,13 +22,14 @@ class FixtureFlight(flight.FlightServerBase):
         super().__init__(location="grpc://127.0.0.1:0")
         self.calls = 0
         self.rows = [0, 1, 2]
+        self.extra_rows = []
 
     def do_get(self, context, ticket):
         self.calls += 1
         prefix, start, stop = ticket.ticket.decode().split(":")
         if prefix != "fixture-range-ticket":
             raise ValueError("unexpected fixture ticket")
-        values = self.rows[int(start):int(stop)]
+        values = self.rows[int(start):int(stop)] + self.extra_rows
         batches = [pa.record_batch({"id": values[index:index + 2]}) for index in range(0, len(values), 2)]
         return flight.RecordBatchStream(pa.Table.from_batches(batches))
 
@@ -160,6 +162,44 @@ class TrainingClientTest(unittest.TestCase):
                                "manifestSha256": "a" * 64, "split": "all", "epoch": 0,
                                "orderVersion": "artifact-manifest-order-v1", "start": 0, "stop": 3,
                                "columns": ["id"]})
+
+    def test_direct_range_rejects_short_stream_and_closes_exact_read(self):
+        spec = self._spec()
+        self.flight_server.rows = [0, 1]
+        request = TrainingReadRequest(spec.manifest, "all", 0, 0, 3, ("id",))
+        with self.rest.client() as client:
+            with self.assertRaisesRegex(TrainingReadError, "ended before the exact requested range"):
+                with open_training_range(client, request) as session:
+                    # Already delivered prefix is not recalled; incomplete page
+                    # cannot pass clean EOF as successful completion.
+                    stream = iter(session.batches)
+                    self.assertEqual(next(stream).column("id").to_pylist(), [0, 1])
+                    next(stream)
+        self.assertEqual(self.rest.events[-1], ("DELETE", "/v1/training-datasets/reads/fixture-read-1"))
+
+    def test_direct_range_withholds_final_batch_when_flight_has_extra_rows(self):
+        spec = self._spec()
+        self.flight_server.extra_rows = [999]
+        request = TrainingReadRequest(spec.manifest, "all", 0, 0, 2, ("id",))
+        with self.rest.client() as client:
+            with self.assertRaisesRegex(TrainingReadError, "contains extra rows"):
+                with open_training_range(client, request) as session:
+                    # First matching-size final batch must not be exposed if
+                    # its exact EOF probe discovers an unexpected next batch.
+                    next(session.batches)
+        self.assertEqual(self.rest.events[-1], ("DELETE", "/v1/training-datasets/reads/fixture-read-1"))
+
+    def test_direct_range_rejects_expiry_before_batch_delivery(self):
+        spec = self._spec()
+        self.rest.read_expiry = int((datetime.now(timezone.utc) + timedelta(seconds=2)).timestamp() * 1000)
+        request = TrainingReadRequest(spec.manifest, "all", 0, 0, 3, ("id",))
+        with self.rest.client() as client:
+            with self.assertRaises(TrainingRangeExpired):
+                with open_training_range(client, request) as session:
+                    remaining = (session.expires_at - datetime.now(timezone.utc)).total_seconds()
+                    sleep(max(0, remaining) + 0.02)
+                    next(session.batches)
+        self.assertEqual(self.rest.events[-1], ("DELETE", "/v1/training-datasets/reads/fixture-read-1"))
 
     def test_interrupted_flight_read_closes_exact_read_id(self):
         spec = self._spec()
