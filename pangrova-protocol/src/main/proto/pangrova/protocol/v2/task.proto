@@ -168,10 +168,26 @@ message ObjectStoreExecutionBinding {
   CatalogExecutionBinding catalog = 1;
   string tenant_id = 2;
   string warehouse_uri = 3;
+  // Field 4 retains the legacy S3 wire identity. Exactly one remote provider
+  // may be selected; local storage has neither remote settings field.
   S3ExecutionSettings s3 = 4;
+  OssExecutionSettings oss = 5;
 }
 
 message S3ExecutionSettings {
+  string endpoint = 1;
+  string region = 2;
+  bool path_style_access = 3;
+  bool tls_enabled = 4;
+  string access_key = 5;
+  string secret_key = 6;
+  string security_token = 7;
+}
+
+// OSS-native V4 signing settings, never interpreted as S3 credentials.
+// A binding containing this field must not be dispatched to a Worker Native
+// backend until that backend explicitly qualifies OSS support.
+message OssExecutionSettings {
   string endpoint = 1;
   string region = 2;
   bool path_style_access = 3;

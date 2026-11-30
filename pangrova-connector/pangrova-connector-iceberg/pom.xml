@@ -67,6 +67,17 @@
             <groupId>org.apache.iceberg</groupId>
             <artifactId>iceberg-aws</artifactId>
         </dependency>
+        <!-- Official OSS qualification candidate; no implicit public runtime provider. -->
+        <dependency>
+            <groupId>org.apache.iceberg</groupId>
+            <artifactId>iceberg-aliyun</artifactId>
+            <scope>provided</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.aliyun.oss</groupId>
+            <artifactId>aliyun-sdk-oss</artifactId>
+            <scope>provided</scope>
+        </dependency>
         <!-- Pinned Iceberg AWS module compiles against the AWS SDK, but does not publish
              its compile-only service/transport dependencies as runtime dependencies. -->
         <dependency>

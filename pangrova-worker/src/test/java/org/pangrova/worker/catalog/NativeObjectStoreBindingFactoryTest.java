@@ -76,6 +76,37 @@ class NativeObjectStoreBindingFactoryTest {
                 () -> NativeObjectStoreBindingFactory.create(CATALOG, "tenant-a", inconsistent));
     }
 
+    @Test void ossCandidateRetainsProviderIdentityAndCannotEnterUnqualifiedDispatch() throws Exception {
+        var properties = new HashMap<>(Map.of("warehouse", "oss://bucket/warehouse",
+                "native.storage.oss.endpoint", "https://oss-cn-hangzhou.aliyuncs.com",
+                "native.storage.oss.region", "cn-hangzhou",
+                "native.storage.oss.path-style-access", "false",
+                "native.storage.oss.tls-enabled", "true",
+                "native.storage.oss.access-key", "oss-access",
+                "native.storage.oss.secret-key", "oss-secret",
+                "native.storage.oss.security-token", "oss-token"));
+        var candidate = NativeObjectStoreBindingFactory.createOssCandidate(CATALOG, "tenant-a", properties);
+        var roundTrip = ObjectStoreExecutionBinding.parseFrom(candidate.toByteArray());
+        assertEquals(candidate, roundTrip);
+        assertTrue(roundTrip.hasOss());
+        assertFalse(roundTrip.hasS3());
+        assertEquals("cn-hangzhou", roundTrip.getOss().getRegion());
+        assertEquals("oss-token", roundTrip.getOss().getSecurityToken());
+        NativeObjectStoreBindingFactory.requireLocation(roundTrip, "oss://bucket/warehouse/table.lance");
+        assertThrows(SecurityException.class, () -> NativeObjectStoreBindingFactory.requireLocation(
+                roundTrip, "s3://bucket/warehouse/table.lance"));
+        assertThrows(SecurityException.class, () -> NativeObjectStoreBindingFactory.requireLocation(
+                roundTrip, "oss://other/warehouse/table.lance"));
+        assertThrows(IllegalArgumentException.class, () -> NativeObjectStoreBindingFactory.create(
+                CATALOG, "tenant-a", properties));
+        assertThrows(IllegalArgumentException.class, () -> NativeObjectStoreBindingFactory.requireLocation(
+                roundTrip.toBuilder().setS3(NativeObjectStoreBindingFactory.create(CATALOG, "tenant-a",
+                        s3Properties()).getS3()).build(), "oss://bucket/warehouse/table.lance"));
+        properties.remove("native.storage.oss.secret-key");
+        assertThrows(IllegalArgumentException.class, () -> NativeObjectStoreBindingFactory.createOssCandidate(
+                CATALOG, "tenant-a", properties));
+    }
+
     @Test void networkTaskCannotSupplyWorkerLocalSecrets() {
         var request = TaskRequest.newBuilder().addWorkerLocalStorageBindings(
                 ObjectStoreExecutionBinding.newBuilder().setTenantId("tenant-a")).build();

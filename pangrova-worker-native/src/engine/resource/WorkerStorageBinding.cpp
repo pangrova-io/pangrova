@@ -52,10 +52,18 @@ std::pair<std::string, std::filesystem::path> storageLocation(const std::string&
   return {kind, path.lexically_normal()};
 }
 
+void requireSupportedNativeProvider(const protocol::v2::ObjectStoreExecutionBinding& binding) {
+  // A credential for one provider must never be silently ignored or routed to another.
+  if (binding.has_oss() || binding.warehouse_uri().starts_with("oss://")) {
+    throw std::invalid_argument("Native OSS storage is not supported");
+  }
+}
+
 }  // namespace
 
 void validateStorageLocation(const protocol::v2::ObjectStoreExecutionBinding& binding,
-                                    const std::string& uri) {
+                             const std::string& uri) {
+  requireSupportedNativeProvider(binding);
   validateStorageLocation(binding.warehouse_uri(), uri);
 }
 
@@ -80,7 +88,8 @@ const protocol::v2::ObjectStoreExecutionBinding& requireWorkerLocalStorage(
     if (binding.catalog().SerializeAsString() != catalog.SerializeAsString() ||
         binding.tenant_id() != tenant) continue;
     if (selected) throw std::invalid_argument("Duplicate Worker-local storage authority");
-    if (!uri.empty()) validateStorageLocation(binding, uri);
+    requireSupportedNativeProvider(binding);
+    if (!uri.empty()) validateStorageLocation(binding.warehouse_uri(), uri);
     selected = &binding;
   }
   if (!selected) throw std::invalid_argument("Dataset access requires exact Worker-local catalog storage");

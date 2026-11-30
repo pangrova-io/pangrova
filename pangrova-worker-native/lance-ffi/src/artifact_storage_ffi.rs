@@ -171,6 +171,7 @@ mod tests {
                 tls_enabled: false, access_key: "fixture-access".into(),
                 secret_key: "fixture-secret".into(), security_token: String::new(),
             }),
+            oss: None,
         };
         LanceCStorage { context: crate::StorageContext::decode(&wire.encode_to_vec()).unwrap() }
     }

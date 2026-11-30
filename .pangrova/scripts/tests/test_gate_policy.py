@@ -632,8 +632,9 @@ class RuntimeScopeTest(unittest.TestCase):
         self.assertIn('-Dorg.gradle.internal.repository.initial.backoff=30000', script)
         self.assertEqual(script.count('"$gradle_bin" "${gradle_repository_args[@]}"'), 2)
         self.assertIn('--no-daemon --max-workers=2', script)
+        self.assertIn('publish_args=(--no-daemon --max-workers=2)', script)
         self.assertIn(':iceberg-core:test --tests org.apache.iceberg.avro.TestFixedByteBufferWriter', script)
-        for module in ('api', 'bundled-guava', 'common', 'core', 'aws', 'orc', 'parquet'):
+        for module in ('api', 'bundled-guava', 'common', 'core', 'aws', 'aliyun', 'orc', 'parquet'):
             self.assertEqual(script.count(f':iceberg-{module}:publishToMavenLocal'), 1)
 
     def test_pinned_iceberg_aws_sdk_and_runtime_share_one_cohort(self):
@@ -641,13 +642,25 @@ class RuntimeScopeTest(unittest.TestCase):
         self.assertIn('gradle/libs.versions.toml', script)
         self.assertIn('Iceberg AWS SDK cohort differs', script)
         self.assertIn(':iceberg-aws:publishToMavenLocal', script)
-        self.assertIn('common core aws orc parquet', script)
+        self.assertIn('common core aws aliyun orc parquet', script)
         root_pom = (ROOT / 'pom.xml').read_text()
         self.assertIn('<awssdk.version>2.44.4</awssdk.version>', root_pom)
         self.assertIn('<artifactId>iceberg-aws</artifactId>', root_pom)
         connector = (ROOT / 'pangrova-connector/pangrova-connector-iceberg/pom.xml').read_text()
         for artifact in ('iceberg-aws', 's3', 'sts', 'apache-client', 'netty-nio-client'):
             self.assertIn(f'<artifactId>{artifact}</artifactId>', connector)
+
+    def test_pinned_iceberg_oss_sdk_and_runtime_share_one_cohort(self):
+        script = (ROOT / '.pangrova/scripts/build-iceberg-sdk-candidate.sh').read_text()
+        self.assertIn('Iceberg OSS SDK cohort differs', script)
+        self.assertIn(':iceberg-aliyun:publishToMavenLocal', script)
+        root_pom = (ROOT / 'pom.xml').read_text()
+        self.assertIn('<iceberg-oss-sdk.version>3.18.5</iceberg-oss-sdk.version>', root_pom)
+        connector = (ROOT / 'pangrova-connector/pangrova-connector-iceberg/pom.xml').read_text()
+        for artifact in ('iceberg-aliyun', 'aliyun-sdk-oss'):
+            self.assertIn(f'<artifactId>{artifact}</artifactId>', root_pom)
+            self.assertIn(f'<artifactId>{artifact}</artifactId>', connector)
+            self.assertIn(f'<artifactId>{artifact}</artifactId>\n            <scope>provided</scope>', connector)
 
     def test_native_fixture_uses_bounded_maven_transport_backoff(self):
         action = (ROOT / '.github/actions/prepare-native-java-fixture/action.yml').read_text()

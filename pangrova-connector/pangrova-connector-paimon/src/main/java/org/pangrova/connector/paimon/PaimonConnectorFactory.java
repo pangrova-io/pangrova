@@ -38,6 +38,11 @@ public class PaimonConnectorFactory implements ConnectorFactory {
 
     @Override
     public void validateConfiguration(Map<String, String> config) {
+        String warehouse = config.getOrDefault("warehouse", "");
+        if (warehouse.startsWith("oss:") || warehouse.startsWith("s3:")
+                || warehouse.startsWith("s3a:") || warehouse.startsWith("s3n:")) {
+            throw new IllegalArgumentException("Paimon object storage is not qualified for scoped Native execution");
+        }
         if (METASTORE_REST.equalsIgnoreCase(config.get(METASTORE_KEY))
                 && config.getOrDefault(REST_URI_KEY, "").isBlank()) {
             throw new IllegalArgumentException("REST catalog requires a nonblank 'uri' property");

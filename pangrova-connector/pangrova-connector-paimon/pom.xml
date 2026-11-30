@@ -66,6 +66,21 @@
             <version>${paimon.version}</version>
         </dependency>
 
+        <!-- Qualification candidates: do not install SDK loaders into the public runtime
+             until scoped client lifetime and Native provider proofs pass. -->
+        <dependency>
+            <groupId>org.apache.paimon</groupId>
+            <artifactId>paimon-s3</artifactId>
+            <version>${paimon.version}</version>
+            <scope>provided</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.paimon</groupId>
+            <artifactId>paimon-oss</artifactId>
+            <version>${paimon.version}</version>
+            <scope>provided</scope>
+        </dependency>
+
         <!-- Apache Hadoop (required by Paimon filesystem catalog) -->
         <dependency>
             <groupId>org.apache.hadoop</groupId>

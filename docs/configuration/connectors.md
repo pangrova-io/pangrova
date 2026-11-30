@@ -56,10 +56,52 @@ itself authorization to access a catalog or tenant's objects.
 
 ### Alibaba Cloud OSS
 
-The dedicated OSS file/object provider is independent of the Native Iceberg
-table read/write path. OSS-backed Iceberg tables and exact-version Training
-Dataset artifacts are not qualified by the scoped S3 cohort. Do not configure
-an OSS endpoint as a substitute for S3 authority.
+S3 and OSS are equal-priority storage providers, with different URI, request
+signing, endpoint, credential and immutable version contracts. The dedicated
+OSS file/object provider is independent of Native table execution. An AWS S3
+endpoint or a rewritten `s3://` URI is never proof of OSS support.
+
+### Object-storage and table-format qualification matrix
+
+Iceberg, Paimon and Lance are the three mainline table formats. Each uses its
+own SDK and snapshot/commit semantics over the shared storage authority and
+provider capability contracts. The following describes development evidence,
+not six production-ready combinations. Each cell requires independent-process
+read/write and lifecycle qualification on its actual provider.
+
+| Table format | AWS S3 and certified S3-compatible stores | Alibaba Cloud OSS |
+| --- | --- | --- |
+| Iceberg | Scoped JDBC + official pinned Iceberg S3FileIO candidate; exact Native S3 binding. Real provider acceptance is open. Hadoop/REST object warehouse and vended credential paths are separate. | Pinned official scoped Iceberg OSSFileIO metadata candidate uses explicit V4 and region; local exact SDK wire tests pass. Public Native route, real provider read/write and exact retained lifecycle remain gated. |
+| Paimon | Official Paimon 1.4.1 S3 filesystem metadata plugin candidate with explicit warehouse and credentials; Native S3 binding exists, but public object-storage catalog admission remains gated until scoped client lifetime and same-revision remote commit/drain qualification. | Official Paimon 1.4.1 OSS metadata plugin candidate is separate from S3. Actual local SDK wire qualification proves the legacy V1 signer, not V4. Modern signing, client lifetime and Native execution must be corrected; public Native route is not admitted. |
+| Managed Lance | Explicit Native S3 binding with scoped Rust SDK storage and accepted snapshot publication components. End-to-end provider, exact retained membership and cleanup qualification remain open. | Upstream Lance documents native OSS storage options, but the pinned Pangrova Rust FFI binding and exact versioned Native object I/O admit only local/S3 today. OSS is not admitted. |
+
+The FILE/Blob layer must also qualify direct S3 and OSS object version,
+checksum, bounded streaming, conditional publication and exact-version
+reclamation. That shared layer does not establish arbitrary table-format SQL
+write support. Format-defined Blob or change-tracking capabilities must follow
+their own table contracts; parity is required only for applicable operations.
+
+For each combination record independent evidence for:
+
+- SDK/catalog access and canonical immutable source location, schema and snapshot;
+- Native scan, physical format/delete semantics and supported DML/commit;
+- Stage/FILE/Blob integration and bounded version-pinned result streaming;
+- snapshot-aware indexing, retained Dataset access and explicit materialization;
+- exact commit/retry, historical retention, read drain and reclamation, including
+  version-disabled provider rejection and revoked/rotated credentials.
+
+Provider capability advertisement must reflect the actual packaged and configured
+implementation, not an upstream SDK's feature list. Explicit immutable routing is
+validated before secret resolution; use distinct S3 and OSS backends, preserve
+their provider identity through receipts, and never infer exact version from the
+current object name or ETag. REST-vended credentials require an independently
+qualified authority path.
+
+Upstream references: [Iceberg SDK OSSFileIO](https://iceberg.apache.org/javadoc/nightly/org/apache/iceberg/aliyun/oss/OSSFileIO.html),
+[Paimon 1.4 filesystem plugins](https://paimon.apache.org/docs/1.4/maintenance/filesystems/),
+[Lance object-store configuration](https://lance.org/guide/object_store/), and
+[OSS signature migration](https://www.alibabacloud.com/help/en/oss/developer-reference/guidelines-for-upgrading-v1-signatures-to-v4-signatures).
+These describe upstream mechanisms, not Pangrova release evidence.
 
 ### MinIO / S3-Compatible
 
@@ -269,8 +311,10 @@ properties:
 connector: paimon
 properties:
   warehouse: "s3://my-bucket/paimon-warehouse"
-  s3.endpoint: "https://s3.us-east-1.amazonaws.com"
-  s3.region: "us-east-1"
-  s3.access-key-id: "${AWS_ACCESS_KEY_ID}"
-  s3.secret-access-key: "${AWS_SECRET_ACCESS_KEY}"
+  native.storage.s3.endpoint: "https://s3.us-east-1.amazonaws.com"
+  native.storage.s3.region: "us-east-1"
+  native.storage.s3.path-style-access: "false"
+  native.storage.s3.tls-enabled: "true"
+  native.storage.s3.access-key: "${ENV:AWS_ACCESS_KEY_ID}"
+  native.storage.s3.secret-key: "${ENV:AWS_SECRET_ACCESS_KEY}"
 ```

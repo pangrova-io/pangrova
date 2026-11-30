@@ -39,6 +39,11 @@ impl StorageContext {
         if binding.catalog.is_none() || binding.tenant_id.trim().is_empty() {
             return Err("Worker-local storage binding requires catalog and tenant".into());
         }
+        // A typed OSS binding is not an S3 or local binding. Keep this closed until
+        // the native OSS provider can honor the same scoped version/range contract.
+        if binding.oss.is_some() || binding.warehouse_uri.starts_with("oss://") {
+            return Err("Native OSS storage is not supported".into());
+        }
         normalized(&binding.warehouse_uri)?;
         let mut options = HashMap::new();
         if binding.warehouse_uri.starts_with("s3://") {
@@ -228,7 +233,24 @@ mod tests {
             tenant_id: "tenant-a".into(),
             warehouse_uri: warehouse.into(),
             s3: None,
+            oss: None,
         }
+    }
+
+    #[test]
+    fn rejects_oss_even_when_another_provider_is_present() {
+        for uri in ["/warehouse", "s3://bucket/warehouse", "oss://bucket/warehouse"] {
+            let mut value = binding(uri);
+            value.oss = Some(Default::default());
+            for s3 in [None, Some(S3Settings::default())] {
+                value.s3 = s3;
+                assert_eq!(
+                    StorageContext::decode(&value.encode_to_vec()).err().as_deref(),
+                    Some("Native OSS storage is not supported")
+                );
+            }
+        }
+        assert!(StorageContext::decode(&binding("oss://bucket/warehouse").encode_to_vec()).is_err());
     }
 
     #[test]

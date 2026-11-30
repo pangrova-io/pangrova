@@ -65,6 +65,12 @@ if [[ -z "$upstream_aws_version" || "$upstream_aws_version" != "$project_aws_ver
   echo "Iceberg AWS SDK cohort differs: upstream=$upstream_aws_version project=$project_aws_version" >&2
   exit 1
 fi
+upstream_oss_version="$(sed -nE 's/^aliyun-sdk-oss[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$source_root/gradle/libs.versions.toml")"
+project_oss_version="$(sed -nE 's/.*<iceberg-oss-sdk.version>([^<]+)<\/iceberg-oss-sdk.version>.*/\1/p' "$repo_root/pom.xml")"
+if [[ -z "$upstream_oss_version" || "$upstream_oss_version" != "$project_oss_version" ]]; then
+  echo "Iceberg OSS SDK cohort differs: upstream=$upstream_oss_version project=$project_oss_version" >&2
+  exit 1
+fi
 patch -p1 -d "$source_root" < "$patch_file"
 patch -p1 -d "$source_root" < "$fixed_patch_file"
 printf '%s\n' "$candidate_version" > "$source_root/version.txt"
@@ -84,7 +90,7 @@ gradle_repository_args=(
 )
 "$gradle_bin" "${gradle_repository_args[@]}" --no-daemon --max-workers=2 \
   :iceberg-core:test --tests org.apache.iceberg.avro.TestFixedByteBufferWriter
-publish_args=(--no-daemon)
+publish_args=(--no-daemon --max-workers=2)
 if [[ -n "${PANGROVA_ICEBERG_MAVEN_REPOSITORY:-}" ]]; then
   publish_args+=("-Dmaven.repo.local=$PANGROVA_ICEBERG_MAVEN_REPOSITORY")
 fi
@@ -94,11 +100,12 @@ fi
   :iceberg-common:publishToMavenLocal \
   :iceberg-core:publishToMavenLocal \
   :iceberg-aws:publishToMavenLocal \
+  :iceberg-aliyun:publishToMavenLocal \
   :iceberg-orc:publishToMavenLocal \
   :iceberg-parquet:publishToMavenLocal
 
 if [[ -n "${PANGROVA_ICEBERG_MAVEN_REPOSITORY:-}" ]]; then
-  for module in api bundled-guava common core aws orc parquet; do
+  for module in api bundled-guava common core aws aliyun orc parquet; do
     artifact="$PANGROVA_ICEBERG_MAVEN_REPOSITORY/org/apache/iceberg/iceberg-$module/$candidate_version/iceberg-$module-$candidate_version"
     for extension in jar pom; do
       if [[ ! -s "$artifact.$extension" ]]; then

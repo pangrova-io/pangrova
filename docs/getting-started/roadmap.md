@@ -39,6 +39,10 @@ and remain optional.
 ## Priority 0: Reliable storage and execution foundation
 
 The foundation takes precedence over adding new modalities or AI workflows.
+AWS S3 and Alibaba Cloud OSS are equal-priority storage providers; Iceberg,
+Paimon and Lance are mainline formats. Qualify all six provider/format
+combinations for their applicable operations, with independent evidence in the
+[storage qualification matrix](../configuration/connectors.md#object-storage-and-table-format-qualification-matrix).
 Large file and tabular access must use bounded streaming, explicit backpressure,
 exact object versions and recoverable transfer ownership; see
 [Large object and streaming data access](../architecture/large-object-streaming.md).
@@ -47,8 +51,8 @@ Measure the actual packaged runtime using the
 
 | Area | Existing engineering foundation | Target work |
 |---|---|---|
-| Open table formats | Iceberg, Paimon and managed Lance connector paths; per-format SQL and write constraints | Exact snapshot/schema identity and compatible reads/writes; safe external registration, managed append/overwrite, mutations, schema evolution and maintenance where supported. [Connectors](connectors/index.md) |
-| Object and file storage | Stage/Volume access, FILE references, and storage provider components | Explicit catalog/tenant storage authority; version and checksum receipts; directory metadata; resumable imports, bounded verified byte/range access, consistent object-store capabilities and support matrix. [File storage](../architecture/file-storage.md) |
+| Open table formats | Iceberg, Paimon and managed Lance connector paths; per-format SQL and write constraints, not complete provider parity | Exact snapshot/schema identity and compatible reads/writes; safe external registration, managed append/overwrite, mutations, schema evolution and maintenance where supported. [Connectors](connectors/index.md) |
+| Object and file storage | Stage/Volume access, FILE references, and storage provider components | Explicit catalog/tenant storage authority; version and checksum receipts; directory metadata; resumable imports, bounded verified byte/range access, consistent S3 and OSS object-store capabilities and format qualification matrix. [File storage](../architecture/file-storage.md) |
 | Durable metadata | Publication, journal, leases, generation manifests and snapshot retention | One authoritative commit/retention decision per resource; exact owner fencing, recovery of uncertain effects, complete reachability, and version-specific reclamation. |
 | Native execution | Calcite planning, Velox Workers, canonical task protocols, Arrow Flight and distributed writes | Consistent execution/commit/drain behavior across query, indexing, ingestion, derived data and maintenance; bounded resource and failure handling. [Architecture](../architecture/overview.md) |
 | Access and governance | SQL/CLI/JDBC/REST paths and authorization components | Complete authenticated SDK streaming, cancellation, current permissions, tenant isolation, row/column policies, audit and lineage at every relevant entry point. |

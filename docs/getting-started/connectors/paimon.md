@@ -29,8 +29,8 @@ Automatic startup registration remains planned.
 connector: paimon
 
 properties:
-  warehouse: "s3://my-bucket/paimon-warehouse"
-  # metastore: filesystem  # filesystem (default), hive
+  warehouse: "/var/lib/pangrova/paimon"
+  metastore: filesystem
 ```
 
 ### SQL Registration
@@ -39,9 +39,16 @@ properties:
 CREATE CATALOG my_paimon
 USING paimon
 WITH (
-  'warehouse' = 's3://my-bucket/paimon-warehouse'
+  'warehouse' = '/var/lib/pangrova/paimon'
 );
 ```
+
+The scoped S3 filesystem catalog candidate uses the separate native storage settings in
+[connector configuration](../../configuration/connectors.md#object-storage-and-table-format-qualification-matrix).
+Public S3/OSS object-storage admission remains gated. Do not use an OSS endpoint
+as an S3 substitution. OSS metadata and Native
+execution are independently qualified; object-storage REST-vended credentials
+are a separate capability.
 
 For a Paimon REST catalog, set `metastore=rest`, `uri`, `warehouse`, and the
 Paimon 1.4 authentication options (`token.provider` and its credentials) in the

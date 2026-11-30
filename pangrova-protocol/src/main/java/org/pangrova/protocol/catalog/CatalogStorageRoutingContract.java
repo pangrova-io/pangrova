@@ -8,7 +8,8 @@ import java.util.Set;
 /** The routing part of a native storage deployment is immutable, not a secret-resolution result. */
 public final class CatalogStorageRoutingContract {
     private static final int MAX_ROUTE_LENGTH = 8192;
-    private static final String PREFIX = "native.storage.s3.";
+    private static final String S3_PREFIX = "native.storage.s3.";
+    private static final String OSS_PREFIX = "native.storage.oss.";
     private static final List<String> ROUTING = List.of("endpoint", "region", "path-style-access", "tls-enabled");
     private static final Set<String> NATIVE = Set.of("lance", "paimon");
 
@@ -21,11 +22,16 @@ public final class CatalogStorageRoutingContract {
         }
         String warehouse = raw.getOrDefault("warehouse", "");
         boolean s3 = warehouse.startsWith("s3://");
-        if (NATIVE.contains(provider) || s3 || raw.keySet().stream().anyMatch(key -> key.startsWith(PREFIX))) {
+        boolean oss = warehouse.startsWith("oss://");
+        if (NATIVE.contains(provider) || s3 || oss || hasSettings(raw, S3_PREFIX) || hasSettings(raw, OSS_PREFIX)) {
             requireLiteral(warehouse, "warehouse");
         }
         if (s3) {
             requireS3Routing(raw);
+        } else if (oss) {
+            requireOssRouting(raw);
+        } else if (hasSettings(raw, OSS_PREFIX)) {
+            throw new IllegalArgumentException("OSS routing requires an explicit oss:// warehouse");
         }
     }
 
@@ -35,33 +41,69 @@ public final class CatalogStorageRoutingContract {
         if (!NATIVE.contains(provider) && !"iceberg".equals(provider)) {
             return;
         }
-        if (resolved.getOrDefault("warehouse", "").startsWith("s3://")) {
-            if (!resolved.get("warehouse").equals(raw.get("warehouse"))) {
-                throw new IllegalArgumentException("S3 warehouse must be an explicit immutable catalog route");
-            }
+        String warehouse = resolved.getOrDefault("warehouse", "");
+        String rawWarehouse = raw.getOrDefault("warehouse", "");
+        if (rawWarehouse.startsWith("s3://") || warehouse.startsWith("s3://")) {
+            requireResolvedRoute(raw, resolved, S3_PREFIX, "S3");
+        } else if (rawWarehouse.startsWith("oss://") || warehouse.startsWith("oss://")) {
+            requireResolvedRoute(raw, resolved, OSS_PREFIX, "OSS");
+        }
+    }
+
+    private static void requireResolvedRoute(Map<String, String> raw, Map<String, String> resolved,
+            String prefix, String provider) {
+        if (!java.util.Objects.equals(resolved.get("warehouse"), raw.get("warehouse"))) {
+            throw new IllegalArgumentException(provider + " warehouse must be an explicit immutable catalog route");
+        }
+        if (S3_PREFIX.equals(prefix)) {
             requireS3Routing(raw);
-            for (String property : ROUTING) {
-                if (!raw.get(PREFIX + property).equals(resolved.get(PREFIX + property))) {
-                    throw new IllegalArgumentException("S3 routing must match the immutable descriptor");
-                }
+            rejectSettings(resolved, OSS_PREFIX, "S3");
+        } else {
+            requireOssRouting(raw);
+            rejectSettings(resolved, S3_PREFIX, "OSS");
+        }
+        for (String property : ROUTING) {
+            if (!raw.get(prefix + property).equals(resolved.get(prefix + property))) {
+                throw new IllegalArgumentException(provider + " routing must match the immutable descriptor");
             }
         }
     }
 
     /** Common literal validation used by catalog creation, Worker admission and Training Dataset. */
     public static void requireS3Routing(Map<String, String> properties) {
+        rejectSettings(properties, OSS_PREFIX, "S3");
+        requireRouting(properties, S3_PREFIX, "S3");
+    }
+
+    /** OSS is a distinct provider, not an alias for an S3 endpoint or credential namespace. */
+    public static void requireOssRouting(Map<String, String> properties) {
+        rejectSettings(properties, S3_PREFIX, "OSS");
+        requireRouting(properties, OSS_PREFIX, "OSS");
+    }
+
+    private static void requireRouting(Map<String, String> properties, String prefix, String provider) {
         for (String setting : ROUTING) {
-            requireLiteral(properties.get(PREFIX + setting), PREFIX + setting);
+            requireLiteral(properties.get(prefix + setting), prefix + setting);
         }
-        var endpoint = URI.create(properties.get(PREFIX + "endpoint"));
-        String tls = properties.get(PREFIX + "tls-enabled");
-        String pathStyle = properties.get(PREFIX + "path-style-access");
+        var endpoint = URI.create(properties.get(prefix + "endpoint"));
+        String tls = properties.get(prefix + "tls-enabled");
+        String pathStyle = properties.get(prefix + "path-style-access");
         if (!Set.of("true", "false").contains(tls) || !Set.of("true", "false").contains(pathStyle)
                 || !("true".equals(tls) ? "https" : "http").equals(endpoint.getScheme())
                 || endpoint.getHost() == null || endpoint.getUserInfo() != null
                 || endpoint.getQuery() != null || endpoint.getFragment() != null
                 || (endpoint.getPath() != null && !Set.of("", "/").contains(endpoint.getPath()))) {
-            throw new IllegalArgumentException("Invalid immutable native S3 routing");
+            throw new IllegalArgumentException("Invalid immutable native " + provider + " routing");
+        }
+    }
+
+    private static boolean hasSettings(Map<String, String> properties, String prefix) {
+        return properties.keySet().stream().anyMatch(key -> key.startsWith(prefix));
+    }
+
+    private static void rejectSettings(Map<String, String> properties, String prefix, String provider) {
+        if (hasSettings(properties, prefix)) {
+            throw new IllegalArgumentException(provider + " routing must not carry another provider's settings");
         }
     }
 

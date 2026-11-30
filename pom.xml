@@ -99,6 +99,7 @@
 
         <!-- Connector dependencies -->
         <iceberg.version>1.11.0-pangrova-schema-candidate4</iceberg.version>
+        <iceberg-oss-sdk.version>3.18.5</iceberg-oss-sdk.version>
         <avro.version>1.12.1</avro.version>
         <paimon.version>1.4.1</paimon.version>
         <hadoop.version>3.5.0</hadoop.version>
@@ -762,6 +763,16 @@
                 <groupId>org.apache.iceberg</groupId>
                 <artifactId>iceberg-aws</artifactId>
                 <version>${iceberg.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.apache.iceberg</groupId>
+                <artifactId>iceberg-aliyun</artifactId>
+                <version>${iceberg.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.aliyun.oss</groupId>
+                <artifactId>aliyun-sdk-oss</artifactId>
+                <version>${iceberg-oss-sdk.version}</version>
             </dependency>
             <dependency>
                 <groupId>org.apache.iceberg</groupId>

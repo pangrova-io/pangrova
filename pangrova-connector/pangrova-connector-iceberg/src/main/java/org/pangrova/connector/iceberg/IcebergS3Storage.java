@@ -6,6 +6,7 @@ import org.apache.iceberg.io.FileInfo;
 import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.io.OutputFile;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
+import org.pangrova.protocol.catalog.CatalogObjectScope;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.AwsSessionCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
@@ -21,7 +22,6 @@ import java.util.stream.StreamSupport;
 /** SDK S3 IO uses only the catalog's explicit Native storage authority and warehouse directory. */
 final class IcebergS3Storage implements DelegateFileIO {
     private static final long serialVersionUID = 1L;
-    private static final int MAX_LOCATION_LENGTH = 8192;
     private static final String PREFIX = "native.storage.s3.";
     private static final Map<String, String> FILE_IO_OPTIONS = Map.of(
             "s3.crt.enabled", "false", "s3.analytics-accelerator.enabled", "false");
@@ -114,41 +114,15 @@ final class IcebergS3Storage implements DelegateFileIO {
     }
 
     static String requireObject(String warehouse, String path) {
-        URI root = canonical(warehouse);
-        URI object = canonical(path);
-        String prefix = root.getPath().replaceAll("/+$", "") + "/";
-        if (!root.getAuthority().equals(object.getAuthority()) || !object.getPath().startsWith(prefix)
-                || object.getPath().length() <= prefix.length() || object.getPath().endsWith("/")) {
-            throw new IllegalArgumentException("Iceberg object is outside its scoped warehouse");
-        }
-        return path;
+        return CatalogObjectScope.object("s3", warehouse, path);
     }
 
     static String requireDirectory(String warehouse, String path) {
-        URI root = canonical(warehouse);
-        URI directory = canonical(path);
-        String prefix = root.getPath().replaceAll("/+$", "");
-        String selected = directory.getPath().replaceAll("/+$", "");
-        if (!root.getAuthority().equals(directory.getAuthority())
-                || !(selected.equals(prefix) || selected.startsWith(prefix + "/"))) {
-            throw new IllegalArgumentException("Iceberg directory is outside its scoped warehouse");
-        }
-        return path.replaceAll("/+$", "") + "/";
+        return CatalogObjectScope.directory("s3", warehouse, path);
     }
 
     private static URI canonical(String location) {
-        if (location == null || location.isBlank() || location.length() > MAX_LOCATION_LENGTH || location.contains("%")
-                || location.contains("\\") || location.contains("?") || location.contains("#")) {
-            throw new IllegalArgumentException("Iceberg S3 location must be a canonical warehouse path");
-        }
-        URI uri = URI.create(location);
-        if (!"s3".equals(uri.getScheme()) || uri.getHost() == null || uri.getPort() != -1
-                || uri.getUserInfo() != null || uri.getQuery() != null || uri.getFragment() != null
-                || uri.getPath() == null || !uri.getPath().startsWith("/") || uri.getPath().contains("//")
-                || !uri.normalize().equals(uri)) {
-            throw new IllegalArgumentException("Iceberg S3 location must be a canonical warehouse path");
-        }
-        return uri;
+        return CatalogObjectScope.canonical("s3", location);
     }
 
     private static String required(Map<String, String> properties, String key) {

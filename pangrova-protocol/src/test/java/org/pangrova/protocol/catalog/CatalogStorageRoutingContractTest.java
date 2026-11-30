@@ -52,4 +52,51 @@ class CatalogStorageRoutingContractTest {
         assertThatThrownBy(() -> CatalogStorageRoutingContract.validateRaw("paimon", inconsistent))
                 .hasMessageContaining("routing");
     }
+
+    @Test
+    void ossRouteHasIndependentImmutableSettings() {
+        var raw = new HashMap<>(Map.of("warehouse", "oss://bucket/warehouse",
+                "native.storage.oss.endpoint", "https://oss-cn-hangzhou.aliyuncs.com",
+                "native.storage.oss.region", "cn-hangzhou",
+                "native.storage.oss.path-style-access", "false",
+                "native.storage.oss.tls-enabled", "true",
+                "native.storage.oss.access-key", "${ENV:OSS_KEY}"));
+        var resolved = new HashMap<>(raw);
+        resolved.put("native.storage.oss.access-key", "test-value");
+        for (String provider : new String[]{"iceberg", "lance", "paimon"}) {
+            assertThatCode(() -> CatalogStorageRoutingContract.validateResolved(provider, raw, resolved))
+                    .doesNotThrowAnyException();
+        }
+        assertThatThrownBy(() -> CatalogStorageRoutingContract.requireS3Routing(raw))
+                .hasMessageContaining("another provider");
+        resolved.put("native.storage.oss.endpoint", "https://other.example.com");
+        assertThatThrownBy(() -> CatalogStorageRoutingContract.validateResolved("paimon", raw, resolved))
+                .hasMessageContaining("immutable descriptor");
+        raw.put("native.storage.s3.access-key", "not-oss");
+        assertThatThrownBy(() -> CatalogStorageRoutingContract.requireOssRouting(raw))
+                .hasMessageContaining("another provider");
+    }
+
+    @Test
+    void ossRouteCannotBeHiddenInSecretOrAliasedToS3() {
+        var oss = Map.of("warehouse", "oss://bucket/warehouse",
+                "native.storage.oss.endpoint", "https://oss-cn-hangzhou.aliyuncs.com",
+                "native.storage.oss.region", "cn-hangzhou",
+                "native.storage.oss.path-style-access", "false",
+                "native.storage.oss.tls-enabled", "true");
+        assertThatThrownBy(() -> CatalogStorageRoutingContract.validateResolved("iceberg",
+                Map.of("warehouse", "${ENV:WAREHOUSE}"), oss)).hasMessageContaining("immutable");
+        assertThatThrownBy(() -> CatalogStorageRoutingContract.validateResolved("iceberg", oss,
+                Map.of("warehouse", "/tmp/local"))).hasMessageContaining("immutable");
+        assertThatThrownBy(() -> CatalogStorageRoutingContract.validateResolved("iceberg", S3, oss))
+                .hasMessageContaining("immutable");
+        var secret = new HashMap<>(oss);
+        secret.put("native.storage.oss.endpoint", "${ENV:ENDPOINT}");
+        assertThatThrownBy(() -> CatalogStorageRoutingContract.validateRaw("paimon", secret))
+                .hasMessageContaining("immutable literal");
+        var mixed = new HashMap<>(S3);
+        mixed.put("native.storage.oss.region", "cn-hangzhou");
+        assertThatThrownBy(() -> CatalogStorageRoutingContract.validateRaw("iceberg", mixed))
+                .hasMessageContaining("another provider");
+    }
 }

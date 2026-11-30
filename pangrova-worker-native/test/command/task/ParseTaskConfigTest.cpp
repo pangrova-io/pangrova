@@ -1313,6 +1313,28 @@ TEST(ParseTaskConfigTest, LancePartitionAndWorkerLocalStorageFailClosed) {
   EXPECT_THROW(parseTaskConfig(serializeRaw(request)), std::runtime_error);
 }
 
+TEST(ParseTaskConfigTest, UnqualifiedOssCannotFallThroughToS3OrLocalStorage) {
+  google::protobuf::RepeatedPtrField<proto::ObjectStoreExecutionBinding> bindings;
+  auto* binding = bindings.Add();
+  binding->mutable_catalog()->set_catalog_name("lake");
+  binding->set_tenant_id("tenant");
+  for (const std::string root : {"/warehouse", "s3://bucket/warehouse", "oss://bucket/warehouse"}) {
+    binding->set_warehouse_uri(root);
+    binding->mutable_oss();
+    for (const bool mixed : {false, true}) {
+      if (mixed) binding->mutable_s3();
+      else binding->clear_s3();
+      EXPECT_THROW(pangrova::resource::validateStorageLocation(*binding, root + "/object"),
+                   std::invalid_argument);
+      EXPECT_THROW(pangrova::resource::requireWorkerLocalStorage(bindings, binding->catalog(), "tenant", ""),
+                   std::invalid_argument);
+    }
+  }
+  binding->clear_oss();
+  EXPECT_THROW(pangrova::resource::requireWorkerLocalStorage(bindings, binding->catalog(), "tenant", ""),
+               std::invalid_argument);
+}
+
 TEST(ParseTaskConfigTest, BucketRootWarehouseRetainsExactCatalogContainment) {
   proto::ObjectStoreExecutionBinding binding;
   binding.set_warehouse_uri("s3://warehouse");
