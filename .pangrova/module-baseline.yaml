@@ -80,6 +80,25 @@ artifacts:
       - org.pangrova.ai.api.reranking
     providers:
       {}
+  pangrova-ai-clip:
+    path: pangrova-ai/pangrova-ai-clip
+    mainPackages:
+      - org.pangrova.ai.provider.clip
+    pomDependencies:
+      pangrova-ai-api: compile
+      pangrova-ai-http: compile
+      pangrova-common: compile
+    imports:
+      main:
+        - pangrova-ai-api
+        - pangrova-ai-http
+      test:
+        - pangrova-ai-api
+        - pangrova-ai-http
+    exportedPackages: []
+    providers:
+      "org.pangrova.ai.api.provider.AiProviderFactory":
+        - org.pangrova.ai.provider.clip.LocalClipProviderFactory
   pangrova-ai-control:
     path: pangrova-ai/pangrova-ai-control
     mainPackages:
@@ -92,8 +111,10 @@ artifacts:
       - org.pangrova.ai.control.model
     pomDependencies:
       pangrova-ai-api: compile
+      pangrova-ai-clip: test
       pangrova-ai-openai: test
       pangrova-ai-qwen: test
+      pangrova-ai-voyage: test
       pangrova-common: compile
       pangrova-generation-api: compile
       pangrova-protocol: compile
@@ -125,6 +146,7 @@ artifacts:
     mainPackages:
       - org.pangrova.ai.http
       - org.pangrova.ai.http.chat
+      - org.pangrova.ai.http.embedding
     pomDependencies:
       pangrova-ai-api: compile
       pangrova-common: compile
@@ -136,6 +158,7 @@ artifacts:
     exportedPackages:
       - org.pangrova.ai.http
       - org.pangrova.ai.http.chat
+      - org.pangrova.ai.http.embedding
     providers:
       {}
   pangrova-ai-openai:
@@ -179,6 +202,26 @@ artifacts:
     providers:
       "org.pangrova.ai.api.provider.AiProviderFactory":
         - org.pangrova.ai.qwen.QwenProviderFactory
+  pangrova-ai-voyage:
+    path: pangrova-ai/pangrova-ai-voyage
+    mainPackages:
+      - org.pangrova.ai.provider.voyage
+    pomDependencies:
+      pangrova-ai-api: compile
+      pangrova-ai-http: compile
+      pangrova-common: compile
+    imports:
+      main:
+        - pangrova-ai-api
+        - pangrova-ai-http
+      test:
+        - pangrova-ai-api
+        - pangrova-ai-http
+        - pangrova-common
+    exportedPackages: []
+    providers:
+      "org.pangrova.ai.api.provider.AiProviderFactory":
+        - org.pangrova.ai.provider.voyage.VoyageProviderFactory
   pangrova-ai-worker:
     path: pangrova-ai/pangrova-ai-worker
     mainPackages:
@@ -198,10 +241,12 @@ artifacts:
       - org.pangrova.ai.worker.text
     pomDependencies:
       pangrova-ai-api: compile
+      pangrova-ai-clip: test
       pangrova-ai-control: compile
       pangrova-ai-http: test
       pangrova-ai-openai: test
       pangrova-ai-qwen: test
+      pangrova-ai-voyage: test
       pangrova-common: compile
       pangrova-filesystem-api: compile
       pangrova-filesystem-local: test
@@ -4178,9 +4223,11 @@ artifacts:
       - org.pangrova.server.coordinator.sql.tenant
     pomDependencies:
       pangrova-ai-api: compile
+      pangrova-ai-clip: runtime
       pangrova-ai-control: compile
       pangrova-ai-openai: runtime
       pangrova-ai-qwen: runtime
+      pangrova-ai-voyage: runtime
       pangrova-batch: compile
       pangrova-cache-api: compile
       pangrova-cache-memory: runtime
@@ -4452,8 +4499,10 @@ artifacts:
       - org.pangrova.server.worker.bootstrap
       - org.pangrova.server.worker.embedding
     pomDependencies:
+      pangrova-ai-clip: runtime
       pangrova-ai-openai: runtime
       pangrova-ai-qwen: runtime
+      pangrova-ai-voyage: runtime
       pangrova-ai-worker: runtime
       pangrova-config: compile
       pangrova-connector-iceberg: runtime
@@ -5359,9 +5408,11 @@ artifacts:
       - org.pangrova.worker.write
     pomDependencies:
       pangrova-ai-api: compile
+      pangrova-ai-clip: test
       pangrova-ai-control: test
       pangrova-ai-openai: test
       pangrova-ai-qwen: test
+      pangrova-ai-voyage: test
       pangrova-batch: compile
       pangrova-common: compile
       pangrova-config: compile

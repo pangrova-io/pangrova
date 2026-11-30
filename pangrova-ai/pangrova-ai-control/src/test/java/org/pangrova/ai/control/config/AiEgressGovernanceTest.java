@@ -42,6 +42,58 @@ class AiEgressGovernanceTest {
     }
 
     @Test
+    void voyageAdvertisesFileOnlyWithGovernedLoaderAndExactDeployment() {
+        var properties = voyageModel();
+        var capability = parse(properties).capabilities().get(0);
+        assertThat(capability.signatures()).extracting(signature -> signature.argumentTypes())
+                .containsExactlyInAnyOrder(java.util.List.of("VARCHAR"), java.util.List.of("FILE"));
+        assertThat(capability.requiredPermissions()).contains("AI_MEDIA_EGRESS");
+        assertThat(capability.deterministic()).isFalse();
+        assertThatThrownBy(() -> AiModelConfigParser.parse(properties, false))
+                .hasMessageContaining("governed FILE content loader");
+        properties.put("models.vision.embedding-dimension", "512");
+        assertThatThrownBy(() -> parse(properties)).hasMessageContaining("dimension 1024");
+    }
+
+    @Test
+    void voyageRejectsMissingMediaConsentAndBounds() {
+        var properties = voyageModel();
+        properties.remove("models.vision.authorization.egress-hosts");
+        assertThatThrownBy(() -> parse(properties)).hasMessageContaining("authorization.egress-hosts");
+        properties.put("models.vision.authorization.egress-hosts", "api.voyageai.com");
+        properties.remove("models.vision.max-media-bytes");
+        assertThatThrownBy(() -> parse(properties)).hasMessageContaining("max-media-bytes");
+    }
+
+    private static Map<String, String> voyageModel() {
+        var properties = visionModel("https://api.voyageai.com/v1/multimodalembeddings", "api.voyageai.com");
+        properties.put("models.vision.provider", "voyage-multimodal");
+        properties.put("models.vision.provider-model", "voyage-multimodal-3");
+        properties.put("models.vision.capabilities", "embedding");
+        properties.put("models.vision.embedding-dimension", "1024");
+        return properties;
+    }
+
+    @Test
+    void localClipRequiresExactRevisionAndPinsIdentity() {
+        var properties = voyageModel();
+        properties.put("models.vision.provider", "local-clip");
+        properties.put("models.vision.provider-model", "openai/clip-vit-base-patch32");
+        properties.put("models.vision.endpoint", "http://127.0.0.1:8765/v1/clip-embeddings");
+        properties.put("models.vision.embedding-dimension", "512");
+        assertThatThrownBy(() -> parse(properties)).hasMessageContaining("revision SHA-256");
+        properties.put("models.vision.max-response-bytes", "1000000");
+        properties.put("models.vision.provider-revision-sha256", "a".repeat(64));
+        AiModelDescriptor first = parse(properties);
+        properties.put("models.vision.provider-revision-sha256", "b".repeat(64));
+        AiModelDescriptor second = parse(properties);
+        assertThat(org.pangrova.ai.api.model.AiModelIdentity.signatureSha256(first))
+                .isNotEqualTo(org.pangrova.ai.api.model.AiModelIdentity.signatureSha256(second));
+        properties.put("models.vision.endpoint", "https://remote.example/v1/clip-embeddings");
+        assertThatThrownBy(() -> parse(properties)).hasMessageContaining("loopback");
+    }
+
+    @Test
     void blobCapableModelWithoutEgressHostsFailsClosed() {
         assertThatThrownBy(() -> parse(visionModel("https://api.example.com/v1/responses", null)))
                 .isInstanceOf(IllegalArgumentException.class)

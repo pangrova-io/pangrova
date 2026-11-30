@@ -399,6 +399,13 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
             // the issued identity until the same FINISHED fact is durably accepted.
             if (!attempt.acknowledged || !taskTracker.finishedPublicationComplete(receipt)) return;
         }
+        // A direct cancellation can retain physical drain before its dependent
+        // observer commits. Replay only that exact receipt, never cancel a
+        // second time or release the durable page while an observer is pending.
+        if (!taskTracker.retryRetainedExecutionDrain(taskId,
+                receipt.getAttempt().getQueryOrJobId())) {
+            return;
+        }
         if (attempt.retryReason != null
                 || receipt.getState() != org.pangrova.protocol.v2.TaskState.TASK_STATE_FINISHED) {
             retryLease(attempt.lease, attempt.retryReason == null

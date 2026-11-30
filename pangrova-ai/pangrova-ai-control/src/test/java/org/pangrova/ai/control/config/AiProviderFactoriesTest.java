@@ -20,6 +20,8 @@ class AiProviderFactoriesTest {
         assertThat(installed.require("openai-responses", "chat")).isSameAs(openAi);
         assertThat(installed.require("openai-transcription", "audio")).isSameAs(openAi);
         assertThat(installed.require("qwen", "chat")).isNotSameAs(openAi);
+        assertThat(installed.require("voyage-multimodal", "vision")).isNotSameAs(openAi);
+        assertThat(installed.require("local-clip", "vision")).isNotSameAs(openAi);
     }
 
     @Test

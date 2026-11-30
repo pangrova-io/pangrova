@@ -85,8 +85,12 @@ contains only the exact logical request echo, page end ordinal, byte count
 and object count; it exposes no storage URI. The client opens exactly that
 page, verifies the echoed range and projection, expiration, row count and
 stream EOF, closes its read receipt, and only then plans the next page with
-fresh authorization. A page failure never advances the loop or the durable
-consumer checkpoint. The Worker performs the
+fresh authorization. Direct range readers and the PyTorch adapter withhold
+the final batch/cursor until exact row count and clean Flight EOF are verified.
+A failure prevents planning the next page; earlier successfully consumed and
+explicitly acknowledged batches are not rolled back or repeated automatically.
+A failed receipt close after EOF does not establish physical Worker drain.
+The Worker performs the
 actual authorized read; the Python adapter does not download unrelated rows
 and filter them locally. `batch_size=None` keeps the positioned Arrow batch
 intact. Convert its selected columns to tensors or apply a training transform

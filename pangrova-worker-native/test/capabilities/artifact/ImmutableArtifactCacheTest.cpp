@@ -9,6 +9,7 @@
 
 #include "TestTempDirectory.h"
 #include "capabilities/artifact/ImmutableArtifactCache.h"
+#include "engine/resource/TaskObjectReadBudget.h"
 
 namespace pangrova::artifact::test {
 namespace {
@@ -156,6 +157,25 @@ TEST(ImmutableArtifactCacheTest, DoesNotEvictTaskPinnedObject) {
       std::runtime_error);
   EXPECT_TRUE(std::filesystem::exists(pinned.local_path));
   EXPECT_EQ(ImmutableArtifactCache::instance().usedBytes(), 64u);
+}
+
+TEST(ImmutableArtifactCacheTest, CancelledTaskDoesNotAcquireAnAlreadyVerifiedCacheEntry) {
+  CacheTestDirectory directory;
+  const std::string contents = "verified immutable artifact";
+  auto object = createObject(directory.path() / "remote.bin", contents);
+  ImmutableArtifactCache::instance().configure((directory.path() / "cache").string(), 1024);
+  auto leader = ImmutableArtifactCache::instance().materialize(object, 1024);
+  auto budget = std::make_shared<resource::TaskObjectReadBudget>(1024);
+  budget->requestCancel();
+  EXPECT_THROW(ImmutableArtifactCache::instance().materialize(
+      object, 0, budget), std::runtime_error);
+  EXPECT_THROW(ImmutableArtifactCache::instance().materialize(
+      object, 0, nullptr, {}, {}, [] { return true; }), std::runtime_error);
+  // The cancelled follower cannot evict or alter the existing leader lease.
+  EXPECT_TRUE(std::filesystem::exists(leader.local_path));
+  auto another = ImmutableArtifactCache::instance().materialize(object, 0);
+  EXPECT_EQ(another.local_path, leader.local_path);
+  EXPECT_EQ(another.downloaded_bytes, 0u);
 }
 
 }  // namespace pangrova::artifact::test

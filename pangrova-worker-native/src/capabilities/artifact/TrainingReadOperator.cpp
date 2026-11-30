@@ -174,7 +174,8 @@ class TrainingReadOperator final : public facebook::velox::exec::Operator {
       const auto& object = range.object();
       auto materialized = cache.materialize(object, remaining, context.read_budget,
           context.storage_binding, detail.has_storage_authority() ?
-              detail.storage_authority().SerializeAsString() : std::string{});
+              detail.storage_authority().SerializeAsString() : std::string{},
+          [this] { return stopped(); });
       remaining -= object.size_bytes();
       require(materialized.size_bytes == object.size_bytes());
       objects.push_back({materialized.local_path, object.size_bytes(),

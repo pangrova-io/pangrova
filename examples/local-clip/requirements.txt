@@ -1,0 +1,5 @@
+# Install the CPU PyTorch wheel using the official PyTorch CPU package index first.
+torch==2.5.1
+transformers==4.52.2
+safetensors==0.5.3
+Pillow==11.2.1

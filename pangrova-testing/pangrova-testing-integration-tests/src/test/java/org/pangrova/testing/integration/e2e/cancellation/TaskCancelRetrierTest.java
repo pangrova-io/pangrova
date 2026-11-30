@@ -22,7 +22,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class TaskCancelRetrierTest extends TaskCancellationTestBase {
 
     @Test
-    void cancelWithRetry_successfulCancel_updatesTrackerAndNoPending() throws Exception {
+    void cancelWithRetrySuccessfulCancelUpdatesTrackerAndNoPending() throws Exception {
         try (var scenario = scenario(); var control = new CancellationControl(scenario)) {
             control.cancel(scenario);
             assertThat(control.retrier.pendingCount()).isZero();
@@ -32,7 +32,27 @@ class TaskCancelRetrierTest extends TaskCancellationTestBase {
     }
 
     @Test
-    void cancelWithRetry_failedCancel_enqueuesPending() throws Exception {
+    void actualCancellationReceiptRetriesFailedObserverWithoutAnotherDelete() throws Exception {
+        try (var scenario = scenario(); var control = new CancellationControl(scenario)) {
+            var calls = new java.util.concurrent.atomic.AtomicInteger();
+            control.tracker.addExecutionDrainListener(receipt -> {
+                if (calls.incrementAndGet() == 1) throw new IllegalStateException("Transient durable observer outage");
+            });
+            control.cancel(scenario);
+            assertPending(control, scenario);
+            assertThat(control.tracker.executionDrainReceipt(taskId(scenario))).isPresent();
+            assertThat(control.tracker.tryClaimQueryCleanup(scenario.queryId())).isFalse();
+            int attempts = scenario.transport.deleteAttempts();
+            assertThat(control.retrier.retryPendingCancels()).isEqualTo(1);
+            assertThat(control.retrier.pendingCount()).isZero();
+            assertThat(scenario.transport.deleteAttempts()).isEqualTo(attempts);
+            assertThat(calls).hasValue(2);
+            assertDrained(control, scenario);
+        }
+    }
+
+    @Test
+    void cancelWithRetryFailedCancelEnqueuesPending() throws Exception {
         try (var scenario = scenario(); var control = new CancellationControl(scenario)) {
             scenario.transport.disconnectDeletes(taskId(scenario));
             control.cancel(scenario);
@@ -43,7 +63,7 @@ class TaskCancelRetrierTest extends TaskCancellationTestBase {
     }
 
     @Test
-    void cancelWithRetry_exceptionThrown_enqueuesPending() throws Exception {
+    void cancelWithRetryExceptionThrownEnqueuesPending() throws Exception {
         try (var scenario = scenario(); var control = new CancellationControl(scenario)) {
             assertThat(control.tracker.unregisterTaskRequest(taskId(scenario), scenario.submission.request())).isTrue();
             control.cancel(scenario);
@@ -54,7 +74,7 @@ class TaskCancelRetrierTest extends TaskCancellationTestBase {
     }
 
     @Test
-    void retryPendingCancels_emptyPending_returnsZero() throws Exception {
+    void retryPendingCancelsEmptyPendingReturnsZero() throws Exception {
         try (var scenario = scenario(); var control = new CancellationControl(scenario)) {
             assertThat(control.retrier.retryPendingCancels()).isZero();
             assertThat(control.retrier.pendingCount()).isZero();
@@ -63,7 +83,7 @@ class TaskCancelRetrierTest extends TaskCancellationTestBase {
     }
 
     @Test
-    void retryPendingCancels_successOnRetry_removesPending() throws Exception {
+    void retryPendingCancelsSuccessOnRetryRemovesPending() throws Exception {
         try (var scenario = scenario(); var control = new CancellationControl(scenario)) {
             failInitialCancel(control, scenario);
             scenario.transport.reconnectDeletes(taskId(scenario));
@@ -91,7 +111,7 @@ class TaskCancelRetrierTest extends TaskCancellationTestBase {
     }
 
     @Test
-    void retryPendingCancels_stillFailing_keepsPending() throws Exception {
+    void retryPendingCancelsStillFailingKeepsPending() throws Exception {
         try (var scenario = scenario(); var control = new CancellationControl(scenario)) {
             failInitialCancel(control, scenario);
             int previous = scenario.transport.deleteAttempts();
@@ -103,7 +123,7 @@ class TaskCancelRetrierTest extends TaskCancellationTestBase {
     }
 
     @Test
-    void multipleTasks_partialRetrySuccess() throws Exception {
+    void multipleTasksPartialRetrySuccess() throws Exception {
         try (var first = scenario(); var second = scenario(); var control = new CancellationControl(first)) {
             control.tracker.openQueryIssuance(second.queryId());
             control.tracker.registerTaskRequest(taskId(second), second.submission.request());
@@ -122,7 +142,7 @@ class TaskCancelRetrierTest extends TaskCancellationTestBase {
     }
 
     @Test
-    void cancelWithRetry_successAfterPreviousFailure_removesPending() throws Exception {
+    void cancelWithRetrySuccessAfterPreviousFailureRemovesPending() throws Exception {
         try (var scenario = scenario(); var control = new CancellationControl(scenario)) {
             failInitialCancel(control, scenario);
             scenario.transport.reconnectDeletes(taskId(scenario));
@@ -133,7 +153,7 @@ class TaskCancelRetrierTest extends TaskCancellationTestBase {
     }
 
     @Test
-    void retryPendingCancels_exceptionDuringRetry_keepsPending() throws Exception {
+    void retryPendingCancelsExceptionDuringRetryKeepsPending() throws Exception {
         try (var scenario = scenario(); var control = new CancellationControl(scenario)) {
             failInitialCancel(control, scenario);
             int previous = scenario.transport.deleteAttempts();

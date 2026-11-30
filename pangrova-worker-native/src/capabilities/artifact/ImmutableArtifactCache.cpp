@@ -2,6 +2,7 @@
 // Licensed under the Apache License, Version 2.0.
 
 #include "capabilities/artifact/ImmutableArtifactCache.h"
+#include "capabilities/artifact/ArtifactCacheCompletionWait.h"
 #include "engine/resource/TaskBudgetReadFile.h"
 #include "engine/resource/TaskObjectReadBudget.h"
 #include "engine/resource/ScopedArtifactStorage.h"
@@ -309,7 +310,15 @@ MaterializedArtifact ImmutableArtifactCache::materialize(
     uint64_t remaining_object_store_read_bytes,
     std::shared_ptr<resource::TaskObjectReadBudget> task_budget,
     const std::string& storage_binding,
-    const std::string& storage_authority) {
+    const std::string& storage_authority,
+    std::function<bool()> cancelled) {
+  // The predicate belongs to this caller, never the coalesced load leader.
+  const auto stopped = [&] {
+    return (task_budget && task_budget->stopped()) || (cancelled && cancelled());
+  };
+  if (stopped()) {
+    throw std::runtime_error("Artifact cache materialization cancelled or expired");
+  }
   if (object.opaque_uri().empty() || object.size_bytes() == 0 ||
       !object.has_checksum() ||
       object.checksum().algorithm() !=
@@ -340,6 +349,9 @@ MaterializedArtifact ImmutableArtifactCache::materialize(
   std::string root;
   {
     std::unique_lock<std::mutex> lock(state_->mutex);
+    if (stopped()) {
+      throw std::runtime_error("Artifact cache materialization cancelled or expired");
+    }
     if (state_->root.empty() || state_->capacity == 0) {
       throw std::runtime_error("Worker immutable artifact cache is disabled");
     }
@@ -361,7 +373,10 @@ MaterializedArtifact ImmutableArtifactCache::materialize(
     auto loading = state_->loads.find(key);
     if (loading != state_->loads.end()) {
       load = loading->second;
-      load->ready.wait(lock, [&] { return load->complete; });
+      if (!waitForArtifactCacheCompletion(load->ready, lock,
+              [&] { return load->complete; }, stopped)) {
+        throw std::runtime_error("Artifact cache follower cancelled or expired");
+      }
       if (load->failure) {
         std::rethrow_exception(load->failure);
       }

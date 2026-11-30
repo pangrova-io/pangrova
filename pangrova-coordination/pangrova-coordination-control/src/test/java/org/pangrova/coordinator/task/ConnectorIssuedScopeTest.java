@@ -51,6 +51,10 @@ class ConnectorIssuedScopeTest {
                 .setExecutionDrainState(
                         org.pangrova.protocol.v2.ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED)
                 .build());
+        assertThatThrownBy(authority::requireDrained).hasMessageContaining("publication");
+        var receipt = registry.claimDrainNotification(request.taskRequest().getAttempt().getTaskId());
+        assertThat(receipt).isNotNull();
+        registry.finishDrainNotification(receipt, true);
         authority.requireDrained();
         registry.retireQuery(authority.queryId());
         authority.requireDrained();

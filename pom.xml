@@ -684,6 +684,16 @@
             </dependency>
             <dependency>
                 <groupId>org.pangrova</groupId>
+                <artifactId>pangrova-ai-voyage</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.pangrova</groupId>
+                <artifactId>pangrova-ai-clip</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.pangrova</groupId>
                 <artifactId>pangrova-ai-openai</artifactId>
                 <version>${project.version}</version>
             </dependency>

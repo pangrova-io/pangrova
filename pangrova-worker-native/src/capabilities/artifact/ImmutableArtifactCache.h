@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
@@ -59,7 +60,8 @@ class ImmutableArtifactCache final {
       uint64_t remaining_object_store_read_bytes,
       std::shared_ptr<resource::TaskObjectReadBudget> task_budget = nullptr,
       const std::string& storage_binding = {},
-      const std::string& storage_authority = {});
+      const std::string& storage_authority = {},
+      std::function<bool()> cancelled = {});
 
  private:
   struct State;

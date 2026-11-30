@@ -31,6 +31,12 @@ public interface AiProviderFactory {
     void validate(String dialect, URI endpoint, Set<AiOperation> capabilities, Set<Modality> modalities,
                   int maxBatchSize, String modelName);
 
+    /** Legacy text embedding semantics; unqualified hosted weight aliases must override. */
+    default boolean embeddingDeterministic() { return true; }
+
+    /** Validates the canonical descriptor, including dialect-specific identity and limits. */
+    default void validateModel(AiModelDescriptor model) {}
+
     default InferenceProvider createInference(AiModelDescriptor model, String credential,
             Optional<Function<BlobReference, byte[]>> blobLoader) {
         throw new UnsupportedOperationException("Inference unavailable for " + model.provider());
@@ -38,6 +44,17 @@ public interface AiProviderFactory {
 
     default EmbeddingProvider createEmbedding(AiModelDescriptor model, String credential) {
         throw new UnsupportedOperationException("Embedding unavailable for " + model.provider());
+    }
+
+    /** Media-aware embedding creation; text-only providers retain the original SPI. */
+    default EmbeddingProvider createEmbedding(AiModelDescriptor model, String credential,
+            Optional<Function<BlobReference, byte[]>> blobLoader) {
+        if (model.capabilities().stream().anyMatch(capability ->
+                capability.operation() == AiOperation.EMBEDDING
+                        && capability.modalities().stream().anyMatch(modality -> modality != Modality.TEXT))) {
+            throw new UnsupportedOperationException("Media embedding unavailable for " + model.provider());
+        }
+        return createEmbedding(model, credential);
     }
 
     default RerankingProvider createReranking(AiModelDescriptor model, String credential) {

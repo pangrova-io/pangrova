@@ -938,6 +938,30 @@ embedding is text-only; binary embedding requires a provider that explicitly
 implements that modality. The bound result is `VECTOR(N)` and a count, order,
 dimension, non-finite-value, or model-version mismatch fails the whole batch.
 
+The optional `voyage-multimodal` provider implements Voyage's
+[`voyage-multimodal-3` API](https://docs.voyageai.com/reference/multimodal-embeddings-api-1)
+for text and governed PNG/JPEG FILE input in the
+[shared multimodal embedding space](https://docs.voyageai.com/docs/multimodal-embeddings).
+Configure the exact `/v1/multimodalembeddings` endpoint, provider-model
+`voyage-multimodal-3`, explicit deployment version, embedding-dimension
+`1024`, embedding capability, TEXT and IMAGE modalities, bounded media/request/
+response/concurrency limits, external credentials and an explicit egress allowlist.
+The initial cohort admits up to 64 inputs, 20,000,000 aggregate image bytes,
+32,000,000 request bytes, 16,000,000 response bytes, and 16 million pixels
+per image; configured limits may be lower. The provider sends actual integrity-
+verified media bytes, never storage URLs or generated image captions. QUERY
+and DOCUMENT use the API's native input purpose; RAW omits it. Requests disable
+truncation and perform no automatic retries.
+
+A configured model version and upstream model name identify the deployed
+Pangrova contract, not immutable remote weights. The hosted API does not
+attest the internal weight revision. The optional provider is therefore not
+evidence of qualified reproducible indexed cross-modal retrieval; that requires
+an independently qualified deployment and exact producer/query provenance.
+A locally served CLIP or SigLIP checkpoint pinned by content digest can provide
+stronger revision reproducibility, but needs its own qualified serving contract.
+
+
 ### FILE Storage Configuration
 
 `FILE_FROM_BYTES` and `FILE_FROM_URL` publish through the governed Worker FILE

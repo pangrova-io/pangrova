@@ -304,7 +304,7 @@ artifacts:
     packageRoots: [org.pangrova.ai.http]
     exports: [org.pangrova.ai.http]
     allowedImports: [pangrova-ai-api, pangrova-common]
-    forbiddenImports: [pangrova-ai-worker, pangrova-ai-control, pangrova-ai-qwen, pangrova-ai-openai]
+    forbiddenImports: [pangrova-ai-worker, pangrova-ai-control, pangrova-ai-qwen, pangrova-ai-openai, pangrova-ai-voyage, pangrova-ai-clip]
     providers: {}
 
   pangrova-ai-openai:
@@ -317,6 +317,28 @@ artifacts:
     providers:
       org.pangrova.ai.api.provider.AiProviderFactory:
         - org.pangrova.ai.provider.openai.OpenAiProviderFactory
+
+  pangrova-ai-voyage:
+    path: pangrova-ai/pangrova-ai-voyage
+    moduleName: org.pangrova.ai.provider.voyage
+    packageRoots: [org.pangrova.ai.provider.voyage]
+    exports: [org.pangrova.ai.provider.voyage]
+    allowedImports: [pangrova-ai-api, pangrova-common, pangrova-ai-http]
+    forbiddenImports: [pangrova-ai-worker, pangrova-ai-control, pangrova-worker, pangrova-coordination-control, pangrova-metadata-catalog]
+    providers:
+      org.pangrova.ai.api.provider.AiProviderFactory:
+        - org.pangrova.ai.provider.voyage.VoyageProviderFactory
+
+  pangrova-ai-clip:
+    path: pangrova-ai/pangrova-ai-clip
+    moduleName: org.pangrova.ai.provider.clip
+    packageRoots: [org.pangrova.ai.provider.clip]
+    exports: [org.pangrova.ai.provider.clip]
+    allowedImports: [pangrova-ai-api, pangrova-common, pangrova-ai-http]
+    forbiddenImports: [pangrova-ai-worker, pangrova-ai-control, pangrova-worker, pangrova-coordination-control, pangrova-metadata-catalog]
+    providers:
+      org.pangrova.ai.api.provider.AiProviderFactory:
+        - org.pangrova.ai.provider.clip.LocalClipProviderFactory
 
   pangrova-ai-qwen:
     path: pangrova-ai/pangrova-ai-qwen
@@ -335,7 +357,7 @@ artifacts:
     packageRoots: [org.pangrova.ai.worker]
     exports: [org.pangrova.ai.worker]
     allowedImports: [pangrova-common, pangrova-protocol, pangrova-filesystem-api, pangrova-worker, pangrova-types, pangrova-function-api, pangrova-ai-api, pangrova-ai-control, pangrova-persistence-ai-postgresql, pangrova-security-api, pangrova-security-secrets]
-    forbiddenImports: [pangrova-ai-openai, pangrova-ai-qwen, pangrova-coordination-control, pangrova-metadata-catalog, pangrova-planner]
+    forbiddenImports: [pangrova-ai-openai, pangrova-ai-qwen, pangrova-ai-voyage, pangrova-ai-clip, pangrova-coordination-control, pangrova-metadata-catalog, pangrova-planner]
     friendExports:
       pangrova-worker: [org.pangrova.worker.jni]
     providers:
