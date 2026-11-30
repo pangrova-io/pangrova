@@ -1,7 +1,5 @@
 package org.pangrova.worker.catalog;
 
-import org.pangrova.common.enums.StorageType;
-import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.protocol.v2.ObjectStoreExecutionBinding;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.ArtifactStorageAuthority;
@@ -12,8 +10,6 @@ import org.pangrova.protocol.v2.WriteOutputBinding;
 import org.pangrova.protocol.source.DataSplitProtoCodec;
 import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
 import java.util.LinkedHashMap;
-import java.util.HexFormat;
-import java.util.Map;
 import java.util.Optional;
 
 /** Copies locally resolved catalog credentials only into the immediate Worker -> JNI payload. */
@@ -25,6 +21,8 @@ public final class WorkerNativeStorageTasks {
         if (request.getWorkerLocalStorageBindingsCount() != 0 || request.hasWorkerLocalCopyInput()) {
             throw new SecurityException("Network TaskRequest must not contain Worker-local storage settings");
         }
+        request.getSplitsList().forEach(
+                org.pangrova.protocol.source.ExactSourceReadContract::requireOrdinaryReaderSupported);
         var trainingRead = directTrainingRead(request);
         var bindings = bindings(request, trainingRead);
         if (bindings.isEmpty()) return request;
@@ -67,6 +65,10 @@ public final class WorkerNativeStorageTasks {
         var output = request.getExecutionOptions().getWrite().getOutputBinding();
         if (output.hasLance() && output.getLance().getCatalog().equals(catalog)) {
             lease.requireDatasetLocation(output.getLance().getDatasetUri());
+            if (output.getLance().hasBaseSnapshot()) {
+                WorkerStorageRevisionScope.requireSourceSnapshot(output.getLance().getBaseSnapshot(),
+                        lease.storageBinding());
+            }
         }
         if (output.hasPhysical() && output.getPhysical().getCatalog().equals(catalog)) {
             lease.requireDatasetLocation(output.getPhysical().getAllocationPrefix());
@@ -96,6 +98,11 @@ public final class WorkerNativeStorageTasks {
         for (var split : request.getSplitsList()) {
             if (split.getCatalog().equals(catalog)) {
                 lease.requireDatasetLocation(split.getOpaqueLocation());
+                if (split.hasFileDetail() && split.getFileDetail().hasScanPartition()
+                        && split.getFileDetail().getScanPartition().hasAcceptedSnapshot()) {
+                    WorkerStorageRevisionScope.requireSourceSnapshot(
+                            split.getFileDetail().getScanPartition().getAcceptedSnapshot(), lease.storageBinding());
+                }
                 requirePhysicalFiles(split, lease);
             }
         }
@@ -104,19 +111,11 @@ public final class WorkerNativeStorageTasks {
     /** Compare the frozen non-secret route with the actual admitted Worker-local deployment. */
     static void requireRevisionScope(ArtifactStorageAuthority authority, ObjectStoreExecutionBinding storage) {
         ArtifactStorageAuthorityContract.validate(authority);
-        if (authority.getExactRevisionScopeSha256().isEmpty()) return;
-        if (!storage.hasS3() || storage.hasOss() || !authority.getRequireS3Version()
-                || !authority.getCatalog().equals(storage.getCatalog())) {
-            throw new SecurityException("Artifact revision scope differs from its admitted storage provider");
+        if (!authority.getCatalog().equals(storage.getCatalog())) {
+            throw new SecurityException("Artifact revision scope differs from its local deployment");
         }
-        var settings = storage.getS3();
-        var location = ObjectLocation.forRoot(ArtifactStorageAuthorityContract.REVISION_PROFILE, StorageType.S3,
-                authority.getRootUri(), settings.getEndpoint(), settings.getRegion(), Map.of(),
-                Map.of("path-style-access", Boolean.toString(settings.getPathStyleAccess())));
-        if (!location.revisionScopeSha256().equals(
-                HexFormat.of().formatHex(authority.getExactRevisionScopeSha256().toByteArray()))) {
-            throw new SecurityException("Artifact revision scope differs from the actual admitted storage route");
-        }
+        WorkerStorageRevisionScope.require(ArtifactStorageAuthorityContract.REVISION_PROFILE,
+                authority.getRootUri(), authority.getExactRevisionScopeSha256(), storage);
     }
 
     private static Optional<TrainingReadDetail> directTrainingRead(TaskRequest request) {

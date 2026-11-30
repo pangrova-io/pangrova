@@ -20,6 +20,7 @@ final class SqlParameterSubstitutor {
 
     /** Rough size estimate of one inlined literal, used for buffer sizing. */
     private static final int LITERAL_SIZE_ESTIMATE = 10;
+    private static final int MAX_DECIMAL_PRECISION = 38;
 
     private SqlParameterSubstitutor() {}
 
@@ -93,10 +94,15 @@ final class SqlParameterSubstitutor {
     private static String toNumericLiteral(Number value) throws SQLException {
         Class<?> type = value.getClass();
         if (type == BigDecimal.class) {
-            return ((BigDecimal) value).toPlainString();
+            return exactDecimalLiteral((BigDecimal) value);
         }
-        if (type == Byte.class || type == Short.class || type == Integer.class
-                || type == Long.class || type == BigInteger.class) {
+        if (type == BigInteger.class) {
+            BigInteger integer = (BigInteger) value;
+            // The canonical parser's integer alternative is signed BIGINT.
+            return integer.bitLength() <= Long.SIZE - 1
+                    ? integer.toString() : exactDecimalLiteral(new BigDecimal(integer));
+        }
+        if (type == Byte.class || type == Short.class || type == Integer.class || type == Long.class) {
             return value.toString();
         }
         if (type == Float.class || type == Double.class) {
@@ -108,6 +114,18 @@ final class SqlParameterSubstitutor {
         // Number (including BigDecimal/BigInteger) can be subclassed. Its virtual
         // rendering methods must never be allowed to produce executable SQL.
         throw new SQLException("Unsupported numeric parameter type: " + type.getName(), "07006");
+    }
+
+    private static String exactDecimalLiteral(BigDecimal value) throws SQLException {
+        long scale = Math.max(0L, value.scale());
+        long integerDigits = value.signum() == 0 ? 0 : Math.max(0L, (long) value.precision() - value.scale());
+        long precision = Math.max(1L, integerDigits + scale);
+        if (precision > MAX_DECIMAL_PRECISION) {
+            throw new SQLException("Decimal parameter exceeds DECIMAL(38) precision or scale", "22003");
+        }
+        String text = value.signum() == 0 && value.scale() < 0 ? "0" : value.toPlainString();
+        // Preserve scale zero and force an actual decimal parser token.
+        return scale == 0 ? text + "E+0" : text;
     }
 
     private static String toTemporalLiteral(Object value) throws SQLException {

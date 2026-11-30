@@ -234,7 +234,7 @@ public final class BuiltInCapabilityCatalog {
                 .setMajorVersion(BuiltInCapabilityIdentifiers.DISKANN_ARTIFACT_FORMAT_MAJOR)
                 .setMinorVersion(0)
                 .setSchemaSha256(ByteString.copyFrom(DISKANN_ARTIFACT_FORMAT_SIGNATURE))
-                .setWriterBuildId(BuiltInCapabilityIdentifiers.NATIVE_BUILD_ID)
+                .setWriterBuildId(BuiltInCapabilityIdentifiers.DISKANN_REACHABLE_WRITER_BUILD_ID)
                 .build();
     }
 

@@ -39,7 +39,7 @@ import java.util.Objects;
  */
 final class PaimonSharedObjectFileIO implements FileIO {
     private static final long serialVersionUID = 1L;
-    private static final long MAX_METADATA_BYTES = 256L * 1024 * 1024;
+    static final long MAX_METADATA_BYTES = 256L * 1024 * 1024;
     private static final long READ_WINDOW_BYTES = 8L * 1024 * 1024;
     private static final long MAX_ATOMIC_STRING_BYTES = 4L * 1024 * 1024;
     private static final int LIST_PAGE_SIZE = 1000;
@@ -54,6 +54,9 @@ final class PaimonSharedObjectFileIO implements FileIO {
     private final transient ObjectStoreAccessor accessor;
     private final transient java.nio.file.Path stagingDirectory;
     private final long metadataLimit;
+    private final transient PaimonRetainedObjects retained;
+    private final transient PaimonCatalogSnapshotFile historical;
+    private final transient PaimonWriteStage stage;
     private int active;
     private boolean closed;
     private IOException closeFailure;
@@ -61,6 +64,53 @@ final class PaimonSharedObjectFileIO implements FileIO {
     /** Transfers the dedicated provider's ownership only after successful construction. */
     PaimonSharedObjectFileIO(String warehouse, ObjectLocation location, ObjectStoreAccessorProvider owner,
             java.nio.file.Path stagingDirectory, long metadataLimit) {
+        this(warehouse, location, owner, stagingDirectory, metadataLimit, null, null, null);
+    }
+
+    /** A separate, read-only view of an authenticated immutable membership; owns a dedicated provider. */
+    static PaimonSharedObjectFileIO retained(String warehouse, ObjectLocation location,
+            ObjectStoreAccessorProvider owner, PaimonRetainedObjects selected) {
+        return new PaimonSharedObjectFileIO(warehouse, location, owner, null, 0,
+                Objects.requireNonNull(selected), null, null);
+    }
+
+    /** A read-only accepted generation, including its catalog-owned snapshot, without any filesystem pointer. */
+    static PaimonSharedObjectFileIO published(String warehouse, ObjectLocation location,
+            ObjectStoreAccessorProvider owner, PaimonRetainedObjects inventory, PaimonOriginalAppendParent parent)
+            throws IOException {
+        // The constructor enforces the same warehouse and deployment constraints as all shared SDK reads.
+        var clean = CatalogObjectScope.canonical(URI.create(warehouse).getScheme(), warehouse)
+                .toString().replaceAll("/+$", "");
+        var file = parent.history(inventory, location, clean);
+        return new PaimonSharedObjectFileIO(clean, location, owner, null, 0, inventory, file, null);
+    }
+
+    /** Exclusive private SDK append view: no provider listing, current-key lookup, mutable snapshot file or rename. */
+    static PaimonSharedObjectFileIO staging(org.pangrova.protocol.catalog.PaimonStagedObject.Plan plan,
+            PaimonOriginalAppendParent parent, java.util.Optional<PaimonRetainedObjects> previous,
+            PaimonAppendAuthority.Reservations ledger, ObjectLocation location, ObjectStoreAccessorProvider owner,
+            java.nio.file.Path drafts, long fileLimit, long spoolLimit) throws IOException {
+        String tableRoot = plan.root().scope().tableRoot();
+        boolean hasParent = parent.requirePlan(plan);
+        if (previous.isPresent() != hasParent) {
+            throw new IllegalArgumentException("Paimon staging parent inventory missing");
+        }
+        PaimonCatalogSnapshotFile file = hasParent ? parent.history(previous.orElseThrow(), location, tableRoot) : null;
+        var config = new StageConfiguration(plan, ledger, previous.map(PaimonRetainedObjects::members)
+                .orElseGet(Map::of), spoolLimit);
+        return new PaimonSharedObjectFileIO(tableRoot, location, owner, drafts, fileLimit, null, file, config);
+    }
+
+    PaimonRetainedObjects freezeStagedMembers() throws IOException {
+        if (stage == null) throw new IllegalStateException("Not an original Paimon SDK staging view");
+        try (Lease ignored = acquire()) {
+            return stage.freeze();
+        }
+    }
+
+    private PaimonSharedObjectFileIO(String warehouse, ObjectLocation location, ObjectStoreAccessorProvider owner,
+            java.nio.file.Path stagingDirectory, long metadataLimit, PaimonRetainedObjects retained,
+            PaimonCatalogSnapshotFile historical, StageConfiguration config) {
         this.location = Objects.requireNonNull(location);
         this.owner = Objects.requireNonNull(owner);
         this.scheme = URI.create(warehouse).getScheme();
@@ -69,30 +119,27 @@ final class PaimonSharedObjectFileIO implements FileIO {
         }
         var root = CatalogObjectScope.canonical(scheme, warehouse);
         this.warehouse = root.toString().replaceAll("/+$", "");
-        requireExactScope(root.getAuthority(), root.getPath().substring(1).replaceAll("/+$", ""));
-        if (metadataLimit <= 0 || metadataLimit > MAX_METADATA_BYTES || !stagingDirectory.isAbsolute()
-                || !Files.isDirectory(stagingDirectory)) {
+        PaimonObjectRoute.require(location, owner.storageType(), root);
+        this.retained = retained;
+        this.historical = historical;
+        if (retained == null && (metadataLimit <= 0 || metadataLimit > MAX_METADATA_BYTES
+                || !stagingDirectory.isAbsolute() || !Files.isDirectory(stagingDirectory))) {
             throw new IllegalArgumentException("Invalid bounded Paimon metadata staging configuration");
         }
-        this.stagingDirectory = stagingDirectory.normalize();
+        this.stagingDirectory = retained == null ? stagingDirectory.normalize() : null;
         this.metadataLimit = metadataLimit;
         this.accessor = owner.accessor(location.profile());
         if (accessor.storageType() != owner.storageType()) {
             throw new IllegalArgumentException("Paimon metadata accessor differs from its owned provider");
         }
+        this.stage = config == null ? null : new PaimonWriteStage(config.plan(),
+                new PaimonReservedObjectWriter(config.plan(), config.ledger(), accessor, location),
+                config.admitted(), config.spoolLimit());
     }
 
-    private void requireExactScope(String bucket, String root) {
-        var profile = location.profile();
-        if (root.isEmpty() || !bucket.equals(profile.bucket()) || !root.equals(location.baseKey())
-                || !root.equals(profile.prefix().replaceAll("/+$", "")) || owner.storageType() != profile.type()
-                || blank(profile.endpoint()) || blank(profile.region())
-                || blank(profile.accessKeyId()) || blank(profile.secretAccessKey())) {
-            throw new IllegalArgumentException("Paimon metadata requires one exact explicitly credentialed warehouse");
-        }
-    }
-
-    private static boolean blank(String value) { return value == null || value.isBlank(); }
+    private record StageConfiguration(org.pangrova.protocol.catalog.PaimonStagedObject.Plan plan,
+            PaimonAppendAuthority.Reservations ledger, Map<String, PaimonRetainedObjects.Member> admitted,
+            long spoolLimit) {}
 
     @Override public boolean isObjectStore() { return true; }
 
@@ -113,11 +160,25 @@ final class PaimonSharedObjectFileIO implements FileIO {
         String relative = object(path);
         Lease lease = acquire();
         try {
-            return new VersionedInput(headRevision(relative), lease);
+            if (historical != null && historical.controls(path)) {
+                var input = historical.open(path);
+                lease.close(); // Detached bounded catalog bytes retain no shared provider resources.
+                return input;
+            }
+            var revision = retained == null && stage == null ? headRevision(relative)
+                    : verified(path, relative).member().revision();
+            return new VersionedInput(revision, lease);
         } catch (IOException | RuntimeException | Error failure) {
             lease.close();
             throw failure;
         }
+    }
+
+    private PaimonRetainedObjects.Verified verified(Path path, String relative) throws IOException {
+        if (stage != null) {
+            return PaimonRetainedObjects.verifyMember(accessor, location, relative, stage.member(path));
+        }
+        return retained.verify(accessor, location, path, relative);
     }
 
     @Override
@@ -128,8 +189,18 @@ final class PaimonSharedObjectFileIO implements FileIO {
         String relative = object(path);
         Lease lease = acquire();
         try {
-            requireConditionalCreate();
-            return new StagedOutput(relative, lease);
+            if (stage == null) {
+                requireConditionalCreate();
+                return new StagedOutput(relative, lease, null);
+            }
+            var permit = stage.begin(path.toString(), metadataLimit);
+            try {
+                return new StagedOutput(relative, lease, permit);
+            } catch (IOException | RuntimeException | Error failure) {
+                stage.fail();
+                permit.close();
+                throw failure;
+            }
         } catch (IOException | RuntimeException | Error failure) {
             lease.close();
             throw failure;
@@ -140,11 +211,18 @@ final class PaimonSharedObjectFileIO implements FileIO {
     public boolean tryToWriteAtomic(Path path, String content) throws IOException {
         String relative = object(path);
         try (Lease ignored = acquire()) {
-            requireConditionalCreate();
+            if (stage == null) requireConditionalCreate();
             long limit = Math.min(metadataLimit, MAX_ATOMIC_STRING_BYTES);
             if (content.length() > limit) throw new IOException("Paimon atomic metadata exceeds its byte limit");
             byte[] bytes = content.getBytes(StandardCharsets.UTF_8);
             if (bytes.length > limit) throw new IOException("Paimon atomic metadata exceeds its byte limit");
+            if (stage != null) {
+                try (var permit = stage.begin(path.toString(), 0)) {
+                    stage.put(permit, path.toString(), new java.io.ByteArrayInputStream(bytes), bytes.length,
+                            org.pangrova.common.crypto.Sha256Digests.sha256Hex(bytes));
+                    return true;
+                }
+            }
             return create(relative, new java.io.ByteArrayInputStream(bytes), bytes.length);
         }
     }
@@ -159,7 +237,30 @@ final class PaimonSharedObjectFileIO implements FileIO {
         return true;
     }
 
+    void requireRetainedScope(org.pangrova.protocol.catalog.CatalogObjectMembership.Scope scope) {
+        requireRetainedInput();
+        retained.requireScope(scope);
+    }
+
+    private void requireRetainedInput() {
+        if (retained == null) throw unsupported("Historical Paimon input requires frozen version membership");
+    }
+
+    PaimonRetainedObjects.Member admittedMember(String uri) throws IOException {
+        requireRetainedInput();
+        var path = new Path(uri);
+        String relative = object(path);
+        try (Lease ignored = acquire()) {
+            return retained.verify(accessor, location, path, relative).member();
+        }
+    }
+
+    private void requireCurrentView() {
+        if (retained != null || stage != null) throw unsupported("Paimon generation cannot list current storage");
+    }
+
     private void requireConditionalCreate() {
+        requireCurrentView();
         if (!accessor.supportsExactConditionalCreate(location)) {
             throw unsupported("Backend lacks versioned atomic create; use authoritative external commit coordination");
         }
@@ -209,6 +310,17 @@ final class PaimonSharedObjectFileIO implements FileIO {
     public FileStatus getFileStatus(Path path) throws IOException {
         String relative = relative(path);
         try (Lease ignored = acquire()) {
+            if (historical != null && historical.controls(path)) {
+                return new Status(path, historical.size(path), historical.committedAt(), false);
+            }
+            if (retained != null || stage != null) {
+                if (stage != null && (relative.isEmpty() || stage.isSchemaDirectory(path))) {
+                    if (!relative.isEmpty()) stage.member(stage.schemaPath());
+                    return new Status(path, 0, -1, true);
+                }
+                if (relative.isEmpty()) throw new IOException("Retained Paimon metadata has no directory view");
+                return status(verified(path, relative).stat());
+            }
             if (!relative.isEmpty()) {
                 try {
                     return status(requireVersion(head(relative)));
@@ -235,6 +347,12 @@ final class PaimonSharedObjectFileIO implements FileIO {
 
     @Override
     public FileStatus[] listStatus(Path path) throws IOException {
+        if (stage != null && stage.isSchemaDirectory(path)) {
+            // SchemaManager.latest() requires a directory projection. Only the exact planned schema is visible,
+            // and opening its bytes still validates the admitted provider version.
+            return new FileStatus[]{getFileStatus(stage.schemaPath())};
+        }
+        requireCurrentView();
         FileStatus selected = getFileStatus(path);
         if (!selected.isDir()) return new FileStatus[]{selected};
         String prefix = relative(path);
@@ -261,11 +379,18 @@ final class PaimonSharedObjectFileIO implements FileIO {
 
     @Override
     public RemoteIterator<FileStatus> listFilesIterative(Path path, boolean recursive) {
+        requireCurrentView();
         return new Listing(relative(path), recursive);
     }
 
     @Override public boolean mkdirs(Path path) { throw unsupported("Object directory creation is unqualified"); }
     @Override public boolean delete(Path path, boolean recursive) {
+        if (stage != null && !recursive) {
+            object(path);
+            // Official CommitCleaner makes best-effort requests, even after an uncertain commit. A false
+            // response preserves the durable reservation and exact bytes; it is never an expiry acknowledgement.
+            return false;
+        }
         throw unsupported("Paimon metadata deletion requires logical retirement and exact reclaim authority");
     }
     @Override public boolean rename(Path from, Path to) {
@@ -456,9 +581,13 @@ final class PaimonSharedObjectFileIO implements FileIO {
         private boolean streamClosed;
         private Throwable terminalFailure;
 
-        private StagedOutput(String relative, Lease lease) throws IOException {
+        private final PaimonWriteStage.Draft permit;
+        private final java.security.MessageDigest digest = org.pangrova.common.crypto.Sha256Digests.sha256();
+
+        private StagedOutput(String relative, Lease lease, PaimonWriteStage.Draft permit) throws IOException {
             this.relative = relative;
             this.lease = lease;
+            this.permit = permit;
             draft = Files.createTempFile(stagingDirectory, "paimon-metadata-", ".tmp");
             try {
                 output = Files.newOutputStream(draft);
@@ -491,6 +620,7 @@ final class PaimonSharedObjectFileIO implements FileIO {
             }
             try {
                 output.write(data, offset, length);
+                if (stage != null) digest.update(data, offset, length);
                 position += length;
             } catch (IOException | RuntimeException | Error failure) {
                 failed = true;
@@ -524,13 +654,17 @@ final class PaimonSharedObjectFileIO implements FileIO {
                 if (failed) throw new IOException("Paimon metadata draft aborted after write failure");
                 if (Files.size(draft) != position) throw new IOException("Paimon metadata draft length differs");
                 try (var input = Files.newInputStream(draft)) {
-                    if (!create(relative, input, position)) {
+                    if (stage != null) {
+                        stage.put(permit, warehouse + "/" + relative, input, position,
+                                java.util.HexFormat.of().formatHex(digest.digest()));
+                    } else if (!create(relative, input, position)) {
                         throw new IOException("Paimon immutable metadata object already exists");
                     }
                 }
             } catch (IOException | RuntimeException | Error error) {
                 failure = error;
                 terminalFailure = error;
+                if (stage != null) stage.fail();
                 throw error;
             } finally {
                 try {
@@ -539,9 +673,11 @@ final class PaimonSharedObjectFileIO implements FileIO {
                     if (failure != null) failure.addSuppressed(cleanup);
                     else {
                         terminalFailure = cleanup;
+                        if (stage != null) stage.fail();
                         throw cleanup;
                     }
                 } finally {
+                    if (permit != null) permit.close();
                     lease.close();
                 }
             }

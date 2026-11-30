@@ -233,6 +233,8 @@ message SourcePublicationReservation {
   string tenant_id = 3;
   string manifest_relative_path = 4;
   AcceptedSourceSnapshotRef base_snapshot = 5;
+  // Frozen by the PG reservation before preparing any SDK manifest.
+  bytes exact_revision_scope_sha256 = 6;
 }
 
 enum SourceObjectPurpose {
@@ -282,6 +284,12 @@ message PrepareDistributedWriteResult {
   bool sdk_joined = 6;
 }
 
+// The original write-acknowledged immutable provider version and content checksum.
+message SourceExactCleanupReceipt {
+  ExactObjectRevisionRef revision = 1;
+  Checksum winner_sha256 = 2;
+}
+
 // Exact deletion set already durably marked by the source authority. No discovery or recursive directory deletion.
 message CleanupSourceObjectsRequest {
   CatalogExecutionBinding catalog = 1;
@@ -295,6 +303,10 @@ message CleanupSourceObjectsRequest {
   string dataset_uri = 9;
   repeated PreparedSourceObject objects = 10;
   Checksum objects_sha256 = 11;
+  // Typed V3 cleanup is handled by the shared filesystem SPI, never legacy Native deletion.
+  bytes exact_revision_scope_sha256 = 12;
+  repeated SourceExactCleanupReceipt exact_revisions = 13;
+  Checksum exact_receipt_sha256 = 14;
 }
 
 message CleanupSourceObjectsResult {
@@ -302,6 +314,8 @@ message CleanupSourceObjectsResult {
   Checksum objects_sha256 = 2;
   uint32 deleted_count = 3;
   bool sdk_joined = 4;
+  // Set only after each named version is verified and its exact absence confirmed.
+  Checksum exact_receipt_sha256 = 5;
 }
 
 // Worker-owned source preparation is control-plane I/O before a relational

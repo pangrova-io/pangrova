@@ -26,6 +26,7 @@ import java.security.spec.PKCS8EncodedKeySpec;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.HexFormat;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -57,6 +58,14 @@ final class OssHttpFixture implements AutoCloseable {
     volatile int errorStatus;
     volatile String errorCode;
     volatile String putVersion;
+    volatile String duplicatePutVersion;
+    volatile int putStatus = 200;
+    volatile boolean omitPutEncryption;
+    volatile boolean wrongStoredKmsKey;
+    volatile boolean streamPut;
+    volatile long streamedBytes;
+    volatile String streamedSha256;
+    volatile String lastHeadVersion;
     volatile boolean badUploadCrc;
     volatile Runnable onVersioning;
     volatile PutEvidence lastPut;
@@ -110,6 +119,14 @@ final class OssHttpFixture implements AutoCloseable {
         errorStatus = 0;
         errorCode = null;
         putVersion = null;
+        duplicatePutVersion = null;
+        putStatus = 200;
+        omitPutEncryption = false;
+        wrongStoredKmsKey = false;
+        streamPut = false;
+        streamedBytes = 0;
+        streamedSha256 = null;
+        lastHeadVersion = null;
         badUploadCrc = false;
         onVersioning = null;
         lastPut = null;
@@ -173,6 +190,7 @@ final class OssHttpFixture implements AutoCloseable {
             if (object.version() != null) exchange.getResponseHeaders().set("x-oss-version-id", object.version());
             if ("HEAD".equals(exchange.getRequestMethod())) {
                 heads.incrementAndGet();
+                lastHeadVersion = version;
                 exchange.sendResponseHeaders(200, -1);
             } else {
                 gets.incrementAndGet();
@@ -214,10 +232,14 @@ final class OssHttpFixture implements AutoCloseable {
 
     private void put(HttpExchange exchange, String key) throws IOException {
         puts.incrementAndGet();
-        byte[] content = exchange.getRequestBody().readAllBytes();
         var headers = exchange.getRequestHeaders();
         lastPut = new PutEvidence(key, headers.getFirst("Authorization"), headers.getFirst("x-oss-forbid-overwrite"),
                 headers.getFirst("Content-Md5"), headers.getFirst("Content-Length"));
+        if (streamPut) {
+            streamPut(exchange);
+            return;
+        }
+        byte[] content = exchange.getRequestBody().readAllBytes();
         if (errorStatus != 0) {
             error(exchange, errorStatus, errorCode);
             return;
@@ -240,17 +262,43 @@ final class OssHttpFixture implements AutoCloseable {
         var stored = new Stored(content, content.length,
                 filePlaneMode ? Map.of() : Map.of("sha256", headers.getFirst("x-oss-meta-sha256"),
                         "size", headers.getFirst("x-oss-meta-size")),
-                headers.getFirst("x-oss-server-side-encryption"), headers.getFirst("x-oss-server-side-encryption-key-id"),
-                putVersion);
+                headers.getFirst("x-oss-server-side-encryption"), wrongStoredKmsKey
+                        ? "wrong-key" : headers.getFirst("x-oss-server-side-encryption-key-id"), putVersion);
         objects.put(key, stored);
         if (versionedMode && putVersion != null) immutableVersions.put(key + "#" + putVersion, stored);
-        if (putVersion != null) exchange.getResponseHeaders().set("x-oss-version-id", putVersion);
-        exchange.getResponseHeaders().set("ETag", etag(content));
         var crc = new CRC64();
         crc.update(content, 0, content.length);
-        exchange.getResponseHeaders().set("x-oss-hash-crc64ecma",
-                badUploadCrc ? "0" : Long.toUnsignedString(crc.getValue()));
-        exchange.sendResponseHeaders(200, -1);
+        sendPutAcknowledgement(exchange, etag(content), crc);
+    }
+
+    private void streamPut(HttpExchange exchange) throws IOException {
+        var crc = new CRC64();
+        var sha = org.pangrova.common.crypto.Sha256Digests.sha256();
+        var buffer = new byte[64 * 1024];
+        long bytes = 0;
+        int count;
+        while ((count = exchange.getRequestBody().read(buffer)) != -1) {
+            crc.update(buffer, 0, count);
+            sha.update(buffer, 0, count);
+            bytes += count;
+        }
+        streamedBytes = bytes;
+        streamedSha256 = HexFormat.of().formatHex(sha.digest());
+        // Reserved PUT does not use ETag as authority. SDK validates the original CRC.
+        sendPutAcknowledgement(exchange, "\"stream-ack\"", crc);
+    }
+
+    private void sendPutAcknowledgement(HttpExchange exchange, String etag, CRC64 crc) throws IOException {
+        var headers = exchange.getResponseHeaders();
+        if (putVersion != null) headers.set("x-oss-version-id", putVersion);
+        if (duplicatePutVersion != null) headers.add("x-oss-version-id", duplicatePutVersion);
+        if (!omitPutEncryption) {
+            headers.set("x-oss-server-side-encryption",
+                    exchange.getRequestHeaders().getFirst("x-oss-server-side-encryption"));
+        }
+        headers.set("ETag", etag);
+        headers.set("x-oss-hash-crc64ecma", badUploadCrc ? "0" : Long.toUnsignedString(crc.getValue()));
+        exchange.sendResponseHeaders(putStatus, -1);
     }
 
     private boolean serveFileControl(HttpExchange exchange, String key, String query) throws IOException {

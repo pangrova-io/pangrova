@@ -1,8 +1,10 @@
 package org.pangrova.connector.lance;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
+import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.ConnectorOutputHandleCodec;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import java.io.IOException;
@@ -12,8 +14,15 @@ import java.util.List;
 public final class LanceOutputHandleCodec implements ConnectorOutputHandleCodec {
     static final int MAX_PAYLOAD = 1024 * 1024;
     static final ObjectMapper MAPPER = new ObjectMapper()
+            .addMixIn(AcceptedSourceSnapshot.class, SnapshotEncoding.class)
             .enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS)
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+
+    /** Historical v1 handle bytes participate in write intent identity; absence stays omitted. */
+    private interface SnapshotEncoding {
+        @JsonInclude(JsonInclude.Include.NON_EMPTY)
+        String exactRevisionScopeSha256();
+    }
 
     @Override public String typeUrl() { return "pangrova.io/connector/lance/output-handle"; }
     @Override public int codecVersion() { return 1; }

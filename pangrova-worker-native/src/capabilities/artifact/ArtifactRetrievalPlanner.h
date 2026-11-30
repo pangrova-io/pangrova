@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -17,16 +18,15 @@ namespace substrait {
 class Plan;
 }
 
-namespace pangrova::artifact {
+namespace pangrova::resource { class OwnerMemoryResource; }
 
-class ArtifactVectorSearch;
+namespace pangrova::artifact {
 
 /** Task-local result of resolving immutable retrieval artifacts in Native. */
 struct ArtifactRetrievalPreparation final {
   std::unordered_map<std::string, std::vector<split::SplitConfig>>
       split_overrides;
   std::vector<MaterializedArtifact> leases;
-  std::vector<std::shared_ptr<ArtifactVectorSearch>> vector_search_owners;
   uint64_t downloaded_bytes{0};
 };
 
@@ -37,13 +37,18 @@ struct ArtifactRetrievalPreparation final {
  */
 class ArtifactRetrievalPlanner final {
  public:
+  // DiskANN preparation runs before the Velox task starts. The factory
+  // borrows an admitted scratch owner that outlives this call only.
+  using ScratchOwner = std::function<resource::OwnerMemoryResource&()>;
   static std::shared_ptr<ArtifactRetrievalPreparation> prepare(
       const substrait::Plan& plan,
       const std::unordered_map<
           std::string, protocol::v2::OperatorBinding>& operator_bindings,
       const std::vector<split::SplitConfig>& splits,
       uint64_t max_object_store_read_bytes,
-      std::shared_ptr<resource::TaskObjectReadBudget> task_budget = nullptr);
+      std::shared_ptr<resource::TaskObjectReadBudget> task_budget = nullptr,
+      const ScratchOwner& scratchOwner = {},
+      const std::function<void()>& checkpoint = {});
 };
 
 }  // namespace pangrova::artifact

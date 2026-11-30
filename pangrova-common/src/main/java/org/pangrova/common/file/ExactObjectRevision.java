@@ -16,6 +16,33 @@ public record ExactObjectRevision(StorageType provider, String scopeSha256, Stri
         String versionId, long sizeBytes) {
 
     public ExactObjectRevision {
+        requireTarget(provider, scopeSha256, objectKey, sizeBytes);
+        requireVersionId(versionId);
+    }
+
+    /**
+     * A canonical, validated destination and byte length, before any provider write.
+     * This is not a revision, an authorization grant or evidence of submission.
+     */
+    @Experimental
+    public record Target(StorageType provider, String scopeSha256, String objectKey, long sizeBytes) {
+        public Target {
+            requireTarget(provider, scopeSha256, objectKey, sizeBytes);
+        }
+
+        /** Attach only the genuine immutable version acknowledged by the provider's write. */
+        public ExactObjectRevision acknowledged(String versionId) {
+            return new ExactObjectRevision(provider, scopeSha256, objectKey, versionId, sizeBytes);
+        }
+
+        @Override
+        public String toString() {
+            return "ExactObjectRevision.Target[provider=" + provider + ", sizeBytes=" + sizeBytes
+                    + ", identity=REDACTED]";
+        }
+    }
+
+    private static void requireTarget(StorageType provider, String scopeSha256, String objectKey, long sizeBytes) {
         if (provider != StorageType.S3 && provider != StorageType.OSS) {
             throw new IllegalArgumentException("Exact object revisions require a qualified versioned provider");
         }
@@ -23,7 +50,6 @@ public record ExactObjectRevision(StorageType provider, String scopeSha256, Stri
             throw new IllegalArgumentException("Invalid exact object scope or size");
         }
         requireObjectKey(objectKey);
-        requireVersionId(versionId);
     }
 
     /** Restore an all-or-none durable identity; partial metadata never means a legacy object. */

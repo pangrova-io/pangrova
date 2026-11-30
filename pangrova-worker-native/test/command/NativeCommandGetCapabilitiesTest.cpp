@@ -181,6 +181,31 @@ TEST_F(NativeCommandGetCapabilitiesTest, ReturnsTypedV2SuccessResponse) {
       "type.googleapis.com/pangrova.protocol.v2.CapabilityResponse");
 }
 
+TEST_F(NativeCommandGetCapabilitiesTest, ExactSourceCannotFallBackToPathOnlyPrefetchEvenWithCacheDisabled) {
+  finalizeCatalogue();
+  const auto inventory = parseInventory(parseResponse(dispatchCommand(buildGetCapabilitiesCommand())));
+  proto::RuntimeCommand command;
+  *command.mutable_protocol() = inventory.protocol();
+  command.set_command_type(proto::RUNTIME_COMMAND_TYPE_PREFETCH_ARTIFACTS);
+  proto::PrefetchArtifactsRequest payload;
+  auto* split = payload.add_splits();
+  split->set_split_id("ordinary-split");
+  command.mutable_payload()->PackFrom(payload);
+  EXPECT_TRUE(parseResponse(dispatchCommand(serialize(command))).success());
+
+  const auto reject = [&]() {
+    command.mutable_payload()->PackFrom(payload);
+    const auto response = parseResponse(dispatchCommand(serialize(command)));
+    EXPECT_FALSE(response.success());
+    EXPECT_NE(response.error().message().find("qualified version-aware Native reader"), std::string::npos);
+  };
+  split->mutable_exact_source_revision()->set_version_id("original");
+  reject();
+  split->clear_exact_source_revision();
+  split->set_split_id("exact-source-v1:" + std::string(64, 'a'));
+  reject();
+}
+
 TEST_F(NativeCommandGetCapabilitiesTest, AdvertisesSubstraitSupportInInventory) {
   finalizeCatalogue();
   auto inventory = parseInventory(parseResponse(
@@ -264,6 +289,10 @@ TEST_F(NativeCommandGetCapabilitiesTest, AdvertisesTypedBoundedRetrievalContract
   EXPECT_EQ(artifact.arguments(0).name(), "row_position");
   EXPECT_EQ(
       pangrova::capability::diskAnnArtifactFormat().major_version(), 2);
+  EXPECT_EQ(pangrova::capability::diskAnnArtifactFormat().writer_build_id(),
+            pangrova::capability::kDiskAnnReachableWriterBuildId);
+  EXPECT_NE(pangrova::capability::diskAnnArtifactFormat().writer_build_id(),
+            pangrova::capability::kExactTopKRetrievalBuildId);
 
   const auto& hnsw_artifact = inventory.capabilities(4);
   EXPECT_TRUE(

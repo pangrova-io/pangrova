@@ -1,5 +1,6 @@
 package org.pangrova.query.api.journal;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
@@ -33,7 +34,15 @@ public record ManagedSourceReadSet(String attemptSha256, List<Membership> member
 
     public record Membership(String catalog, String incarnation, long revision, String tenant, String tableId,
             long generation, String datasetUri, long version, String fingerprint, long originRevision,
-            String manifestPath, String manifestSha256, String schemaSha256, long manifestSize, String namingScheme) {
+            String manifestPath, String manifestSha256, String schemaSha256, long manifestSize, String namingScheme,
+            @JsonInclude(JsonInclude.Include.NON_EMPTY) String exactRevisionScopeSha256) {
+        public Membership(String catalog, String incarnation, long revision, String tenant, String tableId,
+                long generation, String datasetUri, long version, String fingerprint, long originRevision,
+                String manifestPath, String manifestSha256, String schemaSha256, long manifestSize,
+                String namingScheme) {
+            this(catalog, incarnation, revision, tenant, tableId, generation, datasetUri, version, fingerprint,
+                    originRevision, manifestPath, manifestSha256, schemaSha256, manifestSize, namingScheme, "");
+        }
         public Membership {
             Objects.requireNonNull(catalog);
             Objects.requireNonNull(incarnation);
@@ -42,6 +51,9 @@ public record ManagedSourceReadSet(String attemptSha256, List<Membership> member
             Objects.requireNonNull(datasetUri);
             Objects.requireNonNull(manifestPath);
             Objects.requireNonNull(namingScheme);
+            // Old persisted journal JSON did not carry this optional proof.
+            exactRevisionScopeSha256 = Objects.requireNonNullElse(exactRevisionScopeSha256, "");
+            AcceptedSourceSnapshot.requireRevisionScope(datasetUri, exactRevisionScopeSha256);
             if (!Sha256Digests.isSha256Hex(fingerprint) || !Sha256Digests.isSha256Hex(manifestSha256)
                     || !Sha256Digests.isSha256Hex(schemaSha256) || revision <= 0 || originRevision <= 0
                     || originRevision > revision || generation <= 0 || version <= 0 || manifestSize <= 0) {
@@ -56,7 +68,8 @@ public record ManagedSourceReadSet(String attemptSha256, List<Membership> member
                     source.deployment().revision(), source.tenant(), source.tableId(), source.generation(),
                     source.datasetUri(), source.version(), source.membershipId(), source.acceptedOriginRevision(),
                     source.manifestRelativePath(), hex.formatHex(source.manifestSha256()),
-                    hex.formatHex(source.schemaSha256()), source.manifestSize(), source.namingScheme());
+                    hex.formatHex(source.schemaSha256()), source.manifestSize(), source.namingScheme(),
+                    source.exactRevisionScopeSha256());
         }
     }
 }

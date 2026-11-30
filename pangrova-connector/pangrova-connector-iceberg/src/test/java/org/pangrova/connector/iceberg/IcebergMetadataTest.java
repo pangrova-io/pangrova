@@ -466,6 +466,27 @@ class IcebergMetadataTest {
     }
 
     @Test
+    void typedLiteralDollarTableDoesNotSelectBaseMetadata() {
+        createNamespace("db");
+        catalog.createTable(TableIdentifier.of("db", "orders"), TEST_SCHEMA);
+        catalog.createTable(TableIdentifier.of("db", "orders$snapshots"),
+                new Schema(Types.NestedField.required(1, "literal_id", Types.LongType.get())));
+        var physical = metadata.discoverRelation(SESSION, "db",
+                org.pangrova.connector.api.metadata.table.RelationName.physical("orders$snapshots"));
+        var system = metadata.discoverRelation(SESSION, "db",
+                org.pangrova.connector.api.metadata.table.RelationName.metadata("orders",
+                        org.pangrova.connector.api.enums.MetadataTableKind.SNAPSHOTS));
+        var physicalRead = physical.binder().bind(SESSION, physical.handle(), null);
+        var systemRead = system.binder().bind(SESSION, system.handle(), null);
+        assertThat(physicalRead.declaration().metadata().columns()).containsExactly("literal_id");
+        assertThat(systemRead.declaration().metadata().columns()).contains("snapshot_id").doesNotContain("literal_id");
+        assertThat(metadata.getTableHandle(SESSION, new SchemaTableName("db", "orders$snapshots")))
+                .isInstanceOf(org.pangrova.connector.iceberg.handle.IcebergSystemTableHandle.class);
+        assertThat(metadata.discoverRelation(SESSION, "db",
+                org.pangrova.connector.api.metadata.table.RelationName.physical("orders$history"))).isNull();
+    }
+
+    @Test
     void systemTablesProducePinnedTypedV2MetadataSplits() throws Exception {
         createNamespace("db");
         catalog.createTable(TableIdentifier.of("db", "orders"), TEST_SCHEMA);

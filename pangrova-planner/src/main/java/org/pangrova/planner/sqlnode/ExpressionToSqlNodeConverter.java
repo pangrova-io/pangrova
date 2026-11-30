@@ -123,7 +123,7 @@ final class ExpressionToSqlNodeConverter {
             LiteralValue.IntegerValue.class, v ->
                     SqlLiteral.createExactNumeric(String.valueOf(((LiteralValue.IntegerValue) v).value()), POS),
             LiteralValue.DecimalValue.class, v ->
-                    SqlLiteral.createExactNumeric(((LiteralValue.DecimalValue) v).value().toPlainString(), POS),
+                    DecimalLiteralSqlNodes.exact(((LiteralValue.DecimalValue) v).value()),
             LiteralValue.StringValue.class,
                     v -> SqlLiteral.createCharString(((LiteralValue.StringValue) v).value(), POS),
             LiteralValue.DateValue.class, v -> TemporalLiteralSqlNodes.date((LiteralValue.DateValue) v),

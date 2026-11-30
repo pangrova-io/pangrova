@@ -6,7 +6,6 @@ import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Catalog;
-import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.table.FileStoreTable;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -142,8 +141,7 @@ final class PaimonReadBinder {
 
     private static FileStoreTable load(Catalog catalog, PaimonTableHandle handle) {
         try {
-            var table = PaimonTableIdentity.loadFresh(catalog,
-                    Identifier.create(handle.schemaName(), handle.tableName()));
+            var table = PaimonTableIdentity.loadPhysical(catalog, handle.schemaName(), handle.tableName());
             if (!(table instanceof FileStoreTable fileStore)) {
                 throw new ConnectorException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
                         "Selected native read requires physical table snapshots");

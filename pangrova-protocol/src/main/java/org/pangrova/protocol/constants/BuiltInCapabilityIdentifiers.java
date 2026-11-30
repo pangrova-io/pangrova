@@ -30,6 +30,8 @@ public final class BuiltInCapabilityIdentifiers {
     public static final String FILTERED_DISKANN_RETRIEVAL_VERSION = "1.0.0";
     public static final String DISKANN_ARTIFACT_FORMAT_ID = "pangrova.diskann.segment";
     public static final int DISKANN_ARTIFACT_FORMAT_MAJOR = 2;
+    /** Semantic writer provenance: every source row is reachable from the medoid. */
+    public static final String DISKANN_REACHABLE_WRITER_BUILD_ID = "pangrova-diskann-reachable-v1";
     public static final String HNSW_ARTIFACT_BUILD_ID =
             "pangrova.artifact.build.hnsw";
     public static final String HNSW_ARTIFACT_BUILD_VERSION = "2.0.0";

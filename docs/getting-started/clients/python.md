@@ -75,15 +75,37 @@ line comments and block comments. Markers inside quoted tokens/comments are
 not bind parameters.
 
 Supported value types are `None`, `bool`, `int`, finite `float` and `Decimal`,
-`str`, `bytes`, `date`, timezone-naive `datetime`, and `UUID`. Unsupported
-types, missing or excess values, and unterminated quotes/comments fail locally.
-Do not use a value parameter for an identifier, SQL operator, or fragment.
-Session properties are explicit text-to-text mappings.
+`str`, `bytes`, `date`, timezone-naive `datetime`, and `UUID`. Python integers
+within signed BIGINT use the server's integer grammar; wider exact integers
+that fit `DECIMAL(38,0)` use a decimal literal instead. Finite `Decimal`
+values are checked for the server's maximum precision (38) and nonnegative
+SQL scale before submission. Scale-zero decimal values use an explicit
+exponent marker, so a wide value is never misparsed as BIGINT. Fractional
+decimal values preserve their exact digits and scale, including scale 38.
+The SQL planner still infers the result type of a small integral literal;
+use `CAST(? AS DECIMAL(p,s))` if the declared DECIMAL type is required.
+Neither client-side formatting nor this bound promises that arbitrary
+arithmetic or approximate float coercions are supported by the server.
+
+Time-only and timezone-aware datetime parameters are not supported by the
+current typed SQL parameter contract. Unsupported types, out-of-range exact
+numbers, missing or excess values, and unterminated quotes/comments fail
+locally. Do not use a value parameter for an identifier, SQL operator, or
+fragment. Session properties are explicit text-to-text mappings.
 
 ### Query and result lifecycle
 
 - `query.status()`: current logical state, result disposition, version and
   physical drain flag.
+- `query.wait("NEXT_VERSION")`: one bounded owner status observation using the
+  same version and observer protocol as the Java client. If no previous live
+  status has been observed, the call establishes the current version without
+  suspending. Otherwise it can wait up to five seconds for a version change,
+  subject to the HTTP and caller
+  deadlines. The server may return the unchanged snapshot when that window
+  expires. Compare `status.version` and `status.drained`; a terminal query may
+  later publish physical release. A recovered, drained receipt has no live
+  version and is returned as such.
 - `query.wait("TERMINAL")`: logical completion;
   `query.wait("DRAINED")`: physical release evidence.
 - `query.cancel()`: logical cancellation acknowledgement only.
@@ -125,7 +147,15 @@ horizon, including application pauses between batches, and `timeout` (seconds)
 for blocking Coordinator HTTP socket operations. A socket timeout is not a
 guaranteed process-wide wall-clock deadline for a slow response. The REST response size is limited by
 `max_response_bytes` (16 MiB by default). The SDK retains no global pool of
-Flight readers. A failed stream is closed; neither the query nor its ticket
+Flight readers. Each stream has one consuming iterator. Closing the owning
+Client can cancel an active blocked Flight read from another thread; a
+concurrently opening reader is never delivered by a Client that already
+closed. PyArrow 20 returns the reader only after DoGet receives the schema.
+An opening call therefore remains subject to its original bounded Flight
+deadline; a late reader is cancelled and released by the opening thread, not
+by concurrently tearing down its native FlightClient. This is transport
+ownership, not a general guarantee of concurrent session/Query mutation or
+server-side query drain. A failed stream is closed; neither the query nor its ticket
 is transparently retried. The caller may submit an explicitly new query or
 use a saved receipt to observe its original outcome.
 
@@ -258,7 +288,7 @@ for arbitrarily large metadata or data queries.
 | Authenticated SQL, DDL, DML, value parameters | `submit`, `execute_update` | One server-parsed statement; parameters encoded as typed SQL literals, not server prepared state |
 | Forward-only results and resultless completion | Arrow `batches`, `update_count` | Actual terminal success; affected rows unknown unless reported |
 | Default context, USE BRANCH | Constructor/per-request properties, confirmed branch routes | No persistent SET or explicit transactions |
-| Query control, timeout, cancel, receipt | Query managed context, wait/status/cancel/recover | No retries of uncertain submission or consumed tickets; owner-aware signed receipt |
+| Query control, timeout, cancel, receipt | Query managed context, bounded version observation, wait/status/cancel/recover | No retries of uncertain submission or consumed tickets; owner-aware signed receipt |
 | Query diagnostics, health | Own query profile JSON/SVG, history, health/liveness | No global unscoped query/task management |
 | JDBC catalog/schema/table/column discovery and patterns | Authorized SQL metadata helpers | No fabricated fields from incomplete legacy REST catalog adapter |
 | CLI SQL file, output, success receipt | Executable Arrow IPC file example | No terminal UI, Java-specific formatter, or multi-statement script parser |

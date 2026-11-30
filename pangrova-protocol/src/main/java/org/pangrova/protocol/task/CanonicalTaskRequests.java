@@ -173,6 +173,8 @@ public final class CanonicalTaskRequests {
         requireTaskKind(request);
         validateCopySourceStagingCommand(request);
         requireSecurityContext(request.getSecurity());
+        request.getSplitsList().forEach(
+                org.pangrova.protocol.source.ExactSourceReadContract::requireOrdinaryReaderSupported);
         if (request.getTaskKind() == org.pangrova.protocol.v2.TaskKind.TASK_KIND_CDC_INGEST) {
             validateCdcIngest(request);
         } else {

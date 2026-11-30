@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "velox/common/base/Exceptions.h"
+#include "engine/columnar/ArrowCData.h"
 #include "engine/velox/memory/VeloxMemoryGovernor.h"
 #include "velox/vector/ComplexVector.h"
 #include "velox/vector/FlatVector.h"
@@ -60,6 +61,66 @@ std::shared_ptr<arrow::Array> actualDoubles() {
   EXPECT_TRUE(builder.Append(1.0000000001).ok());
   EXPECT_TRUE(builder.AppendNull().ok());
   return builder.Finish().ValueOrDie();
+}
+
+TEST(ColumnarImportOwnershipTest, OwnerCoversEarlyArrowImportFailureAndUnconsumedSlots) {
+  auto arrays = std::make_shared<std::atomic<uint32_t>>(0);
+  auto schemas = std::make_shared<std::atomic<uint32_t>>(0);
+  {
+    ArrowCData data;
+    // A real Arrow scalar export cannot be imported as a RecordBatch.
+    // Arrow may reject the schema before taking ownership of the array.
+    ASSERT_TRUE(arrow::ExportArray(*actualDoubles(), &data.array, &data.schema).ok());
+    ReleaseObservation<ArrowArray>::install(data.array, arrays);
+    ReleaseObservation<ArrowSchema>::install(data.schema, schemas);
+    auto result = arrow::ImportRecordBatch(&data.array, &data.schema);
+    ASSERT_FALSE(result.ok());
+  }
+  EXPECT_EQ(arrays->load(), 1);
+  EXPECT_EQ(schemas->load(), 1);
+
+  // Early exit after only one producer slot was populated.
+  {
+    ArrowCData data;
+    ASSERT_TRUE(arrow::ExportType(*arrow::float64(), &data.schema).ok());
+    ReleaseObservation<ArrowSchema>::install(data.schema, schemas);
+  }
+  EXPECT_EQ(arrays->load(), 1);
+  EXPECT_EQ(schemas->load(), 2);
+}
+
+TEST(ColumnarImportOwnershipTest, OwnerAllowsActualImportThenReexportAndReleasesExactlyOnce) {
+  auto arrays = std::make_shared<std::atomic<uint32_t>>(0);
+  auto schemas = std::make_shared<std::atomic<uint32_t>>(0);
+  auto exportedAgainArrays = std::make_shared<std::atomic<uint32_t>>(0);
+  auto exportedAgainSchemas = std::make_shared<std::atomic<uint32_t>>(0);
+  auto original = arrow::RecordBatch::Make(
+      arrow::schema({arrow::field("value", arrow::float64(), true)}), 2, {actualDoubles()});
+  std::shared_ptr<arrow::RecordBatch> imported;
+  {
+    ArrowCData data;
+    ASSERT_TRUE(arrow::ExportRecordBatch(*original, &data.array, &data.schema).ok());
+    ReleaseObservation<ArrowArray>::install(data.array, arrays);
+    ReleaseObservation<ArrowSchema>::install(data.schema, schemas);
+    auto result = arrow::ImportRecordBatch(&data.array, &data.schema);
+    ASSERT_TRUE(result.ok());
+    imported = *result;
+    EXPECT_EQ(data.array.release, nullptr);
+    EXPECT_EQ(data.schema.release, nullptr);
+    EXPECT_EQ(schemas->load(), 1);
+    EXPECT_EQ(arrays->load(), 0);
+    ASSERT_TRUE(arrow::ExportRecordBatch(*imported, &data.array, &data.schema).ok());
+    ReleaseObservation<ArrowArray>::install(data.array, exportedAgainArrays);
+    ReleaseObservation<ArrowSchema>::install(data.schema, exportedAgainSchemas);
+  }
+  EXPECT_EQ(exportedAgainArrays->load(), 1);
+  EXPECT_EQ(exportedAgainSchemas->load(), 1);
+  EXPECT_EQ(arrays->load(), 0);
+  original.reset();
+  ASSERT_EQ(imported->num_rows(), 2);
+  imported.reset();
+  EXPECT_EQ(arrays->load(), 1);
+  EXPECT_EQ(schemas->load(), 1);
 }
 
 TEST(ColumnarImportOwnershipTest, ActualChildBuffersKeepBothCDataOwnersUntilLastRelease) {

@@ -1,6 +1,7 @@
 #include "engine/executor/driver/PlanExecutionDriver.h"
 
 #include <algorithm>
+#include <chrono>
 #include <stdexcept>
 #include <folly/ScopeGuard.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
@@ -21,6 +22,7 @@
 #include "velox/exec/Task.h"
 #include "engine/velox/memory/VeloxMemoryGovernor.h"
 #include "engine/velox/plan/VeloxPlanConverter.h"
+#include "engine/velox/plan/OperatorMemoryResource.h"
 #include "engine/velox/plan/TrainingReadTaskContext.h"
 #include "engine/velox/runtime/NativeEngineLifecycle.h"
 
@@ -90,11 +92,47 @@ PlanExecutionDriver::prepareExecution(observability::SpanScope* span) {
           config_.substrait_plan.data(), config_.substrait_plan.size(), &substrait_plan)) {
     throw std::runtime_error("Native task received an invalid Substrait plan");
   }
-  execution->retrieval = artifact::ArtifactRetrievalPlanner::prepare(
-      substrait_plan, config_.operator_bindings, config_.splits,
-      static_cast<uint64_t>(
-          std::max<int64_t>(0, config_.resource_limit.max_object_store_read_bytes)),
-      execution->artifactContext->read_budget);
+  {
+    // DiskANN candidate preparation precedes QueryCtx creation. It owns a
+    // temporary governed task pool, released before the execution pool is
+    // allocated. The factory is lazy: other query types create no extra pool.
+    std::shared_ptr<facebook::velox::memory::MemoryPool> scratchRoot;
+    std::shared_ptr<facebook::velox::memory::MemoryPool> scratchLeaf;
+    std::unique_ptr<velox::OperatorMemoryResource> scratchResource;
+    auto scratchOwner = [&]() -> resource::OwnerMemoryResource& {
+      if (!scratchResource) {
+        auto* governor = jni::globalVeloxMemoryGovernor();
+        if (!governor) {
+          throw std::runtime_error("DiskANN preparation requires the live memory governor");
+        }
+        // Match the runner's existing explicit grant / legacy node-cap policy.
+        const auto taskMaxBytes = config_.resource_limit.max_memory_bytes > 0
+            ? config_.resource_limit.max_memory_bytes : governor->totalMemory();
+        if (taskMaxBytes <= 0) {
+          throw std::runtime_error("DiskANN preparation has no memory grant");
+        }
+        scratchRoot = governor->createTaskPool(
+            config_.query_id, config_.task_id + ".retrieval-preparation", taskMaxBytes);
+        scratchLeaf = scratchRoot->addLeafChild("candidate-selection");
+        scratchResource = std::make_unique<velox::OperatorMemoryResource>(scratchLeaf.get());
+      }
+      return *scratchResource;
+    };
+    auto checkpoint = [&] {
+      if (cancelled_.load() || execution->artifactContext->read_budget->stopped()) {
+        throw std::runtime_error("DiskANN preparation cancelled");
+      }
+      if (config_.deadline_epoch_ms > 0 &&
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::system_clock::now().time_since_epoch()).count() >= config_.deadline_epoch_ms) {
+        throw std::runtime_error("DiskANN preparation deadline expired");
+      }
+    };
+    execution->retrieval = artifact::ArtifactRetrievalPlanner::prepare(
+        substrait_plan, config_.operator_bindings, config_.splits,
+        static_cast<uint64_t>(std::max<int64_t>(0, config_.resource_limit.max_object_store_read_bytes)),
+        execution->artifactContext->read_budget, scratchOwner, checkpoint);
+  }
   velox::VeloxPlanConverter converter(config_.function_registry, config_.function_catalog);
   std::shared_ptr<velox::TrainingReadTaskContext> training_context;
   if (config_.training_read_admitted) {

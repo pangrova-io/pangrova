@@ -272,7 +272,8 @@ class PublishedGenerationBindingResolverTest {
                             (bm25 ? BuiltInCapabilityCatalog.bm25ArtifactFormat()
                                     : BuiltInCapabilityCatalog.diskAnnArtifactFormat())
                                     .getSchemaSha256().toByteArray()),
-                    BuiltInCapabilityIdentifiers.NATIVE_BUILD_ID,
+                    (bm25 ? BuiltInCapabilityCatalog.bm25ArtifactFormat()
+                            : BuiltInCapabilityCatalog.diskAnnArtifactFormat()).getWriterBuildId(),
                     "metadata://artifact-generation/" + SHA, SHA,
                     Math.max(3, outputs.size()), 10, 300, PUBLISHED_AT));
         }

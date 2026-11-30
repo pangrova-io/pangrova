@@ -1,8 +1,10 @@
 #include "engine/velox/connector/PangrovaVeloxConnector.h"
+#include "engine/velox/connector/ColumnAssignmentDataSource.h"
 
 #include "TestMemoryHelper.h"
 #include "engine/resource/TaskObjectReadBudget.h"
 #include "engine/velox/filter/PendingFilterRegistry.h"
+#include "engine/velox/filter/DynamicFilterConverter.h"
 #include "velox/common/file/File.h"
 #include "velox/dwio/common/BufferedInput.h"
 #include "velox/dwio/common/FileSink.h"
@@ -14,10 +16,12 @@
 #include <folly/ScopeGuard.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -44,6 +48,13 @@ void writeParquet(const std::string& path, const sdk::RowVectorPtr& rows,
       std::make_unique<sdk::dwio::common::LocalFileSink>(path, sinkOptions), options, rows->rowType());
   writer.write(rows);
   writer.close();
+}
+
+int64_t metric(
+    const std::unordered_map<std::string, sdk::RuntimeMetric>& stats,
+    const std::string& name) {
+  const auto it = stats.find(name);
+  return it == stats.end() ? 0 : it->second.sum;
 }
 
 TEST(ParquetRangeScanTest, AdjacentRangesKeepFileGlobalDeletePositions) {
@@ -80,8 +91,11 @@ TEST(ParquetRangeScanTest, AdjacentRangesKeepFileGlobalDeletePositions) {
   ASSERT_GT(boundary, 0);
   ASSERT_LT(boundary, size);
 
-  auto read = [&](int64_t start, int64_t length) {
+  auto read = [&](int64_t start, int64_t length, bool inject = false) {
     PangrovaVeloxDataSource source(pool.get(), data->rowType(), data->rowType());
+    if (inject) {
+      source.addDynamicFilter(0, std::make_shared<sdk::common::BigintRange>(20, 22, false));
+    }
     auto budget = std::make_shared<resource::TaskObjectReadBudget>(std::numeric_limits<uint64_t>::max());
     source.setReadBudget(budget);
     split::SplitConfig split;
@@ -102,6 +116,9 @@ TEST(ParquetRangeScanTest, AdjacentRangesKeepFileGlobalDeletePositions) {
         ids.push_back(decoded.valueAt<int64_t>(row));
       }
     }
+    if (inject) {
+      EXPECT_EQ(metric(source.getRuntimeStats(), "pangrovaDwioReaderFilterUpdates"), 0);
+    }
     return std::pair{std::move(ids), budget->requestedBytes()};
   };
 
@@ -115,6 +132,7 @@ TEST(ParquetRangeScanTest, AdjacentRangesKeepFileGlobalDeletePositions) {
   RecordProperty("left_requested_bytes", std::to_string(left.second));
   RecordProperty("right_requested_bytes", std::to_string(right.second));
   EXPECT_EQ(read(0, size).first, (std::vector<int64_t>{10, 12, 20, 22}));
+  EXPECT_EQ(read(0, size, true).first, (std::vector<int64_t>{20, 22}));
   EXPECT_TRUE(read(size - 1, 1).first.empty());
   EXPECT_THROW(read(boundary, size), std::runtime_error);
 }
@@ -152,16 +170,262 @@ TEST(ParquetRangeScanTest, RunningScanAppliesLatePredicateToOnlySubsequentBatche
       for (sdk::vector_size_t row = 0; row < (*batch)->size(); ++row) {
         ids.push_back(decoded.valueAt<int64_t>(row));
       }
+      EXPECT_GT(source.estimatedRowSize(), 0);
       if (++batches == 1 && inject) {
         EXPECT_EQ(ids, (std::vector<int64_t>{10, 11}));
         registry.push(task, scan, 0, std::make_shared<sdk::common::BigintRange>(20, 21, false));
       }
     }
+    const auto stats = source.getRuntimeStats();
+    EXPECT_EQ(source.getCompletedRows(), 6);
+    EXPECT_EQ(metric(stats, "pangrovaDwioLateFilterRefreshes"), inject ? 1 : 0);
+    EXPECT_EQ(metric(stats, "pangrovaDwioReaderFilteredRows"), inject ? 2 : 0);
+    EXPECT_EQ(metric(stats, "pangrovaDwioReaderFilterUpdates"), inject ? 1 : 0);
+    // Pinned Parquet resets active column decoders, not the enumerated row
+    // groups. A late predicate must not inflate the row-group skip metric.
+    EXPECT_EQ(metric(stats, "skippedStrides"), 0);
+    EXPECT_EQ(metric(stats, "processedStrides"), 2);
     return ids;
   };
 
   EXPECT_EQ(read(false), (std::vector<int64_t>{10, 11, 12, 20, 21, 22}));
   EXPECT_EQ(read(true), (std::vector<int64_t>{10, 11, 20, 21}));
+}
+
+TEST(ParquetRangeScanTest, WholeIcebergParquetFileHasStableUniquePhysicalLocators) {
+  char temp[] = "/tmp/pangrova-parquet-locators-XXXXXX";
+  ASSERT_NE(mkdtemp(temp), nullptr);
+  const std::filesystem::path directory(temp);
+  auto cleanup = folly::makeGuard([&] { std::filesystem::remove_all(directory); });
+  const auto path = (directory / "scan.parquet").string();
+  auto root = pangrova::test::testRootPool("ParquetStablePhysicalLocators");
+  auto pool = root->addLeafChild("scan");
+  sdk::test::VectorMaker maker(pool.get());
+  auto data = maker.rowVector({"id"}, {maker.flatVector<int64_t>({12, 2, 90, 4, 41, 1})});
+  writeParquet(path, data, *root, *pool);  // Two physical Parquet row groups.
+  const auto output = sdk::ROW({std::string(kPhysicalRowPositionColumnName), "id"},
+      {sdk::BIGINT(), sdk::BIGINT()});
+  const auto size = static_cast<int64_t>(std::filesystem::file_size(path));
+
+  auto read = [&](uint64_t batchRows) {
+    PangrovaVeloxDataSource source(pool.get(), output, output);
+    source.setReadBudget(std::make_shared<resource::TaskObjectReadBudget>(std::numeric_limits<uint64_t>::max()));
+    split::SplitConfig split;
+    split.file_path = path;
+    split.file_format = split::FileFormatType::PARQUET;
+    split.start_offset = 0;
+    split.length = size;
+    split.iceberg.emplace();
+    source.addSplit(std::make_shared<PangrovaConnectorSplit>(
+        PangrovaVeloxConnector::kConnectorId, split));
+    std::vector<std::pair<int64_t, int64_t>> result;
+    sdk::ContinueFuture future = folly::makeSemiFuture();
+    for (auto batch = source.next(batchRows, future); batch && *batch; batch = source.next(batchRows, future)) {
+      sdk::DecodedVector locator(*(*batch)->childAt(0));
+      sdk::DecodedVector ids(*(*batch)->childAt(1));
+      for (sdk::vector_size_t row = 0; row < (*batch)->size(); ++row) {
+        EXPECT_FALSE(locator.isNullAt(row));
+        result.emplace_back(locator.valueAt<int64_t>(row), ids.valueAt<int64_t>(row));
+      }
+    }
+    return result;
+  };
+  const std::vector<std::pair<int64_t, int64_t>> expected{{0, 12}, {1, 2}, {2, 90}, {3, 4}, {4, 41}, {5, 1}};
+  EXPECT_EQ(read(1), expected);
+  EXPECT_EQ(read(4), expected);
+}
+
+
+TEST(ParquetRangeScanTest, EarlyDynamicFilterSkipsRealRowGroupsAndPreservesStatisticsAcrossSplits) {
+  char temp[] = "/tmp/pangrova-parquet-early-filter-XXXXXX";
+  ASSERT_NE(mkdtemp(temp), nullptr);
+  const std::filesystem::path directory(temp);
+  auto cleanup = folly::makeGuard([&] { std::filesystem::remove_all(directory); });
+  auto root = pangrova::test::testRootPool("ParquetEarlyRuntimeFilter");
+  auto pool = root->addLeafChild("scan");
+  sdk::test::VectorMaker maker(pool.get());
+  const std::string payload(256 * 1024, 'x');
+  // A sparse projection avoids the SDK whole-file preload threshold and
+  // proves skipped row groups reduce actual backend calls, not just output.
+  auto data = maker.rowVector({"id", "payload", "unused1", "unused2"}, {
+      maker.flatVector<int64_t>({10, 11, 12, 20, 21, 22}),
+      maker.flatVector<sdk::StringView>(
+          std::vector<sdk::StringView>(6, sdk::StringView(payload))),
+      maker.flatVector<int64_t>({0, 0, 0, 0, 0, 0}),
+      maker.flatVector<int64_t>({1, 1, 1, 1, 1, 1})});
+  const auto projected = sdk::ROW({"id", "payload"}, {sdk::BIGINT(), sdk::VARCHAR()});
+  const auto baselinePath = (directory / "baseline.parquet").string();
+  const auto filteredPath = (directory / "filtered.parquet").string();
+  const auto repeatedPath = (directory / "repeated.parquet").string();
+  for (const auto& path : {baselinePath, filteredPath, repeatedPath}) {
+    writeParquet(path, data, *root, *pool);
+  }
+
+  auto drain = [&](PangrovaVeloxDataSource& source, const std::string& path) {
+    split::SplitConfig split;
+    split.file_path = path;
+    split.file_format = split::FileFormatType::PARQUET;
+    split.length = static_cast<int64_t>(std::filesystem::file_size(path));
+    source.addSplit(std::make_shared<PangrovaConnectorSplit>(
+        PangrovaVeloxConnector::kConnectorId, split));
+    EXPECT_EQ(source.estimatedRowSize(), sdk::connector::DataSource::kUnknownRowSize);
+    std::vector<int64_t> ids;
+    sdk::ContinueFuture future = folly::makeSemiFuture();
+    for (auto batch = source.next(2, future); batch && *batch; batch = source.next(2, future)) {
+      sdk::DecodedVector decoded(*(*batch)->childAt(0));
+      // Force actual payload loads, so requested bytes measure the real
+      // selected row-group work, not only the projected key column.
+      (*batch)->childAt(1)->loadedVector();
+      for (sdk::vector_size_t row = 0; row < (*batch)->size(); ++row) {
+        ids.push_back(decoded.valueAt<int64_t>(row));
+      }
+      EXPECT_EQ(source.estimatedRowSize(), sdk::connector::DataSource::kUnknownRowSize);
+    }
+    EXPECT_EQ(source.estimatedRowSize(), sdk::connector::DataSource::kUnknownRowSize);
+    return ids;
+  };
+
+  auto baselineBudget = std::make_shared<resource::TaskObjectReadBudget>(
+      std::numeric_limits<uint64_t>::max());
+  PangrovaVeloxDataSource baseline(pool.get(), projected, data->rowType());
+  baseline.setReadBudget(baselineBudget);
+  EXPECT_EQ(drain(baseline, baselinePath), (std::vector<int64_t>{10, 11, 12, 20, 21, 22}));
+  EXPECT_EQ(baseline.getCompletedRows(), 6);
+  EXPECT_EQ(metric(baseline.getRuntimeStats(), "processedStrides"), 2);
+
+  auto budget = std::make_shared<resource::TaskObjectReadBudget>(
+      std::numeric_limits<uint64_t>::max());
+  PangrovaVeloxDataSource filtered(pool.get(), projected, data->rowType());
+  filtered.setReadBudget(budget);
+  filtered.addDynamicFilter(0, std::make_shared<sdk::common::BigintRange>(20, 22, false));
+  EXPECT_EQ(drain(filtered, filteredPath), (std::vector<int64_t>{20, 21, 22}));
+  EXPECT_EQ(filtered.getCompletedRows(), 3);
+  const auto first = filtered.getRuntimeStats();
+  EXPECT_EQ(metric(first, "skippedStrides"), 1);
+  EXPECT_EQ(metric(first, "processedStrides"), 1);
+  EXPECT_EQ(metric(first, "pangrovaDwioReaderFilterUpdates"), 1);
+  EXPECT_LT(budget->requestedBytes(), baselineBudget->requestedBytes());
+  RecordProperty("baseline_requested_bytes", std::to_string(baselineBudget->requestedBytes()));
+  RecordProperty("filtered_requested_bytes", std::to_string(budget->requestedBytes()));
+
+  EXPECT_EQ(drain(filtered, repeatedPath), (std::vector<int64_t>{20, 21, 22}));
+  EXPECT_EQ(filtered.getCompletedRows(), 6);
+  const auto repeated = filtered.getRuntimeStats();
+  EXPECT_EQ(metric(repeated, "skippedStrides"), 2);
+  EXPECT_EQ(metric(repeated, "processedStrides"), 2);
+  EXPECT_EQ(metric(repeated, "pangrovaDwioReaderFilterUpdates"), 2);
+  EXPECT_EQ(metric(filtered.getRuntimeStats(), "skippedStrides"), 2);
+}
+
+TEST(ParquetRangeScanTest, DynamicRangeIntersectsStaticRangeAndCustomBloomStaysResidual) {
+  char temp[] = "/tmp/pangrova-parquet-filter-intersection-XXXXXX";
+  ASSERT_NE(mkdtemp(temp), nullptr);
+  const std::filesystem::path directory(temp);
+  auto cleanup = folly::makeGuard([&] { std::filesystem::remove_all(directory); });
+  auto root = pangrova::test::testRootPool("ParquetFilterIntersection");
+  auto pool = root->addLeafChild("scan");
+  sdk::test::VectorMaker maker(pool.get());
+  auto data = maker.rowVector({"id"}, {maker.flatVector<int64_t>({10, 11, 12, 20, 21, 22})});
+  const auto path = (directory / "filter.parquet").string();
+  writeParquet(path, data, *root, *pool);
+  auto drain = [&](PangrovaVeloxDataSource& source) {
+    split::SplitConfig split;
+    split.file_path = path;
+    split.file_format = split::FileFormatType::PARQUET;
+    split.length = static_cast<int64_t>(std::filesystem::file_size(path));
+    source.addSplit(std::make_shared<PangrovaConnectorSplit>(
+        PangrovaVeloxConnector::kConnectorId, split));
+    std::vector<int64_t> ids;
+    sdk::ContinueFuture future = folly::makeSemiFuture();
+    for (auto batch = source.next(2, future); batch && *batch; batch = source.next(2, future)) {
+      sdk::DecodedVector decoded(*(*batch)->childAt(0));
+      for (sdk::vector_size_t row = 0; row < (*batch)->size(); ++row) ids.push_back(decoded.valueAt<int64_t>(row));
+    }
+    return ids;
+  };
+  auto predicate = std::make_shared<sdk::core::CallTypedExpr>(
+      sdk::BOOLEAN(), std::vector<sdk::core::TypedExprPtr>{
+          std::make_shared<sdk::core::FieldAccessTypedExpr>(sdk::BIGINT(), "id"),
+          std::make_shared<sdk::core::ConstantTypedExpr>(sdk::BIGINT(), sdk::variant(int64_t{21}))},
+      "lte");
+  PangrovaVeloxDataSource intersect(pool.get(), data->rowType(), data->rowType(),
+      "", "", predicate);
+  intersect.addDynamicFilter(0, std::make_shared<sdk::common::BigintRange>(20, 22, false));
+  EXPECT_EQ(drain(intersect), (std::vector<int64_t>{20, 21}));
+  EXPECT_EQ(metric(intersect.getRuntimeStats(), "skippedStrides"), 1);
+  EXPECT_EQ(metric(intersect.getRuntimeStats(), "pangrovaDwioReaderFilterUpdates"), 1);
+
+  // Valid Pangrova SBBF with no bits set: it is NOT Velox's concrete Bloom
+  // filter even though its enum is kBigintValuesUsingBloomFilter. Do not let
+  // DWIO or SDK merge dispatch downcast it. Residual evaluation must reject
+  // all logical rows without claiming row-group savings.
+  std::string serialized(16 + 32, '\0');
+  serialized[0] = 'S';
+  serialized[1] = 'B';
+  serialized[2] = 'B';
+  serialized[3] = 'F';
+  serialized[7] = 1;
+  serialized[11] = 1;
+  namespace proto = pangrova::protocol::v2;
+  proto::RuntimeFilter entry;
+  entry.set_column_name("id");
+  entry.set_scope(proto::RUNTIME_FILTER_SCOPE_ROW_FILTER);
+  auto* bloom = entry.mutable_bloom();
+  bloom->set_algorithm("SBBF");
+  bloom->set_serialized_filter(serialized);
+  bloom->set_value_encoding(proto::VALUE_ENCODING_INT64_LE);
+  auto custom = convertDynamicFilterEntry(entry);
+  ASSERT_NE(custom, nullptr);
+  EXPECT_FALSE(custom->testInt64(10));
+  PangrovaVeloxDataSource residual(pool.get(), data->rowType(), data->rowType());
+  residual.addDynamicFilter(0, std::shared_ptr<sdk::common::Filter>(std::move(custom)));
+  EXPECT_TRUE(drain(residual).empty());
+  EXPECT_EQ(residual.getCompletedRows(), 6);
+  EXPECT_EQ(metric(residual.getRuntimeStats(), "pangrovaDwioReaderFilterUpdates"), 0);
+  EXPECT_EQ(metric(residual.getRuntimeStats(), "skippedStrides"), 0);
+}
+
+TEST(ParquetRangeScanTest, AssignedJoinUsesLatestCompleteFilterAndNullSemantics) {
+  char temp[] = "/tmp/pangrova-parquet-join-filter-XXXXXX";
+  ASSERT_NE(mkdtemp(temp), nullptr);
+  const std::filesystem::path directory(temp);
+  auto cleanup = folly::makeGuard([&] { std::filesystem::remove_all(directory); });
+  auto root = pangrova::test::testRootPool("ParquetAssignedJoinFilter");
+  auto pool = root->addLeafChild("scan");
+  sdk::test::VectorMaker maker(pool.get());
+  const auto data = maker.rowVector({"id"}, {maker.flatVectorNullable<int64_t>(
+      {std::nullopt, 10, 11, 20, 21, 22})});
+  const auto path = (directory / "join.parquet").string();
+  writeParquet(path, data, *root, *pool);
+  const auto alias = sdk::ROW({"probe_key"}, {sdk::BIGINT()});
+  auto native = std::make_unique<PangrovaVeloxDataSource>(
+      pool.get(), data->rowType(), data->rowType());
+  ColumnAssignmentDataSource source(std::move(native), alias, data->rowType());
+  // Velox publishes a complete merged filter per output ordinal. Updating
+  // before opening a split need not preserve the older, wider allocation.
+  source.addDynamicFilter(0, std::make_shared<sdk::common::BigintRange>(10, 22, true));
+  source.addDynamicFilter(0, std::make_shared<sdk::common::BigintRange>(20, 21, false));
+
+  split::SplitConfig split;
+  split.file_path = path;
+  split.file_format = split::FileFormatType::PARQUET;
+  split.length = static_cast<int64_t>(std::filesystem::file_size(path));
+  source.addSplit(std::make_shared<PangrovaConnectorSplit>(
+      PangrovaVeloxConnector::kConnectorId, split));
+  std::vector<int64_t> ids;
+  sdk::ContinueFuture future = folly::makeSemiFuture();
+  for (auto batch = source.next(2, future); batch && *batch; batch = source.next(2, future)) {
+    EXPECT_EQ((*batch)->type()->asRow().nameOf(0), "probe_key");
+    sdk::DecodedVector decoded(*(*batch)->childAt(0));
+    for (sdk::vector_size_t row = 0; row < (*batch)->size(); ++row) {
+      EXPECT_FALSE(decoded.isNullAt(row));
+      ids.push_back(decoded.valueAt<int64_t>(row));
+    }
+  }
+  EXPECT_EQ(ids, (std::vector<int64_t>{20, 21}));
+  EXPECT_EQ(metric(source.getRuntimeStats(), "pangrovaDwioReaderFilterUpdates"), 1);
+  EXPECT_EQ(metric(source.getRuntimeStats(), "skippedStrides"), 1);
+  EXPECT_FALSE(source.allPrefetchIssued());
 }
 
 }  // namespace

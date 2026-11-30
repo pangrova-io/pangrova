@@ -8,7 +8,7 @@ import threading
 import ssl
 from pathlib import Path
 import unittest
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from pangrova import Client, ConnectionError, PangrovaError, ProtocolError, RequestError
 
@@ -107,6 +107,103 @@ def coordinator(fixture, tls: tuple[str, str] | None = None):
 
 
 class ClientTest(unittest.TestCase):
+    def test_next_version_observation_uses_real_owner_window_and_distinguishes_drain(self):
+        fixture = CoordinatorFixture()
+        observations = []
+        observed = threading.Event()
+        release = threading.Event()
+
+        def response(method, path, body):
+            route = urlsplit(path)
+            if route.path == "/v1/query/submit":
+                return 200, fixture.receipt(body)
+            self.assertTrue(route.path.endswith("/state"))
+            options = parse_qs(route.query)
+            observations.append(options)
+            if len(observations) == 2:
+                observed.set()
+                if not release.wait(3):
+                    raise AssertionError("Timed out awaiting test state transition")
+            return 200, fixture.status()
+
+        fixture.override = response
+        with coordinator(fixture) as url, Client(url, allow_insecure=True, timeout=2) as client:
+            query = client.submit("SELECT 1")
+            initial = query.wait("NEXT_VERSION")
+            self.assertEqual(initial.version, 1)
+            self.assertEqual(observations[0], {"afterVersion": ["0"], "waitMs": ["0"],
+                                               "until": ["NEXT_VERSION"]})
+
+            results = []
+            def observe():
+                results.append(query.wait("NEXT_VERSION"))
+
+            waiter = threading.Thread(target=observe)
+            waiter.start()
+            try:
+                self.assertTrue(observed.wait(2))
+                self.assertTrue(waiter.is_alive())
+                fixture.state, fixture.version = "FINISHED", 2
+            finally:
+                release.set()
+                waiter.join(3)
+            self.assertFalse(waiter.is_alive())
+            self.assertEqual(len(results), 1)
+            finished = results[0]
+            self.assertTrue(finished.terminal)
+            self.assertFalse(finished.drained)
+            self.assertEqual(finished.version, 2)
+            self.assertEqual(observations[1]["afterVersion"], ["1"])
+            self.assertEqual(observations[1]["until"], ["NEXT_VERSION"])
+            self.assertGreater(int(observations[1]["waitMs"][0]), 0)
+            self.assertLessEqual(int(observations[1]["waitMs"][0]), 5000)
+
+            # A bounded observation may report no change. This must issue
+            # exactly one request, not retry until terminal or a deadline.
+            self.assertEqual(query.wait("NEXT_VERSION"), finished)
+            self.assertEqual(len(observations), 3)
+            self.assertEqual(observations[2]["afterVersion"], ["2"])
+            fixture.drained, fixture.version = True, 3
+            drained = query.wait("NEXT_VERSION")
+            self.assertTrue(drained.drained)
+            self.assertEqual(drained.version, 3)
+            self.assertEqual(observations[3]["afterVersion"], ["2"])
+            observers = {request[2]["X-Pangrova-Query-Observer"]
+                         for request in fixture.requests[1:]}
+            self.assertEqual(len(observers), 1)
+            self.assertEqual(len(observers.pop()), 36)
+
+    def test_next_version_reuses_status_baseline_and_rejects_regression(self):
+        fixture = CoordinatorFixture()
+        with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
+            query = client.submit("SELECT 1")
+            self.assertEqual(query.status().version, 1)
+            fixture.version = 2
+            self.assertEqual(query.wait("NEXT_VERSION", timeout=1).version, 2)
+            options = parse_qs(urlsplit(fixture.requests[-1][1]).query)
+            self.assertEqual(options["afterVersion"], ["1"])
+            self.assertGreater(int(options["waitMs"][0]), 0)
+            self.assertLessEqual(int(options["waitMs"][0]), 500)
+            fixture.version = 1
+            with self.assertRaises(ProtocolError):
+                query.wait("NEXT_VERSION", timeout=1)
+
+    def test_next_version_recovers_only_exact_durable_terminal_receipt(self):
+        fixture = CoordinatorFixture()
+        with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
+            query = client.submit("SELECT 1")
+            self.assertEqual(query.wait("NEXT_VERSION").version, 1)
+            fixture.recovery = True
+            recovered = query.wait("NEXT_VERSION")
+            self.assertTrue(recovered.drained)
+            self.assertIsNone(recovered.version)
+            self.assertEqual(recovered.disposition, "UNAVAILABLE")
+            self.assertEqual(fixture.requests[-1][1], "/v1/query/query-123/receipt-recovery")
+            self.assertEqual(fixture.requests[-1][2]["X-Pangrova-Query-Route"], "test-route")
+            count = len(fixture.requests)
+            self.assertEqual(query.wait("NEXT_VERSION"), recovered)
+            self.assertEqual(len(fixture.requests), count)
+
     def test_explicit_signed_receipt_read_failover_and_no_submission_replay(self):
         fixture = CoordinatorFixture()
         with coordinator(fixture) as alternate, Client("http://127.0.0.1:1", token="token",

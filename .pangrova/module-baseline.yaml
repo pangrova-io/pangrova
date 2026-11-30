@@ -617,6 +617,8 @@ artifacts:
       pangrova-common: compile
       pangrova-connector-api: compile
       pangrova-execution-api: test
+      pangrova-filesystem-api: test
+      pangrova-filesystem-s3: test
       pangrova-metadata-api: test
       pangrova-metadata-catalog: test
       pangrova-persistence-catalog-postgresql: test
@@ -642,6 +644,7 @@ artifacts:
         - pangrova-common
         - pangrova-connector-api
         - pangrova-execution-api
+        - pangrova-filesystem-api
         - pangrova-metadata-api
         - pangrova-metadata-catalog
         - pangrova-persistence-catalog-postgresql
@@ -2466,6 +2469,7 @@ artifacts:
       pangrova-common: compile
       pangrova-connector-api: compile
       pangrova-execution-api: compile
+      pangrova-filesystem-api: compile
       pangrova-metadata-api: compile
       pangrova-metadata-codec: compile
       pangrova-persistence-catalog-api: compile
@@ -2484,6 +2488,7 @@ artifacts:
         - pangrova-common
         - pangrova-connector-api
         - pangrova-execution-api
+        - pangrova-filesystem-api
         - pangrova-metadata-api
         - pangrova-metadata-codec
         - pangrova-persistence-catalog-api
@@ -5481,6 +5486,7 @@ artifacts:
         - pangrova-file
         - pangrova-filesystem-api
         - pangrova-filesystem-local
+        - pangrova-filesystem-oss
         - pangrova-filesystem-s3
         - pangrova-function-api
         - pangrova-observability-api

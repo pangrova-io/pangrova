@@ -16,7 +16,6 @@ import java.util.List;
 import java.util.OptionalLong;
 
 import org.apache.paimon.catalog.Catalog;
-import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.utils.BranchManager;
@@ -126,7 +125,7 @@ final class PaimonBranchReadBinder {
     private static FileStoreTable load(Catalog catalog, PaimonBranchTableHandle handle) {
         var base = handle.baseTable();
         try {
-            var table = PaimonTableIdentity.loadFresh(catalog, Identifier.create(base.schemaName(), base.tableName()));
+            var table = PaimonTableIdentity.loadPhysical(catalog, base.schemaName(), base.tableName());
             if (!(table instanceof FileStoreTable fileStore)
                     || !fileStore.location().toString().equals(base.tableLocation())) {
                 throw new IllegalStateException("Selected Paimon physical table location changed");

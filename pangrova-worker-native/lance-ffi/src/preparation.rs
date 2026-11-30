@@ -90,6 +90,8 @@ fn validate(request: &wire::PrepareDistributedWriteRequest) -> Result<Inputs, St
     let reservation = request.reservation.clone().ok_or("Missing metadata reservation")?;
     if reservation.table_id.is_empty() || reservation.table_generation == 0
         || reservation.tenant_id != security.tenant_id
+        || (!reservation.exact_revision_scope_sha256.is_empty()
+            && (!binding.dataset_uri.starts_with("s3://") || reservation.exact_revision_scope_sha256.len() != 32))
         || reservation.manifest_relative_path != format!("_pangrova/prepared/{}.manifest", request.commit_fingerprint)
         || reservation.base_snapshot != binding.base_snapshot
         || (binding.expected_read_version == 0) != reservation.base_snapshot.is_none() {
@@ -221,7 +223,8 @@ async fn candidate_reference(store: &ObjectStore, base: &Path, inputs: &Inputs, 
         manifest_relative_path: inputs.reservation.manifest_relative_path.clone(), manifest_sha256: Some(checksum(sha256(&bytes))),
         physical_schema_sha256: inputs.binding.schema_fence_sha256.clone(), size_bytes: metadata.size as u64,
         naming_scheme: "V2".into(), membership_id: fingerprint.into(), tenant_id: inputs.tenant.clone(),
-        accepted_origin_catalog_revision: inputs.binding.catalog.as_ref().ok_or("Missing candidate catalog")?.catalog_revision }))
+        accepted_origin_catalog_revision: inputs.binding.catalog.as_ref().ok_or("Missing candidate catalog")?.catalog_revision,
+        exact_revision_scope_sha256: inputs.reservation.exact_revision_scope_sha256.clone() }))
 }
 
 pub(crate) async fn prepare(storage: &StorageContext, request: wire::PrepareDistributedWriteRequest)
@@ -229,6 +232,8 @@ pub(crate) async fn prepare(storage: &StorageContext, request: wire::PrepareDist
     let inputs = validate(&request)?;
     storage.require_binding(inputs.binding.catalog.as_ref().ok_or("Missing catalog binding")?, &inputs.tenant)?;
     storage.require_uri(&inputs.binding.dataset_uri, Some(&inputs.tenant))?;
+    storage.require_source_revision_scope(&inputs.binding.dataset_uri,
+        &inputs.reservation.exact_revision_scope_sha256)?;
     let params = storage.params(AtomicCommitStore::for_uri(&inputs.binding.dataset_uri)?.store_params());
     let (store, base) = ObjectStore::from_uri_and_params(Arc::new(ObjectStoreRegistry::default()),
         &inputs.binding.dataset_uri, &params).await.map_err(|e| e.to_string())?;

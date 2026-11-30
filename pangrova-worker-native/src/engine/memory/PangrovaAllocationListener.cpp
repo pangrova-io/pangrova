@@ -2,6 +2,7 @@
 // See PangrovaAllocationListener.h for design rationale and thread safety contract.
 #include "engine/memory/PangrovaAllocationListener.h"
 
+#include <limits>
 #include <stdexcept>
 
 #include "jni/JniExceptionScope.h"
@@ -81,6 +82,9 @@ int64_t PangrovaAllocationListener::allocationChanged(int64_t diff) {
   if (diff == 0) {
     return 0;
   }
+  if (diff == std::numeric_limits<int64_t>::min()) {
+    throw std::invalid_argument("Allocation change exceeds its signed accounting domain");
+  }
 
   JNIEnv* env = getEnv();
 
@@ -109,7 +113,8 @@ int64_t PangrovaAllocationListener::allocationChanged(int64_t diff) {
       }
       while (true) {
         int64_t current = non_jvm_allocated_bytes_.load(std::memory_order_relaxed);
-        if (current + diff > non_jvm_cap_bytes_) {
+        if (current < 0 || current > non_jvm_cap_bytes_ ||
+            diff > non_jvm_cap_bytes_ - current) {
           PANGROVA_LOG(WARNING) << "event=non_jvm_allocation_cap_exceeded"
                     << " current_bytes=" << current
                     << " requested_bytes=" << diff

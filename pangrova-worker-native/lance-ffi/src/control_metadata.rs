@@ -63,14 +63,14 @@ fn require_size(meta: &ObjectMeta, expected: Option<usize>, maximum: usize) -> o
     Ok(size)
 }
 
-struct ObservedRevision<'a> {
+pub(crate) struct ObservedRevision<'a> {
     metadata: &'a ObjectMeta,
     version: Option<&'a str>,
     etag: Option<&'a str>,
 }
 
 impl<'a> ObservedRevision<'a> {
-    fn new(metadata: &'a ObjectMeta) -> object_store::Result<Self> {
+    pub(crate) fn new(metadata: &'a ObjectMeta) -> object_store::Result<Self> {
         let version = exact_version(metadata.version.as_deref());
         let etag = metadata.e_tag.as_deref().filter(|value| etag_valid(value));
         if version.is_some_and(|value| !version_valid(value)) || (version.is_none() && etag.is_none()) {
@@ -79,26 +79,74 @@ impl<'a> ObservedRevision<'a> {
         Ok(Self { metadata, version, etag })
     }
 
-    fn constrain(&self, mut options: GetOptions, range: Range<ObjectOffset>) -> GetOptions {
+    pub(crate) fn version(&self) -> Option<&str> {
+        self.version
+    }
+
+    pub(crate) fn constrain_options(&self, mut options: GetOptions) -> GetOptions {
         // Keep the SDK caller's existing conditions. Add the observed ETag only when it cannot
         // supersede the caller's If-Unmodified-Since condition. The response is compared again below.
-        options.version = self.version.map(str::to_owned);
+        options.version = self.version().map(str::to_owned);
         if options.if_match.is_none() && options.if_unmodified_since.is_none() {
             options.if_match = self.etag.map(str::to_owned);
         }
+        options
+    }
+
+    fn constrain(&self, options: GetOptions, range: Range<ObjectOffset>) -> GetOptions {
+        let mut options = self.constrain_options(options);
         options.range = Some(range.into());
         options
     }
 
-    fn require_response(&self, response: &GetResult, range: &Range<ObjectOffset>) -> object_store::Result<()> {
-        if response.meta.location != self.metadata.location || response.meta.size != self.metadata.size
-            || exact_version(response.meta.version.as_deref()) != self.version
-            || self.etag.is_some_and(|value| response.meta.e_tag.as_deref() != Some(value))
-            || &response.range != range {
-            return Err(violation("Control-object GET differs from its observed identity or exact byte range"));
+    pub(crate) fn require_metadata(&self, actual: &ObjectMeta) -> object_store::Result<()> {
+        if actual.location != self.metadata.location || actual.size != self.metadata.size
+            || exact_version(actual.version.as_deref()) != self.version
+            || self.etag.is_some_and(|value| actual.e_tag.as_deref() != Some(value))
+        {
+            return Err(violation("Object metadata differs from its observed exact identity"));
         }
         Ok(())
     }
+
+    fn require_response(&self, response: &GetResult, range: &Range<ObjectOffset>) -> object_store::Result<()> {
+        self.require_metadata(&response.meta)?;
+        if &response.range != range {
+            return Err(violation("Control-object GET differs from its exact byte range"));
+        }
+        Ok(())
+    }
+}
+
+/// Exact observed-generation range, bounded independently of the full object
+/// size. This shared operation is suitable for large immutable physical
+/// objects as well as bounded control metadata; it never infers a new owner or
+/// storage revision from a URI. Empty ranges have no GET representation.
+pub(crate) async fn read_exact_range_observed(
+    store: &dyn ObjectStore,
+    observed: &ObjectMeta,
+    requested: Range<ObjectOffset>,
+    maximum_range: usize,
+    options: GetOptions,
+) -> object_store::Result<GetResult> {
+    if requested.start >= requested.end || requested.end > observed.size || options.head
+        || options.version.as_deref().is_some_and(|version| {
+            exact_version(Some(version)).is_none() || !version_valid(version)
+                || exact_version(Some(version)) != exact_version(observed.version.as_deref())
+        })
+    {
+        return Err(violation("Requested range differs from its exact observed object"));
+    }
+    let length: usize = (requested.end - requested.start).try_into()
+        .map_err(|_| violation("Object range cannot be represented in memory"))?;
+    if length > maximum_range {
+        return Err(violation("Object range exceeds its independent byte bound"));
+    }
+    let revision = ObservedRevision::new(observed)?;
+    let response = store.get_opts(&observed.location,
+        revision.constrain(options, requested.clone())).await?;
+    revision.require_response(&response, &requested)?;
+    Ok(wrap_get_stream(response, |source| bound_stream(source, length)))
 }
 
 /// Reads exactly an already observed generation and byte count, never collecting an unbounded response.
@@ -109,15 +157,12 @@ pub(crate) async fn read_observed(
     maximum: usize,
 ) -> object_store::Result<Vec<u8>> {
     let bounded_size = require_size(observed, expected, maximum)?;
-    let revision = ObservedRevision::new(observed)?;
-    let requested = 0..observed.size;
-    let response = store.get_opts(&observed.location,
-        revision.constrain(GetOptions::default(), requested.clone())).await?;
-    revision.require_response(&response, &requested)?;
+    let response = read_exact_range_observed(store, observed, 0..observed.size,
+        maximum, GetOptions::default()).await?;
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(bounded_size)
         .map_err(|_| violation("Control-object allocation exceeds available memory"))?;
-    let mut chunks = bound_stream(response.into_stream(), bounded_size);
+    let mut chunks = response.into_stream();
     while let Some(chunk) = chunks.next().await {
         bytes.extend_from_slice(&chunk?);
     }
@@ -136,7 +181,7 @@ pub(crate) async fn read(
 }
 
 /// Validate the SDK's requested range before exposing any aggregate metadata payload to its reader.
-fn expected_range(requested: Option<&GetRange>, size: ObjectOffset) -> object_store::Result<Range<ObjectOffset>> {
+pub(crate) fn expected_range(requested: Option<&GetRange>, size: ObjectOffset) -> object_store::Result<Range<ObjectOffset>> {
     match requested {
         None => Ok(0..size),
         Some(GetRange::Bounded(range)) if range.start < range.end && range.start < size => {
@@ -172,12 +217,7 @@ pub(crate) async fn sdk_get(
     let observed = observe(store, path, options.version.as_deref()).await?;
     require_size(&observed, None, maximum)?;
     let requested = expected_range(options.range.as_ref(), observed.size)?;
-    let revision = ObservedRevision::new(&observed)?;
-    let response = store.get_opts(path, revision.constrain(options, requested.clone())).await?;
-    revision.require_response(&response, &requested)?;
-    let length: usize = (requested.end - requested.start).try_into()
-        .map_err(|_| violation("Control-object range cannot be represented in memory"))?;
-    Ok(wrap_get_stream(response, |source| bound_stream(source, length)))
+    read_exact_range_observed(store, &observed, requested, maximum, options).await
 }
 
 /// A stream cannot allocate or forward bytes beyond the independently checked range, and must reach exact EOF.
@@ -265,6 +305,26 @@ mod tests {
             assert!(sdk_get(&store, &path, denied, 6).await.is_err());
             let options = GetOptions { head: true, ..Default::default() };
             assert_eq!(sdk_get(&store, &path, options, 6).await.unwrap().meta.size, 6);
+        });
+    }
+
+    #[test]
+    fn exact_data_range_has_independent_byte_budget_and_rejects_invalid_revision() {
+        runtime().block_on(async {
+            let store = InMemory::new();
+            let path = Path::from("physical-object");
+            store.put_opts(&path, Bytes::from_static(b"abcdef").into(), Default::default()).await.unwrap();
+            let receipt = observe(&store, &path, None).await.unwrap();
+            let result = read_exact_range_observed(&store, &receipt, 2..4, 2, Default::default()).await.unwrap();
+            assert_eq!(result.range, 2..4);
+            assert_eq!(result.bytes().await.unwrap().as_ref(), b"cd");
+            assert!(read_exact_range_observed(&store, &receipt, 2..4, 1, Default::default()).await.is_err());
+            assert!(read_exact_range_observed(&store, &receipt, 2..2, 2, Default::default()).await.is_err());
+            assert!(read_exact_range_observed(&store, &receipt, 5..7, 2, Default::default()).await.is_err());
+            for version in ["", "null", "wrong-version"] {
+                let options = GetOptions {version: Some(version.to_owned()), ..Default::default()};
+                assert!(read_exact_range_observed(&store, &receipt, 2..4, 2, options).await.is_err());
+            }
         });
     }
 

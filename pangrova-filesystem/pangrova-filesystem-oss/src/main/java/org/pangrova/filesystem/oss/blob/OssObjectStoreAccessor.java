@@ -37,6 +37,7 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.filesystem.api.blob.BlobInputStream;
+import org.pangrova.filesystem.api.object.ExactUploadStream;
 import org.pangrova.filesystem.api.object.FileListing;
 import org.pangrova.filesystem.api.object.FileStat;
 import org.pangrova.filesystem.api.object.MultipartUpload;
@@ -192,18 +193,46 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
     }
 
     @Override
+    public ExactObjectRevision putReservedRevision(ObjectLocation location, String path, InputStream data,
+            long size, String contentType) throws IOException {
+        requireSize(size);
+        // Preserve the provider-specific path and byte-limit checks before the shared receipt checks.
+        objectKey(location, path);
+        var target = location.exactTarget(path, size);
+        var result = putOnce(target.objectKey(), data, target.sizeBytes(), contentType);
+        var receipt = target.acknowledged(requireVersion(result.versionId()));
+        // PutObject documents an algorithm acknowledgement, but not the CMK id.
+        // Verify the exact authored generation, never latest, when a specific key is required.
+        if (!encryption.kmsKeyId().isEmpty()) {
+            committed(location, path, receipt.versionId(), result.eTag(), receipt.sizeBytes());
+        }
+        return receipt;
+    }
+
+    @Override
     public FileStat put(ObjectLocation location, String path, InputStream data, long size, String contentType)
             throws IOException {
         requireSize(size);
-        String key = objectKey(location, path);
+        var result = putOnce(objectKey(location, path), data, size, contentType);
+        return committed(location, path, result.versionId(), result.eTag(), size);
+    }
+
+    private com.aliyun.sdk.service.oss2.models.PutObjectResult putOnce(String key,
+            InputStream data, long size, String contentType) throws IOException {
+        var input = new ExactUploadStream(data, size);
         requireVersionedBucket();
         try {
             var request = PutObjectRequest.newBuilder().bucket(profile.bucket()).key(key)
-                    .serverSideEncryption(encryption.algorithm()).body(BinaryData.fromStream(data, size));
+                    .serverSideEncryption(encryption.algorithm()).body(BinaryData.fromStream(input, size));
             if (contentType != null && !contentType.isBlank()) request.contentType(contentType);
             if (!encryption.kmsKeyId().isEmpty()) request.serverSideEncryptionKeyId(encryption.kmsKeyId());
             var result = client.putObject(request.build(), ONCE);
-            return committed(location, path, result.versionId(), result.eTag(), size);
+            input.requireConsumed();
+            if (result.statusCode() != SUCCESS
+                    || !encryption.algorithm().equals(result.headers().get("x-oss-server-side-encryption"))) {
+                throw unavailable("OSS PUT did not acknowledge successful encrypted storage", null);
+            }
+            return result;
         } catch (PangrovaException failure) {
             throw failure;
         } catch (RuntimeException failure) {
@@ -236,10 +265,15 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
         requireSize(size);
         if (partNumber < 1 || partNumber > MAX_PART_NUMBER) throw invalidParts();
         String key = objectKey(upload.location(), upload.path());
+        var input = new ExactUploadStream(data, size);
         try {
             var result = client.uploadPart(UploadPartRequest.newBuilder().bucket(profile.bucket()).key(key)
                     .uploadId(upload.uploadId()).partNumber((long) partNumber).contentLength(size)
-                    .body(BinaryData.fromStream(data, size)).build(), ONCE);
+                    .body(BinaryData.fromStream(input, size)).build(), ONCE);
+            input.requireConsumed();
+            if (result.statusCode() != SUCCESS) {
+                throw unavailable("OSS multipart part did not acknowledge successful storage", null);
+            }
             return new UploadedPart(partNumber, result.eTag(), size);
         } catch (RuntimeException failure) {
             throw translate("OSS multipart part unacknowledged", failure);

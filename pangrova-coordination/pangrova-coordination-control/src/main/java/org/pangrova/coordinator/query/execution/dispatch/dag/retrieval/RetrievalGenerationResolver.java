@@ -2,6 +2,7 @@ package org.pangrova.coordinator.query.execution.dispatch.dag.retrieval;
 
 import org.pangrova.planner.api.enums.RetrievalKind;
 import org.pangrova.protocol.constants.BuiltInCapabilityIdentifiers;
+import org.pangrova.protocol.capability.BuiltInCapabilityCatalog;
 import org.pangrova.generation.publication.enums.GenerationSourceCoverage;
 import org.pangrova.execution.stage.binding.RetrievalGenerationIntent;
 import org.pangrova.execution.stage.binding.RetrievalMergeIntent;
@@ -147,7 +148,7 @@ public final class RetrievalGenerationResolver {
         if (artifact.isEmpty()) {
             requireBm25Artifact(intent);
             LOG.info("event=retrieval_artifact_exact_fallback artifactId={}"
-                            + " reason=unpublished_or_snapshot_mismatch",
+                            + " reason=unavailable_or_incompatible_generation",
                     intent.artifactId());
         }
         return artifact;
@@ -166,6 +167,20 @@ public final class RetrievalGenerationResolver {
                         intent.tenantId(), intent.artifactId(), intent.artifactType(), intent.generation(),
                         intent.sourceId(), intent.sourceSnapshot(),
                         GenerationSourceCoverage.COMPLETE_GENERATION), sourceSplits)
+                // A legacy v2 graph may be disconnected. Do not dispatch it
+                // and rely on a late Native error: the normal unavailable-
+                // artifact path binds the exact vector plan instead.
+                .filter(resolved -> {
+                    var format = resolved.binding().getFormat();
+                    boolean compatible =
+                            !BuiltInCapabilityIdentifiers.DISKANN_ARTIFACT_FORMAT_ID.equals(format.getFormatId())
+                            || BuiltInCapabilityCatalog.diskAnnArtifactFormat().equals(format);
+                    if (!compatible) {
+                        LOG.info("event=legacy_diskann_generation_unavailable artifactId={} writerBuildId={}",
+                                intent.artifactId(), format.getWriterBuildId());
+                    }
+                    return compatible;
+                })
                 .map(resolved -> new ResolvedRetrievalGeneration(
                         intent, resolved.binding(), sourceSplits.size(), resolved.rowCount()));
     }

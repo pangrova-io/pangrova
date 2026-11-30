@@ -1791,6 +1791,15 @@ Configuration parameters:
 | `coordinator.scheduler.max-drivers-per-task` | 16 | 1-256 | Maximum number of Drivers per Task, usually set to the number of Worker CPU cores |
 | `worker.native.thread-pool-size` | number of CPU cores | 1-256 | Velox execution thread pool size, shared by all Tasks |
 
+The Worker resolves its Native logical driver count once before starting the
+Velox task. A valid positive `velox.max_drivers` session property selects that
+count, including 1; absent, zero or invalid values use the existing
+`max(2, granted CPU slots)` default. Invalid values are logged. The task always
+uses Velox parallel execution mode, even with one driver per pipeline. Logical
+drivers are not physical CPU reservations: pipelines may have different driver
+counts and all tasks share the Worker executor. The existing Coordinator CPU
+grant/admission contract is unchanged by this setting.
+
 Parallelism calculation pseudocode:
 ```
 // Computed by the Coordinator when building the TaskDescriptor
@@ -2481,6 +2490,19 @@ The following metrics from [14 §3](./observability.md) are emitted by query exe
 | `pangrova.task.execution_time_ms` | histogram | TaskExecutor | Per-task execution time |
 | `pangrova.shuffle.bytes_transferred` | counter | ShuffleManager | Shuffle data volume |
 | `pangrova.dynamic_filter.rows_filtered` | counter | DynamicFilterService | Rows eliminated by dynamic filters |
+
+**Native performance interpretation.** The legacy Native task
+`rows_read` and `bytes_read` fields sum operator input across pipelines;
+they describe cumulative operator work, not physical file or object reads.
+Likewise, the legacy task peak-memory field is the largest operator peak,
+not a simultaneous task footprint, and Velox root-pool peak reservation is
+not process RSS. Report these separately from actual scan input, object
+request/returned/HTTP-body bytes, retries, operator CPU and blocked time,
+allocation and copy counters, spill, shuffle payload, wire traffic, and
+Worker process RSS. A benchmark must identify which boundary each measured
+counter covers, including any absent counters; do not infer provider I/O
+from estimated flat vector bytes or physical traffic from accepted shuffle
+payload. The existing wire interpretation is unchanged.
 
 ### 17.2 Tracing Spans
 

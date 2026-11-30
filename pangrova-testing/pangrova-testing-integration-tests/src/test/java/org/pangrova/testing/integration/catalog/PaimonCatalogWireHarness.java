@@ -29,6 +29,8 @@ final class PaimonCatalogWireHarness implements AutoCloseable {
     private final Options options;
     private final String token = UUID.randomUUID().toString();
     private volatile int status;
+    private final java.util.concurrent.atomic.AtomicBoolean loseNext = new java.util.concurrent.atomic.AtomicBoolean();
+    private volatile boolean replyLost;
 
     PaimonCatalogWireHarness(JdbcPaimonCatalogAuthority authority, ExecutionAnchor owner) throws IOException {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -54,6 +56,14 @@ final class PaimonCatalogWireHarness implements AutoCloseable {
             try {
                 var response = PaimonCatalogCommitHandler.commit("db", "docs", exchange.getRequestBody(),
                         incoming -> authority.publishPrepared(owner, incoming));
+                if (response.isSuccess() && authority.preparedForReplay(owner).isEmpty()) {
+                    throw new AssertionError("The accepted original request must remain recoverable");
+                }
+                if (response.isSuccess() && loseNext.compareAndSet(true, false)) {
+                    replyLost = true;
+                    respond(exchange, 503, "{\"message\":\"Injected lost catalog success response\"}");
+                    return;
+                }
                 respond(exchange, 200, JsonSerdeUtil.toJson(response));
             } catch (SecurityException | org.pangrova.security.api.exception.AccessDeniedException denied) {
                 respond(exchange, 403, "{\"message\":\"Denied Paimon commit\"}");
@@ -85,13 +95,20 @@ final class PaimonCatalogWireHarness implements AutoCloseable {
     private boolean commit(PaimonCatalogProposal p, boolean different) throws Exception {
         status = 0;
         var request = JsonSerdeUtil.fromJson(new String(p.requestWire(), StandardCharsets.UTF_8), CommitTableRequest.class);
-        var client = new RESTCatalog(CatalogContext.create(options), false);
-        try (var sdk = new CatalogSnapshotCommit(client, Identifier.create("db", "docs"), request.getTableId())) {
+        try (var sdk = transport(UUID.fromString(request.getTableId()))) {
             return sdk.commit(request.getSnapshot(), "main", different
                     ? List.of(new PartitionStatistics(Map.of("p", "x"), 1, 4, 1, 10, 1))
                     : request.getStatistics());
         }
     }
+
+    CatalogSnapshotCommit transport(UUID tableUuid) {
+        return new CatalogSnapshotCommit(new RESTCatalog(CatalogContext.create(options), false),
+                Identifier.create("db", "docs"), tableUuid.toString());
+    }
+
+    void loseNextAcceptedReply() { loseNext.set(true); }
+    boolean replyLost() { return replyLost; }
 
     int lastStatus() { return status; }
 

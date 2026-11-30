@@ -111,6 +111,21 @@ public interface ObjectStoreAccessor {
         throw new UnsupportedOperationException("Exact immutable conditional create is unavailable");
     }
 
+    /**
+     * Submits one PUT to a newly allocated, never-reused reservation key. The caller must enforce
+     * single submission durably before invoking. Return only the version acknowledged by this
+     * write; never infer authorship from latest HEAD, an ETag, or a byte-identical object. This is
+     * not a conditional create. Failure is ambiguous; do not repeat the PUT to this key.
+     * The input is borrowed and exactly the declared byte window is consumed; no bytes
+     * beyond that window may be read and a short input must not yield a receipt.
+     * Validate the complete canonical target, scope and length before provider I/O;
+     * only the original acknowledged version is supplied after the write.
+     */
+    default ExactObjectRevision putReservedRevision(ObjectLocation location, String path, InputStream data,
+            long size, String contentType) throws IOException {
+        throw new UnsupportedOperationException("Reservation-addressed writes are unavailable");
+    }
+
     /** Writes a complete object and returns its observed metadata. */
     FileStat put(ObjectLocation location, String path, InputStream data, long size,
             String contentType) throws IOException;

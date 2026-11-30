@@ -22,7 +22,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class JournalManagedSourceReadRootsTest {
     @Test
     void rootsCommitWithExactIssuanceAndSurviveJournalRetentionUntilActualDrainEvidence() throws Exception {
-        var source = MigratedPostgres.create();
+        exerciseLegacy(MigratedPostgres.create());
+    }
+
+    static void exerciseLegacy(DataSource source) throws Exception {
         String inc = UUID.randomUUID().toString();
         String fingerprint = "a".repeat(64);
         String attempt = "b".repeat(64);
@@ -154,6 +157,52 @@ class JournalManagedSourceReadRootsTest {
             assertThat(result.next()).isTrue();
             assertThat(result.getLong(1)).isEqualTo(1);
         }
+    }
+
+    @Test
+    void newSourceRouteCannotBeStrippedFromAnIssuedRead() throws Exception {
+        exerciseScoped(MigratedPostgres.create());
+    }
+
+    static void exerciseScoped(DataSource source) throws Exception {
+        String inc = UUID.randomUUID().toString();
+        String fingerprint = "a".repeat(64);
+        String attempt = "b".repeat(64);
+        String scope = "d".repeat(64);
+        try (var connection = source.getConnection(); var statement = connection.createStatement()) {
+            statement.execute("INSERT INTO catalog_definitions(name,type,provider,state,properties,incarnation_id,revision) "
+                    + "VALUES ('reads','CONNECTOR','lance','ACTIVE','{}','" + inc + "',1)");
+            statement.execute("INSERT INTO managed_source_publications(fingerprint,execution_id,catalog_name,"
+                    + "catalog_incarnation,catalog_revision,tenant_id,schema_name,table_name,table_id,dataset_uri,"
+                    + "generation,base_revision,base_version,state,manifest_relative_path,published_version,schema_sha256,"
+                    + "manifest_sha256,manifest_size,naming_scheme,row_count,payload,intent_owner_id,"
+                    + "intent_owner_incarnation,intent_owner_token,exact_revision_scope_sha256,exact_objects_sha256)"
+                    + " VALUES ('" + fingerprint + "','publication','reads','"
+                    + inc + "',1,'tenant','db','records','table-id','s3://bucket/reads/table.lance',1,1,0,'ACCEPTED',"
+                    + "'_pangrova/prepared/" + fingerprint + ".manifest',1,decode(repeat('ab',32),'hex'),"
+                    + "decode(repeat('cd',32),'hex'),1024,'V2',2,decode('01','hex'),'owner','process',1,'"
+                    + scope + "',decode(repeat('ef',32),'hex'))");
+            statement.execute("INSERT INTO execution_anchor(execution_id,owner_id,owner_incarnation,fencing_token,"
+                    + "acquired_at,expires_at) VALUES ('query','coordinator','process',1,clock_timestamp(),"
+                    + "clock_timestamp()+interval '10 minutes')");
+        }
+        var legacy = new ManagedSourceReadSet.Membership("reads", inc, 1, "tenant", "table-id", 1,
+                "s3://bucket/reads/table.lance", 1, fingerprint, 1, "_pangrova/prepared/" + fingerprint + ".manifest",
+                "cd".repeat(32), "ab".repeat(32), 1024, "V2");
+        var actual = new ManagedSourceReadSet.Membership(legacy.catalog(), legacy.incarnation(), legacy.revision(),
+                legacy.tenant(), legacy.tableId(), legacy.generation(), legacy.datasetUri(), legacy.version(),
+                legacy.fingerprint(), legacy.originRevision(), legacy.manifestPath(), legacy.manifestSha256(),
+                legacy.schemaSha256(), legacy.manifestSize(), legacy.namingScheme(), scope);
+        try (var connection = source.getConnection()) {
+            var stripped = event("stripped", new TaskIssuance("worker", 8080, "process", 1, new byte[]{1}, null,
+                    new ManagedSourceReadSet(attempt, List.of(legacy))));
+            assertThatThrownBy(() -> JournalTaskIssuanceSql.commit(connection, List.of(stripped)))
+                    .isInstanceOf(IllegalStateException.class);
+            var admitted = event("admitted", new TaskIssuance("worker", 8080, "process", 1, new byte[]{2}, null,
+                    new ManagedSourceReadSet(attempt, List.of(actual))));
+            JournalTaskIssuanceSql.commit(connection, List.of(admitted));
+        }
+        assertThat(active(source)).isOne();
     }
 
     private static TaskStateEvent event(String taskId, TaskIssuance issuance) {

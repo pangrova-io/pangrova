@@ -24,6 +24,11 @@ public interface IndexDescriptors {
         throw new UnsupportedOperationException("Durable Native submission admission is unavailable");
     }
 
+    /** Registers the Native attempt and its exact submitting subject before any job or pin exists. */
+    default void registerNativeIndex(IndexDescriptor descriptor, String attemptId, String principal) {
+        throw new UnsupportedOperationException("Durable Native registration authority is unavailable");
+    }
+
     /** Atomically registers a scalar descriptor with its real deferred build subject. */
     default void registerIndexWithBuildAuthority(IndexDescriptor descriptor, String principal) {
         throw new UnsupportedOperationException("Durable scalar index authority is unavailable");

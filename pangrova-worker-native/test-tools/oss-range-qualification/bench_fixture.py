@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verified TLS loopback component measurement, not live OSS or worker throughput."""
+"""TLS loopback component measurement, not cloud or Worker throughput."""
 
 import hashlib
 import http.server
@@ -13,6 +13,7 @@ import tempfile
 import urllib.parse
 
 from loopback_tls import server
+from signature_oracle import verify
 
 mib = 1024**2
 total = 64 * mib
@@ -25,10 +26,21 @@ class Server(http.server.BaseHTTPRequestHandler):
         url = urllib.parse.urlsplit(self.path)
         q = urllib.parse.parse_qs(url.query)
         if (
-            urllib.parse.unquote(url.path) != "/fixture-bucket/warehouse owned/bench"
+            urllib.parse.unquote(url.path) != "/fixture-bucket/warehouse/bench.parquet"
             or q.get("versionId") != ["bench-v1"]
             or q.get("x-oss-signature-version") != ["OSS4-HMAC-SHA256"]
         ):
+            self.send_error(400)
+            return
+        try:
+            verify(
+                self.headers,
+                self.path,
+                "fixture-bucket",
+                "warehouse/bench.parquet",
+                "bench-v1",
+            )
+        except Exception:
             self.send_error(400)
             return
         r = re.fullmatch(r"bytes=(\d+)-(\d+)", self.headers.get("Range", ""))

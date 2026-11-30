@@ -152,7 +152,64 @@ TEST_F(ArtifactVectorSearchTest, EmptyEligibilityIsSuccessfulAndUnderfilledExplo
   auto underfilled = search->search(query_, {1, 1, 4}, bounded, [] {});
   EXPECT_TRUE(underfilled.empty());
   EXPECT_EQ(bounded.rescored, 0);
-  EXPECT_EQ(bounded.recall_shortfall, 1u);
+  EXPECT_EQ(bounded.candidate_shortfall, 1u);
+}
+
+TEST_F(ArtifactVectorSearchTest, FullCandidateCardinalityIsNotProofOfRecallAtK) {
+  auto search = source();
+  for (auto position : positions_) search->addEligible(position);
+  VectorSearchUsage usage;
+  auto limited = search->search(query_, {1, 1, 1}, usage, [] {});
+  ASSERT_EQ(limited.size(), 1);
+  EXPECT_EQ(usage.candidate_shortfall, 0);
+  EXPECT_NE(std::vector<uint64_t>(limited.begin(), limited.end()), exact({3, 9, 23, 17}, 1));
+  VectorSearchUsage full;
+  auto complete = search->search(query_, {1, 4, 4}, full, [] {});
+  EXPECT_EQ(std::vector<uint64_t>(complete.begin(), complete.end()), exact({3, 9, 23, 17}, 1));
+}
+
+TEST_F(ArtifactVectorSearchTest, UnfilteredTraversalHonorsItsOwnerAndCancellation) {
+  auto search = source();
+  const auto retained = pool_->usedBytes();
+  size_t checkpoints = 0;
+  EXPECT_THROW(search->searchUnfiltered(query_, 4, 2, 4, [&] {
+    if (++checkpoints == 4) throw std::runtime_error("cancel actual graph walk");
+  }), std::runtime_error);
+  EXPECT_EQ(pool_->usedBytes(), retained);
+  auto full = search->searchUnfiltered(query_, 4, 2, 4, [] {});
+  EXPECT_EQ(std::vector<uint64_t>(full.begin(), full.end()), exact({3, 9, 23, 17}, 2));
+}
+
+TEST_F(ArtifactVectorSearchTest, UnfilteredLocatorDomainRetainsOnlyOrdinalToPhysicalMapping) {
+  auto tracked = source();
+  const auto trackedBytes = pool_->usedBytes();
+  tracked.reset();
+  auto search = std::make_unique<ArtifactVectorSearch>(objects_, 4, bytes_, *resource_, [] {}, nullptr,
+      ArtifactVectorSearch::LocatorMode::UNFILTERED);
+  ASSERT_EQ(search->rowCount(), 4);
+  EXPECT_LE(pool_->usedBytes(), trackedBytes);
+  EXPECT_THROW(search->addEligible(3), std::logic_error);
+  VectorSearchUsage usage;
+  EXPECT_THROW(search->search(query_, {1, 4, 4}, usage, [] {}), std::logic_error);
+  auto result = search->searchUnfiltered(query_, 4, 2, 4, [] {});
+  EXPECT_EQ(std::vector<uint64_t>(result.begin(), result.end()), exact({3, 9, 23, 17}, 2));
+}
+
+TEST_F(ArtifactVectorSearchTest, ValidChecksumCannotHideNonFiniteRawVectorFromExactRescore) {
+  auto corrupt = objects_;
+  auto raw = directory_ / "nonfinite.vecs";
+  std::filesystem::copy_file(graph_.string() + ".vecs", raw);
+  {
+    std::fstream output(raw, std::ios::in | std::ios::out | std::ios::binary);
+    const std::array<char, 4> nan{0, 0, static_cast<char>(0xc0), static_cast<char>(0x7f)};
+    output.write(nan.data(), nan.size());
+    ASSERT_TRUE(output.good());
+  }
+  corrupt[1].set_opaque_uri(raw.string());
+  corrupt[1].mutable_checksum()->set_digest(digest(raw));
+  ArtifactVectorSearch search(corrupt, 4, bytes_, *resource_, [] {}, nullptr,
+      ArtifactVectorSearch::LocatorMode::UNFILTERED);
+  EXPECT_THROW(search.searchUnfiltered(query_, 4, 2, 4, [] {}), std::runtime_error);
 }
 
 TEST_F(ArtifactVectorSearchTest, FewerEligibleRowsThanKAreACompletePopulationAndQuotaCannotExpand) {
@@ -207,6 +264,9 @@ TEST_F(ArtifactVectorSearchTest, CorruptRealRawBytesAndInvalidLocatorBundleFailB
   corrupt[2].set_opaque_uri(locators.string());
   corrupt[2].mutable_checksum()->set_digest(digest(locators));
   EXPECT_THROW(ArtifactVectorSearch(corrupt, 4, bytes_, *resource_, [] {}), std::runtime_error);
+  EXPECT_EQ(pool_->usedBytes(), 0);
+  EXPECT_THROW(ArtifactVectorSearch(corrupt, 4, bytes_, *resource_, [] {}, nullptr,
+      ArtifactVectorSearch::LocatorMode::UNFILTERED), std::runtime_error);
   EXPECT_EQ(pool_->usedBytes(), 0);
 }
 

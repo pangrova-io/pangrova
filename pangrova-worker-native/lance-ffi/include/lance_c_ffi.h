@@ -34,6 +34,7 @@ typedef struct LanceCReader LanceCReader;
 /** Opaque handle to a Lance dataset writer. */
 typedef struct LanceCWriter LanceCWriter;
 typedef struct LanceCStorage LanceCStorage;
+typedef struct LanceCVersionReader LanceCVersionReader;
 typedef struct LanceCPhysicalWriter LanceCPhysicalWriter;
 
 /** ABI implemented by the pinned Rust crate and required by Native. */
@@ -185,6 +186,17 @@ int32_t lance_ffi_artifact_read_version_range(const LanceCStorage* storage,
     const char* uri, const char* version, uint64_t object_size, uint64_t offset,
     uint64_t length, LanceCBuffer* out_buffer);
 
+// Private exact original-source read lease. Catalog and scope are verified
+// against the original Worker-local authority before any provider call.
+// Read joins synchronously; the caller retains destination ownership and must
+// discard its contents if a range fails. Each call is limited to 8 MiB.
+LanceCVersionReader* lance_ffi_source_version_reader_open(const LanceCStorage* storage,
+    const char* uri, const char* version, uint64_t object_size, const uint8_t* scope_sha256,
+    const uint8_t* canonical_catalog, size_t catalog_len, const char* tenant);
+int32_t lance_ffi_version_reader_read(const LanceCVersionReader* reader,
+    uint64_t offset, uint8_t* destination, size_t count);
+void lance_ffi_version_reader_close(LanceCVersionReader* reader);
+
 int32_t lance_ffi_storage_read_range(const LanceCStorage* storage, const char* uri,
     uint64_t offset, uint64_t length, LanceCBuffer* out_buffer);
 
@@ -229,7 +241,12 @@ int32_t lance_ffi_reader_set_projection(
  * @param out_schema  Pointer to caller-allocated ArrowSchema (populated on success).
  * @param max_rows    Maximum rows per batch. Pass 0 for default (8192). Values
  *                    above PANGROVA_LANCE_C_FFI_MAX_BATCH_ROWS are rejected.
- * @return  1 if a batch was produced,
+ * A source or Arrow export failure is terminal for this handle, because the
+ * underlying stream may already have consumed rows. Close it rather than
+ * retrying next() on a partially advanced cursor. An invalid max_rows request
+ * alone does not consume rows or start the scan.
+ *
+ * @return  1 if a non-empty batch was produced (deleted-only batches skipped),
  *          0 if end of dataset (no more data),
  *         -1 on error (check lance_ffi_last_error).
  */

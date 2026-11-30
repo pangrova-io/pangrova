@@ -398,4 +398,6 @@ message AcceptedSourceSnapshotRef {
   string tenant_id = 12;
   // Immutable accepting revision; reauthorization never rewrites this audit identity.
   uint64 accepted_origin_catalog_revision = 13;
+  // Original non-secret exact filesystem namespace. Historical publications omit this scope.
+  bytes exact_revision_scope_sha256 = 14;
 }

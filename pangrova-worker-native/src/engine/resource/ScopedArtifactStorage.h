@@ -4,7 +4,11 @@
 #include <memory>
 #include <string>
 
+#include "engine/resource/ScopedObjectVersionReader.h"
+
 namespace facebook::velox::memory { class MemoryPool; }
+
+namespace pangrova::split { struct ExactSourceIdentity; }
 
 namespace pangrova::resource {
 
@@ -21,6 +25,9 @@ class ScopedArtifactStorage final {
       uint64_t size, const std::string& sha256, facebook::velox::memory::MemoryPool* pool);
   void readVersionRange(const std::string& uri, const std::string& version,
       uint64_t object_size, uint64_t offset, uint64_t count, char* destination);
+
+  std::unique_ptr<ScopedObjectVersionReader> openSourceReader(
+      const split::ExactSourceIdentity& source, const std::string& tenant) const;
 
  private:
   struct Impl;

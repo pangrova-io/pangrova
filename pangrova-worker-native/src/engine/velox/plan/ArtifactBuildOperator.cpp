@@ -31,6 +31,7 @@
 
 #include "indexing/text/bm25/Bm25CorpusStats.h"
 #include "vector/diskann/DiskAnnBuilder.h"
+#include "engine/velox/plan/OperatorMemoryResource.h"
 #include "vector/hnsw/HnswIndex.h"
 #include "vector/ivfpq/IvfPqIndex.h"
 #include "velox/common/base/Exceptions.h"
@@ -176,6 +177,23 @@ void ArtifactBuildOperator::addInput(facebook::velox::RowVectorPtr input) {
   const auto available_input = orderedCohort() ? config_.task.max_input_bytes :
       config_.task.max_input_bytes - std::min(config_.task.max_input_bytes, input_bytes_);
   VELOX_USER_CHECK_LE(batch_bytes, available_input, "ArtifactBuild input byte grant exceeded");
+  if (config_.kind == ArtifactBuildKind::DISKANN) {
+    const auto nextRows = row_positions_.size() + static_cast<uint64_t>(input->size());
+    // Includes the projected source/locator capacity and hash metadata.
+    // Actual retained capacities are checked again before graph construction.
+    const auto valuesBytes = nextRows *
+        static_cast<uint64_t>(config_.diskann.dimension) * sizeof(float);
+    const auto locatorBytes = nextRows * 128;
+    // Batch reservation may retain up to 2x logical values. Reallocation
+    // briefly owns old and new buffers, so separately admit that peak.
+    if (3 * valuesBytes + locatorBytes > config_.task.max_input_bytes ||
+        vector::diskann::VamanaIndex::estimatePeakBuildBytes(
+            static_cast<int64_t>(nextRows), config_.diskann.dimension,
+            config_.diskann, 2 * valuesBytes + locatorBytes) > config_.task.max_input_bytes) {
+      throw std::runtime_error(
+          "RESOURCE_EXHAUSTED: DiskANN estimated peak exceeds memory grant");
+    }
+  }
   if (config_.kind == ArtifactBuildKind::HNSW) {
     const uint64_t next_rows =
         row_positions_.size() + static_cast<uint64_t>(input->size());
@@ -197,7 +215,7 @@ void ArtifactBuildOperator::addInput(facebook::velox::RowVectorPtr input) {
         "Tabular export row limit exceeded");
     openExportWriter();
     if (orderedCohort()) {
-      VELOX_USER_CHECK(!exportCancelled(), "Tabular export cohort cancelled");
+      VELOX_USER_CHECK(!taskStopped(), "Tabular export cohort cancelled");
       velox::validateArrowExportTypes(input);
       export_cohort_writer_->append(velox::exportArrowRecordBatch(input, operatorCtx_->pool()));
     } else {
@@ -277,6 +295,16 @@ void ArtifactBuildOperator::appendVectors(
       array_base, "ArtifactBuild vector input must decode to ARRAY(REAL)");
   facebook::velox::DecodedVector elements(*array_base->elements());
 
+  if (config_.kind == ArtifactBuildKind::DISKANN) {
+    // Existing admission covers geometric growth and transient overlap.
+    // Reserving exactly one row at a time copied the entire retained source
+    // for every single row, making materialization quadratic on large files.
+    const auto required = vectors_.size() + static_cast<size_t>(input->size()) *
+        static_cast<size_t>(config_.diskann.dimension);
+    if (required > vectors_.capacity()) {
+      vectors_.reserve(std::max(required, vectors_.capacity() * 2));
+    }
+  }
   for (facebook::velox::vector_size_t row = 0; row < input->size(); ++row) {
     VELOX_USER_CHECK(!row_positions.isNullAt(row),
                      "ArtifactBuild row position must be non-null");
@@ -321,7 +349,9 @@ void ArtifactBuildOperator::appendVectors(
                           "ArtifactBuild vectors must have one dimension");
     }
     row_positions_.push_back(row_position);
-    vectors_.reserve(vectors_.size() + static_cast<size_t>(size));
+    if (config_.kind != ArtifactBuildKind::DISKANN) {
+      vectors_.reserve(vectors_.size() + static_cast<size_t>(size));
+    }
     for (facebook::velox::vector_size_t index = 0; index < size; ++index) {
       const auto element = offset + index;
       VELOX_USER_CHECK(!elements.isNullAt(element),
@@ -339,7 +369,7 @@ bool ArtifactBuildOperator::orderedCohort() const {
       config_.output.tabular_output_cohort() == protocol::v2::TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1;
 }
 
-bool ArtifactBuildOperator::exportCancelled() const {
+bool ArtifactBuildOperator::taskStopped() const {
   const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
       std::chrono::system_clock::now().time_since_epoch()).count();
   return (config_.task.read_budget && config_.task.read_budget->stopped()) ||
@@ -390,7 +420,7 @@ void ArtifactBuildOperator::openExportWriter() {
         export_scratch_path_, frozen,
         export_cohort_pool_.get(),
         std::min(artifact::kTabularChunkMaximumBytes, config_.task.max_input_bytes / 2),
-        max_bytes, artifact::kTabularCohortMaximumObjects, [this] { return exportCancelled(); },
+        max_bytes, artifact::kTabularCohortMaximumObjects, [this] { return taskStopped(); },
         std::move(required));
     return;
   }
@@ -487,7 +517,7 @@ void ArtifactBuildOperator::buildAndPublish() {
       const auto& chunk = chunks[index];
       VELOX_USER_CHECK(chunk.ordinal == index && (chunk.row_count > 0 || chunks.size() == 1),
           "Tabular export requires an ordered, complete chunk cohort");
-      VELOX_USER_CHECK(!exportCancelled(), "Tabular export cancelled before cohort publication");
+      VELOX_USER_CHECK(!taskStopped(), "Tabular export cancelled before cohort publication");
       const auto object_scope = orderedCohort() ?
           staging + "/chunk-" + std::to_string(chunk.ordinal) : staging;
       const auto stored = artifact::ImmutableArtifactWriter::putFile(
@@ -524,7 +554,7 @@ void ArtifactBuildOperator::buildAndPublish() {
       VELOX_USER_CHECK_LE(report.ByteSizeLong(), artifact::kTabularCohortMaximumReportBytes,
                           "Tabular export cohort report exceeds its metadata bound");
     }
-    VELOX_USER_CHECK(!exportCancelled(), "Tabular export cancelled before terminal receipt");
+    VELOX_USER_CHECK(!taskStopped(), "Tabular export cancelled before terminal receipt");
     // Only the exact full cohort is visible to the durable page-fencing path.
     // An ambiguous/failed PUT leaves prior uploaded objects unclaimed and held.
     config_.task.report_state->publish(report);
@@ -681,10 +711,19 @@ void ArtifactBuildOperator::buildAndPublish() {
   const auto locators_path = (scratch.path() / "segment.locators").string();
 
   if (config_.kind == ArtifactBuildKind::DISKANN) {
+    OperatorMemoryResource scratchOwner(operatorCtx_->pool());
+    const uint64_t retainedInput =
+        vectors_.capacity() * sizeof(float) +
+        row_positions_.capacity() * sizeof(uint64_t) +
+        unique_row_positions_.bucket_count() * sizeof(void*) +
+        unique_row_positions_.size() * 64;
+    vector::diskann::VamanaBuildContext context{scratchOwner, [this] {
+      if (taskStopped()) throw std::runtime_error("DiskANN build cancelled or deadline expired");
+    }, config_.task.max_input_bytes, retainedInput};
     vector::diskann::DiskAnnBuilder(config_.diskann)
         .buildFromVectors(vectors_.data(),
                           static_cast<int64_t>(row_positions_.size()),
-                          dimension_, graph_path);
+                          dimension_, graph_path, context);
   } else if (config_.kind == ArtifactBuildKind::HNSW) {
     vector::hnsw::HnswIndex index(config_.hnsw);
     const uint64_t retained_input_bytes =
@@ -716,6 +755,9 @@ void ArtifactBuildOperator::buildAndPublish() {
                       config_.task.max_object_store_write_bytes,
                       "ArtifactBuild output exceeds object-store write grant");
 
+  if (config_.kind == ArtifactBuildKind::DISKANN && taskStopped()) {
+    throw std::runtime_error("DiskANN build cancelled before immutable output write");
+  }
   const auto graph = artifact::ImmutableArtifactWriter::putFile(
       graph_path, config_.output.staging_uri(), index_role);
   const auto raw_vectors = artifact::ImmutableArtifactWriter::putFile(

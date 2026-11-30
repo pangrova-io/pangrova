@@ -92,11 +92,22 @@ public record ObjectLocation(StorageProfile profile, String baseKey) {
      * This does not observe the provider or prove that the historical object still exists.
      */
     public ExactObjectRevision exactRevision(String relativePath, String admittedVersionId, long admittedSizeBytes) {
+        String objectKey = exactKey(relativePath);
+        return new ExactObjectRevision(profile.type(), revisionScopeSha256(), objectKey,
+                admittedVersionId, admittedSizeBytes);
+    }
+
+    /** Validate the complete version-independent receipt identity before a reserved object write. */
+    public ExactObjectRevision.Target exactTarget(String relativePath, long sizeBytes) {
+        String objectKey = exactKey(relativePath);
+        return new ExactObjectRevision.Target(profile.type(), revisionScopeSha256(), objectKey, sizeBytes);
+    }
+
+    private String exactKey(String relativePath) {
         if (relativePath == null || relativePath.isEmpty() || relativePath.startsWith("/")) {
             throw invalid("Exact object identity requires a nonempty relative path");
         }
-        return new ExactObjectRevision(profile.type(), revisionScopeSha256(), key(relativePath),
-                admittedVersionId, admittedSizeBytes);
+        return key(relativePath);
     }
 
     /** Resolve a previously admitted exact revision within this same non-secret routing scope. */

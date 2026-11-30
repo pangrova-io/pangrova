@@ -7,7 +7,10 @@ description = "Independent exact modern Lance 14 catalog authority and Object St
 
 [features]
 default = []
-catalog = ["dep:lance-table", "dep:lance-io", "dep:lance-core", "dep:lance-file", "dep:arrow-schema", "dep:pangrova-lance-schema-fence", "dep:sha2", "dep:async-trait"]
+physical-fixtures = ["catalog", "dep:serde_json", "dep:arrow-ipc", "dep:roaring", "dep:arrow-select"]
+lineage-fixtures = ["physical-fixtures"]
+schema-fixtures = ["lineage-fixtures"]
+catalog = ["dep:lance-table", "dep:lance-io", "dep:lance-core", "dep:lance-file", "dep:arrow-schema", "dep:arrow-array", "dep:lance-encoding", "dep:pangrova-lance-schema-fence", "dep:sha2", "dep:async-trait"]
 
 [dependencies]
 object_store = { version = "=0.14.2", features = ["aws"] }
@@ -19,10 +22,16 @@ lance-table = { version = "=14.0.2", optional = true }
 lance-io = { version = "=14.0.2", default-features = false, optional = true }
 lance-core = { version = "=14.0.2", optional = true }
 lance-file = { version = "=14.0.2", optional = true }
+lance-encoding = { version = "=14.0.2", optional = true }
+arrow-array = { version = "=58.4.0", features = ["ffi"], optional = true }
 arrow-schema = { version = "=58.4.0", features = ["ffi"], optional = true }
+arrow-ipc = { version = "=58.4.0", features = ["zstd"], optional = true }
+arrow-select = { version = "=58.4.0", optional = true }
+roaring = { version = "=0.11.4", optional = true }
 pangrova-lance-schema-fence = { path = "../../schema-fence", optional = true }
 sha2 = { version = "=0.10.9", optional = true }
 async-trait = { version = "0.1", optional = true }
+serde_json = { version = "1", optional = true }
 
 [profile.dev]
 debug = 0

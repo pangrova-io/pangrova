@@ -140,6 +140,29 @@ TEST_F(ArrowBatchAppendTest, SerializesFourMiBPageWithTwoMiBOfScratchCapacity) {
   }
 }
 
+TEST_F(ArrowBatchAppendTest, AdjacentRangesUseTheSameLogicalSliceAsOneRange) {
+  auto input = values({0, 1, std::nullopt, 3, 4, 5});
+  const auto type = std::dynamic_pointer_cast<const RowType>(input->type());
+  const std::vector<IndexRange> adjacent{{0, 0}, {1, 1}, {2, 0}, {2, 2}, {6, 0}};
+  const std::vector<IndexRange> arbitrary{{3, 1}, {1, 2}, {3, 1}};
+  auto encode = [&](const std::vector<IndexRange>& ranges) {
+    auto writer = serde_.createBatchSerializer(pool_.get(), &options_);
+    Scratch scratch;
+    IOBufOutputStream output(*pool_);
+    writer->serialize(input, folly::Range<const IndexRange*>(ranges.data(), ranges.size()), scratch, &output);
+    auto wire = output.getIOBuf();
+    BufferInputStream stream(byteRangesFromIOBuf(wire.get()));
+    RowVectorPtr actual;
+    serde_.deserialize(&stream, pool_.get(), type, &actual, &options_);
+    EXPECT_TRUE(stream.atEnd());
+    return actual;
+  };
+  checkValues(encode(adjacent), {1, std::nullopt, 3});
+  checkValues(encode(arbitrary), {3, 1, std::nullopt, 3});
+  checkValues(encode({{6, 0}, {0, 0}}), {});
+  EXPECT_THROW(encode({{0, 1}, {6, 1}}), VeloxUserError);
+}
+
 TEST_F(ArrowBatchAppendTest, WireLimitLeavesBothVeloxOutputsUntouched) {
   options_.maximum_bytes = 1024;
   const auto input = values(std::vector<std::optional<int64_t>>(8192, 7));

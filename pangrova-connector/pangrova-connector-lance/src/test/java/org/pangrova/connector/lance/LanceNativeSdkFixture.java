@@ -112,10 +112,51 @@ final class LanceNativeSdkFixture {
 
     org.pangrova.protocol.v2.CleanupSourceObjectsResult cleanupPage(
             org.pangrova.protocol.v2.CleanupSourceObjectsRequest request) throws Exception {
+        if (org.pangrova.protocol.source.SourceCleanupCodec.isTyped(request)) {
+            return sharedExactCleanup(request);
+        }
+        return nativeCleanupPage(request);
+    }
+
+    org.pangrova.protocol.v2.CleanupSourceObjectsResult nativeCleanupPage(
+            org.pangrova.protocol.v2.CleanupSourceObjectsRequest request) throws Exception {
         var input = save("cleanup.pb", request.toByteArray());
         var storage = save("storage.pb", storage(request.getDatasetUri()).toByteArray());
-        var output = path("deleted.pb"); run("cleanup", storage.toString(), input.toString(), output.toString());
+        var output = path("deleted.pb");
+        run("cleanup", storage.toString(), input.toString(), output.toString());
         return org.pangrova.protocol.v2.CleanupSourceObjectsResult.parseFrom(Files.readAllBytes(output));
+    }
+
+    private org.pangrova.protocol.v2.CleanupSourceObjectsResult sharedExactCleanup(
+            org.pangrova.protocol.v2.CleanupSourceObjectsRequest request) throws Exception {
+        var batch = org.pangrova.protocol.source.SourceCleanupCodec.decodeExact(request);
+        var admitted = storage(request.getDatasetUri());
+        var s3 = admitted.getS3();
+        var location = org.pangrova.filesystem.api.object.ObjectLocation.forRoot(
+                org.pangrova.connector.api.metadata.AcceptedSourceSnapshot.REVISION_PROFILE,
+                org.pangrova.common.enums.StorageType.S3, request.getDatasetUri(), s3.getEndpoint(), s3.getRegion(),
+                java.util.Map.of("access-key-id", s3.getAccessKey(), "secret-access-key", s3.getSecretKey()),
+                java.util.Map.of("path-style-access", Boolean.toString(s3.getPathStyleAccess())));
+        if (!location.revisionScopeSha256().equals(batch.exactRevisionScopeSha256())) {
+            throw new SecurityException("Actual MinIO fixture storage differs from PG receipt");
+        }
+        try (var provider = org.pangrova.filesystem.api.object.ObjectStoreProviders.open(
+                location.profile().type(), getClass().getClassLoader())) {
+            var accessor = provider.accessor(location.profile());
+            for (int i = 0; i < batch.objects().size(); i++) {
+                var object = batch.objects().get(i);
+                var revision = batch.exactRevisions().get(i);
+                if (!location.exactRevision(object.relativePath(), object.s3VersionId(), object.sizeBytes())
+                        .equals(revision)) {
+                    throw new SecurityException("Actual fixture member differs from PG typed receipt");
+                }
+                accessor.reclaimRevision(location, revision, object.winnerChecksumSha256());
+            }
+        }
+        return org.pangrova.protocol.v2.CleanupSourceObjectsResult.newBuilder()
+                .setCleanupId(batch.cleanupId()).setObjectsSha256(request.getObjectsSha256())
+                .setExactReceiptSha256(request.getExactReceiptSha256())
+                .setDeletedCount(batch.objects().size()).setSdkJoined(true).build();
     }
 
     void cleanup(String execution) throws Exception {

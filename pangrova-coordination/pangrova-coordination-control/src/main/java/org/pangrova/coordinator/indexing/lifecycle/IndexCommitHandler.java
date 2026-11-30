@@ -5,7 +5,6 @@ import org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver;
 import org.pangrova.coordinator.indexing.ddl.IndexSourceAuthority;
 import org.pangrova.persistence.indexing.api.metadata.CommitEventRequest;
 import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
-import org.pangrova.persistence.indexing.api.metadata.IndexGenerationFormat;
 import org.pangrova.persistence.indexing.api.metadata.IndexGenerationManifest;
 import org.pangrova.connector.api.index.CommitEvent;
 import org.pangrova.connector.api.enums.CommitEventType;
@@ -178,7 +177,7 @@ public final class IndexCommitHandler implements CommitListener, AutoCloseable {
             return null;
         }
         boolean same = active.sourceSnapshot().equals(event.snapshotId);
-        boolean legacy = !IndexGenerationFormat.permitsScalarProjection(descriptor, active.format().writerBuildId());
+        boolean legacy = IndexGenerationAdmission.incompatibility(descriptor, active).isPresent();
         if (same && !legacy) return null;
         boolean replace = active.sourceSnapshot().isBlank() || legacy;
         SnapshotFileDelta delta;

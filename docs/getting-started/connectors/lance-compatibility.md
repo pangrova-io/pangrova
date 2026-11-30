@@ -228,6 +228,227 @@ semantic identity and physical object inventory still require their own integrat
 qualification. The adapter does not authorize SDK auto-cleanup or external-object
 deletion. No modern Lance version or provider feature is activated in the product.
 
+### Physical file grammar and exact Blob range qualification
+
+The modern file adapter exercises the real Lance FileReader/FileWriter API rather
+than generating a holder object with the shape of an SDK response. V2.0 is an
+explicit concrete writer version (never the moving Stable/Next policy); the old
+`(0,3)LANC` footer is not rewritten. The legacy V1 schema digest remains a separate
+contract from modern Blob semantics.
+
+The reader consumes an exact object receipt through the usual Object Store SPI.
+Metadata opens have a total byte budget in addition to the per-request limit;
+data scans use bounded scheduler IO, projection and physical-row intervals. The
+shared exact-range operation validates the stored version/conditional ETag, full
+object identity and requested range, while bounding only the requested chunk
+rather than allocating the entire object. An empty Blob remains an empty result
+after its object receipt is verified. A provider replacement between chunks fails
+the old receipt instead of returning new content.
+
+Actual old and modern Python SDKs generate the independent physical test corpus.
+Use separate Python environments for the two releases:
+
+```sh
+fixture_root="$(mktemp -d)"
+python -m venv /tmp/pangrova-lance-legacy
+/tmp/pangrova-lance-legacy/bin/pip install pylance==0.20.0 pyarrow==20.0.0 numpy==2.3.5
+/tmp/pangrova-lance-legacy/bin/python pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog/physical_fixtures.py legacy "$fixture_root"
+python -m venv /tmp/pangrova-lance-modern
+/tmp/pangrova-lance-modern/bin/pip install -r pangrova-worker-native/lance-ffi/sdk-tests/requirements-blob-v2-oracle.txt
+/tmp/pangrova-lance-modern/bin/python pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog/physical_fixtures.py modern "$fixture_root"
+PANGROVA_LANCE_PHYSICAL_FIXTURE_ROOT="$fixture_root" CARGO_BUILD_JOBS=1 \
+  cargo test --locked --manifest-path pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog/Cargo.toml --features physical-fixtures
+/tmp/pangrova-lance-legacy/bin/python pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog/physical_fixtures.py verify-reverse "$fixture_root"
+```
+
+The modern fixture includes all six official physical descriptor kinds. Format
+interpretation uses the upstream typed Blob layout/kind, sidecar naming and
+managed-relative validation functions. Inline, Packed, Dedicated and Managed
+references select a range in an already accepted exact object inventory. Implicit
+Managed bases follow the accepted data file; explicit bases remain distinct even
+when the ID is zero. External descriptors do not grant managed authority. A
+descriptor's shape without the Blob field tag is a regular struct, not a Blob.
+
+The file reader must derive Blob v2 projection from the exact accepted manifest,
+including its semantic field ID, fragment, physical `DataFile` field-to-column
+mapping, base ID and object receipt. The official 14.0.2 writer's self-described
+raw file schema flattens the unloaded descriptor children into apparent top-level
+fields; even the upstream standalone Python FileReader cannot decode that raw
+schema correctly. Reconstructing the descriptor projection from the accepted
+manifest using the same SDK field-ID projection API as the dataset reader avoids
+that ambiguity, without changing file bytes or consulting the latest snapshot.
+The full-file Blob projection still requires a fragment without deletions or
+overlays and a known physical row count. The stable-row visibility qualification
+below does not itself authorize reading deleted Blob payloads.
+
+The compaction corpus spills all three lineage fields next to the semantic Blob
+column in the same physical file. Stable logical row IDs remain unchanged while
+physical fragment/offset addresses change. The official `RowIdIndex` resolves
+IDs using the exact manifest's inline or spilled row-ID sequences within a
+bounded row scope. A stable logical ID resolves to a physical address
+**for that exact snapshot and field**; it is never interpreted as an address
+itself. The stable-row capability also carries the exact manifest path, version
+and verified digest so reusing a human label cannot transfer row authority
+between snapshots.
+Managed object references and their byte ranges are independent of those data-file
+rewrites. Fixture receipts are derived from actual SDK snapshot metadata and local
+files, not a production producer or a completeness proof. No Blob publication,
+historical data-file GC, external read/delete authority, production modern schema
+identity or real S3/OSS route is enabled by this independent qualification.
+
+### Exact spilled stable-row lineage qualification
+
+Modern Lance stores a fragment's stable IDs, creation versions and last-update
+versions either inline or in reserved hidden UInt64 columns. The signed field
+IDs are `-3`, `-4`, and `-5`, respectively. A compaction can place all three
+columns next to nested user columns, while binary-copy compaction and an update
+can produce a separate carrier file. An update may spill the inherited ID and
+creation version but leave its commit's update stamp inline. Raw file schema
+field positions are therefore not a valid substitute for the accepted manifest's
+`DataFile.fields` and `column_indices` mapping.
+
+The independent adapter resolves the unique carrier using the SDK's
+`Fragment::row_lineage_file`, uses the same exact object inventory and range
+scheduler as Blob files, and groups hidden fields that share a carrier into one
+projection. One metadata budget is shared across every carrier open; decoded
+lineage is bounded by the accepted physical row count and a total row budget.
+The SDK sequence codec and `RowIdIndex` preserve stable IDs across updates and
+compaction, and the exact snapshot supplies both version stamps. Historical
+missing version metadata remains absent, never inferred from the current
+version. Duplicate IDs, missing or ambiguous carriers, wrong field maps,
+unknown bases, missing exact receipts, unqualified negative field IDs, missing
+deletion evidence and unsupported overlay metadata must fail closed. No directory listing, current-version fallback or managed
+object deletion is involved.
+
+Use the same modern SDK environment from the physical file qualification:
+
+```sh
+lineage_root="$(mktemp -d)"
+/tmp/pangrova-lance-modern/bin/python pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog/lineage_fixtures.py "$lineage_root"
+PANGROVA_LANCE_PHYSICAL_FIXTURE_ROOT="$fixture_root" \
+PANGROVA_LANCE_LINEAGE_FIXTURE_ROOT="$lineage_root" CARGO_BUILD_JOBS=1 \
+  cargo test --locked --manifest-path pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog/Cargo.toml --features lineage-fixtures
+```
+
+The official SDK corpus includes V2.0 co-resident lineage, V2.1 separate
+binary-copy carriers, V2.2 mixed inline/spilled update and compaction, an
+explicit-base-ID-zero shallow clone, and real deletion-vector visibility. It
+verifies exact historical manifest and object checksums
+and compares every row ID, physical address, creation and update stamp with the
+independent SDK scan. These are format/SPI qualifications, not activation of the
+production modern dataset reader or a physical GC completeness proof.
+
+### Exact stable-row deletion visibility qualification
+
+Lance stores deleted **physical offsets**, not stable logical row IDs, in the
+manifest-referenced deletion file. The format uses an Arrow IPC non-null
+`UInt32` `row_id` batch for small vectors, and portable Roaring bitmaps for
+larger ones. The accepted `DeletionFile` determines the file type, exact
+fragment/read-version/ID key and dataset-root base, including explicit base
+ID zero on shallow clones. A known positive deletion cardinality and exact
+object receipt are required; unknown counts and latest-object discovery are
+not supported by this slice.
+
+The independent reader bounds both encoded bytes and decoded data. It checks
+Arrow's official footer/record metadata and row-derived buffer sizes before
+invoking the pinned Arrow IPC decoder (including the SDK's ZSTD buffers).
+It bounds portable Roaring container count, keys and cardinality before
+invoking the checked Roaring decoder. The decoded offsets and cardinality
+must match the accepted physical row count and manifest count. Deletion
+objects share the metadata byte budget with spilled lineage carriers.
+The actual SDK's official deletion reader is used as an independent oracle
+against the same exact historical bytes.
+
+The SDK `RowIdIndex` receives each fragment's verified deletion vector.
+The stable-ID high-water check covers every physical slot, including retired
+slots; only live logical IDs must be unique. A partial update can therefore
+preserve the old physical stable ID in a tombstoned slot while resolving the
+same live logical ID to its newly written address and update stamp. A deleted
+ID must be absent in that snapshot, but remains visible in a retained earlier
+snapshot. The row capability is constructed only by this exact-snapshot index;
+its fields cannot be supplied as an arbitrary physical address.
+
+The extended `lineage_fixtures.py` corpus generates small Arrow deletion
+vectors, a 6,000-offset Roaring deletion over 12,000 physical rows, partial
+updates, deletion-bearing shallow clones, and compaction with the original
+historical objects retained. The same `lineage-fixtures` command above verifies
+all seventeen historical snapshots, all visible stable IDs/addresses/version
+stamps, deleted-ID absence, and exact deletion receipt/format/size/count/base
+checks. No whole-file Blob read is enabled for deletion-bearing fragments.
+Lance 14's overlay feature is explicitly unreleased and release-gated; this
+slice does not opt into it, and even unadvertised overlay metadata fails
+closed. These independent read qualifications do not confer production
+activation, write authority or physical garbage-collection eligibility.
+
+### Exact schema evolution and visible historical projection qualification
+
+The schema of the accepted manifest, not a file's current column names or
+positions, determines every logical field. The official SDK implements a
+metadata-only rename with retained field IDs, materialized addition in separate
+carriers, metadata-only nullable all-null addition, and widening by rewriting the
+column under a **new** field ID. Dropping a column removes its logical identity;
+it does not authorize deletion of historically referenced file bytes. A later
+same-name addition must not accidentally read the retired field. The actual
+fixture observes distinct IDs for the re-added field, but does not claim that
+the legacy allocator universally guarantees non-reusable IDs.
+
+The independent reader groups selected visible stable-row capabilities by
+fragment and by the manifest's actual `DataFile` carrier. It uses official
+version-specific field-ID projection and verifies the corresponding raw
+physical type and structural ancestry before decoding values. Raw names may
+legitimately differ after rename; an incompatible raw type cannot be coerced
+under the old ID. The `-2` physical tombstone entry is never a live field ID.
+A field with no declared carrier may become typed null only when it is an
+accepted nullable scalar; a required or inconsistently mapped field fails
+closed. The result preserves arbitrary requested logical column order and
+stable-ID request order, including repeated IDs. Selections are limited to
+4,096 rows, 256 projected fields, shared bounded metadata IO and a decoded
+result/copy budget. This reader does not materialize whole data fragments or
+attempt to materialize Blob values through the ordinary path.
+
+Actual V2.0, V2.1 and V2.2 SDK datasets exercise computed/all-null addition,
+top-level and nested rename, Int32-to-Int64 widening including boundary
+values, drop/re-add, and stable partial update, deletion, compaction and
+shallow-clone visibility. A V2.0 writer rejects null struct parents. A nested
+child rewrite can split a struct across files: the independent reader refuses
+that full projection rather than guessing parent/child validity merging.
+For V2.0 the official scanner also fails the real split projection. After
+removing the sibling, the remaining complete carrier is independently read.
+Lossy downcast and cross-family cast are actual SDK rejections, not implicit
+coercions in this read path.
+
+Persisted reordering must preserve the original field identities. The pinned
+Python public `LanceSchema.from_pyarrow` conversion reassigns positional IDs
+even when explicit ID metadata is supplied, and the actual `Project` attempt
+on the existing manifest fails without changing its version. The public
+`replace_schema` method is not implemented. Separately, the real Rust table
+SDK verifies an ID-preserving `Project` built from the original Lance field
+tree: its official manifest builder/writer persists a reordered manifest to
+an isolated object, the exact receipt adapter reopens it, and all original
+files, stable addresses, lineage stamps and row values match. This proves the
+table-layer format operation only; it is not a production Dataset commit or a
+qualified Python DDL route. The Python non-reusable-field-ID migration is not
+exposed in this pinned release, and is not activated by this qualification.
+
+Use the same pinned modern SDK environment and the earlier physical and
+lineage fixture roots:
+
+```sh
+schema_root="$(mktemp -d)"
+/tmp/pangrova-lance-modern/bin/python pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog/schema_evolution_fixtures.py "$schema_root"
+PANGROVA_LANCE_PHYSICAL_FIXTURE_ROOT="$fixture_root" \
+PANGROVA_LANCE_LINEAGE_FIXTURE_ROOT="$lineage_root" \
+PANGROVA_LANCE_SCHEMA_FIXTURE_ROOT="$schema_root" CARGO_BUILD_JOBS=1 \
+  cargo test --locked --manifest-path pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog/Cargo.toml --features schema-fixtures
+```
+
+The corpus checks 21 real historical Python SDK snapshots plus the official
+isolated Rust manifest reorder. It compares logical IDs, schema, exact
+physical receipts, typed values and stable-row visibility. Production
+schema-change publication, concurrent DDL/commit recovery, arbitrary nested
+cross-file validity merge, special encodings, real S3/OSS and physical GC
+remain outside this independent qualification.
+
 ### Legacy null normalization
 
 The independent Legacy fixture confirms that the pinned SDK normalizes a null `LIST` parent
@@ -287,3 +508,31 @@ or infer ownership from a path. The following remain explicit gaps:
 Until a gap is closed by production wiring and acceptance evidence, the corresponding capability
 must remain unsupported. Physical row position is not a stable row ID, and a fixture is not a
 release qualification.
+
+### Private Native read contract qualification
+
+The existing Native connector remains the single production entry point and
+ABI 14 remains unchanged. The Arrow C Data batch output and forward-only
+progress state are shared across both SDK cohorts. A source or export failure
+is terminal for a reader handle; a later call cannot accidentally skip
+consumed rows. Output allocations remain owned by their C Data release
+callbacks after the Rust reader closes.
+
+The independently compiled modern adapter uses the same read-unit shape:
+one accepted membership, exact manifest path/tag/hash and V1 schema fence,
+explicit fragment ID and physical row bound, projection before the first
+read, bounded batch requests and EOF. Actual SDK historical fixtures are
+admitted only in the test graph. Their deletion holes remain original
+partition-local physical positions, and ordinary projection uses accepted
+field IDs rather than historical names. Managed Blob fixture reads resolve
+one exact stable visible row and descriptor to a bounded byte stream; null
+and empty values are distinct, and external references are not implicitly
+authorized. No raw object capability or provider selector is returned.
+
+The modern seam is **not a production route**. Catalog V1 continues to reject
+semantic Blob schemas. Production modernization must still qualify the full
+Rust/Native cohort, canonical receipt inventory and source pin ownership,
+partition-scale lineage and reusable carrier readers, object-store backends,
+and SQL integration. The present stable-row proof has a bounded snapshot-wide
+index and opens carrier metadata per page; it is deliberately not a claim of
+production-scale performance, modern writes, overlay support, or physical GC.

@@ -14,6 +14,10 @@ pub(crate) async fn cleanup(storage: &StorageContext, request: wire::CleanupSour
             .all(|value| value.is_ascii_digit() || (b'a'..=b'f').contains(&value)) {
         return Err("Incomplete authoritative cleanup reservation".into());
     }
+    if !request.exact_revision_scope_sha256.is_empty() || !request.exact_revisions.is_empty()
+        || request.exact_receipt_sha256.is_some() {
+        return Err("Typed winner cleanup must use the shared filesystem exact reclaim route".into());
+    }
     let owner = request.execution_owner.as_ref().ok_or("Missing cleanup owner")?;
     if owner.owner_id.is_empty() || owner.owner_incarnation.is_empty() || owner.fencing_token == 0 {
         return Err("Incomplete cleanup execution owner".into());
@@ -48,7 +52,8 @@ pub(crate) async fn cleanup(storage: &StorageContext, request: wire::CleanupSour
         }
     }
     Ok(wire::CleanupSourceObjectsResult { cleanup_id: request.cleanup_id,
-        objects_sha256: request.objects_sha256, deleted_count: request.objects.len() as u32, sdk_joined: true })
+        objects_sha256: request.objects_sha256, deleted_count: request.objects.len() as u32, sdk_joined: true,
+        exact_receipt_sha256: None })
 }
 
 async fn version_exists(store: &AmazonS3, path: &Path, object: &wire::PreparedSourceObject) -> Result<bool, String> {

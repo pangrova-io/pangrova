@@ -30,6 +30,27 @@ class ObjectRevisionScopeTest {
     }
 
     @Test
+    void exactTargetUsesTheSameScopeAndCanonicalKeyAsAnAdmittedRevision() {
+        for (StorageType provider : new StorageType[]{StorageType.S3, StorageType.OSS}) {
+            var location = location(provider, "bucket", ENDPOINT, "root", Map.of());
+            // Ordinary legacy callers still resolve a leading slash as before.
+            assertThat(location.key("/nested/item")).isEqualTo(location.key("nested/item"));
+            var target = location.exactTarget("nested/key name", 0);
+            assertThat(target.objectKey()).isEqualTo("root/nested/key name");
+            assertThat(target.acknowledged("original")).isEqualTo(
+                    location.exactRevision("nested/key name", "original", 0));
+            assertThatThrownBy(() -> location.exactTarget("/nested/item", 0))
+                    .isInstanceOf(PangrovaException.class);
+            assertThatThrownBy(() -> location.exactTarget("é".repeat(513), 1))
+                    .isInstanceOf(IllegalArgumentException.class);
+            var oversizedProfile = new StorageProfile("x".repeat(8193), provider, "bucket", "root",
+                    ENDPOINT, "region", Map.of(), Map.of());
+            assertThatThrownBy(() -> new ObjectLocation(oversizedProfile, "root").exactTarget("item", 1))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    @Test
     void rejectsOtherProviderRouteRootAndUnboundKeyEvenForZeroByteRange() {
         var initial = location(StorageType.S3, "bucket", ENDPOINT, "root", Map.of());
         var revision = initial.observedRevision(new FileStat("item", 0, MODIFIED, null, null, "v", null, "v"));

@@ -814,6 +814,30 @@ TEST(ParseTaskConfigTest, ParsesGenericDataSplitAndTypedFileDetail) {
   EXPECT_EQ(indexed.index_hints->front().data_file_path(), split->opaque_location());
 }
 
+TEST(ParseTaskConfigTest, ExactSourceReceiptAndStrippedMarkerCannotEnterOrdinaryReader) {
+  auto request = validRequest();
+  auto* split = addFileSplit(request);
+  auto* iceberg = split->mutable_file_detail()->mutable_iceberg();
+  iceberg->set_read_mode(proto::ICEBERG_READ_MODE_SNAPSHOT);
+  iceberg->set_snapshot_id(123);
+  iceberg->set_data_file_size_bytes(8192);
+  EXPECT_NO_THROW(parseTaskConfig(serializeRaw(request)));
+
+  const auto reject = [&]() {
+    try {
+      parseTaskConfig(serializeRaw(request));
+      FAIL() << "Exact source input entered an ordinary path-only reader";
+    } catch (const std::runtime_error& error) {
+      EXPECT_NE(std::string(error.what()).find("qualified version-aware Native reader"), std::string::npos);
+    }
+  };
+  split->mutable_exact_source_revision()->set_version_id("original");
+  reject();
+  split->clear_exact_source_revision();
+  split->set_split_id("exact-source-v1:" + std::string(64, 'a'));
+  reject();
+}
+
 TEST(ParseTaskConfigTest, RejectsDataSplitWithoutTypedFileDetail) {
   auto request = validRequest();
   addFileSplit(request)->clear_file_detail();

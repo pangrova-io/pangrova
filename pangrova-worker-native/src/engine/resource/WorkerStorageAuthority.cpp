@@ -79,21 +79,28 @@ void validateStorageLocation(const std::string& warehouse, const std::string& ur
   }
 }
 
-const protocol::v2::ObjectStoreExecutionBinding& requireWorkerLocalStorage(
+const protocol::v2::ObjectStoreExecutionBinding& selectWorkerLocalStorageAuthority(
     const google::protobuf::RepeatedPtrField<protocol::v2::ObjectStoreExecutionBinding>& bindings,
-    const protocol::v2::CatalogExecutionBinding& catalog,
-    const std::string& tenant, const std::string& uri) {
+    const protocol::v2::CatalogExecutionBinding& catalog, const std::string& tenant) {
   const protocol::v2::ObjectStoreExecutionBinding* selected = nullptr;
   for (const auto& binding : bindings) {
     if (binding.catalog().SerializeAsString() != catalog.SerializeAsString() ||
         binding.tenant_id() != tenant) continue;
     if (selected) throw std::invalid_argument("Duplicate Worker-local storage authority");
-    requireSupportedNativeProvider(binding);
-    if (!uri.empty()) validateStorageLocation(binding.warehouse_uri(), uri);
     selected = &binding;
   }
   if (!selected) throw std::invalid_argument("Dataset access requires exact Worker-local catalog storage");
   return *selected;
+}
+
+const protocol::v2::ObjectStoreExecutionBinding& requireWorkerLocalStorage(
+    const google::protobuf::RepeatedPtrField<protocol::v2::ObjectStoreExecutionBinding>& bindings,
+    const protocol::v2::CatalogExecutionBinding& catalog,
+    const std::string& tenant, const std::string& uri) {
+  const auto& selected = selectWorkerLocalStorageAuthority(bindings, catalog, tenant);
+  requireSupportedNativeProvider(selected);
+  if (!uri.empty()) validateStorageLocation(selected.warehouse_uri(), uri);
+  return selected;
 }
 
 std::string resolveArtifactStorage(

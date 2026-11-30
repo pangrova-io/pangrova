@@ -122,21 +122,31 @@ void writePage(const columnar::PreparedBatchStream& page, facebook::velox::Outpu
   VELOX_CHECK(written.ok(), "Arrow stream write failed: {}", written.ToString());
 }
 
-// Selects rows from a RowVector by index ranges, returning a flat RowVector.
+// Contiguous ranges borrow their source. Disjoint/reordered ranges require
+// a canonical RowVector; flattening only the selected rows preserves outer
+// row nulls as well as nested values across Arrow export.
 facebook::velox::RowVectorPtr selectRows(
     const facebook::velox::RowVectorPtr& vector,
     const folly::Range<const facebook::velox::IndexRange*>& ranges,
     facebook::velox::memory::MemoryPool* pool) {
   facebook::velox::vector_size_t total_rows = 0;
+  facebook::velox::vector_size_t first = 0;
+  bool contiguous = true;
   for (const auto& range : ranges) {
     validateRange(vector.get(), range);
     VELOX_USER_CHECK_LE(range.size, std::numeric_limits<RowCount>::max() - total_rows,
         "Arrow selected rows exceed vector row capacity");
+    if (range.size == 0) continue;
+    if (total_rows == 0) {
+      first = range.begin;
+    } else {
+      contiguous = contiguous && range.begin - first == total_rows;
+    }
     total_rows += range.size;
   }
-  if (ranges.size() == 1) {
-    return std::dynamic_pointer_cast<facebook::velox::RowVector>(
-        vector->slice(ranges[0].begin, ranges[0].size));
+  if (contiguous) {
+    if (first == 0 && total_rows == vector->size()) return vector;
+    return std::dynamic_pointer_cast<facebook::velox::RowVector>(vector->slice(first, total_rows));
   }
   auto indices_buffer = facebook::velox::AlignedBuffer::allocate<
       facebook::velox::vector_size_t>(total_rows, pool);

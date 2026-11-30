@@ -400,7 +400,9 @@ ArtifactRetrievalPlanner::prepare(
         operator_bindings,
     const std::vector<split::SplitConfig>& splits,
     uint64_t max_object_store_read_bytes,
-    std::shared_ptr<resource::TaskObjectReadBudget> task_budget) {
+    std::shared_ptr<resource::TaskObjectReadBudget> task_budget,
+    const ScratchOwner& scratchOwner,
+    const std::function<void()>& checkpoint) {
   pangrova::plan::validateSubstraitVersion(plan);
   auto preparation = std::make_shared<ArtifactRetrievalPreparation>();
 
@@ -627,7 +629,10 @@ ArtifactRetrievalPlanner::prepare(
         : requireArtifactMetric(artifact, detail.invocation());
     auto bundles = buildVectorBundles(artifact, index_role);
 
-    std::unordered_map<std::string, std::vector<uint64_t>> diskann_positions;
+    // node_splits does not grow or move during this loop. Repeated ranges
+    // can borrow the first range's chosen positions instead of retaining a
+    // second full allowlist solely for deduplication.
+    std::unordered_map<std::string, const std::vector<uint64_t>*> diskann_positions;
     for (auto& split : node_splits) {
       if (split.table_name != artifact.source_id() ||
           split.source_snapshot != artifact.source_snapshot()) {
@@ -639,7 +644,7 @@ ArtifactRetrievalPlanner::prepare(
           // Multiple non-overlapping source ranges share one physical graph,
           // raw object and locator domain; do not materialize/search it twice.
           split.row_position_filter_enabled = true;
-          split.row_position_allowlist = previous->second;
+          split.row_position_allowlist = *previous->second;
           continue;
         }
       }
@@ -650,22 +655,27 @@ ArtifactRetrievalPlanner::prepare(
       }
       const auto& bundle = bundle_it->second;
       if (diskann) {
+        if (!scratchOwner || !checkpoint) {
+          throw std::runtime_error("DiskANN preparation requires an admitted scratch owner and liveness");
+        }
+        checkpoint();
         const std::array<proto::ArtifactObject, 3> objects{
             *bundle.graph, *bundle.vectors, *bundle.locators};
-        auto owner = std::make_shared<ArtifactVectorSearch>(objects, dimension,
-            max_object_store_read_bytes - preparation->downloaded_bytes,
-            pangrova::resource::standaloneHeapResource(), [] {}, task_budget);
-        auto positions = owner->searchUnfiltered(query, detail.candidate_limit(),
-            detail.exact_rescore_limit(), search_parameter, [] {});
+        ArtifactVectorSearch owner(objects, dimension,
+            max_object_store_read_bytes - std::min(max_object_store_read_bytes, preparation->downloaded_bytes),
+            scratchOwner(), checkpoint, task_budget, ArtifactVectorSearch::LocatorMode::UNFILTERED);
+        auto positions = owner.searchUnfiltered(query, detail.candidate_limit(),
+            detail.exact_rescore_limit(), search_parameter, checkpoint);
         split.row_position_filter_enabled = true;
         split.row_position_allowlist.assign(positions.begin(), positions.end());
         std::sort(split.row_position_allowlist.begin(), split.row_position_allowlist.end());
-        preparation->downloaded_bytes += owner->downloadedBytes();
-        for (const auto& lease : owner->materializedObjects()) {
+        preparation->downloaded_bytes += owner.downloadedBytes();
+        for (const auto& lease : owner.materializedObjects()) {
           preparation->leases.push_back(lease);  // The same real cache pin, not another download.
         }
-        diskann_positions.emplace(split.data_object_id, split.row_position_allowlist);
-        preparation->vector_search_owners.push_back(std::move(owner));
+        diskann_positions.emplace(split.data_object_id, &split.row_position_allowlist);
+        // The leases retain only immutable cache files. Do not export search
+        // scratch or pin a parsed graph across the execution lifetime.
         bundles.erase(bundle_it);
         continue;
       }

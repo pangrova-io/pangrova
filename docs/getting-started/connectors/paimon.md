@@ -209,12 +209,104 @@ replay and sealed membership. Object-version rows are fixtures, **not** cloud
 receipts. No provider SDK is used by the authority; storage adapters must
 supply exact receipts through the filesystem SPI.
 
+The private append path also covers two different Paimon 1.4.1 read paths:
+
+- The SDK asks for the latest snapshot while planning an append. The writer
+  receives its **original accepted parent**, not the latest filesystem key.
+  Its pending execution, current grant, table incarnation, schema, provider
+  namespace, reference revision and snapshot ID must still match. If another
+  writer advances the head first, this append must be replanned as a new
+  execution. An ambiguous response to an already prepared commit instead
+  replays the exact retained request; it does not replan the write.
+- The SDK opens a path when it asks for a specific snapshot ID. The historical
+  filesystem view exposes only that accepted ID, projecting the snapshot JSON
+  embedded in the original catalog request. It never writes a snapshot file.
+  It checks the complete bounded inventory against the catalog's member count
+  and digest, including each object's exact provider scope, key and version.
+  Other snapshot IDs, filesystem hints, tags and other branches cannot supply a
+  substitute. Manifest and data reads continue through exact-version filesystem
+  SPI ranges, not mutable keys. This is a **single-generation** view, not a
+  general history or listing API.
+
+The append inventory walker currently qualifies ordinary append-only snapshots
+on the main branch. Keyed, delete, changelog, index and schema-transition
+layouts that this walker cannot prove are rejected, rather than treated as
+ordinary appends. The connector tests replace current objects and poison
+filesystem snapshot and hint paths; the database tests validate authorization,
+two successive publications and retained historical evidence. Neither test is
+a real-cloud qualification or a grant of reclamation authority.
+
+A private V183 staging contract records each SDK-generated immutable object
+name before writing any bytes. Only an original pending write with the
+current execution fence and original table-rooted filesystem profile can
+reserve and start a physical PUT. The permanent reservation cannot be reused,
+including after an unknown response, abort or restart. The actual provider
+ACK identifies the immutable version; verification reads only that version in
+bounded ranges and recomputes its expected SHA-256. Catalog prepare accepts a
+selected object only if it was verified for this exact write or inherited
+from its exact previously accepted parent. Missing ACK evidence never becomes
+a successful read from the latest key. An orphaned or uncertain write remains
+unreclaimed until a separate drain/retirement protocol can prove safe cleanup.
+
+The private SDK FileIO factory uses one shared object accessor for
+reservation-addressed PUT and retained-version reads on both providers. Each
+open draft reserves bounded local disk capacity before writing, with a
+256 MiB maximum per file and a configurable aggregate ceiling up to 1 GiB;
+oversized or incomplete writes cannot be prepared. Multipart is not
+qualified. SDK schema enumeration projects only the original admitted schema,
+not the live warehouse. SDK best-effort initialization/commit cleanup never
+deletes an object; its explicit false response leaves all uncertain bytes
+under durable retirement ownership. An append freezes the combined verified
+inventory before the official snapshot commit, rejecting further writes.
+
+The private append session composes the same host-authorized parent,
+reservation and preparation ports with the official SDK HTTP commit and
+streaming SDK reader. An integrated test runs this entire chain on migrated
+PostgreSQL with file-backed S3/OSS SPI fixtures, actual Parquet writes, a
+lost success response after the accepted catalog commit, and exact-wire
+replay without further storage I/O. The test replaces current objects
+with equal-length unrelated bytes; both accepted generations retain their
+original rows, and a revoked read owner cannot admit a subsequent scan.
+This proves the private bounded path and the catalog transaction, **not**
+production cloud availability. The session is not installed on any public
+catalog route. Exclusive table provisioning and pre-prepare recovery of
+staged schema/files, multipart writes, and real S3/OSS qualification remain
+required before public activation.
+
 This backend is not a public REST service. Do not attach it to an independently
 writable filesystem or external catalog, or treat it as a mirror. Production
 activation still needs exclusive catalog provisioning, complete independently
-derived SDK closure over real S3 and OSS, historical reads with retained
-versions, external-client compatibility and crash/upgrade testing. Branch
+derived SDK closure and retained reads on real S3 and OSS, external-client
+compatibility, and crash/upgrade testing. Branch
 writes, physical/CDC writes and retention/GC are not enabled by this increment.
+
+### Accepted catalog system-table views
+
+The private accepted-catalog reader can inspect a specifically retained main
+branch publication, using its unchanged request wire, exact schema object and
+provider-version membership. It qualifies the following single-generation
+views on the append-only subset:
+
+- `$snapshots` resolves one explicit accepted snapshot, not a filesystem
+  earliest/latest range or an implied history.
+- `$schemas` and `$options` read the original authenticated schema bytes.
+  SDK table instances may add dynamic options, so a caller's field-identical
+  schema or current catalog options are not suitable substitutes.
+- `$manifests`, `$files`, and `$partitions` use the official SDK read
+  models against that retained generation. A bounded manifest walk first
+  proves the complete sealed closure. Returned object names, sizes, and
+  aggregate file/record counts must cover it exactly. A swallowed or partial
+  SDK result cannot complete successfully. Rows are streamed, but the
+  official SDK may materialize the already bounded metadata plan.
+
+The two-generation integrated test checks every view on a real partitioned
+Paimon table backed by both provider SPI fixtures, after replacing mutable
+current object versions. It also compares every directly mapped snapshot and
+schema field with the original SDK system-table layout. These are internal
+inspection contracts, not activated SQL routes: full authority-backed history,
+branch/tag/consumer/audit state, external-catalog semantics, real cloud
+qualification, and public column/option visibility policies remain distinct
+acceptance work.
 
 ### File metadata snapshot evidence
 

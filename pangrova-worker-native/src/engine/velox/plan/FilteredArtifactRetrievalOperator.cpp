@@ -139,9 +139,9 @@ void FilteredArtifactRetrievalOperator::searchSources() {
   }
   addRuntimeStat("filteredAnnExpandedNodes", facebook::velox::RuntimeCounter(usage_.expanded));
   addRuntimeStat("filteredAnnRescoredRows", facebook::velox::RuntimeCounter(usage_.rescored));
-  if (usage_.recall_shortfall > 0) {
-    addRuntimeStat("filteredAnnRecallShortfall",
-        facebook::velox::RuntimeCounter(usage_.recall_shortfall));
+  if (usage_.candidate_shortfall > 0) {
+    addRuntimeStat("filteredAnnCandidateShortfall",
+        facebook::velox::RuntimeCounter(usage_.candidate_shortfall));
   }
   searched_ = true;
 }

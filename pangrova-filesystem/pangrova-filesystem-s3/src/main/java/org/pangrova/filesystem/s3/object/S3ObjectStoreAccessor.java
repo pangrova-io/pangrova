@@ -36,6 +36,7 @@ import software.amazon.awssdk.services.s3.model.GetObjectResponse;
 import software.amazon.awssdk.services.s3.model.HeadObjectRequest;
 import software.amazon.awssdk.services.s3.model.HeadObjectResponse;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
+import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 import software.amazon.awssdk.services.s3.model.PutObjectResponse;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Response;
 import software.amazon.awssdk.services.s3.model.S3Exception;
@@ -54,6 +55,7 @@ import software.amazon.awssdk.services.s3.presigner.model.PutObjectPresignReques
  * provider identity evidence and are never inferred to be content MD5.</p>
  */
 public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
+    private static final long RESERVED_PUT_LIMIT = 5L * 1024 * 1024 * 1024;
     private static final int HTTP_OK = 200;
     private static final int HTTP_NO_CONTENT = 204;
     private static final int HTTP_PARTIAL_CONTENT = 206;
@@ -337,7 +339,7 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
         if (size < 0) throw new IllegalArgumentException("Conditional object size must be known");
         String key = location.key(path);
         requireVersionedBucket(location);
-        var request = software.amazon.awssdk.services.s3.model.PutObjectRequest.builder()
+        var request = PutObjectRequest.builder()
                 .bucket(location.profile().bucket()).key(key).contentLength(size).ifNoneMatch("*");
         if (contentType != null && !contentType.isBlank()) request.contentType(contentType);
         PutObjectResponse response;
@@ -366,7 +368,7 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
         try {
             var versioning = client.getBucketVersioning(request -> request.bucket(location.profile().bucket()));
             if (versioning.status() != software.amazon.awssdk.services.s3.model.BucketVersioningStatus.ENABLED) {
-                throw storageFailure("S3 conditional creation requires enabled bucket versioning", null);
+                throw storageFailure("Exact S3 writes require enabled bucket versioning", null);
             }
         } catch (SdkException failure) {
             throw storageFailure("S3 versioning status unavailable", failure);
@@ -374,20 +376,59 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
     }
 
     @Override
-    public FileStat put(ObjectLocation location, String path, InputStream data, long size,
-            String contentType) throws IOException {
+    public ExactObjectRevision putReservedRevision(ObjectLocation location, String path, InputStream data,
+            long size, String contentType) {
+        requireExactProfile(location);
+        if (size > RESERVED_PUT_LIMIT) {
+            throw new IllegalArgumentException("Reservation-addressed S3 objects require a single PUT");
+        }
+        requireUploadSize(path, size);
+        var target = location.exactTarget(path, size);
+        java.util.Objects.requireNonNull(data, "data");
+        var request = putRequest(location.profile().bucket(), target.objectKey(), target.sizeBytes(), contentType);
+        var options = location.profile().options();
+        String encryption = options.getOrDefault("sse-type", "");
+        String kmsKey = options.getOrDefault("sse-kms-key-id", "");
+        if (!encryption.isEmpty() && !"AES256".equals(encryption) && !"aws:kms".equals(encryption)
+                || !kmsKey.isEmpty() && !"aws:kms".equals(encryption)) {
+            throw new IllegalArgumentException("Unsupported reserved S3 PUT encryption policy");
+        }
+        if (!encryption.isEmpty()) request.serverSideEncryption(encryption);
+        if (!kmsKey.isEmpty()) request.ssekmsKeyId(kmsKey);
+        requireVersionedBucket(location);
+        request.overrideConfiguration(S3ObjectStoreAccessor::singleAttempt);
+        try {
+            var result = client.putObject(request.build(), RequestBody.fromInputStream(data, size));
+            String version = realVersionId(result.versionId());
+            if (version == null) throw precondition("Reserved S3 PUT returned no immutable authored version");
+            if (!encryption.isEmpty() && !encryption.equals(result.serverSideEncryptionAsString())
+                    || !kmsKey.isEmpty() && !kmsKey.equals(result.ssekmsKeyId())) {
+                throw precondition("Reserved S3 PUT did not acknowledge the exact encryption policy");
+            }
+            return target.acknowledged(version);
+        } catch (SdkException failure) {
+            throw storageFailure("Reserved S3 PUT lacks an acknowledged revision for '" + path + "'", failure);
+        }
+    }
+
+    private static void requireUploadSize(String path, long size) {
         if (size < 0) {
             throw new PangrovaException(PangrovaErrorCode.FILE_LIMIT_EXCEEDED,
                     "Upload size must be known before writing '" + path + "'");
         }
-        String key = location.key(path);
-        var request = software.amazon.awssdk.services.s3.model.PutObjectRequest.builder()
-                .bucket(location.profile().bucket())
-                .key(key)
-                .contentLength(size);
-        if (contentType != null && !contentType.isBlank()) {
-            request.contentType(contentType);
-        }
+    }
+
+    private static PutObjectRequest.Builder putRequest(String bucket, String key, long size, String contentType) {
+        var request = PutObjectRequest.builder().bucket(bucket).key(key).contentLength(size);
+        if (contentType != null && !contentType.isBlank()) request.contentType(contentType);
+        return request;
+    }
+
+    @Override
+    public FileStat put(ObjectLocation location, String path, InputStream data, long size,
+            String contentType) throws IOException {
+        requireUploadSize(path, size);
+        var request = putRequest(location.profile().bucket(), location.key(path), size, contentType);
         PutObjectResponse response;
         try {
             response = client.putObject(request.build(), RequestBody.fromInputStream(data, size));

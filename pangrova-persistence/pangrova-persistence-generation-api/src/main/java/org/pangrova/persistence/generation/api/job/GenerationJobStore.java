@@ -44,6 +44,11 @@ public interface GenerationJobStore {
 
     Optional<SnapshotPinIntent> findSnapshotPin(String tenantId, String pinOwner);
 
+    /** Reauthorizes the exact persisted submission subject, without mutating or admitting its connector pin. */
+    default Optional<SnapshotPinIntent> loadAuthorizedSnapshotPin(String tenantId, String pinOwner) {
+        throw new UnsupportedOperationException("Durable pin submission authority is unavailable");
+    }
+
     Optional<SnapshotPinIntent> findSnapshotPinForJob(String tenantId, String jobId);
 
     /** Creates the job and binds its exact PINNED ledger row in one transaction. */

@@ -18,6 +18,22 @@ class ExactObjectRevisionTest {
     }
 
     @Test
+    void validatedTargetRemainsVersionIndependentUntilAcknowledged() {
+        for (StorageType provider : new StorageType[]{StorageType.S3, StorageType.OSS}) {
+            var target = new ExactObjectRevision.Target(provider, SCOPE, "nested/key name", 0);
+            assertThat(target.acknowledged("version+/=7")).isEqualTo(
+                    new ExactObjectRevision(provider, SCOPE, "nested/key name", "version+/=7", 0));
+            assertThat(target.toString()).doesNotContain("nested/key name", SCOPE);
+            assertThatThrownBy(() -> target.acknowledged(null)).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> target.acknowledged("null")).isInstanceOf(IllegalArgumentException.class);
+        }
+        assertThatThrownBy(() -> new ExactObjectRevision.Target(StorageType.S3, SCOPE, "key", -1))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new ExactObjectRevision.Target(StorageType.OSS, SCOPE, "é".repeat(513), 1))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void rejectNullAliasesControlCharactersMalformedUtf8AndMutableProviderTypes() {
         for (String version : new String[]{"", "null", " ", "alpha beta", "a\nb", "\u0080",
                 "\ud800", "v".repeat(1025)}) {

@@ -205,6 +205,7 @@ final class PaimonProcedureExecutor {
         }
         Table table = loadFreshTableByName(tableName);
         String tagName = args.get("arg1");
+        PaimonRetainedPublicationTag.requireOrdinaryTag(tagName);
         if (args.size() > 4 || (args.containsKey("arg3") && !args.containsKey("arg2"))) {
             throw new ConnectorException(PangrovaErrorCode.CONNECTOR_WRITE_ERROR,
                     "create_tag accepts table_name, tag_name, optional snapshot_id and time_retained");
@@ -236,6 +237,7 @@ final class PaimonProcedureExecutor {
     private List<TypedRow> executeDeleteTagProcedure(String tableName, Map<String, String> args) {
         Table table = loadFreshTableByName(tableName);
         String tagName = args.getOrDefault("arg1", "");
+        PaimonRetainedPublicationTag.requireOrdinaryTag(tagName);
         table.deleteTag(tagName);
         LOG.info("event=procedure_delete_tag table={} tag={}", tableName, tagName);
         return List.of(TypedRow.builder()
@@ -248,6 +250,7 @@ final class PaimonProcedureExecutor {
     private List<TypedRow> executeRollbackToProcedure(String tableName, Map<String, String> args) {
         Table table = loadFreshTableByName(tableName);
         String target = args.getOrDefault("arg1", "");
+        PaimonRetainedPublicationTag.requireOrdinaryTag(target);
         try {
             long snapshotId = Long.parseLong(target);
             table.rollbackTo(snapshotId);
@@ -415,7 +418,7 @@ final class PaimonProcedureExecutor {
         String[] parts = qualifiedName.split("\\.");
         String schema = parts.length >= 2 ? parts[0] : "default";
         String table = parts.length >= 2 ? parts[1] : parts[0];
-        Identifier id = Identifier.create(schema, table);
+        Identifier id = PaimonTableIdentity.physicalIdentifier(catalog, schema, table);
         try {
             return PaimonTableIdentity.loadFresh(catalog, id);
         } catch (Catalog.TableNotExistException e) {

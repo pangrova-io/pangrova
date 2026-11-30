@@ -158,6 +158,11 @@ public final class JdbcIndexMetadataStore implements IndexMetadataStore {
     }
 
     @Override
+    public void registerNativeIndex(IndexDescriptor descriptor, String attemptId, String principal) {
+        descriptorStore.registerNativeIndex(descriptor, attemptId, principal);
+    }
+
+    @Override
     public void registerIndexWithBuildAuthority(IndexDescriptor descriptor, String principal) {
         descriptorStore.registerIndexWithBuildAuthority(descriptor, principal);
     }

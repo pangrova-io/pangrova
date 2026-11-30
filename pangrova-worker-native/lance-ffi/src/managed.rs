@@ -20,6 +20,8 @@ pub(crate) fn validate(reference: &AcceptedSourceSnapshotRef, uri: &str, version
         || reference.table_id.is_empty() || reference.table_generation == 0 || reference.tenant_id.is_empty()
         || reference.catalog.is_none() || reference.accepted_origin_catalog_revision == 0
         || reference.catalog.as_ref().is_some_and(|catalog| reference.accepted_origin_catalog_revision > catalog.catalog_revision)
+        || (!reference.exact_revision_scope_sha256.is_empty()
+            && (!reference.dataset_uri.starts_with("s3://") || reference.exact_revision_scope_sha256.len() != 32))
         || reference.size_bytes == 0 || reference.size_bytes > MAX_MANIFEST_BYTES as u64
         || !matches!(reference.naming_scheme.as_str(), "V1" | "V2")
         || reference.membership_id.len() != 64
@@ -208,6 +210,7 @@ pub(crate) async fn open_with_handler(storage: &StorageContext, reference: &Acce
     validate(reference, &reference.dataset_uri, reference.version)?;
     storage.require_binding(reference.catalog.as_ref().unwrap(), &reference.tenant_id)?;
     storage.require_uri(&reference.dataset_uri, None)?;
+    storage.require_source_revision_scope(&reference.dataset_uri, &reference.exact_revision_scope_sha256)?;
     let params = storage.params(AtomicCommitStore::for_uri(&reference.dataset_uri)?.store_params());
     let (store, base) = ObjectStore::from_uri_and_params(Arc::new(lance_io::object_store::ObjectStoreRegistry::default()),
             &reference.dataset_uri, &params).await.map_err(|error| error.to_string())?;

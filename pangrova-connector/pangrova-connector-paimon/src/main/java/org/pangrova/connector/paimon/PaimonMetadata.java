@@ -146,15 +146,24 @@ public class PaimonMetadata implements ConnectorMetadata,
 
     @Override
     public ConnectorTableHandle getTableHandle(ConnectorSession session, SchemaTableName tableName) {
-        int separator = tableName.table().lastIndexOf('$');
-        String suffix = separator > 0
-                ? tableName.table().substring(separator + 1).toLowerCase(java.util.Locale.ROOT) : "";
+        // Compatibility entry point for existing callers of the decorated-name SPI.
+        var kind = MetadataTableKind.fromTableName(tableName.table());
+        if (kind.isPresent() && supportsNativeMetadata(kind.orElseThrow())) {
+            return getMetadataTableHandle(session,
+                    new SchemaTableName(tableName.schema(), MetadataTableKind.baseTableName(tableName.table())),
+                    kind.orElseThrow());
+        }
+        if (tableName.table().indexOf('$') >= 0) {
+            // Untyped dollar names must not silently select a physical table.
+            return null;
+        }
+        return getPhysicalTableHandle(session, tableName);
+    }
+
+    @Override
+    public ConnectorTableHandle getPhysicalTableHandle(ConnectorSession session, SchemaTableName tableName) {
         try {
-            if (java.util.Set.of("files", "branches", "snapshots", "tags", "options", "schemas").contains(suffix)) {
-                return nativeMetadataHandle(tableName.schema(), tableName.table().substring(0, separator), suffix);
-            }
-            Table table = PaimonTableIdentity.loadFresh(catalog,
-                    Identifier.create(tableName.schema(), tableName.table()));
+            Table table = PaimonTableIdentity.loadPhysical(catalog, tableName.schema(), tableName.table());
             return PaimonTableHandleFactory.fromTable(tableName.schema(), tableName.table(), table);
         } catch (Catalog.TableNotExistException missing) {
             LOG.debug("Table not found: {}", tableName);
@@ -162,9 +171,30 @@ public class PaimonMetadata implements ConnectorMetadata,
         }
     }
 
+    @Override
+    public ConnectorTableHandle getMetadataTableHandle(ConnectorSession session, SchemaTableName base,
+            MetadataTableKind kind) {
+        if (base.table().indexOf('$') >= 0 || !supportsNativeMetadata(kind)) {
+            throw new ConnectorException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
+                    "Unsupported Paimon metadata relation: " + kind.suffix());
+        }
+        try {
+            return nativeMetadataHandle(base.schema(), base.table(), kind.suffix());
+        } catch (Catalog.TableNotExistException missing) {
+            return null;
+        }
+    }
+
+    private static boolean supportsNativeMetadata(MetadataTableKind kind) {
+        return switch (kind) {
+            case FILES, BRANCHES, SNAPSHOTS, TAGS, OPTIONS, SCHEMAS -> true;
+            default -> false;
+        };
+    }
+
     private ConnectorTableHandle nativeMetadataHandle(String schema, String name, String suffix)
             throws Catalog.TableNotExistException {
-        Table base = PaimonTableIdentity.loadFresh(catalog, Identifier.create(schema, name));
+        Table base = PaimonTableIdentity.loadPhysical(catalog, schema, name);
         if (!(base instanceof FileStoreTable)) {
             throw new ConnectorException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
                     "Paimon system tables require a physical base table");
@@ -185,8 +215,7 @@ public class PaimonMetadata implements ConnectorMetadata,
             return OptionalLong.empty();
         }
         try {
-            Table table = PaimonTableIdentity.loadFresh(catalog,
-                    Identifier.create(tableName.schema(), tableName.table()));
+            Table table = PaimonTableIdentity.loadPhysical(catalog, tableName.schema(), tableName.table());
             if (!(table instanceof FileStoreTable fileStore)) {
                 return OptionalLong.empty();
             }
@@ -392,7 +421,7 @@ public class PaimonMetadata implements ConnectorMetadata,
     @Override
     public void dropTable(ConnectorSession session, ConnectorTableHandle table) {
         PaimonTableHandle handle = (PaimonTableHandle) table;
-        Identifier id = Identifier.create(handle.schemaName(), handle.tableName());
+        Identifier id = PaimonTableIdentity.physicalIdentifier(catalog, handle.schemaName(), handle.tableName());
         try {
             catalog.dropTable(id, false);
             LOG.info("event=paimon_table_dropped schema={} table={}", handle.schemaName(), handle.tableName());
@@ -406,8 +435,8 @@ public class PaimonMetadata implements ConnectorMetadata,
     public void renameTable(ConnectorSession session, ConnectorTableHandle table,
                             String newSchemaName, String newTableName) {
         PaimonTableHandle handle = (PaimonTableHandle) table;
-        Identifier from = Identifier.create(handle.schemaName(), handle.tableName());
-        Identifier to = Identifier.create(newSchemaName, newTableName);
+        Identifier from = PaimonTableIdentity.physicalIdentifier(catalog, handle.schemaName(), handle.tableName());
+        Identifier to = PaimonTableIdentity.physicalIdentifier(catalog, newSchemaName, newTableName);
         try {
             // F-SPI-001: Paimon's catalog supports table rename — expose it instead of the SPI
             // default that throws UnsupportedOperationException (closing the capability-matrix gap).
@@ -484,7 +513,7 @@ public class PaimonMetadata implements ConnectorMetadata,
      * Used when SDK Table object is needed for operations.
      */
     private Table loadFreshTable(String schemaName, String tableName) {
-        Identifier id = Identifier.create(schemaName, tableName);
+        Identifier id = PaimonTableIdentity.physicalIdentifier(catalog, schemaName, tableName);
         try {
             return PaimonTableIdentity.loadFresh(catalog, id);
         } catch (Catalog.TableNotExistException e) {

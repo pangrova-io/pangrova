@@ -32,7 +32,10 @@ class NumericArrowBatches(IterableDataset):
                     ca_file=os.environ.get("PANGROVA_REST_CA"),
                     flight_ca_file=os.environ.get("PANGROVA_FLIGHT_CA"),
                     max_batch_rows=8192, max_batch_bytes=16 * 1024 * 1024) as client:
-            with client.submit(self.queries[index]).batches() as batches:
+            # A managed Query requests logical cancellation if a graceful
+            # consumer shutdown abandons this generator before terminal EOF.
+            # Closing only a detached batch stream would stop transport alone.
+            with client.submit(self.queries[index]) as query, query.batches() as batches:
                 for batch in batches:
                     # Deliberately small numeric example. One bounded batch
                     # converts at a time; arbitrary media uses the FILE reader.

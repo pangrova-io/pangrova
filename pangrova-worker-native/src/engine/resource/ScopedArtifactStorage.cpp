@@ -1,4 +1,5 @@
 #include "engine/resource/ScopedArtifactStorage.h"
+#include "engine/split/ExactSourceIdentity.h"
 
 #include <algorithm>
 #include <fstream>
@@ -41,6 +42,54 @@ struct ScopedArtifactStorage::Impl {
   explicit Impl(const std::string& binding) : storage(checkedBinding(binding)) {}
   lance::LanceStorageContext storage;
 };
+
+namespace {
+using SourceReaderHandle = std::unique_ptr<LanceCVersionReader, decltype(&lance_ffi_version_reader_close)>;
+
+class S3ScopedObjectVersionReader final : public ScopedObjectVersionReader {
+ public:
+  explicit S3ScopedObjectVersionReader(SourceReaderHandle reader) : reader_(std::move(reader)) {}
+  void readRange(uint64_t offset, uint64_t count, char* destination,
+      const ScopedRangeReadContext& context) const override {
+    if (context.stopped && context.stopped()) throw ScopedRangeReadError(RangeStatus::REVOKED);
+    if (ScopedRangeReadContext::Clock::now() >= context.deadline) {
+      throw ScopedRangeReadError(RangeStatus::DEADLINE);
+    }
+    if (!destination || count == 0 || count > 8ULL * 1024 * 1024) {
+      throw ScopedRangeReadError(RangeStatus::INVALID_RANGE);
+    }
+    if (context.beforeCall) context.beforeCall();
+    // The existing FFI call remains joined with its own bounded deadline.
+    // No claim that S3 can interrupt an in-flight response at a shorter time.
+    if (lance_ffi_version_reader_read(reader_.get(), offset,
+            reinterpret_cast<uint8_t*>(destination), static_cast<size_t>(count)) != 0) {
+      throw ScopedRangeReadError(RangeStatus::TRANSPORT);
+    }
+  }
+
+ private:
+  const SourceReaderHandle reader_;
+};
+}  // namespace
+
+std::unique_ptr<ScopedObjectVersionReader> ScopedArtifactStorage::openSourceReader(
+    const split::ExactSourceIdentity& source, const std::string& tenant) const {
+  if (source.provider != protocol::v2::ExactObjectRevisionRef::PROVIDER_S3
+      || source.scope_sha256.size() != 32 || source.catalog.empty() || tenant.empty()
+      || tenant.find('\0') != std::string::npos || source.uri.find('\0') != std::string::npos
+      || source.provider_version.find('\0') != std::string::npos) {
+    throw std::invalid_argument("Invalid exact scoped source authority");
+  }
+  SourceReaderHandle reader(lance_ffi_source_version_reader_open(impl_->storage.get(), source.uri.c_str(),
+      source.provider_version.c_str(), source.size,
+      reinterpret_cast<const uint8_t*>(source.scope_sha256.data()),
+      reinterpret_cast<const uint8_t*>(source.catalog.data()), source.catalog.size(), tenant.c_str()),
+      lance_ffi_version_reader_close);
+  if (!reader) {
+    throw std::runtime_error("Exact source revision differs from the scoped Native authority");
+  }
+  return std::make_unique<S3ScopedObjectVersionReader>(std::move(reader));
+}
 
 ScopedArtifactStorage::ScopedArtifactStorage(const std::string& binding)
     : impl_(std::make_unique<Impl>(binding)) {}

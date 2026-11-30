@@ -12,6 +12,7 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_map>
 
 // Structured logging for predicate pushdown observability.
@@ -251,6 +252,11 @@ void PangrovaVeloxDataSource::addSplit(
 #if PANGROVA_HAS_VELOX_DWIO
   velox_row_reader_.reset();
   velox_reader_.reset();
+  active_reader_scan_spec_.reset();
+  active_reader_filter_channels_.clear();
+  reader_filter_cursor_ = 0;
+  reader_join_generation_ = 0;
+  reader_has_scanned_rows_ = false;
 #endif
 
   // Reset batch calibration for the new split — different files may have
@@ -833,8 +839,13 @@ void PangrovaVeloxDataSource::createReaderPair(
   }
 
 
-  if (allowPredicatePushdown) {
-    bindDynamicFiltersToReader(*scanSpec, readerType);
+  // The first qualified cohort uses ordinary Parquet and exact integer
+  // fields. Never change the physical row stream for deletes, retrieval,
+  // identity, schema evolution, partitions or merge semantics.
+  if (allowPredicatePushdown &&
+      format == facebook::velox::dwio::common::FileFormat::PARQUET &&
+      !(uuidReadPlan && *uuidReadPlan)) {
+    beginReaderDynamicFilters(scanSpec, readerType, outReader->rowType());
   }
   rowOpts.setScanSpec(scanSpec);
 
@@ -1259,6 +1270,10 @@ std::optional<facebook::velox::RowVectorPtr> PangrovaVeloxDataSource::next(
     return facebook::velox::RowVectorPtr(nullptr);
   }
 
+  // Late publications take effect only at the next owning-driver read
+  // boundary. Velox's already-enumerated Parquet row groups are not rebuilt.
+  refreshReaderDynamicFilters(true);
+
   // Read directly from Velox native reader — produces RowVector with
   // zero Arrow conversion overhead.
   // L2-7: Measure IO latency to feed AdaptiveBatchSizer.
@@ -1277,7 +1292,9 @@ std::optional<facebook::velox::RowVectorPtr> PangrovaVeloxDataSource::next(
       std::chrono::steady_clock::now() - io_start).count();
 
   if (rowsRead == 0) {
+    velox_row_reader_->updateRuntimeStats(dwio_runtime_stats_);
     reader_exhausted_ = true;
+    active_reader_scan_spec_.reset();
     // Reader produced zero rows — split is done. Signal split completion.
     // Velox DataSource protocol: nullptr (optional with null value) = split
     // finished / EOF; nullopt (empty optional) = blocked waiting for connector.
@@ -1288,6 +1305,20 @@ std::optional<facebook::velox::RowVectorPtr> PangrovaVeloxDataSource::next(
       std::dynamic_pointer_cast<facebook::velox::RowVector>(result);
   if (!rowVector) {
     throw std::runtime_error("Native source reader returned a non-row vector");
+  }
+  // RowReader::next reports the number of input rows scanned, including
+  // rows rejected by physical predicates. An empty output is not EOF.
+  VELOX_CHECK_LE(static_cast<uint64_t>(rowVector->size()), rowsRead);
+  if (applyDeletes &&
+      (firstPhysicalRow < 0 || rowsRead != static_cast<uint64_t>(rowVector->size()))) {
+    throw std::runtime_error("Delete filtering requires an unfiltered physical row batch");
+  }
+  completed_rows_ += rowsRead;
+  reader_has_scanned_rows_ = true;
+  dwio_reader_filtered_rows_ += rowsRead - static_cast<uint64_t>(rowVector->size());
+  if (rowVector->size() == 0) {
+    return std::static_pointer_cast<facebook::velox::RowVector>(
+        facebook::velox::BaseVector::create(output_type_, 0, pool_));
   }
   if (parquet_uuid_read_plan_) rowVector = parquet_uuid_read_plan_->convert(rowVector);
 
@@ -1313,7 +1344,6 @@ std::optional<facebook::velox::RowVectorPtr> PangrovaVeloxDataSource::next(
         pool_);
   }
 
-  completed_rows_ += rowVector->size();
   // Estimate bytes from the RowVector.
   auto flatSize = rowVector->estimateFlatSize();
   completed_bytes_ += flatSize;
@@ -1350,9 +1380,6 @@ std::optional<facebook::velox::RowVectorPtr> PangrovaVeloxDataSource::next(
       return std::dynamic_pointer_cast<facebook::velox::RowVector>(emptyVector);
     }
   } else if (applyDeletes) {
-    if (firstPhysicalRow < 0 || rowsRead != static_cast<uint64_t>(rowVector->size())) {
-      throw std::runtime_error("Delete filtering requires an unfiltered physical row batch");
-    }
     rowVector = applyDeleteFilter(rowVector, firstPhysicalRow);
     if (!rowVector || rowVector->size() == 0) {
       // All rows deleted — return empty vector (not nullopt, which
@@ -1627,17 +1654,16 @@ void PangrovaVeloxDataSource::addDynamicFilter(
   if (outputChannel >= output_type_->size()) {
     PANGROVA_LOG_ERROR << "dynamic_filter_column_out_of_bounds"
                      << " output_channel=" << outputChannel
-                     << " output_type_size=" << output_type_->size()
-                     << " file_path=" << current_file_path_;
+                     << " output_type_size=" << output_type_->size();
     return;
   }
   std::lock_guard<std::mutex> lock(dynamic_filter_mutex_);
   dynamic_filters_.emplace_back(outputChannel, filter);
+  rememberReaderFilterLocked(outputChannel, filter);
   has_dynamic_filters_.store(true, std::memory_order_release);
   PANGROVA_LOG_INFO << "dynamic_filter_added"
                   << " output_channel=" << outputChannel
-                  << " column_name=" << output_type_->nameOf(outputChannel)
-                  << " file_path=" << current_file_path_;
+                  << " column_name=" << output_type_->nameOf(outputChannel);
 }
 
 void PangrovaVeloxDataSource::receivePendingDynamicFilters() {
@@ -1646,25 +1672,163 @@ void PangrovaVeloxDataSource::receivePendingDynamicFilters() {
   if (pending.empty()) return;
   std::lock_guard<std::mutex> lock(dynamic_filter_mutex_);
   for (auto& entry : pending) {
+    rememberReaderFilterLocked(entry.column_index, entry.filter);
     dynamic_filters_.emplace_back(entry.column_index, std::move(entry.filter));
   }
   has_dynamic_filters_.store(true, std::memory_order_release);
 }
 
-void PangrovaVeloxDataSource::bindDynamicFiltersToReader(
-    facebook::velox::common::ScanSpec& scan_spec, const facebook::velox::RowTypePtr& reader_type) {
+namespace {
+
+// Do not trust FilterKind alone: Pangrova's external SBBF filter implements a
+// different representation with a Velox Bloom kind. The pinned DWIO/merge
+// code can downcast based on the enum, so only concrete SDK types enter it.
+bool isNativeIntegerReaderFilter(const facebook::velox::common::Filter& filter) {
+  namespace common = facebook::velox::common;
+  return dynamic_cast<const common::BigintRange*>(&filter) ||
+      dynamic_cast<const common::BigintValuesUsingHashTable*>(&filter) ||
+      dynamic_cast<const common::BigintValuesUsingBitmask*>(&filter) ||
+      dynamic_cast<const common::AlwaysFalse*>(&filter);
+}
+
+bool isReaderInteger(const facebook::velox::Type& type) {
+  return type.isBigint() || type.isInteger() || type.isSmallint() || type.isTinyint();
+}
+
+bool supportsReaderDynamicFilter(
+    const facebook::velox::RowType& outputType,
+    facebook::velox::column_index_t column,
+    const std::shared_ptr<facebook::velox::common::Filter>& filter) {
+  return filter && column < outputType.size() &&
+      isReaderInteger(*outputType.childAt(column)) &&
+      isNativeIntegerReaderFilter(*filter);
+}
+
+}  // namespace
+
+void PangrovaVeloxDataSource::rememberReaderFilterLocked(
+    facebook::velox::column_index_t column,
+    const std::shared_ptr<facebook::velox::common::Filter>& filter) {
+  if (!supportsReaderDynamicFilter(*output_type_, column, filter)) return;
+  reader_filter_candidates_.push_back({column, filter});
+  reader_filter_candidate_count_.store(
+      reader_filter_candidates_.size(), std::memory_order_release);
+}
+
+void PangrovaVeloxDataSource::offerJoinReaderFilter(
+    facebook::velox::column_index_t column,
+    const std::shared_ptr<facebook::velox::common::Filter>& filter) {
+  if (column >= output_type_->size()) return;
+  std::lock_guard<std::mutex> lock(dynamic_filter_mutex_);
+  auto qualified = supportsReaderDynamicFilter(*output_type_, column, filter)
+      ? filter : nullptr;
+  if (join_reader_filters_.empty()) {
+    if (!qualified) return;
+    join_reader_filters_.resize(output_type_->size());
+  }
+  auto& hint = join_reader_filters_[column];
+  if (hint.filter == qualified) return;
+  // Velox supplies the full merged predicate. A later unsupported hint
+  // clears it for future splits, while the existing physical predicate (if
+  // any) remains a necessary condition of the current conjunctive filter.
+  const auto generation = join_reader_filter_generation_.load(std::memory_order_relaxed) + 1;
+  hint = {std::move(qualified), generation};
+  join_reader_filter_generation_.store(generation, std::memory_order_release);
+}
+
+void PangrovaVeloxDataSource::beginReaderDynamicFilters(
+    const std::shared_ptr<facebook::velox::common::ScanSpec>& scanSpec,
+    const facebook::velox::RowTypePtr& readerType,
+    const facebook::velox::RowTypePtr& fileType) {
 #if PANGROVA_HAS_VELOX_DWIO
-  if (!has_dynamic_filters_.load(std::memory_order_acquire) ||
-      artifact_candidate_filter_enabled_ || !current_partition_values_.empty() ||
-      !current_column_mappings_.empty() || !current_type_promotions_.empty() ||
-      reader_type->names() != output_type_->names() || !reader_type->equivalent(*output_type_)) {
+  if (artifact_candidate_filter_enabled_ || source_object_identity_requested_ ||
+      output_type_->containsChild(kPhysicalRowPositionColumnName) ||
+      changelog_mode_ || !delete_filters_.empty() ||
+      !current_partition_values_.empty() || !current_column_mappings_.empty() ||
+      !current_type_promotions_.empty() ||
+      readerType->names() != output_type_->names() ||
+      !readerType->equivalent(*output_type_)) {
     return;
   }
-  std::lock_guard<std::mutex> lock(dynamic_filter_mutex_);
-  for (const auto& [column, filter] : dynamic_filters_) {
-    if (column >= output_type_->size()) continue;
-    auto* field = scan_spec.childByName(output_type_->nameOf(column));
-    if (field && !field->filter()) field->setFilter(filter);
+  // Match each unique field once. Do not make an O(width²) name search
+  // for wide schemas, even when no filter has arrived yet.
+  std::unordered_map<std::string_view, size_t> readerCounts;
+  for (const auto& name : readerType->names()) ++readerCounts[name];
+  std::unordered_map<std::string_view, size_t> fileColumns;
+  for (size_t column = 0; column < fileType->size(); ++column) {
+    auto [it, inserted] = fileColumns.emplace(fileType->nameOf(column), column);
+    if (!inserted) it->second = fileType->size();
+  }
+  active_reader_filter_channels_.assign(output_type_->size(), false);
+  for (facebook::velox::column_index_t column = 0; column < output_type_->size(); ++column) {
+    const auto& name = output_type_->nameOf(column);
+    const auto& type = output_type_->childAt(column);
+    const auto fileColumn = fileColumns.find(name);
+    if (!isReaderInteger(*type) || fileColumn == fileColumns.end() ||
+        fileColumn->second == fileType->size() ||
+        !fileType->childAt(fileColumn->second)->equivalent(*type) ||
+        readerCounts.at(name) != 1) {
+      continue;
+    }
+    const auto* field = scanSpec->childByName(name);
+    if (field && field->channel() == column) {
+      active_reader_filter_channels_[column] = true;
+    }
+  }
+  active_reader_scan_spec_ = scanSpec;
+  reader_filter_cursor_ = 0;
+  reader_join_generation_ = 0;
+  refreshReaderDynamicFilters(false);
+#endif
+}
+
+void PangrovaVeloxDataSource::refreshReaderDynamicFilters(bool readerOpened) {
+#if PANGROVA_HAS_VELOX_DWIO
+  if (!active_reader_scan_spec_ ||
+      (reader_filter_cursor_ == reader_filter_candidate_count_.load(std::memory_order_acquire) &&
+       reader_join_generation_ == join_reader_filter_generation_.load(std::memory_order_acquire))) {
+    return;
+  }
+  bool changed = false;
+  auto admit = [&](facebook::velox::column_index_t column,
+                   const std::shared_ptr<facebook::velox::common::Filter>& filter) {
+    if (!filter || !active_reader_filter_channels_[column]) return;
+    auto* field = active_reader_scan_spec_->childByName(output_type_->nameOf(column));
+    const auto* current = field->filter();
+    if (current == filter.get()) return;
+    if (!current || dynamic_cast<const facebook::velox::common::AlwaysFalse*>(filter.get())) {
+      field->setFilter(filter);
+    } else if (dynamic_cast<const facebook::velox::common::BigintRange*>(current) &&
+               dynamic_cast<const facebook::velox::common::BigintRange*>(filter.get())) {
+      // The SDK range/range intersection is exact, including nulls.
+      field->setFilter(current->mergeWith(filter.get()));
+    } else {
+      // Other combinations retain the already-safe predicate and exact
+      // logical residual. In particular never replace a static predicate
+      // or assume a custom/unknown filter's merge implementation.
+      return;
+    }
+    changed = true;
+    ++dwio_reader_filter_updates_;
+  };
+  {
+    std::lock_guard<std::mutex> lock(dynamic_filter_mutex_);
+    for (; reader_filter_cursor_ < reader_filter_candidates_.size(); ++reader_filter_cursor_) {
+      const auto& [column, filter] = reader_filter_candidates_[reader_filter_cursor_];
+      admit(column, filter);
+    }
+    for (facebook::velox::column_index_t column = 0; column < join_reader_filters_.size(); ++column) {
+      const auto& hint = join_reader_filters_[column];
+      if (hint.generation > reader_join_generation_) admit(column, hint.filter);
+    }
+    reader_join_generation_ = join_reader_filter_generation_.load(std::memory_order_relaxed);
+  }
+  if (changed) {
+    active_reader_scan_spec_->resetCachedValues(true);
+    if (readerOpened) {
+      velox_row_reader_->resetFilterCaches();
+      ++dwio_late_filter_refreshes_;
+    }
   }
 #endif
 }
@@ -1708,6 +1872,49 @@ uint64_t PangrovaVeloxDataSource::getCompletedRows() {
 
 uint64_t PangrovaVeloxDataSource::getCompletedBytes() {
   return completed_bytes_;
+}
+
+std::unordered_map<std::string, facebook::velox::RuntimeMetric>
+PangrovaVeloxDataSource::getRuntimeStats() {
+#if PANGROVA_HAS_VELOX_DWIO
+  // Each completed reader contributes exactly once at EOF. Do not add
+  // per-batch cumulative DWIO statistics or label them backend I/O bytes.
+  auto result = dwio_runtime_stats_.toRuntimeMetricMap();
+  if (dwio_reader_filter_updates_ > 0) {
+    result.emplace("pangrovaDwioReaderFilterUpdates",
+        facebook::velox::RuntimeMetric(dwio_reader_filter_updates_));
+  }
+  if (dwio_late_filter_refreshes_ > 0) {
+    result.emplace("pangrovaDwioLateFilterRefreshes",
+        facebook::velox::RuntimeMetric(dwio_late_filter_refreshes_));
+  }
+  if (dwio_reader_filtered_rows_ > 0) {
+    result.emplace("pangrovaDwioReaderFilteredRows",
+        facebook::velox::RuntimeMetric(dwio_reader_filtered_rows_));
+  }
+  return result;
+#else
+  return {};
+#endif
+}
+
+int64_t PangrovaVeloxDataSource::estimatedRowSize() {
+#if PANGROVA_HAS_VELOX_DWIO
+  // Parquet's estimate refers to the file schema. Do not use it for a sparse
+  // projection. Wait for a real row group so empty/all-pruned files never
+  // require a row-group size lookup.
+  if (velox_row_reader_ && !reader_exhausted_ && reader_has_scanned_rows_ &&
+      current_reader_output_type_ && velox_reader_ &&
+      current_reader_output_type_->equivalent(*velox_reader_->rowType()) &&
+      current_reader_output_type_->names() == velox_reader_->rowType()->names()) {
+    const auto estimate = velox_row_reader_->estimatedRowSize();
+    if (estimate && *estimate > 0 &&
+        *estimate <= static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
+      return static_cast<int64_t>(*estimate);
+    }
+  }
+#endif
+  return kUnknownRowSize;
 }
 
 // --- PangrovaVeloxConnector ---

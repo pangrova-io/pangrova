@@ -1,0 +1,121 @@
+package org.pangrova.worker.catalog;
+
+import com.google.protobuf.ByteString;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
+import org.pangrova.protocol.v2.DataSplit;
+import org.pangrova.protocol.source.ExactSourceReadContract;
+import org.pangrova.protocol.v2.ObjectStoreExecutionBinding;
+
+import java.util.HexFormat;
+import java.util.Map;
+
+/** Verifies a frozen non-secret scope against the already admitted local provider route before JNI. */
+public final class WorkerStorageRevisionScope {
+    private WorkerStorageRevisionScope() {}
+
+    /** Verifies an admitted source reference against its local deployment and original storage scope. */
+    public static void requireSourceSnapshot(AcceptedSourceSnapshotRef source,
+            ObjectStoreExecutionBinding storage) {
+        if (!source.hasCatalog() || !source.getCatalog().equals(storage.getCatalog())) {
+            throw new SecurityException("Accepted source differs from its local storage deployment");
+        }
+        requireSource(source.getDatasetUri(), source.getExactRevisionScopeSha256(), storage);
+    }
+
+    /** Verifies the original managed-source reservation scope before preparing its objects. */
+    public static void requireSource(String datasetUri, ByteString scope, ObjectStoreExecutionBinding storage) {
+        require(AcceptedSourceSnapshot.REVISION_PROFILE, datasetUri, scope, storage);
+    }
+
+    /** Legacy absent scopes remain historical; never invent immutable identity from a current provider. */
+    public static void require(String profile, String rootUri, ByteString scope, ObjectStoreExecutionBinding storage) {
+        if (scope.isEmpty()) return;
+        requireQualifiedS3(scope, storage);
+        verify(scope, location(profile, rootUri, storage, Map.of()));
+    }
+
+    /** Resolve only credentials from the already leased, admitted Worker-local deployment. */
+    public static ObjectLocation sourceLocation(String datasetUri, ByteString scope,
+            ObjectStoreExecutionBinding storage) {
+        requireQualifiedS3(scope, storage);
+        var settings = storage.getS3();
+        var location = location(AcceptedSourceSnapshot.REVISION_PROFILE, datasetUri, storage,
+                credentials(settings.getAccessKey(), settings.getSecretKey(), settings.getSecurityToken()));
+        verify(scope, location);
+        return location;
+    }
+
+    /** Private source-file qualification uses the same pure route, never a new provider client or latest HEAD. */
+    static ObjectLocation sourceFileLocation(DataSplit split, ObjectStoreExecutionBinding storage) {
+        var revision = ExactSourceReadContract.require(split);
+        if (!split.getCatalog().equals(storage.getCatalog()) || storage.getTenantId().isBlank()
+                || storage.hasS3() == storage.hasOss()) {
+            throw new SecurityException("Exact source-file receipt differs from its admitted Worker deployment");
+        }
+        NativeObjectStoreBindingFactory.requireLocation(storage, split.getOpaqueLocation());
+        String root = storage.getWarehouseUri();
+        ObjectLocation route;
+        if (revision.provider() == StorageType.S3 && storage.hasS3()) {
+            var settings = storage.getS3();
+            route = sourceFileRoute(root, StorageType.S3, settings.getEndpoint(), settings.getRegion(),
+                    settings.getPathStyleAccess(), settings.getTlsEnabled(),
+                    credentials(settings.getAccessKey(), settings.getSecretKey(), settings.getSecurityToken()));
+        } else if (revision.provider() == StorageType.OSS && storage.hasOss()) {
+            var settings = storage.getOss();
+            route = sourceFileRoute(root, StorageType.OSS, settings.getEndpoint(), settings.getRegion(),
+                    settings.getPathStyleAccess(), settings.getTlsEnabled(),
+                    credentials(settings.getAccessKey(), settings.getSecretKey(), settings.getSecurityToken()));
+        } else {
+            throw new SecurityException("Exact source-file receipt cannot use another storage provider");
+        }
+        route.requireRevisionPath(revision.provider(), revision);
+        return route;
+    }
+
+    private static ObjectLocation sourceFileRoute(String root, StorageType provider, String endpoint, String region,
+            boolean pathStyle, boolean tls, Map<String, String> credentials) {
+        var origin = java.net.URI.create(endpoint);
+        if (origin.getHost() == null || origin.getRawUserInfo() != null || origin.getRawQuery() != null
+                || origin.getRawFragment() != null || !java.util.Set.of("", "/").contains(origin.getRawPath())
+                || !(tls ? "https" : "http").equals(origin.getScheme()) || region.isBlank()) {
+            throw new SecurityException("Exact source-file route requires explicit admitted endpoint and region");
+        }
+        return ObjectLocation.forRoot(ExactSourceReadContract.REVISION_PROFILE, provider, root, endpoint, region,
+                credentials, Map.of("path-style-access", Boolean.toString(pathStyle)));
+    }
+
+    private static Map<String, String> credentials(String accessKey, String secretKey, String token) {
+        if (accessKey.isBlank() || secretKey.isBlank()) {
+            throw new SecurityException("Exact revision requires the admitted Worker credentials");
+        }
+        var credentials = new java.util.HashMap<String, String>();
+        credentials.put("access-key-id", accessKey);
+        credentials.put("secret-access-key", secretKey);
+        if (!token.isEmpty()) credentials.put("session-token", token);
+        return credentials;
+    }
+
+    private static void requireQualifiedS3(ByteString scope, ObjectStoreExecutionBinding storage) {
+        if (scope.size() != 32 || !storage.hasS3() || storage.hasOss()) {
+            throw new SecurityException("Exact revision scope differs from its admitted storage provider");
+        }
+    }
+
+    private static ObjectLocation location(String profile, String rootUri, ObjectStoreExecutionBinding storage,
+            Map<String, String> credentials) {
+        var settings = storage.getS3();
+        return ObjectLocation.forRoot(profile, StorageType.S3, rootUri,
+                settings.getEndpoint(), settings.getRegion(), credentials,
+                Map.of("path-style-access", Boolean.toString(settings.getPathStyleAccess())));
+    }
+
+    private static void verify(ByteString scope, ObjectLocation location) {
+        if (!Sha256Digests.equalSha256(location.revisionScopeSha256(), HexFormat.of().formatHex(scope.toByteArray()))) {
+            throw new SecurityException("Exact revision scope differs from the actual admitted storage route");
+        }
+    }
+}

@@ -185,6 +185,9 @@ VeloxTaskRunner::VeloxTaskRunner(
   if (!config_.function_registry) {
     throw std::invalid_argument("VeloxTaskRunner requires an admitted owned function registry");
   }
+  if (config_.max_drivers <= 0) {
+    throw std::invalid_argument("VeloxTaskRunner requires a positive resolved driver count");
+  }
   if (config_.is_result_task && config_.executor_handle > 0 && !config_.failure_reporter) {
     throw std::invalid_argument("A bound result task requires its failure reporter");
   }
@@ -429,10 +432,8 @@ void VeloxTaskRunner::start(const std::vector<split::SplitConfig>& splits) {
       facebook::velox::core::QueryConfig{std::move(query_config_values), config_.function_registry, serdeFactory},
       std::move(connectorConfigs), asyncCache, std::move(taskPool));
 
-  // Execution mode: always parallel. PlanExecutionDriver enforces
-  // max_drivers >= 2, and parallel mode (Task::start() +
-  // taskCompletionFuture()) delegates scheduling to Velox's internal
-  // executor, correctly handling multi-pipeline plans (JOIN/agg).
+  // Parallel mode is selected explicitly, independent of the resolved
+  // driver count. Task::start() schedules all pipelines on the executor.
   auto execMode = facebook::velox::exec::Task::ExecutionMode::kParallel;
 
   // Create ShuffleBatchSerializer for shuffle tasks.
@@ -528,6 +529,17 @@ void VeloxTaskRunner::start(const std::vector<split::SplitConfig>& splits) {
         auto kShufflePushTimeout =
             std::chrono::milliseconds(self->config_.shuffle_push_timeout_ms);
 
+        auto rejectDelivery = [&] {
+          // Incomplete output is a producer failure, not user cancellation.
+          // The runner's cancellation shortcut reports normal termination to
+          // PlanExecutionDriver; that would allow an incomplete prefix to commit.
+          self->shuffle_queue_->abort();
+          throw std::runtime_error(
+              "Shuffle queue rejected a required page (query_id=" +
+              self->config_.query_id + ", task_id=" +
+              self->config_.task_id + ")");
+        };
+
         if (self->config_.num_shuffle_partitions > 1) {
           if (!self->config_.shuffle_output_spec) {
             throw std::runtime_error(
@@ -538,32 +550,21 @@ void VeloxTaskRunner::start(const std::vector<split::SplitConfig>& splits) {
           if (distribution != ShuffleOutputSpec::Distribution::HASH) {
             const auto numRows = vector->size();
             const auto numPartitions = self->config_.num_shuffle_partitions;
-            std::vector<std::vector<facebook::velox::vector_size_t>> partitionRows(
-                numPartitions);
-            if (distribution == ShuffleOutputSpec::Distribution::BROADCAST) {
-              for (int32_t pid = 0; pid < numPartitions; ++pid) {
-                partitionRows[pid].reserve(numRows);
-                for (facebook::velox::vector_size_t row = 0; row < numRows; ++row) {
-                  partitionRows[pid].push_back(row);
-                }
-              }
-            } else {
+            const bool broadcast = distribution == ShuffleOutputSpec::Distribution::BROADCAST;
+            std::vector<std::vector<facebook::velox::vector_size_t>> partitionRows;
+            if (!broadcast) {
+              partitionRows.resize(numPartitions);
               const uint64_t first = self->shuffle_next_row_.fetch_add(numRows);
               for (facebook::velox::vector_size_t row = 0; row < numRows; ++row) {
                 partitionRows[(first + row) % numPartitions].push_back(row);
               }
             }
             for (int32_t pid = 0; pid < numPartitions; ++pid) {
-              if (!partitionRows[pid].empty() &&
-                  !self->shuffle_accumulator_->accumulate(
-                      pid, vector, std::move(partitionRows[pid]))) {
-                self->cancelled_.store(true);
-                std::lock_guard<std::mutex> lock(self->error_mutex_);
-                self->error_message_ =
-                    "Shuffle accumulator flush timed out (query_id=" +
-                    self->config_.query_id + ", task_id=" +
-                    self->config_.task_id + ")";
-                break;
+              const bool delivered = broadcast
+                  ? self->shuffle_accumulator_->accumulateAll(pid, vector)
+                  : self->shuffle_accumulator_->accumulate(pid, vector, std::move(partitionRows[pid]));
+              if (!delivered) {
+                rejectDelivery();
               }
             }
             return facebook::velox::exec::BlockingReason::kNotBlocked;
@@ -585,20 +586,10 @@ void VeloxTaskRunner::start(const std::vector<split::SplitConfig>& splits) {
           const auto singlePartition = partitioner->partition(*vector, partitions);
 
           if (singlePartition.has_value()) {
-            // All rows in one partition — accumulate as a single chunk.
-            std::vector<facebook::velox::vector_size_t> allRows(numRows);
-            for (facebook::velox::vector_size_t i = 0; i < numRows; ++i) {
-              allRows[i] = i;
-            }
-            if (!self->shuffle_accumulator_->accumulate(
-                    static_cast<int32_t>(singlePartition.value()),
-                    vector, std::move(allRows))) {
-              self->cancelled_.store(true);
-              std::lock_guard<std::mutex> lock(self->error_mutex_);
-              self->error_message_ =
-                  "Shuffle accumulator flush timed out (query_id=" +
-                  self->config_.query_id +
-                  ", task_id=" + self->config_.task_id + ")";
+            // The whole vector already is the admitted row selection.
+            if (!self->shuffle_accumulator_->accumulateAll(
+                    static_cast<int32_t>(singlePartition.value()), vector)) {
+              rejectDelivery();
             }
           } else {
             auto numPartitions = self->config_.num_shuffle_partitions;
@@ -626,36 +617,21 @@ void VeloxTaskRunner::start(const std::vector<split::SplitConfig>& splits) {
               // The accumulator retains its own row selections across callbacks.
               if (!self->shuffle_accumulator_->accumulate(
                       pid, vector, partition_rows[pid])) {
-                self->cancelled_.store(true);
-                std::lock_guard<std::mutex> lock(self->error_mutex_);
-                self->error_message_ =
-                    "Shuffle accumulator flush timed out (query_id=" +
-                    self->config_.query_id +
-                    ", task_id=" + self->config_.task_id + ")";
-                break;
+                rejectDelivery();
               }
             }
           }
         } else {
           // Single partition: serialize into canonical bounded pages.
           auto* pool = vector->pool();
-          auto serialized_batches =
-              self->shuffle_writer_->serializeBatches(vector, pool);
-          for (auto& serialized : serialized_batches) {
-            shuffle::ShuffleBatch batch;
-            batch.partition_id = 0;
-            batch.data = std::move(serialized.data);
-            batch.row_count = serialized.row_count;
-            if (!self->shuffle_queue_->push(
-                    std::move(batch), kShufflePushTimeout)) {
-              self->cancelled_.store(true);
-              std::lock_guard<std::mutex> lock(self->error_mutex_);
-              self->error_message_ =
-                  "Shuffle batch push timed out (query_id=" +
-                  self->config_.query_id +
-                  ", task_id=" + self->config_.task_id + ")";
-              break;
-            }
+          const bool delivered = self->shuffle_writer_->forEachSerializedBatch(
+              vector, pool, self->shuffle_queue_->maximumPayloadBytes(),
+              [&](shuffle::SerializedShuffleSlice page) {
+                return self->shuffle_queue_->push(
+                    shuffle::ShuffleBatch{0, std::move(page.data), page.row_count}, kShufflePushTimeout);
+              });
+          if (!delivered) {
+            rejectDelivery();
           }
         }
 
@@ -935,6 +911,9 @@ void VeloxTaskRunner::start(const std::vector<split::SplitConfig>& splits) {
 }
 
 void VeloxTaskRunner::cancel() {
+  // A Driver may be waiting for serialized shuffle queue credit. Wake it
+  // before waiting for Velox to cancel; abort() never changes COMMITTED.
+  if (shuffle_queue_) shuffle_queue_->abort();
   cancelled_.store(true);
   revokeResultOutput();
   if (velox_task_) {
@@ -954,6 +933,7 @@ void VeloxTaskRunner::releaseTaskAndWaitForDeletion() {
   // the executor necessarily releases its last Driver/DriverCtx reference.
   // Keep this runner (and its plan-conversion pool holders) alive while the
   // Task destructor clears the plan and all vectors backed by those pools.
+  if (shuffle_queue_) shuffle_queue_->abort();
   cancelled_.store(true);
   revokeResultOutput();
   velox_task_->requestCancel().wait();
@@ -967,10 +947,7 @@ void VeloxTaskRunner::releaseTaskAndWaitForDeletion() {
 }
 
 bool VeloxTaskRunner::startInitializedTask() {
-  const int32_t drivers = config_.max_drivers_override > 0
-      ? config_.max_drivers_override
-      : config_.max_drivers;
-  velox_task_->start(drivers);
+  velox_task_->start(config_.max_drivers);
   if (!result_queue_ || cancelled_.load()) return false;
   if (result::FlightResultServer::markTaskOutputReady(config_.task_id)) return true;
   if (cancelled_.load()) return false;

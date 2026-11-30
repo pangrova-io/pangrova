@@ -58,6 +58,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog {
     private static final int RESERVATION_OWNER_INCARNATION_PARAMETER = 18;
     private static final int RESERVATION_OWNER_TOKEN_PARAMETER = 19;
     private static final int RESERVATION_INHERITED_PARAMETER = 20;
+    private static final int RESERVATION_SCOPE_PARAMETER = 21;
     private static final int HEAD_ROWS_PARAMETER = 11;
     private static final int HEAD_SCHEMA_PARAMETER = 12;
     private static final int HEAD_PAYLOAD_PARAMETER = 13;
@@ -264,6 +265,9 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog {
                     accepted = mapSnapshot(result);
                 }
             }
+            if (operation != JdbcRetainedSourceSnapshotAuthority.Operation.RELEASE) {
+                requireSnapshotScope(connection, accepted);
+            }
             if (!java.util.HexFormat.of().formatHex(accepted.table().schemaSha256())
                     .equals(identity.schemaFingerprint())) {
                 throw new IllegalStateException("Retained source schema differs from accepted membership");
@@ -321,13 +325,24 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog {
             JdbcSourceNamespace.requireCurrent(connection, deployment, base.datasetUri());
             var baseSnapshot = base.version() == 0 ? Optional.<AcceptedSourceSnapshot>empty()
                 : Optional.of(exactSnapshot(connection, base).reference());
+            var authority = JdbcSourceRevisionReceipts.findAuthority(connection, context.commitFingerprint());
+            var originalAuthority = authority.orElse(null);
+            if (originalAuthority == null) {
+                String scope = JdbcSourceNamespace.exactRevisionScope(connection, deployment, base.datasetUri());
+                originalAuthority = JdbcSourceRevisionReceipts.Authority.newReservation(scope);
+            }
             var reservation = new SourcePublicationReservation(base, context.executionId(),
                 context.commitFingerprint(),
-                "_pangrova/prepared/" + context.commitFingerprint() + ".manifest", baseSnapshot);
+                "_pangrova/prepared/" + context.commitFingerprint() + ".manifest", baseSnapshot,
+                originalAuthority.scope(), originalAuthority.protocol());
             insertReservation(connection, reservation, intent);
-            requireReservation(connection, reservation, false);
+            // Historical V1/V2 reservations retain their original proof protocol on recovery.
+            var stored = JdbcSourceRevisionReceipts.requireAuthority(connection, reservation.fingerprint());
+            var original = reservation.withRevisionAuthority(stored.scope(), stored.protocol());
+            requireReservation(connection, original, false);
+            requireScopedReservation(connection, original);
             requireExecutionOwner(connection, expected);
-            return reservation;
+            return original;
         });
     }
 
@@ -337,6 +352,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog {
         ExecutionAnchor expected = currentOwner.apply(reservation.executionId());
         return preparationTransaction(reservation, expected, connection -> {
             String state = requireReservation(connection, reservation, true);
+            requireScopedReservation(connection, reservation);
             if (!(state.equals("PREPARING") || state.equals("PREPARED"))) {
                 throw new IllegalStateException("Preparation cannot cross source publication or abort barrier");
             }
@@ -350,6 +366,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog {
         ExecutionAnchor expected = currentOwner.apply(reservation.executionId());
         preparationTransaction(reservation, expected, connection -> {
             requireReservation(connection, reservation, true);
+            requireScopedReservation(connection, reservation);
             JdbcSourcePreparationInvocations.acknowledge(connection, reservation, invocation, responseSha256);
             return null;
         });
@@ -389,6 +406,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog {
             requireBase(head(connection, reservation.base().key(), true), reservation.base());
             JdbcSourceNamespace.requireCurrent(connection, deployment, reservation.base().datasetUri());
             String state = requireReservation(connection, reservation, false);
+            requireScopedReservation(connection, reservation);
             if (!(state.equals("PREPARING") || state.equals("PREPARED"))) {
                 throw new IllegalStateException("Source object pages require an unpublished candidate");
             }
@@ -415,6 +433,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog {
             requireIncarnation(current, reservation.base());
             JdbcSourceNamespace.requireCurrent(connection, deployment, current.datasetUri());
             String state = requireReservation(connection, reservation, true);
+            requireScopedReservation(connection, reservation);
             if (state.equals("ACCEPTED")) {
                 SourceSnapshot accepted = byFingerprint(connection, reservation.base(), reservation.fingerprint())
                     .orElseThrow();
@@ -477,6 +496,9 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog {
         return preparationTransaction(reservation, expected, connection -> {
             String state = requireReservation(connection, reservation, true);
             if (!(state.equals("ACCEPTED") || state.equals("ABORTED"))) return Optional.empty();
+            var authority = JdbcSourceRevisionReceipts.requireAuthority(connection, reservation.fingerprint());
+            JdbcSourceNamespace.requireCurrentScope(connection, deployment, reservation.base().datasetUri(),
+                    authority.scope());
             return JdbcSourceObjectCleanup.reserve(connection, reservation, state.equals("ACCEPTED"));
         });
     }
@@ -489,6 +511,9 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog {
             if (!(state.equals("ACCEPTED") || state.equals("ABORTED"))) {
                 throw new IllegalStateException("Object cleanup cannot cross an unpublished candidate");
             }
+            var authority = JdbcSourceRevisionReceipts.requireAuthority(connection, reservation.fingerprint());
+            JdbcSourceNamespace.requireCurrentScope(connection, deployment, reservation.base().datasetUri(),
+                    authority.scope());
             JdbcSourceObjectCleanup.complete(connection, reservation, batch);
             return null;
         });
@@ -563,7 +588,9 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog {
             statement.setLong(5, selector.version());
             try (var result = statement.executeQuery()) {
                 if (!result.next()) throw new IllegalStateException("Exact accepted source membership is absent");
-                return mapSnapshot(result);
+                var snapshot = mapSnapshot(result);
+                requireSnapshotScope(connection, snapshot);
+                return snapshot;
             }
         }
     }
@@ -579,7 +606,10 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog {
             statement.setString(4, base.key().tenant());
             statement.setString(5, base.tableId());
             try (var result = statement.executeQuery()) {
-                return result.next() ? Optional.of(mapSnapshot(result)) : Optional.empty();
+                if (!result.next()) return Optional.empty();
+                var snapshot = mapSnapshot(result);
+                requireSnapshotScope(connection, snapshot);
+                return Optional.of(snapshot);
             }
         }
     }
@@ -594,7 +624,8 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog {
             table.tableId(), table.generation(), table.datasetUri(), table.version(),
             result.getString("manifest_relative_path"), result.getBytes("manifest_sha256"), table.schemaSha256(),
             result.getLong("manifest_size"), result.getString("naming_scheme"), result.getString("fingerprint"),
-            result.getLong("catalog_revision"));
+            result.getLong("catalog_revision"),
+            java.util.Objects.toString(result.getString("exact_revision_scope_sha256"), ""));
         return new SourceSnapshot(table, reference);
     }
 
@@ -605,8 +636,8 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog {
             + "(fingerprint,execution_id,catalog_name,catalog_incarnation,catalog_revision,tenant_id,schema_name,"
             + "table_name,table_id,dataset_uri,generation,base_revision,base_version,state,manifest_relative_path,"
             + "published_version,schema_sha256,intent_owner_id,intent_owner_incarnation,"
-            + "intent_owner_token,inherited_membership) "
-            + "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'PREPARING',?,?,?,?,?,?,?) ON CONFLICT(fingerprint) DO NOTHING")) {
+            + "intent_owner_token,inherited_membership,exact_revision_scope_sha256,exact_receipt_protocol) "
+            + "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'PREPARING',?,?,?,?,?,?,?,?,?) ON CONFLICT(fingerprint) DO NOTHING")) {
             var base = reservation.base();
             statement.setString(1, reservation.fingerprint());
             statement.setString(2, reservation.executionId());
@@ -630,8 +661,29 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog {
             statement.setString(RESERVATION_INHERITED_PARAMETER,
                 intent.writeMode().equals("INSERT") && base.version() > 0
                 ? reservation.baseSnapshot().orElseThrow().membershipId() : null);
+            statement.setString(RESERVATION_SCOPE_PARAMETER, reservation.exactRevisionScopeSha256().isEmpty()
+                    ? null : reservation.exactRevisionScopeSha256());
+            statement.setObject(RESERVATION_SCOPE_PARAMETER + 1,
+                    reservation.receiptProtocol() == SourcePublicationReservation.WINNER_CHECKSUM_V3
+                        ? reservation.receiptProtocol() : null);
             statement.executeUpdate();
         }
+    }
+
+    private void requireScopedReservation(Connection connection, SourcePublicationReservation reservation)
+            throws SQLException {
+        var original = JdbcSourceRevisionReceipts.requireAuthority(connection, reservation.fingerprint());
+        if (!original.scope().equals(reservation.exactRevisionScopeSha256())
+                || original.protocol() != reservation.receiptProtocol()) {
+            throw new SecurityException("Managed source reservation differs from its original receipt authority");
+        }
+        JdbcSourceNamespace.requireCurrentScope(connection, deployment, reservation.base().datasetUri(),
+                original.scope());
+    }
+
+    private void requireSnapshotScope(Connection connection, SourceSnapshot snapshot) throws SQLException {
+        JdbcSourceNamespace.requireCurrentScope(connection, deployment, snapshot.reference().datasetUri(),
+                snapshot.reference().exactRevisionScopeSha256());
     }
 
     private String requireReservation(Connection connection, SourcePublicationReservation reservation,
@@ -730,6 +782,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog {
             .version(), 1)
             || !candidate.manifestRelativePath().equals(reservation.manifestRelativePath())
             || !candidate.membershipId().equals(reservation.fingerprint())
+            || !candidate.exactRevisionScopeSha256().equals(reservation.exactRevisionScopeSha256())
             || !Arrays.equals(candidate.schemaSha256(), base.schemaSha256())) {
             throw new IllegalArgumentException("Prepared source does not match reserved identity");
         }
@@ -813,6 +866,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog {
         return left.deployment().equals(right.deployment()) && left.tenant().equals(right.tenant())
             && left.tableId().equals(right.tableId()) && left.generation() == right.generation()
             && left.datasetUri().equals(right.datasetUri()) && left.version() == right.version()
+            && left.exactRevisionScopeSha256().equals(right.exactRevisionScopeSha256())
             && left.manifestRelativePath().equals(right.manifestRelativePath())
             && left.manifestSize() == right.manifestSize() && left.namingScheme().equals(right.namingScheme())
             && left.acceptedOriginRevision() == right.acceptedOriginRevision()

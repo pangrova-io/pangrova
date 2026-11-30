@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+from threading import Lock
 from collections.abc import Callable
 
 from .errors import PangrovaError, ProtocolError, _close_preserving
@@ -20,7 +21,11 @@ DEFAULT_FLIGHT_MESSAGE_BYTES = 64 * 1024 * 1024 + 64 * 1024
 
 
 class FlightBatchStream:
-    """A context-managed Flight reader; no automatic materialization or ticket retry."""
+    """A context-managed, single-consumer Flight reader with explicit cancellation.
+
+    Closing may interrupt an active read from another thread. This is not
+    support for concurrent next() calls, automatic materialization or retry.
+    """
 
     def __init__(self, endpoint: ResultEndpoint, *, timeout: float,
                  allow_insecure: bool, root_certificates: bytes | None,
@@ -42,6 +47,7 @@ class FlightBatchStream:
         except ImportError as exc:
             raise PangrovaError("Arrow streaming requires Flight-capable PyArrow") from exc
         self._on_close = on_close
+        self._state_lock = Lock()
         self._closed = False
         self._eof = False
         self._reader = None
@@ -61,11 +67,13 @@ class FlightBatchStream:
 
     @property
     def eof(self) -> bool:
-        return self._eof
+        with self._state_lock:
+            return self._eof
 
     def __enter__(self) -> FlightBatchStream:
-        if self._closed:
-            raise PangrovaError("Flight reader is closed")
+        with self._state_lock:
+            if self._closed:
+                raise PangrovaError("Flight reader is closed")
         return self
 
     def __exit__(self, exc_type, exc, traceback) -> None:
@@ -75,20 +83,35 @@ class FlightBatchStream:
         return self
 
     def __next__(self) -> RecordBatch:
-        if self._eof:
-            raise StopIteration
-        if self._closed:
-            raise PangrovaError("Flight reader is closed")
+        with self._state_lock:
+            if self._eof:
+                raise StopIteration
+            if self._closed:
+                raise PangrovaError("Flight reader is closed")
+            reader = self._reader
         try:
             while True:
-                chunk = self._reader.read_chunk()
-                if chunk.data is not None:
-                    if (chunk.data.num_rows > self._max_batch_rows
-                            or chunk.data.get_total_buffer_size() > self._max_batch_bytes):
-                        raise ProtocolError("Flight batch exceeds configured row or retained-byte limit")
-                    return chunk.data
+                chunk = reader.read_chunk()
+                batch = chunk.data
+                if batch is not None and (
+                        batch.num_rows > self._max_batch_rows
+                        or batch.get_total_buffer_size() > self._max_batch_bytes):
+                    raise ProtocolError("Flight batch exceeds configured row or retained-byte limit")
+                # A successful transport read may race cancellation, or
+                # contain only metadata. Do not publish another batch once
+                # the owner has closed the reader.
+                with self._state_lock:
+                    if self._closed:
+                        raise PangrovaError("Flight reader is closed")
+                    if batch is not None:
+                        return batch
         except StopIteration:
-            self._eof = True
+            with self._state_lock:
+                # Cancellation can terminate the transport iterator. Only a
+                # naturally exhausted, still-owned reader may establish EOF.
+                if self._closed:
+                    raise PangrovaError("Flight reader is closed") from None
+                self._eof = True
             self.close()
             raise
         except BaseException as primary:
@@ -96,15 +119,17 @@ class FlightBatchStream:
             raise
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
+        with self._state_lock:
+            if self._closed:
+                return
+            self._closed = True
+            reader, eof = self._reader, self._eof
         # Complete every cleanup step even when cancellation or connection
         # release itself fails; first failure remains the primary exception.
         primary = None
         try:
-            if self._reader is not None and not self._eof:
-                self._reader.cancel()
+            if reader is not None and not eof:
+                reader.cancel()
         except BaseException as exc:
             primary = exc
         try:

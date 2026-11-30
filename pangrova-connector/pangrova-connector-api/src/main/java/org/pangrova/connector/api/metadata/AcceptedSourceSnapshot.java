@@ -9,9 +9,19 @@ import org.pangrova.common.api.annotation.Experimental;
 public record AcceptedSourceSnapshot(SourceCatalogDeployment deployment, String tenant,
         String tableId, long generation, String datasetUri, long version, String manifestRelativePath,
         byte[] manifestSha256, byte[] schemaSha256, long manifestSize, String namingScheme, String membershipId,
-        long acceptedOriginRevision) {
+        long acceptedOriginRevision, String exactRevisionScopeSha256) {
+    /** Stable domain for the original managed source storage route; credentials are not part of it. */
+    public static final String REVISION_PROFILE = "managed-source-v2";
     private static final int MAX_RELATIVE_PATH_LENGTH = 8192;
     private static final int ASCII_UPPER_BOUND = 127;
+
+    public AcceptedSourceSnapshot(SourceCatalogDeployment deployment, String tenant,
+            String tableId, long generation, String datasetUri, long version, String manifestRelativePath,
+            byte[] manifestSha256, byte[] schemaSha256, long manifestSize, String namingScheme, String membershipId,
+            long acceptedOriginRevision) {
+        this(deployment, tenant, tableId, generation, datasetUri, version, manifestRelativePath,
+                manifestSha256, schemaSha256, manifestSize, namingScheme, membershipId, acceptedOriginRevision, "");
+    }
 
     public AcceptedSourceSnapshot {
         java.util.Objects.requireNonNull(deployment);
@@ -19,6 +29,9 @@ public record AcceptedSourceSnapshot(SourceCatalogDeployment deployment, String 
             throw new IllegalArgumentException("Accepted origin revision differs from current source deployment");
         }
         requireSourceIdentity(tenant, tableId, generation, datasetUri);
+        // Strict historical Lance output handles omit the optional scope field.
+        exactRevisionScopeSha256 = java.util.Objects.requireNonNullElse(exactRevisionScopeSha256, "");
+        requireRevisionScope(datasetUri, exactRevisionScopeSha256);
         if (version <= 0 || manifestSize <= 0 || manifestSize > 256L * 1024 * 1024
                 || manifestSha256.length != 32 || schemaSha256.length != 32
                 || !("V1".equals(namingScheme) || "V2".equals(namingScheme))
@@ -34,6 +47,14 @@ public record AcceptedSourceSnapshot(SourceCatalogDeployment deployment, String 
     }
     @Override public byte[] manifestSha256() { return manifestSha256.clone(); }
     @Override public byte[] schemaSha256() { return schemaSha256.clone(); }
+
+    /** An absent historical scope is not an observed storage generation. */
+    public static void requireRevisionScope(String datasetUri, String scope) {
+        if (scope == null || (!scope.isEmpty()
+                && (!datasetUri.startsWith("s3://") || !Sha256Digests.isSha256Hex(scope)))) {
+            throw new IllegalArgumentException("Invalid managed source exact storage scope");
+        }
+    }
 
     private static void requireSourceIdentity(String tenant, String tableId, long generation, String datasetUri) {
         if (tenant == null || tenant.isBlank() || tableId == null || tableId.isBlank() || generation <= 0

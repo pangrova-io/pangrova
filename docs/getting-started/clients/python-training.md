@@ -111,7 +111,10 @@ python examples/python/pytorch_arrow.py --queries /approved/queries.json \
   --column feature --column label --workers 0
 ```
 
-The example opens one process-local Client per DataLoader iterator, pulls one
+The example opens one process-local Client and a managed Query per DataLoader
+iterator. A graceful iterator close before terminal success closes the Flight
+reader and requests logical query cancellation; abrupt worker termination is
+not a synchronous cancellation or physical drain guarantee. It pulls one
 Arrow RecordBatch, validates nonnull numeric projection and converts only
 that batch to float32 tensors; a real application chooses its own numeric
 dtypes, especially for categorical labels. PyTorch's DataLoader uses `batch_size=None` because a

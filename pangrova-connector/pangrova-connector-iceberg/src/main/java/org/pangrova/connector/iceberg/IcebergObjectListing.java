@@ -64,7 +64,9 @@ final class IcebergObjectListing implements AutoCloseable, Serializable {
     Iterable<FileInfo> list(String prefix) {
         String directory = CatalogObjectScope.directory(scheme, root, prefix);
         String relative = directory.substring(root.length()).replaceAll("/+$", "");
-        synchronized (this) { requireOpen(); }
+        synchronized (this) {
+            requireOpen();
+        }
         return () -> new Pages(directory, relative);
     }
 
@@ -121,7 +123,9 @@ final class IcebergObjectListing implements AutoCloseable, Serializable {
 
         @Override
         public boolean hasNext() {
-            synchronized (IcebergObjectListing.this) { requireOpen(); }
+            synchronized (IcebergObjectListing.this) {
+                requireOpen();
+            }
             while (!current.hasNext() && !done) load();
             return current.hasNext();
         }

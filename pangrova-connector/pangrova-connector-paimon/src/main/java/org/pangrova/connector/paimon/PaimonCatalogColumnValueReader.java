@@ -3,7 +3,6 @@ package org.pangrova.connector.paimon;
 import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 
 import org.apache.paimon.catalog.Catalog;
-import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
@@ -31,7 +30,7 @@ final class PaimonCatalogColumnValueReader implements ColumnValueReader {
             Path file = new Path(dataFilePath);
             for (String database : catalog.listDatabases()) {
                 for (String tableName : catalog.listTables(database)) {
-                    Table table = PaimonTableIdentity.loadFresh(catalog, Identifier.create(database, tableName));
+                    Table table = PaimonTableIdentity.loadPhysical(catalog, database, tableName);
                     if (table instanceof FileStoreTable fileStoreTable
                             && belongsTo(file, fileStoreTable.location())) {
                         return new PaimonColumnValueReader(table)

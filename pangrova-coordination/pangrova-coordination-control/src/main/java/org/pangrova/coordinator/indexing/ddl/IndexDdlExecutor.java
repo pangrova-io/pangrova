@@ -163,12 +163,12 @@ public final class IndexDdlExecutor implements AutoCloseable {
             IndexDescriptor descriptor, CreateIndexStatement stmt, UserIdentity user,
             QualifiedTableName tableRef, String tenantId, String nativeAttempt) {
         try {
+            if (user == null || user.principal() == null || user.principal().isBlank()) {
+                throw new AccessDeniedException("Index build requires an authenticated subject");
+            }
             if (requiresNativeArtifact(descriptor.indexType())) {
-                deps.indexMetadataStore().registerNativeIndex(descriptor, nativeAttempt);
+                deps.indexMetadataStore().registerNativeIndex(descriptor, nativeAttempt, user.principal());
             } else {
-                if (user == null || user.principal() == null || user.principal().isBlank()) {
-                    throw new AccessDeniedException("Scalar index build requires an authenticated subject");
-                }
                 deps.indexMetadataStore().registerIndexWithBuildAuthority(descriptor, user.principal());
             }
             return null;

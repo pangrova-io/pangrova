@@ -5,7 +5,6 @@ import org.pangrova.coordinator.indexing.ddl.IndexSourceAuthority;
 import org.pangrova.indexing.build.DataFileInfo;
 import org.pangrova.indexing.config.ConsistencyConfig;
 import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
-import org.pangrova.persistence.indexing.api.metadata.IndexGenerationFormat;
 import org.pangrova.persistence.indexing.api.metadata.IndexGenerationManifest;
 import org.pangrova.connector.api.index.SnapshotAwareMetadata;
 import org.pangrova.connector.api.index.SnapshotDataFile;
@@ -18,6 +17,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.Instant;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -153,10 +153,11 @@ public final class IndexConsistencyChecker implements AutoCloseable {
             markReadyIndexStale(descriptor, "missing_active_generation_manifest");
             return;
         }
-        if (active != null && !IndexGenerationFormat.permitsScalarProjection(
-                descriptor, active.format().writerBuildId())) {
+        var incompatible = active == null ? Optional.<String>empty()
+                : IndexGenerationAdmission.incompatibility(descriptor, active);
+        if (incompatible.isPresent()) {
             if (!config.autoRebuildEnabled()) {
-                markReadyIndexStale(descriptor, "declared_projection_required");
+                markReadyIndexStale(descriptor, incompatible.orElseThrow());
                 return;
             }
             fullReplacement = true;
@@ -174,10 +175,10 @@ public final class IndexConsistencyChecker implements AutoCloseable {
         }
         boolean forward = advance != null && advance.relation() == SnapshotRelation.LEFT_ANCESTOR;
         var target = forward ? advance.targetFiles() : snapshotMetadata.listFilesAtSnapshot(currentSnapshot);
-        boolean retiredForDrift = active == null && descriptor.state() == IndexState.STALE
-                && descriptor.indexType().requiresNativeArtifact()
-                && "native_source_snapshot_changed".equals(descriptor.staleReason());
-        var indexed = retiredForDrift ? Set.<String>of() : coverageReader.read(descriptor, active);
+        // A failed initial build or a retired generation has no published base.
+        // Staging artifacts are not coverage, regardless of the STALE reason.
+        var indexed = active == null || (incompatible.isPresent() && descriptor.indexType().requiresNativeArtifact())
+                ? Set.<String>of() : coverageReader.read(descriptor, active);
         var coverage = new IndexSnapshotCoverage(target, indexed);
         recordCoverage(descriptor, config, currentSnapshot, coverage);
         boolean currentManifest = active != null && active.sourceSnapshot().equals(currentSnapshot);

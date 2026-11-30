@@ -113,6 +113,16 @@ class PaimonSnapshotCommitPolicyTest {
                 .hasMessageContaining("does not match");
     }
 
+    @Test
+    void formatDataLengthsCannotBeReplacedByProviderAcknowledgments() {
+        var head = head("oss");
+        var all = objects(head, "rev");
+        var selected = all.stream().map(x -> new CatalogObjectMembership.Required(x.uri(),
+                x.uri().endsWith("/data") ? x.bytes() + 1 : x.bytes())).iterator();
+        assertThatThrownBy(() -> PaimonSnapshotCommitPolicy.verifySelection(head, snapshot(1, Map.of(), WRITE),
+                selected, all.iterator())).hasMessageContaining("does not match");
+    }
+
     static PaimonSnapshotCommitPolicy.Claim claim(CommitTableRequest request) {
         return new PaimonSnapshotCommitPolicy.Claim(request.getSnapshot().commitUser(),
                 PaimonSnapshotCommitPolicy.requestDigest(request));

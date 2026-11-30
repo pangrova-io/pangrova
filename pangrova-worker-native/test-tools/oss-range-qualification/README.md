@@ -1,86 +1,107 @@
-# Native OSS exact-range qualification
+# Native OSS exact-version range qualification
 
-This Linux suite exercises the Worker-local `OssRangeReader` with the **actual
-generated task contract**, the pinned [official OSS C++ SDK 1.10.1](https://github.com/aliyun/aliyun-oss-cpp-sdk/tree/c42600fb0b2057494ae3b77b93afeff42dfba0a4)
-as V4 signer, and libcurl as bounded HTTPS transport. The suite builds the same
-source a Native adapter would use: there is no second signer or range reader
-in the test. It does **not** register OSS as a supported public Worker backend.
+This isolated Linux component evaluates the stable official [OSS C++ SDK
+1.10.1](https://github.com/aliyun/aliyun-oss-cpp-sdk/tree/c42600fb0b2057494ae3b77b93afeff42dfba0a4)
+for [V4 signing](https://www.alibabacloud.com/help/en/oss/developer-reference/add-signatures-to-urls)
+and libcurl for bounded HTTPS transport. It compiles the actual private
+`OssScopedVersionReader` provider implementation against the existing
+`ScopedObjectVersionReader` SPI and canonical DataSplit/Worker-local storage
+types. The default Worker build and public Native dispatch **do not** link or
+select this provider. No cloud credentials or cloud requests are required.
 
 ## Run
 
-Install Git, a C++20 compiler, CMake 3+, Ninja, Python 3.9+, OpenSSL including
-the CLI, TLS/async-DNS libcurl 7.85+ development files, pkg-config and matching
-protoc/C++ protobuf development files. Run `./run.sh`. You can set
-`QUALIFY_CACHE`, `CMAKE_BIN`, `NINJA_BIN`, `PROTOC_BIN`, `CXX`, `JOBS` and
-`PKG_CONFIG_PATH`. No cloud account or credentials are needed. The SDK builds
-from its exact Git archive into the cache. The deprecation exception applies
-only to the pinned SDK; first-party C++ builds with `-Wall -Wextra -Werror`.
-Regenerating current messages with a system compiler is a component check,
-**not** a substitute for the pinned full Worker build.
+Install git, a C++20 compiler, CMake 3+, Ninja, Python 3, OpenSSL, libcurl
+7.85+ development files with TLS and asynchronous DNS, and a compatible
+protoc/C++ protobuf development package. Run `./run.sh` here. The script
+verifies the pinned SDK commit, builds outside the repository, generates C++
+from the current canonical protocol tree, then compiles the private provider.
+Set `QUALIFY_CACHE`, `CMAKE_BIN`, `NINJA_BIN`, `CXX`, `PROTOC_BIN`,
+`PKG_CONFIG_PATH` or `JOBS` if needed. The GCC warning override applies only
+to the pinned SDK's deprecated libcurl calls, not first-party sources.
 
-## Authority and limits
+## What is verified
 
-* Select exactly one Worker-local authority matching the authenticated tenant
-  and catalog revision, incarnation and fingerprint of an admitted task split.
-  Require typed OSS settings and a normalized OSS warehouse. The returned
-  immutable object handle retains that scoped session and a warehouse-relative
-  key, opaque non-null version and expected object length. No per-read endpoint,
-  signer or credentials can be supplied. The SDK is restricted to signing;
-  SDK network I/O and ambient SDK logging are disabled.
-* One shared lease caps calls and the **sum of bytes in flight** across objects.
-  Saturation returns BUSY before signing or issuing a GET, instead of buffering
-  requests. Credit stays held through physical local transfer completion.
-  Borrow the caller's destination exclusively until return; a failed read does
-  not publish bytes and erases any partial write. Every admitted range also
-  charges the existing Native task-wide cumulative read budget. Share the
-  same budget object from the admitted Worker task across credential leases,
-  metadata and payload adapters; never derive a second budget from a split.
-  Budget exhaustion fails before signing/network entry. Failure is charged
-  at admission and only exact completion records returned bytes. The
-  per-lease in-flight cap is not a global process-memory ceiling.
-* Bound a positive range by the expected object length, 8 MiB, the caller's
-  deadline, admitted task deadline, lease expiry and 60 seconds. Nonempty transfers need at least
-  one whole second remaining for V4 signing. Pin the SDK-produced origin, TLS
-  chain and host. Path-style and virtual-hosted addresses are distinct. There
-  is no proxy, netrc, redirect, connection reuse, automatic retry or implicit
-  move to the latest version. The presigned URL stays in memory and must
-  never appear in a receipt or a diagnostic.
-* Before admitting any body, require status 206 and one exact Content-Length,
-  Content-Range including total length, and version ID. Limit response headers
-  to 16 KiB; reject transfer encoding, nonidentity content encoding and invalid
-  framing. Unexpected full-object and error responses are aborted at headers,
-  not accumulated or drained.
-* Retire individual leases on rotation. The common TaskObjectReadBudget
-  cancellation/drain fence also stops all attached credential generations,
-  and includes their completed accounting when it returns. Neither fence
-  establishes remote deletion rights.
-  The qualified subset excludes ambiguous URI spellings, encoded separators,
-  raw percent signs in keys and unsupported endpoints such as IPv6 literals.
+- A complete original whole-file Iceberg Parquet DataSplit carries its exact
+  provider, bucket/key, version, length, original catalog deployment and
+  SHA-256 of the frozen warehouse route. The same framing as the Java
+  filesystem contract is checked independently in Native; a separate original
+  version has a separate identity. Tenant, catalog, URI, provider, endpoint,
+  region, addressing mode or scope drift fails before I/O. No arbitrary key,
+  version, credentials, signed URL or latest lookup after lease creation.
+- A signer-only SDK instance uses explicit synthetic credentials and
+  a typed region/endpoint. The real GET is signed with OSS V4 and an STS
+  token; the fixture independently verifies the full HMAC over actual
+  wire query, canonical object key and required OSS headers, including
+  `x-oss-range-behavior: standard`. It checks that the requested old version
+  remains old after a replacement. No S3 alias. The SDK's presigned URL is
+  an in-process bearer for the original version, not necessarily only the
+  requested range; it never leaves the provider call or diagnostics.
+- HTTPS with a test-only ephemeral trusted root; both path-style and
+  literal virtual-host routes, Unicode/escaped key and version, wrong SAN
+  and missing trust. Explicit no proxy, redirect, retry, netrc or content
+  decoding. Fresh HTTP/1.1 connections prevent hidden stale-connection or
+  HTTP/2 stream replay in this cohort. Each borrowed destination is at most
+  8 MiB and receives bytes only on exact 206, unique Content-Length,
+  Content-Range including total size, and original version ID. Bad status
+  or headers (including 128 GiB declared error bodies) abort before body;
+  header aggregate capped at 16 KiB. Truncation erases partial payload.
+- The generic `ScopedVersionReadLease` selects exactly one Worker-local
+  authority using the existing catalog/tenant selector, and wraps the
+  provider-neutral reader with the existing `StorageReadLease`. A lease
+  caps simultaneous calls and the sum of admitted bytes **in flight**;
+  saturation returns BUSY before signing/network, without buffering. Every
+  admitted range charges the same task-wide `TaskObjectReadBudget` as
+  other Native metadata/payload paths. The provider invokes the shared
+  call-start callback immediately before the joined transfer. No separate
+  provider quota is created. The private DWIO `ExactSourceReadFile` owns its
+  own existing logical budget boundary; do not nest both admission paths
+  for the same read.
+- A range must fit the original object, 8 MiB, caller deadline, authenticated
+  task deadline, credential lease expiry and the provider's fixed 30-second
+  transfer cap. Nonempty signing needs at least one whole second remaining.
+  Two coordinated TLS lifecycle runs preserve the prior saturation, budget
+  exhaustion, credential rotation and independent lease revoke versus
+  common task cancellation/drain assertions. An already admitted non-OSS
+  operation spends the same budget; actual successful bytes, unsuccessful
+  starts and final active-read count are checked. A separately stalled
+  transfer stops at the earlier deadline. No detached writer remains.
+- The exact canonical Java receipt excludes raw percent-encoded warehouse
+  or object keys. Former arbitrary relative-key qualification is therefore
+  now a negative authority test; a Unicode canonical key still exercises
+  official SDK URL escaping and full signature validation.
+- A separate benchmark creates an actual random 64 MiB source and compares
+  all bytes through SHA-256 for three passes at 1 MiB versus 8 MiB per GET.
+  It reports TLS loopback throughput including official signing, GET,
+  validation and hashing and client process RSS. It is not a live OSS or
+  Worker performance measurement. Large virtual offsets are covered
+  separately, not physical 128 GiB transfer.
 
-## Evidence and exclusions
+## Production gates and dependency compatibility
 
-The server uses a new self-signed loopback TLS certificate and synthetic STS
-credentials. It inspects V4 field shape, region, version identity, addressing
-and exact intervals. **It does not authenticate signatures as Alibaba OSS
-would.** Seventeen protocol requests cover valid paths, wrong range/version/
-size, missing trust, malformed status/framing, denied access and truncation;
-TLS failures do not count as HTTP requests. The successful 4-byte tail is from
-a **logical** 128 GiB + 5 byte object, not a large-file throughput claim.
+The default Native C++ engine source group compiles `.cpp` files; this
+private `.cc` provider is explicitly compiled only by the qualification
+script. The shared SPI is the same one used by the private S3 reader;
+neither ordinary task admission nor path-only caches/prefetch have changed.
 
-Two coordinated TLS lifecycle runs keep a response open. A second call cannot
-enter the saturated lease, a rotated STS session shares the same cumulative
-task budget, a previously admitted non-OSS operation spends that budget, and
-exhaustion rejects further reads before any request reaches the service.
-Credential revocation alone drains its old operation; common task cancellation
-instead stops both old and current generation. The final statistics count
-both the exact returned bytes and the unsuccessful active request, and a
-separately stalled request stops at its deadline. Another fixture reads a **real 64 MiB file** in 1 MiB and 8 MiB ranges,
-with SHA-256 verification on each of three passes per size. Reported throughput
-includes signing, TLS handshakes, GET and hashing; RSS is client-only. Repeated
-reads are cache-warm at concurrency one, not cloud or format benchmarks.
+The official [OSS SDK overview](https://www.alibabacloud.com/help/en/oss/developer-reference/overview-63/)
+does not list a supported Rust SDK; C++ V2 is still described as preview in
+the [release notes](https://www.alibabacloud.com/help/en/oss/release-notes).
+Use the verified stable C++ release for this component. A full Worker must
+link a pinned hermetic SDK against the **same** libcurl/OpenSSL as Velox,
+coordinate SDK global curl initialization/shutdown and symbol visibility,
+and qualify the locked Linux and macOS ABI. Do not import a second TLS
+library, SDK HTTP retry path or global shutdown owner simply because an
+isolated system-link test passes.
 
-Activation still requires the pinned Native/JNI build, scoped Velox/Lance
-integration, verified task-owner/lease construction and memory accounting, credential renewal, actual S3 and OSS
-provider and format lifecycle tests, multipart recovery, exact retention/GC
-proofs, performance and soak. A versioned OSS write is not S3 conditional
-create; do not infer CAS from a successful GET or use HEAD followed by PUT.
+The typed route presently distinguishes only path-style and virtual-host
+addressing. Alibaba's [SDK guidance](https://www.alibabacloud.com/help/en/oss/user-guide/oss-sdk-quick-start)
+requires a custom domain for certain mainland-China users. A CNAME-specific
+addressing mode must be explicitly represented and independently qualified;
+do not reinterpret an existing route or its digest. Full real OSS and S3
+cloud TLS/versioning, credential lifecycle, actual distributed DWIO and
+Lance/Paimon/Iceberg integration, cache identity, cancellation/drain,
+resource limits, connection pooling/retry accounting, performance/long-soak,
+and independently proven write/commit/GC semantics are still required
+before public activation. A successful GET does not prove versioned
+overwrite CAS, multipart fencing, retention or deletion authority.

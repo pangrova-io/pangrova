@@ -70,6 +70,13 @@ final class JdbcIndexDescriptorStore extends JdbcIndexMetadataStoreBase {
         registerIndex(descriptor, null, null, requireCanonicalAttempt(attemptId));
     }
 
+    void registerNativeIndex(IndexDescriptor descriptor, String attemptId, String principal) {
+        if (!descriptor.indexType().requiresNativeArtifact() || principal == null || principal.isBlank()) {
+            throw new AccessDeniedException("Native index requires its exact authenticated build subject");
+        }
+        registerIndex(descriptor, principal, exactScope(descriptor), requireCanonicalAttempt(attemptId));
+    }
+
     private void registerIndex(IndexDescriptor descriptor, String principal,
                                DeferredAuthorizationScope scope, String attemptId) {
         String sql = "INSERT INTO index_descriptors "
@@ -130,7 +137,7 @@ final class JdbcIndexDescriptorStore extends JdbcIndexMetadataStoreBase {
                 throw failure;
             }
         } catch (SQLException failure) {
-            throw new MetastoreException("Failed to authorize scalar index build", failure);
+            throw new MetastoreException("Failed to authorize index build", failure);
         }
     }
 
@@ -186,12 +193,12 @@ final class JdbcIndexDescriptorStore extends JdbcIndexMetadataStoreBase {
             statement.setString(1, descriptor.indexId());
             try (ResultSet row = statement.executeQuery()) {
                 if (!row.next()) {
-                    throw new AccessDeniedException("Scalar index no longer exists");
+                    throw new AccessDeniedException("Index no longer exists");
                 }
                 String principal = row.getString("build_principal");
                 byte[] bytes = row.getBytes("build_authorization_scope");
                 if (principal == null || principal.isBlank() || bytes == null) {
-                    throw new AccessDeniedException("Scalar index has no durable build authority");
+                    throw new AccessDeniedException("Index has no durable build authority");
                 }
                 DeferredAuthorizationScope actual = decodeScope(bytes);
                 if (!descriptor.tenantId().equals(row.getString("tenant_id"))
@@ -202,7 +209,7 @@ final class JdbcIndexDescriptorStore extends JdbcIndexMetadataStoreBase {
                                 IndexMetadataMapper.fromJsonList(row.getString("column_names")))
                         || !descriptor.indexType().name().equals(row.getString("index_type"))
                         || !actual.equals(exactScope(descriptor))) {
-                    throw new AccessDeniedException("Scalar index differs from its durable build authority");
+                    throw new AccessDeniedException("Index differs from its durable build authority");
                 }
                 if (!requireCurrentGrant && !IndexState.DROPPED.name().equals(row.getString("state"))) {
                     throw new AccessDeniedException("Index is no longer DROPPED for cleanup");
@@ -240,7 +247,7 @@ final class JdbcIndexDescriptorStore extends JdbcIndexMetadataStoreBase {
         try {
             return DeferredAuthorizationScopeCodec.decode(bytes);
         } catch (IllegalArgumentException corrupt) {
-            throw new AccessDeniedException("Scalar index build authority is corrupt");
+            throw new AccessDeniedException("Index build authority is corrupt");
         }
     }
 

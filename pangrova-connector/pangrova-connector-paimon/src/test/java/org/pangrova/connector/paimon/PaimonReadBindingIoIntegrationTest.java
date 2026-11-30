@@ -13,7 +13,9 @@ import org.apache.paimon.stats.ColStats;
 import org.apache.paimon.stats.Statistics;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.types.DataTypes;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.connector.api.enums.MetadataTableKind;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -25,6 +27,9 @@ import org.pangrova.connector.api.metadata.DynamicFilter;
 import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.metadata.table.RelationName;
+import org.pangrova.connector.paimon.handle.PaimonTableHandle;
+import org.pangrova.connector.paimon.handle.PaimonSystemTableHandle;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.connector.api.query.ConnectorQueryOperation;
 import org.pangrova.connector.api.session.ConnectorSession;
@@ -129,6 +134,62 @@ class PaimonReadBindingIoIntegrationTest {
             assertThatThrownBy(() -> plan(splits, metadata, binding, session, constraint))
                     .isInstanceOfSatisfying(ConnectorException.class, failure -> assertThat(failure.getErrorCode())
                             .isEqualTo(PangrovaErrorCode.CONNECTOR_SNAPSHOT_NOT_FOUND));
+        }
+    }
+
+    @Test
+    void typedLiteralAndSystemRelationCoexistThroughPhysicalSplitPlanning() throws Exception {
+        try (var catalog = new FileSystemCatalog(new LocalFileIO(), new Path(warehouse.toString()));
+                var registry = new PaimonSplitRegistry()) {
+            catalog.createDatabase("db", false);
+            var base = new Identifier("db", "orders", null, null);
+            var literal = new Identifier("db", "orders$snapshots", null, null);
+            catalog.createTable(base, Schema.newBuilder().column("id", DataTypes.BIGINT())
+                    .option("bucket", "-1").option("file.format", "parquet").build(), false);
+            catalog.createTable(literal, Schema.newBuilder().column("literal_id", DataTypes.BIGINT())
+                    .option("bucket", "-1").option("file.format", "parquet").build(), false);
+            write((FileStoreTable) catalog.getTable(base), GenericRow.of(11L));
+            write((FileStoreTable) catalog.getTable(literal), GenericRow.of(22L));
+            write((FileStoreTable) catalog.getTable(literal), GenericRow.of(33L));
+
+            var metadata = new PaimonMetadata(catalog, "audit", registry);
+            var session = new ReadSession();
+            metadata.beginQuery(session);
+            var physicalName = RelationName.physical("orders$snapshots");
+            var metadataName = RelationName.metadata("orders", MetadataTableKind.SNAPSHOTS);
+            assertThat(physicalName.displayName()).isEqualTo(metadataName.displayName());
+            assertThat(physicalName).isNotEqualTo(metadataName);
+            var physical = metadata.discoverRelation(session, "db", physicalName);
+            var system = metadata.discoverRelation(session, "db", metadataName);
+            assertThat(physical.handle()).isInstanceOf(PaimonTableHandle.class);
+            var systemHandle = (PaimonSystemTableHandle) system.handle();
+            assertThat(systemHandle.baseTable().tableName()).isEqualTo("orders");
+            assertThat(metadata.getTableHandle(session, new SchemaTableName("db", "orders$snapshots")))
+                    .isInstanceOf(PaimonSystemTableHandle.class);
+
+            var physicalRead = physical.binder().bind(session, physical.handle(), null);
+            var systemRead = system.binder().bind(session, system.handle(), null);
+            metadata.validateReadBinding(session, physicalRead);
+            metadata.validateReadBinding(session, systemRead);
+            assertThat(physicalRead.declaration().metadata().table())
+                    .isEqualTo(new SchemaTableName("db", "orders$snapshots"));
+            assertThat(physicalRead.declaration().metadata().columns()).containsExactly("literal_id");
+            assertThat(systemRead.declaration().metadata().columns())
+                    .contains("snapshot_id").doesNotContain("literal_id");
+            assertThat(physicalRead.snapshotId()).hasValue(2);
+            assertThat(((PaimonSystemTableHandle) systemRead.handle()).objects()).hasSize(1);
+
+            var physicalSplits = plan(new PaimonSplitManager(catalog, registry), metadata,
+                    physicalRead, session, Constraint.EMPTY);
+            assertThat(physicalSplits).isNotEmpty().allSatisfy(split ->
+                    assertThat(split.tableName()).endsWith("orders$snapshots"));
+            assertThat(physicalSplits).extracting(PaimonSplit::rowCount).satisfies(counts ->
+                    assertThat(counts.stream().mapToLong(Long::longValue).sum()).isEqualTo(2));
+            assertThat(metadata.discoverRelation(session, "db",
+                    RelationName.physical("orders$history"))).isNull();
+            assertThatThrownBy(() -> metadata.discoverRelation(session, "db",
+                    RelationName.metadata("orders", MetadataTableKind.HISTORY)))
+                    .isInstanceOf(ConnectorException.class);
         }
     }
 

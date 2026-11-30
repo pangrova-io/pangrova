@@ -180,7 +180,6 @@ public final class DurableIndexBuildService {
         }
         var identity = NativeIndexArtifactLayout.attempt(tenantId, descriptor, attempt);
         String jobId = identity.jobId();
-        NativeBuildSpec build = prepareBuild(descriptor, table, session);
         String sourceId = String.join(".", table.catalog(), table.schema(), table.table());
         var authority = new GenerationSubmissionAuthority(tenantId, session.getUser(),
                 DeferredAuthorizationScope.raw(table, Set.copyOf(descriptor.columnNames()), table));
@@ -206,6 +205,9 @@ public final class DurableIndexBuildService {
             }
             return existing.jobId();
         }
+        // Persist and reauthorize the exact admitted subject before opening
+        // connector metadata, even if build-shape validation later fails.
+        NativeBuildSpec build = prepareBuild(descriptor, table, session);
         SnapshotPinOwner owner = new SnapshotPinOwner(
                 intent.indexId(), intent.generation(), intent.attemptId());
         boolean emptySnapshot = SnapshotGenerationSplitPlanner.EMPTY_SNAPSHOT.equals(intent.sourceSnapshot());

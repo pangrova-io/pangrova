@@ -432,6 +432,33 @@ Native capability inventory, index artifact generation, source snapshot, and que
 plan before measuring performance. Compare exact results with ANN results on the
 same authorized dataset, including filtered and updated data.
 
+DiskANN builds and readers require every source vector to be reachable from
+the graph medoid within the full expansion budget. A historical disconnected
+graph is rejected rather than silently excluding inaccessible source rows;
+rebuild the affected index generation. This structural guarantee does not
+imply a particular recall at smaller budgets.
+
+The reachability-qualified writer identity is semantic provenance, not a new
+v2 byte encoding. A Coordinator using this contract treats older DiskANN writer
+identities as unavailable before Native dispatch and uses the existing exact
+vector route. Auto-rebuild uses the original generation's reauthorized subject;
+the prior generation and pins are retained until the normal fenced publication
+and retention lifecycle permits reclamation. In a rolling upgrade, route
+qualified builds and retrieval only to Workers advertising the matching
+artifact writer format. Complete that worker qualification before relying on the
+new index path; drain or fence outstanding old-writer builds through the normal
+job lifecycle before retiring the last compatible Worker. Do not relabel
+published bytes or independently roll back to a Coordinator that cannot route
+the matching writer cohort. Legacy/unqualified generations can still serve
+exact vector queries, whose latency may differ.
+
+A candidate shortfall reports the returned candidate count relative to the
+requested count; a zero shortfall does not guarantee that the true nearest
+neighbors were found. Recall@K must be measured against exact, deterministically
+ordered neighbors from the same authorized frozen snapshot and filter. Include
+both filtered and unfiltered query cohorts, and verify that refresh preserves
+locator and source snapshot identity.
+
 Measure recall, latency, memory, build time, provider calls, and refresh lag. HNSW
 and IVFPQ parameters require workload measurements; no universal size/selectivity
 threshold, model dimension recommendation, or speed advantage is established here.

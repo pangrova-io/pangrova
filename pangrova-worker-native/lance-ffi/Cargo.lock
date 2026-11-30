@@ -2485,6 +2485,7 @@ dependencies = [
  "prost",
  "prost-build",
  "prost-types",
+ "reqwest",
  "sha2 0.10.9",
  "tokio",
  "url",

@@ -7,6 +7,7 @@ import threading
 import urllib.parse
 
 from loopback_tls import server
+from signature_oracle import verify
 
 admitted, release = threading.Event(), threading.Event()
 seen = []
@@ -15,20 +16,29 @@ seen = []
 class Service(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         url = urllib.parse.urlsplit(self.path)
-        q = urllib.parse.parse_qs(url.query)
-        prefix = "/fixture-bucket/warehouse owned/"
+        prefix = "/fixture-bucket/warehouse/"
         path = urllib.parse.unquote(url.path)
-        key = path[len(prefix) :]
+        key = path[len(prefix) : -len(".parquet")]
         version = "new" if key == "rotated" else "old"
         token = "rotated-sts" if key == "rotated" else "fixture-sts"
-        if (
-            not path.startswith(prefix)
-            or key not in ("blocked", "rotated", "timed")
-            or q.get("versionId") != [version]
-            or q.get("x-oss-security-token") != [token]
-            or q.get("x-oss-signature-version") != ["OSS4-HMAC-SHA256"]
-            or self.headers.get("Range") != "bytes=0-3"
-        ):
+        try:
+            assert path.startswith(prefix) and path.endswith(".parquet")
+            assert key in ("blocked", "rotated", "timed")
+            verify(
+                self.headers,
+                self.path,
+                "fixture-bucket",
+                f"warehouse/{key}.parquet",
+                version,
+                token,
+            )
+            assert self.headers["Range"] == "bytes=0-3"
+        except Exception as error:
+            print(
+                "invalid exact lifecycle request:",
+                type(error).__name__,
+                file=sys.stderr,
+            )
             self.send_error(400)
             return
         seen.append(key)

@@ -130,6 +130,22 @@ public final class PostgresGenerationJobStore extends PostgresGenerationJobStore
     }
 
     @Override
+    public Optional<SnapshotPinIntent> loadAuthorizedSnapshotPin(String tenantId, String pinOwner) {
+        requireText(tenantId, "tenantId");
+        requireText(pinOwner, "pinOwner");
+        return inTransaction("authorize exact snapshot submission", connection -> {
+            Optional<SnapshotPinIntent> observed = PostgresSnapshotPinLedger.find(
+                    connection, tenantId, pinOwner, false);
+            if (observed.isPresent()) {
+                var authority = observed.orElseThrow().authority();
+                transactionAuthority.requireCurrent(connection, tenantId, authority.principal(),
+                        authority.authorizationScope());
+            }
+            return observed;
+        });
+    }
+
+    @Override
     public Optional<SnapshotPinIntent> findSnapshotPinForJob(String tenantId, String jobId) {
         requireText(tenantId, "tenantId");
         requireText(jobId, "jobId");

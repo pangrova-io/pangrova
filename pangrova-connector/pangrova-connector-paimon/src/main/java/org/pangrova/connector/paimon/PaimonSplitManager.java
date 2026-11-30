@@ -232,7 +232,7 @@ public class PaimonSplitManager implements ConnectorSplitManager {
     }
 
     private Table loadFreshTable(PaimonTableHandle handle) {
-        Identifier id = Identifier.create(handle.schemaName(), handle.tableName());
+        Identifier id = PaimonTableIdentity.physicalIdentifier(catalog, handle.schemaName(), handle.tableName());
         try {
             return PaimonTableIdentity.loadFresh(catalog, id);
         } catch (Catalog.TableNotExistException e) {

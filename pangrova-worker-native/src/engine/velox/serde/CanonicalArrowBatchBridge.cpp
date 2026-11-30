@@ -4,21 +4,13 @@
 #include <arrow/c/bridge.h>
 #include <arrow/util/bitmap_ops.h>
 
+#include "engine/columnar/ArrowCData.h"
 #include "engine/velox/serde/ArrowBatchVectorSerde.h"
 #include "velox/common/base/Exceptions.h"
 #include "velox/vector/arrow/Bridge.h"
 
 namespace pangrova::velox {
 namespace {
-struct ExportedColumnarData {
-  ArrowArray array{};
-  ArrowSchema schema{};
-  ~ExportedColumnarData() {
-    if (array.release) array.release(&array);
-    if (schema.release) schema.release(&schema);
-  }
-};
-
 // Velox may retain an old cached null count after an expression clears its
 // nulls. Arrow's C Data Interface requires the count to describe the exported
 // validity bitmap, so derive it from that bitmap at the transport boundary.
@@ -62,7 +54,7 @@ void validateArrowExportTypes(const facebook::velox::RowVectorPtr& vector) {
 std::shared_ptr<arrow::RecordBatch> exportArrowRecordBatch(
     const facebook::velox::RowVectorPtr& vector,
     facebook::velox::memory::MemoryPool* pool) {
-  ExportedColumnarData data;
+  columnar::ArrowCData data;
   ArrowOptions arrow_opts;
   // Transport schema is fixed by the logical types, not per-batch encodings.
   arrow_opts.flattenDictionary = true;
@@ -81,7 +73,7 @@ std::shared_ptr<arrow::RecordBatch> exportArrowRecordBatch(
 
 facebook::velox::RowVectorPtr importArrowRecordBatch(
     const arrow::RecordBatch& batch, facebook::velox::memory::MemoryPool* pool) {
-  ExportedColumnarData data;
+  columnar::ArrowCData data;
   const auto exported = arrow::ExportRecordBatch(batch, &data.array, &data.schema);
   VELOX_CHECK(exported.ok(), "Arrow batch export failed: {}", exported.ToString());
   auto vector = std::dynamic_pointer_cast<facebook::velox::RowVector>(

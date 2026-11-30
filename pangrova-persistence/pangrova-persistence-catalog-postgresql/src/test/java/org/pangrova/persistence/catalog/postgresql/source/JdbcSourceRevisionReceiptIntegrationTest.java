@@ -1,0 +1,283 @@
+package org.pangrova.persistence.catalog.postgresql.source;
+
+import org.junit.jupiter.api.Test;
+import org.pangrova.connector.api.enums.SourceObjectPurpose;
+import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.connector.api.metadata.PreparedSourcePublication;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.SourceCleanupBatch;
+import org.pangrova.connector.api.metadata.SourceObjectPage;
+import org.pangrova.connector.api.metadata.SourcePublicationReservation;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.SourceTableState;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
+import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelSnapshot;
+import org.pangrova.testing.testkit.postgres.MigratedPostgres;
+
+import javax.sql.DataSource;
+import java.sql.Connection;
+import java.util.Arrays;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Optional;
+import java.util.Set;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/** Real PG registration/sealing/reading with actual immutable receipt shape (no cloud mutation). */
+class JdbcSourceRevisionReceiptIntegrationTest {
+    private static final String ROOT = "s3://bucket/warehouse/table.lance";
+    private static final String SCOPE = "56aaf95b6811e83b88dbb1dad273dca29b8f865825ea433be3049c6b9a46804c";
+    private static final String FINGERPRINT = "a".repeat(64);
+    private static final String LEGACY = "a3739abc71557998bab5aa5ba26870b75c7234eee10f01d4cce7c2097fe1a1e1";
+    private static final byte[] SHA = HexFormat.of().parseHex("ab".repeat(32));
+
+    @Test
+    void frozenScopeAndTypedSidecarSurvivePublicationWithoutGrantingPhysicalCleanup() throws Exception {
+        exercise(MigratedPostgres.create());
+    }
+
+    static void exercise(DataSource source) throws Exception {
+        var deployment = new SourceCatalogDeployment("source-scope", "source-instance", 1);
+        var key = new SourceTableKey("tenant", new SchemaTableName("db", "records"));
+        var base = new SourceTableState(key, "table-id", ROOT, 1, 1, 0, 0, SHA, new byte[]{1});
+        try (var connection = source.getConnection()) {
+            connection.setAutoCommit(false);
+            provision(connection);
+            String scope = JdbcSourceNamespace.exactRevisionScope(connection, deployment, ROOT);
+            assertThat(scope).isEqualTo(SCOPE);
+            var reservation = new SourcePublicationReservation(base, "execution", FINGERPRINT,
+                    "_pangrova/prepared/" + FINGERPRINT + ".manifest", Optional.empty(), scope);
+            insertReservation(connection, reservation);
+            var objects = List.of(new SourceObjectPage.ObjectReference(reservation.manifestRelativePath(), 7,
+                            SourceObjectPurpose.SOURCE),
+                    new SourceObjectPage.ObjectReference("_pangrova/staged/winner.txn", 11,
+                            SourceObjectPurpose.WINNER_SIDECAR, "winner-version"),
+                    new SourceObjectPage.ObjectReference("data/chunk.lance", 13, SourceObjectPurpose.SOURCE));
+            assertThat(HexFormat.of().formatHex(SourceObjectPage.digest(objects))).isEqualTo(LEGACY);
+            var candidate = new AcceptedSourceSnapshot(deployment, "tenant", "table-id", 1, ROOT, 1,
+                    reservation.manifestRelativePath(), SHA, SHA, 7, "V2", FINGERPRINT, 1, scope);
+            var header = new PreparedSourcePublication(candidate, 2, objects.size(), SourceObjectPage.digest(objects), "");
+            var first = new SourceObjectPage(0, "", objects.subList(0, 2),
+                    SourceObjectPage.digest(objects.subList(0, 2)), false);
+            var last = new SourceObjectPage(1, first.lastPath(), objects.subList(2, 3),
+                    SourceObjectPage.digest(objects.subList(2, 3)), true);
+            JdbcSourceObjectRegistrar.register(connection, deployment, reservation, header, first);
+            JdbcSourceObjectRegistrar.register(connection, deployment, reservation, header, first);
+            JdbcSourceObjectRegistrar.register(connection, deployment, reservation, header, last);
+            JdbcSourceObjectRegistrar.requireHeader(connection, reservation, header, true);
+            verifyReceipts(connection);
+            var save = connection.setSavepoint();
+            try (var statement = connection.createStatement()) {
+                statement.executeUpdate("UPDATE managed_source_objects SET exact_revision_scope_sha256=repeat('b',64)"
+                        + " WHERE purpose='WINNER_SIDECAR'");
+            }
+            assertThatThrownBy(() -> JdbcSourceObjectRegistrar.requireHeader(connection, reservation, header, true))
+                    .hasMessageContaining("typed receipt differs");
+            connection.rollback(save);
+            assertThat(JdbcSourceObjectCleanup.reserve(connection, reservation, false)).isEmpty();
+            try (var statement = connection.createStatement()) {
+                statement.executeUpdate("UPDATE managed_source_publications SET state='ACCEPTED',payload=decode('01','hex')");
+                statement.executeUpdate("UPDATE managed_source_heads SET visible_version=1,revision=2,row_count=2");
+            }
+            assertThat(JdbcSourceObjectCleanup.reserve(connection, reservation, true)).isEmpty();
+            try (var query = connection.createStatement(); var rows = query.executeQuery(
+                    "SELECT reason FROM managed_source_cleanup_holds WHERE purpose='WINNER_SIDECAR'")) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getString(1)).isEqualTo("TYPED_RECLAIM_QUALIFICATION_REQUIRED");
+            }
+            connection.commit();
+        }
+        var reader = authority(source, deployment);
+        var accepted = reader.load(key).orElseThrow();
+        assertThat(reader.snapshot(accepted).reference().exactRevisionScopeSha256()).isEqualTo(SCOPE);
+        try (var connection = source.getConnection(); var statement = connection.createStatement()) {
+            statement.executeUpdate("UPDATE catalog_definitions SET revision=2,properties=jsonb_set(properties,"
+                    + "'{native.storage.s3.endpoint}',to_jsonb('https://other:9000'::text)) WHERE name='source-scope'");
+        }
+        var changed = authority(source, new SourceCatalogDeployment(deployment.catalog(), deployment.incarnation(), 2));
+        assertThatThrownBy(() -> changed.snapshot(changed.load(key).orElseThrow()))
+                .hasMessageContaining("original scope");
+    }
+
+    @Test
+    void typedWinnerCleanupRequiresItsSealedPageAndOriginalAcknowledgement() throws Exception {
+        exerciseWinnerCleanup(MigratedPostgres.create());
+    }
+
+    static void exerciseWinnerCleanup(DataSource source) throws Exception {
+        var deployment = new SourceCatalogDeployment("source-scope", "source-instance", 1);
+        var key = new SourceTableKey("tenant", new SchemaTableName("db", "records"));
+        var base = new SourceTableState(key, "table-id", ROOT, 1, 1, 0, 0, SHA, new byte[]{1});
+        String checksum = "c".repeat(64);
+        String sidecar = "_pangrova/staged/transaction-" + checksum + ".pb";
+        try (var connection = source.getConnection()) {
+            connection.setAutoCommit(false);
+            provision(connection);
+            var reservation = new SourcePublicationReservation(base, "execution", FINGERPRINT,
+                    "_pangrova/prepared/" + FINGERPRINT + ".manifest", Optional.empty(), SCOPE,
+                    SourcePublicationReservation.WINNER_CHECKSUM_V3);
+            insertReservation(connection, reservation);
+            String unknownSidecar = "_pangrova/staged/transaction-" + "d".repeat(64) + ".pb";
+            var objects = List.of(new SourceObjectPage.ObjectReference(reservation.manifestRelativePath(), 7,
+                            SourceObjectPurpose.SOURCE),
+                    new SourceObjectPage.ObjectReference(sidecar, 11, SourceObjectPurpose.WINNER_SIDECAR,
+                            "winner-version", checksum),
+                    new SourceObjectPage.ObjectReference(unknownSidecar, 12, SourceObjectPurpose.WINNER_SIDECAR),
+                    new SourceObjectPage.ObjectReference("data/chunk.lance", 13, SourceObjectPurpose.SOURCE));
+            var candidate = new AcceptedSourceSnapshot(deployment, "tenant", "table-id", 1, ROOT, 1,
+                    reservation.manifestRelativePath(), SHA, SHA, 7, "V2", FINGERPRINT, 1, SCOPE);
+            var header = new PreparedSourcePublication(candidate, 2, objects.size(), SourceObjectPage.digest(objects), "");
+            var page = new SourceObjectPage(0, "", objects, SourceObjectPage.digest(objects), true);
+            var missing = List.of(objects.get(0), new SourceObjectPage.ObjectReference(sidecar, 11,
+                    SourceObjectPurpose.WINNER_SIDECAR, "winner-version"), objects.get(2), objects.get(3));
+            var rejected = new SourceObjectPage(0, "", missing, page.sha256(), true);
+            var save = connection.setSavepoint();
+            assertThatThrownBy(() -> JdbcSourceObjectRegistrar.register(connection, deployment, reservation,
+                            header, rejected)).hasMessageContaining("frozen source receipt protocol");
+            connection.rollback(save);
+            JdbcSourceObjectRegistrar.register(connection, deployment, reservation, header, page);
+            JdbcSourceObjectRegistrar.register(connection, deployment, reservation, header, page);
+            JdbcSourceObjectRegistrar.requireHeader(connection, reservation, header, true);
+            // Even a complete receipt cannot be deleted until all actual preparation invocations have joined.
+            try (var statement = connection.createStatement()) {
+                statement.executeUpdate("UPDATE managed_source_publications SET state='ACCEPTED',payload=decode('01','hex')");
+                statement.executeUpdate("INSERT INTO managed_source_prepare_invocations VALUES("
+                        + "repeat('b',32),repeat('a',64),'execution',0,'','worker',decode(repeat('ab',32),'hex'),"
+                        + "'coordinator','process',1,'ISSUED',NULL,clock_timestamp(),NULL)");
+            }
+            assertThat(JdbcSourceObjectCleanup.reserve(connection, reservation, true)).isEmpty();
+            assertThat(holdReason(connection, sidecar)).contains("SOURCE_PREPARATION_NOT_DRAINED");
+            assertThat(holdReason(connection, unknownSidecar)).contains("MISSING_STORAGE_GENERATION");
+            try (var statement = connection.createStatement()) {
+                statement.executeUpdate("UPDATE managed_source_prepare_invocations SET state='DRAINED',"
+                        + "response_sha256=decode(repeat('ab',32),'hex'),drained_at=clock_timestamp()");
+            }
+            var batch = JdbcSourceObjectCleanup.reserve(connection, reservation, true).orElseThrow();
+            assertThat(batch.objects()).containsExactly(objects.get(1));
+            assertThat(holdReason(connection, sidecar)).contains("EXACT_RECLAIM_ACK_PENDING");
+            assertThat(batch.exactRevisions()).singleElement().satisfies(revision -> {
+                assertThat(revision.versionId()).isEqualTo("winner-version");
+                assertThat(revision.scopeSha256()).isEqualTo(SCOPE);
+                assertThat(revision.objectKey()).isEqualTo("warehouse/table.lance/" + sidecar);
+            });
+            assertThat(JdbcSourceObjectCleanup.reserve(connection, reservation, true).orElseThrow().cleanupId())
+                    .isEqualTo(batch.cleanupId());
+            var stripped = new SourceCleanupBatch(batch.executionId(), batch.fingerprint(), batch.cleanupId(),
+                    batch.datasetUri(), List.of(missing.get(1)), batch.sha256());
+            assertThatThrownBy(() -> JdbcSourceObjectCleanup.complete(connection, reservation, stripped))
+                    .hasMessageContaining("original winner receipt");
+            save = connection.setSavepoint();
+            try (var statement = connection.createStatement()) {
+                statement.executeUpdate("UPDATE managed_source_object_pages SET exact_revision_sha256=decode(repeat('ef',32),'hex')");
+            }
+            assertThatThrownBy(() -> JdbcSourceObjectCleanup.reserve(connection, reservation, true))
+                    .hasMessageContaining("original winner byte proof");
+            connection.rollback(save);
+            JdbcSourceObjectCleanup.complete(connection, reservation, batch); // joined provider receipt test seam
+            JdbcSourceObjectCleanup.complete(connection, reservation, batch);
+            assertThat(JdbcSourceObjectCleanup.reserve(connection, reservation, true)).isEmpty();
+            assertThat(holdReason(connection, sidecar)).isEmpty();
+            assertThat(holdReason(connection, unknownSidecar)).contains("MISSING_STORAGE_GENERATION");
+            try (var statement = connection.createStatement(); var result = statement.executeQuery(
+                    "SELECT purpose,deleted_at IS NOT NULL FROM managed_source_objects ORDER BY relative_path")) {
+                assertThat(result.next()).isTrue();
+                assertThat(result.getBoolean(2)).isFalse();
+                assertThat(result.next()).isTrue();
+                assertThat(result.getString(1)).isEqualTo("WINNER_SIDECAR");
+                assertThat(result.getBoolean(2)).isTrue();
+                assertThat(result.next()).isTrue();
+                assertThat(result.getBoolean(2)).isFalse();
+                assertThat(result.next()).isTrue();
+                assertThat(result.getBoolean(2)).isFalse();
+                assertThat(result.next()).isFalse();
+            }
+            connection.commit();
+        }
+    }
+
+    private static Optional<String> holdReason(Connection connection, String path) throws Exception {
+        try (var statement = connection.prepareStatement(
+                "SELECT reason FROM managed_source_cleanup_holds WHERE relative_path=?")) {
+            statement.setString(1, path);
+            try (var result = statement.executeQuery()) {
+                return result.next() ? Optional.of(result.getString(1)) : Optional.empty();
+            }
+        }
+    }
+
+    private static void provision(Connection connection) throws Exception {
+        try (var statement = connection.createStatement()) {
+            statement.execute("""
+                    INSERT INTO catalog_definitions(name,type,provider,state,properties,incarnation_id,revision)
+                    VALUES('source-scope','CONNECTOR','lance','ACTIVE',
+                    '{"warehouse":"s3://bucket/warehouse","native.storage.s3.endpoint":"https://localhost:9000",
+                      "native.storage.s3.region":"us-east-1","native.storage.s3.path-style-access":"true",
+                      "native.storage.s3.tls-enabled":"true"}','source-instance',1)
+                    """);
+            statement.execute("INSERT INTO managed_source_schemas VALUES ('source-scope','source-instance','tenant','db')");
+            statement.execute("""
+                    INSERT INTO managed_source_heads VALUES('source-scope','source-instance','tenant','db','records',
+                    'table-id','s3://bucket/warehouse/table.lance',1,1,0,0,decode(repeat('ab',32),'hex'),decode('01','hex'))
+                    """);
+        }
+    }
+
+    private static void insertReservation(Connection connection, SourcePublicationReservation reservation)
+            throws Exception {
+        try (var statement = connection.prepareStatement("""
+                INSERT INTO managed_source_publications(fingerprint,execution_id,catalog_name,catalog_incarnation,
+                    catalog_revision,tenant_id,schema_name,table_name,table_id,dataset_uri,generation,base_revision,
+                    base_version,state,manifest_relative_path,published_version,schema_sha256,intent_owner_id,
+                    intent_owner_incarnation,intent_owner_token,exact_revision_scope_sha256,exact_receipt_protocol)
+                VALUES(?,'execution','source-scope','source-instance',1,'tenant','db','records','table-id',
+                    's3://bucket/warehouse/table.lance',1,1,0,'PREPARING',?,1,decode(repeat('ab',32),'hex'),
+                    'coordinator','process',1,?,?)
+                """)) {
+            statement.setString(1, reservation.fingerprint());
+            statement.setString(2, reservation.manifestRelativePath());
+            statement.setString(3, reservation.exactRevisionScopeSha256());
+            statement.setObject(4, reservation.receiptProtocol() == SourcePublicationReservation.WINNER_CHECKSUM_V3
+                    ? reservation.receiptProtocol() : null);
+            statement.executeUpdate();
+        }
+    }
+
+    private static void verifyReceipts(Connection connection) throws Exception {
+        try (var statement = connection.createStatement(); var rows = statement.executeQuery("""
+                SELECT relative_path,exact_revision_provider,exact_revision_scope_sha256,
+                    exact_revision_key,exact_revision_version FROM managed_source_objects ORDER BY relative_path
+                """)) {
+            assertThat(rows.next()).isTrue();
+            assertThat(rows.getString(2)).isNull();
+            assertThat(rows.next()).isTrue();
+            assertThat(rows.getString(2)).isEqualTo("S3");
+            assertThat(rows.getString(3)).isEqualTo(SCOPE);
+            assertThat(rows.getString(4)).isEqualTo("warehouse/table.lance/_pangrova/staged/winner.txn");
+            assertThat(rows.getString(5)).isEqualTo("winner-version");
+            assertThat(rows.next()).isTrue();
+            assertThat(rows.getString(2)).isNull();
+            assertThat(rows.next()).isFalse();
+        }
+        try (var statement = connection.createStatement(); var rows = statement.executeQuery(
+                "SELECT objects_sha256,exact_objects_sha256 FROM managed_source_publications")) {
+            assertThat(rows.next()).isTrue();
+            assertThat(HexFormat.of().formatHex(rows.getBytes(1))).isEqualTo(LEGACY);
+            assertThat(rows.getBytes(2)).hasSize(32);
+            assertThat(Arrays.equals(rows.getBytes(1), rows.getBytes(2))).isFalse();
+        }
+    }
+
+    private static JdbcManagedSourceCatalog authority(DataSource source, SourceCatalogDeployment deployment) {
+        return new JdbcManagedSourceCatalog(source, deployment, ignored -> { throw new AssertionError(); },
+                new JdbcExecutionTransactionFence(), new CurrentModelAuthority() {
+                    @Override public List<ModelSnapshot> observe(Connection connection, String principal,
+                            Set<String> names) { throw new AssertionError(); }
+                    @Override public void requireCurrent(Connection connection, String principal,
+                            List<ModelSnapshot> expected) { throw new AssertionError(); }
+                }, (connection, principal, scope) -> { throw new AssertionError(); });
+    }
+}

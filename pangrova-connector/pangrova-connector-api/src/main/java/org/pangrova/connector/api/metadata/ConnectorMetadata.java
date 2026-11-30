@@ -2,6 +2,8 @@ package org.pangrova.connector.api.metadata;
 
 import org.pangrova.connector.api.enums.TableDeclarationEvidence;
 import org.pangrova.connector.api.enums.MetadataTableKind;
+import org.pangrova.common.enums.PangrovaErrorCode;
+import org.pangrova.connector.api.exception.ConnectorException;
 
 import java.util.List;
 import java.util.Map;
@@ -15,6 +17,7 @@ import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.metadata.table.RelationName;
 import org.pangrova.common.api.annotation.Stable;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
@@ -42,9 +45,44 @@ public interface ConnectorMetadata
      */
     ConnectorTableHandle getTableHandle(ConnectorSession session, SchemaTableName tableName);
 
+    /**
+     * Explicit physical lookup. Providers whose original API interprets dollar suffixes must
+     * override this before admitting a literal dollar-bearing name.
+     */
+    default ConnectorTableHandle getPhysicalTableHandle(ConnectorSession session, SchemaTableName table) {
+        if (table.table().indexOf('$') >= 0) {
+            throw new ConnectorException(
+                    PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
+                    "Connector has not qualified literal dollar table names");
+        }
+        return getTableHandle(session, table);
+    }
+
+    /** Explicit metadata relation, never obtained by trying a physical name first. */
+    default ConnectorTableHandle getMetadataTableHandle(ConnectorSession session, SchemaTableName base,
+            MetadataTableKind kind) {
+        throw new ConnectorException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
+                "Connector has not qualified typed metadata relation " + kind.suffix());
+    }
+
+    /** Planner typed discovery preserves the physical and metadata identities separately. */
+    default ConnectorReadDiscovery discoverRelation(ConnectorSession session, String schema,
+            RelationName relation) {
+        var base = new SchemaTableName(schema, relation.base());
+        if (relation.metadataKind().isEmpty() && relation.base().indexOf('$') < 0) return discoverRead(session, base);
+        var handle = relation.metadataKind().isPresent()
+                ? getMetadataTableHandle(session, base, relation.metadataKind().orElseThrow())
+                : getPhysicalTableHandle(session, base);
+        return discoveryForHandle(session, base, handle);
+    }
+
     /** Finds a named read source, or returns null if the table does not exist. */
     default ConnectorReadDiscovery discoverRead(ConnectorSession session, SchemaTableName table) {
-        var handle = getTableHandle(session, table);
+        return discoveryForHandle(session, table, getTableHandle(session, table));
+    }
+
+    private ConnectorReadDiscovery discoveryForHandle(ConnectorSession session, SchemaTableName table,
+            ConnectorTableHandle handle) {
         return handle == null ? null : new ConnectorReadDiscovery(this, handle,
                 (bindingSession, selector, check) -> check == null ? bindRead(bindingSession, selector)
                         : bindReadWithIdentityCheck(bindingSession, handle, selector, check),

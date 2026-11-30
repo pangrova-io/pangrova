@@ -22,27 +22,38 @@ build="$cache/build-$sha"
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS=-Wno-error=deprecated-declarations \
     '-DCMAKE_CXX_FLAGS_RELEASE=-O1 -DNDEBUG' -DBUILD_SHARED_LIBS=OFF -DBUILD_SAMPLE=OFF -DBUILD_TESTS=OFF
 "$cmake" --build "$build" --target cpp-sdk --parallel "${JOBS:-3}"
-# Compile against canonical current schemas with a matched protoc/header/runtime.
-# This component check is not the hermetic Worker ABI/Native build gate.
+# Compile the actual shared SPI and exact current canonical schemas. This
+# component build is not the hermetic full Worker SDK/Velox link.
 worker=$(cd -- "$here/../.." && pwd)
 proto="$worker/../pangrova-protocol/src/main/proto"
 imports="$proto-imports"
+pkg-config --atleast-version=7.85 libcurl
+protoc=${PROTOC_BIN:-protoc}
+# The generated C++ headers enforce compiler/runtime compatibility. Modern
+# protobuf releases report different version schemes, so don't compare strings.
+echo "Component protobuf: $("$protoc" --version); C++ package $(pkg-config --modversion protobuf)"
 generated=$(mktemp -d "$cache/proto.XXXXXXXX")
 trap 'rm -rf -- "$generated"' EXIT
 mapfile -d '' idl < <(find "$imports/substrait" "$proto/pangrova/protocol/v2" -name '*.proto' -print0)
 read -ra pb_flags <<< "$(pkg-config --cflags protobuf)"
 read -ra pb_libs <<< "$(pkg-config --libs protobuf)"
-"${PROTOC_BIN:-protoc}" -I"$proto" -I"$imports" -I"$(pkg-config --variable=includedir protobuf)" --cpp_out="$generated" "${idl[@]}"
+"$protoc" -I"$proto" -I"$imports" -I"$(pkg-config --variable=includedir protobuf)" \
+    --cpp_out="$generated" "${idl[@]}"
 mapfile -d '' generated_sources < <(find "$generated" -name '*.pb.cc' -print0)
 objs=()
 for file in "${generated_sources[@]}"; do
-  obj="$file.o"
-  "${CXX:-c++}" -std=c++20 -O0 -I"$generated" "${pb_flags[@]}" -c "$file" -o "$obj"
-  objs+=("$obj")
+    object="$file.o"
+    "${CXX:-c++}" -std=c++20 -O0 -g0 -I"$generated" "${pb_flags[@]}" -c "$file" -o "$object"
+    objs+=("$object")
 done
-"${CXX:-c++}" -std=c++20 -O1 -Wall -Wextra -Werror "-I$worker/src" "-I$generated" "${pb_flags[@]}" \
-    "-I$source/sdk/include" "$worker/src/providers/oss/OssRangeReader.cpp" "$here/stable_range.cc" \
-    "$worker/src/engine/resource/TaskObjectReadBudget.cpp" "${objs[@]}" "$build/lib/libalibabacloud-oss-cpp-sdk.a" "${pb_libs[@]}" -lcurl -lssl -lcrypto -lpthread -o "$cache/oss-range-probe"
+"${CXX:-c++}" -std=c++20 -O1 -Wall -Wextra -Werror -I"$worker/src" -I"$generated" "${pb_flags[@]}" \
+    -I"$source/sdk/include" "$worker/src/engine/resource/oss/OssScopedVersionReader.cc" \
+    "$worker/src/engine/split/ExactSourceIdentity.cpp" "$here/stable_range.cc" \
+    "$worker/src/engine/resource/TaskObjectReadBudget.cpp" \
+    "$worker/src/engine/resource/ScopedVersionReadLease.cpp" \
+    "$worker/src/engine/resource/WorkerStorageAuthority.cpp" "${objs[@]}" \
+    "$build/lib/libalibabacloud-oss-cpp-sdk.a" "${pb_libs[@]}" \
+    -Wl,-rpath,"$(pkg-config --variable=libdir protobuf)" -lcurl -lssl -lcrypto -lpthread -o "$cache/oss-range-probe"
 export PYTHONDONTWRITEBYTECODE=1
 python3 "$here/stable_fixture.py" "$cache/oss-range-probe"
 python3 "$here/lifecycle_fixture.py" "$cache/oss-range-probe" lifecycle

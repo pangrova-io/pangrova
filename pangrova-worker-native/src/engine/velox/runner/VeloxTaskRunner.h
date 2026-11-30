@@ -71,11 +71,8 @@ struct VeloxTaskRunnerConfig {
   int64_t max_provider_request_bytes = 0;
   int64_t max_provider_response_bytes = 0;
   int64_t max_media_bytes = 0;
-  // Minimum 2: Velox serial mode (max_drivers=1) uses Task::next() which
-  // deadlocks on multi-pipeline plans (JOIN/agg) because the single driver
-  // thread blocks waiting for the build side. Parallel mode (Task::start()
-  // + taskCompletionFuture()) delegates scheduling to Velox's internal
-  // executor, handling this correctly.
+  // Resolved positive logical driver count passed to Task::start().
+  // Parallel execution mode is independent of the count.
   int32_t max_drivers = 2;
 
   // Spill configuration.
@@ -159,11 +156,6 @@ struct VeloxTaskRunnerConfig {
   // Safe for Arrow Flight Java client which handles dictionary batches natively.
   // Write paths (JNI → Java ArrowStreamReader) always flatten regardless.
   bool preserve_dictionary_encoding = true;
-
-  // L3-4: Per-query max drivers override. 0 = use default (max(2, max_threads)).
-  // Java planner can set this based on query characteristics (IO-heavy = more,
-  // CPU-heavy = fewer). Overridable via session property "velox.max_drivers".
-  int32_t max_drivers_override = 0;
 
   // L4-1B: Minimum partition size (bytes) to apply shuffle compression.
   // Partitions smaller than this threshold skip compression to avoid

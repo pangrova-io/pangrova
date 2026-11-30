@@ -3,8 +3,6 @@ package org.pangrova.connector.paimon;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.rest.requests.CommitTableRequest;
 import org.apache.paimon.rest.responses.CommitTableResponse;
-import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.core.JsonParser;
-import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.core.JsonToken;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.DeserializationFeature;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.JsonNode;
 import org.apache.paimon.utils.JsonSerdeUtil;
@@ -20,10 +18,6 @@ import java.util.UUID;
 /** Paimon 1.4.1 REST commit adapter for an exclusive catalog. Never prepares writes or authenticates callers. */
 @Internal
 public final class PaimonCatalogCommitHandler {
-    private static final int MAX_DEPTH = 32;
-    private static final int MAX_TOKENS = 131072;
-    private static final int MAX_SCALAR = 32768;
-
     /** Must be bound to an independently authenticated, currently fenced execution by the owning host. */
     @FunctionalInterface public interface Publisher {
         boolean publish(PaimonCatalogCommit received);
@@ -57,9 +51,7 @@ public final class PaimonCatalogCommitHandler {
             throw new IllegalArgumentException("Paimon request is empty or exceeds its byte budget");
         }
         var mapper = JsonSerdeUtil.OBJECT_MAPPER_INSTANCE;
-        try (var parser = mapper.getFactory().createParser(raw)) {
-            checkTokens(parser.enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION));
-        }
+        PaimonMetadataJson.requireObject(raw);
         JsonNode tree = mapper.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(raw);
         var request = mapper.treeToValue(tree, CommitTableRequest.class);
         // The SDK can ignore unknown or coerced fields. Reject any value its typed codec cannot reproduce.
@@ -67,21 +59,5 @@ public final class PaimonCatalogCommitHandler {
             throw new IllegalArgumentException("Unrecognized or noncanonical Paimon SDK request fields");
         }
         return request;
-    }
-
-    private static void checkTokens(JsonParser parser) throws IOException {
-        int depth = 0;
-        int count = 0;
-        JsonToken token;
-        while ((token = parser.nextToken()) != null) {
-            if (token.isStructStart()) depth++;
-            if (token.isStructEnd()) depth--;
-            boolean oversized = (token.isNumeric() && parser.getTextLength() > 32)
-                    || ((token == JsonToken.FIELD_NAME || token == JsonToken.VALUE_STRING)
-                            && parser.getTextLength() > MAX_SCALAR);
-            if (++count > MAX_TOKENS || depth > MAX_DEPTH || oversized) {
-                throw new IllegalArgumentException("Paimon request exceeds its structural budget");
-            }
-        }
     }
 }

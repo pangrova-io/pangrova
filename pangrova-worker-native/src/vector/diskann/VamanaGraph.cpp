@@ -17,6 +17,7 @@
 #include <fstream>
 #include <future>
 #include <limits>
+#include <mutex>
 #include <numeric>
 #include <queue>
 #include <random>
@@ -115,6 +116,14 @@ uint64_t saturatingMultiply(uint64_t left, uint64_t right) {
 
 }  // namespace
 
+float VamanaIndex::finiteGraphDistance(const float* left, const float* right, size_t dimension) {
+  const double distance = l2Distance(left, right, dimension);
+  if (!std::isfinite(distance) || distance > std::numeric_limits<float>::max()) {
+    throw std::invalid_argument("DiskANN distance does not fit the v2 graph representation");
+  }
+  return static_cast<float>(distance);
+}
+
 VamanaIndex::VamanaIndex(VamanaConfig config, std::string indexPath)
     : config_(config), indexPath_(std::move(indexPath)) {}
 
@@ -143,33 +152,88 @@ uint64_t VamanaIndex::memoryBytes() const {
   return bytes;
 }
 
+uint64_t VamanaIndex::estimatePeakBuildBytes(
+    int64_t count, int64_t dimension, const VamanaConfig& config,
+    uint64_t retainedInputBytes) {
+  if (count < 0 || count > 1'000'000 || dimension <= 0 || dimension > 65'536 ||
+      config.maxDegree <= 0 || config.maxDegree > 512 ||
+      config.searchListSize < config.maxDegree || config.searchListSize > 100'000 ||
+      !std::isfinite(config.alpha) || config.alpha < 1 || config.alpha > 2 ||
+      config.pqSubvectors <= 0 || config.pqSubvectors > dimension ||
+      dimension % config.pqSubvectors != 0 || config.pqBitsPerCode <= 0 ||
+      config.pqBitsPerCode > 8 || config.beamWidth <= 0 || config.beamWidth > 1024) {
+    throw std::invalid_argument("DiskANN build configuration is outside safe bounds");
+  }
+  const uint64_t n = static_cast<uint64_t>(count);
+  const uint64_t sub = static_cast<uint64_t>(config.pqSubvectors);
+  const uint64_t k = 1ULL << config.pqBitsPerCode;
+  const uint64_t degree = static_cast<uint64_t>(config.maxDegree);
+  const uint64_t list = static_cast<uint64_t>(config.searchListSize);
+  // The maximum adjacency capacity includes reverse insertion growth, and one
+  // old/new pruned-list overlap. This bounds the existing v2 resident vectors.
+  uint64_t resident = sizeof(VamanaIndex);
+  resident = saturatingAdd(resident, saturatingMultiply(n,
+      sizeof(std::vector<NeighborEntry>) + (2 * degree + 2) * sizeof(NeighborEntry)));
+  resident = saturatingAdd(resident, saturatingMultiply(sub, sizeof(PQCodebook)));
+  resident = saturatingAdd(resident, saturatingMultiply(k * sizeof(float), dimension));
+  resident = saturatingAdd(resident, saturatingMultiply(n, sub));
+  const uint64_t frontier = std::min(n, 1 + list * degree);
+  uint64_t graphScratch = saturatingMultiply(n, sizeof(int64_t) + sizeof(uint32_t));
+  graphScratch = saturatingAdd(graphScratch, saturatingMultiply(frontier, sizeof(DistEntry)));
+  graphScratch = saturatingAdd(graphScratch,
+      saturatingMultiply(std::min(n, list) + 2 * degree + 2, sizeof(NeighborEntry)));
+  const uint64_t medoidScratch = dimension * (sizeof(double) + sizeof(float));
+  return saturatingAdd(retainedInputBytes, saturatingAdd(resident,
+      saturatingAdd(std::max(graphScratch, medoidScratch), uint64_t{64} << 10)));
+}
+
 void VamanaIndex::build(
-    const float* vectors, int64_t numVectors, int64_t dimension) {
+    const float* vectors, int64_t numVectors, int64_t dimension,
+    const VamanaBuildContext& context) {
+  if (!vectors || numVectors <= 0 || !context.checkpoint) {
+    throw std::invalid_argument("DiskANN build requires a source and liveness");
+  }
+  if (estimatePeakBuildBytes(numVectors, dimension, config_, context.retainedInputBytes) >
+      context.memoryGrantBytes) {
+    throw std::runtime_error("RESOURCE_EXHAUSTED: DiskANN estimated peak exceeds memory grant");
+  }
+  context.checkpoint();
   config_.dimension = dimension;
   config_.numVectors = numVectors;
   numVectors_ = numVectors;
-
-  if (config_.pqSubvectors <= 0) {
-    config_.pqSubvectors = std::max(int64_t{1}, dimension / 8);
-  }
-
+  // Each build starts with a new graph, not the previous build or loaded cache.
+  std::vector<std::vector<NeighborEntry>>().swap(adjList_);
+  std::vector<PQCodebook>().swap(codebooks_);
+  std::vector<uint8_t>().swap(pqCodes_);
   adjList_.resize(static_cast<size_t>(numVectors));
 
-  selectMedoid(vectors);
-  buildPQCodebooks(vectors);
-  buildVamanaGraph(vectors);
+  selectMedoid(vectors, context);
+  buildPQCodebooks(vectors, context);
+  buildVamanaGraph(vectors, context);
+  repairReachability(vectors, context);
+  if (!hasCompleteReachability(context.scratch, context.checkpoint)) {
+    throw std::runtime_error("DiskANN build failed full medoid reachability validation");
+  }
+  if (saturatingAdd(context.retainedInputBytes, memoryBytes()) > context.memoryGrantBytes) {
+    throw std::runtime_error("RESOURCE_EXHAUSTED: DiskANN resident graph exceeds memory grant");
+  }
+  context.checkpoint();
 }
 
-void VamanaIndex::selectMedoid(const float* vectors) {
-  std::vector<double> centroid(static_cast<size_t>(config_.dimension), 0.0);
+void VamanaIndex::selectMedoid(const float* vectors, const VamanaBuildContext& context) {
+  resource::OwnerVector<double> centroid(static_cast<size_t>(config_.dimension), 0.0, &context.scratch);
   for (int64_t i = 0; i < numVectors_; ++i) {
+    if ((i & 255) == 0) context.checkpoint();
     const float* v = vectors + i * config_.dimension;
     for (int64_t d = 0; d < config_.dimension; ++d) {
+      if (!std::isfinite(v[d])) {
+        throw std::invalid_argument("DiskANN source vector contains a non-finite value");
+      }
       centroid[static_cast<size_t>(d)] += static_cast<double>(v[d]);
     }
   }
   double inv = 1.0 / static_cast<double>(numVectors_);
-  std::vector<float> centroidF(static_cast<size_t>(config_.dimension));
+  resource::OwnerVector<float> centroidF(static_cast<size_t>(config_.dimension), &context.scratch);
   for (int64_t d = 0; d < config_.dimension; ++d) {
     centroidF[static_cast<size_t>(d)] =
         static_cast<float>(centroid[static_cast<size_t>(d)] * inv);
@@ -178,9 +242,9 @@ void VamanaIndex::selectMedoid(const float* vectors) {
   float bestDist = std::numeric_limits<float>::max();
   medoid_ = 0;
   for (int64_t i = 0; i < numVectors_; ++i) {
+    if ((i & 255) == 0) context.checkpoint();
     const float* v = vectors + i * config_.dimension;
-    float dist = static_cast<float>(
-        l2Distance(v, centroidF.data(), static_cast<size_t>(config_.dimension)));
+    const float dist = finiteGraphDistance(v, centroidF.data(), static_cast<size_t>(config_.dimension));
     if (dist < bestDist) {
       bestDist = dist;
       medoid_ = i;
@@ -188,47 +252,55 @@ void VamanaIndex::selectMedoid(const float* vectors) {
   }
 }
 
-void VamanaIndex::buildVamanaGraph(const float* vectors) {
-  std::vector<int64_t> insertOrder(static_cast<size_t>(numVectors_));
+void VamanaIndex::buildVamanaGraph(const float* vectors, const VamanaBuildContext& context) {
+  resource::OwnerVector<int64_t> insertOrder(static_cast<size_t>(numVectors_), &context.scratch);
   std::iota(insertOrder.begin(), insertOrder.end(), 0);
   std::mt19937 rng(42);
   std::shuffle(insertOrder.begin(), insertOrder.end(), rng);
 
+  // Reuse one dense epoch table and one bounded heap across insertions rather
+  // than repeatedly allocating a node hash set and growing search vectors.
+  resource::OwnerVector<uint32_t> visited(static_cast<size_t>(numVectors_), 0, &context.scratch);
+  resource::OwnerVector<DistEntry> minHeap(&context.scratch);
+  minHeap.reserve(static_cast<size_t>(std::min(numVectors_, 1 + config_.searchListSize * config_.maxDegree)));
+  resource::OwnerVector<NeighborEntry> candidates(&context.scratch);
+  candidates.reserve(static_cast<size_t>(std::min(numVectors_, config_.searchListSize)));
   for (int64_t idx = 0; idx < numVectors_; ++idx) {
+    context.checkpoint();
+    const uint32_t epoch = static_cast<uint32_t>(idx + 1);
     int64_t p = insertOrder[static_cast<size_t>(idx)];
     const float* queryVec = vectors + p * config_.dimension;
 
     // Greedy search from medoid to find nearest neighbors of p.
-    std::priority_queue<DistEntry, std::vector<DistEntry>, std::greater<>> minHeap;
-    std::unordered_set<int64_t> visited;
-    float medDist = static_cast<float>(l2Distance(
-        queryVec, vectors + medoid_ * config_.dimension,
-        static_cast<size_t>(config_.dimension)));
-    minHeap.push({medoid_, medDist});
-    visited.insert(medoid_);
-
-    std::vector<NeighborEntry> candidates;
+    minHeap.clear();
+    candidates.clear();
+    const float medDist = finiteGraphDistance(queryVec, vectors + medoid_ * config_.dimension,
+                                        static_cast<size_t>(config_.dimension));
+    minHeap.push_back({medoid_, medDist});
+    visited[static_cast<size_t>(medoid_)] = epoch;
     int64_t searchBudget = config_.searchListSize;
 
     while (!minHeap.empty() && searchBudget > 0) {
-      auto top = minHeap.top();
-      minHeap.pop();
+      context.checkpoint();
+      std::pop_heap(minHeap.begin(), minHeap.end(), std::greater<>());
+      auto top = minHeap.back();
+      minHeap.pop_back();
       searchBudget--;
 
       candidates.push_back({top.nodeId, top.distance});
 
       auto& neighbors = adjList_[static_cast<size_t>(top.nodeId)];
       for (auto& nb : neighbors) {
-        if (visited.count(nb.nodeId)) continue;
-        visited.insert(nb.nodeId);
+        if (visited[static_cast<size_t>(nb.nodeId)] == epoch) continue;
+        visited[static_cast<size_t>(nb.nodeId)] = epoch;
         const float* nbVec = vectors + nb.nodeId * config_.dimension;
-        float d = static_cast<float>(l2Distance(
-            queryVec, nbVec, static_cast<size_t>(config_.dimension)));
-        minHeap.push({nb.nodeId, d});
+        const float d = finiteGraphDistance(queryVec, nbVec, static_cast<size_t>(config_.dimension));
+        minHeap.push_back({nb.nodeId, d});
+        std::push_heap(minHeap.begin(), minHeap.end(), std::greater<>());
       }
     }
 
-    robustPrune(p, candidates, config_.alpha, config_.maxDegree, vectors);
+    robustPrune(p, candidates, config_.alpha, config_.maxDegree, vectors, context.checkpoint);
 
     // Add reverse edges and prune if over max degree.
     auto& pNeighbors = adjList_[static_cast<size_t>(p)];
@@ -242,7 +314,7 @@ void VamanaIndex::buildVamanaGraph(const float* vectors) {
         reverseList.push_back({p, nb.distance});
         if (static_cast<int64_t>(reverseList.size()) > config_.maxDegree) {
           robustPrune(
-              nb.nodeId, reverseList, config_.alpha, config_.maxDegree, vectors);
+              nb.nodeId, reverseList, config_.alpha, config_.maxDegree, vectors, context.checkpoint);
         }
       }
     }
@@ -250,16 +322,14 @@ void VamanaIndex::buildVamanaGraph(const float* vectors) {
 }
 
 void VamanaIndex::robustPrune(
-    int64_t nodeId, std::vector<NeighborEntry>& candidates,
-    double alpha, int64_t maxDegree, const float* vectors) {
+    int64_t nodeId, std::span<NeighborEntry> candidates,
+    double alpha, int64_t maxDegree, const float* vectors,
+    const std::function<void()>& checkpoint) {
 
   // Remove self-loops.
-  candidates.erase(
-      std::remove_if(candidates.begin(), candidates.end(),
-                     [nodeId](const NeighborEntry& e) {
-                       return e.nodeId == nodeId;
-                     }),
-      candidates.end());
+  auto end = std::remove_if(candidates.begin(), candidates.end(),
+      [nodeId](const NeighborEntry& e) { return e.nodeId == nodeId; });
+  candidates = candidates.first(static_cast<size_t>(end - candidates.begin()));
 
   // Sort by distance ascending.
   std::sort(candidates.begin(), candidates.end(),
@@ -269,14 +339,15 @@ void VamanaIndex::robustPrune(
 
   std::vector<NeighborEntry> pruned;
   for (auto& c : candidates) {
+    checkpoint();
     if (static_cast<int64_t>(pruned.size()) >= maxDegree) break;
 
     bool dominated = false;
     for (auto& p : pruned) {
-      float pqDist = static_cast<float>(l2Distance(
+      const float pqDist = finiteGraphDistance(
           vectors + c.nodeId * config_.dimension,
           vectors + p.nodeId * config_.dimension,
-          static_cast<size_t>(config_.dimension)));
+          static_cast<size_t>(config_.dimension));
       if (static_cast<double>(pqDist) * alpha < static_cast<double>(c.distance)) {
         dominated = true;
         break;
@@ -290,7 +361,7 @@ void VamanaIndex::robustPrune(
   adjList_[static_cast<size_t>(nodeId)] = std::move(pruned);
 }
 
-void VamanaIndex::buildPQCodebooks(const float* vectors) {
+void VamanaIndex::buildPQCodebooks(const float* vectors, const VamanaBuildContext& context) {
   int64_t subDim = config_.dimension / config_.pqSubvectors;
   if (subDim <= 0) subDim = 1;
   int64_t numCentroids = int64_t{1} << config_.pqBitsPerCode;
@@ -301,23 +372,23 @@ void VamanaIndex::buildPQCodebooks(const float* vectors) {
   pqCodes_.resize(
       static_cast<size_t>(numVectors_) * static_cast<size_t>(pqCodeSize_));
 
+  // Preserve the current default codebook selection and quantization.
+  // Sampled Lloyd training remains unqualified across recall cohorts.
   std::mt19937 rng(123);
-  int64_t sampleSize = std::min(numVectors_, int64_t{10000});
-
-  // Pre-initialize centroids for all subvectors (must be serial due to RNG).
+  const int64_t sampleSize = std::min(numVectors_, int64_t{10000});
   for (int64_t s = 0; s < config_.pqSubvectors; ++s) {
+    context.checkpoint();
     auto& cb = codebooks_[static_cast<size_t>(s)];
     cb.subvectorDim = subDim;
     cb.numCentroids = numCentroids;
     cb.centroids.resize(
         static_cast<size_t>(numCentroids) * static_cast<size_t>(subDim));
 
-    int64_t offset = s * subDim;
+    const int64_t offset = s * subDim;
     for (int64_t c = 0; c < numCentroids; ++c) {
-      int64_t vecIdx = rng() % static_cast<uint64_t>(sampleSize);
+      const int64_t vecIdx = rng() % static_cast<uint64_t>(sampleSize);
       const float* src = vectors + vecIdx * config_.dimension + offset;
-      std::memcpy(
-          cb.centroids.data() + c * subDim, src,
+      std::memcpy(cb.centroids.data() + c * subDim, src,
           static_cast<size_t>(subDim) * sizeof(float));
     }
   }
@@ -327,10 +398,26 @@ void VamanaIndex::buildPQCodebooks(const float* vectors) {
   // per subvector). Parallelizing across subvectors gives ~Sx speedup where
   // S = min(pqSubvectors, hardware_concurrency).
 
+  std::mutex checkpointMutex;
+  std::atomic<bool> stopped{false};
+  auto poll = [&] {
+    // A supplied callback is not assumed to be independently thread-safe.
+    std::lock_guard lock(checkpointMutex);
+    if (stopped.load()) {
+      throw std::runtime_error("DiskANN PQ encoding cancelled");
+    }
+    try {
+      context.checkpoint();
+    } catch (...) {
+      stopped.store(true);
+      throw;
+    }
+  };
   auto encodeSubvector = [&](int64_t s) {
     auto& cb = codebooks_[static_cast<size_t>(s)];
     int64_t offset = s * subDim;
     for (int64_t i = 0; i < numVectors_; ++i) {
+      if ((i & 255) == 0) poll();
       const float* subVec = vectors + i * config_.dimension + offset;
       float bestDist = std::numeric_limits<float>::max();
       uint8_t bestCode = 0;
@@ -401,48 +488,7 @@ float VamanaIndex::computePQDistance(
   return static_cast<float>(std::sqrt(sumSq));
 }
 
-std::vector<SearchResult> VamanaIndex::search(
-    const float* query,
-    int64_t topK,
-    int64_t beamWidth,
-    int64_t searchListSize) const {
-  if (numVectors_ <= 0 || topK <= 0) return {};
-
-  if (beamWidth <= 0) beamWidth = config_.beamWidth;
-
-  std::vector<DistEntry> resultCandidates;
-  const int64_t budget = searchListSize > 0
-      ? searchListSize : config_.searchListSize;
-  traverse(query, static_cast<uint64_t>(budget),
-      pangrova::resource::standaloneHeapResource(), [] {},
-      [&](int64_t node, float distance) {
-        resultCandidates.push_back({node, distance});
-      });
-
-  // Sort candidates by PQ distance, take topK * beamWidth for rerank.
-  std::sort(resultCandidates.begin(), resultCandidates.end(),
-            [](const DistEntry& a, const DistEntry& b) {
-              return a.distance < b.distance;
-            });
-
-  int64_t rerankCount = std::min(
-      static_cast<int64_t>(resultCandidates.size()), topK * beamWidth);
-
-  std::vector<SearchResult> results;
-  results.reserve(static_cast<size_t>(std::min(topK, rerankCount)));
-
-  // Returns PQ-distance results. Full-precision rerank is performed by the
-  // caller (ArtifactVectorSearch) via its own batched vector reads.
-  for (int64_t i = 0; i < std::min(topK, rerankCount); ++i) {
-    results.push_back(
-        {resultCandidates[static_cast<size_t>(i)].nodeId,
-         resultCandidates[static_cast<size_t>(i)].distance});
-  }
-
-  return results;
-}
-
-bool VamanaIndex::saveToDisk(const std::string& path) const {
+bool VamanaIndex::saveToDisk(const std::string& path, const std::function<void()>& checkpoint) const {
   std::ofstream out(path, std::ios::binary);
   if (!out) return false;
 
@@ -462,6 +508,7 @@ bool VamanaIndex::saveToDisk(const std::string& path) const {
 
   // Adjacency lists.
   for (int64_t i = 0; i < numVectors_; ++i) {
+    if ((i & 255) == 0) checkpoint();
     auto& neighbors = adjList_[static_cast<size_t>(i)];
     int32_t degree = static_cast<int32_t>(neighbors.size());
     writeUint32(out, std::bit_cast<uint32_t>(degree));
@@ -473,16 +520,24 @@ bool VamanaIndex::saveToDisk(const std::string& path) const {
 
   // PQ codebooks.
   for (auto& cb : codebooks_) {
+    checkpoint();
     for (float centroid : cb.centroids) {
       writeFloat32(out, centroid);
     }
   }
 
-  // PQ codes.
-  out.write(
-      reinterpret_cast<const char*>(pqCodes_.data()),
-      static_cast<std::streamsize>(pqCodes_.size()));
-
+  // Bounded chunks preserve the same canonical bytes and liveness on large
+  // index output, rather than an uninterruptible whole-buffer write.
+  constexpr size_t kWriteChunkBytes = 1 << 20;
+  for (size_t offset = 0; offset < pqCodes_.size();) {
+    checkpoint();
+    const size_t count = std::min(kWriteChunkBytes, pqCodes_.size() - offset);
+    out.write(reinterpret_cast<const char*>(pqCodes_.data() + offset),
+              static_cast<std::streamsize>(count));
+    if (!out.good()) return false;
+    offset += count;
+  }
+  out.flush();
   return out.good();
 }
 
@@ -503,7 +558,9 @@ std::optional<uint64_t> VamanaIndex::residentBytesFromDisk(
       resident_bytes == 0) {
     return std::nullopt;
   }
-  return saturatingAdd(resident_bytes, std::string(path).capacity());
+  if (num_vectors > 1'000'000) return std::nullopt;
+  return saturatingAdd(saturatingAdd(resident_bytes, std::string(path).capacity()),
+                       reachabilityScratchBytes(num_vectors));
 }
 
 bool VamanaIndex::loadFromDisk(
@@ -561,6 +618,10 @@ bool VamanaIndex::loadFromDisk(
   }
 
   config_.numVectors = numVectors_;
+  if (saturatingAdd(saturatingAdd(declared_structural_bytes, indexPath_.capacity()),
+      reachabilityScratchBytes(static_cast<uint64_t>(numVectors_))) > maxResidentBytes) {
+    return false;
+  }
 
   uint64_t resident_bytes = sizeof(VamanaIndex);
   if (!checkedAdd(
@@ -654,9 +715,15 @@ bool VamanaIndex::loadFromDisk(
 
   indexPath_ = path;
 
-  return in.peek() == std::char_traits<char>::eof() &&
-      memoryBytes() - indexPath_.capacity() <= declared_structural_bytes &&
-      memoryBytes() <= maxResidentBytes;
+  // Do not silently admit a historical disconnected graph, even if every
+  // encoded edge and checksum is valid. Its missing source rows are unreachable
+  // for every query and every expansion budget. Rebuild that index generation.
+  if (in.peek() != std::char_traits<char>::eof() ||
+      memoryBytes() - indexPath_.capacity() > declared_structural_bytes ||
+      saturatingAdd(memoryBytes(), reachabilityScratchBytes(numVectors_)) > maxResidentBytes) {
+    return false;
+  }
+  return hasCompleteReachability(resource::standaloneHeapResource(), [] {});
 }
 
 bool VamanaIndex::readVector(

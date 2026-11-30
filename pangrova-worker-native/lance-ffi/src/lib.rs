@@ -43,6 +43,7 @@ mod physical;
 mod physical_schema;
 mod scan;
 mod scan_identity;
+mod reader_output;
 mod storage;
 mod storage_sdk;
 mod write_drain;
@@ -60,7 +61,7 @@ use canonical::pangrova::protocol::v2::{
     LanceWriteFragment, LanceWriteOperation, TaskAttemptId as CanonicalTaskAttemptId,
 };
 
-const MAX_BATCH_ROWS: u64 = 1_048_576;
+const MAX_BATCH_ROWS: u64 = reader_output::MAX_BATCH_ROWS;
 const LANCE_WRITE_FRAGMENT_VERSION: u32 = 2;
 const SHA256_DIGEST_SIZE: usize = 32;
 const MAX_TRANSACTION_SIDECAR_BYTES: usize = 64 * 1024 * 1024;
@@ -82,6 +83,7 @@ macro_rules! ffi_guard {
 
 mod physical_payload;
 mod artifact_storage_ffi;
+mod exact_version_range;
 mod physical_stage;
 mod physical_write;
 mod physical_write_ffi;
@@ -299,7 +301,7 @@ pub struct LanceCReader {
     projected_columns: Option<Vec<String>>,
     batch_stream: Option<BatchStream>,
     pending_batch: Option<RecordBatch>,
-    scan_started: bool,
+    progress: reader_output::ReadProgress,
     returned_rows: u64,
     last_batch_row_start: u64,
     last_partition_row_offset: Option<u32>,
@@ -1098,7 +1100,7 @@ pub extern "C" fn lance_ffi_reader_open(
             projected_columns: None,
             batch_stream: None,
             pending_batch: None,
-            scan_started: false,
+            progress: reader_output::ReadProgress::default(),
             returned_rows: 0,
             last_batch_row_start: 0,
             last_partition_row_offset: None,
@@ -1191,7 +1193,7 @@ pub extern "C" fn lance_ffi_reader_set_projection(
             return -1;
         }
         let reader = unsafe { &mut *reader };
-        if reader.scan_started {
+        if !reader.progress.projection_mutable() {
             set_last_error("projection cannot change after scanning starts");
             return -1;
         }
@@ -1252,16 +1254,13 @@ pub extern "C" fn lance_ffi_reader_next(
         }
         let reader = unsafe { &mut *reader };
 
-        if max_rows > MAX_BATCH_ROWS {
-            set_last_error(&format!(
-                "max_rows exceeds the Lance FFI limit of {MAX_BATCH_ROWS}"
-            ));
-            return -1;
-        }
-        let requested_rows = if max_rows == 0 {
-            8192
-        } else {
-            max_rows as usize
+        let requested_rows = match reader.progress.begin(max_rows, MAX_BATCH_ROWS as usize) {
+            Ok(Some(rows)) => rows,
+            Ok(None) => return 0,
+            Err(error) => {
+                set_last_error(&error);
+                return -1;
+            }
         };
 
         // Lazily initialize the scan stream. The stream batch size is stable;
@@ -1292,21 +1291,21 @@ pub extern "C" fn lance_ffi_reader_next(
                 }
             };
             reader.batch_stream = Some(stream);
-            reader.scan_started = true;
         }
 
         // Pull one batch at a time. Retaining the asynchronous stream bounds memory
         // to the execution pipeline instead of collecting the complete split.
-        let next_batch = if let Some(pending) = reader.pending_batch.take() {
-            Some(Ok(pending))
-        } else {
-            let runtime = reader.runtime.clone();
-            let Some(stream) = reader.batch_stream.as_mut() else {
-                set_last_error("scan stream was not initialized");
-                return -1;
-            };
-            runtime.block_on(stream.next())
+        let runtime = reader.runtime.clone();
+        let Some(stream) = reader.batch_stream.as_mut() else {
+            set_last_error("scan stream was not initialized");
+            return -1;
         };
+        let pending = &mut reader.pending_batch;
+        // A fully deleted SDK batch is not EOF. Returning rc=1 with zero
+        // rows would make the Native connector discard the rest of the split.
+        let next_batch = reader_output::next_nonempty(|| {
+            pending.take().map(Ok).or_else(|| runtime.block_on(stream.next()))
+        });
         match next_batch {
             Some(Ok(batch)) => {
                 let (batch, remainder) = scan::bounded_batch(batch, requested_rows);
@@ -1330,8 +1329,7 @@ pub extern "C" fn lance_ffi_reader_next(
                     }
                     _ => batch,
                 };
-                let struct_array = arrow::array::StructArray::from(batch);
-                match arrow::ffi::to_ffi(&struct_array.into_data()) {
+                match reader.progress.emit(batch) {
                     Ok((ffi_array, ffi_schema)) => {
                         reader.pending_batch = remainder;
                         if let LanceReadSource::Physical(file) = &reader.source {
@@ -1345,7 +1343,7 @@ pub extern "C" fn lance_ffi_reader_next(
                         1
                     }
                     Err(e) => {
-                        set_last_error(&format!("Arrow FFI export error: {e}"));
+                        set_last_error(&e);
                         -1
                     }
                 }
@@ -1354,7 +1352,10 @@ pub extern "C" fn lance_ffi_reader_next(
                 set_last_error(&format!("scan error: {e}"));
                 -1
             }
-            None => 0,
+            None => {
+                reader.progress.exhausted();
+                0
+            },
         }
     })
 }
@@ -2220,6 +2221,152 @@ mod tests {
             assert!(std::fs::read_dir(prepared).unwrap().next().is_none());
             assert!(!dataset.0.join("_versions").exists());
         });
+    }
+
+    #[test]
+    fn actual_sdk_deleted_first_batch_is_not_native_eof() {
+        // Official old SDK v2 decoder applies deletion vectors per batch.
+        // This is actual historical file/fragment data, not accepted PG membership.
+        let temp = TempDataset::new();
+        let runtime = get_or_create_runtime();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(arrow_array::Int64Array::from_iter_values(
+                0..20_000,
+            ))],
+        )
+        .unwrap();
+        let mut dataset = runtime
+            .block_on(Dataset::write(
+                arrow_array::RecordBatchIterator::new(vec![Ok(batch)], schema),
+                temp.uri(),
+                Some(WriteParams {
+                    data_storage_version: Some(lance_encoding::version::LanceFileVersion::V2_0),
+                    max_rows_per_file: 20_000,
+                    max_rows_per_group: 20_000,
+                    ..Default::default()
+                }),
+            ))
+            .unwrap();
+        runtime.block_on(dataset.delete("id < 8192")).unwrap();
+        assert_eq!(dataset.manifest().fragments.len(), 1);
+        let partition = dataset.manifest().fragments[0].clone();
+        let columns = vec!["id".to_owned()];
+        let mut raw = runtime
+            .block_on(scan::start_dataset_scan(
+                &dataset,
+                &partition,
+                Some(&columns),
+            ))
+            .unwrap();
+        assert_eq!(runtime.block_on(raw.next()).unwrap().unwrap().num_rows(), 0);
+        drop(raw);
+        let mut reader = LanceCReader {
+            runtime,
+            source: LanceReadSource::Dataset { dataset, partition },
+            projected_columns: Some(columns),
+            batch_stream: None,
+            pending_batch: None,
+            progress: reader_output::ReadProgress::default(),
+            returned_rows: 0,
+            last_batch_row_start: 0,
+            last_partition_row_offset: None,
+        };
+        let mut expected = 8192;
+        loop {
+            let mut array = FFI_ArrowArray::empty();
+            let mut schema = FFI_ArrowSchema::empty();
+            let rc = lance_ffi_reader_next(&mut reader, &mut array, &mut schema, 4096);
+            if rc == 0 {
+                break;
+            }
+            assert_eq!(rc, 1);
+            let imported = unsafe { arrow::ffi::from_ffi(array, &schema) }.unwrap();
+            let actual = RecordBatch::from(arrow_array::StructArray::from(imported));
+            assert!(actual.num_rows() > 0 && actual.num_rows() <= 4096);
+            let values = actual
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow_array::Int64Array>()
+                .unwrap();
+            for value in values.values() {
+                assert_eq!(*value, expected);
+                expected += 1;
+            }
+        }
+        assert_eq!(expected, 20_000);
+    }
+
+    #[test]
+    fn native_reader_ffi_failure_cannot_skip_consumed_rows_or_resume() {
+        // Real legacy Dataset supplies the source shape. Inject an explicit
+        // leaf SDK stream error; this test does not create accepted membership.
+        let temp = TempDataset::new();
+        let runtime = get_or_create_runtime();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(arrow_array::Int64Array::from(vec![1, 2]))],
+        )
+        .unwrap();
+        let dataset = runtime
+            .block_on(Dataset::write(
+                arrow_array::RecordBatchIterator::new(vec![Ok(batch.clone())], schema),
+                temp.uri(),
+                None,
+            ))
+            .unwrap();
+        let partition = dataset.manifest().fragments[0].clone();
+        let mut reader = LanceCReader {
+            runtime,
+            source: LanceReadSource::Dataset { dataset, partition },
+            projected_columns: None,
+            batch_stream: Some(
+                futures::stream::iter(vec![
+                    Ok(batch.clone()),
+                    Err(std::io::Error::other("injected SDK read failure").into()),
+                    Ok(batch),
+                ])
+                .boxed(),
+            ),
+            pending_batch: None,
+            progress: reader_output::ReadProgress::default(),
+            returned_rows: 0,
+            last_batch_row_start: 0,
+            last_partition_row_offset: None,
+        };
+        for value in [1, 2] {
+            let mut array = FFI_ArrowArray::empty();
+            let mut schema = FFI_ArrowSchema::empty();
+            assert_eq!(
+                lance_ffi_reader_next(&mut reader, &mut array, &mut schema, 1),
+                1
+            );
+            let imported = unsafe { arrow::ffi::from_ffi(array, &schema) }.unwrap();
+            let actual = RecordBatch::from(arrow_array::StructArray::from(imported));
+            assert_eq!(
+                actual
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<arrow_array::Int64Array>()
+                    .unwrap()
+                    .value(0),
+                value
+            );
+        }
+        let mut array = FFI_ArrowArray::empty();
+        let mut schema = FFI_ArrowSchema::empty();
+        assert_eq!(
+            lance_ffi_reader_next(&mut reader, &mut array, &mut schema, 1),
+            -1
+        );
+        assert!(array.is_released());
+        assert_eq!(
+            lance_ffi_reader_next(&mut reader, &mut array, &mut schema, 1),
+            -1
+        );
+        assert!(array.is_released());
     }
 
     #[test]

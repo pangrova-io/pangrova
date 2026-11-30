@@ -4,7 +4,6 @@ import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Catalog;
-import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
 import org.pangrova.common.enums.PangrovaErrorCode;
@@ -62,7 +61,7 @@ final class PaimonWriteLifecycle {
     PaimonOutputTableHandle create(org.pangrova.connector.api.metadata.table.ConnectorTableMetadata metadata) {
         PaimonTableHandleFactory.requireWriteDeclarationSupported(metadata.properties());
         var schema = org.pangrova.connector.paimon.schema.PaimonSchemaBuilder.buildPaimonSchema(metadata);
-        var id = Identifier.create(metadata.table().schema(), metadata.table().table());
+        var id = PaimonTableIdentity.physicalIdentifier(catalog, metadata.table().schema(), metadata.table().table());
         try {
             catalog.createTable(id, schema, false);
             return PaimonTableHandleFactory.outputFromTable(
@@ -134,7 +133,7 @@ final class PaimonWriteLifecycle {
         requireSameTarget(handle, journaled);
         String tenant = tenantId(session);
         validateFingerprint(tenant, journaled, fragments, context, bindingBytes);
-        var identifier = Identifier.create(journaled.schemaName(), journaled.tableName());
+        var identifier = PaimonTableIdentity.physicalIdentifier(catalog, journaled.schemaName(), journaled.tableName());
         Table table;
         try {
             table = PaimonTableIdentity.loadFresh(catalog, identifier);
@@ -246,7 +245,7 @@ final class PaimonWriteLifecycle {
     }
 
     private Table load(String schema, String table) {
-        var id = Identifier.create(schema, table);
+        var id = PaimonTableIdentity.physicalIdentifier(catalog, schema, table);
         try {
             return PaimonTableIdentity.loadFresh(catalog, id);
         } catch (Catalog.TableNotExistException failure) {

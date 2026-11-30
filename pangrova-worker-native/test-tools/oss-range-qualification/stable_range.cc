@@ -1,71 +1,131 @@
+// Isolated real OSS SDK + canonical retained receipt and shared lease tests.
+#include "engine/resource/oss/OssScopedVersionReader.h"
+#include "engine/resource/ScopedVersionReadLease.h"
+#include "engine/resource/ExactRangePlan.h"
+#include "pangrova/protocol/v2/task.pb.h"
+
 #include <openssl/evp.h>
 #include <sys/resource.h>
-
 #include <array>
 #include <charconv>
 #include <future>
 #include <iostream>
 #include <vector>
 
-#include "pangrova/protocol/v2/task.pb.h"
-#include "providers/oss/OssRangeReader.h"
-
 namespace pb = pangrova::protocol::v2;
 using namespace pangrova::resource;
 using Clock = StorageReadLease::Clock;
 using namespace std::chrono_literals;
 namespace {
-constexpr size_t kLimit = 8 * 1024 * 1024;
-constexpr uint64_t kSize = (uint64_t{1} << 37) + 5;
+constexpr size_t kLimit = kExactReadRangeBytes;
 auto deadline() { return Clock::now() + 8s; }
-pb::TaskRequest fixture(unsigned port) {
+constexpr uint64_t kSize = (uint64_t{1} << 37) + 5;
+
+std::string hex(std::string_view value) {
+  constexpr char digits[] = "0123456789abcdef";
+  std::string result;
+  for (unsigned char byte : value) {
+    result += digits[byte >> 4];
+    result += digits[byte & 15];
+  }
+  return result;
+}
+std::string framedSha(std::initializer_list<std::string> values) {
+  // Independent test producer of the canonical Java receipt framing. Tests
+  // additionally compare fixed Native values to actual Java-generated goldens.
+  std::string framed;
+  for (const auto& value : values) {
+    for (int shift : {24, 16, 8, 0}) framed += static_cast<char>((value.size() >> shift) & 255);
+    framed += value;
+  }
+  std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
+  unsigned int size = 0;
+  if (EVP_Digest(framed.data(), framed.size(), digest.data(), &size, EVP_sha256(), nullptr) != 1 || size != 32) {
+    throw std::runtime_error("Fixture digest unavailable");
+  }
+  return {reinterpret_cast<const char*>(digest.data()), size};
+}
+
+pb::TaskRequest fixture(std::string endpoint, bool pathStyle, std::string name, std::string version,
+    uint64_t size, std::string token = "fixture-sts") {
   pb::TaskRequest task;
   task.set_deadline_epoch_ms(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                 (std::chrono::system_clock::now() + 2min).time_since_epoch())
-                                 .count());
-  task.mutable_security()->set_tenant_id("owner");
-  auto* c = task.add_splits()->mutable_catalog();
-  c->set_catalog_name("catalog");
-  c->set_catalog_incarnation_id("immutable-id");
-  c->set_catalog_revision(7);
-  c->set_connector_provider("lance");
-  c->mutable_configuration_fingerprint()->set_algorithm(pb::Checksum::ALGORITHM_SHA256);
-  c->mutable_configuration_fingerprint()->set_digest(std::string(32, 'f'));
-  auto* s = task.add_worker_local_storage_bindings();
-  *s->mutable_catalog() = *c;
-  s->set_tenant_id("owner");
-  s->set_warehouse_uri("oss://fixture-bucket/warehouse%20owned");
-  auto* o = s->mutable_oss();
-  o->set_endpoint("https://127.0.0.1:" + std::to_string(port));
-  o->set_region("cn-hangzhou");
-  o->set_path_style_access(true);
-  o->set_tls_enabled(true);
-  o->set_access_key("fixture-access");
-  o->set_secret_key("fixture-secret");
-  o->set_security_token("fixture-sts");
+      (std::chrono::system_clock::now() + 2min).time_since_epoch()).count());
+  task.mutable_security()->set_tenant_id("tenant");
+  auto& split = *task.add_splits();
+  auto& storage = *task.add_worker_local_storage_bindings();
+  auto* catalog = split.mutable_catalog();
+  catalog->set_catalog_name("lake");
+  catalog->set_connector_provider("iceberg");
+  catalog->set_catalog_incarnation_id("immutable-id");
+  catalog->set_catalog_revision(7);
+  catalog->mutable_configuration_fingerprint()->set_algorithm(pb::Checksum::ALGORITHM_SHA256);
+  catalog->mutable_configuration_fingerprint()->set_digest(std::string(32, 'f'));
+  const std::string key = "warehouse/" + name + ".parquet";
+  const std::string uri = "oss://fixture-bucket/" + key;
+  split.set_connector_id("iceberg");
+  split.set_source_id("lake.db.records");
+  split.set_source_snapshot("1");
+  split.set_data_object_id(uri);
+  split.set_opaque_location(uri);
+  split.set_length(size);
+  auto* detail = split.mutable_file_detail();
+  detail->set_file_format(pb::FILE_FORMAT_PARQUET);
+  detail->mutable_iceberg()->set_read_mode(pb::ICEBERG_READ_MODE_SNAPSHOT);
+  detail->mutable_iceberg()->set_snapshot_id(1);
+  detail->mutable_iceberg()->set_data_file_size_bytes(size);
+  auto* receipt = split.mutable_exact_source_revision();
+  const auto scope = framedSha({"pangrova-object-route-v1", "ordinary-source-file-v1", "OSS",
+      "fixture-bucket", "warehouse", endpoint, "cn-hangzhou", "warehouse",
+      pathStyle ? "true" : "false", "", ""});
+  receipt->set_provider(pb::ExactObjectRevisionRef::PROVIDER_OSS);
+  receipt->set_scope_sha256(scope);
+  receipt->set_object_key(key);
+  receipt->set_version_id(version);
+  receipt->set_size_bytes(size);
+  split.set_split_id("exact-source-v1:" + hex(framedSha({"pangrova-data-split-exact-v1", "iceberg",
+      "lake.db.records", "1", uri, uri, "0", std::to_string(size), catalog->SerializeAsString(),
+      "OSS", hex(scope), key, version, std::to_string(size)})));
+  *storage.mutable_catalog() = *catalog;
+  storage.set_tenant_id("tenant");
+  storage.set_warehouse_uri("oss://fixture-bucket/warehouse");
+  auto* settings = storage.mutable_oss();
+  settings->set_endpoint(endpoint);
+  settings->set_region("cn-hangzhou");
+  settings->set_path_style_access(pathStyle);
+  settings->set_tls_enabled(true);
+  settings->set_access_key("fixture-access");
+  settings->set_secret_key("fixture-secret");
+  settings->set_security_token(token);
   return task;
 }
-template <class F>
-bool rejected(F f) {
-  try {
-    f();
-    return false;
-  } catch (const std::invalid_argument&) {
-    return true;
-  }
+
+template <typename Call> bool rejected(Call&& call) {
+  try { call(); return false; }
+  catch (const std::invalid_argument&) { return true; }
 }
 }  // namespace
+
 int main(int argc, char** argv) {
   if (argc != 3 && argc != 4) return 2;
   std::string_view arg(argv[1]);
-  unsigned port{};
-  auto [end, ec] = std::from_chars(arg.begin(), arg.end(), port);
-  if (ec != std::errc{} || end != arg.end() || !port || port > 65535) return 2;
-  const auto task = fixture(port);
+  unsigned port = 0;
+  const auto [end, error] = std::from_chars(arg.data(), arg.data() + arg.size(), port);
+  if (error != std::errc{} || end != arg.data() + arg.size() || !port || port > 65535) return 2;
+  const std::string endpoint = "https://127.0.0.1:" + std::to_string(port);
+  const std::string dnsEndpoint = "https://localhost:" + std::to_string(port);
   auto budget = std::make_shared<TaskObjectReadBudget>(64ULL * 1024 * 1024);
   auto lease = std::make_shared<StorageReadLease>(budget, Clock::now() + 2min, 2, kLimit);
-  auto make = [&](const auto& t) { return OssRangeReader(t, 0, lease, argv[2]); };
-  auto reader = make(task);
+  auto make = [&](const pb::TaskRequest& task, const std::shared_ptr<StorageReadLease>& owner,
+      size_t splitIndex = 0, bool trust = true) {
+    return ScopedVersionReadLease::open(task, splitIndex, owner,
+        [&](const auto& split, const auto& storage, const auto& tenant) {
+          return openPrivateOssSourceReader(split, storage, tenant, trust ? argv[2] : "");
+        });
+  };
+  auto original = [&](std::string name) {
+    return fixture(endpoint, true, std::move(name), "version+/=7", kSize);
+  };
   if (argc == 4 && (std::string_view(argv[3]) == "lifecycle" || std::string_view(argv[3]) == "task-cancel")) {
     const bool cancel_task = std::string_view(argv[3]) == "task-cancel";
     auto common = std::make_shared<TaskObjectReadBudget>(12);
@@ -77,7 +137,7 @@ int main(int argc, char** argv) {
     }
     auto old = std::make_shared<StorageReadLease>(common, Clock::now() + 90s, 1, 4);
     auto newer = std::make_shared<StorageReadLease>(common, Clock::now() + 90s, 1, 4);
-    auto object = OssRangeReader(task, 0, old, argv[2]).open("blocked", "old", 4);
+    auto object = make(fixture(endpoint, true, "blocked", "old", 4), old);
     std::array<uint8_t, 4> dst{}, second{};
     auto active = std::async(std::launch::async, [&] { return object.readAt(0, dst, Clock::now() + 30s); });
     std::string cmd;
@@ -85,9 +145,7 @@ int main(int argc, char** argv) {
     if (common->activeReads() != 1 || common->requestedBytes() != 8 ||
         object.readAt(0, second, deadline()) != RangeStatus::BUSY || common->requestedBytes() != 8)
       return 22;
-    auto rotated = task;
-    rotated.mutable_worker_local_storage_bindings(0)->mutable_oss()->set_security_token("rotated-sts");
-    auto current = OssRangeReader(rotated, 0, newer, argv[2]).open("rotated", "new", 4);
+    auto current = make(fixture(endpoint, true, "rotated", "new", 4, "rotated-sts"), newer);
     if (current.readAt(0, second, deadline()) != RangeStatus::OK ||
         second != std::array<uint8_t, 4>{1, 2, 3, 4})
       return 23;
@@ -108,7 +166,7 @@ int main(int argc, char** argv) {
       return 27;
     const auto post = cancel_task ? RangeStatus::REVOKED : RangeStatus::BUDGET_EXHAUSTED;
     if (current.readAt(0, second, deadline()) != post) return 28;
-    if (reader.open("timed", "old", 4).readAt(0, dst, Clock::now() + 1500ms) != RangeStatus::DEADLINE ||
+    if (make(fixture(endpoint, true, "timed", "old", 4), lease).readAt(0, dst, Clock::now() + 1500ms) != RangeStatus::DEADLINE ||
         dst != std::array<uint8_t, 4>{})
       return 25;
     if (budget->requestedBytes() != 4 || budget->completedReturnedBytes() != 0 ||
@@ -128,9 +186,10 @@ int main(int argc, char** argv) {
     using Md = std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)>;
     Md md(EVP_MD_CTX_new(), EVP_MD_CTX_free);
     if (!md || !EVP_DigestInit_ex(md.get(), EVP_sha256(), nullptr)) return 8;
+    auto reader = make(fixture(endpoint, true, "bench", "bench-v1", total), lease);
     auto start = std::chrono::steady_clock::now();
     for (size_t off = 0; off < total; off += chunk)
-      if (reader.open("bench", "bench-v1", total).readAt(off, slab, deadline()) != RangeStatus::OK ||
+      if (reader.readAt(off, slab, deadline()) != RangeStatus::OK ||
           !EVP_DigestUpdate(md.get(), slab.data(), slab.size()))
         return 8;
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
@@ -150,75 +209,91 @@ int main(int argc, char** argv) {
     return 0;
   }
   std::array<uint8_t, 4> dst{};
-  auto read = [&](auto key) {
-    return reader.open(key, "version+/=7", kSize).readAt(kSize - 4, dst, deadline());
+  auto read = [&](std::string name) {
+    return make(original(std::move(name)), lease).readAt(kSize - 4, dst, deadline());
   };
-  if (read("valid") != RangeStatus::OK || dst != std::array<uint8_t, 4>{'a', 'b', 'c', 'd'}) return 3;
-  auto dns = task;
-  auto* settings = dns.mutable_worker_local_storage_bindings(0)->mutable_oss();
-  settings->set_endpoint("https://localhost:" + std::to_string(port));
-  if (make(dns).open("forbidden", "v", 4).readAt(0, dst, deadline()) != RangeStatus::TRANSPORT) return 14;
-  settings->set_path_style_access(false);
-  if (make(dns).open("virtual", "version+/=7", kSize).readAt(kSize - 4, dst, deadline()) != RangeStatus::OK)
-    return 15;
-  for (auto key :
-       {"ignored", "wrong-range", "wrong-version", "wrong-size", "forged-200", "range416", "error-body",
-        "redirect", "other203", "duplicate-range", "oversized-headers", "chunked", "encoded", "denied"}) {
+  if (read("valid") != RangeStatus::OK || dst != std::array<uint8_t, 4>{'a','b','c','d'}) return 3;
+  auto wrongSan = make(fixture(dnsEndpoint, true, "forbidden", "old", 4), lease);
+  if (wrongSan.readAt(0, dst, deadline()) != RangeStatus::TRANSPORT) return 14;
+  if (make(fixture(dnsEndpoint, false, "virtual", "version+/=7", kSize), lease)
+      .readAt(kSize - 4, dst, deadline()) != RangeStatus::OK) return 15;
+  if (read("unicode-雪") != RangeStatus::OK || dst != std::array<uint8_t, 4>{'a','b','c','d'}) return 30;
+  for (auto key : {"ignored", "wrong-range", "wrong-version", "wrong-size", "forged-200",
+      "range416", "error-body", "redirect", "other203", "duplicate-range", "oversized-headers",
+      "chunked", "encoded", "denied", "duplicate-encoding", "duplicate-version", "missing-version"}) {
     dst.fill(42);
-    auto expected = std::string_view(key) == "denied" ? RangeStatus::AUTHORIZATION : RangeStatus::RESPONSE;
-    if (read(key) != expected || dst != std::array<uint8_t, 4>{42, 42, 42, 42}) {
+    const auto expected = std::string_view(key) == "denied" ? RangeStatus::AUTHORIZATION : RangeStatus::RESPONSE;
+    const auto start = Clock::now();
+    if (read(key) != expected || dst != std::array<uint8_t, 4>{42,42,42,42} || Clock::now() - start > 3s) {
       std::cerr << key << ": unexpected status/body\n";
       return 4;
     }
   }
   dst.fill(42);
-  if (read("short") != RangeStatus::TRANSPORT || dst != std::array<uint8_t, 4>{0, 0, 0, 42}) return 5;
-  auto past = task;
+  if (read("short") != RangeStatus::TRANSPORT || dst != std::array<uint8_t, 4>{0,0,0,42}) return 5;
+  auto historical = make(fixture(endpoint, true, "historical", "old", 4), lease);
+  auto newer = make(fixture(endpoint, true, "historical", "new", 4), lease);
+  if (historical.readAt(0, dst, deadline()) != RangeStatus::OK
+      || dst != std::array<uint8_t,4>{'o','l','d','!'}) return 31;
+  if (newer.readAt(0, dst, deadline()) != RangeStatus::OK
+      || dst != std::array<uint8_t,4>{'n','e','w','!'}) return 32;
+  if (historical.readAt(0, dst, deadline()) != RangeStatus::OK
+      || dst != std::array<uint8_t,4>{'o','l','d','!'}) return 33;
+  auto past = fixture(endpoint, true, "expired-task", "old", 4);
   past.set_deadline_epoch_ms(1);
   const auto before = budget->requestedBytes();
-  if (make(past).open("expired-task", "v", 4).readAt(0, dst, deadline()) != RangeStatus::DEADLINE ||
-      budget->requestedBytes() != before)
-    return 16;
-  auto obj = reader.open("unused", "v", kSize);
-  if (obj.readAt(kSize, {}, deadline()) != RangeStatus::OK ||
-      obj.readAt(kSize - 3, dst, deadline()) != RangeStatus::INVALID_RANGE ||
-      obj.readAt(UINT64_MAX, dst, deadline()) != RangeStatus::INVALID_RANGE ||
-      obj.readAt(kSize, {}, Clock::now()) != RangeStatus::DEADLINE)
-    return 6;
-  auto tweak = [&](auto f) {
-    auto t = task;
-    f(*t.mutable_worker_local_storage_bindings(0));
-    return rejected([&] { make(t); });
+  if (make(past, lease).readAt(0, dst, deadline()) != RangeStatus::DEADLINE
+      || budget->requestedBytes() != before) return 16;
+  auto object = make(original("unused"), lease);
+  if (object.readAt(kSize, {}, deadline()) != RangeStatus::OK
+      || object.readAt(kSize-3, dst, deadline()) != RangeStatus::INVALID_RANGE
+      || object.readAt(UINT64_MAX, dst, deadline()) != RangeStatus::INVALID_RANGE
+      || object.readAt(kSize, {}, Clock::now()) != RangeStatus::DEADLINE) return 6;
+  const auto valid = original("forbidden");
+  auto tweak = [&](auto change) {
+    auto task = valid;
+    change(*task.mutable_worker_local_storage_bindings(0));
+    return rejected([&] { (void)make(task, lease); });
   };
-  if (!tweak([](auto& s) { s.mutable_s3(); }) || !tweak([](auto& s) { s.clear_oss(); }) ||
-      !tweak([](auto& s) { s.set_tenant_id("other"); }) ||
-      !tweak([](auto& s) { s.mutable_catalog()->set_catalog_revision(8); }) ||
-      !tweak([](auto& s) { s.mutable_oss()->set_tls_enabled(false); }) ||
-      !tweak([](auto& s) { s.mutable_oss()->clear_secret_key(); }) ||
-      !tweak([](auto& s) { s.mutable_oss()->set_path_style_access(false); }) ||
-      !tweak([](auto& s) { s.mutable_oss()->set_endpoint("https://user@localhost"); }) ||
-      !tweak([](auto& s) { s.mutable_oss()->set_endpoint("https://0177.0.0.1"); }) ||
-      !tweak([](auto& s) { s.set_warehouse_uri("s3://fixture-bucket/a"); }) ||
-      !tweak([](auto& s) { s.set_warehouse_uri("oss://fixture-bucket/%2e%2e"); }) ||
-      !tweak([](auto& s) { s.set_warehouse_uri("oss://fixture-bucket/a%2fb"); }))
-    return 7;
-  auto dup = task;
-  *dup.add_worker_local_storage_bindings() = task.worker_local_storage_bindings(0);
-  if (!rejected([&] { make(dup); }) || !rejected([&] { OssRangeReader no_split(task, 1, lease); })) return 8;
+  if (!tweak([](auto& s) { s.mutable_s3(); }) || !tweak([](auto& s) { s.clear_oss(); })
+      || !tweak([](auto& s) { s.set_tenant_id("other"); })
+      || !tweak([](auto& s) { s.mutable_catalog()->set_catalog_revision(8); })
+      || !tweak([](auto& s) { s.mutable_oss()->set_tls_enabled(false); })
+      || !tweak([](auto& s) { s.mutable_oss()->clear_secret_key(); })
+      || !tweak([](auto& s) { s.mutable_oss()->set_region("cn-shanghai"); })
+      || !tweak([](auto& s) { s.mutable_oss()->set_path_style_access(false); })
+      || !tweak([](auto& s) { s.mutable_oss()->set_endpoint("https://other.invalid"); })
+      || !tweak([](auto& s) { s.set_warehouse_uri("s3://fixture-bucket/a"); })
+      || !tweak([](auto& s) { s.set_warehouse_uri("oss://fixture-bucket/%2e%2e"); })
+      || !tweak([](auto& s) { s.set_warehouse_uri("oss://fixture-bucket/a%2fb"); })
+      || !tweak([](auto& s) { s.set_warehouse_uri("oss://fixture-bucket/warehouse%20owned"); })) return 7;
+  for (auto bad : {"https://user@localhost", "https://0177.0.0.1", "https://localhost/path"}) {
+    if (!rejected([&] { (void)make(fixture(bad, true, "forbidden", "old", 4), lease); })) return 34;
+  }
+  auto dup = valid;
+  *dup.add_worker_local_storage_bindings() = valid.worker_local_storage_bindings(0);
+  if (!rejected([&] { (void)make(dup, lease); }) || !rejected([&] { (void)make(valid, lease, 1); })) return 8;
   for (auto key : {"../outside", "dir/../outside", "/prefix", "x//y", "https://other", "dir/%2e%2e/x"})
-    if (!rejected([&] { reader.open(key, "v", 4); })) return 9;
-  if (!rejected([&] { reader.open("inside", "null", 4); })) return 10;
-  if (OssRangeReader(task, 0, lease).open("no-ca", "v", 4).readAt(0, dst, deadline()) !=
-      RangeStatus::TRANSPORT)
-    return 11;
+    if (!rejected([&] { (void)make(fixture(endpoint,true,key,"old",4),lease); })) return 9;
+  if (!rejected([&] { (void)make(fixture(endpoint,true,"inside","null",4),lease); })) return 10;
+  auto receiptTweak = [&](auto change) {
+    auto task = valid;
+    change(*task.mutable_splits(0));
+    return rejected([&] { (void)make(task, lease); });
+  };
+  if (!receiptTweak([](auto& s) { s.mutable_exact_source_revision()->set_version_id("latest"); })
+      || !receiptTweak([](auto& s) { s.mutable_exact_source_revision()->set_scope_sha256(std::string(32,0)); })
+      || !receiptTweak([](auto& s) { s.clear_exact_source_revision(); })
+      || !receiptTweak([](auto& s) { s.mutable_file_detail()->mutable_iceberg()->add_delete_files(); })
+      || !receiptTweak([](auto& s) { s.mutable_exact_source_revision()->set_provider(pb::ExactObjectRevisionRef::PROVIDER_S3); })) return 35;
+  if (make(valid, lease, 0, false).readAt(0,dst,deadline()) != RangeStatus::TRANSPORT) return 11;
   {
-    auto a = lease->admit(kLimit - 1, deadline());
-    if (a.status() != RangeStatus::OK || obj.readAt(0, dst, deadline()) != RangeStatus::BUSY ||
-        lease->admit(kLimit + 1, deadline()).status() != RangeStatus::INVALID_RANGE)
-      return 12;
+    auto admitted = lease->admit(kLimit-1, deadline());
+    if (admitted.status() != RangeStatus::OK || object.readAt(0,dst,deadline()) != RangeStatus::BUSY
+        || lease->admit(kLimit+1,deadline()).status() != RangeStatus::INVALID_RANGE) return 12;
   }
   lease->revokeAndDrain();
-  if (obj.readAt(0, dst, deadline()) != RangeStatus::REVOKED) return 13;
-  std::cout
-      << "PASS exact typed scope, byte admission, validated TLS, 17 V4 wire requests and partial erasure.\n";
+  if (object.readAt(0,dst,deadline()) != RangeStatus::REVOKED) return 13;
+  std::cout << "PASS shared exact OSS SPI, original receipt, budget admission, TLS, historical versions and bounded rejection.\n";
+  return 0;
 }

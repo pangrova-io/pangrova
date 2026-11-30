@@ -9,7 +9,6 @@ import java.util.List;
 import java.util.Objects;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Catalog;
-import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
@@ -267,7 +266,7 @@ public final class PaimonMaterializationSourceProvider implements SourceProvider
 
     private FileStoreTable load(SourceRef source) {
         try {
-            Table table = PaimonTableIdentity.loadFresh(catalog, Identifier.create(source.schema(), source.table()));
+            Table table = PaimonTableIdentity.loadPhysical(catalog, source.schema(), source.table());
             if (!(table instanceof FileStoreTable fileStore)) {
                 throw new MaterializationSourceException(
                         MaterializationSourceFailureReason.SOURCE_UNAVAILABLE,

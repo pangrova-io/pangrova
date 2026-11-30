@@ -122,6 +122,88 @@ class S3ExactConditionalCreateTest {
     }
 
     @Test
+    void reservedWritesFailClosedIfExplicitKmsIdentityIsNotAcknowledged() throws Exception {
+        try (var fixture = new Fixture(true)) {
+            String kms = "arn:aws:kms:us-east-1:111122223333:key/test-key";
+            var profile = new StorageProfile("other", StorageType.S3, "bucket", "root",
+                    fixture.location.profile().endpoint(), "us-east-1", Map.of(), Map.of("path-style-access", "true",
+                    "sse-type", "aws:kms", "sse-kms-key-id", kms));
+            var location = new ObjectLocation(profile, "root");
+            var storage = fixture.provider.accessor(profile);
+            assertThatThrownBy(() -> storage.putReservedRevision(location, "op", new ByteArrayInputStream(OLD),
+                    OLD.length, null)).hasMessageContaining("encryption");
+            fixture.acknowledgeSse = true;
+            assertThat(storage.putReservedRevision(location, "other-op", new ByteArrayInputStream(OLD), OLD.length,
+                    null).versionId()).isEqualTo(VERSION);
+        }
+    }
+
+    @Test
+    void reservedWriteValidatesTargetBeforeAnyProviderCall() throws Exception {
+        try (var fixture = new Fixture(true)) {
+            assertThatThrownBy(() -> fixture.accessor.putReservedRevision(fixture.location, "/legacy",
+                    new ByteArrayInputStream(OLD), OLD.length, null)).isInstanceOf(PangrovaException.class);
+            assertThatThrownBy(() -> fixture.accessor.putReservedRevision(fixture.location, "é".repeat(513),
+                    new ByteArrayInputStream(OLD), OLD.length, null)).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> fixture.accessor.putReservedRevision(fixture.location, "negative",
+                    new ByteArrayInputStream(OLD), -1, null)).isInstanceOf(PangrovaException.class);
+            assertThatThrownBy(() -> fixture.accessor.putReservedRevision(fixture.location, "missing-input",
+                    null, 1, null)).isInstanceOf(NullPointerException.class);
+            assertThat(fixture.calls).isEmpty();
+
+            var receipt = fixture.accessor.putReservedRevision(fixture.location, "nested/key name",
+                    new ByteArrayInputStream(OLD), OLD.length, null);
+            assertThat(receipt).isEqualTo(fixture.location.exactRevision("nested/key name", VERSION, OLD.length));
+            assertThat(fixture.calls).containsExactly("GET versioning", "PUT null");
+        }
+    }
+
+    @Test
+    void shortReservedWriteDoesNotReturnAnAcknowledgement() throws Exception {
+        try (var fixture = new Fixture(true)) {
+            var profile = fixture.location.profile();
+            var builder = S3Client.builder().region(Region.US_EAST_1)
+                    .endpointOverride(URI.create(profile.endpoint()))
+                    .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create("fixture", "secret")))
+                    .serviceConfiguration(S3Configuration.builder().pathStyleAccessEnabled(true).build());
+            ObjectStoreS3ClientPolicy.configure(builder);
+            // Bound this ordinary short-input regression independently of the production timeouts.
+            builder.overrideConfiguration(config -> config.apiCallTimeout(java.time.Duration.ofSeconds(5))
+                    .apiCallAttemptTimeout(java.time.Duration.ofSeconds(3)));
+            try (var client = builder.build()) {
+                var accessor = S3ObjectStoreAccessor.forScopedClient(client, profile);
+                assertThatThrownBy(() -> accessor.putReservedRevision(fixture.location, "short",
+                        new ByteArrayInputStream(new byte[]{1}), 2, null))
+                        .isInstanceOfAny(PangrovaException.class, IllegalStateException.class);
+                assertThat(fixture.calls).startsWith("GET versioning");
+                assertThat(fixture.calls.stream().filter(call -> call.startsWith("PUT")).count()).isLessThanOrEqualTo(1);
+                assertThat(fixture.calls.stream().noneMatch(call -> call.startsWith("HEAD"))).isTrue();
+            }
+        }
+    }
+
+    @Test
+    void reservationKeyIsUnconditionalSingleAttemptAndUsesOnlyThisPutsReply() throws Exception {
+        try (var fixture = new Fixture(true)) {
+            var receipt = fixture.accessor.putReservedRevision(fixture.location, "op1",
+                    new ByteArrayInputStream(OLD), OLD.length, null);
+            assertThat(receipt).isEqualTo(fixture.location.exactRevision("op1", VERSION, OLD.length));
+            assertThat(fixture.calls).containsExactly("GET versioning", "PUT null");
+            for (var mode : List.of(Mode.MISSING_VERSION, Mode.AMBIGUOUS, Mode.LOST, Mode.UNVERSIONED)) {
+                fixture.calls.clear();
+                fixture.mode = mode;
+                assertThatThrownBy(() -> fixture.accessor.putReservedRevision(fixture.location, "op-" + mode,
+                        new ByteArrayInputStream(OLD), OLD.length, null)).isInstanceOf(PangrovaException.class);
+                if (mode == Mode.UNVERSIONED) {
+                    assertThat(fixture.calls).containsExactly("GET versioning");
+                } else {
+                    assertThat(fixture.calls).containsExactly("GET versioning", "PUT null");
+                }
+            }
+        }
+    }
+
+    @Test
     void ambiguousWriteIsNeverRetriedOrClassifiedAsConflict() throws Exception {
         try (var fixture = new Fixture(true)) {
             fixture.mode = Mode.AMBIGUOUS;
@@ -173,6 +255,7 @@ class S3ExactConditionalCreateTest {
         final ObjectLocation location;
         final List<String> calls = new CopyOnWriteArrayList<>();
         volatile Mode mode = Mode.SUCCESS;
+        volatile boolean acknowledgeSse;
 
         Fixture(boolean qualified) throws IOException {
             server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -221,6 +304,12 @@ class S3ExactConditionalCreateTest {
                             exchange.getResponseHeaders().set("x-amz-version-id", VERSION);
                         }
                         exchange.getResponseHeaders().set("ETag", "\"etag-one\"");
+                        if (acknowledgeSse) {
+                            for (String field : List.of("x-amz-server-side-encryption",
+                                    "x-amz-server-side-encryption-aws-kms-key-id")) {
+                                exchange.getResponseHeaders().set(field, exchange.getRequestHeaders().getFirst(field));
+                            }
+                        }
                         exchange.sendResponseHeaders(200, -1);
                     }
                 } else if ("HEAD".equals(method)) {

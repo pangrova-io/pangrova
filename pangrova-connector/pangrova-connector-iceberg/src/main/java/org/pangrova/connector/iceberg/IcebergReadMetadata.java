@@ -188,58 +188,60 @@ abstract class IcebergReadMetadata implements ConnectorMetadata, QuerySnapshotRe
 
     @Override
     public ConnectorTableHandle getTableHandle(ConnectorSession session, SchemaTableName tableName) {
-        int separator = tableName.table().lastIndexOf('$');
-        if (separator > 0 && separator < tableName.table().length() - 1) {
-            if ("partitions".equalsIgnoreCase(tableName.table().substring(separator + 1))) {
-                String baseName = tableName.table().substring(0, separator);
-                var base = (IcebergTableHandle) catalogTables.getTableHandle(
-                        new SchemaTableName(tableName.schema(), baseName));
-                return base == null ? null : IcebergPartitionReadSelector.select(
-                        catalogTables, base, catalogTables.resolveTable(base));
-            }
-            if ("entries".equalsIgnoreCase(tableName.table().substring(separator + 1))) {
-                String baseName = tableName.table().substring(0, separator);
-                IcebergTableHandle base = (IcebergTableHandle) catalogTables.getTableHandle(
-                        new SchemaTableName(tableName.schema(), baseName));
-                return base == null ? null : IcebergFileReadSelector.selectEntries(
-                        base, catalogTables.resolveTable(base));
-            }
-            if ("files".equalsIgnoreCase(tableName.table().substring(separator + 1))) {
-                String baseName = tableName.table().substring(0, separator);
-                IcebergTableHandle base = (IcebergTableHandle) catalogTables.getTableHandle(
-                        new SchemaTableName(tableName.schema(), baseName));
-                return base == null ? null : IcebergFileReadSelector.select(
-                        base, catalogTables.resolveTable(base));
-            }
-            if ("manifests".equalsIgnoreCase(tableName.table().substring(separator + 1))) {
-                String baseName = tableName.table().substring(0, separator);
-                IcebergTableHandle base = (IcebergTableHandle) catalogTables.getTableHandle(
-                        new SchemaTableName(tableName.schema(), baseName));
-                return base == null ? null : IcebergManifestReadSelector.select(
-                        base, catalogTables.resolveTable(base));
-            }
-            var kind = IcebergSystemTableKind.fromSuffix(
-                    tableName.table().substring(separator + 1));
-            if (kind.isPresent()) {
-                String baseName = tableName.table().substring(0, separator);
-                IcebergTableHandle base = (IcebergTableHandle) catalogTables.getTableHandle(
-                        new SchemaTableName(tableName.schema(), baseName));
-                if (base == null) {
-                    return null;
-                }
-                Table icebergTable = catalogTables.resolveTable(base);
-                if (!(icebergTable instanceof HasTableOperations operations)) {
-                    throw new IllegalStateException(
-                            "Iceberg catalog does not expose pinned metadata object for system table");
-                }
-                String metadataLocation = operations.operations().current().metadataFileLocation();
-                long metadataLength = operations.operations().io()
-                        .newInputFile(metadataLocation).getLength();
-                return new IcebergSystemTableHandle(base, kind.get(),
-                        metadataLocation, metadataLength);
-            }
+        var kind = MetadataTableKind.fromTableName(tableName.table());
+        if (kind.isPresent() && supportsNativeMetadata(kind.orElseThrow())) {
+            return getMetadataTableHandle(session,
+                    new SchemaTableName(tableName.schema(), MetadataTableKind.baseTableName(tableName.table())),
+                    kind.orElseThrow());
         }
         return catalogTables.getTableHandle(tableName);
+    }
+
+    @Override
+    public ConnectorTableHandle getPhysicalTableHandle(ConnectorSession session, SchemaTableName tableName) {
+        // Literal-dollar names are qualified on the direct filesystem catalog only.
+        if (tableName.table().indexOf('$') >= 0
+                && catalog.getClass() != org.apache.iceberg.hadoop.HadoopCatalog.class) {
+            return ConnectorMetadata.super.getPhysicalTableHandle(session, tableName);
+        }
+        return catalogTables.getTableHandle(tableName);
+    }
+
+    @Override
+    public ConnectorTableHandle getMetadataTableHandle(ConnectorSession session, SchemaTableName baseName,
+            MetadataTableKind kind) {
+        if (baseName.table().indexOf('$') >= 0 || !supportsNativeMetadata(kind)) {
+            return ConnectorMetadata.super.getMetadataTableHandle(session, baseName, kind);
+        }
+        var base = (IcebergTableHandle) catalogTables.getTableHandle(baseName);
+        if (base == null) return null;
+        Table table = catalogTables.resolveTable(base);
+        return switch (kind) {
+            case PARTITIONS -> IcebergPartitionReadSelector.select(catalogTables, base, table);
+            case ENTRIES -> IcebergFileReadSelector.selectEntries(base, table);
+            case FILES -> IcebergFileReadSelector.select(base, table);
+            case MANIFESTS -> IcebergManifestReadSelector.select(base, table);
+            default -> nativeMetadataHandle(base, table, kind);
+        };
+    }
+
+    private static boolean supportsNativeMetadata(MetadataTableKind kind) {
+        return switch (kind) {
+            case PARTITIONS, ENTRIES, FILES, MANIFESTS, SNAPSHOTS, HISTORY, REFS -> true;
+            default -> false;
+        };
+    }
+
+    private static IcebergSystemTableHandle nativeMetadataHandle(IcebergTableHandle base, Table table,
+            MetadataTableKind kind) {
+        if (!(table instanceof HasTableOperations operations)) {
+            throw new IllegalStateException(
+                    "Iceberg catalog does not expose pinned metadata object for system table");
+        }
+        String metadataLocation = operations.operations().current().metadataFileLocation();
+        long metadataLength = operations.operations().io().newInputFile(metadataLocation).getLength();
+        return new IcebergSystemTableHandle(base, IcebergSystemTableKind.fromSuffix(kind.suffix()).orElseThrow(),
+                metadataLocation, metadataLength);
     }
 
     @Override

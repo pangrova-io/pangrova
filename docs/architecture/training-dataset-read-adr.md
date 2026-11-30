@@ -41,6 +41,58 @@ A failed connector operation never certifies the other sources. Cleanup waits fo
 and read drain; an unavailable catalog does not prevent independent eligible owners from
 being released. The version cannot complete retirement until every owner is proved clear.
 
+### Catalog-managed Paimon qualification boundary
+
+A retained Paimon selector derives from the V178 **accepted** catalog publication and
+its permanent write receipt, immutable SDK request bytes, sealed membership digest
+and accepted reference revision. V180 atomically admits a tenant-scoped retention
+owner for that exact physical root. Revocation persists a tombstone even when the
+original acquire never acknowledged; a delayed acquire is rejected. Historical
+revocation remains exact after a catalog name is reused. Revoking one logical owner
+does not delete publication objects or release a permanent SDK tag.
+
+The private format adapter can validate the exact typed SDK request and attach a
+permanent tag to an already exclusively owned physical main-branch table. Its
+reserved tag namespace is not available to ordinary Pangrova create/drop-tag SQL or create/delete-tag and rollback procedures.
+This revision does **not** register that adapter as a public Dataset source. S3/OSS
+provider-qualified exact-object reads, catalog-exclusive physical DROP/expiry and
+independently fenced Native reads still need acceptance. Existing append-only
+publication roots remain permanent, and no owner tombstone grants physical GC.
+
+### Stable physical locator page qualification
+
+Whole-file Iceberg Parquet is the first narrow internal planning cohort. It
+requires a provider-acknowledged exact object version for the entire file, the
+same authorized storage root/bucket, a current retained source selection and
+a deterministic single-source projection/filter. Byte ranges, deletes lacking
+their own immutable version receipts, Paimon and unresolved Lance object
+memberships are rejected. A physical cursor never treats an Iceberg path,
+Lance manifest counter or estimated row count as a provider version.
+
+The complete candidate split plan is content-addressed from the immutable
+Dataset manifest/schema/protected plan, selected catalog/source, exact object
+versions and full deterministic typed split bytes. It reuses ordinary guarded
+whole-object enumeration; list order cannot change identity, while a changed
+version, schema mapping, split descriptor or source selection changes it. It
+has explicit descriptor, member count and metadata byte budgets.
+
+Within one exact admitted object, the private plan prepends the Native physical
+locator, applies an exclusive keyset predicate, and requests an ascending
+bounded TopN page (no global ordinal or OFFSET). This first strategy may reread the
+file on resume; neither random-access efficiency nor provider performance is implied.
+A short successful page proves
+exhaustion; a full page must be probed again. Physical gaps due to protection or
+filtering are valid. The client verifies exact Arrow schema, strict locator
+progress and the complete bounded page, including clean EOF and terminal success,
+before returning a candidate checkpoint (memory is at most one bounded page
+plus a bounded incoming Flight batch); the application still owns committing
+that checkpoint. A crash before consumer commit safely replays the page.
+
+This is not yet a public Dataset stable-split route. Normal Native data and
+manifest readers must enforce the exact object revisions, provide unique
+locator scope and qualify the ordered execution before enabling admission.
+The existing Dataset query/lease and physical drain authority will own it.
+
 ## Decision
 
 A dataset version is an immutable **logical** definition: authenticated source

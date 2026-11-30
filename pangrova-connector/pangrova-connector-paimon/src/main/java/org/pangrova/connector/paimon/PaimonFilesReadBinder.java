@@ -6,7 +6,6 @@ import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 
 import com.google.protobuf.ByteString;
 import org.apache.paimon.catalog.Catalog;
-import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.manifest.FileEntry;
 import org.apache.paimon.manifest.FileKind;
@@ -179,7 +178,8 @@ final class PaimonFilesReadBinder {
 
     private static FileStoreTable load(Catalog catalog, PaimonFilesTableHandle handle) {
         try {
-            var identifier = Identifier.create(handle.baseTable().schemaName(), handle.baseTable().tableName());
+            var identifier = PaimonTableIdentity.physicalIdentifier(catalog,
+                    handle.baseTable().schemaName(), handle.baseTable().tableName());
             catalog.invalidateTable(identifier);
             var table = PaimonTableIdentity.loadFresh(catalog, identifier);
             if (!(table instanceof FileStoreTable source)

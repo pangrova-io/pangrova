@@ -120,6 +120,50 @@ impl StorageContext {
         Ok(())
     }
 
+    /// The source scope is the original literal provider namespace, not a credential.
+    /// Match the canonical ObjectLocation route proof independently at the C ABI.
+    pub(crate) fn require_source_revision_scope(&self, dataset_uri: &str, scope: &[u8]) -> Result<(), String> {
+        if scope.is_empty() { return Ok(()); } // historical source authority
+        self.require_uri(dataset_uri, None)?;
+        self.require_exact_scope("managed-source-v2", dataset_uri, scope)
+    }
+
+    // Ordinary source scope is rooted at the exact warehouse, not at the file.
+    // Initially qualify only literal path-style S3 origins. The custom SDK's
+    // virtual-host endpoint semantics and Native OSS need independent proof.
+    pub(crate) fn require_ordinary_source_scope(&self, uri: &str, scope: &[u8]) -> Result<(), String> {
+        self.require_uri(uri, None)?;
+        if scope.len() != 32 || uri.contains('%') || !uri.starts_with("s3://")
+            || self.options.get("aws_virtual_hosted_style_request").map(String::as_str) != Some("false") {
+            return Err("Ordinary exact read requires its canonical path-style S3 route".into());
+        }
+        let endpoint = self.options.get("aws_endpoint").ok_or("Missing exact source endpoint")?;
+        let origin = url::Url::parse(endpoint).map_err(|_| "Invalid exact source endpoint")?;
+        if origin.path() != "/" || endpoint.ends_with('/') || origin.host().is_none()
+            || !origin.username().is_empty() || origin.password().is_some()
+            || origin.query().is_some() || origin.fragment().is_some() {
+            return Err("Ordinary exact read requires a literal S3 origin".into());
+        }
+        self.require_exact_scope("ordinary-source-file-v1", &self.warehouse, scope)
+    }
+
+    fn require_exact_scope(&self, profile: &str, root_uri: &str, scope: &[u8]) -> Result<(), String> {
+        let endpoint = self.options.get("aws_endpoint").ok_or("Missing exact source endpoint")?;
+        let region = self.options.get("aws_region").ok_or("Missing exact source region")?;
+        let path_style = match self.options.get("aws_virtual_hosted_style_request").map(String::as_str) {
+            Some("true") => "false", Some("false") => "true",
+            _ => return Err("Missing exact source path style".into()),
+        };
+        crate::exact_version_range::require_s3_scope(profile, root_uri, endpoint, region, path_style, scope)
+    }
+
+    pub(crate) async fn open_exact_version_reader(&self, uri: &str, version: &str, size: u64)
+            -> Result<crate::exact_version_range::ExactVersionReader, String> {
+        let (store, path) = self.artifact_s3(uri)?;
+        let region = self.options.get("aws_region").ok_or("Missing exact object region")?;
+        crate::exact_version_range::ExactVersionReader::s3(&store, &path, region, version, size).await
+    }
+
     pub(crate) fn versioned_s3(&self, dataset_uri: &str, tenant: &str)
             -> Result<(object_store::aws::AmazonS3, object_store::path::Path), String> {
         self.s3_backend(dataset_uri, tenant, false)
@@ -235,6 +279,24 @@ mod tests {
             s3: None,
             oss: None,
         }
+    }
+
+    #[test]
+    fn exact_managed_source_scope_matches_shared_filesystem_golden() {
+        let mut value = binding("s3://bucket/warehouse");
+        value.s3 = Some(S3Settings { endpoint: "https://localhost:9000".into(),
+            region: "us-east-1".into(), path_style_access: true, tls_enabled: true,
+            access_key: "fixture".into(), secret_key: "fixture-secret".into(), ..Default::default() });
+        let storage = StorageContext::decode(&value.encode_to_vec()).unwrap();
+        let scope = (0..64).step_by(2).map(|offset| u8::from_str_radix(
+            &"56aaf95b6811e83b88dbb1dad273dca29b8f865825ea433be3049c6b9a46804c"[offset..offset+2], 16).unwrap())
+            .collect::<Vec<_>>();
+        storage.require_source_revision_scope("s3://bucket/warehouse/table.lance", &scope).unwrap();
+        assert!(storage.require_source_revision_scope("s3://bucket/warehouse/other", &scope).is_err());
+        value.s3.as_mut().unwrap().region = "us-west-1".into();
+        let changed = StorageContext::decode(&value.encode_to_vec()).unwrap();
+        assert!(changed.require_source_revision_scope("s3://bucket/warehouse/table.lance", &scope).is_err());
+        assert!(changed.require_source_revision_scope("s3://bucket/warehouse/table.lance", &[]).is_ok());
     }
 
     #[test]

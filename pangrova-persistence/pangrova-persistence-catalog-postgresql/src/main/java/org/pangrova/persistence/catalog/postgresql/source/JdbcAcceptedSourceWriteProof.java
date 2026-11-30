@@ -104,11 +104,14 @@ public final class JdbcAcceptedSourceWriteProof {
                         result.getString("manifest_relative_path"), result.getBytes("manifest_sha256"),
                         result.getBytes("schema_sha256"), result.getLong("manifest_size"),
                         result.getString("naming_scheme"), expected.commitFingerprint(),
-                        result.getLong("catalog_revision"));
+                        result.getLong("catalog_revision"),
+                        java.util.Objects.toString(result.getString("exact_revision_scope_sha256"), ""));
                 publishedRows = result.getLong("row_count");
                 inheritedMembership = result.getString("inherited_membership");
             }
         }
+        JdbcSourceNamespace.requireCurrentScope(connection, expected.deployment(), publication.datasetUri(),
+                publication.exactRevisionScopeSha256());
         if (!intent.publication().equals(new NativeWriteFinalization(NativeWriteCommitOutcome.COMMITTED,
                 publication.version(), publication.manifestSha256()))) {
             throw new IllegalStateException("Accepted publication differs from immutable redo evidence");

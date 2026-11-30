@@ -70,3 +70,9 @@ mod tests {
         assert_eq!(imported, batch);
     }
 }
+
+// Same production source tested against the exact modern Arrow family,
+// independently of the incompatible legacy Dataset/Cargo graph.
+#[cfg(test)]
+#[path = "../../../src/reader_output.rs"]
+mod reader_output;

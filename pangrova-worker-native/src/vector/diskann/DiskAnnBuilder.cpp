@@ -2,10 +2,12 @@
 
 #include "vector/diskann/DiskAnnBuilder.h"
 
+#include <algorithm>
 #include <chrono>
 #include <bit>
 #include <array>
 #include <fstream>
+#include <filesystem>
 #include <limits>
 #include <stdexcept>
 
@@ -16,7 +18,7 @@ DiskAnnBuilder::DiskAnnBuilder(VamanaConfig config)
 
 BuildStats DiskAnnBuilder::buildFromVectors(
     const float* vectors, int64_t numVectors, int64_t dimension,
-    const std::string& outputPath) {
+    const std::string& outputPath, const VamanaBuildContext& context) {
   if (vectors == nullptr || numVectors <= 0 || dimension <= 0 ||
       outputPath.empty() || config_.maxDegree <= 0 ||
       config_.searchListSize < config_.maxDegree || config_.alpha < 1.0 ||
@@ -36,8 +38,9 @@ BuildStats DiskAnnBuilder::buildFromVectors(
   auto start = std::chrono::steady_clock::now();
 
   VamanaIndex index(config_, outputPath);
-  index.build(vectors, numVectors, dimension);
-  if (!index.saveToDisk(outputPath)) {
+  index.build(vectors, numVectors, dimension, context);
+  context.checkpoint();
+  if (!index.saveToDisk(outputPath, context.checkpoint)) {
     throw std::runtime_error("Failed to save DiskANN index to: " + outputPath);
   }
 
@@ -48,13 +51,30 @@ BuildStats DiskAnnBuilder::buildFromVectors(
     throw std::runtime_error(
         "Failed to create DiskANN raw-vector companion: " + vecsPath);
   }
-  for (uint64_t index = 0; index < vector_count * vector_dimension; ++index) {
-    const uint32_t bits = std::bit_cast<uint32_t>(vectors[index]);
-    std::array<char, 4> bytes{};
-    for (size_t byte = 0; byte < bytes.size(); ++byte) {
-      bytes[byte] = static_cast<char>((bits >> (byte * 8)) & 0xffU);
+  static_assert(sizeof(float) == sizeof(uint32_t) && std::numeric_limits<float>::is_iec559);
+  constexpr size_t kChunkBytes = 64 * 1024;
+  const uint64_t values = vector_count * vector_dimension;
+  std::array<char, kChunkBytes> converted{};
+  for (uint64_t offset = 0; offset < values;) {
+    context.checkpoint();
+    const size_t count = static_cast<size_t>(
+        std::min<uint64_t>(kChunkBytes / sizeof(float), values - offset));
+    if constexpr (std::endian::native == std::endian::little) {
+      vecsOut.write(reinterpret_cast<const char*>(vectors + offset),
+                    static_cast<std::streamsize>(count * sizeof(float)));
+    } else {
+      for (size_t index = 0; index < count; ++index) {
+        const uint32_t bits = std::bit_cast<uint32_t>(vectors[offset + index]);
+        for (size_t byte = 0; byte < sizeof(float); ++byte) {
+          converted[index * sizeof(float) + byte] = static_cast<char>((bits >> (byte * 8)) & 0xffU);
+        }
+      }
+      vecsOut.write(converted.data(), static_cast<std::streamsize>(count * sizeof(float)));
     }
-    vecsOut.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    if (!vecsOut.good()) {
+      throw std::runtime_error("Failed to write DiskANN raw-vector companion: " + vecsPath);
+    }
+    offset += count;
   }
   vecsOut.flush();
   if (!vecsOut.good()) {
@@ -66,15 +86,10 @@ BuildStats DiskAnnBuilder::buildFromVectors(
   double elapsed =
       std::chrono::duration<double>(end - start).count();
 
-  int64_t graphBytes = 0;
-  for (int64_t i = 0; i < numVectors; ++i) {
-    // Each neighbor entry: nodeId (8) + distance (4) = 12 bytes + degree int32
-    graphBytes += 4;
-  }
-  graphBytes += numVectors * config_.maxDegree * 12;
-
-  int64_t pqBytes = numVectors * (dimension / std::max(int64_t{1}, config_.pqSubvectors > 0
-      ? config_.pqSubvectors : dimension / 8));
+  context.checkpoint();
+  const auto graphBytes = static_cast<int64_t>(std::filesystem::file_size(outputPath));
+  // One actual code byte per subvector; graphBytes includes this and codebooks.
+  const auto pqBytes = numVectors * config_.pqSubvectors;
 
   return BuildStats{
       numVectors, dimension, graphBytes, pqBytes,

@@ -2312,16 +2312,22 @@ dependencies = [
 name = "pangrova-lance-modern-catalog-proof"
 version = "0.1.0"
 dependencies = [
+ "arrow-array",
+ "arrow-ipc",
  "arrow-schema 58.4.0",
+ "arrow-select",
  "async-trait",
  "bytes",
  "futures",
  "lance-core",
+ "lance-encoding",
  "lance-file",
  "lance-io",
  "lance-table",
  "object_store",
  "pangrova-lance-schema-fence",
+ "roaring",
+ "serde_json",
  "sha2",
  "tokio",
  "uuid",

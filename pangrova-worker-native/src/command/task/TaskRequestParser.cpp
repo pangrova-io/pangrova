@@ -2,6 +2,7 @@
 #include "command/task/TaskRequestParser.h"
 #include "engine/resource/WorkerStorageAuthority.h"
 #include "engine/split/PathUtils.h"
+#include "engine/split/ExactSourceReadGate.h"
 #include "velox/common/config/Config.h"
 #include "command/task/PhysicalWriteAdmission.h"
 #include "command/task/WorkerLocalCopyInput.h"
@@ -673,6 +674,11 @@ void parseSchemaEvolution(
 }
 
 SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& request) {
+  // The ordinary DWIO path opens current keys and caches by path. It cannot
+  // honor an exact provider revision, even if the file length still matches.
+  if (pangrova::split::requiresExactSourceReader(split)) {
+    throw std::runtime_error("Exact source-file revision requires a qualified version-aware Native reader");
+  }
   if (split.split_id().empty() || split.connector_id().empty() ||
       split.source_id().empty() || split.source_snapshot().empty() ||
       split.data_object_id().empty() ||

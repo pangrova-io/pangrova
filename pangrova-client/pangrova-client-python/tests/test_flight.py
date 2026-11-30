@@ -1,6 +1,8 @@
 """Local wire-level HTTP + actual PyArrow Flight transport checks."""
 
 from contextlib import contextmanager
+from decimal import Decimal
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from pathlib import Path
 import threading
 from time import sleep
@@ -33,6 +35,49 @@ class FlightFixture(flight.FlightServerBase):
         return flight.GeneratorStream(self.schema, batches())
 
 
+class DelayedAdmissionFlightFixture(FlightFixture):
+    def __init__(self):
+        super().__init__()
+        self.entered = threading.Event()
+        self.admit = threading.Event()
+
+    def do_get(self, context, ticket):
+        self.entered.set()
+        if not self.admit.wait(5):
+            raise flight.FlightTimedOutError("fixture admission not released")
+        return super().do_get(context, ticket)
+
+
+class PausedProducerFlightFixture(FlightFixture):
+    def __init__(self):
+        super().__init__()
+        self.waiting = threading.Event()
+        self.cancelled = threading.Event()
+        self.release = threading.Event()
+
+    def do_get(self, context, ticket):
+        self.tickets.append(ticket.ticket)
+
+        def batches():
+            yield self.batches[0]
+            self.waiting.set()
+            # A bounded fixture wait, so failed tests cannot hang server
+            # shutdown. Observe actual Flight RPC cancellation separately
+            # from the fact that the client stopped returning batches.
+            try:
+                while not self.release.wait(0.01):
+                    if context.is_cancelled():
+                        self.cancelled.set()
+                        return
+                if not context.is_cancelled():
+                    yield self.batches[1]
+            finally:
+                if context.is_cancelled():
+                    self.cancelled.set()
+
+        return flight.GeneratorStream(self.schema, batches())
+
+
 @contextmanager
 def result_server(tls=None):
     server = FlightFixture(tls)
@@ -56,6 +101,101 @@ def streaming_status(fixture, server, failed=False):
 
 
 class FlightTest(unittest.TestCase):
+    def test_close_during_pending_flight_admission_cannot_resurrect_reader(self):
+        server = DelayedAdmissionFlightFixture()
+        client = Client("http://127.0.0.1:1", allow_insecure=True)
+        endpoint = ResultEndpoint("127.0.0.1", server.port, "delayed-admission", "grpc")
+        try:
+            with ThreadPoolExecutor(max_workers=1) as opener:
+                pending = opener.submit(client.open_result, endpoint, timeout=4.0)
+                try:
+                    self.assertTrue(server.entered.wait(2))
+                    # PyArrow 20 does not expose the FlightStreamReader until
+                    # DoGet has received its schema. Closing the owner must
+                    # prevent later successful adoption, not assume this
+                    # pending native RPC was already cancelled.
+                    client.close()
+                    self.assertEqual(client._streams, set())
+                finally:
+                    server.admit.set()
+                try:
+                    leaked = pending.result(timeout=5)
+                except PangrovaError as error:
+                    self.assertIn("closed", str(error).lower())
+                else:
+                    leaked.close()
+                    self.fail("A pending Flight reader escaped its closed Client")
+                self.assertEqual(client._streams, set())
+                client.close()
+                self.assertEqual(client._streams, set())
+        finally:
+            server.admit.set()
+            client.close()
+            server.shutdown()
+
+    def test_client_close_interrupts_real_blocked_flight_reader_without_eof(self):
+        server = PausedProducerFlightFixture()
+        client = Client("http://127.0.0.1:1", allow_insecure=True)
+        endpoint = ResultEndpoint("127.0.0.1", server.port, "abandoned-producer", "grpc")
+        try:
+            stream = client.open_result(endpoint, timeout=5.0)
+            self.assertEqual(next(stream).column(0).to_pylist(), [1, 2])
+            self.assertTrue(server.waiting.wait(2))
+            with ThreadPoolExecutor(max_workers=1) as consumer:
+                pending = consumer.submit(next, stream)
+                with self.assertRaises(FutureTimeout):
+                    pending.result(timeout=0.1)
+                client.close()
+                with self.assertRaises((PangrovaError, flight.FlightCancelledError)):
+                    pending.result(timeout=2)
+                self.assertTrue(server.cancelled.wait(2))
+            self.assertFalse(stream.eof)
+            self.assertEqual(client._streams, set())
+            with self.assertRaises(PangrovaError):
+                next(stream)
+        finally:
+            server.release.set()
+            client.close()
+            server.shutdown()
+
+    def test_full_precision_decimal_parameters_round_trip_real_arrow_without_integer_demotion(self):
+        fixture = CoordinatorFixture()
+        whole = Decimal("99999999999999999999999999999999999999")
+        fractional = Decimal("1E-38")
+        with result_server() as server:
+            server.schema = pa.schema([("wide", pa.decimal128(38, 0)),
+                                       ("fractional", pa.decimal128(38, 38))])
+            server.batches = [pa.record_batch([
+                pa.array([whole], type=server.schema.field("wide").type),
+                pa.array([fractional], type=server.schema.field("fractional").type),
+            ], schema=server.schema)]
+
+            def response(method, path, body):
+                if path == "/v1/query/submit":
+                    # The Java planner test separately compiles these genuine
+                    # canonical lexemes into the corresponding Substrait type.
+                    return 200, fixture.receipt(body)
+                return 200, streaming_status(fixture, server)
+
+            fixture.override = response
+            with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
+                for invalid in [Decimal("1E-39"), 10 ** 38]:
+                    with self.assertRaises(ValueError):
+                        client.submit("SELECT ?", [invalid])
+                self.assertEqual(fixture.requests, [])
+                with client.submit("SELECT ? AS wide, ? AS fractional",
+                                   [whole, fractional]) as query, query.batches() as batches:
+                    self.assertEqual(batches.schema, server.schema)
+                    batch = next(batches)
+                    self.assertEqual(batch.column(0).to_pylist(), [whole])
+                    self.assertEqual(batch.column(1).to_pylist(), [fractional])
+                    with self.assertRaises(StopIteration):
+                        next(batches)
+                    self.assertEqual(batches.terminal_status.state, "FINISHED")
+                self.assertEqual(fixture.requests[0][3]["query"],
+                                 "SELECT  " + str(whole) + "E+0  AS wide,  1E-38  AS fractional")
+                self.assertEqual(client._streams, set())
+
     def test_query_stream_consumes_batches_then_confirms_terminal(self):
         fixture = CoordinatorFixture()
         with result_server() as server:

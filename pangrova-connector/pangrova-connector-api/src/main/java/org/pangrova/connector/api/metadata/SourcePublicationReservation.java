@@ -8,10 +8,27 @@ import java.util.Optional;
 /** Durable immutable candidate allocation; the address is known even if its preparation acknowledgement is lost. */
 @Experimental
 public record SourcePublicationReservation(SourceTableState base, String executionId,
-        String fingerprint, String manifestRelativePath, Optional<AcceptedSourceSnapshot> baseSnapshot) {
+        String fingerprint, String manifestRelativePath, Optional<AcceptedSourceSnapshot> baseSnapshot,
+        String exactRevisionScopeSha256, int receiptProtocol) {
+    public static final int LEGACY = 0;
+    public static final int EXACT_REVISION_V2 = 2;
+    public static final int WINNER_CHECKSUM_V3 = 3;
+
+    public SourcePublicationReservation(SourceTableState base, String executionId, String fingerprint,
+            String manifestRelativePath, Optional<AcceptedSourceSnapshot> baseSnapshot,
+            String exactRevisionScopeSha256) {
+        this(base, executionId, fingerprint, manifestRelativePath, baseSnapshot, exactRevisionScopeSha256,
+                exactRevisionScopeSha256.isEmpty() ? LEGACY : EXACT_REVISION_V2);
+    }
+    public SourcePublicationReservation(SourceTableState base, String executionId, String fingerprint,
+            String manifestRelativePath, Optional<AcceptedSourceSnapshot> baseSnapshot) {
+        this(base, executionId, fingerprint, manifestRelativePath, baseSnapshot, "");
+    }
     public SourcePublicationReservation {
         java.util.Objects.requireNonNull(base);
         java.util.Objects.requireNonNull(baseSnapshot);
+        AcceptedSourceSnapshot.requireRevisionScope(base.datasetUri(), exactRevisionScopeSha256);
+        requireReceiptProtocol(exactRevisionScopeSha256, receiptProtocol);
         if (executionId == null || executionId.isBlank() || fingerprint == null
                 || !Sha256Digests.isSha256Hex(fingerprint)
                 || !manifestRelativePath.equals("_pangrova/prepared/" + fingerprint + ".manifest")
@@ -22,9 +39,28 @@ public record SourcePublicationReservation(SourceTableState base, String executi
             if (!snapshot.tableId().equals(base.tableId()) || snapshot.version() != base.version()
                     || !snapshot.tenant().equals(base.key().tenant())
                     || !snapshot.datasetUri().equals(base.datasetUri()) || snapshot.generation() != base.generation()
-                    || !java.util.Arrays.equals(snapshot.schemaSha256(), base.schemaSha256())) {
+                    || !java.util.Arrays.equals(snapshot.schemaSha256(), base.schemaSha256())
+                    || !compatibleScope(snapshot.exactRevisionScopeSha256(), exactRevisionScopeSha256)) {
                 throw new IllegalArgumentException("Source reservation base membership differs");
             }
         });
     }
+    private static boolean compatibleScope(String base, String reserved) {
+        return base.isEmpty() || reserved.isEmpty() || base.equals(reserved);
+    }
+
+    /** A new checksum cohort cannot reinterpret earlier accepted V1 or V2 membership bytes. */
+    public static void requireReceiptProtocol(String scope, int protocol) {
+        if (scope.isEmpty() ? protocol != LEGACY
+                : protocol != EXACT_REVISION_V2 && protocol != WINNER_CHECKSUM_V3) {
+            throw new IllegalArgumentException("Source receipt protocol differs from its original storage scope");
+        }
+    }
+
+    /** Rehydrate the original authority, never reinterpret a historical reservation. */
+    public SourcePublicationReservation withRevisionAuthority(String scope, int protocol) {
+        return new SourcePublicationReservation(base, executionId, fingerprint, manifestRelativePath,
+                baseSnapshot, scope, protocol);
+    }
+
 }

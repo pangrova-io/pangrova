@@ -150,6 +150,31 @@ For historical generations only, the previously persisted original S3
 storage authority remains the legacy retirement contract. Never downgrade
 a newly scoped generation that is missing its typed proof.
 
+### Managed source revision scope and receipt proof
+
+Managed Lance source reservations freeze their original remote S3 route
+before SDK preparation. The catalog transaction uses the shared filesystem
+root identity; Worker-local admission and the Native storage context
+independently match that same non-secret digest before preparation, source
+partition enumeration or reads. Accepted snapshot proofs and durable task
+read roots carry the original scope, including reauthorized historical
+reads. A changed endpoint, region, bucket/root or addressing mode cannot
+be substituted for that scope. Historical reservations without a scope
+remain historical and are not backfilled using current metadata.
+
+The original Native ordered source object proof is unchanged. V181 adds a
+separate domain-separated receipt commitment for new scoped pages and
+their whole membership. PostgreSQL derives and stores an exact typed
+receipt only for a winner sidecar with an actual immutable write version;
+it never derives a data/manifest object version from later HEAD. Every
+stored typed receipt is checked against the original winning version and
+frozen scope when sealing and accepting the publication. New scopes do
+not confer GC permission. Historical V2 scoped sidecars remain held; the
+V3 cohort below independently commits their original writer checksums and
+uses shared exact-absence reclaim. The hold view identifies the reason. This
+does not activate a Native OSS source route or claim exact physical
+versions for SDK-managed data and manifest objects.
+
 ## Resource and ownership invariants
 
 - Bound concurrent streams and provider operations before acquiring remote
@@ -240,3 +265,114 @@ a newly scoped generation that is missing its typed proof.
 
 The [Product Boundary](product-boundary.md) applies: this work hardens the
 general storage and data access plane, not a new training service.
+
+### Exact managed source winner reclaim
+
+The independently versioned V3 source receipt cohort joins each versioned winner-sidecar
+inventory member to its original durable Lance write intent. The Native preparation already
+verifies the referenced version and SHA-256 bytes; the Coordinator must match the original
+path, version and size, and PostgreSQL commits a separate checksum-bearing proof for each
+page and the sealed inventory. An unversioned sidecar has no physical reclaim receipt.
+Existing V1/V2 wire hashes and prior accepted source fingerprints remain unchanged;
+V2 scoped rows are not backfilled and remain held.
+
+After durable preparation drain and publication or abort, the owner reserves at most 16
+verified winner-sidecars per batch, re-proving the bounded registered inventory pages.
+The Worker checks the exact admitted route and every typed revision before any I/O, then
+uses the shared filesystem accessor to verify original bytes, delete only the original
+provider version and confirm explicit exact absence. The receipt acknowledgement is bound
+to the exact versioned batch and owner. Lost or ambiguous replies remain retryable; no
+legacy Native deletion, current-key HEAD, latest-version lookup or provider substitution is
+permitted for V3. Source data and manifests without genuine original write-version evidence
+remain retained. Native OSS admission and actual cloud lifecycle remain separate qualification.
+
+
+### Exact ordinary source-file reads
+
+An Iceberg snapshot identifies immutable logical file membership, but its data-file
+path and length do not identify a cloud object version. A retained source authority
+must supply the genuine original provider version, complete object key and size,
+and independently frozen filesystem route. No current-key HEAD, ETag, object
+listing, snapshot path or matching file length qualifies that receipt.
+
+The private ordinary source-file contract uses the shared provider-neutral
+`ExactObjectRevision` and the fixed `ordinary-source-file-v1` scope rooted at the
+nonempty exact catalog warehouse prefix. S3 and OSS retain separate typed endpoints,
+regions, credentials and addressing modes. A qualified split ID is domain-separated
+from legacy path-only IDs, includes the catalog deployment and object version, and
+carries a reserved marker so accidental removal of the additive receipt still
+fails closed. The first preparation cohort is whole-file Iceberg Parquet at one
+snapshot or time-travel version, without deletes, index hints or unproven dependent
+files. The retained Dataset plan must also bind its complete canonical descriptor;
+a split ID is not a substitute for the plan or a permission.
+
+A private Worker reader demonstrates version-specific metadata and range calls via
+the existing shared filesystem SPI. It checks the actual admitted route before I/O,
+reads no more than 8 MiB per call into caller-owned storage with at most 64 KiB extra
+copy scratch, debits the admitted requested-byte grant before each range, and
+joins every response and cancellation before close. It never resolves latest or
+uses the path cache. Its loopback S3 and OSS tests use a virtual 100 GiB length and
+bounded generated bytes; this is not a physical 100 GiB performance qualification.
+
+**Private Native reader and gate.** `ScopedObjectVersionReader` reuses the
+existing scoped artifact-range boundary; its lease owns the exact provider URL,
+credentials, immutable version, object length, transport client and runtime.
+The old artifact read ABI delegates to the same range transport, with no
+change to its write receipt or legacy wire shape. The pinned `object_store`
+0.10.2 SDK resolves the original S3 route and its public AWS signing helper signs
+the actual version-specific request. The already locked reqwest 0.12.28
+transport disables ambient proxies, redirects, retries and automatic content
+decoding. This avoids the previous SDK GET error path which aggregated a 4xx
+body. A successful range must be an exact 206 with unique original version,
+Content-Range and Content-Length; invalid statuses and headers are rejected
+without reading their bodies. The successful payload is streamed into the
+caller's bounded buffer, with no detached writer. Returned buffers are invalid
+on failure. The private source cohort initially requires literal path-style S3
+origins; custom virtual-host origins still need separate route parity proof.
+OSS is a separate native provider, not an S3 route alias. The optional
+native OSS component uses the same `ScopedObjectVersionReader` interface
+and original Java/Native source receipt, not a second consumer, budget or
+filesystem abstraction. It verifies the original warehouse scope and typed
+OSS route before signing with the stable official C++ SDK; its bounded
+libcurl HTTPS transport rejects all non-206 or unproved range identities before
+body, supports joined cancellation and never exposes its signed version URL.
+TLS loopback qualification verifies the actual V4 HMAC, old-version reads,
+credential rotation and both path-style and virtual-host addressing. The
+generic `ScopedVersionReadLease` adapts the previously existing
+`StorageReadLease` to this reader and preserves its in-flight cap, earlier
+caller/task/credential deadlines, typed failures, cumulative task-budget
+admission and drain; the provider reports actual call start once. A caller
+using this lease must not also reserve the same range through
+`ExactSourceReadFile`. The old arbitrary relative-key/version OSS reader is
+removed, not retained as a second transport. The private OSS implementation
+does not link into the default Worker. A full OSS integration must first qualify
+the same hermetic libcurl/OpenSSL lifecycle as Native, and explicitly model
+custom-domain addressing rather than reinterpret existing literal routes.
+
+The private `ExactSourceReadFile` validates the same framed Java source identity
+against its complete original receipt and separately verifies catalog, tenant
+and warehouse scope at the scoped storage boundary. The identity is disjoint
+from catalog/path-only cache names and includes the original version; it is not
+a retention authorization. Opening the lease is local and never performs HEAD
+or resolves a current key. Each logical read holds one task owner through
+requested-byte admission, all synchronous backend ranges (each no larger
+than 8 MiB), cancellation checks and output transfer. Null vector gaps perform
+no provider I/O; the ordered vector returns its logical span as the Velox API
+requires. Region payloads are allocated in the admitted task memory pool and
+their IOBuf owners retain that pool until consumption. Contiguous caller-owned
+buffers are filled in bounded chunks; the convenience owning-string API has an
+8 MiB limit. Async reads and hidden gap coalescing are not exposed.
+
+Ordinary execution and path-only prefetch still reject the exact receipt or
+reserved ID marker in canonical admission, Worker enrichment and Native
+parsing/dispatch. Do not activate the private Native reader or stable locator
+pages before its DWIO path is fully qualified. The path-only Velox cache
+cannot satisfy a version-aware scan and must initially be bypassed. A later
+exact cache must bind provider/scope/key/version/length and retain the reader
+authority for every cached load. At this stage the independent component
+tests exercise actual signed S3 loopback requests, exact Native and Java
+identity goldens, and large virtual offsets, not physical 100 GiB throughput
+or DWIO integration. Full pinned Native build and actual cloud S3 and OSS
+validation must prove historical replacement, missing and forged ranges,
+cancellation/drain, resource bounds, Parquet row decoding and monotonic
+physical row locators before enabling this route.

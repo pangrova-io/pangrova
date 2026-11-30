@@ -12,3 +12,30 @@ mod storage_sdk;
 mod blob_contract;
 #[cfg(feature = "catalog")]
 mod catalog;
+
+#[cfg(feature = "physical-fixtures")]
+mod blob_descriptor;
+#[cfg(feature = "catalog")]
+mod exact_object;
+#[cfg(feature = "catalog")]
+mod physical_file;
+
+#[cfg(feature = "physical-fixtures")]
+mod accepted_objects;
+#[cfg(feature = "physical-fixtures")]
+mod fixture_scope;
+#[cfg(feature = "physical-fixtures")]
+mod row_lineage;
+
+#[cfg(feature = "physical-fixtures")]
+mod row_visibility;
+
+#[cfg(feature = "schema-fixtures")]
+mod schema_projection;
+
+#[cfg(feature = "schema-fixtures")]
+#[path = "../../../src/reader_output.rs"]
+mod reader_output;
+#[cfg(feature = "schema-fixtures")]
+#[path = "../../../src/modern_read.rs"]
+mod modern_read;

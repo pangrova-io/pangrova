@@ -7,6 +7,36 @@ from uuid import UUID
 from collections.abc import Sequence
 
 
+# The server's INTEGER literal is signed BIGINT. Its exact DECIMAL contract
+# supports up to 38 precision digits, including full-scale fractional values.
+_MAX_DECIMAL_PRECISION = 38
+_MIN_BIGINT = -(1 << 63)
+_MAX_BIGINT = (1 << 63) - 1
+_MAX_DECIMAL_INTEGER = 10 ** _MAX_DECIMAL_PRECISION - 1
+
+
+def _decimal_literal(value: Decimal) -> str:
+    if not value.is_finite():
+        raise ValueError("Non-finite SQL numeric parameter")
+    sign, digits, exponent = value.as_tuple()
+    scale = max(0, -exponent)
+    integer_digits = 0 if value.is_zero() else max(0, len(digits) + exponent)
+    precision = max(1, integer_digits + scale)
+    if precision > _MAX_DECIMAL_PRECISION:
+        raise ValueError("SQL Decimal parameter exceeds DECIMAL(38) precision or scale")
+    # A positive exponent on zero is not part of SQL's nonnegative scale.
+    # Normalize unusually large zero exponents without expanding them.
+    if value.is_zero() and exponent > _MAX_DECIMAL_PRECISION:
+        return "-0E+0" if sign else "0E+0"
+    rendered = str(value)
+    # A bare integral token goes through Long.parseLong, even if the caller
+    # supplied a Decimal. An exponent forces the grammar's exact decimal
+    # production while preserving scale zero (unlike appending '.0').
+    if "." not in rendered and "E" not in rendered and "e" not in rendered:
+        return rendered + "E+0"
+    return rendered
+
+
 def _quoted(value: str) -> str:
     if "\x00" in value:
         raise ValueError("SQL string parameters cannot contain NUL")
@@ -21,22 +51,24 @@ def _literal(value: object) -> str:
     if kind is bool:
         return "TRUE" if value else "FALSE"
     if kind is int:
-        return str(value)
+        if _MIN_BIGINT <= value <= _MAX_BIGINT:
+            return str(value)
+        if abs(value) > _MAX_DECIMAL_INTEGER:
+            raise ValueError("SQL integer parameter exceeds DECIMAL(38,0) precision")
+        return str(value) + "E+0"
     if kind is float:
         if not isfinite(value):
             raise ValueError("Non-finite SQL numeric parameter")
         return repr(value)
     if kind is Decimal:
-        if not value.is_finite():
-            raise ValueError("Non-finite SQL numeric parameter")
-        return str(value)
+        return _decimal_literal(value)
     if kind is str:
         return _quoted(value)
     if kind is date:
         return "DATE " + _quoted(value.isoformat())
     if kind is datetime:
         if value.utcoffset() is not None:
-            raise TypeError("Timezone-aware datetime parameters require an explicit SQL timestamp literal")
+            raise TypeError("Timezone-aware datetime parameters are not supported by the current timestamp binding")
         return "TIMESTAMP " + _quoted(value.isoformat(sep=" "))
     if kind is UUID:
         return "UUID " + _quoted(str(value))

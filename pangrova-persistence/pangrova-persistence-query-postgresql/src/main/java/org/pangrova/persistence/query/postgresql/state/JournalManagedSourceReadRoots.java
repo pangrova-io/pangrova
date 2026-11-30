@@ -64,6 +64,7 @@ final class JournalManagedSourceReadRoots {
                     AND p.tenant_id=? AND p.table_id=? AND p.generation=? AND p.dataset_uri=?
                     AND p.published_version=? AND p.manifest_relative_path=? AND p.manifest_sha256=?
                     AND p.schema_sha256=? AND p.manifest_size=? AND p.naming_scheme=? AND p.state='ACCEPTED'
+                    AND COALESCE(p.exact_revision_scope_sha256,'')=?
                     AND c.incarnation_id=p.catalog_incarnation AND c.revision=? AND c.state='ACTIVE'
                     AND c.provider='lance'
                     AND (c.allowed_tenants IS NULL OR c.allowed_tenants='[]'::jsonb OR c.allowed_tenants ?? p.tenant_id)
@@ -84,6 +85,7 @@ final class JournalManagedSourceReadRoots {
             statement.setBytes(parameter++, HexFormat.of().parseHex(source.schemaSha256()));
             statement.setLong(parameter++, source.manifestSize());
             statement.setString(parameter++, source.namingScheme());
+            statement.setString(parameter++, source.exactRevisionScopeSha256());
             statement.setLong(parameter, source.revision());
             try (var result = statement.executeQuery()) {
                 if (!result.next()) throw new IllegalStateException("Task source is not the exact accepted membership");

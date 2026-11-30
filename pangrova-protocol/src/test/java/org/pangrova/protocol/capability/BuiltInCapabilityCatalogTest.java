@@ -1,6 +1,7 @@
 package org.pangrova.protocol.capability;
 
 import org.junit.jupiter.api.Test;
+import org.pangrova.protocol.constants.BuiltInCapabilityIdentifiers;
 import org.pangrova.protocol.v2.RowLocatorKind;
 
 import java.nio.charset.StandardCharsets;
@@ -34,6 +35,9 @@ class BuiltInCapabilityCatalogTest {
         assertThat(capability.getSignatureSha256()).hasSize(32);
         assertThat(format.getMajorVersion()).isEqualTo(2);
         assertThat(format.getSchemaSha256()).hasSize(32);
+        assertThat(format.getWriterBuildId())
+                .isEqualTo(BuiltInCapabilityIdentifiers.DISKANN_REACHABLE_WRITER_BUILD_ID)
+                .isNotEqualTo(BuiltInCapabilityIdentifiers.NATIVE_BUILD_ID);
         assertThat(locator.getKind())
                 .isEqualTo(RowLocatorKind.ROW_LOCATOR_KIND_PHYSICAL_ROW_POSITION);
         assertThat(locator.getSourceObjectScoped()).isTrue();

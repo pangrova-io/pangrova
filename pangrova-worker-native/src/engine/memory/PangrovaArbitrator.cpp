@@ -104,25 +104,28 @@ void PangrovaArbitrator::removePool(
     facebook::velox::memory::MemoryPool* pool) {
   VELOX_CHECK_NOT_NULL(pool, "Cannot remove null pool from arbitrator");
 
-  std::lock_guard<std::mutex> lock(pools_mutex_);
-  // PERF-T9: O(1) lookup and erase via unordered_map.
-  auto it = pools_.find(pool);
-
-  if (it == pools_.end()) {
-    PANGROVA_LOG(WARNING) << "event=pangrova_arbitrator_remove_pool_not_found"
-                        << " pool=" << pool->name();
-    return;
+  size_t remaining_pools;
+  {
+    std::lock_guard<std::mutex> lock(pools_mutex_);
+    // PERF-T9: O(1) lookup and erase via unordered_map.
+    auto it = pools_.find(pool);
+    if (it == pools_.end()) {
+      PANGROVA_LOG(WARNING) << "event=pangrova_arbitrator_remove_pool_not_found"
+                          << " pool=" << pool->name();
+      return;
+    }
+    pools_.erase(it);
+    remaining_pools = pools_.size();
   }
 
-  pools_.erase(it);
-
-  // Reclaim any unused capacity from the pool back to Java side. usedBytes can
-  // transiently exceed capacity, so guard the unsigned subtraction.
+  // The MemoryManager still owns the pool for this callback. Never hold the
+  // registry lock across pool work or a reservation callback into Java.
   const uint64_t capacity = pool->capacity();
   const uint64_t used = pool->usedBytes();
-  uint64_t reclaimable = capacity > used ? capacity - used : 0;
+  const uint64_t reclaimable = capacity > used ? capacity - used : 0;
+  uint64_t freed = 0;
   if (reclaimable > 0) {
-    uint64_t freed = shrinkPool(pool, reclaimable);
+    freed = shrinkPool(pool, reclaimable);
     if (freed > 0) {
       listener_->allocationChanged(-static_cast<int64_t>(freed));
       total_shrunk_bytes_.fetch_add(
@@ -132,8 +135,8 @@ void PangrovaArbitrator::removePool(
 
   PANGROVA_LOG(INFO) << "event=pangrova_arbitrator_pool_removed"
                    << " pool=" << pool->name()
-                   << " reclaimed_bytes=" << reclaimable
-                   << " pool_count=" << pools_.size();
+                   << " reclaimed_bytes=" << freed
+                   << " pool_count=" << remaining_pools;
 }
 
 void PangrovaArbitrator::commitCapacity(
@@ -347,6 +350,9 @@ void PangrovaArbitrator::initNonJvmRootPool(uint64_t capacity_bytes) {
   if (capacity_bytes == 0) {
     return;
   }
+  VELOX_USER_CHECK_LE(capacity_bytes,
+      static_cast<uint64_t>(std::numeric_limits<int64_t>::max()),
+      "Non-JVM capacity exceeds its signed accounting domain");
   non_jvm_cap_bytes_.store(static_cast<int64_t>(capacity_bytes),
                            std::memory_order_relaxed);
   PANGROVA_LOG(INFO) << "event=pangrova_arbitrator_non_jvm_root_pool_init"
@@ -361,7 +367,7 @@ int64_t PangrovaArbitrator::reserveNonJvm(int64_t bytes) {
   while (true) {
     int64_t current =
         non_jvm_reserved_bytes_.load(std::memory_order_relaxed);
-    if (current + bytes > cap) {
+    if (current < 0 || current > cap || bytes > cap - current) {
       PANGROVA_LOG(WARNING) << "event=non_jvm_root_pool_cap_exceeded"
                           << " current_bytes=" << current
                           << " requested_bytes=" << bytes

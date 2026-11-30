@@ -18,7 +18,32 @@ import org.pangrova.generation.api.output.GenerationOutput;
 import org.pangrova.generation.api.page.GenerationPage;
 import org.pangrova.generation.api.page.GenerationPageCompletion;
 import org.pangrova.generation.api.page.GenerationSplit;
+import org.pangrova.generation.publication.read.PublishedGenerationBindingResolver;
 import org.pangrova.generation.submission.GenerationDispatchSpecFactory;
+import org.pangrova.coordinator.query.execution.dispatch.dag.retrieval.RetrievalGenerationResolver;
+import org.pangrova.coordinator.query.execution.split.QuerySplit;
+import org.pangrova.execution.stage.binding.RetrievalGenerationIntent;
+import org.pangrova.planner.api.enums.RetrievalKind;
+import org.pangrova.planner.api.enums.RetrievalScoreDirection;
+import org.pangrova.planner.api.fragment.SerializedPlanFragment;
+import org.pangrova.planner.api.retrieval.RetrievalTopKPlanHint;
+import org.pangrova.protocol.capability.BuiltInCapabilityCatalog;
+import org.pangrova.protocol.constants.BuiltInCapabilityIdentifiers;
+import org.pangrova.protocol.source.DataSplitProtoCodec;
+import org.pangrova.protocol.source.CanonicalConnectorSplit;
+import org.pangrova.protocol.v2.ArtifactFormatRef;
+import org.pangrova.protocol.v2.ArtifactWriteBinding;
+import org.pangrova.protocol.v2.ArtifactExecutionKind;
+import org.pangrova.protocol.v2.ArtifactEmptyPartitionPolicy;
+import org.pangrova.protocol.v2.ArtifactDependency;
+import org.pangrova.protocol.v2.Checksum;
+import org.pangrova.protocol.v2.OperatorBinding;
+import org.pangrova.protocol.v2.OperatorBindingSet;
+import org.pangrova.protocol.v2.DataSplit;
+import org.pangrova.protocol.v2.FileFormat;
+import org.pangrova.protocol.v2.FileSplitDetail;
+import org.pangrova.connector.api.metadata.ConnectorSplit;
+import org.pangrova.connector.api.metadata.ConnectorSplitSource;
 import org.pangrova.generation.submission.GenerationStageGraphFactory;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.indexing.api.enums.IndexState;
@@ -76,6 +101,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -98,7 +124,10 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
 
     @Test
     void sameSnapshotNativeGenerationWithEmptyPartitionRemainsReadyAcrossCycles() throws Exception {
-        DataSource dataSource = SharedPostgresContainer.migratedDataSource("native_coverage_lifecycle");
+        verifyQualifiedDiskAnnCoverage(SharedPostgresContainer.migratedDataSource("native_coverage_lifecycle"));
+    }
+
+    void verifyQualifiedDiskAnnCoverage(DataSource dataSource) throws Exception {
         PostgresGenerationJobStore builds = GenerationAuthorityFixtures.artifacts().builds(dataSource);
         JdbcIndexGenerationPublicationStore publications =
                 GenerationAuthorityFixtures.artifacts().indexPublications(dataSource);
@@ -108,6 +137,8 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
         indexes.registerIndex(descriptor);
         GenerationAuthorityFixtures.provision(dataSource, TENANT, "native-builder", authority());
         publishTwoPartitions(dataSource, builds, publications, indexes);
+        assertThat(resolvePublishedVector(builds, false)).containsKey("VECTOR:embedding");
+        assertThat(resolvePublishedVector(builds, true)).containsKey("VECTOR:embedding");
 
         CatalogRegistry registry = registry(snapshotMetadata());
         IndexBuildCoordinator coordinator = buildCoordinator();
@@ -150,6 +181,99 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
             if (checker != null) {
                 checker.close();
             }
+            coordinator.close();
+            registry.shutdown();
+        }
+    }
+
+    @Test
+    void legacyDiskAnnWriterUsesExactFallbackAndKeepsPriorPublicationDuringAuthorizedReplacement() throws Exception {
+        verifyLegacyDiskAnnUpgrade(SharedPostgresContainer.migratedDataSource("native_diskann_upgrade"));
+    }
+
+    void verifyLegacyDiskAnnUpgrade(DataSource dataSource) throws Exception {
+        var builds = GenerationAuthorityFixtures.artifacts().builds(dataSource);
+        var publications = GenerationAuthorityFixtures.artifacts().indexPublications(dataSource);
+        var indexes = new JdbcIndexMetadataStore(dataSource, TableWriteAuthorityFixture.create()::requireCurrent);
+        indexes.registerIndex(descriptor(IndexState.BUILDING));
+        GenerationAuthorityFixtures.provision(dataSource, TENANT, "native-builder", authority());
+        publishTwoPartitions(dataSource, builds, publications, indexes,
+                BuiltInCapabilityCatalog.diskAnnArtifactFormat().toBuilder()
+                        .setWriterBuildId(BuiltInCapabilityIdentifiers.NATIVE_BUILD_ID).build());
+        assertThat(resolvePublishedVector(builds, false)).isEmpty();
+        assertThat(resolvePublishedVector(builds, true)).isEmpty();
+        var prior = indexes.findActiveIndexGeneration(INDEX).orElseThrow();
+        var registry = registry(snapshotMetadata());
+        var coordinator = buildCoordinator();
+        var pinTokens = new java.util.ArrayList<org.pangrova.connector.api.index.SnapshotPinOwner>();
+        var nativeBuilds = new DurableIndexBuildService(builds, indexes, registry, temporaryDirectory.toString(),
+                session -> new org.pangrova.connector.api.index.SnapshotPinProvider() {
+                    @Override public void pinSnapshot(String catalog, String schema, String table, String snapshot,
+                            org.pangrova.connector.api.index.SnapshotPinOwner owner) {
+                        assertThat(session.getUser()).isEqualTo("native-builder");
+                        assertThat(snapshot).isEqualTo(SNAPSHOT);
+                        pinTokens.add(owner);
+                    }
+                    @Override public void unpinSnapshot(String catalog, String schema, String table, String snapshot,
+                            org.pangrova.connector.api.index.SnapshotPinOwner owner) {
+                        throw new AssertionError("Upgrade must not release prior pins");
+                    }
+                    @Override public void validateSnapshotPin(String catalog, String schema, String table, String snapshot,
+                            org.pangrova.connector.api.index.SnapshotPinOwner owner) {
+                        assertThat(pinTokens).contains(owner);
+                    }
+                    @Override public List<String> getPinnedSnapshots(String catalog, String schema, String table) {
+                        return List.of(SNAPSHOT);
+                    }
+                    @Override public List<org.pangrova.connector.api.index.SnapshotPinReference> getSnapshotPinsForIndex(
+                            String catalog, String schema, String table, String index) {
+                        return List.of();
+                    }
+                });
+        try {
+            var services = new IndexBuildServices(coordinator, nativeBuilds);
+            var accessor = new ConnectorAccessorResolver(registry);
+            try (var handler = new IndexCommitHandler(new IndexCommitContext(indexes, services, accessor), null, 8)) {
+                var event = new IndexCommitHandler.MergedCommitFiles(TENANT, TABLE.catalog(), TABLE.schema(),
+                        TABLE.table(), List.of(), List.of(),
+                        org.pangrova.connector.api.enums.CommitEventType.APPEND, SNAPSHOT, null);
+                var replacement = handler.resolveRefreshInput(indexes, snapshotMetadata(),
+                        indexes.findIndex(INDEX).orElseThrow(), event);
+                assertThat(replacement.forceReplacement()).isTrue();
+                assertThat(replacement.addedFiles()).extracting(file -> file.filePath())
+                        .containsExactly("data-object-1", "data-object-2");
+            }
+            IndexingConfig disabled = new IndexingConfig(temporaryDirectory.toString(), false, null,
+                    new LifecycleConfig(null, new ConsistencyConfig(30, 0.8, false, 2), null));
+            try (var checker = new IndexConsistencyChecker(new IndexConsistencyContext(indexes, services, accessor,
+                    disabled, new MaintenanceLeaderElection(new InMemoryDistributedLease(), "diskann-disabled")), null)) {
+                checker.checkAll();
+                assertThat(indexes.findIndex(INDEX).orElseThrow().state()).isEqualTo(IndexState.STALE);
+                assertThat(indexes.findIndex(INDEX).orElseThrow().staleReason())
+                        .isEqualTo("diskann_reachability_provenance_required");
+                assertThat(indexes.findActiveIndexGeneration(INDEX)).contains(prior);
+                assertThat(pinTokens).isEmpty();
+            }
+            IndexingConfig enabled = new IndexingConfig(temporaryDirectory.toString(), false, null,
+                    new LifecycleConfig(null, new ConsistencyConfig(30, 0.8, true, 2), null));
+            try (var checker = new IndexConsistencyChecker(new IndexConsistencyContext(indexes, services, accessor,
+                    enabled, new MaintenanceLeaderElection(new InMemoryDistributedLease(), "diskann-enabled")), null)) {
+                checker.checkAll();
+                String attempt = indexes.findIndexGenerationSubmissionAttempt(INDEX, 1, SNAPSHOT).orElseThrow();
+                var owner = new org.pangrova.connector.api.index.SnapshotPinOwner(INDEX, 1, attempt);
+                var pin = builds.findSnapshotPin(TENANT, owner.id()).orElseThrow();
+                var queued = builds.findJob(TENANT, pin.jobId()).orElseThrow();
+                assertThat(queued.state()).isEqualTo(GenerationJobState.QUEUED);
+                assertThat(queued.expectedPages()).isEqualTo(2);
+                assertThat(queued.writerBuildId()).isEqualTo(BuiltInCapabilityIdentifiers.DISKANN_REACHABLE_WRITER_BUILD_ID);
+                assertThat(pin.authority().principal()).isEqualTo("native-builder");
+                assertThat(pinTokens).containsExactly(owner);
+                assertThat(indexes.findActiveIndexGeneration(INDEX)).contains(prior);
+                assertThat(builds.findPublishedGeneration(TENANT, INDEX, "0", SNAPSHOT)).isPresent();
+                // Queueing does not bless any staged artifacts as an active generation.
+                assertThat(resolvePublishedVector(builds, false)).isEmpty();
+            }
+        } finally {
             coordinator.close();
             registry.shutdown();
         }
@@ -216,7 +340,10 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
 
     @Test
     void forwardCommitUsesNativeSourceCoverageAndCorruptionFailsClosed() throws Exception {
-        DataSource dataSource = SharedPostgresContainer.migratedDataSource("native_coverage_commit");
+        verifyForwardCommit(SharedPostgresContainer.migratedDataSource("native_coverage_commit"));
+    }
+
+    void verifyForwardCommit(DataSource dataSource) throws Exception {
         PostgresGenerationJobStore builds = GenerationAuthorityFixtures.artifacts().builds(dataSource);
         JdbcIndexGenerationPublicationStore publications =
                 GenerationAuthorityFixtures.artifacts().indexPublications(dataSource);
@@ -289,6 +416,16 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
             PostgresGenerationJobStore builds,
             JdbcIndexGenerationPublicationStore publications,
             JdbcIndexMetadataStore indexes) {
+        publishTwoPartitions(dataSource, builds, publications, indexes,
+                BuiltInCapabilityCatalog.diskAnnArtifactFormat());
+    }
+
+    private void publishTwoPartitions(
+            DataSource dataSource,
+            PostgresGenerationJobStore builds,
+            JdbcIndexGenerationPublicationStore publications,
+            JdbcIndexMetadataStore indexes,
+            ArtifactFormatRef format) {
         var executions = new GenerationExecutionFixtures(dataSource);
         List<GenerationPage> pages = List.of(page("page-1", "data-object-1", 0), page("page-2", "data-object-2", 1));
         GenerationJob job = new GenerationJob(
@@ -296,10 +433,11 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
                 "0", TABLE.toString(), SNAPSHOT, GenerationExecutionKind.BUILD,
                 GenerationDependencySet.sourceSnapshot(TABLE.toString(), SNAPSHOT),
                 GenerationEmptyPartitionPolicy.ALLOW_ZERO_ROWS,
-                "file://" + temporaryDirectory.resolve("staging"), "pangrova.diskann.segment", 2, 0,
-                "a".repeat(64), "native-build-1", "", "native-coverage-request",
-                pages.size(), 0, GenerationJobState.QUEUED, 0, START, START, START);
-        builds.createJob(job, dispatch(pages), pages);
+                "file://" + temporaryDirectory.resolve("staging"), format.getFormatId(),
+                format.getMajorVersion(), format.getMinorVersion(),
+                HexFormat.of().formatHex(format.getSchemaSha256().toByteArray()), format.getWriterBuildId(),
+                "", "native-coverage-request", pages.size(), 0, GenerationJobState.QUEUED, 0, START, START, START);
+        builds.createJob(job, dispatch(pages, format), pages);
         completePage(builds, executions, pages.get(0), 11);
         completePage(builds, executions, pages.get(1), 0);
         var claim = builds.claimReadyForPublication(
@@ -342,17 +480,52 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
     private static GenerationPage page(String pageId, String sourceId, int partition) {
         return new GenerationPage(
                 JOB, pageId, 0, partition, partition, GenerationPageKind.SOURCE_MAP,
-                List.of(GenerationSplit.of(sourceId, ("split-" + sourceId).getBytes(StandardCharsets.UTF_8))),
+                List.of(GenerationSplit.of(sourceId, canonicalSplit(sourceId, SNAPSHOT).toByteArray())),
                 List.of(), 5);
     }
 
-    private static GenerationDispatchSpec dispatch(List<GenerationPage> pages) {
+    private static DataSplit canonicalSplit(String sourceId, String snapshot) {
+        return DataSplitProtoCodec.buildFileSplit(new DataSplitProtoCodec.FileSplitInput(
+                "fixture", TABLE.toString(), snapshot, sourceId,
+                "file:///source/" + sourceId + ".parquet", 0, 100, Map.of(),
+                FileSplitDetail.newBuilder().setFileFormat(FileFormat.FILE_FORMAT_PARQUET).build()));
+    }
+
+    private static GenerationDispatchSpec dispatch(List<GenerationPage> pages, ArtifactFormatRef format) {
+        var dependency = GenerationDependencySet.sourceSnapshot(TABLE.toString(), SNAPSHOT);
+        var output = ArtifactWriteBinding.newBuilder()
+                .setArtifactId(INDEX).setArtifactType(GenerationOutputTypeIds.VECTOR_INDEX)
+                .setGeneration("0").setSourceId(TABLE.toString()).setSourceSnapshot(SNAPSHOT)
+                .setStagingUri("file:///staging").setFormat(format)
+                .setRowLocator(BuiltInCapabilityCatalog.physicalRowLocatorContract())
+                .setExecutionKind(ArtifactExecutionKind.ARTIFACT_EXECUTION_KIND_BUILD)
+                .setEmptyPartitionPolicy(ArtifactEmptyPartitionPolicy.ARTIFACT_EMPTY_PARTITION_POLICY_ALLOW_ZERO_ROWS)
+                .addDependencies(ArtifactDependency.newBuilder().setKind("SOURCE_SNAPSHOT")
+                        .setId(TABLE.toString()).setVersion(SNAPSHOT))
+                .setDependencySetChecksum(Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                        .setDigest(com.google.protobuf.ByteString.copyFrom(HexFormat.of().parseHex(dependency.sha256()))));
+        byte[] bindings = OperatorBindingSet.newBuilder().addBindings(OperatorBinding.newBuilder()
+                .setPlanNodeId("build-1").setCapability(BuiltInCapabilityCatalog.diskAnnArtifactBuildPlanRef())
+                .setOutputArtifact(output)).build().toByteArray();
         return GenerationDispatchSpecFactory.create(
                 JOB, GenerationStageGraphFactory.forArtifactPages(
-                        "plan".getBytes(StandardCharsets.UTF_8),
-                        "bindings".getBytes(StandardCharsets.UTF_8), pages, List.of()),
+                        "plan".getBytes(StandardCharsets.UTF_8), bindings, pages, List.of()),
                 TENANT, "native-builder", authority(),
                 new GenerationDispatchSpec.ResourceGrant(4096, 1, 4096, 60_000));
+    }
+
+    private static Map<String, ?> resolvePublishedVector(PostgresGenerationJobStore builds, boolean filtered) {
+        var resolver = new RetrievalGenerationResolver(new PublishedGenerationBindingResolver(builds));
+        var source = "VECTOR:embedding";
+        var fragment = new SerializedPlanFragment(new byte[0], List.of(new RetrievalTopKPlanHint(
+                RetrievalKind.VECTOR, source, 0, 10, RetrievalScoreDirection.LOWER_IS_BETTER,
+                List.of(1), new byte[0])));
+        var intent = new RetrievalGenerationIntent(TENANT, source, INDEX, GenerationOutputTypeIds.VECTOR_INDEX,
+                "0", TABLE.toString(), SNAPSHOT, filtered ? BuiltInCapabilityCatalog.filteredDiskAnnRetrievalPlanRef()
+                        : BuiltInCapabilityCatalog.diskAnnRetrievalPlanRef(), List.of(), 10);
+        return resolver.resolve(fragment, List.of(intent), Optional.empty(), List.of(
+                new QuerySplit(canonicalSplit("data-object-1", SNAPSHOT), List.of()),
+                new QuerySplit(canonicalSplit("data-object-2", SNAPSHOT), List.of())));
     }
 
     private static DeferredAuthorizationScope authority() {
@@ -467,7 +640,18 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
 
             @Override
             public ConnectorSplitManager getSplitManager() {
-                return null;
+                return (transaction, session, table, filter, constraint) -> new ConnectorSplitSource() {
+                    private List<ConnectorSplit> remaining = List.of(
+                            new FixtureSplit(canonicalSplit("data-object-1", SNAPSHOT)),
+                            new FixtureSplit(canonicalSplit("data-object-2", SNAPSHOT)));
+                    @Override public List<ConnectorSplit> getNextBatch(int maxSize) {
+                        var next = remaining.stream().limit(maxSize).toList();
+                        remaining = remaining.subList(next.size(), remaining.size());
+                        return next;
+                    }
+                    @Override public boolean isFinished() { return remaining.isEmpty(); }
+                    @Override public void close() { remaining = List.of(); }
+                };
             }
 
             @Override
@@ -527,12 +711,16 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
 
             @Override
             public ConnectorTableHandle getTableHandle(ConnectorSession session, SchemaTableName name) {
-                return null;
+                return new FixtureTableHandle("");
             }
 
             @Override
             public ConnectorTableMetadata getTableMetadata(ConnectorSession session, ConnectorTableHandle table) {
-                return null;
+                return new ConnectorTableMetadata(new SchemaTableName(TABLE.schema(), TABLE.table()),
+                        List.of("embedding"), List.of(new ConnectorTableMetadata.Column("embedding",
+                                org.pangrova.types.enums.PangrovaType.VECTOR, OptionalInt.empty(),
+                                new org.pangrova.types.VectorType(4,
+                                        org.pangrova.types.enums.VectorElementType.FLOAT))), Map.of());
             }
 
             @Override
@@ -545,6 +733,16 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
                 return TableStatistics.UNKNOWN;
             }
         };
+    }
+
+    private record FixtureTableHandle(String snapshot) implements ConnectorTableHandle {
+        @Override public ConnectorTableHandle withTimeTravelSnapshot(String token) {
+            return new FixtureTableHandle(token);
+        }
+    }
+
+    private record FixtureSplit(DataSplit data) implements CanonicalConnectorSplit {
+        @Override public DataSplit toDataSplit() { return data; }
     }
 
     private static IndexBuildCoordinator buildCoordinator() {

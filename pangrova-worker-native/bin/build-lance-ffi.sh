@@ -175,7 +175,8 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# Fast independent compatibility gate for the persisted V1 schema digest.
+# Fast independent compatibility gate for the persisted V1 schema digest
+# and shared Native Arrow C Data output/terminal-read contract.
 # This does not change the production SDK or build a second Native runtime.
 if [[ "${CI:-}" == "true" || "${CI:-}" == "1" ]]; then
   (
@@ -183,6 +184,7 @@ if [[ "${CI:-}" == "true" || "${CI:-}" == "1" ]]; then
     export CARGO_TARGET_DIR="${LANCE_FFI_DIR}/target/schema-fence-proof"
     host_target="$(detect_host_target)"
     cargo test --locked --target "$host_target" --manifest-path schema-fence/Cargo.toml
+    cargo test --locked --target "$host_target" --manifest-path sdk-tests/reader-output-legacy/Cargo.toml
     cargo test --locked --target "$host_target" --manifest-path sdk-tests/schema-fence-modern/Cargo.toml
   )
 fi

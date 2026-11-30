@@ -109,6 +109,8 @@ class FilesystemShuffleStorageHttpTest {
         String query = request.getRequestURI().getRawQuery();
         var headers = request.getResponseHeaders();
         if ("PUT".equals(request.getRequestMethod())) {
+            // Consume the entire request even when replying 4xx/5xx, as a real endpoint does.
+            request.getRequestBody().transferTo(java.io.OutputStream.nullOutputStream());
             assertThat(request.getRequestHeaders().getFirst("If-None-Match")).isEqualTo("*");
             assertThat(request.getRequestHeaders().getFirst("x-amz-checksum-sha256")).isEqualTo(CHECKSUM);
             if (key.endsWith("/conflict")) {
@@ -121,7 +123,6 @@ class FilesystemShuffleStorageHttpTest {
             } else {
                 assertThat(request.getRequestHeaders().getFirst("x-amz-meta-pangrova-manifest-reservation"))
                         .isEqualTo(RESERVATION.toString());
-                request.getRequestBody().readAllBytes();
                 headers.set("x-amz-version-id", V1);
                 request.sendResponseHeaders(200, -1);
             }

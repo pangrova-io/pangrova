@@ -1,0 +1,273 @@
+//! Typed interpretation of the official physical Blob v2 descriptor. Format
+//! semantics select a range in an already accepted object inventory; they do
+//! not construct storage providers, scan a URI, or confer deletion authority.
+use std::{collections::HashMap, ops::Range};
+
+use arrow_array::{Array, StringArray, StructArray, UInt32Array, UInt64Array, UInt8Array};
+use arrow_schema::{DataType, Field};
+use bytes::Bytes;
+use futures::stream::BoxStream;
+use lance_core::{
+    datatypes::{BlobKind, BlobV2Layout},
+    utils::{
+        address::RowAddress,
+        blob::{blob_path, validate_managed_reference},
+    },
+    Error, Result,
+};
+use object_store::path::Path;
+
+use crate::{
+    accepted_objects::AcceptedObjects, exact_object::ExactObject, row_lineage::SnapshotRow,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Descriptor {
+    Inline(Range<u64>),
+    Packed {
+        blob_id: u32,
+        range: Range<u64>,
+    },
+    Dedicated {
+        blob_id: u32,
+        size: u64,
+    },
+    External {
+        base_id: u32,
+        uri: String,
+        position: u64,
+        size: u64,
+    },
+    Managed {
+        explicit_base: Option<u32>,
+        relative: Path,
+        range: Range<u64>,
+    },
+}
+
+fn invalid(message: &'static str) -> Error {
+    Error::invalid_input(message)
+}
+
+fn checked_range(position: u64, size: u64) -> Result<Range<u64>> {
+    Ok(position
+        ..position
+            .checked_add(size)
+            .ok_or_else(|| invalid("Blob range overflow"))?)
+}
+
+fn column<'a, A: Array + 'static>(values: &'a StructArray, index: usize) -> Result<&'a A> {
+    values
+        .column(index)
+        .as_any()
+        .downcast_ref::<A>()
+        .ok_or_else(|| invalid("Blob descriptor column has unexpected physical type"))
+}
+
+/// The upstream descriptor layout permits historical nullable children. Null
+/// parent or nullable kind is null; a valid zero-size descriptor is not null.
+pub(crate) fn decode(
+    field: &Field,
+    values: &StructArray,
+    row: usize,
+) -> Result<Option<Descriptor>> {
+    let DataType::Struct(children) = field.data_type() else {
+        return Err(invalid("Blob descriptor field is not a struct"));
+    };
+    if BlobV2Layout::classify(children) != Some(BlobV2Layout::Descriptor)
+        || values.data_type() != field.data_type()
+        || field
+            .metadata()
+            .get("lance-encoding:blob")
+            .map(String::as_str)
+            != Some("true")
+        || row >= values.len()
+    {
+        return Err(invalid(
+            "Column is not an exact tagged physical Blob v2 descriptor",
+        ));
+    }
+    let kinds = column::<UInt8Array>(values, 0)?;
+    if values.is_null(row) || kinds.is_null(row) {
+        return Ok(None);
+    }
+    let positions = column::<UInt64Array>(values, 1)?;
+    let sizes = column::<UInt64Array>(values, 2)?;
+    let ids = column::<UInt32Array>(values, 3)?;
+    let uris = column::<StringArray>(values, 4)?;
+    if positions.is_null(row) || sizes.is_null(row) || ids.is_null(row) || uris.is_null(row) {
+        return Err(invalid("Non-null Blob descriptor is incomplete"));
+    }
+    let kind = BlobKind::try_from(kinds.value(row))?;
+    let position = positions.value(row);
+    let size = sizes.value(row);
+    let id = ids.value(row);
+    let uri = uris.value(row);
+    let range = checked_range(position, size)?;
+    let descriptor = match kind {
+        BlobKind::Inline if id == 0 && uri.is_empty() => Descriptor::Inline(range),
+        BlobKind::Packed if id != 0 && uri.is_empty() => Descriptor::Packed { blob_id: id, range },
+        BlobKind::Dedicated if id != 0 && position == 0 && uri.is_empty() => {
+            Descriptor::Dedicated { blob_id: id, size }
+        }
+        BlobKind::External if !uri.is_empty() => Descriptor::External {
+            base_id: id,
+            uri: uri.to_owned(),
+            position,
+            size,
+        },
+        BlobKind::Managed | BlobKind::ManagedWithBase => {
+            if kind == BlobKind::Managed && id != 0 {
+                return Err(invalid(
+                    "Implicit Managed Blob cannot select an explicit base",
+                ));
+            }
+            let relative = validate_managed_reference(uri, position, size)?;
+            Descriptor::Managed {
+                explicit_base: (kind == BlobKind::ManagedWithBase).then_some(id),
+                relative,
+                range,
+            }
+        }
+        _ => {
+            return Err(invalid(
+                "Blob descriptor contains inconsistent storage-kind fields",
+            ))
+        }
+    };
+    Ok(Some(descriptor))
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DataFileLocation {
+    pub(crate) base: Option<u32>,
+    pub(crate) path: Path,
+    pub(crate) physical_rows: u64,
+}
+
+/// Positive receipt inventory for the scope, supplied by the caller. An
+/// unknown reference is not an object and must not be looked up by listing.
+/// This proof has no producer or mutable catalog/retention operations.
+pub(crate) struct SnapshotInventory {
+    pub(crate) snapshot: String,
+    pub(crate) files: HashMap<(u32, u32), DataFileLocation>,
+    pub(crate) objects: AcceptedObjects,
+}
+
+pub(crate) struct ResolvedBlob {
+    pub(crate) object: ExactObject,
+    pub(crate) range: Range<u64>,
+}
+
+impl ResolvedBlob {
+    pub(crate) async fn stream(
+        &self,
+        chunk_size: usize,
+    ) -> Result<BoxStream<'static, object_store::Result<Bytes>>> {
+        Ok(self
+            .object
+            .stream_range(self.range.clone(), chunk_size)
+            .await?)
+    }
+}
+
+impl SnapshotInventory {
+    pub(crate) fn resolve(
+        &self,
+        row: &SnapshotRow,
+        field_id: u32,
+        descriptor: &Descriptor,
+    ) -> Result<ResolvedBlob> {
+        let file = self
+            .files
+            .get(&(row.address().fragment_id(), field_id))
+            .ok_or_else(|| invalid("No accepted data file for physical Blob row and field"))?;
+        resolve_from_file(&self.objects, &self.snapshot, row, file, descriptor)
+    }
+}
+
+/// The exact file must be selected by the manifest field-ID mapping before
+/// this call. One path for Blob descriptor resolution, independent of the
+/// caller's indexing or scan shape.
+pub(crate) fn resolve_from_file(
+    objects: &AcceptedObjects,
+    snapshot: &str,
+    row: &SnapshotRow,
+    file: &DataFileLocation,
+    descriptor: &Descriptor,
+) -> Result<ResolvedBlob> {
+    if !row.belongs_to(objects)
+        || row.snapshot() != snapshot
+        || row.address().fragment_id() == RowAddress::TOMBSTONE_FRAG
+        || u64::from(row.address().row_offset()) >= file.physical_rows
+    {
+        return Err(invalid(
+            "Physical Blob row differs from accepted snapshot or physical bounds",
+        ));
+    }
+    if !file.path.prefix_matches(objects.root(file.base)?) {
+        return Err(invalid(
+            "Accepted data file lies outside its authorized base",
+        ));
+    }
+    let (base, path, range, must_be_full_object) = match descriptor {
+        Descriptor::Inline(range) => (file.base, file.path.clone(), range.clone(), false),
+        Descriptor::Packed { blob_id, range } => {
+            let path = sidecar(file, *blob_id)?;
+            (file.base, path, range.clone(), false)
+        }
+        Descriptor::Dedicated { blob_id, size } => {
+            let path = sidecar(file, *blob_id)?;
+            (file.base, path, 0..*size, true)
+        }
+        Descriptor::Managed {
+            explicit_base,
+            relative,
+            range,
+        } => {
+            // Explicit Some(0) is different from implicit None. An implicit
+            // base is the actual data file's base, not the logical row ID.
+            let base = explicit_base.or(file.base);
+            let root = objects.root(base)?;
+            let path = Path::from_iter(root.parts().chain(relative.parts()));
+            (base, path, range.clone(), false)
+        }
+        Descriptor::External { .. } => {
+            return Err(invalid(
+                "External Blob requires separate exact external read authority",
+            ));
+        }
+    };
+    let object = objects.require(base, &path)?;
+    if range.start > range.end
+        || range.end > object.size()
+        || (must_be_full_object && (range.start != 0 || range.end != object.size()))
+    {
+        return Err(invalid(
+            "Blob range exceeds the accepted physical object or dedicated size",
+        ));
+    }
+    Ok(ResolvedBlob {
+        object: object.clone(),
+        range,
+    })
+}
+
+fn sidecar(file: &DataFileLocation, blob_id: u32) -> Result<Path> {
+    let file_name = file
+        .path
+        .filename()
+        .and_then(|name| name.strip_suffix(".lance"))
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| invalid("Accepted Blob data file has no exact Lance file key"))?;
+    let parent = file
+        .path
+        .parent()
+        .ok_or_else(|| invalid("Accepted data file has no parent"))?;
+    // Follow the official SDK sidecar naming function, not a second
+    // provider/business-layer path implementation.
+    Ok(blob_path(&parent, file_name, blob_id))
+}
+
+#[cfg(all(test, feature = "physical-fixtures"))]
+mod fixtures;

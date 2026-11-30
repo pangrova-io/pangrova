@@ -10,6 +10,7 @@ import ssl
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
+from threading import Lock
 from time import monotonic, sleep
 from uuid import uuid4
 from urllib.parse import quote, urlencode
@@ -170,6 +171,7 @@ class Client:
                 self._defaults[key] = value
         self._branch_routes: dict[str, str | None] = {}
         self._streams: set[FlightBatchStream] = set()
+        self._stream_lock = Lock()
         self._closed = False
 
     def __enter__(self) -> Client:
@@ -180,15 +182,25 @@ class Client:
         _close_preserving(self.close, exc)
 
     def _require_open(self) -> None:
-        if self._closed:
-            raise PangrovaError("Client is closed")
+        with self._stream_lock:
+            if self._closed:
+                raise PangrovaError("Client is closed")
+
+    def _forget_stream(self, stream: FlightBatchStream) -> None:
+        with self._stream_lock:
+            self._streams.discard(stream)
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
+        # Closing the owner and adopting a successfully opened stream are
+        # mutually exclusive. Never hold the registry lock during native
+        # cancellation or a network operation.
+        with self._stream_lock:
+            if self._closed:
+                return
+            self._closed = True
+            active_streams = tuple(self._streams)
         failures = []
-        for stream in tuple(self._streams):
+        for stream in active_streams:
             try:
                 stream.close()
             except Exception as exc:
@@ -333,10 +345,19 @@ class Client:
         stream = FlightBatchStream(endpoint, timeout=self.query_timeout if timeout is None else _positive(timeout, "timeout"),
             allow_insecure=self._allow_insecure, root_certificates=self._flight_ca,
             certificate_chain=self._flight_certificate, private_key=self._flight_key,
-            on_close=self._streams.discard, max_message_bytes=self._max_flight_message_bytes,
+            on_close=self._forget_stream, max_message_bytes=self._max_flight_message_bytes,
             max_batch_bytes=self._max_batch_bytes, max_batch_rows=self._max_batch_rows)
-        self._streams.add(stream)
-        return stream
+        # PyArrow DoGet eagerly reads the schema before returning a reader.
+        # The opening thread owns its native client until that bounded call
+        # returns. A concurrent close must not destroy that native transport
+        # in flight, or allow a late reader to escape the closed owner.
+        with self._stream_lock:
+            if not self._closed:
+                self._streams.add(stream)
+                return stream
+        failure = PangrovaError("Client closed while opening Flight result")
+        _close_preserving(stream.close, failure)
+        raise failure
 
     def _metadata_rows(self, sql: str) -> list[dict]:
         # Native SQL SHOW/DESCRIBE returns the connector metadata under the
@@ -595,11 +616,18 @@ class Query:
         return status
 
     def wait(self, target: str = "TERMINAL", *, timeout: float | None = None) -> QueryStatus:
+        """Wait for a milestone, or observe one bounded NEXT_VERSION window.
+
+        With no previous live status, NEXT_VERSION establishes the version
+        baseline. Otherwise it may return the same snapshot when the server's
+        observation window expires. Compare versions; terminal does not mean
+        physically drained.
+        """
         deadline = monotonic() + (self._client.query_timeout if timeout is None else _positive(timeout, "timeout"))
         return self._wait_deadline(target, deadline)
 
     def _wait_deadline(self, target: str, deadline: float) -> QueryStatus:
-        if target not in {"RESULT_OR_TERMINAL", "TERMINAL", "DRAINED"}:
+        if target not in {"NEXT_VERSION", "RESULT_OR_TERMINAL", "TERMINAL", "DRAINED"}:
             raise ValueError("Unknown query wait target")
         recovering = False
         while True:
@@ -607,8 +635,13 @@ class Query:
             if remaining <= 0:
                 raise TimeoutError(f"Query {self.query_id} status deadline exceeded")
             try:
-                status = self.recover(timeout=remaining) if recovering else self._read_status(target,
-                    min(5000, max(0, int(min(remaining, self._client.timeout) * 500))), remaining)
+                # Match the server and shared Java client: establish a baseline
+                # immediately, then suspend on that version for at most 5s.
+                # Keep half the HTTP/overall budget for transport overhead.
+                wait_ms = (0 if target == "NEXT_VERSION" and self._version is None
+                           else min(5000, max(0, int(min(remaining, self._client.timeout) * 500))))
+                status = (self.recover(timeout=remaining) if recovering
+                          else self._read_status(target, wait_ms, remaining))
             except RequestError as exc:
                 if not recovering and exc.code == "QUERY_OWNER_UNAVAILABLE" and self._owner is not None and self._owner.route_ticket:
                     recovering = True
@@ -620,6 +653,10 @@ class Query:
                 raise
             if monotonic() >= deadline:
                 raise TimeoutError(f"Query {self.query_id} status deadline exceeded")
+            if target == "NEXT_VERSION":
+                # The owner returns its current snapshot even when its bounded
+                # observation timed out. Do not spin or fabricate new versions.
+                return status
             if target == "DRAINED":
                 if status.drained:
                     if not status.terminal:

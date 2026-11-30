@@ -12,21 +12,9 @@
 #include <utility>
 
 #include "engine/resource/TaskObjectReadBudget.h"
+#include "engine/resource/ScopedObjectVersionReader.h"
 
 namespace pangrova::resource {
-
-enum class RangeStatus {
-  OK,
-  INVALID_RANGE,
-  BUSY,
-  BUDGET_EXHAUSTED,
-  REVOKED,
-  DEADLINE,
-  SIGNING,
-  AUTHORIZATION,
-  RESPONSE,
-  TRANSPORT
-};
 
 // One immutable credential generation and bounded transport grant; no work queue.
 // BUSY propagates to the task scheduler. Every admitted range charges the same

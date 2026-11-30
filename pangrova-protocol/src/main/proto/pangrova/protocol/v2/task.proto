@@ -45,6 +45,10 @@ message DataSplit {
   // sent by the Coordinator and are resolved by the receiving Worker.
   CatalogExecutionBinding catalog = 11;
   FileSplitDetail file_detail = 12;
+  // An independently retained, exact provider version of a whole ordinary data object.
+  // Preparation may carry this receipt; task admission must reject it until a
+  // version-aware Native reader is actually qualified. Never infer it from latest HEAD.
+  ExactObjectRevisionRef exact_source_revision = 13;
 }
 
 message SecurityContext {

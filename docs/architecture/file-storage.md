@@ -28,7 +28,7 @@ confined to Native provider adapters.
 | `pangrova-filesystem-api` | Blob/object transfer, locations, multipart receipts, presigned URLs and immutable storage profiles | Common/JDK only; no SPI, persistence, runtime or cloud SDK |
 | `pangrova-filesystem-local` | Confined LOCAL transfer, byte-derived receipts, durable multipart state and mutation locks | Filesystem API/Common only |
 | `pangrova-filesystem-s3` | S3 transfer, publication, cancellation, owned clients and presigners | Filesystem API/Common plus S3 SDK |
-| `pangrova-filesystem-oss` | OSS governed FILE publication | Filesystem API/Common plus OSS SDK; object transfer/COPY remains pending |
+| `pangrova-filesystem-oss` | OSS governed FILE publication and isolated versioned object-transfer SPI | Filesystem API/Common plus OSS SDK; Native and cloud end-to-end qualification remains pending |
 | `pangrova-file` | Namespace definitions, grants, authorization, URL issuance, directory refresh and Worker HTTP client | Compiles against Filesystem and Security contracts. Jackson handles the signed descriptor in the implementation; the File API can be loaded on its own contract classpath. |
 | `pangrova-persistence-file-api` | File space/profile revision, directory attempts and COPY claim/admission ports | Control-plane contracts; no JDBC, backend SDK or Worker dependency |
 | `pangrova-persistence-file-postgresql` | File PostgreSQL implementations | Implements File persistence contracts; Security authority gates are supplied by `pangrova-persistence-security-postgresql`; initialization remains in `pangrova-schema-migrations` |
@@ -125,6 +125,45 @@ that supplies the other provider, while Coordinator and integration tests retain
 the production assembly and HTTP/SQL paths. Filesystem API tests load every API class using only its own output and Common.
 SPI and Persistence API have separate exhaustive contract-classpath tests; no provider
 URLs are filtered out of a larger runtime classpath.
+
+## Reservation-addressed immutable object writes
+
+A versioned object PUT is not a compare-and-set. The shared filesystem
+`putReservedRevision` SPI requires an independently durable, never-reused physical
+key and a consumed single-submit permit before dispatch. Its receipt identifies
+only the version acknowledged by that PUT. Uncertain outcomes remain held for
+reconciliation; neither latest HEAD nor matching content authorizes resubmission
+or reclaim of an unacknowledged version.
+
+The OSS implementation sends the declared borrowed byte window once through the
+bounded, non-replayable filesystem stream. It accepts only the documented
+PutObject success status and an unambiguous immutable version and encryption
+acknowledgement. When a specific KMS key is required, its proof comes from a HEAD
+of the authored version, never the current key. A short source cannot produce a
+receipt. This transfer contract keeps SDK mark/reset behavior from retaining the
+entire source on the heap. The pinned SDK/TLS test exercises 96 MiB using a 64 MiB
+JVM heap and a streaming sink, but does not qualify actual cloud throughput.
+
+OSS
+[PutObject](https://www.alibabacloud.com/help/en/oss/developer-reference/putobject)
+and
+[CompleteMultipartUpload](https://www.alibabacloud.com/help/en/oss/developer-reference/completemultipartupload)
+ignore the overwrite-forbid condition when bucket versioning is enabled or
+suspended. Therefore S3 conditional-create semantics must not be mapped to an OSS
+versioned bucket. Native's existing content-addressed staging paths can be reused
+by another attempt and do not establish a durable single-submit permit. The Native
+OSS write route remains disabled.
+
+Large multipart publication must additionally retain the original upload ID and
+the ordered part receipts (length, expected digest and provider ETag), fence
+completion to one durable permit, and retain only its original immutable version
+acknowledgement. UploadPart can replace an earlier part with the same number; an
+ETag is not a SHA-256 proof of those bytes. Completion can proceed after a client
+disconnect and the completed upload ID then ceases to exist. Neither latest HEAD,
+a missing upload ID, a retry of completion, nor abort of an unknown result proves
+the original outcome. Recovery must retain unresolved ownership until the exact
+generation and accepted lifecycle are proved. The generic multipart transfer SPI
+does not by itself supply this durable Native publication authority.
 
 ## Stage import retention foundation
 

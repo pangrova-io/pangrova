@@ -126,7 +126,7 @@ class ArtifactBuildOperator final : public facebook::velox::exec::Operator {
  private:
   void openExportWriter();
   bool orderedCohort() const;
-  bool exportCancelled() const;
+  bool taskStopped() const;
   void appendVectors(const facebook::velox::RowVectorPtr& input);
   void buildAndPublish();
   void mergeBm25Statistics();

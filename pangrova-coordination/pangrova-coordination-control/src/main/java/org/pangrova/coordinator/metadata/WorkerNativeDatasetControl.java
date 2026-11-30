@@ -6,6 +6,8 @@ import org.pangrova.connector.api.enums.NativeWritePreparationOutcome;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 
 import org.pangrova.protocol.checksum.ProtocolChecksums;
+import org.pangrova.protocol.source.SourceWinnerChecksums;
+import org.pangrova.protocol.source.SourceCleanupCodec;
 
 import org.pangrova.coordinator.exception.NativeDatasetControlRpcException;
 import org.pangrova.coordinator.exception.NativeDatasetWorkerUnavailableException;
@@ -41,6 +43,8 @@ import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
 import org.pangrova.connector.api.metadata.NativeWritePreparation;
 import org.pangrova.connector.api.metadata.PreparedSourcePublication;
 import org.pangrova.connector.api.metadata.SourceObjectPage;
+import org.pangrova.connector.api.metadata.SourceCleanupBatch;
+import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
@@ -55,9 +59,13 @@ import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
+import java.util.function.BiConsumer;
+import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -77,18 +85,81 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         }
     }
 
+    /**
+     * Borrow only the publication operations used by this RPC control. The
+     * operation references dispatch to the original live catalog authority;
+     * there is no copied, cached or independently mutable catalog state.
+     */
+    static final class SourcePublicationOperations {
+        private final Function<SourcePublicationReservation, Optional<SourceCleanupBatch>> cleanupReservation;
+        private final BiConsumer<SourcePublicationReservation, SourceCleanupBatch> cleanupCompletion;
+        private final PreparationIssuer preparationIssuer;
+        private final PreparationAcknowledger preparationAcknowledger;
+        private final ObjectRegistrar objectRegistrar;
+
+        SourcePublicationOperations(ManagedSourceCatalog authority) {
+            Objects.requireNonNull(authority);
+            cleanupReservation = authority::reserveCleanup;
+            cleanupCompletion = authority::completeCleanup;
+            preparationIssuer = authority::issuePreparation;
+            preparationAcknowledger = authority::acknowledgePreparation;
+            objectRegistrar = authority::registerObjects;
+        }
+
+        Optional<SourceCleanupBatch> reserveCleanup(SourcePublicationReservation reservation) {
+            return cleanupReservation.apply(reservation);
+        }
+
+        void completeCleanup(SourcePublicationReservation reservation, SourceCleanupBatch batch) {
+            cleanupCompletion.accept(reservation, batch);
+        }
+
+        SourcePrepareInvocation issuePreparation(SourcePublicationReservation reservation, int pageIndex,
+                String afterPath, String workerEndpoint, byte[] requestSha256) {
+            return preparationIssuer.issue(reservation, pageIndex, afterPath, workerEndpoint, requestSha256);
+        }
+
+        void acknowledgePreparation(SourcePublicationReservation reservation, SourcePrepareInvocation invocation,
+                byte[] responseSha256) {
+            preparationAcknowledger.acknowledge(reservation, invocation, responseSha256);
+        }
+
+        void registerObjects(SourcePublicationReservation reservation, PreparedSourcePublication publication,
+                SourceObjectPage page) {
+            objectRegistrar.register(reservation, publication, page);
+        }
+    }
+
+    @FunctionalInterface
+    private interface PreparationIssuer {
+        SourcePrepareInvocation issue(SourcePublicationReservation reservation, int pageIndex, String afterPath,
+                String workerEndpoint, byte[] requestSha256);
+    }
+
+    @FunctionalInterface
+    private interface PreparationAcknowledger {
+        void acknowledge(SourcePublicationReservation reservation, SourcePrepareInvocation invocation,
+                byte[] responseSha256);
+    }
+
+    @FunctionalInterface
+    private interface ObjectRegistrar {
+        void register(SourcePublicationReservation reservation, PreparedSourcePublication publication,
+                SourceObjectPage page);
+    }
+
     private static final long REQUEST_TIMEOUT_MS = 60_000;
     private final CatalogDescriptor catalog;
     private final Dependencies dependencies;
     private final NativeDatasetControlClient client;
-    private final ManagedSourceCatalog sourceCatalog;
+    private final SourcePublicationOperations sourceOperations;
 
     /** Pins the unresolved catalog deployment; the Worker resolves credentials locally. */
     public WorkerNativeDatasetControl(CatalogDescriptor catalog, Dependencies dependencies,
                                      NativeDatasetControlClient client, ManagedSourceCatalog sourceCatalog) {
         this.catalog = Objects.requireNonNull(catalog);
         this.dependencies = Objects.requireNonNull(dependencies);
-        this.sourceCatalog = Objects.requireNonNull(sourceCatalog);
+        this.sourceOperations = new SourcePublicationOperations(sourceCatalog);
         this.client = Objects.requireNonNull(client);
     }
 
@@ -142,7 +213,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             throw new SecurityException("Source cleanup tenant differs from its authority");
         }
         for (int page = 0; page < SourceObjectPage.MAX_PAGES; page++) {
-            var selected = sourceCatalog.reserveCleanup(reservation);
+            var selected = sourceOperations.reserveCleanup(reservation);
             if (selected.isEmpty()) return;
             var batch = selected.orElseThrow();
             var anchor = dependencies.fencer().get().currentAnchor(reservation.executionId());
@@ -165,6 +236,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                                 ? org.pangrova.protocol.v2.SourceObjectPurpose.SOURCE_OBJECT_PURPOSE_SOURCE
                                 : org.pangrova.protocol.v2.SourceObjectPurpose.SOURCE_OBJECT_PURPOSE_WINNER_SIDECAR));
             }
+            SourceCleanupCodec.attachExact(batch, request);
             try {
                 var response = client.call(endpoint(),
                         command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_CLEANUP_SOURCE_OBJECTS, request.build()),
@@ -172,11 +244,13 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 var result = response.getPayload().unpack(org.pangrova.protocol.v2.CleanupSourceObjectsResult.class);
                 if (!result.getCleanupId().equals(batch.cleanupId()) || !result.getSdkJoined()
                         || result.getDeletedCount() != batch.objects().size()
-                        || !result.getObjectsSha256().equals(request.getObjectsSha256())) {
+                        || !result.getObjectsSha256().equals(request.getObjectsSha256())
+                        || result.hasExactReceiptSha256() != request.hasExactReceiptSha256()
+                        || !result.getExactReceiptSha256().equals(request.getExactReceiptSha256())) {
                     throw new IllegalArgumentException(
                             "Source cleanup response differs from its authoritative deletion set");
                 }
-                sourceCatalog.completeCleanup(reservation, batch);
+                sourceOperations.completeCleanup(reservation, batch);
             } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
                 throw new IllegalArgumentException("Source cleanup response is malformed", malformed);
             }
@@ -203,6 +277,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 || !catalogBinding().equals(request.getOutputBinding().getLance().getCatalog())) {
             throw new SecurityException("Preparation deployment or tenant differs from durable intent");
         }
+        var receiptAdmission = sourceReceiptAdmission(reservation, request);
         Set<WorkerExecutionIdentity> stagedBy = request.getFragmentsList().stream()
                 .map(DistributedWriteFragment::getTaskAttempt)
                 .filter(org.pangrova.protocol.v2.TaskAttemptId::hasWorkerExecutionIdentity)
@@ -214,7 +289,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             var pageRequest = request.toBuilder().setObjectPageIndex(pageIndex).setAfterObjectPath(after)
                     .setObjectPageSize(SourceObjectPage.MAX_PAGE_OBJECTS).build();
             URI worker = endpoint(stagedBy);
-            var invocation = sourceCatalog.issuePreparation(reservation, pageIndex, after, worker.toString(),
+            var invocation = sourceOperations.issuePreparation(reservation, pageIndex, after, worker.toString(),
                     ProtocolChecksums.sha256(pageRequest.toByteArray()).getDigest().toByteArray());
             pageRequest = pageRequest.toBuilder().setInvocationId(invocation.invocationId()).build();
             PreparationPage page;
@@ -237,7 +312,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 if (page != null) {
                     requireIssuedPage(page.objects(), pageIndex, after);
                 }
-                sourceCatalog.acknowledgePreparation(reservation, invocation,
+                sourceOperations.acknowledgePreparation(reservation, invocation,
                         ProtocolChecksums.sha256(evidence.toByteArray()).getDigest().toByteArray());
             } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
                 throw new IllegalArgumentException("Preparation join response is malformed", malformed);
@@ -256,7 +331,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             } else {
                 requireSamePreparation(first, page.publication());
             }
-            sourceCatalog.registerObjects(reservation, page.publication(), page.objects());
+            var objects = receiptAdmission.apply(page.objects());
+            sourceOperations.registerObjects(reservation, page.publication(), objects);
             if (page.objects().last()) {
                 return new NativeWritePreparation(NativeWritePreparationOutcome.PREPARED,
                         java.util.Optional.of(page.publication()));
@@ -264,6 +340,14 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             after = page.objects().lastPath();
         }
         throw new IllegalStateException("SDK object registration exceeds its admitted page bound");
+    }
+
+    private static UnaryOperator<SourceObjectPage> sourceReceiptAdmission(SourcePublicationReservation reservation,
+            PrepareDistributedWriteRequest request) {
+        if (reservation.receiptProtocol() != SourcePublicationReservation.WINNER_CHECKSUM_V3) {
+            return UnaryOperator.identity();
+        }
+        return SourceWinnerChecksums.from(request)::admit;
     }
 
     static void requireIssuedPage(SourceObjectPage page, int pageIndex, String after) {
@@ -286,7 +370,9 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             var allocation = org.pangrova.protocol.v2.SourcePublicationReservation.newBuilder()
                     .setTableId(reservation.base().tableId()).setTableGeneration(reservation.base().generation())
                     .setTenantId(reservation.base().key().tenant())
-                    .setManifestRelativePath(reservation.manifestRelativePath());
+                    .setManifestRelativePath(reservation.manifestRelativePath())
+                    .setExactRevisionScopeSha256(ByteString.copyFrom(
+                            java.util.HexFormat.of().parseHex(reservation.exactRevisionScopeSha256())));
             reservation.baseSnapshot().ifPresent(base -> allocation.setBaseSnapshot(
                     org.pangrova.protocol.source.SourceSnapshotCodec.encode(base, binding.getLance().getCatalog())));
             var request = PrepareDistributedWriteRequest.newBuilder().setSecurity(security).setOutputBinding(binding)
@@ -490,6 +576,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 && left.tableId().equals(right.tableId())
                 && left.generation() == right.generation()
                 && left.datasetUri().equals(right.datasetUri())
+                && left.exactRevisionScopeSha256().equals(right.exactRevisionScopeSha256())
                 && left.version() == right.version();
     }
 

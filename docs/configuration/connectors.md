@@ -138,6 +138,18 @@ retained. A compact receipt alone does not grant a new write or replay right.
 No public REST endpoint or filesystem-catalog takeover is enabled by this
 adapter; its PostgreSQL and loopback SDK tests do not attest remote objects.
 
+For plain append snapshots only, the private retained FileIO can instead read
+a frozen table-scoped map of previously attested versions. It never lists or
+writes objects and never selects a current version, including on a missing
+receipt. The decoder verifies the retained schema bytes against their SHA-256
+and the catalog schema fingerprint, streams both manifest lists and their
+manifest rows through Paimon 1.4.1, and checks the retained versions and
+declared sizes of data files and sidecars. It does not download data payloads
+to enumerate them. This bounded path rejects unqualified snapshots (including
+retired entries, index manifests, schema changes and external/blob layouts),
+rather than replacing them with a partial inventory. It is not an external
+object writer, a physical reclaim grant or a qualification of real S3/OSS.
+
 Do not enable Paimon object storage from SDK construction or a local wire test.
 Require the following complete chain on the same committed revision:
 

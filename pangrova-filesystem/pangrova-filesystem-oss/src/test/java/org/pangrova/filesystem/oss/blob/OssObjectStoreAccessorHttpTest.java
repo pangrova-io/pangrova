@@ -1,8 +1,11 @@
 package org.pangrova.filesystem.oss.blob;
 
+import java.io.BufferedInputStream;
 import java.io.ByteArrayInputStream;
+import java.io.InputStream;
 import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
@@ -37,6 +40,189 @@ class OssObjectStoreAccessorHttpTest {
         http.versionedMode = true;
         http.filePlaneMode = true;
         http.versioning = "Enabled";
+    }
+
+    @Test
+    void reservedPutRequiresItsOwnImmutableVersionAndNeverHeadsLatest() throws Exception {
+        var profile = profile("files");
+        var location = new ObjectLocation(profile, "files");
+        try (var provider = provider()) {
+            var accessor = provider.accessor(profile);
+            http.putVersion = "reserved-one";
+            var receipt = accessor.putReservedRevision(location, "op1", new ByteArrayInputStream(new byte[]{3}),
+                    1, null);
+            assertThat(receipt).isEqualTo(location.exactRevision("op1", "reserved-one", 1));
+            http.putVersion = null;
+            assertThatThrownBy(() -> accessor.putReservedRevision(location, "op2",
+                    new ByteArrayInputStream(new byte[]{4}), 1, null)).isInstanceOf(PangrovaException.class);
+            assertThat(http.puts).hasValue(2);
+            assertThat(http.heads).hasValue(0);
+        }
+    }
+
+    @Test
+    void reservedPutValidatesTargetBeforeAnyProviderCall() throws Exception {
+        var profile = profile("files");
+        var location = new ObjectLocation(profile, "files");
+        http.putVersion = "authored-version";
+        try (var provider = provider()) {
+            var accessor = provider.accessor(profile);
+            assertThatThrownBy(() -> accessor.putReservedRevision(location, "/legacy",
+                    new ByteArrayInputStream(new byte[]{1}), 1, null)).isInstanceOf(PangrovaException.class);
+            assertThat(http.versions).hasValue(0);
+            assertThat(http.puts).hasValue(0);
+            assertThatThrownBy(() -> accessor.putReservedRevision(location, "é".repeat(513),
+                    new ByteArrayInputStream(new byte[]{1}), 1, null)).isInstanceOf(PangrovaException.class);
+            // OSS has a stricter byte limit than the shared durable receipt format.
+            assertThatThrownBy(() -> accessor.putReservedRevision(location, "a".repeat(1018),
+                    new ByteArrayInputStream(new byte[]{1}), 1, null)).isInstanceOf(PangrovaException.class);
+            assertThatThrownBy(() -> accessor.putReservedRevision(location, "negative",
+                    new ByteArrayInputStream(new byte[]{1}), -1, null)).isInstanceOf(PangrovaException.class);
+            assertThatThrownBy(() -> accessor.putReservedRevision(location, "missing-input", null, 1, null))
+                    .isInstanceOf(NullPointerException.class);
+            assertThat(http.versions).hasValue(0);
+            assertThat(http.puts).hasValue(0);
+            assertThat(http.heads).hasValue(0);
+
+            var receipt = accessor.putReservedRevision(location, "nested/key name",
+                    new ByteArrayInputStream(new byte[]{1}), 1, null);
+            assertThat(receipt).isEqualTo(location.exactRevision("nested/key name", "authored-version", 1));
+            assertThat(http.versions).hasValue(1);
+            assertThat(http.puts).hasValue(1);
+            assertThat(http.heads).hasValue(0);
+        }
+    }
+
+    @Test
+    void reservedPutRejectsNonPutSuccessStatus() throws Exception {
+        http.putStatus = 201;
+        assertRejectedReservedPut();
+    }
+
+    @Test
+    void reservedPutRejectsDuplicateVersionAcknowledgement() throws Exception {
+        http.duplicatePutVersion = "ambiguous-version";
+        assertRejectedReservedPut();
+    }
+
+    @Test
+    void reservedPutRejectsMissingEncryptionAcknowledgement() throws Exception {
+        http.omitPutEncryption = true;
+        assertRejectedReservedPut();
+    }
+
+    @Test
+    void reservedPutDoesNotReplayAnUncertainSubmission() throws Exception {
+        http.errorStatus = 503;
+        http.errorCode = "ServiceUnavailable";
+        assertRejectedReservedPut();
+    }
+
+    private void assertRejectedReservedPut() throws Exception {
+        var profile = profile("files");
+        var location = new ObjectLocation(profile, "files");
+        http.putVersion = "authored-version";
+        try (var provider = provider()) {
+            assertThatThrownBy(() -> provider.accessor(profile).putReservedRevision(location, "reserved",
+                    new ByteArrayInputStream(new byte[]{1}), 1, null)).isInstanceOf(PangrovaException.class);
+            assertThat(http.puts).hasValue(1);
+            assertThat(http.heads).hasValue(0);
+        }
+    }
+
+    @Test
+    void kmsReservedPutVerifiesOnlyTheOriginalVersionWhenKeyIdIsNotInPutAck() throws Exception {
+        var profile = new StorageProfile("files", StorageType.OSS, "test-bucket", "files",
+                http.endpoint.toString(), "cn-hangzhou", Map.of(),
+                Map.of("path-style-access", "true", "sse-type", "KMS", "sse-kms-key-id", "exact-key"));
+        var location = new ObjectLocation(profile, "files");
+        try (var provider = provider()) {
+            var accessor = provider.accessor(profile);
+            http.putVersion = "kms-version";
+            assertThat(accessor.putReservedRevision(location, "encrypted",
+                    new ByteArrayInputStream(new byte[]{1}), 1, null))
+                    .isEqualTo(location.exactRevision("encrypted", "kms-version", 1));
+            assertThat(http.heads).hasValue(1);
+            assertThat(http.lastHeadVersion).isEqualTo("kms-version");
+            http.putVersion = "wrong-key-version";
+            http.wrongStoredKmsKey = true;
+            assertThatThrownBy(() -> accessor.putReservedRevision(location, "wrong-key",
+                    new ByteArrayInputStream(new byte[]{2}), 1, null)).isInstanceOf(PangrovaException.class);
+            assertThat(http.heads).hasValue(2);
+            assertThat(http.lastHeadVersion).isEqualTo("wrong-key-version");
+            assertThat(http.puts).hasValue(2);
+        }
+    }
+
+    @Test
+    void reservedPutStreamsLargeMarkableInputWithoutReplayOrOwningIt() throws Exception {
+        // This also runs independently under -Xmx64m; the transfer is larger than the entire heap.
+        long size = 96L * 1024 * 1024;
+        var profile = profile("files");
+        var location = new ObjectLocation(profile, "files");
+        http.putVersion = "large-version";
+        http.streamPut = true;
+        var source = new RepeatedInput(size + 1);
+        try (var provider = provider(); var input = new BufferedInputStream(source, 8192) {
+            @Override public synchronized void mark(int readLimit) {
+                throw new AssertionError("OSS SDK must not mark the caller's buffered stream");
+            }
+        }) {
+            var receipt = provider.accessor(profile).putReservedRevision(location, "large",
+                    input, size, null);
+            assertThat(receipt).isEqualTo(location.exactRevision("large", "large-version", size));
+            assertThat(http.streamedBytes).isEqualTo(size);
+            assertThat(http.lastPut.length()).isEqualTo(Long.toString(size));
+            assertThat(http.lastPut.authorization()).startsWith("OSS4-HMAC-SHA256");
+            var digest = MessageDigest.getInstance("SHA-256");
+            var chunk = new byte[64 * 1024];
+            Arrays.fill(chunk, (byte) 42);
+            for (long bytes = 0; bytes < size; bytes += chunk.length) digest.update(chunk);
+            assertThat(http.streamedSha256).isEqualTo(HexFormat.of().formatHex(digest.digest()));
+            assertThat(source.closed).isFalse();
+            assertThat(input.read()).isEqualTo(42);
+            assertThat(http.puts).hasValue(1);
+            assertThat(http.heads).hasValue(0);
+        }
+        assertThat(source.closed).isTrue();
+    }
+
+    @Test
+    void shortReservedPutCannotReturnAnExactReceipt() throws Exception {
+        var profile = profile("files");
+        var location = new ObjectLocation(profile, "files");
+        try (var provider = provider()) {
+            http.putVersion = "unproved";
+            var source = new RepeatedInput(1);
+            assertThatThrownBy(() -> provider.accessor(profile).putReservedRevision(location, "short",
+                    source, 2, null)).isInstanceOfAny(PangrovaException.class, java.io.IOException.class);
+            assertThat(http.heads).hasValue(0);
+            assertThat(source.closed).isFalse();
+        }
+    }
+
+    private static final class RepeatedInput extends InputStream {
+        private long remaining;
+        private boolean closed;
+
+        private RepeatedInput(long remaining) { this.remaining = remaining; }
+
+        @Override public int read() {
+            if (remaining == 0) return -1;
+            remaining--;
+            return 42;
+        }
+
+        @Override public int read(byte[] buffer, int offset, int length) {
+            if (length == 0) return 0;
+            if (remaining == 0) return -1;
+            int count = (int) Math.min(remaining, length);
+            Arrays.fill(buffer, offset, offset + count, (byte) 42);
+            remaining -= count;
+            return count;
+        }
+
+        @Override public void close() { closed = true; }
     }
 
     @Test
