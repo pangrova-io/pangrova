@@ -26,18 +26,19 @@ final class PaimonFilesEvidence extends OutputStream {
 
     static String identity(String uuid, String location, List<PaimonFilesTableHandle.Manifest> manifests,
             PinnedMetadataObject snapshot) {
-        var stream = new PaimonFilesEvidence();
-        stream.text("pangrova-paimon-files-v1");
-        stream.text(uuid);
-        stream.text(location);
-        stream.hexMessage(snapshot);
-        for (var source : manifests) {
-            stream.separator();
-            stream.text(source.uri());
-            stream.text(source.sha256());
-            stream.hexMessage(source.context());
+        try (var stream = new PaimonFilesEvidence()) {
+            stream.text("pangrova-paimon-files-v1");
+            stream.text(uuid);
+            stream.text(location);
+            stream.hexMessage(snapshot);
+            for (var source : manifests) {
+                stream.separator();
+                stream.text(source.uri());
+                stream.text(source.sha256());
+                stream.hexMessage(source.context());
+            }
+            return HexFormat.of().formatHex(stream.digest.digest());
         }
-        return HexFormat.of().formatHex(stream.digest.digest());
     }
 
     private void text(String text) {
@@ -57,6 +58,10 @@ final class PaimonFilesEvidence extends OutputStream {
         } catch (IOException failure) {
             throw new UncheckedIOException("Cannot hash Paimon file context", failure);
         }
+    }
+
+    @Override
+    public void close() {
     }
 
     @Override
