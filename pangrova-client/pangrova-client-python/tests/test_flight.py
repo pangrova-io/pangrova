@@ -149,3 +149,95 @@ class FlightTest(unittest.TestCase):
                 self.assertEqual(client.list_tables(("warehouse", "analytics")),
                                  [(("warehouse", "analytics"), "first"), (("warehouse", "analytics"), "second")])
         self.assertEqual(fixture.requests[0][3]["query"], 'SHOW TABLES IN "warehouse"."analytics"')
+
+
+class CloseFailure(RuntimeError):
+    pass
+
+
+class FailingClose:
+    """Fault injection after the real Flight connection has been released."""
+
+    def __init__(self, delegate):
+        self.delegate = delegate
+
+    def close(self):
+        self.delegate.close()
+        raise CloseFailure("injected close failure")
+
+
+class CleanupOwnershipTest(unittest.TestCase):
+    def test_transport_read_failure_outranks_close_failure(self):
+        with result_server() as server:
+            original = server.batches[0]
+
+            def failing_batches():
+                yield original
+                raise flight.FlightInternalError("server read failed")
+
+            server.batches = failing_batches()
+            endpoint = ResultEndpoint("127.0.0.1", server.port, "read-failure", "grpc")
+            with Client("http://127.0.0.1:1", allow_insecure=True) as client:
+                with client.open_result(endpoint) as stream:
+                    stream._client = FailingClose(stream._client)
+                    self.assertEqual(next(stream).num_rows, 2)
+                    with self.assertRaises(flight.FlightInternalError) as error:
+                        next(stream)
+                    self.assertIsInstance(error.exception.__cause__, CloseFailure)
+                    self.assertEqual(client._streams, set())
+
+    def test_flight_context_preserves_application_error(self):
+        with result_server() as server:
+            endpoint = ResultEndpoint("127.0.0.1", server.port, "context-failure", "grpc")
+            primary = ValueError("caller failed")
+            with Client("http://127.0.0.1:1", allow_insecure=True) as client:
+                with self.assertRaises(ValueError) as error:
+                    with client.open_result(endpoint) as stream:
+                        stream._client = FailingClose(stream._client)
+                        raise primary
+                self.assertIs(error.exception, primary)
+                self.assertIsInstance(primary.__cause__, CloseFailure)
+                self.assertEqual(client._streams, set())
+
+    def test_query_context_preserves_application_error(self):
+        fixture = CoordinatorFixture()
+        with result_server() as server:
+            fixture.override = lambda method, path, body: (
+                (200, fixture.receipt(body)) if path == "/v1/query/submit"
+                else (200, streaming_status(fixture, server)))
+            with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
+                primary = ValueError("caller failed")
+                with self.assertRaises(ValueError) as error:
+                    with client.submit("SELECT id FROM table").batches() as stream:
+                        stream._stream._client = FailingClose(stream._stream._client)
+                        raise primary
+                self.assertIs(error.exception, primary)
+                self.assertIsInstance(primary.__cause__, CloseFailure)
+                self.assertIsNone(stream.terminal_status)
+                self.assertEqual(client._streams, set())
+
+    def test_client_context_preserves_application_error_and_releases_all_streams(self):
+        with result_server() as server:
+            endpoint = ResultEndpoint("127.0.0.1", server.port, "client-failure", "grpc")
+            primary = ValueError("caller failed")
+            with self.assertRaises(ValueError) as error:
+                with Client("http://127.0.0.1:1", allow_insecure=True) as client:
+                    first = client.open_result(endpoint)
+                    second = client.open_result(endpoint)
+                    first._client = FailingClose(first._client)
+                    raise primary
+            self.assertIs(error.exception, primary)
+            self.assertIsInstance(primary.__cause__, PangrovaError)
+            self.assertIsInstance(primary.__cause__.__cause__, CloseFailure)
+            self.assertEqual(client._streams, set())
+            with self.assertRaises(PangrovaError):
+                next(second)
+
+    def test_no_primary_failure_cleanup_error_propagates(self):
+        with result_server() as server:
+            endpoint = ResultEndpoint("127.0.0.1", server.port, "close-failure", "grpc")
+            with Client("http://127.0.0.1:1", allow_insecure=True) as client:
+                with self.assertRaises(CloseFailure):
+                    with client.open_result(endpoint) as stream:
+                        stream._client = FailingClose(stream._client)
+                self.assertEqual(client._streams, set())

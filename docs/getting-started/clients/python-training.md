@@ -132,3 +132,5 @@ rank positions itself before treating the combined state as durable.
   spawned DataLoader processes. They do not establish distributed Pangrova
   acceptance, Native snapshot read correctness, external object storage
   qualification, or throughput under a representative training workload.
+
+For same-revision deployment qualification, see [Live Python SDK acceptance](python-acceptance.md).

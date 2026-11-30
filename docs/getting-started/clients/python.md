@@ -165,3 +165,5 @@ Coordinator contract fixture. They verify client behavior, not a live
 Pangrova Coordinator/Worker deployment. Distributed qualification requires an
 authenticated independent Coordinator and Worker using the same source
 candidate and the actual SQL entry points above.
+
+For same-revision deployment qualification, see [Live Python SDK acceptance](python-acceptance.md).

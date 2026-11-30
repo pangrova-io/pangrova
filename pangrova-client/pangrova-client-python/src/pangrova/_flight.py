@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 from collections.abc import Callable
 
-from .errors import PangrovaError
+from .errors import PangrovaError, _close_preserving
 from .models import ResultEndpoint
 
 if TYPE_CHECKING:
@@ -41,8 +41,8 @@ class FlightBatchStream:
             ticket = flight.Ticket(endpoint.ticket.encode("utf-8"))
             self._reader = self._client.do_get(ticket, flight.FlightCallOptions(timeout=timeout))
             self.schema: Schema = self._reader.schema
-        except BaseException:
-            self._client.close()
+        except BaseException as primary:
+            _close_preserving(self.close, primary)
             raise
 
     @property
@@ -55,7 +55,7 @@ class FlightBatchStream:
         return self
 
     def __exit__(self, exc_type, exc, traceback) -> None:
-        self.close()
+        _close_preserving(self.close, exc)
 
     def __iter__(self) -> FlightBatchStream:
         return self
@@ -74,19 +74,26 @@ class FlightBatchStream:
             self._eof = True
             self.close()
             raise
-        except BaseException:
-            self.close()
+        except BaseException as primary:
+            _close_preserving(self.close, primary)
             raise
 
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
+        # Complete every cleanup step even when cancellation or connection
+        # release itself fails; first failure remains the primary exception.
+        primary = None
         try:
             if self._reader is not None and not self._eof:
                 self._reader.cancel()
-        finally:
-            try:
-                self._client.close()
-            finally:
-                self._on_close(self)
+        except BaseException as exc:
+            primary = exc
+        try:
+            _close_preserving(self._client.close, primary)
+        except BaseException as exc:
+            primary = exc
+        _close_preserving(lambda: self._on_close(self), primary)
+        if primary is not None:
+            raise primary

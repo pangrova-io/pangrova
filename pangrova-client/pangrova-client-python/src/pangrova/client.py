@@ -14,7 +14,7 @@ from urllib.parse import quote, urlencode
 from ._flight import FlightBatchStream
 from ._http import RestTransport
 from ._sql import bind_parameters
-from .errors import PangrovaError, ProtocolError, RequestError, QueryError
+from .errors import PangrovaError, ProtocolError, RequestError, QueryError, _close_preserving
 from .models import QueryOwner, QueryStatus, ResultEndpoint, authority, integer, object_value, text
 
 if TYPE_CHECKING:
@@ -80,7 +80,7 @@ class Client:
         return self
 
     def __exit__(self, exc_type, exc, traceback) -> None:
-        self.close()
+        _close_preserving(self.close, exc)
 
     def _require_open(self) -> None:
         if self._closed:
@@ -379,7 +379,7 @@ class QueryBatchStream:
         return self
 
     def __exit__(self, exc_type, exc, traceback) -> None:
-        self.close()
+        _close_preserving(self.close, exc)
 
     def __iter__(self) -> QueryBatchStream:
         return self

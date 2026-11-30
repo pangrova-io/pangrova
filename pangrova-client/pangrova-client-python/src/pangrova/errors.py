@@ -32,3 +32,18 @@ class QueryError(PangrovaError):
         self.query_id = query_id
         self.state = state
         self.error = error
+
+
+def _close_preserving(close, primary: BaseException | None) -> None:
+    """Run cleanup without replacing an already active exception.
+
+    Python 3.10 has no BaseException.add_note. Preserve the original exception
+    identity/type and expose a failed cleanup via its explicit cause. When no
+    primary exception exists, propagate cleanup failure normally.
+    """
+    try:
+        close()
+    except BaseException as cleanup:
+        if primary is None or cleanup is primary:
+            raise
+        raise primary from cleanup
