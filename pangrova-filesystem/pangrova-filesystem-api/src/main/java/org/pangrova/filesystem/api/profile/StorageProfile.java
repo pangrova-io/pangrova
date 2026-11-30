@@ -52,7 +52,7 @@ public record StorageProfile(
         if (url == null || type == StorageType.LOCAL) return false;
         try {
             URI uri = new URI(url);
-            if (!schemeMatches(uri.getScheme()) || uri.isOpaque()
+            if (!matchesScheme(uri.getScheme()) || uri.isOpaque()
                     || uri.getRawUserInfo() != null || uri.getPort() != -1
                     || uri.getRawQuery() != null || uri.getRawFragment() != null
                     || !bucket.equals(uri.getRawAuthority())) {
@@ -81,7 +81,8 @@ public record StorageProfile(
                 || (!prefix.endsWith("/") && key.equals(root));
     }
 
-    private boolean schemeMatches(String scheme) {
+    /** URI provider identity only; never aliases one cloud backend to another. */
+    public boolean matchesScheme(String scheme) {
         if (scheme == null) return false;
         return switch (type) {
             case S3 -> "s3".equalsIgnoreCase(scheme);

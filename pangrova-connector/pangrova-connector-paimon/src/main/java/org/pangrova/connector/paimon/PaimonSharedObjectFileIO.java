@@ -10,6 +10,7 @@ import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.fs.TwoPhaseOutputStream;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.filesystem.api.object.FileStat;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
@@ -22,6 +23,7 @@ import java.io.InputStream;
 import java.io.NotSerializableException;
 import java.io.ObjectOutputStream;
 import java.io.OutputStream;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.Iterator;
@@ -61,11 +63,10 @@ final class PaimonSharedObjectFileIO implements FileIO {
             java.nio.file.Path stagingDirectory, long metadataLimit) {
         this.location = Objects.requireNonNull(location);
         this.owner = Objects.requireNonNull(owner);
-        this.scheme = switch (location.profile().type()) {
-            case S3 -> "s3";
-            case OSS -> "oss";
-            default -> throw new IllegalArgumentException("Paimon metadata candidate requires S3 or OSS");
-        };
+        this.scheme = URI.create(warehouse).getScheme();
+        if (!location.profile().matchesScheme(scheme)) {
+            throw new IllegalArgumentException("Paimon metadata warehouse differs from the shared storage provider");
+        }
         var root = CatalogObjectScope.canonical(scheme, warehouse);
         this.warehouse = root.toString().replaceAll("/+$", "");
         requireExactScope(root.getAuthority(), root.getPath().substring(1).replaceAll("/+$", ""));
@@ -112,7 +113,7 @@ final class PaimonSharedObjectFileIO implements FileIO {
         String relative = object(path);
         Lease lease = acquire();
         try {
-            return new VersionedInput(requireVersion(head(relative)), lease);
+            return new VersionedInput(headRevision(relative), lease);
         } catch (IOException | RuntimeException | Error failure) {
             lease.close();
             throw failure;
@@ -172,13 +173,29 @@ final class PaimonSharedObjectFileIO implements FileIO {
             }
             return stat;
         } catch (PangrovaException failure) {
-            if (failure.getErrorCode() == PangrovaErrorCode.FILE_OBJECT_NOT_FOUND) {
-                var missing = new FileNotFoundException(relative);
-                missing.initCause(failure);
-                throw missing;
-            }
-            throw new IOException("Paimon metadata HEAD failed", failure);
+            throw headFailure(relative, failure);
         }
+    }
+
+    private ExactObjectRevision headRevision(String relative) throws IOException {
+        try {
+            var receipt = accessor.headExactVersion(location, relative);
+            if (!relative.equals(location.requireRevisionPath(accessor.storageType(), receipt))) {
+                throw new IOException("Paimon metadata receipt escaped its requested object");
+            }
+            return receipt;
+        } catch (PangrovaException failure) {
+            throw headFailure(relative, failure);
+        }
+    }
+
+    private static IOException headFailure(String relative, PangrovaException failure) {
+        if (failure.getErrorCode() == PangrovaErrorCode.FILE_OBJECT_NOT_FOUND) {
+            var missing = new FileNotFoundException(relative);
+            missing.initCause(failure);
+            return missing;
+        }
+        return new IOException("Paimon metadata HEAD failed", failure);
     }
 
     private static FileStat requireVersion(FileStat stat) throws IOException {
@@ -350,7 +367,7 @@ final class PaimonSharedObjectFileIO implements FileIO {
     }
 
     private final class VersionedInput extends SeekableInputStream {
-        private final FileStat admitted;
+        private final ExactObjectRevision admitted;
         private final Lease lease;
         private InputStream window;
         private long position;
@@ -358,7 +375,7 @@ final class PaimonSharedObjectFileIO implements FileIO {
         private boolean streamClosed;
         private boolean released;
 
-        private VersionedInput(FileStat admitted, Lease lease) {
+        private VersionedInput(ExactObjectRevision admitted, Lease lease) {
             this.admitted = admitted;
             this.lease = lease;
         }
@@ -366,7 +383,9 @@ final class PaimonSharedObjectFileIO implements FileIO {
         @Override
         public void seek(long target) throws IOException {
             ensureOpen();
-            if (target < 0 || target > admitted.size()) throw new IOException("Paimon metadata seek outside object");
+            if (target < 0 || target > admitted.sizeBytes()) {
+                throw new IOException("Paimon metadata seek outside object");
+            }
             if (target != position) {
                 closeWindow();
                 position = target;
@@ -386,10 +405,10 @@ final class PaimonSharedObjectFileIO implements FileIO {
             ensureOpen();
             Objects.checkFromIndexSize(offset, length, buffer.length);
             if (length == 0) return 0;
-            if (position == admitted.size()) return -1;
+            if (position == admitted.sizeBytes()) return -1;
             if (window == null) {
-                remaining = Math.min(READ_WINDOW_BYTES, admitted.size() - position);
-                window = accessor.openExactVersionRange(location, admitted, position, remaining);
+                remaining = Math.min(READ_WINDOW_BYTES, admitted.sizeBytes() - position);
+                window = accessor.openRevisionRange(location, admitted, position, remaining);
             }
             int count = window.read(buffer, offset, (int) Math.min(length, remaining));
             if (count <= 0) throw new IOException("Paimon metadata immutable range ended prematurely");

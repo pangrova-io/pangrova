@@ -480,6 +480,11 @@
         </dependency>
         <dependency>
             <groupId>org.pangrova</groupId>
+            <artifactId>pangrova-security-codec</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.pangrova</groupId>
             <artifactId>pangrova-connector-paimon</artifactId>
             <type>test-jar</type>
             <version>${project.version}</version>

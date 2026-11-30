@@ -41,11 +41,13 @@ final class OssHttpFixture implements AutoCloseable {
     final AtomicInteger deletes = new AtomicInteger();
     volatile boolean versionedMode;
     volatile boolean filePlaneMode;
+    volatile boolean forgedRangeStatus;
     final Map<String, Map<Integer, byte[]>> multipart = new ConcurrentHashMap<>();
     final AtomicInteger abortedUploads = new AtomicInteger();
     volatile String deleteVersion;
     final AtomicInteger puts = new AtomicInteger();
     final AtomicInteger gets = new AtomicInteger();
+    final AtomicInteger heads = new AtomicInteger();
     final AtomicInteger versions = new AtomicInteger();
     final URI endpoint;
     volatile String versioning;
@@ -88,11 +90,13 @@ final class OssHttpFixture implements AutoCloseable {
         deletes.set(0);
         versionedMode = false;
         filePlaneMode = false;
+        forgedRangeStatus = false;
         multipart.clear();
         abortedUploads.set(0);
         deleteVersion = null;
         puts.set(0);
         gets.set(0);
+        heads.set(0);
         versions.set(0);
         versioning = null;
         errorStatus = 0;
@@ -163,11 +167,15 @@ final class OssHttpFixture implements AutoCloseable {
             }
             if (object.version() != null) exchange.getResponseHeaders().set("x-oss-version-id", object.version());
             if ("HEAD".equals(exchange.getRequestMethod())) {
+                heads.incrementAndGet();
                 exchange.sendResponseHeaders(200, -1);
             } else {
                 gets.incrementAndGet();
                 String range = exchange.getRequestHeaders().getFirst("Range");
                 if (filePlaneMode && range != null) {
+                    if (!"standard".equals(exchange.getRequestHeaders().getFirst("x-oss-range-behavior"))) {
+                        throw new IOException("OSS bounded range requires standard behavior");
+                    }
                     String[] bounds = range.substring("bytes=".length()).split("-");
                     int start = Integer.parseInt(bounds[0]);
                     int end = Integer.parseInt(bounds[1]);
@@ -175,7 +183,7 @@ final class OssHttpFixture implements AutoCloseable {
                     exchange.getResponseHeaders().set("Content-Length", Integer.toString(slice.length));
                     exchange.getResponseHeaders().set("Content-Range",
                             "bytes " + start + "-" + end + "/" + object.length());
-                    exchange.sendResponseHeaders(206, slice.length);
+                    exchange.sendResponseHeaders(forgedRangeStatus ? 200 : 206, slice.length);
                     exchange.getResponseBody().write(slice);
                     return;
                 }

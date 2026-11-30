@@ -27,7 +27,7 @@ core ownership, external integration seams and architecture admission criteria.
 | Connector access, table and file metadata, snapshot identity, ingestion and publication | Source-specific business workflows and application logic |
 | Governed Stage/Volume, `FILE`, format-owned Blob storage, retention, lineage and reclamation | Modality-specific annotation, transcoding, document understanding and media production pipelines |
 | SQL curation and immutable, reproducible Dataset versions with snapshot or explicit materialized reads | Dataset sampling policy, epochs, shuffle, rank/worker topology, training checkpoints and model lifecycle |
-| Scalar, full-text, vector and hybrid search bound to the selected table and index generations | Model training, deployment, inference serving, evaluation, RAG orchestration and online feature serving |
+| Scalar, full-text, vector and hybrid search bound to the selected table and index generations | Model training, deployment, inference serving, evaluation, application orchestration and online feature serving |
 | SQL, JDBC, REST, Arrow Flight and SDK interoperability | Distributed training, data-loader frameworks, GPU scheduling and experiment management |
 
 An existing bounded, authorized model invocation or generated-column path can

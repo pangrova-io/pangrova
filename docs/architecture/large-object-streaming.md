@@ -63,6 +63,50 @@ Downloading to disk is not proof that a complete object is in memory.
 Publish a local completed file only after exact receipt/checksum validation.
 Do not treat an ETag as SHA-256 or a transport byte count as model consumption.
 
+## Exact provider object revisions
+
+For remote S3 and native OSS byte access, the shared storage contract now
+has an explicit exact receipt: provider, non-secret scope SHA-256, full
+bucket-relative key, opaque immutable version ID, and total object size
+(including an explicit zero). A conditional ETag, an empty or null version,
+or a current-key alias cannot stand in for this receipt. S3 and OSS version
+namespaces are distinct even if the literal IDs happen to be equal.
+
+The storage scope digest is SHA-256 over UTF-8 fields prefixed by their
+unsigned four-byte big-endian byte lengths, in order:
+
+1. format discriminator pangrova-object-route-v1;
+2. profile name, provider enum name, bucket, literal profile prefix, endpoint,
+   and region;
+3. resolved space base key, effective path-style boolean as true/false,
+   configured SSE algorithm and KMS key ID (empty when unspecified).
+
+Credentials are excluded so rotation can retain exact object identity.
+Literal route changes require a newly authorized scope; the digest does not
+authorize the caller or prove that two endpoints serve the same namespace.
+
+The shared filesystem SPI advertises exact-read capability independently
+of conditional-create and GC capability. Only declared, qualified adapters
+obtain exact receipts from the actual immutable version returned by HEAD.
+Paimon metadata FileIO uses this SPI for both providers and retains one
+typed receipt across every seek and range window; it calls no provider SDK
+and does not choose an OSS or S3 implementation itself. Subsequent typed range reads check provider, scope,
+full key and requested length before I/O, then request the exact version
+directly without another latest HEAD or fallback. The same SPI can stat an
+admitted historical revision with a version-specific HEAD, including a
+zero-byte object and its actual ETag. Reconstructing a persisted identity
+does not prove existence. Exact range/stat operations use bounded single
+attempts, so the caller's accounting controls any retry. The canonical standalone
+protobuf receipt has strict presence and version validation. It does not
+yet change the published task, source membership, artifact or commit
+envelopes: those still require a coordinated schema/digest/persistence
+migration before using this receipt in a distributed plan. Historical
+S3-only version fields remain S3-only. Do not turn an ambiguous write into a
+successful versioned publication by capturing the current HEAD. Durable
+write-time acknowledgement, checksum, authorization and retention/GC
+proof are independent requirements. This does not activate Native OSS
+table execution, or equate versioned writes with atomic conditional create.
+
 ## Resource and ownership invariants
 
 - Bound concurrent streams and provider operations before acquiring remote

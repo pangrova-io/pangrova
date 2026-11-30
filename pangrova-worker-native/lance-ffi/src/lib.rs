@@ -33,6 +33,7 @@ use sha2::{Digest, Sha256};
 use tokio::runtime::Runtime;
 mod managed;
 mod control_metadata;
+mod blob_contract;
 mod preparation;
 mod cleanup;
 mod physical;
@@ -1230,6 +1231,10 @@ pub extern "C" fn lance_ffi_schema_fingerprint(
                 return -1;
             }
         };
+        if let Err(error) = blob_contract::require_managed_dataset_schema(&schema) {
+            set_last_error(&error);
+            return -1;
+        }
         let fingerprint = canonical_schema_fingerprint(&schema);
         unsafe {
             ptr::copy_nonoverlapping(fingerprint.as_ptr(), out_sha256, fingerprint.len());
@@ -1566,6 +1571,10 @@ pub extern "C" fn lance_ffi_writer_open(
                 return ptr::null_mut();
             }
         };
+        if let Err(error) = blob_contract::require_managed_dataset_schema(schema.as_ref()) {
+            set_last_error(&error);
+            return ptr::null_mut();
+        }
         let actual_schema_fence = canonical_schema_fingerprint(schema.as_ref());
         if actual_schema_fence != schema_fence_sha256 {
             set_last_error("output Arrow schema does not match schema_fence_sha256");

@@ -7,14 +7,9 @@ import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.io.OutputFile;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.protocol.catalog.CatalogObjectScope;
-import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
-import software.amazon.awssdk.auth.credentials.AwsSessionCredentials;
-import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
-import software.amazon.awssdk.regions.Region;
-import software.amazon.awssdk.services.s3.S3AsyncClient;
-import software.amazon.awssdk.services.s3.S3Client;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.filesystem.s3.object.S3SdkClients;
 
-import java.io.Serializable;
 import java.net.URI;
 import java.util.Map;
 import java.util.stream.StreamSupport;
@@ -27,10 +22,12 @@ final class IcebergS3Storage implements DelegateFileIO {
             "s3.crt.enabled", "false", "s3.analytics-accelerator.enabled", "false");
     private final String warehouse;
     private final S3FileIO delegate;
+    private final IcebergObjectListing listing;
 
-    private IcebergS3Storage(String warehouse, S3FileIO delegate) {
+    private IcebergS3Storage(String warehouse, S3FileIO delegate, IcebergObjectListing listing) {
         this.warehouse = warehouse;
         this.delegate = delegate;
+        this.listing = listing;
     }
 
     static boolean isS3(Map<String, String> properties) {
@@ -70,15 +67,12 @@ final class IcebergS3Storage implements DelegateFileIO {
     static IcebergS3Storage create(Map<String, String> properties) {
         validate(properties);
         String warehouse = canonical(required(properties, "warehouse")).toASCIIString().replaceAll("/+$", "");
-        var settings = new Settings(required(properties, PREFIX + "endpoint"),
-                required(properties, PREFIX + "region"),
-                Boolean.parseBoolean(required(properties, PREFIX + "path-style-access")),
-                required(properties, PREFIX + "access-key"), required(properties, PREFIX + "secret-key"),
-                properties.getOrDefault(PREFIX + "security-token", ""));
+        var profile = IcebergStorageProfile.from(warehouse, StorageType.S3, properties);
+        var settings = S3SdkClients.explicit(profile);
         var sdk = new S3FileIO(settings::sync, settings::async);
         try {
             sdk.initialize(FILE_IO_OPTIONS);
-            return new IcebergS3Storage(warehouse, sdk);
+            return new IcebergS3Storage(warehouse, sdk, new IcebergObjectListing(warehouse, profile));
         } catch (RuntimeException | Error failure) {
             org.pangrova.common.lifecycle.ResourceCloser.closeOnFailure(failure, sdk);
             throw failure;
@@ -96,14 +90,21 @@ final class IcebergS3Storage implements DelegateFileIO {
                 .map(this::object).iterator());
     }
     @Override public Iterable<FileInfo> listPrefix(String prefix) {
-        return delegate.listPrefix(directory(prefix));
+        return listing.list(directory(prefix));
     }
     @Override public void deletePrefix(String prefix) {
-        deleteFiles(() -> StreamSupport.stream(listPrefix(prefix).spliterator(), false)
+        String selected = directory(prefix);
+        if (selected.equals(directory(warehouse))) {
+            throw new IllegalArgumentException("Iceberg S3 cannot delete its entire catalog warehouse");
+        }
+        // Official FileIO logical deletion is not exact physical version reclamation.
+        deleteFiles(() -> StreamSupport.stream(listPrefix(selected).spliterator(), false)
                 .map(FileInfo::location).iterator());
     }
     @Override public Map<String, String> properties() { return FILE_IO_OPTIONS; }
-    @Override public void close() { delegate.close(); }
+    @Override public void close() {
+        org.pangrova.common.lifecycle.ResourceCloser.closeAll(null, listing::close, delegate::close);
+    }
 
     private String object(String path) {
         return requireObject(warehouse, path);
@@ -133,24 +134,4 @@ final class IcebergS3Storage implements DelegateFileIO {
         return value;
     }
 
-    private record Settings(String endpoint, String region, boolean pathStyle, String accessKey,
-                            String secretKey, String token) implements Serializable {
-        private static final long serialVersionUID = 1L;
-
-        StaticCredentialsProvider credentials() {
-            return StaticCredentialsProvider.create(token.isBlank() ? AwsBasicCredentials.create(accessKey, secretKey)
-                    : AwsSessionCredentials.create(accessKey, secretKey, token));
-        }
-
-        S3Client sync() {
-            return S3Client.builder().endpointOverride(URI.create(endpoint)).region(Region.of(region))
-                    .forcePathStyle(pathStyle).credentialsProvider(credentials()).build();
-        }
-
-        S3AsyncClient async() {
-            return S3AsyncClient.builder().endpointOverride(URI.create(endpoint)).region(Region.of(region))
-                    .forcePathStyle(pathStyle).credentialsProvider(credentials()).build();
-        }
-        @Override public String toString() { return "ScopedIcebergS3Settings"; }
-    }
 }

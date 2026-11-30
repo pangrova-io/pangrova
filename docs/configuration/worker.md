@@ -330,7 +330,13 @@ a refreshing official OSS `CredentialsProvider` directly to the provider.
 | `worker.ai.file.url.idle-eviction-ms` | long | `30000` | Idle time after which a pooled connection is evicted |
 
 Managed Stage imports do not invoke an inference provider. They pin each external
-S3 source version and stream through a private, fully granted local draft. For
+source version and stream to a private, grant-accounted local draft. The Worker
+selects its filesystem provider from the admitted storage profile. A sealed
+Stage entry is verified with a version-specific HEAD (including zero-byte
+objects and any recorded ETag); every subsequent range addresses that same
+version. A verified managed copy can be reused without reopening the external
+source. A provider without exact historical reads cannot stage a new object.
+This does not broaden the source schemes accepted by the coordinator. For
 files at least 8 MiB, the shared S3 backend uses separately admitted multipart
 parts with SHA-256, conditional completion, and exact durable incomplete-upload
 receipts. Both source reads and whole-object verification are bounded ranges;

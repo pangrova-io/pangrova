@@ -6,6 +6,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.exception.PangrovaException;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.filesystem.api.object.FileListing;
 import org.pangrova.filesystem.api.object.FileStat;
 import org.pangrova.filesystem.api.object.MultipartUpload;
@@ -221,9 +222,15 @@ class PaimonSharedObjectFileIOTest {
                 long length, String expectedVersion) {
             throw new AssertionError("Mutable range path must not be used");
         }
+        @Override public boolean supportsExactVersionReads() { return true; }
         @Override public InputStream openExactVersionRange(ObjectLocation location, FileStat admitted,
                 long offset, long length) {
-            String version = admitted.immutableVersionId();
+            throw new AssertionError("Untyped historical range must not be used");
+        }
+        @Override public InputStream openRevisionRange(ObjectLocation location, ExactObjectRevision admitted,
+                long offset, long length) {
+            location.requireRevisionPath(storageType(), admitted);
+            String version = admitted.versionId();
             ranges.add(version + ":" + offset + ":" + length);
             return new ByteArrayInputStream(versions.get(version), Math.toIntExact(offset), Math.toIntExact(length)) {
                 @Override public void close() throws IOException {

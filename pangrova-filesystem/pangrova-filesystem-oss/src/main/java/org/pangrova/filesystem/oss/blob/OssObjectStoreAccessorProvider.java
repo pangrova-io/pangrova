@@ -6,7 +6,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
@@ -25,7 +24,6 @@ import org.pangrova.filesystem.api.profile.StorageProfile;
 
 /** Owns versioned OSS file-plane clients keyed by complete immutable storage profiles. */
 public final class OssObjectStoreAccessorProvider implements ObjectStoreAccessorProvider {
-    private static final Set<String> CREDENTIAL_KEYS = Set.of("access-key-id", "secret-access-key", "session-token");
     private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(5);
     private static final Duration READ_TIMEOUT = Duration.ofSeconds(30);
     private final CredentialsProvider defaultCredentials;
@@ -82,15 +80,10 @@ public final class OssObjectStoreAccessorProvider implements ObjectStoreAccessor
 
     private CredentialsProvider credentials(StorageProfile profile) {
         if (profile.credentials().isEmpty()) return defaultCredentials::getCredentials;
-        if (!CREDENTIAL_KEYS.containsAll(profile.credentials().keySet())
-                || profile.accessKeyId() == null || profile.accessKeyId().isBlank()
-                || profile.secretAccessKey() == null || profile.secretAccessKey().isBlank()) {
-            throw new PangrovaException(PangrovaErrorCode.FILE_STORAGE_NOT_CONFIGURED, "Incomplete OSS credentials");
-        }
-        String token = profile.sessionToken();
-        return token == null || token.isBlank()
-                ? new StaticCredentialsProvider(profile.accessKeyId(), profile.secretAccessKey())
-                : new StaticCredentialsProvider(profile.accessKeyId(), profile.secretAccessKey(), token);
+        var explicit = OssExplicitCredentials.require(profile);
+        return explicit.session()
+                ? new StaticCredentialsProvider(explicit.accessKey(), explicit.secretKey(), explicit.token())
+                : new StaticCredentialsProvider(explicit.accessKey(), explicit.secretKey());
     }
 
     @Override

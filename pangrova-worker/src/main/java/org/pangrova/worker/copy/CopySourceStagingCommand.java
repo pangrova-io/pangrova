@@ -5,22 +5,19 @@ import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.file.api.copy.CopySourceEndpointPolicy;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.filesystem.api.blob.ManagedBlobStorage;
-import org.pangrova.filesystem.s3.blob.CopyS3ClientPolicy;
-import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
-import software.amazon.awssdk.regions.Region;
-import software.amazon.awssdk.services.s3.S3Client;
-import software.amazon.awssdk.services.s3.S3Configuration;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
+import org.pangrova.worker.file.ObjectStoreAccessorFactory;
 
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Optional;
+import java.util.function.Supplier;
 
-/** Worker-owned exact S3 read and managed staging for one admitted COPY attempt. */
+/** Worker-owned exact provider read and managed staging for one admitted COPY attempt. */
 public final class CopySourceStagingCommand {
     private final CopySourceReadClient admissions;
-    private final Optional<AwsCredentialsProvider> sourceCredentials;
+    private final Supplier<ObjectStoreAccessorFactory> sourceProviders;
     private final ManagedBlobStorage managedStorage;
     private final Path stagingRoot;
     private final long maxSourceBytes;
@@ -29,31 +26,31 @@ public final class CopySourceStagingCommand {
     /** Uses the Worker default credential chain and the admitted exact profile configuration. */
     public CopySourceStagingCommand(CopySourceReadClient admissions,
                                     ManagedBlobStorage managedStorage, Path stagingRoot, long maxSourceBytes) {
-        this(admissions, Optional.empty(), managedStorage,
+        this(admissions, ObjectStoreAccessorFactory::discover, managedStorage,
                 stagingRoot, maxSourceBytes, false);
     }
 
-    /** Uses an explicitly configured Worker-local credential provider. */
+    /** Uses a fresh Worker-local provider owner per cancellable transfer. */
     public CopySourceStagingCommand(CopySourceReadClient admissions,
-                                    AwsCredentialsProvider sourceCredentials,
+                                    Supplier<ObjectStoreAccessorFactory> sourceProviders,
                                     ManagedBlobStorage managedStorage, Path stagingRoot, long maxSourceBytes) {
-        this(admissions, Optional.of(sourceCredentials), managedStorage, stagingRoot, maxSourceBytes, false);
+        this(admissions, sourceProviders, managedStorage, stagingRoot, maxSourceBytes, false);
     }
 
     /** Explicit local MinIO integration transport; cannot accept a remote HTTP source. */
     public static CopySourceStagingCommand forLoopbackTest(
-            CopySourceReadClient admissions, AwsCredentialsProvider sourceCredentials,
+            CopySourceReadClient admissions, Supplier<ObjectStoreAccessorFactory> sourceProviders,
             ManagedBlobStorage managedStorage, Path stagingRoot, long maxSourceBytes) {
-        return new CopySourceStagingCommand(admissions, Optional.of(sourceCredentials),
+        return new CopySourceStagingCommand(admissions, sourceProviders,
                 managedStorage, stagingRoot, maxSourceBytes, true);
     }
 
     private CopySourceStagingCommand(CopySourceReadClient admissions,
-                                     Optional<AwsCredentialsProvider> sourceCredentials,
+                                     Supplier<ObjectStoreAccessorFactory> sourceProviders,
                                      ManagedBlobStorage managedStorage, Path stagingRoot,
                                      long maxSourceBytes, boolean allowLoopbackSourceTest) {
         this.admissions = Objects.requireNonNull(admissions, "admissions");
-        this.sourceCredentials = Objects.requireNonNull(sourceCredentials, "sourceCredentials");
+        this.sourceProviders = Objects.requireNonNull(sourceProviders, "sourceProviders");
         this.managedStorage = Objects.requireNonNull(managedStorage, "managedStorage");
         this.stagingRoot = Objects.requireNonNull(stagingRoot, "stagingRoot");
         if (maxSourceBytes <= 0) {
@@ -69,20 +66,14 @@ public final class CopySourceStagingCommand {
         Objects.requireNonNull(budget, "budget").checkpoint();
         requireManagedStorage(scope);
         var redeemed = admissions.redeem(nonce, scope);
-        StorageProfile sourceProfile = sourceProfile(redeemed.profile());
-        S3VersionedCopyStager.StagedSource staged;
-        S3Client source = sourceClient(sourceProfile);
+        StorageProfile sourceProfile = authorizedProfile(sourceProfile(redeemed.profile()));
+        VersionedCopyStager.StagedSource staged;
         try {
-            budget.ownSourceClient(source);
-        } catch (RuntimeException | Error failure) {
-            source.close();
-            throw failure;
-        }
-        try {
-            var stager = new S3VersionedCopyStager(source, managedStorage,
+            var stager = new VersionedCopyStager(managedStorage,
                     stagingRoot, maxSourceBytes);
             staged = redeemed.stagedSource() == null
-                    ? stager.stage(sourceProfile, scope.canonicalSourceUrl(), scope.tenantId(), budget)
+                    ? stager.stage(sourceAccessor(sourceProfile, budget), sourceProfile,
+                            scope.canonicalSourceUrl(), scope.tenantId(), budget)
                     : stager.resume(sourceProfile, scope.canonicalSourceUrl(), scope.tenantId(),
                             existing(sourceProfile.name(), scope, redeemed.stagedSource()), budget);
         } finally {
@@ -130,10 +121,10 @@ public final class CopySourceStagingCommand {
         if (proof == null) {
             throw new IllegalStateException("COPY Native scan requires a previously staged source proof");
         }
-        StorageProfile profile = sourceProfile(redeemed.profile());
+        StorageProfile profile = authorizedProfile(sourceProfile(redeemed.profile()));
         VerifiedLocalCopySource local = null;
-        try (S3Client source = sourceClient(profile)) {
-            var stager = new S3VersionedCopyStager(source, managedStorage,
+        try {
+            var stager = new VersionedCopyStager(managedStorage,
                     stagingRoot, maxSourceBytes);
             local = stager.materialize(profile, scope.canonicalSourceUrl(), scope.tenantId(),
                     existing(profile.name(), scope, proof), ownership);
@@ -170,25 +161,33 @@ public final class CopySourceStagingCommand {
                         "path-style-access", Boolean.toString(publicProfile.pathStyleAccess())));
     }
 
-    S3Client sourceClient(StorageProfile profile) {
-        if (profile.region().isBlank()) {
-            throw new IllegalArgumentException("COPY S3 source region is required");
-        }
-        var builder = S3Client.builder().region(Region.of(profile.region()))
-                .serviceConfiguration(S3Configuration.builder()
-                        .pathStyleAccessEnabled(profile.isPathStyleAccess()).build());
-        // Each SDK client owns its default chain. An injected chain belongs to the caller.
-        sourceCredentials.ifPresent(credentials -> builder.credentialsProvider(credentials::resolveCredentials));
-        builder.endpointOverride(CopySourceEndpointPolicy.require(
-                profile.endpoint(), allowLoopbackSourceTest));
-        CopyS3ClientPolicy.configure(builder);
-        return builder.build();
+    StorageProfile authorizedProfile(StorageProfile profile) {
+        if (profile.region().isBlank()) throw new IllegalArgumentException("COPY source region is required");
+        var endpoint = CopySourceEndpointPolicy.require(profile.endpoint(), allowLoopbackSourceTest);
+        return new StorageProfile(profile.name(), profile.type(), profile.bucket(), profile.prefix(),
+                endpoint.toASCIIString(), profile.region(), profile.credentials(), profile.options());
     }
 
-    private static S3VersionedCopyStager.StagedSource existing(
+    /** Each cancellable preparation owns its provider resources, never another attempt's client. */
+    ObjectStoreAccessor sourceAccessor(StorageProfile profile, CopyPreparation budget) {
+        var owner = sourceProviders.get();
+        try {
+            budget.ownSourceClient(owner);
+        } catch (RuntimeException | Error failure) {
+            owner.close();
+            throw failure;
+        }
+        var accessor = owner.accessor(profile);
+        if (accessor.storageType() != profile.type() || !accessor.supportsExactVersionReads()) {
+            throw new IllegalArgumentException("COPY source provider cannot prove exact historical reads");
+        }
+        return accessor;
+    }
+
+    private static VersionedCopyStager.StagedSource existing(
             String profileName, CopySourceReadHttp.Scope scope,
             CopySourceReadHttp.StagedSource proof) {
-        return new S3VersionedCopyStager.StagedSource(profileName,
+        return new VersionedCopyStager.StagedSource(profileName,
                 scope.canonicalSourceUrl(), proof.sourceVersionId(), proof.managedObjectUri(),
                 proof.tenantScope(), proof.contentSha256(), proof.contentSize());
     }

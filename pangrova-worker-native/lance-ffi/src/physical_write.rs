@@ -82,6 +82,7 @@ impl PhysicalWriter {
         let reader = StreamReader::try_new(Cursor::new(&binding.physical_schema), None)
             .map_err(|error| format!("Physical schema metadata is invalid: {error}"))?;
         let schema = reader.schema();
+        crate::blob_contract::require_physical_file_schema(schema.as_ref())?;
         validate_schema(&binding, &schema)?;
         let stage = FileStage::new(
             config.directory,

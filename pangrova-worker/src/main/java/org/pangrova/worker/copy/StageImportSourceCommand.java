@@ -64,19 +64,14 @@ public final class StageImportSourceCommand implements CopyStageLeases.ManagedSt
                     org.pangrova.protocol.v2.ErrorClass.ERROR_CLASS_CANCELLED,
                     "Managed Stage cleanup-only preparation completed");
         }
-        var profile = profile(source.profile());
-        var client = sourceClients.sourceClient(profile);
+        var profile = sourceClients.authorizedProfile(profile(source.profile()));
         try {
-            budget.ownSourceClient(client);
-        } catch (RuntimeException | Error failure) {
-            client.close();
-            throw failure;
-        }
-        try {
-            var stager = new S3VersionedCopyStager(client, storage, stagingRoot, maxBytes);
-            var verified = stager.stageManagedFile(profile, source.source().canonicalSourceUrl(), scope,
+            var stager = new VersionedCopyStager(storage, stagingRoot, maxBytes);
+            var verified = stager.stageManagedFile(
+                    () -> sourceClients.sourceAccessor(profile, budget), profile,
+                    source.source().canonicalSourceUrl(), scope,
                     source.prepared() == null ? null : receipt(source.prepared()), source.source().mimeType(),
-                    signer, new S3VersionedCopyStager.StageReceiptSink() {
+                    signer, new VersionedCopyStager.StageReceiptSink() {
                         @Override public void prepared(StageImportManifest.CopyReceipt receipt) {
                             record(request, "prepare", wire(receipt, null));
                         }

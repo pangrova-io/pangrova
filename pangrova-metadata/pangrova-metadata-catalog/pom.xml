@@ -214,6 +214,11 @@
             <scope>test</scope>
         </dependency>
         <!-- Cross-provider File authority tests use Metadata's real tenant store. -->
+        <dependency>
+            <groupId>org.pangrova</groupId>
+            <artifactId>pangrova-filesystem-api</artifactId>
+            <scope>test</scope>
+        </dependency>
 
         <dependency>
             <groupId>org.pangrova</groupId>

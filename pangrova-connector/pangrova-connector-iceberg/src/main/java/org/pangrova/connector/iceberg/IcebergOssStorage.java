@@ -1,12 +1,5 @@
 package org.pangrova.connector.iceberg;
 
-import com.aliyun.oss.ClientBuilderConfiguration;
-import com.aliyun.oss.OSS;
-import com.aliyun.oss.OSSClientBuilder;
-import com.aliyun.oss.common.auth.DefaultCredentialProvider;
-import com.aliyun.oss.common.comm.Protocol;
-import com.aliyun.oss.common.comm.SignVersion;
-import com.aliyun.oss.model.ListObjectsV2Request;
 import org.apache.iceberg.aliyun.oss.OSSFileIO;
 import org.apache.iceberg.io.DelegateFileIO;
 import org.apache.iceberg.io.FileInfo;
@@ -14,46 +7,42 @@ import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.io.OutputFile;
 import org.pangrova.protocol.catalog.CatalogObjectScope;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.filesystem.oss.blob.OssV1SdkClients;
 
-import java.io.Serializable;
-import java.net.URI;
-import java.util.Iterator;
-import java.util.List;
 import java.util.Map;
-import java.util.NoSuchElementException;
 
 /** Scoped official SDK metadata candidate; Native OSS qualification is separately gated. */
 final class IcebergOssStorage implements DelegateFileIO {
     private static final long serialVersionUID = 1L;
     private static final String PROVIDER = "oss";
     private static final String PREFIX = "native.storage.oss.";
-    private static final int PAGE_OBJECTS = 1000;
 
     private final String warehouse;
     private final OSSFileIO delegate;
-    private final Settings settings;
-    private transient OSS listingClient;
-    private transient boolean closed;
+    private final IcebergObjectListing listing;
 
-    private IcebergOssStorage(String warehouse, Settings settings) {
+    private IcebergOssStorage(String warehouse, OSSFileIO delegate, IcebergObjectListing listing) {
         this.warehouse = warehouse;
-        this.settings = settings;
+        this.listing = listing;
         // The pinned Iceberg OSSFileIO.initialize() replaces a supplied
         // client factory. Never invoke it: this explicit V4 supplier is the
         // only storage authority for Iceberg metadata.
-        this.delegate = new OSSFileIO(settings::openClient);
+        this.delegate = delegate;
     }
 
     static IcebergOssStorage create(Map<String, String> properties) {
         validate(properties);
         String warehouse = CatalogObjectScope.canonical(PROVIDER, require(properties, "warehouse")).toString();
-        var settings = new Settings(require(properties, PREFIX + "endpoint"),
-                require(properties, PREFIX + "region"),
-                Boolean.parseBoolean(require(properties, PREFIX + "path-style-access")),
-                Boolean.parseBoolean(require(properties, PREFIX + "tls-enabled")),
-                require(properties, PREFIX + "access-key"), require(properties, PREFIX + "secret-key"),
-                properties.getOrDefault(PREFIX + "security-token", ""));
-        return new IcebergOssStorage(warehouse, settings);
+        var profile = IcebergStorageProfile.from(warehouse, StorageType.OSS, properties);
+        var settings = OssV1SdkClients.explicit(profile);
+        var sdk = new OSSFileIO(settings::open);
+        try {
+            return new IcebergOssStorage(warehouse, sdk, new IcebergObjectListing(warehouse, profile));
+        } catch (RuntimeException | Error failure) {
+            org.pangrova.common.lifecycle.ResourceCloser.closeOnFailure(failure, sdk);
+            throw failure;
+        }
     }
 
     static void validate(Map<String, String> properties) {
@@ -90,10 +79,7 @@ final class IcebergOssStorage implements DelegateFileIO {
 
     @Override
     public Iterable<FileInfo> listPrefix(String prefix) {
-        URI directory = URI.create(CatalogObjectScope.directory(PROVIDER, warehouse, prefix));
-        String bucket = directory.getAuthority();
-        String key = directory.getPath().substring(1);
-        return () -> new Listing(bucket, key);
+        return listing.list(prefix);
     }
 
     @Override
@@ -117,91 +103,9 @@ final class IcebergOssStorage implements DelegateFileIO {
         return CatalogObjectScope.object(PROVIDER, warehouse, path);
     }
 
-    private synchronized OSS client() {
-        if (closed) {
-            throw new IllegalStateException("Iceberg OSS storage is closed");
-        }
-        if (listingClient == null) {
-            listingClient = settings.openClient();
-        }
-        return listingClient;
-    }
-
     @Override
-    public synchronized void close() {
-        if (closed) {
-            return;
-        }
-        closed = true;
-        try {
-            delegate.close();
-        } finally {
-            if (listingClient != null) {
-                listingClient.shutdown();
-                listingClient = null;
-            }
-        }
-    }
-
-    private final class Listing implements Iterator<FileInfo> {
-        private final String bucket;
-        private final String prefix;
-        private Iterator<FileInfo> current = List.<FileInfo>of().iterator();
-        private String continuation;
-        private boolean done;
-
-        private Listing(String bucket, String prefix) {
-            this.bucket = bucket;
-            this.prefix = prefix;
-        }
-
-        @Override
-        public boolean hasNext() {
-            while (!current.hasNext() && !done) {
-                load();
-            }
-            return current.hasNext();
-        }
-
-        private void load() {
-            var request = new ListObjectsV2Request(bucket, prefix).withMaxKeys(PAGE_OBJECTS)
-                    .withContinuationToken(continuation);
-            var page = client().listObjectsV2(request);
-            if (!bucket.equals(page.getBucketName()) || !prefix.equals(page.getPrefix())
-                    || page.getObjectSummaries().size() > PAGE_OBJECTS) {
-                throw new IllegalStateException("OSS listing does not match its exact scoped request");
-            }
-            var entries = new java.util.ArrayList<FileInfo>();
-            for (var item : page.getObjectSummaries()) {
-                if (!bucket.equals(item.getBucketName()) || !item.getKey().startsWith(prefix)) {
-                    throw new IllegalStateException("OSS listing escaped its exact directory");
-                }
-                String location = PROVIDER + "://" + bucket + "/" + item.getKey();
-                CatalogObjectScope.contained(PROVIDER, warehouse, location);
-                // OSS directory marker objects are not Iceberg data files.
-                if (!location.endsWith("/")) {
-                    entries.add(new FileInfo(object(location), item.getSize(), item.getLastModified().getTime()));
-                }
-            }
-            current = entries.iterator();
-            done = !page.isTruncated();
-            if (!done) {
-                String next = page.getNextContinuationToken();
-                if (next == null || next.isBlank() || next.equals(continuation)
-                        || page.getObjectSummaries().isEmpty()) {
-                    throw new IllegalStateException("OSS listing continuation made no progress");
-                }
-                continuation = next;
-            }
-        }
-
-        @Override
-        public FileInfo next() {
-            if (!hasNext()) {
-                throw new NoSuchElementException();
-            }
-            return current.next();
-        }
+    public void close() {
+        org.pangrova.common.lifecycle.ResourceCloser.closeAll(null, listing::close, delegate::close);
     }
 
     private static String require(Map<String, String> config, String key) {
@@ -212,22 +116,4 @@ final class IcebergOssStorage implements DelegateFileIO {
         return value;
     }
 
-    private record Settings(String endpoint, String region, boolean pathStyle, boolean tls,
-                            String accessKey, String secretKey, String token) implements Serializable {
-        private OSS openClient() {
-            var configuration = new ClientBuilderConfiguration();
-            configuration.setSignatureVersion(SignVersion.V4);
-            configuration.setProtocol(tls ? Protocol.HTTPS : Protocol.HTTP);
-            configuration.setRedirectEnable(false);
-            configuration.setExtractSettingFromEndpoint(false);
-            configuration.setSLDEnabled(pathStyle);
-            var credentials = token.isEmpty()
-                    ? new DefaultCredentialProvider(accessKey, secretKey)
-                    : new DefaultCredentialProvider(accessKey, secretKey, token);
-            return OSSClientBuilder.create().endpoint(endpoint).region(region)
-                    .credentialsProvider(credentials).clientConfiguration(configuration).build();
-        }
-
-        @Override public String toString() { return "Scoped OSS client settings"; }
-    }
 }

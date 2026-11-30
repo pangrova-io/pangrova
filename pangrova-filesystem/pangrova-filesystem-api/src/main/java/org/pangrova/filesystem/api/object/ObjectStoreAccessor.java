@@ -6,6 +6,9 @@ import java.util.List;
 
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.enums.PangrovaErrorCode;
+import org.pangrova.common.exception.PangrovaException;
+import org.pangrova.common.file.ExactObjectRevision;
 
 /**
  * Byte-level access to one object storage backend.
@@ -45,6 +48,50 @@ public interface ObjectStoreAccessor {
     default InputStream openExactVersionRange(ObjectLocation location, FileStat admitted,
             long offset, long length) throws IOException {
         throw new UnsupportedOperationException("Exact immutable range reads are unavailable");
+    }
+
+    /**
+     * Adapter capability, independent of atomic creation or reclamation.
+     * Each observation and read must still prove an immutable provider version.
+     */
+    default boolean supportsExactVersionReads() { return false; }
+
+    /**
+     * Observe an exact historical-read receipt using the provider's genuine HEAD.
+     * Conditional-only identities and mutable null versions are not exact receipts.
+     */
+    default ExactObjectRevision headExactVersion(ObjectLocation location, String path) {
+        if (!supportsExactVersionReads()) {
+            throw new UnsupportedOperationException("Typed exact object revision reads are unavailable");
+        }
+        if (storageType() != location.profile().type() || path == null || path.startsWith("/") || path.isEmpty()) {
+            throw new PangrovaException(PangrovaErrorCode.FILE_OBJECT_PRECONDITION_FAILED,
+                    "Exact object observation requires its provider and relative path");
+        }
+        FileStat observed = head(location, path);
+        if (!path.equals(observed.path())) {
+            throw new PangrovaException(PangrovaErrorCode.FILE_OBJECT_PRECONDITION_FAILED,
+                    "Exact object observation returned a different path");
+        }
+        return location.observedRevision(observed);
+    }
+
+    /**
+     * Observes the admitted historical version without resolving latest. This verifies
+     * existence, version, size and provider scope even for a zero-byte object.
+     */
+    default FileStat statRevision(ObjectLocation location, ExactObjectRevision receipt) {
+        throw new UnsupportedOperationException("Typed exact object revision stat is unavailable");
+    }
+
+    /**
+     * Reads only the provider generation and size recorded by an admitted receipt.
+     * Empty byte windows have no body; use statRevision when existence must be verified.
+     * Implementations must validate scope before provider I/O, including empty ranges.
+     */
+    default InputStream openRevisionRange(ObjectLocation location, ExactObjectRevision receipt,
+            long offset, long length) throws IOException {
+        throw new UnsupportedOperationException("Typed exact object revision reads are unavailable");
     }
 
     /** Reports a qualified immutable conditional-create contract, not generic PUT support. */

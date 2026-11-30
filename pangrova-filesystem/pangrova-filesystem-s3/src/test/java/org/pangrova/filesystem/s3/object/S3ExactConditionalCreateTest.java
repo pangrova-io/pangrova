@@ -4,6 +4,8 @@ import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.exception.PangrovaException;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
@@ -12,6 +14,10 @@ import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.net.URI;
+import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.S3Configuration;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
@@ -39,6 +45,79 @@ class S3ExactConditionalCreateTest {
             }
             assertThat(fixture.calls).containsExactly("GET versioning", "PUT *", "HEAD versionId=" + VERSION,
                     "GET versioning", "PUT *", "GET versionId=" + VERSION + " bytes=2-6");
+        }
+    }
+
+    @Test
+    void typedRevisionReadsTheAcknowledgedVersionAndRejectsOtherRoutesBeforeIo() throws Exception {
+        try (var fixture = new Fixture(true)) {
+            assertThat(fixture.accessor.supportsExactVersionReads()).isTrue();
+            var receipt = fixture.accessor.headExactVersion(fixture.location, "schema");
+            assertThat(receipt.provider()).isEqualTo(StorageType.S3);
+            assertThat(receipt.objectKey()).isEqualTo("root/schema");
+            assertThat(receipt.versionId()).isEqualTo(VERSION);
+            assertThat(fixture.calls).containsExactly("HEAD null");
+            var wrongProvider = new ExactObjectRevision(StorageType.OSS, receipt.scopeSha256(),
+                    receipt.objectKey(), receipt.versionId(), receipt.sizeBytes());
+            assertThatThrownBy(() -> fixture.accessor.openRevisionRange(fixture.location, wrongProvider, 0, 0))
+                    .isInstanceOf(PangrovaException.class);
+            assertThatThrownBy(() -> fixture.accessor.openRevisionRange(
+                    new ObjectLocation(fixture.location.profile(), "root/other"), receipt, 0, 0))
+                    .isInstanceOf(PangrovaException.class);
+            var alienProfile = new StorageProfile("foreign", StorageType.S3, "bucket", "root",
+                    "https://other.example", "us-east-1", Map.of(), Map.of("path-style-access", "true"));
+            var alien = new ObjectLocation(alienProfile, "root");
+            assertThatThrownBy(() -> fixture.accessor.openRevisionRange(alien,
+                    alien.exactRevision("schema", VERSION, OLD.length), 0, 0)).isInstanceOf(PangrovaException.class);
+            assertThat(fixture.calls).containsExactly("HEAD null");
+            var stat = fixture.accessor.statRevision(fixture.location, receipt);
+            assertThat(stat.immutableVersionId()).isEqualTo(VERSION);
+            assertThat(stat.etag()).isEqualTo("\"etag-one\"");
+            assertThat(stat.size()).isEqualTo(OLD.length);
+            try (var range = fixture.accessor.openRevisionRange(fixture.location, receipt, 2, 5)) {
+                assertThat(range.readAllBytes()).isEqualTo(java.util.Arrays.copyOfRange(OLD, 2, 7));
+            }
+            assertThat(fixture.calls).containsExactly("HEAD null", "HEAD versionId=" + VERSION,
+                    "GET versionId=" + VERSION + " bytes=2-6");
+            fixture.mode = Mode.MISMATCHED_HEAD;
+            assertThatThrownBy(() -> fixture.accessor.statRevision(fixture.location, receipt))
+                    .isInstanceOf(PangrovaException.class);
+            fixture.mode = Mode.ZERO_HEAD;
+            var empty = fixture.location.exactRevision("schema", VERSION, 0);
+            assertThat(fixture.accessor.statRevision(fixture.location, empty).size()).isZero();
+            fixture.mode = Mode.FORGED_RANGE_OK;
+            assertThatThrownBy(() -> fixture.accessor.openRevisionRange(fixture.location, receipt, 2, 5))
+                    .hasMessageContaining("partial content");
+            fixture.mode = Mode.RETRYABLE_GET;
+            fixture.calls.clear();
+            assertThatThrownBy(() -> fixture.accessor.openRevisionRange(fixture.location, receipt, 2, 5))
+                    .isInstanceOf(PangrovaException.class);
+            assertThat(fixture.calls).containsExactly("GET versionId=" + VERSION + " bytes=2-6");
+            fixture.mode = Mode.MUTABLE_HEAD;
+            assertThatThrownBy(() -> fixture.accessor.headExactVersion(fixture.location, "schema"))
+                    .isInstanceOf(PangrovaException.class);
+        }
+    }
+
+    @Test
+    void borrowedRealSdkClientUsesExplicitScopeAndSameSingleAttemptPolicy() throws Exception {
+        try (var fixture = new Fixture(true)) {
+            var profile = fixture.location.profile();
+            var builder = S3Client.builder().region(Region.US_EAST_1)
+                    .endpointOverride(URI.create(profile.endpoint()))
+                    .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create("fixture", "secret")))
+                    .serviceConfiguration(S3Configuration.builder().pathStyleAccessEnabled(true).build());
+            ObjectStoreS3ClientPolicy.configure(builder);
+            try (var client = builder.build()) {
+                var accessor = S3ObjectStoreAccessor.forScopedClient(client, profile);
+                var receipt = accessor.headExactVersion(fixture.location, "schema");
+                assertThat(accessor.statRevision(fixture.location, receipt).immutableVersionId()).isEqualTo(VERSION);
+                fixture.mode = Mode.RETRYABLE_GET;
+                fixture.calls.clear();
+                assertThatThrownBy(() -> accessor.openRevisionRange(fixture.location, receipt, 2, 5))
+                        .isInstanceOf(PangrovaException.class);
+                assertThat(fixture.calls).containsExactly("GET versionId=" + VERSION + " bytes=2-6");
+            }
         }
     }
 
@@ -85,7 +164,7 @@ class S3ExactConditionalCreateTest {
         }
     }
 
-    private enum Mode { SUCCESS, CONFLICT, AMBIGUOUS, LOST, UNVERSIONED, MISSING_VERSION, FOREIGN_LIST, INVALID_PAGE }
+    private enum Mode { SUCCESS, CONFLICT, AMBIGUOUS, LOST, UNVERSIONED, MISSING_VERSION, FOREIGN_LIST, INVALID_PAGE, MUTABLE_HEAD, MISMATCHED_HEAD, ZERO_HEAD, RETRYABLE_GET, FORGED_RANGE_OK }
 
     private static final class Fixture implements AutoCloseable {
         final HttpServer server;
@@ -147,14 +226,23 @@ class S3ExactConditionalCreateTest {
                 } else if ("HEAD".equals(method)) {
                     calls.add("HEAD " + query);
                     metadata(exchange);
+                    if (mode == Mode.MUTABLE_HEAD) exchange.getResponseHeaders().set("x-amz-version-id", "null");
+                    if (mode == Mode.MISMATCHED_HEAD) {
+                        exchange.getResponseHeaders().set("x-amz-version-id", "other");
+                    }
+                    if (mode == Mode.ZERO_HEAD) exchange.getResponseHeaders().set("Content-Length", "0");
                     exchange.sendResponseHeaders(200, -1);
                 } else if ("GET".equals(method)) {
                     String range = exchange.getRequestHeaders().getFirst("Range");
                     calls.add("GET " + query + " " + range);
+                    if (mode == Mode.RETRYABLE_GET) {
+                        send(exchange, 503, "<Error><Code>SlowDown</Code></Error>");
+                        return;
+                    }
                     metadata(exchange);
                     exchange.getResponseHeaders().set("Content-Length", "5");
                     exchange.getResponseHeaders().set("Content-Range", "bytes 2-6/" + OLD.length);
-                    exchange.sendResponseHeaders(206, 5);
+                    exchange.sendResponseHeaders(mode == Mode.FORGED_RANGE_OK ? 200 : 206, 5);
                     exchange.getResponseBody().write(OLD, 2, 5);
                 } else {
                     exchange.sendResponseHeaders(405, -1);

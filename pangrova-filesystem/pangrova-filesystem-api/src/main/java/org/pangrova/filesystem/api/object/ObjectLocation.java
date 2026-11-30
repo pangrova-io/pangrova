@@ -1,8 +1,15 @@
 package org.pangrova.filesystem.api.object;
 
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.HexFormat;
+import java.util.List;
 import java.util.Objects;
 
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.PangrovaErrorCode;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.filesystem.api.profile.StorageProfile;
@@ -17,6 +24,7 @@ import org.pangrova.filesystem.api.profile.StorageProfile;
  */
 @Experimental
 public record ObjectLocation(StorageProfile profile, String baseKey) {
+    private static final int MAX_ROUTING_FIELD_LENGTH = 8192;
 
     public ObjectLocation {
         Objects.requireNonNull(profile, "profile must not be null");
@@ -46,6 +54,67 @@ public record ObjectLocation(StorageProfile profile, String baseKey) {
             throw invalid("path escapes the configured storage prefix: " + path);
         }
         return key;
+    }
+
+    /** Construct a receipt only from metadata observed by this location's admitted provider. */
+    ExactObjectRevision observedRevision(FileStat observed) {
+        if (observed.immutableVersionId() == null) {
+            throw new PangrovaException(PangrovaErrorCode.FILE_OBJECT_PRECONDITION_FAILED,
+                    "Provider did not prove an immutable object version");
+        }
+        return exactRevision(observed.path(), observed.immutableVersionId(), observed.size());
+    }
+
+    /**
+     * Reconstruct an identity from a previously admitted immutable-version record.
+     * This does not observe the provider or prove that the historical object still exists.
+     */
+    public ExactObjectRevision exactRevision(String relativePath, String admittedVersionId, long admittedSizeBytes) {
+        if (relativePath == null || relativePath.isEmpty() || relativePath.startsWith("/")) {
+            throw invalid("Exact object identity requires a nonempty relative path");
+        }
+        return new ExactObjectRevision(profile.type(), revisionScopeSha256(), key(relativePath),
+                admittedVersionId, admittedSizeBytes);
+    }
+
+    /** Resolve a previously admitted exact revision within this same non-secret routing scope. */
+    public String requireRevisionPath(StorageType accessorProvider, ExactObjectRevision revision) {
+        if (accessorProvider != profile.type() || revision.provider() != accessorProvider
+                || !Sha256Digests.equalSha256(revision.scopeSha256(), revisionScopeSha256())) {
+            throw new PangrovaException(PangrovaErrorCode.FILE_OBJECT_PRECONDITION_FAILED,
+                    "Object revision belongs to a different storage authority");
+        }
+        String prefix = baseKey.isEmpty() ? "" : baseKey + "/";
+        if (!revision.objectKey().startsWith(prefix)) {
+            throw new PangrovaException(PangrovaErrorCode.FILE_OBJECT_PRECONDITION_FAILED,
+                    "Object revision is outside its admitted root");
+        }
+        String path = revision.objectKey().substring(prefix.length());
+        if (path.isEmpty() || !key(path).equals(revision.objectKey())) {
+            throw new PangrovaException(PangrovaErrorCode.FILE_OBJECT_PRECONDITION_FAILED,
+                    "Object revision key does not match its admitted root");
+        }
+        return path;
+    }
+
+    /**
+     * Versioned deterministic fingerprint of literal routing and scope. No credentials are included:
+     * a credential rotation does not change the object identity. This is not an authorization grant.
+     */
+    private String revisionScopeSha256() {
+        var digest = Sha256Digests.sha256();
+        for (String field : List.of("pangrova-object-route-v1", profile.name(), profile.type().name(), profile.bucket(),
+                profile.prefix(), profile.endpoint(), profile.region(), baseKey,
+                Boolean.toString(profile.isPathStyleAccess()), profile.options().getOrDefault("sse-type", ""),
+                profile.options().getOrDefault("sse-kms-key-id", ""))) {
+            if (field.length() > MAX_ROUTING_FIELD_LENGTH || !StandardCharsets.UTF_8.newEncoder().canEncode(field)) {
+                throw new IllegalArgumentException("Invalid exact storage routing identity");
+            }
+            byte[] utf8 = field.getBytes(StandardCharsets.UTF_8);
+            digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(utf8.length).array());
+            digest.update(utf8);
+        }
+        return HexFormat.of().formatHex(digest.digest());
     }
 
     private static String normalizeBase(String base, StorageProfile profile) {

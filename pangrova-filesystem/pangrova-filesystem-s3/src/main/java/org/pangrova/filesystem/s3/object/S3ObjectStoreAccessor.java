@@ -11,11 +11,13 @@ import java.util.regex.Pattern;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.filesystem.api.object.FileListing;
 import org.pangrova.filesystem.api.object.FileStat;
 import org.pangrova.filesystem.api.object.MultipartUpload;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
+import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.filesystem.api.object.PresignedObjectUrl;
 import org.pangrova.filesystem.api.object.UploadedPart;
 import software.amazon.awssdk.core.ResponseInputStream;
@@ -52,6 +54,7 @@ import software.amazon.awssdk.services.s3.presigner.model.PutObjectPresignReques
  * provider identity evidence and are never inferred to be content MD5.</p>
  */
 public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
+    private static final int HTTP_PARTIAL_CONTENT = 206;
     private static final Pattern CONTENT_RANGE = Pattern.compile(
             "bytes ([0-9]+)-([0-9]+)/([0-9]+)", Pattern.CASE_INSENSITIVE);
 
@@ -62,6 +65,7 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
     private final S3Presigner presigner;
     private final java.util.Set<String> conditionalDeleteEndpoints;
     private final java.util.function.Supplier<S3Client> conditionalCreateClient;
+    private final StorageProfile exactProfile;
     private final java.util.Set<String> conditionalCreateEndpoints;
 
     public S3ObjectStoreAccessor(S3Client client) {
@@ -82,18 +86,33 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
      */
     public S3ObjectStoreAccessor(S3Client client, S3Presigner presigner,
             java.util.Set<String> conditionalDeleteEndpoints) {
-        this(client, presigner, conditionalDeleteEndpoints, null, java.util.Set.of());
+        this(client, presigner, conditionalDeleteEndpoints, null, java.util.Set.of(), null);
     }
 
     S3ObjectStoreAccessor(S3Client client, S3Presigner presigner,
             java.util.Set<String> conditionalDeleteEndpoints,
             java.util.function.Supplier<S3Client> conditionalCreateClient,
-            java.util.Set<String> conditionalCreateEndpoints) {
+            java.util.Set<String> conditionalCreateEndpoints, StorageProfile exactProfile) {
         this.client = java.util.Objects.requireNonNull(client, "client");
         this.presigner = presigner;
         this.conditionalDeleteEndpoints = java.util.Set.copyOf(conditionalDeleteEndpoints);
         this.conditionalCreateClient = conditionalCreateClient;
         this.conditionalCreateEndpoints = java.util.Set.copyOf(conditionalCreateEndpoints);
+        this.exactProfile = exactProfile;
+    }
+
+    /**
+     * Borrows an explicitly scoped SDK client for adapter integration. The owner
+     * must configure transport and credentials; normal consumers use the provider SPI.
+     */
+    public static S3ObjectStoreAccessor forScopedClient(S3Client client, StorageProfile profile) {
+        var config = client.serviceClientConfiguration();
+        if (profile.type() != StorageType.S3 || profile.region().isBlank() || profile.endpoint().isBlank()
+                || !profile.region().equals(config.region().id())
+                || !java.util.Optional.of(java.net.URI.create(profile.endpoint())).equals(config.endpointOverride())) {
+            throw new IllegalArgumentException("Borrowed SDK client differs from its exact S3 route");
+        }
+        return new S3ObjectStoreAccessor(client, null, java.util.Set.of(), null, java.util.Set.of(), profile);
     }
 
     @Override
@@ -159,6 +178,69 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
 
     private InputStream openPinnedRange(ObjectLocation location, FileStat current, long offset, long length)
             throws IOException {
+        return openPinnedRange(location, new RangeIdentity(current.path(), current.size(),
+                current.immutableVersionId(), current.etag()), offset, length, false);
+    }
+
+    @Override
+    public boolean supportsExactVersionReads() { return exactProfile != null; }
+
+    private void requireExactProfile(ObjectLocation location) {
+        if (!supportsExactVersionReads() || !exactProfile.equals(location.profile())) {
+            throw precondition("S3 revision requires its own scoped storage accessor");
+        }
+    }
+
+    @Override
+    public ExactObjectRevision headExactVersion(ObjectLocation location, String path) {
+        requireExactProfile(location);
+        return ObjectStoreAccessor.super.headExactVersion(location, path);
+    }
+
+    @Override
+    public FileStat statRevision(ObjectLocation location, ExactObjectRevision receipt) {
+        requireExactProfile(location);
+        String path = location.requireRevisionPath(storageType(), receipt);
+        try {
+            var response = client.headObject(HeadObjectRequest.builder()
+                    .bucket(location.profile().bucket()).key(location.key(path))
+                    .versionId(receipt.versionId())
+                    .overrideConfiguration(S3ObjectStoreAccessor::singleAttempt).build());
+            var observed = stat(path, response);
+            if (Boolean.TRUE.equals(response.deleteMarker())
+                    || !receipt.versionId().equals(observed.immutableVersionId())
+                    || observed.size() != receipt.sizeBytes()) {
+                throw precondition("Exact S3 revision identity or size changed");
+            }
+            return observed;
+        } catch (S3Exception failure) {
+            throw translate("Failed to stat exact S3 revision", failure);
+        } catch (SdkException failure) {
+            throw storageFailure("Failed to stat exact S3 revision", failure);
+        }
+    }
+
+    @Override
+    public InputStream openRevisionRange(ObjectLocation location, ExactObjectRevision receipt,
+            long offset, long length) throws IOException {
+        requireExactProfile(location);
+        String path = location.requireRevisionPath(storageType(), receipt);
+        return openPinnedRange(location, new RangeIdentity(path, receipt.sizeBytes(), receipt.versionId(), null),
+                offset, length, true);
+    }
+
+    private static void singleAttempt(software.amazon.awssdk.awscore.AwsRequestOverrideConfiguration.Builder config) {
+        config.addPlugin(owner -> owner.overrideConfiguration(owner.overrideConfiguration().toBuilder()
+                .retryStrategy(software.amazon.awssdk.retries.StandardRetryStrategy.builder().maxAttempts(1).build())
+                .build()));
+    }
+
+    // Legacy current-object reads may use an ETag; historical receipt reads never do.
+    private record RangeIdentity(String path, long size, String versionId, String etag) {}
+
+    private InputStream openPinnedRange(ObjectLocation location, RangeIdentity current,
+            long offset, long length, boolean exactReceipt)
+            throws IOException {
         String path = current.path();
         String key = location.key(path);
         long expectedLength = checkedRangeLength(current, offset, length);
@@ -166,13 +248,18 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
         long end = offset + expectedLength - 1;
         var request = GetObjectRequest.builder().bucket(location.profile().bucket()).key(key)
                 .range("bytes=" + offset + "-" + end);
-        if (current.immutableVersionId() != null) {
-            request.versionId(current.immutableVersionId());
+        if (current.versionId() != null) {
+            request.versionId(current.versionId());
         } else if (current.etag() != null) {
             request.ifMatch(current.etag());
         }
+        if (exactReceipt) request.overrideConfiguration(S3ObjectStoreAccessor::singleAttempt);
         try {
             ResponseInputStream<GetObjectResponse> stream = client.getObject(request.build());
+            if (exactReceipt && stream.response().sdkHttpResponse().statusCode() != HTTP_PARTIAL_CONTENT) {
+                abort(stream);
+                throw precondition("Exact S3 response was not partial content");
+            }
             verifyRangeResponse(stream, current, offset, end, expectedLength);
             return new S3ObjectReadStream(stream, expectedLength);
         } catch (S3Exception failure) {
@@ -182,7 +269,7 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
         }
     }
 
-    private static long checkedRangeLength(FileStat current, long offset, long length) {
+    private static long checkedRangeLength(RangeIdentity current, long offset, long length) {
         if (offset < 0 || offset > current.size() || length < -1 || length > current.size() - offset) {
             throw new PangrovaException(PangrovaErrorCode.FILE_PATH_INVALID,
                     "Requested range is outside '" + current.path() + "'");
@@ -190,10 +277,10 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
         return length < 0 ? current.size() - offset : length;
     }
 
-    private static void verifyRangeResponse(ResponseInputStream<GetObjectResponse> stream, FileStat current,
+    private static void verifyRangeResponse(ResponseInputStream<GetObjectResponse> stream, RangeIdentity current,
             long offset, long end, long expectedLength) {
         GetObjectResponse response = stream.response();
-        String versionId = current.immutableVersionId();
+        String versionId = current.versionId();
         if (Boolean.TRUE.equals(response.deleteMarker())
                 || (versionId != null && !versionId.equals(response.versionId()))) {
             abort(stream);

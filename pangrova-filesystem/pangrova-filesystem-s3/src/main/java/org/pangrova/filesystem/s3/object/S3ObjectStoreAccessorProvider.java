@@ -13,14 +13,10 @@ import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.common.enums.StorageType;
-import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
-import software.amazon.awssdk.auth.credentials.AwsSessionCredentials;
 import software.amazon.awssdk.auth.credentials.DefaultCredentialsProvider;
-import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
-import software.amazon.awssdk.services.s3.S3Configuration;
 import software.amazon.awssdk.services.s3.presigner.S3Presigner;
 
 /**
@@ -34,8 +30,6 @@ import software.amazon.awssdk.services.s3.presigner.S3Presigner;
 public final class S3ObjectStoreAccessorProvider implements ObjectStoreAccessorProvider {
 
     private static final String DEFAULT_REGION = "us-east-1";
-    private static final java.util.Set<String> S3_CREDENTIAL_KEYS = java.util.Set.of(
-            "access-key-id", "secret-access-key", "session-token");
 
     private final AwsCredentialsProvider defaultCredentials;
     private final boolean ownsCredentials;
@@ -117,7 +111,7 @@ public final class S3ObjectStoreAccessorProvider implements ObjectStoreAccessorP
                 S3ObjectStoreAccessor.qualifiesConditionalCreate(profile, conditionalCreateEndpoints)
                         ? () -> conditionalCreateClient(profile) : null;
         return new S3ObjectStoreAccessor(s3Client(profile), s3Presigner(profile), conditionalDeleteEndpoints,
-                conditional, conditionalCreateEndpoints);
+                conditional, conditionalCreateEndpoints, profile);
     }
 
     private S3Client conditionalCreateClient(StorageProfile profile) {
@@ -142,7 +136,8 @@ public final class S3ObjectStoreAccessorProvider implements ObjectStoreAccessorP
     private S3Presigner buildS3Presigner(StorageProfile profile) {
         S3Presigner.Builder builder = S3Presigner.builder()
                 .region(Region.of(profile.region().isEmpty() ? DEFAULT_REGION : profile.region()))
-                .credentialsProvider(credentials(profile));
+                .credentialsProvider(credentials(profile))
+                .serviceConfiguration(S3SdkClients.configuration(profile.isPathStyleAccess()));
         if (!profile.endpoint().isEmpty()) {
             builder.endpointOverride(URI.create(profile.endpoint()));
         }
@@ -150,14 +145,9 @@ public final class S3ObjectStoreAccessorProvider implements ObjectStoreAccessorP
     }
 
     private S3Client buildS3Client(StorageProfile profile, boolean singleAttempt) {
-        var builder = S3Client.builder()
-                .region(Region.of(profile.region().isEmpty() ? DEFAULT_REGION : profile.region()))
-                .credentialsProvider(credentials(profile))
-                .serviceConfiguration(S3Configuration.builder()
-                        .pathStyleAccessEnabled(profile.isPathStyleAccess()).build());
-        if (!profile.endpoint().isEmpty()) {
-            builder.endpointOverride(URI.create(profile.endpoint()));
-        }
+        var builder = S3SdkClients.syncBuilder(profile.region().isEmpty() ? DEFAULT_REGION : profile.region(),
+                profile.endpoint().isEmpty() ? null : URI.create(profile.endpoint()),
+                profile.isPathStyleAccess(), credentials(profile));
         ObjectStoreS3ClientPolicy.configure(builder, singleAttempt);
         return builder.build();
     }
@@ -166,23 +156,7 @@ public final class S3ObjectStoreAccessorProvider implements ObjectStoreAccessorP
         // SDK clients and presigners close credential providers they receive. Borrow
         // through a non-closeable view; only this owner may retire an owned chain.
         if (profile.credentials().isEmpty()) return defaultCredentials::resolveCredentials;
-        if (!S3_CREDENTIAL_KEYS.containsAll(profile.credentials().keySet())) {
-            throw new PangrovaException(PangrovaErrorCode.FILE_STORAGE_UNAVAILABLE,
-                    "Unsupported explicit S3 credentials");
-        }
-        String accessKey = profile.accessKeyId();
-        String secretKey = profile.secretAccessKey();
-        if (accessKey == null || accessKey.isBlank() || secretKey == null || secretKey.isBlank()) {
-            throw new PangrovaException(PangrovaErrorCode.FILE_STORAGE_UNAVAILABLE,
-                    "Incomplete explicit S3 credentials");
-        }
-        String sessionToken = profile.sessionToken();
-        if (sessionToken == null || sessionToken.isBlank()) {
-            return StaticCredentialsProvider.create(
-                    AwsBasicCredentials.create(accessKey, secretKey));
-        }
-        return StaticCredentialsProvider.create(
-                AwsSessionCredentials.create(accessKey, secretKey, sessionToken));
+        return S3SdkClients.explicitCredentials(profile);
     }
 
     @Override

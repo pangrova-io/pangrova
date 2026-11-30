@@ -172,7 +172,7 @@ Technology choices alone do not establish unique capabilities or performance lea
 | Trino | Iceberg queries and INSERT / UPDATE / DELETE / MERGE | Benefits for target queries, retrieval integration, and resource efficiency |
 | StarRocks | Iceberg / Paimon external catalogs; vector indexing has separate deployment and maturity constraints | Queries, derived-index maintenance, and governance over open lake tables |
 | Spark + Gluten / Presto C++ | Native execution using Velox | Interactive experience, deployment complexity, and workload cost |
-| Snowflake Cortex Search | Vector and keyword hybrid retrieval for RAG and enterprise search | Deployment control, open lakehouse access, and customized governance |
+| Snowflake Cortex Search | Vector and keyword hybrid retrieval for enterprise semantic search | Deployment control, open lakehouse access, and customized governance |
 | Milvus | Multi-vector hybrid retrieval and BM25-related capabilities | Reduced integration work from combining relational queries, joins, and retrieval |
 
 Sources: [Trino Iceberg](https://trino.io/docs/current/connector/iceberg.html),

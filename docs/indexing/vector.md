@@ -19,7 +19,7 @@ Java HNSW, IVF-PQ, DiskANN, or brute-force search engine.
 ## When to Use
 
 - Similarity search over embeddings (`ORDER BY distance(...) LIMIT k`)
-- Semantic retrieval for RAG pipelines, optionally hybrid with
+- Semantic retrieval over stored embeddings, optionally hybrid with
   [full-text search](full-text.md)
 - High-dimensional columns where exact brute-force search is too slow
 

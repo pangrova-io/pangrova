@@ -2,6 +2,7 @@ package org.pangrova.filesystem.oss.blob;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
@@ -33,6 +34,7 @@ import com.aliyun.sdk.service.oss2.transport.BinaryData;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.filesystem.api.blob.BlobInputStream;
 import org.pangrova.filesystem.api.object.FileListing;
@@ -47,8 +49,11 @@ import org.pangrova.filesystem.api.profile.StorageProfile;
 final class OssObjectStoreAccessor implements ObjectStoreAccessor {
     private static final OperationOptions ONCE = OperationOptions.newBuilder().retryMaxAttempts(1).build();
     private static final long MAX_PUT_BYTES = 5L * 1024 * 1024 * 1024;
+    private static final int MAX_OBJECT_KEY_BYTES = 1023;
     private static final int MAX_PART_NUMBER = 10_000;
     private static final int MAX_PAGE_SIZE = 1000;
+    private static final int SUCCESS = 200;
+    private static final int PARTIAL_CONTENT = 206;
     private static final int NOT_FOUND = 404;
     private static final int PRECONDITION_FAILED = 412;
     private static final int BUFFER_SIZE = 8192;
@@ -117,11 +122,34 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
     @Override
     public InputStream openExactVersionRange(ObjectLocation location, FileStat pinned,
             long offset, long length) throws IOException {
-        String path = pinned.path();
-        requireVersion(pinned.immutableVersionId());
+        return openPinnedRange(location, pinned.path(), pinned.immutableVersionId(), pinned.size(), offset, length);
+    }
+
+    @Override
+    public boolean supportsExactVersionReads() { return true; }
+
+    @Override
+    public FileStat statRevision(ObjectLocation location, ExactObjectRevision receipt) {
+        String path = location.requireRevisionPath(storageType(), receipt);
+        FileStat observed = stat(location, path, receipt.versionId());
+        if (observed.size() != receipt.sizeBytes()) {
+            throw precondition("Exact OSS revision size changed");
+        }
+        return observed;
+    }
+
+    @Override
+    public InputStream openRevisionRange(ObjectLocation location, ExactObjectRevision receipt,
+            long offset, long length) throws IOException {
+        String path = location.requireRevisionPath(storageType(), receipt);
+        return openPinnedRange(location, path, receipt.versionId(), receipt.sizeBytes(), offset, length);
+    }
+
+    private InputStream openPinnedRange(ObjectLocation location, String path, String versionId, long size,
+            long offset, long length) throws IOException {
+        requireVersion(versionId);
         // Bind location before the empty-range shortcut as well.
         String key = objectKey(location, path);
-        long size = pinned.size();
         if (offset < 0 || offset > size || length < -1 || length > size - offset) {
             throw new PangrovaException(PangrovaErrorCode.FILE_PATH_INVALID, "OSS range is outside the object");
         }
@@ -130,9 +158,9 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
         long end = offset + count - 1;
         try {
             var result = client.getObject(GetObjectRequest.newBuilder().bucket(profile.bucket())
-                    .key(key).versionId(pinned.immutableVersionId())
-                    .range("bytes=" + offset + "-" + end).build(), ONCE);
-            return verifiedBody(result, pinned.immutableVersionId(), count,
+                    .key(key).versionId(versionId)
+                    .range("bytes=" + offset + "-" + end).rangeBehavior("standard").build(), ONCE);
+            return verifiedBody(result, versionId, count,
                     "bytes " + offset + "-" + end + "/" + size);
         } catch (PangrovaException failure) {
             throw failure;
@@ -144,7 +172,9 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
     private static InputStream verifiedBody(GetObjectResult result, String version, long size, String contentRange) {
         var body = new BlobInputStream(Objects.requireNonNull(result.body(), "OSS response body"), result::abort);
         try {
-            if (!version.equals(result.versionId()) || Boolean.TRUE.equals(result.deleteMarker())
+            int expectedStatus = contentRange == null ? SUCCESS : PARTIAL_CONTENT;
+            if (result.statusCode() != expectedStatus || !version.equals(result.versionId())
+                    || Boolean.TRUE.equals(result.deleteMarker())
                     || !Objects.equals(result.contentLength(), size)
                     || !Objects.equals(contentRange, result.contentRange())) {
                 throw precondition("OSS response did not prove the requested immutable byte window");
@@ -378,7 +408,11 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
         if (path == null || relative(path).isEmpty()) {
             throw new PangrovaException(PangrovaErrorCode.FILE_PATH_INVALID, "OSS object path is empty");
         }
-        return key(location, path);
+        String key = key(location, path);
+        if (key.getBytes(StandardCharsets.UTF_8).length > MAX_OBJECT_KEY_BYTES) {
+            throw new PangrovaException(PangrovaErrorCode.FILE_PATH_INVALID, "OSS object key exceeds its byte limit");
+        }
+        return key;
     }
 
     private static String relative(String path) {

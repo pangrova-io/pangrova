@@ -91,6 +91,9 @@ impl CommitHandler for CatalogCommitHandler {
             || manifest.version != *version || manifest.tag.as_ref() != Some(fingerprint) || manifest.blob_dataset_version.is_some() {
             return Err(CommitError::CommitConflict);
         }
+        let schema: arrow_schema::Schema = (&manifest.schema).into();
+        crate::blob_contract::require_managed_dataset_schema(&schema)
+            .map_err(|error| CommitError::OtherError(std::io::Error::other(error).into()))?;
         crate::verify_conditional_create(store, base).await?;
         let final_path = crate::object_path(base, relative)
             .map_err(|error| CommitError::OtherError(std::io::Error::other(error).into()))?;
@@ -227,6 +230,7 @@ pub(crate) async fn open_with_handler(storage: &StorageContext, reference: &Acce
         return Err("SDK manifest version or intent tag differs from accepted membership".into());
     }
     let schema: arrow_schema::Schema = dataset.schema().into();
+    crate::blob_contract::require_managed_dataset_schema(&schema)?;
     if crate::canonical_schema_fingerprint(&schema).as_slice() != reference.physical_schema_sha256.as_ref().unwrap().digest {
         return Err("Accepted source physical schema differs from its frozen membership".into());
     }

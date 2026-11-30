@@ -11,9 +11,8 @@ import software.amazon.awssdk.auth.credentials.DefaultCredentialsProvider;
 import software.amazon.awssdk.core.ResponseInputStream;
 import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.core.sync.RequestBody;
-import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
-import software.amazon.awssdk.services.s3.S3Configuration;
+import org.pangrova.filesystem.s3.object.S3SdkClients;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
 import software.amazon.awssdk.services.s3.model.HeadObjectRequest;
@@ -417,27 +416,15 @@ public final class S3BlobStorage implements ManagedBlobStorage {
 
     private static S3Client buildClient(Settings settings) {
         Objects.requireNonNull(settings, "settings must not be null");
-        var builder = S3Client.builder()
-                .region(Region.of(settings.region()))
-                .credentialsProvider(DefaultCredentialsProvider.create())
-                .serviceConfiguration(S3Configuration.builder()
-                        .pathStyleAccessEnabled(settings.pathStyleAccess()).build());
-        if (settings.endpoint() != null) {
-            builder.endpointOverride(settings.endpoint());
-        }
+        var builder = S3SdkClients.syncBuilder(settings.region(), settings.endpoint(), settings.pathStyleAccess(),
+                DefaultCredentialsProvider.create());
         return builder.build();
     }
 
     private static S3Client buildCopyClient(Settings settings) {
         Objects.requireNonNull(settings, "settings must not be null");
-        var builder = S3Client.builder()
-                .region(Region.of(settings.region()))
-                .credentialsProvider(DefaultCredentialsProvider.create())
-                .serviceConfiguration(S3Configuration.builder()
-                        .pathStyleAccessEnabled(settings.pathStyleAccess()).build());
-        if (settings.endpoint() != null) {
-            builder.endpointOverride(settings.endpoint());
-        }
+        var builder = S3SdkClients.syncBuilder(settings.region(), settings.endpoint(), settings.pathStyleAccess(),
+                DefaultCredentialsProvider.create());
         CopyS3ClientPolicy.configure(builder);
         return builder.build();
     }

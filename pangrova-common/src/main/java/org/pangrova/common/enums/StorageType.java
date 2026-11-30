@@ -9,7 +9,7 @@ import org.pangrova.common.api.annotation.Experimental;
 public enum StorageType {
     /** Amazon S3 and S3-compatible services (MinIO, Ceph, etc.). */
     S3,
-    /** Alibaba Cloud Object Storage Service (uses S3 protocol internally). */
+    /** Alibaba Cloud native Object Storage Service. */
     OSS,
     /** Google Cloud Storage. */
     GCS,

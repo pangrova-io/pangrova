@@ -1,0 +1,75 @@
+package org.pangrova.filesystem.s3.object;
+
+import com.sun.net.httpserver.HttpServer;
+import org.junit.jupiter.api.Test;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.filesystem.api.profile.StorageProfile;
+import software.amazon.awssdk.auth.credentials.AnonymousCredentialsProvider;
+
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.time.Duration;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class S3SdkClientsTest {
+    @Test
+    void freshOfficialSyncAndAsyncClientsUseSameExplicitSessionAndPathRoute() throws Exception {
+        var observed = new CopyOnWriteArrayList<String>();
+        var server = HttpServer.create(new InetSocketAddress("localhost", 0), 0);
+        server.createContext("/", exchange -> {
+            try (exchange) {
+                observed.add(exchange.getRequestURI().getPath() + " "
+                        + exchange.getRequestHeaders().getFirst("Authorization") + " "
+                        + exchange.getRequestHeaders().getFirst("X-Amz-Security-Token"));
+                exchange.getResponseHeaders().set("Content-Length", "1");
+                exchange.getResponseHeaders().set("Last-Modified", "Wed, 01 Jan 2020 00:00:00 GMT");
+                exchange.sendResponseHeaders(200, -1);
+            }
+        });
+        server.start();
+        var profile = profile("http://localhost:" + server.getAddress().getPort());
+        var explicit = S3SdkClients.explicit(profile);
+        try (var sync = explicit.sync(); var async = explicit.async()) {
+            sync.headObject(request -> request.bucket(profile.bucket()).key("warehouse/a"));
+            async.headObject(request -> request.bucket(profile.bucket()).key("warehouse/a"))
+                    .get(10, TimeUnit.SECONDS);
+            assertThat(observed).hasSize(2).allSatisfy(request ->
+                    assertThat(request).startsWith("/bucket/warehouse/a AWS4-HMAC-SHA256")
+                            .contains("access", "us-east-1").endsWith(" session-token"));
+            assertThat(explicit.toString()).doesNotContain("secret-value", "session-token");
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void explicitAuthorityCannotFallbackAndPresignUsesConfiguredCustomOriginPathStyle() {
+        for (String endpoint : List.of("", "ftp://invalid", "https://user@host", "https://host/path")) {
+            assertThatThrownBy(() -> S3SdkClients.explicit(profile(endpoint))).isInstanceOf(RuntimeException.class);
+        }
+        var profile = profile("https://storage.example.test");
+        try (var owner = new S3ObjectStoreAccessorProvider(AnonymousCredentialsProvider.create())) {
+            URI signed = URI.create(owner.accessor(profile).presign(
+                    new org.pangrova.filesystem.api.object.ObjectLocation(profile, "warehouse"),
+                    "a", Duration.ofMinutes(1), true).url());
+            assertThat(signed.getHost()).isEqualTo("storage.example.test");
+            assertThat(signed.getPath()).isEqualTo("/bucket/warehouse/a");
+        }
+        var missing = new StorageProfile("test", StorageType.S3, "bucket", "warehouse",
+                profile.endpoint(), profile.region(), Map.of(), profile.options());
+        assertThatThrownBy(() -> S3SdkClients.explicit(missing)).hasMessageContaining("Incomplete explicit");
+    }
+
+    private static StorageProfile profile(String endpoint) {
+        return new StorageProfile("test", StorageType.S3, "bucket", "warehouse", endpoint, "us-east-1",
+                Map.of("access-key-id", "access", "secret-access-key", "secret-value",
+                        "session-token", "session-token"),
+                Map.of("path-style-access", "true"));
+    }
+}

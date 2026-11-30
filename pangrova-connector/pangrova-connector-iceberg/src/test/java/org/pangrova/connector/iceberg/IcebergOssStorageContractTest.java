@@ -2,6 +2,17 @@ package org.pangrova.connector.iceberg;
 
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import com.sun.net.httpserver.HttpsServer;
+import com.sun.net.httpserver.HttpsConfigurator;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.filesystem.oss.blob.OssObjectStoreAccessorProvider;
+import org.pangrova.testing.testkit.security.TestTlsAuthority;
+import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
+import com.aliyun.sdk.service.oss2.credentials.StaticCredentialsProvider;
+import javax.net.ssl.SSLContext;
+import java.nio.file.Path;
+
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -49,27 +60,64 @@ class IcebergOssStorageContractTest {
 
     @Test
     @Timeout(30)
-    void actualPinnedIcebergOssSdkUsesV4AndExactScopedPagination() throws Exception {
+    void actualPinnedIcebergOssSdkUsesV4ForFormatIo() throws Exception {
         try (var wire = new MetadataWire(); var io = IcebergOssStorage.create(configuration(wire.endpoint()))) {
             var file = io.newInputFile(ROOT + "/index/a");
             assertThat(file.getLength()).isEqualTo(CONTENT.length);
             try (var input = file.newStream()) {
                 assertThat(input.readAllBytes()).isEqualTo(CONTENT);
             }
-            var listed = StreamSupport.stream(io.listPrefix(ROOT + "/index").spliterator(), false).toList();
-            assertThat(listed).extracting(org.apache.iceberg.io.FileInfo::location)
-                    .containsExactly(ROOT + "/index/a", ROOT + "/index/b");
+            io.deleteFile(ROOT + "/index/a");
+            assertThat(wire.requests.stream().filter(request -> "DELETE".equals(request.method())))
+                    .singleElement().satisfies(request -> {
+                        assertThat(request.path()).endsWith("/root/index/a");
+                        assertThat(request.query()).isNull();
+                    });
             assertThat(wire.requests).anySatisfy(request -> {
                 assertThat(request.path()).endsWith("/root/index/a");
                 assertThat(request.authorization()).startsWith("OSS4-HMAC-SHA256");
                 assertThat(request.authorization()).contains(ACCESS, "cn-hangzhou");
                 assertThat(request.token()).isEqualTo(TOKEN);
             });
-            assertThat(wire.requests.stream().filter(request -> request.query() != null)
-                    .map(MetadataRequest::query)).anyMatch(query -> query.contains("continuation-token="));
-            wire.foreign = true;
+            // The shared OSS provider requires TLS. An HTTP metadata test is not qualification
+            // for the new shared listing path.
             assertThatThrownBy(() -> io.listPrefix(ROOT + "/index").iterator().hasNext())
-                    .hasMessageContaining("escaped its exact directory");
+                    .hasMessageContaining("HTTPS origin");
+        }
+    }
+
+    @TempDir Path directory;
+
+    @Test
+    @Timeout(90)
+    void sharedOssV2ProviderListsBoundedPagesOverActualTls() throws Exception {
+        try (var authority = new TestTlsAuthority(directory)) {
+            var identity = authority.issue("iceberg-oss", "localhost", false);
+            var serverContext = TestHttpsEndpoint.serverContext(authority.root(), identity);
+            try (var wire = new MetadataWire(serverContext)) {
+                var provider = new OssObjectStoreAccessorProvider(
+                        new StaticCredentialsProvider(ACCESS, "fixture-secret", TOKEN),
+                        TestHttpsEndpoint.trustContext(authority.root()));
+                try (var listing = new IcebergObjectListing(ROOT,
+                        IcebergStorageProfile.from(ROOT, StorageType.OSS, configuration(wire.endpoint())), provider)) {
+                    var listed = StreamSupport.stream(listing.list(ROOT + "/index").spliterator(), false).toList();
+                    assertThat(listed).extracting(org.apache.iceberg.io.FileInfo::location)
+                            .containsExactly(ROOT + "/index/a", ROOT + "/index/b");
+                    assertThat(wire.requests).allSatisfy(request -> {
+                        assertThat(request.authorization()).startsWith("OSS4-HMAC-SHA256");
+                        assertThat(request.authorization()).contains(ACCESS, "cn-hangzhou");
+                        assertThat(request.token()).isEqualTo(TOKEN);
+                    });
+                    assertThat(wire.requests).hasSize(2);
+                    assertThat(wire.requests.get(1).query()).contains("continuation-token=");
+                    wire.foreign = true;
+                    assertThatThrownBy(() -> listing.list(ROOT + "/index").iterator().hasNext())
+                            .hasMessageContaining("outside the requested scope");
+                    assertThatThrownBy(() -> listing.list(ROOT + "-sibling/index"))
+                            .hasMessageContaining("outside its exact scoped warehouse");
+                }
+                assertThatThrownBy(() -> provider.accessor(null)).hasMessageContaining("provider is closed");
+            }
         }
     }
 
@@ -89,7 +137,7 @@ class IcebergOssStorageContractTest {
         return Map.copyOf(config);
     }
 
-    private record MetadataRequest(String path, String query, String authorization, String token) {}
+    private record MetadataRequest(String method, String path, String query, String authorization, String token) {}
 
     private static final class MetadataWire implements AutoCloseable {
         private final HttpServer server;
@@ -97,23 +145,38 @@ class IcebergOssStorageContractTest {
         private volatile boolean foreign;
 
         private MetadataWire() throws IOException {
-            server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            this(null);
+        }
+
+        private MetadataWire(SSLContext tls) throws IOException {
+            if (tls == null) {
+                server = HttpServer.create(new InetSocketAddress("localhost", 0), 0);
+            } else {
+                var https = HttpsServer.create(new InetSocketAddress("localhost", 0), 0);
+                https.setHttpsConfigurator(new HttpsConfigurator(tls));
+                server = https;
+            }
             server.createContext("/", this::handle);
             server.start();
         }
 
         private String endpoint() {
-            return "http://127.0.0.1:" + server.getAddress().getPort();
+            return (server instanceof HttpsServer ? "https" : "http") + "://localhost:" + server.getAddress().getPort();
         }
 
         private void handle(HttpExchange exchange) throws IOException {
             try (exchange) {
                 String path = exchange.getRequestURI().getPath();
                 String query = exchange.getRequestURI().getQuery();
-                requests.add(new MetadataRequest(path, query, exchange.getRequestHeaders().getFirst("Authorization"),
+                requests.add(new MetadataRequest(exchange.getRequestMethod(), path, query,
+                        exchange.getRequestHeaders().getFirst("Authorization"),
                         exchange.getRequestHeaders().getFirst("x-oss-security-token")));
                 var headers = exchange.getResponseHeaders();
                 headers.set("x-oss-request-id", "fixture-request");
+                if ("DELETE".equals(exchange.getRequestMethod())) {
+                    exchange.sendResponseHeaders(204, -1);
+                    return;
+                }
                 if (query != null && query.contains("list-type=2")) {
                     boolean second = query.contains("continuation-token=");
                     String key = foreign ? "root/index-sibling/a" : second ? "root/index/b" : "root/index/a";

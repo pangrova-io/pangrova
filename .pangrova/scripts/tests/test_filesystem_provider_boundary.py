@@ -10,11 +10,7 @@ NATIVE_SDK = re.compile(r'^\s*#\s*include\s*[<"](?:aws/s3/|alibabacloud/oss/)', 
 # Existing transition boundaries, not permission for new callers. Remove entries
 # as each consumer moves to the filesystem contract; never add business logic here.
 TRANSITION_JAVA = frozenset({
-    'pangrova-connector/pangrova-connector-iceberg/src/main/java/org/pangrova/connector/iceberg/IcebergOssStorage.java',
-    'pangrova-connector/pangrova-connector-iceberg/src/main/java/org/pangrova/connector/iceberg/IcebergS3Storage.java',
     'pangrova-shuffle/pangrova-shuffle-service/src/main/java/org/pangrova/shuffle/server/S3ShuffleObjectStorage.java',
-    'pangrova-worker/src/main/java/org/pangrova/worker/copy/CopySourceStagingCommand.java',
-    'pangrova-worker/src/main/java/org/pangrova/worker/copy/S3VersionedCopyStager.java',
 })
 JAVA_ADAPTERS = (
     'pangrova-filesystem/pangrova-filesystem-s3/src/main/java/',

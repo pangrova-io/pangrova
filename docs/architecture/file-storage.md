@@ -13,10 +13,13 @@ object identity, streaming and resource lifetime belong to its contracts; S3 and
 OSS are distinct providers, not interchangeable URI aliases. SQL planning, catalog
 control, FILE/Blob, Dataset and index code must not instantiate provider SDK clients.
 An official table-format FileIO is an adapter boundary, not a reason to duplicate
-provider routing or transfer logic in format operations. The existing direct SDK
-references in scoped Iceberg FileIO, Worker COPY and Shuffle are tracked transition
-exceptions; the repository test prevents introducing new downstream SDK clients
-while those consumers migrate to the shared contracts. Native SDK headers remain
+provider routing or transfer logic in format operations. Iceberg prefix listing
+uses the shared filesystem provider SPI; its official SDK FileIO retains logical
+key deletion, which is not the same contract as physical deletion of a selected
+object version. The scoped Iceberg format adapter uses provider-owned SDK client construction and
+shared listing. Worker COPY uses provider-neutral exact revision and transfer
+contracts. Shuffle's existing direct SDK references remain a tracked transition
+exception; the repository test prevents reintroducing downstream SDK clients. Native SDK headers remain
 confined to Native provider adapters.
 
 | Artifact | Owns | Boundary |

@@ -4,6 +4,7 @@ import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.filesystem.api.profile.StorageProfile;
+import org.pangrova.filesystem.s3.object.S3ObjectStoreAccessor;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.filesystem.s3.blob.S3BlobStorage;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
@@ -67,6 +68,7 @@ class S3VersionedCopyStagerTimeoutTest {
                 int contentLength = trickle ? 100 : 2;
                 exchange.getResponseHeaders().set("Content-Length", Integer.toString(contentLength));
                 if ("HEAD".equals(exchange.getRequestMethod())) {
+                    exchange.getResponseHeaders().set("Last-Modified", "Wed, 21 Oct 2015 07:28:00 GMT");
                     exchange.sendResponseHeaders(200, -1);
                     return;
                 }
@@ -115,12 +117,12 @@ class S3VersionedCopyStagerTimeoutTest {
                     "managed-copy", "us-east-1", null, "copy",
                     new S3BlobStorage.Encryption(ServerSideEncryption.AES256, ""), "", true));
             Path drafts = temporaryDirectory.resolve("drafts");
-            var stager = new S3VersionedCopyStager(source, managed, drafts, 1024,
+            var stager = new VersionedCopyStager(managed, drafts, 1024,
                     stageWallTime);
             var profile = new StorageProfile("incoming", StorageType.S3, "source-copy",
-                    "data/", "", "us-east-1", Map.of(), Map.of());
+                    "data/", "http://127.0.0.1:" + server.getAddress().getPort(), "us-east-1", Map.of(), Map.of("path-style-access", "true"));
             long started = System.nanoTime();
-            assertThatThrownBy(() -> stager.stage(profile,
+            assertThatThrownBy(() -> stager.stage(S3ObjectStoreAccessor.forScopedClient(source, profile), profile,
                     "s3://source-copy/data/part.parquet", "tenant-one", budget()))
                     .isInstanceOf(IOException.class);
             stageElapsed = Duration.ofNanos(System.nanoTime() - started);

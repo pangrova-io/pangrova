@@ -53,6 +53,23 @@ message Checksum {
   bytes digest = 2;
 }
 
+// Exact versioned storage identity. The non-secret scope digest is computed
+// by the owning storage authority; it is not a capability or content checksum.
+// This standalone contract is not yet admitted by Native task/source envelopes.
+message ExactObjectRevisionRef {
+  enum Provider {
+    PROVIDER_UNSPECIFIED = 0;
+    PROVIDER_S3 = 1;
+    PROVIDER_OSS = 2;
+  }
+  Provider provider = 1;
+  bytes scope_sha256 = 2;
+  string object_key = 3;
+  string version_id = 4;
+  // Presence is required, including for a genuine zero-byte object.
+  optional uint64 size_bytes = 5;
+}
+
 // One bounded fragment of a complete serialized columnar batch. The same
 // contract is shared by runtime/JNI and network shuffle transports so batch
 // ordering, integrity, and reassembly cannot drift between data-plane hops.

@@ -287,6 +287,8 @@ impl PhysicalFileReader {
         let metadata = FileReader::read_all_metadata(&file)
             .await
             .map_err(|error| error.to_string())?;
+        let schema: arrow_schema::Schema = metadata.file_schema.as_ref().into();
+        crate::blob_contract::require_physical_file_schema(&schema)?;
         if metadata.num_rows != scan.physical_rows {
             return Err("Physical file row count differs from its table snapshot".into());
         }

@@ -15,6 +15,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.profile.StorageProfile;
@@ -74,6 +75,60 @@ class OssObjectStoreAccessorHttpTest {
             try (var input = accessor.openRange(location, "part", 0, -1, replacement.immutableVersionId())) {
                 assertThat(input.readAllBytes()).containsExactly(second);
             }
+        }
+    }
+
+    @Test
+    void typedReceiptRemainsBoundToHistoricalVersionAndStorageRoute() throws Exception {
+        var profile = profile("files");
+        var location = new ObjectLocation(profile, "files");
+        try (var provider = provider()) {
+            var accessor = provider.accessor(profile);
+            assertThat(accessor.supportsExactVersionReads()).isTrue();
+            http.putVersion = "first-version";
+            accessor.put(location, "part", new ByteArrayInputStream(new byte[]{1, 2, 3, 4}), 4, null);
+            var receipt = accessor.headExactVersion(location, "part");
+            assertThat(receipt.provider()).isEqualTo(StorageType.OSS);
+            assertThat(receipt.objectKey()).isEqualTo("files/part");
+            http.putVersion = "second-version";
+            accessor.put(location, "part", new ByteArrayInputStream(new byte[]{9, 8, 7, 6}), 4, null);
+            int heads = http.heads.get();
+            int gets = http.gets.get();
+            var other = new ExactObjectRevision(StorageType.S3, receipt.scopeSha256(), receipt.objectKey(),
+                    receipt.versionId(), receipt.sizeBytes());
+            assertThatThrownBy(() -> accessor.openRevisionRange(location, other, 0, 0))
+                    .isInstanceOf(PangrovaException.class);
+            assertThatThrownBy(() -> accessor.openRevisionRange(
+                    new ObjectLocation(profile, "files/nested"), receipt, 0, 0))
+                    .isInstanceOf(PangrovaException.class);
+            // The provider-specific 1023-byte OSS key bound remains in the OSS implementation.
+            var oversized = new ExactObjectRevision(StorageType.OSS, receipt.scopeSha256(),
+                    "files/" + "a".repeat(1018), receipt.versionId(), receipt.sizeBytes());
+            assertThatThrownBy(() -> accessor.openRevisionRange(location, oversized, 0, 0))
+                    .isInstanceOf(PangrovaException.class);
+            assertThat(http.heads).hasValue(heads);
+            assertThat(http.gets).hasValue(gets);
+            var stat = accessor.statRevision(location, receipt);
+            assertThat(stat.immutableVersionId()).isEqualTo("first-version");
+            assertThat(stat.etag()).isNotBlank();
+            assertThat(stat.size()).isEqualTo(4);
+            try (var input = accessor.openRevisionRange(location, receipt, 1, 2)) {
+                assertThat(input.readAllBytes()).containsExactly(2, 3);
+            }
+            assertThat(http.heads).hasValue(heads + 1);
+            assertThat(http.gets).hasValue(gets + 1);
+            http.forgedRangeStatus = true;
+            assertThatThrownBy(() -> accessor.openRevisionRange(location, receipt, 1, 2))
+                    .isInstanceOf(PangrovaException.class);
+            http.forgedRangeStatus = false;
+            var wrongSize = location.exactRevision("part", receipt.versionId(), 5);
+            assertThatThrownBy(() -> accessor.statRevision(location, wrongSize)).isInstanceOf(PangrovaException.class);
+            http.putVersion = "empty-version";
+            accessor.put(location, "empty", new ByteArrayInputStream(new byte[0]), 0, null);
+            var empty = location.exactRevision("empty", "empty-version", 0);
+            int beforeEmpty = http.heads.get();
+            assertThat(accessor.statRevision(location, empty).size()).isZero();
+            assertThat(http.heads).hasValue(beforeEmpty + 1);
         }
     }
 

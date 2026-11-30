@@ -57,6 +57,82 @@ The file format version V2.0 is not the Blob v2 logical type. The current upstre
 `lance.blob.v2` extension and descriptor layout requiring file version 2.2 or later.
 The pinned fixture uses older blob-marked binary metadata and does not test this extension.
 
+### Independently qualified upstream Blob v2 and stable-row oracle
+
+The separate official **PyLance 14.0.2 / PyArrow 20.0.0** fixture tests file format 2.2.
+It does not change the pinned Pangrova runtime or activate any connector capability.
+This is the reproduction target for the eventual full dependency cohort upgrade.
+
+Run in an isolated Python environment:
+
+```sh
+python -m venv .lance-oracle
+. .lance-oracle/bin/activate
+python -m pip install -r pangrova-worker-native/lance-ffi/sdk-tests/requirements-blob-v2-oracle.txt
+python pangrova-worker-native/lance-ffi/sdk-tests/blob_v2_format_oracle.py
+```
+
+The oracle exercises actual upstream SDK behavior:
+
+- Descriptor kinds 0–5, distinct null and empty values, Inline/Packed/Dedicated placement,
+  externally referenced ranges, and both implicit and explicit managed storage bases.
+- Bounded blob reads and a small exact range beyond 5 GiB, using a sparse local source.
+  This validates large offsets and range semantics, not 5 GiB end-to-end throughput.
+- Managed reference preservation across compaction and an exact historical reopen. Managed
+  ingestion preserves copied bytes after the source is replaced; a historical external
+  reference still reads the replaced source when only its URI was recorded.
+- Stable SDK row IDs surviving update, delete, add/rename column and compaction, while physical
+  row addresses change. The original snapshot and its original schema remain independently readable.
+
+These are **upstream fixture** observations, not Pangrova Native/JNI or real S3/OSS qualification.
+The format integration must use the existing filesystem SPI for both providers, with exact
+storage revision evidence, bounded ranges and provider configuration resolved by the shared
+storage authority. Format logic may interpret descriptors and base identities; it must not
+construct provider-specific clients, infer deletion rights from paths, or use a mutable URI as
+an immutable external snapshot. External content is never part of managed physical reclamation.
+
+Before enabling Blob v2 or stable-row mutation, the owned SDK upgrade must qualify the ABI,
+Arrow and Object Store dependency cohort, descriptor/schema compatibility, every supported
+physical reference and exact provider-version receipt, durable snapshot/owner retention, and
+production SQL/Native round trips. Every live range retains its entire physical storage
+object; uncertain inventory or retention evidence must hold it. The current Pangrova logical
+row ID allocation contract is distinct from the upstream SDK's row ID and cannot be activated
+solely by a successful fixture.
+
+The upstream [Blob v2 specification](https://lance.org/format/table/blob/) and
+[Row ID and lineage specification](https://lance.org/format/table/row_id_lineage/) define the reference
+semantics. The pinned runtime remains authoritative for supported capabilities.
+
+### Pinned-runtime Blob semantics fence
+
+The exact SDK source cohorts differ at the storage contract boundary:
+
+| Contract | Pinned 0.20.0 | Qualified upstream 14.0.2 candidate |
+|---|---|---|
+| Arrow Rust / Object Store | 53 / 0.10.2 | 58 / 0.14.2 |
+| File versions exposed by the SDK | Legacy, 2.0, 2.1 | Includes 2.2 and its Blob v2 encoder |
+| Blob representation | Legacy binary field marker and two-field position/size descriptor | Semantic `lance.blob.v2` logical extension and five-field physical descriptor |
+| Managed storage | Legacy storage class and Blob dataset metadata | Managed Blob manifest feature flag and explicit/implicit descriptor bases |
+
+See the exact published source:
+[0.20.0 field contract](https://docs.rs/crate/lance-core/0.20.0/source/src/datatypes.rs),
+[0.20.0 file versions](https://docs.rs/crate/lance-encoding/0.20.0/source/src/version.rs),
+and [14.0.2 feature flags](https://docs.rs/crate/lance-table/14.0.2/source/src/feature_flags.rs).
+The modern crate cohort requires Rust 1.94+; the repository's newer toolchain does not
+remove the Arrow, Object Store, Native ABI or persisted-format compatibility work.
+
+The legacy schema fingerprint deliberately excludes non-semantic Arrow metadata. Blob
+extension names and storage policies are semantic, however. Native schema admission,
+writer admission, manifest preparation, and accepted dataset reads therefore recognize
+and reject unsupported Blob v2 declarations before that compatibility fingerprint can
+interpret them as ordinary structures. The physical-file route separately rejects modern
+Blob descriptors and policies while preserving its existing legacy format behavior.
+
+A regular SQL struct of the same physical Arrow shape remains a regular struct when it
+has no Blob semantics. The existing ordinary schema hash and accepted snapshot identity
+stay unchanged. A governed Pangrova `FILE` reference is also not the Lance Blob v2 logical
+extension. No new storage provider route or physical reclamation authority is introduced.
+
 ### Legacy null normalization
 
 The independent Legacy fixture confirms that the pinned SDK normalizes a null `LIST` parent

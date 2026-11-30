@@ -157,6 +157,8 @@ pub(crate) fn managed_data_objects(manifest: &Manifest) -> Result<HashSet<String
     if manifest.index_section.is_some() || manifest.blob_dataset_version.is_some() {
         return Err("Managed SQL source contains unsupported SDK index/blob objects".into());
     }
+    let schema: arrow_schema::Schema = (&manifest.schema).into();
+    crate::blob_contract::require_managed_dataset_schema(&schema)?;
     data_objects(&manifest.fragments)
 }
 
@@ -187,6 +189,8 @@ async fn aggregate(storage: &StorageContext, inputs: &Inputs, fingerprint: &str)
         match transaction.operation {
             Operation::Append { fragments } => combined.extend(fragments),
             Operation::Overwrite { fragments, schema, config_upsert_values } => {
+                let physical_schema: arrow_schema::Schema = (&schema).into();
+                crate::blob_contract::require_managed_dataset_schema(&physical_schema)?;
                 if config_upsert_values.is_some_and(|values| !values.is_empty()) { return Err("SQL sidecar mutates SDK config".into()); }
                 if overwrite_schema.as_ref().is_some_and(|value| value != &schema) { return Err("Winning schemas disagree".into()); }
                 overwrite_schema = Some(schema);
