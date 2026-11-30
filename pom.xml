@@ -168,7 +168,7 @@
         <pangrova.function-contract.python>python3</pangrova.function-contract.python>
         <!-- All real SDK fixture consumers use the same explicitly built Native tool. -->
         <pangrova.lance.fixture.tool>${maven.multiModuleProjectDirectory}/pangrova-worker-native/build/pangrova_lance_fixture_tool</pangrova.lance.fixture.tool>
-        <checkstyle.version>10.12.7</checkstyle.version>
+        <checkstyle.version>14.4.0</checkstyle.version>
         <spotbugs-maven-plugin.version>4.8.3.1</spotbugs-maven-plugin.version>
         <spotbugs.version>4.8.3</spotbugs.version>
         <kafka.version>3.7.0</kafka.version>
