@@ -8,6 +8,7 @@ import org.pangrova.indexing.build.DataFileInfo;
 import org.pangrova.indexing.build.IndexBuildCoordinator;
 import org.pangrova.indexing.build.IndexBuildResult;
 import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
+import org.pangrova.persistence.indexing.api.metadata.IndexGenerationFormat;
 import org.pangrova.connector.api.index.ColumnValueReader;
 import org.pangrova.connector.api.index.FileSystemAccessor;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
@@ -40,7 +41,7 @@ final class IndexGenerationRefresher {
         requireSourceSnapshot(sourceSnapshot);
         IndexMetadataStore store = deps.metadataStore();
         if (!input.forceReplacement()
-                && isAlreadyPublished(store, descriptor.indexId(), sourceSnapshot)) {
+                && isAlreadyPublished(store, descriptor, sourceSnapshot)) {
             return true;
         }
         IndexBuildCoordinator coordinator = deps.buildServices().dataSkipping();
@@ -99,6 +100,12 @@ final class IndexGenerationRefresher {
                     if (active.generation() != descriptor.generation()) {
                         throw new IllegalStateException(
                                 "Active index generation differs from refresh base: " + descriptor.indexId());
+                    }
+                    if (!IndexGenerationFormat.permitsScalarProjection(descriptor, active.format().writerBuildId())) {
+                        if (!input.forceReplacement()) {
+                            throw new IllegalStateException("Legacy composite scalar keys require a full rebuild");
+                        }
+                        return 0L;
                     }
                     return copyReusableMappings(store, descriptor, rebuilding, input);
                 })
@@ -168,9 +175,12 @@ final class IndexGenerationRefresher {
     }
 
     private static boolean isAlreadyPublished(
-            IndexMetadataStore store, String indexId, String sourceSnapshot) {
-        return store.findActiveIndexGeneration(indexId)
-                .filter(manifest -> manifest.sourceSnapshot().equals(sourceSnapshot))
+            IndexMetadataStore store, IndexDescriptor descriptor, String sourceSnapshot) {
+        return store.findActiveIndexGeneration(descriptor.indexId())
+                .filter(manifest -> manifest.generation() == descriptor.generation()
+                        && manifest.sourceSnapshot().equals(sourceSnapshot)
+                        && IndexGenerationFormat.permitsScalarProjection(
+                                descriptor, manifest.format().writerBuildId()))
                 .isPresent();
     }
 

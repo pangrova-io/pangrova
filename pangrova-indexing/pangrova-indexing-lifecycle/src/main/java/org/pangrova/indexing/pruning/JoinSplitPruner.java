@@ -46,29 +46,9 @@ public final class JoinSplitPruner {
                                       Map<String, List<FileColumnStatistics>> probeStats,
                                       String joinColumn,
                                       Comparable<Object> buildMin, Comparable<Object> buildMax) {
-        FileColumnStatistics stats = findStats(split, probeStats, joinColumn);
-        if (stats == null) {
-            return false;
-        }
-        Comparable<Object> fileMin = (Comparable<Object>) stats.minValue();
-        Comparable<Object> fileMax = (Comparable<Object>) stats.maxValue();
-        if (fileMin == null || fileMax == null) {
-            return false;
-        }
-        return fileMax.compareTo(buildMin) < 0 || fileMin.compareTo(buildMax) > 0;
-    }
-
-    private static FileColumnStatistics findStats(
-            ConnectorSplit split,
-            Map<String, List<FileColumnStatistics>> statsMap,
-            String column) {
-        for (String path : split.dataFilePaths()) {
-            List<FileColumnStatistics> colStats = statsMap.get(path);
-            if (colStats == null) continue;
-            for (FileColumnStatistics s : colStats) {
-                if (column.equals(s.columnName())) return s;
-            }
-        }
-        return null;
+        var range = SplitColumnRange.complete(split, probeStats, joinColumn);
+        return range != null && range.matches(buildMin) && range.matches(buildMax)
+                && buildMin.compareTo(buildMax) <= 0
+                && (range.max().compareTo(buildMin) < 0 || range.min().compareTo(buildMax) > 0);
     }
 }

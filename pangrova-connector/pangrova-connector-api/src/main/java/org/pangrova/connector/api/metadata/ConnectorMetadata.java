@@ -169,6 +169,12 @@ public interface ConnectorMetadata
         addColumn(session, table, columnName, columnType);
     }
 
+    /** Adds an exact typed declaration; older connectors retain their existing scalar overload. */
+    default void addColumn(ConnectorSession session, ConnectorTableHandle table, ConnectorTableMetadata.Column column,
+                           Map<String, String> structuralProperties, Object defaultValue) {
+        addColumn(session, table, column.name(), column.type(), defaultValue);
+    }
+
     /**
      * Drops a column from an existing table.
      *

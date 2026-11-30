@@ -44,6 +44,12 @@ final class LanceCatalogStore {
         authority.create(state(table));
     }
 
+    void replaceUnpublishedDefinition(LanceTableHandle expected, LanceTableHandle next) {
+        requireCatalog(expected.catalog());
+        requireCatalog(next.catalog());
+        authority.replaceUnpublishedDefinition(state(expected), state(next));
+    }
+
     LanceTableHandle load(String catalog, String tenant, SchemaTableName table) {
         requireCatalog(catalog);
         return authority.load(new SourceTableKey(tenant, table))

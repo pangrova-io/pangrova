@@ -21,6 +21,11 @@ public interface ManagedSourceCatalog {
     void drop(SourceTableState expected);
     SourceSnapshot snapshot(SourceTableState selector);
 
+    /** Atomically replaces an empty, never-published table definition under its exact expected head. */
+    default void replaceUnpublishedDefinition(SourceTableState expected, SourceTableState next) {
+        throw new UnsupportedOperationException("Unpublished source schema evolution is unsupported");
+    }
+
     /** Metadata only; the connector must supply actual exact-version Native observation before calling. */
     default void registerExternal(ExternalSourceRegistration registration) {
         throw new UnsupportedOperationException("External source registration is unsupported");

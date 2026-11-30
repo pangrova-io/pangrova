@@ -1,7 +1,5 @@
 package org.pangrova.persistence.catalog.postgresql.catalog;
 
-import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
-
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
@@ -36,6 +34,69 @@ class PostgresCatalogDeploymentRepositoryTest {
     static void initSchema() throws SQLException {
         dataSource = MigratedPostgres.create();
         store = new PostgresCatalogDeploymentRepository(dataSource);
+    }
+
+    @Test
+    void startupSeedConcurrentReplayDriftAlterDropAndRecreate() throws Exception {
+        var first = seed("startup_ha", "initial");
+        var peer = seed(first.name(), "initial");
+        var gate = new java.util.concurrent.CountDownLatch(1);
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var a = pool.submit(() -> {
+                gate.await();
+                return store.seedCatalog(first);
+            });
+            var b = pool.submit(() -> {
+                gate.await();
+                return store.seedCatalog(peer);
+            });
+            gate.countDown();
+            assertThat(List.of(a.get(10, TimeUnit.SECONDS), b.get(10, TimeUnit.SECONDS)))
+                    .containsExactlyInAnyOrder(true, false);
+        } finally {
+            pool.shutdownNow();
+        }
+        var original = store.findStartupSeed(first.name()).orElseThrow();
+        assertThat(original.sameDefinition(first)).isTrue();
+        assertThat(store.getCatalogDescriptor(first.name())).contains(original);
+        var altered = new CatalogDescriptor(first.name(), first.type(), first.provider(), first.state(),
+                Map.of("warehouse", "changed"), "", first.allowedTenants(), original.incarnationId(), 2);
+        store.saveCatalogDescriptor(altered);
+        assertThat(store.seedCatalog(peer)).isFalse();
+        assertThat(store.getCatalogDescriptor(first.name())).contains(altered);
+        assertThatThrownBy(() -> store.seedCatalog(seed(first.name(), "drift"))).hasMessageContaining("differs");
+        assertThat(store.deleteCatalogDescriptor(altered.identity())).isTrue();
+        assertThat(store.seedCatalog(first)).isFalse();
+        assertThat(store.getCatalogDescriptor(first.name())).isEmpty();
+        var replacement = seed(first.name(), "sql");
+        store.saveCatalogDescriptor(replacement);
+        assertThat(store.seedCatalog(first)).isFalse();
+        assertThat(store.getCatalogDescriptor(first.name())).contains(replacement);
+        try (var conn = dataSource.getConnection(); var ps = conn.prepareStatement(
+                "DELETE FROM catalog_descriptor_revisions WHERE name=? AND incarnation_id=? AND revision=1")) {
+            ps.setString(1, original.name());
+            ps.setString(2, original.incarnationId());
+            assertThatThrownBy(ps::executeUpdate).isInstanceOf(SQLException.class);
+        }
+    }
+
+    @Test
+    void startupSeedNeverAdoptsPreviouslyRegisteredSqlNames() {
+        var original = seed("startup_sql_owner", "sql");
+        var proposed = seed(original.name(), "startup");
+        store.saveCatalogDescriptor(original);
+        assertThatThrownBy(() -> store.seedCatalog(proposed)).hasMessageContaining("belongs to SQL");
+        assertThat(store.findStartupSeed(original.name())).isEmpty();
+        assertThat(store.deleteCatalogDescriptor(original.identity())).isTrue();
+        assertThatThrownBy(() -> store.seedCatalog(proposed)).hasMessageContaining("belongs to SQL");
+        assertThat(store.findStartupSeed(original.name())).isEmpty();
+        assertThat(store.getCatalogDescriptor(original.name())).isEmpty();
+    }
+
+    private static CatalogDescriptor seed(String name, String location) {
+        return new CatalogDescriptor(name, CatalogType.CONNECTOR, "iceberg", CatalogState.ACTIVE,
+                Map.of("warehouse", location), "", Set.of("tenant"));
     }
 
     @Test
@@ -222,9 +283,9 @@ class PostgresCatalogDeploymentRepositoryTest {
                 first.name(), first.incarnationId(), 2)).contains(second);
     }
 
-    private static boolean waitForHistoryInsertLock(DataSource dataSource) throws Exception {
+    private static boolean waitForHistoryInsertLock(DataSource source) throws Exception {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-        try (Connection reader = dataSource.getConnection();
+        try (Connection reader = source.getConnection();
                 var ps = reader.prepareStatement("SELECT count(*) FROM pg_locks "
                         + "WHERE relation='catalog_descriptor_revisions'::regclass AND NOT granted")) {
             while (System.nanoTime() < deadline) {

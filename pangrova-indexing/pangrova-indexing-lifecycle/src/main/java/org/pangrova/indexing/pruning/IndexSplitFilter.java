@@ -113,7 +113,7 @@ public final class IndexSplitFilter implements AutoCloseable {
         }
 
         List<String> dataFilePaths = splits.stream()
-                .flatMap(split -> split.dataFilePaths().stream())
+                .flatMap(split -> split.indexPruningFilePaths().stream())
                 .distinct().toList();
         long metadataStart = System.nanoTime();
         Map<String, IndexFileSelection> selections = new HashMap<>();
@@ -225,7 +225,7 @@ public final class IndexSplitFilter implements AutoCloseable {
         List<ConnectorSplit> result = new ArrayList<>(splits.size());
         int l0PruneCount = 0;
         for (ConnectorSplit split : splits) {
-            List<String> filePaths = split.dataFilePaths();
+            List<String> filePaths = split.indexPruningFilePaths();
             if (filePaths.isEmpty() || shouldSkipL1Eval(l0PruneCount, splits.size())) {
                 result.add(split);
                 continue;
@@ -272,7 +272,7 @@ public final class IndexSplitFilter implements AutoCloseable {
         List<ConnectorSplit> survivors = new ArrayList<>(splits.size());
         int pruneCount = 0;
         for (ConnectorSplit split : splits) {
-            List<String> filePaths = split.dataFilePaths();
+            List<String> filePaths = split.indexPruningFilePaths();
             if (filePaths.isEmpty() || !tryL0PruneAllFiles(filePaths, indexHints, ctx)) {
                 survivors.add(split);
             } else {
@@ -286,7 +286,7 @@ public final class IndexSplitFilter implements AutoCloseable {
                                             SplitEvalContext ctx) {
         List<CompletableFuture<ConnectorSplit>> futures = survivors.stream()
                 .map(split -> CompletableFuture.supplyAsync(
-                        () -> evaluateAndWrapSplit(split, split.dataFilePaths(),
+                        () -> evaluateAndWrapSplit(split, split.indexPruningFilePaths(),
                                 indexHints, ctx), evalPool))
                 .toList();
         return collectL1Results(survivors, futures);

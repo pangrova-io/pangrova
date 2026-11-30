@@ -1,6 +1,7 @@
 package org.pangrova.persistence.indexing.api.metadata;
 
 import org.pangrova.common.api.annotation.Experimental;
+import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 
 import static org.pangrova.common.validation.Preconditions.requireText;
 
@@ -12,6 +13,19 @@ public record IndexGenerationFormat(
         int minorVersion,
         String schemaSha256,
         String writerBuildId) {
+
+    /** Semantic writer identity: composite scalar keys use the declared index column order. */
+    public static final String ORDERED_SCALAR_WRITER = "pangrova-scalar-declared-projection-v1";
+
+    /** Native retrieval and single-column scalar artifacts do not depend on this guarantee. */
+    public static boolean requiresOrderedWriter(IndexDescriptor descriptor) {
+        return !descriptor.indexType().requiresNativeArtifact() && descriptor.columnNames().size() > 1;
+    }
+
+    /** Unknown or missing writer provenance cannot establish composite scalar key semantics. */
+    public static boolean permitsScalarProjection(IndexDescriptor descriptor, String writerBuildId) {
+        return !requiresOrderedWriter(descriptor) || ORDERED_SCALAR_WRITER.equals(writerBuildId);
+    }
 
     public IndexGenerationFormat {
         requireText(formatId, "formatId");

@@ -24,7 +24,8 @@ public final class IndexGenerationPublisher {
                 IndexSerializer.ARTIFACT_FORMAT_MAJOR_VERSION,
                 IndexSerializer.ARTIFACT_FORMAT_MINOR_VERSION,
                 IndexSerializer.ARTIFACT_FORMAT_SCHEMA_SHA256,
-                IndexSerializer.WRITER_BUILD_ID);
+                IndexGenerationFormat.requiresOrderedWriter(descriptor)
+                        ? IndexGenerationFormat.ORDERED_SCALAR_WRITER : IndexSerializer.WRITER_BUILD_ID);
         return store.publishIndexGeneration(new IndexPublicationRequest(
                 descriptor.indexId(), descriptor.indexId(), descriptor.generation(),
                 descriptor.buildSnapshotId(), descriptor.indexType().name(),

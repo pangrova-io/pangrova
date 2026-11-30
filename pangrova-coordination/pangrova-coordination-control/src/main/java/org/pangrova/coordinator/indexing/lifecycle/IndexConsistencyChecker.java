@@ -5,6 +5,7 @@ import org.pangrova.coordinator.indexing.ddl.IndexSourceAuthority;
 import org.pangrova.indexing.build.DataFileInfo;
 import org.pangrova.indexing.config.ConsistencyConfig;
 import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
+import org.pangrova.persistence.indexing.api.metadata.IndexGenerationFormat;
 import org.pangrova.persistence.indexing.api.metadata.IndexGenerationManifest;
 import org.pangrova.connector.api.index.SnapshotAwareMetadata;
 import org.pangrova.connector.api.index.SnapshotDataFile;
@@ -17,8 +18,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.Instant;
-import java.util.HashSet;
-import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -125,7 +124,9 @@ public final class IndexConsistencyChecker implements AutoCloseable {
                             descriptor.catalogName(), descriptor.schemaName(),
                             descriptor.tableName());
             if (snapshotMetadata == null) {
-                verifyWithoutSnapshotIdentity(descriptor);
+                if (descriptor.state() == IndexState.READY) {
+                    markReadyIndexStale(descriptor, "snapshot_metadata_unavailable");
+                }
                 return;
             }
             reconcileSnapshot(descriptor, config, fullReplacement, snapshotMetadata);
@@ -152,60 +153,56 @@ public final class IndexConsistencyChecker implements AutoCloseable {
             markReadyIndexStale(descriptor, "missing_active_generation_manifest");
             return;
         }
-        SnapshotCoverage coverage = loadSnapshotCoverage(
-                descriptor, snapshotMetadata, currentSnapshot, active);
-        recordCoverage(descriptor, config, currentSnapshot, coverage);
-        boolean currentManifest = active != null
-                && active.sourceSnapshot().equals(currentSnapshot);
-        if (!fullReplacement && coverage.isExact() && currentManifest) {
-            return;
+        if (active != null && !IndexGenerationFormat.permitsScalarProjection(
+                descriptor, active.format().writerBuildId())) {
+            if (!config.autoRebuildEnabled()) {
+                markReadyIndexStale(descriptor, "declared_projection_required");
+                return;
+            }
+            fullReplacement = true;
         }
-        refreshSnapshot(descriptor, config, fullReplacement, snapshotMetadata,
-                currentSnapshot, active, coverage);
-    }
-
-    private SnapshotCoverage loadSnapshotCoverage(
-            IndexDescriptor descriptor,
-            SnapshotAwareMetadata snapshotMetadata,
-            String currentSnapshot,
-            IndexGenerationManifest active) {
-        List<SnapshotDataFile> snapshotFiles =
-                snapshotMetadata.listFilesAtSnapshot(currentSnapshot);
-        // A drift-retired STALE Native generation has no reusable active base.
-        // Its recovery is a full replacement, not an assertion of exact coverage.
+        SnapshotAwareMetadata.SnapshotAdvance advance = null;
+        if (!fullReplacement && active != null && !active.sourceSnapshot().isBlank()
+                && !active.sourceSnapshot().equals(currentSnapshot)) {
+            try {
+                advance = snapshotMetadata.observeAdvance(active.sourceSnapshot(), currentSnapshot);
+            } catch (SnapshotExpiredException expired) {
+                // A retained current snapshot can still be rebuilt when the old lineage has expired.
+                LOG.info("action=index_base_snapshot_expired indexId={} snapshot={}",
+                        descriptor.indexId(), expired.snapshotId());
+            }
+        }
+        boolean forward = advance != null && advance.relation() == SnapshotRelation.LEFT_ANCESTOR;
+        var target = forward ? advance.targetFiles() : snapshotMetadata.listFilesAtSnapshot(currentSnapshot);
         boolean retiredForDrift = active == null && descriptor.state() == IndexState.STALE
                 && descriptor.indexType().requiresNativeArtifact()
                 && "native_source_snapshot_changed".equals(descriptor.staleReason());
-        Set<String> indexedFiles = retiredForDrift ? Set.of() : coverageReader.read(descriptor, active);
-        Set<String> currentFiles = snapshotFiles.stream()
-                .map(SnapshotDataFile::path)
-                .collect(java.util.stream.Collectors.toUnmodifiableSet());
-        return new SnapshotCoverage(snapshotFiles, currentFiles, indexedFiles);
+        var indexed = retiredForDrift ? Set.<String>of() : coverageReader.read(descriptor, active);
+        var coverage = new IndexSnapshotCoverage(target, indexed);
+        recordCoverage(descriptor, config, currentSnapshot, coverage);
+        boolean currentManifest = active != null && active.sourceSnapshot().equals(currentSnapshot);
+        if (!fullReplacement && coverage.exact() && currentManifest) return;
+        var delta = forward && coverage.proves(advance.delta()) ? advance.delta() : coverage.replacement();
+        refreshSnapshot(descriptor, config, fullReplacement || currentManifest, currentSnapshot, active, delta);
     }
 
     private void recordCoverage(
             IndexDescriptor descriptor,
             ConsistencyConfig config,
             String currentSnapshot,
-            SnapshotCoverage coverage) {
+            IndexSnapshotCoverage coverage) {
         double ratio = coverage.ratio();
         LOG.info("action=consistency_check indexId={} snapshot={} coverage={} total={} covered={}",
                 descriptor.indexId(), currentSnapshot, String.format("%.3f", ratio),
-                coverage.currentFiles().size(),
-                countCovered(coverage.currentFiles(), coverage.indexedFiles()));
+                coverage.total(), coverage.covered());
         if (ratio < config.rebuildThreshold() && lifecycleMetrics != null) {
             lifecycleMetrics.recordLowCoverage(descriptor.indexId(), ratio);
         }
     }
 
     private void refreshSnapshot(
-            IndexDescriptor descriptor,
-            ConsistencyConfig config,
-            boolean fullReplacement,
-            SnapshotAwareMetadata snapshotMetadata,
-            String currentSnapshot,
-            IndexGenerationManifest active,
-            SnapshotCoverage coverage) {
+            IndexDescriptor descriptor, ConsistencyConfig config, boolean forceReplacement,
+            String currentSnapshot, IndexGenerationManifest active, SnapshotFileDelta delta) {
         if (!config.autoRebuildEnabled()) {
             if (active != null && !active.sourceSnapshot().equals(currentSnapshot)
                     && descriptor.indexType().requiresNativeArtifact()
@@ -221,19 +218,12 @@ public final class IndexConsistencyChecker implements AutoCloseable {
                     active == null ? "none" : active.sourceSnapshot());
             return;
         }
-        SnapshotDelta delta = fullReplacement || active == null
-                || active.sourceSnapshot().isBlank()
-                ? SnapshotDelta.full(coverage.snapshotFiles(), coverage.indexedFiles())
-                : resolveDelta(snapshotMetadata, active, currentSnapshot,
-                        coverage.snapshotFiles(), coverage.currentFiles(), coverage.indexedFiles());
-        boolean currentManifest = active != null
-                && active.sourceSnapshot().equals(currentSnapshot);
         boolean refreshed = generationRefresher.refresh(
                 descriptor, new IndexRefreshInput(
                         currentSnapshot,
                         delta.added().stream()
                                 .map(IndexConsistencyChecker::toDataFileInfo).toList(),
-                        delta.removed(), fullReplacement || currentManifest));
+                        delta.removed(), forceReplacement));
         if (!refreshed) {
             LOG.info("action=consistency_refresh_deferred indexId={} snapshot={}",
                     descriptor.indexId(), currentSnapshot);
@@ -241,70 +231,6 @@ public final class IndexConsistencyChecker implements AutoCloseable {
         }
         if (lifecycleMetrics != null) {
             lifecycleMetrics.recordConsistencyRebuild();
-        }
-    }
-
-    private SnapshotDelta resolveDelta(
-            SnapshotAwareMetadata snapshotMetadata,
-            IndexGenerationManifest active,
-            String currentSnapshot,
-            List<SnapshotDataFile> currentSnapshotFiles,
-            Set<String> currentFiles,
-            Set<String> indexedFiles) {
-        try {
-            SnapshotRelation relation = snapshotMetadata.relation(
-                    active.sourceSnapshot(), currentSnapshot);
-            if (relation != SnapshotRelation.LEFT_ANCESTOR
-                    && relation != SnapshotRelation.SAME) {
-                LOG.warn("action=snapshot_lineage_changed indexId={} relation={} "
-                                + "action=full_replacement",
-                        active.indexId(), relation);
-                return SnapshotDelta.full(currentSnapshotFiles, indexedFiles);
-            }
-            SnapshotFileDelta connectorDelta = snapshotMetadata.diffFiles(
-                    active.sourceSnapshot(), currentSnapshot);
-            Set<String> addedPaths = connectorDelta.added().stream()
-                    .map(SnapshotDataFile::path)
-                    .collect(java.util.stream.Collectors.toUnmodifiableSet());
-            Set<String> removed = Set.copyOf(connectorDelta.removed());
-            Set<String> predicted = new HashSet<>(indexedFiles);
-            predicted.removeAll(removed);
-            predicted.addAll(addedPaths);
-            if (predicted.equals(currentFiles)) {
-                return new SnapshotDelta(
-                        connectorDelta.added(), connectorDelta.removed());
-            }
-            LOG.warn("action=snapshot_diff_validation_failed indexId={} "
-                            + "predictedFiles={} currentFiles={} action=full_replacement",
-                    active.indexId(), predicted.size(), currentFiles.size());
-        } catch (SnapshotExpiredException expired) {
-            LOG.warn("action=snapshot_diff_expired indexId={} snapshot={} "
-                            + "action=full_replacement",
-                    active.indexId(), expired.snapshotId());
-        }
-        return SnapshotDelta.full(currentSnapshotFiles, indexedFiles);
-    }
-
-    private void verifyWithoutSnapshotIdentity(IndexDescriptor descriptor) {
-        IndexMetadataStore store = deps.metadataStore();
-        IndexGenerationManifest active = store.findActiveIndexGeneration(
-                descriptor.indexId()).orElse(null);
-        if (active == null && descriptor.state() == IndexState.READY
-                && descriptor.indexType().requiresNativeArtifact()) {
-            markReadyIndexStale(descriptor, "missing_active_generation_manifest");
-            return;
-        }
-        // A drift-retired STALE Native generation has no reusable active base.
-        // Its recovery is a full replacement, not an assertion of exact coverage.
-        boolean retiredForDrift = active == null && descriptor.state() == IndexState.STALE
-                && descriptor.indexType().requiresNativeArtifact()
-                && "native_source_snapshot_changed".equals(descriptor.staleReason());
-        Set<String> indexedFiles = retiredForDrift ? Set.of() : coverageReader.read(descriptor, active);
-        List<String> currentDataFiles = resolveDataFiles(
-                descriptor.catalogName(), descriptor.schemaName(), descriptor.tableName());
-        if (!indexedFiles.equals(Set.copyOf(currentDataFiles))
-                && descriptor.state() == IndexState.READY) {
-            markReadyIndexStale(descriptor, "snapshot_identity_unavailable_with_file_drift");
         }
     }
 
@@ -317,53 +243,9 @@ public final class IndexConsistencyChecker implements AutoCloseable {
                 descriptor.indexId(), reason, updated);
     }
 
-    private static double computeCoverage(
-            Set<String> dataFiles, Set<String> indexedFiles) {
-        if (dataFiles.isEmpty()) {
-            return indexedFiles.isEmpty() ? 1.0 : 0.0;
-        }
-        return (double) countCovered(dataFiles, indexedFiles) / dataFiles.size();
-    }
-
-    private static int countCovered(
-            Set<String> dataFiles, Set<String> indexedFiles) {
-        return Math.toIntExact(dataFiles.stream().filter(indexedFiles::contains).count());
-    }
-
     private static DataFileInfo toDataFileInfo(SnapshotDataFile file) {
         return new DataFileInfo(
                 file.path(), file.rowCount(), file.sizeBytes(), file.format());
-    }
-
-    private record SnapshotDelta(
-            List<SnapshotDataFile> added, List<String> removed) {
-        private SnapshotDelta {
-            added = List.copyOf(added);
-            removed = List.copyOf(removed);
-        }
-
-        private static SnapshotDelta full(
-                List<SnapshotDataFile> currentFiles, Set<String> indexedFiles) {
-            return new SnapshotDelta(
-                    currentFiles, List.copyOf(indexedFiles));
-        }
-    }
-
-    private record SnapshotCoverage(
-            List<SnapshotDataFile> snapshotFiles,
-            Set<String> currentFiles,
-            Set<String> indexedFiles) {
-        private double ratio() {
-            return computeCoverage(currentFiles, indexedFiles);
-        }
-
-        private boolean isExact() {
-            return indexedFiles.equals(currentFiles);
-        }
-    }
-
-    private List<String> resolveDataFiles(String catalog, String schema, String table) {
-        return deps.accessorResolver().listDataFiles(catalog, schema, table);
     }
 
     @Override

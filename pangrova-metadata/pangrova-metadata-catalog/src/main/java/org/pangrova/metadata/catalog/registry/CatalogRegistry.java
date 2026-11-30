@@ -147,8 +147,8 @@ public class CatalogRegistry implements CatalogReadAccess {
     public void register(CatalogDescriptor descriptor) {
         synchronized (this) {
             if (catalogs.containsKey(descriptor.name()) || !registering.add(descriptor.name())) {
-                LOG.info("Catalog already registered, catalog={}, action=skip", descriptor.name());
-                return;
+                throw new org.pangrova.metadata.api.exception.CatalogAlreadyExistsException(
+                        "Catalog already exists or is being registered: " + descriptor.name());
             }
         }
         try {

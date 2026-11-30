@@ -29,7 +29,8 @@ public final class RecallEstimator {
 
     /**
      * Computes Recall@K: the fraction of ground-truth top-K results
-     * that appear among the first K returned positions. Duplicate results consume a position but never earn extra credit.
+     * that appear among the first K returned positions. Duplicate results consume a position
+     * but never earn extra credit.
      *
      * @param annRowIds    row IDs returned by the ANN search
      * @param groundTruth  row IDs returned by brute-force search (the baseline)

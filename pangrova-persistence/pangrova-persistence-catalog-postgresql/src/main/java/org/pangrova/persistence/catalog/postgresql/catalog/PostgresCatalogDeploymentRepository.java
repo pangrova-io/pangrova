@@ -28,7 +28,7 @@ import org.pangrova.persistence.catalog.postgresql.transaction.PostgresCatalogPe
 
 /** PostgreSQL implementation of {@link CatalogDeploymentRepository}; borrows the DataSource. */
 public final class PostgresCatalogDeploymentRepository extends PostgresCatalogPersistenceBase
-        implements CatalogDeploymentRepository {
+        implements CatalogDeploymentRepository, org.pangrova.persistence.catalog.api.catalog.CatalogStartupSeeds {
     private static final String INSERT_CATALOG_SQL =
             "INSERT INTO catalog_definitions (name, type, provider, state, properties, comment, "
                     + "allowed_tenants, incarnation_id, revision) VALUES (?,?,?,?,?,?,?,?,?) "
@@ -65,6 +65,52 @@ public final class PostgresCatalogDeploymentRepository extends PostgresCatalogPe
                 history.executeUpdate();
                 return true;
             }
+        });
+    }
+
+    private static final String SELECT_SEED = "SELECT r.* FROM catalog_startup_seeds s "
+            + "JOIN catalog_descriptor_revisions r USING (name, incarnation_id, revision) WHERE s.name=?";
+
+    @Override
+    public Optional<CatalogDescriptor> findStartupSeed(String name) {
+        return executeQuery(SELECT_SEED, ps -> ps.setString(1, name),
+                rows -> rows.next() ? Optional.of(mapCatalogDescriptor(rows)) : Optional.empty());
+    }
+
+    @Override
+    public boolean seedCatalog(CatalogDescriptor seed) {
+        if (seed.revision() != 1 || seed.type() != CatalogType.CONNECTOR || seed.state() != CatalogState.ACTIVE) {
+            throw new IllegalArgumentException("Expected an initial active connector catalog");
+        }
+        return executeMutation("seed catalog", seed.name(), InvalidationType.CATALOG, conn -> {
+            if (executeUpdate(conn, "INSERT INTO catalog_startup_seeds (name, incarnation_id) VALUES (?,?) "
+                    + "ON CONFLICT (name) DO NOTHING", ps -> {
+                        ps.setString(1, seed.name());
+                        ps.setString(2, seed.incarnationId());
+                    }) == 0) {
+                try (var replay = conn.prepareStatement(SELECT_SEED)) {
+                    replay.setString(1, seed.name());
+                    try (var rows = replay.executeQuery()) {
+                        if (!rows.next() || !seed.sameDefinition(mapCatalogDescriptor(rows))) {
+                            throw new MetastoreException("Startup catalog definition differs: " + seed.name());
+                        }
+                    }
+                }
+                return false;
+            }
+            int inserted = executeUpdate(conn, INSERT_CATALOG_SQL, ps -> bindSaveCatalog(ps, seed));
+            // Check after acquiring the unique name slot. A competing SQL create/drop may
+            // complete while insertion waits. Even a retired SQL name cannot be adopted.
+            try (var history = conn.prepareStatement("SELECT 1 FROM catalog_descriptor_revisions WHERE name=?")) {
+                history.setString(1, seed.name());
+                try (var rows = history.executeQuery()) {
+                    if (inserted != 1 || rows.next()) {
+                        throw new MetastoreException("Startup catalog name already belongs to SQL: " + seed.name());
+                    }
+                }
+            }
+            executeUpdate(conn, INSERT_CATALOG_REVISION_SQL, ps -> bindSaveCatalog(ps, seed));
+            return true;
         });
     }
 

@@ -762,3 +762,13 @@ unchanged: the original connector operation could still be unresolved. This
 journal is wired into the SQL coordinator's DDL path; other catalog mutation
 entry points and third-party writers require their own integration with the
 same ownership protocol rather than relying on schema observation as a receipt.
+
+### Upgrading composite scalar indexes
+
+The declared key order is part of the index semantics, not just its byte format. A writer that iterates the Iceberg projected record in table order can silently interchange two key columns. Stop or drain old coordinating writers before upgrading. On the upgraded reader, a multi-column JVM scalar generation without the ordered-projection writer identity is never used for pruning, even when the file inventory and snapshot match. Queries fall back to the scan. Single-column scalar and Native retrieval generations do not depend on that identity.
+
+Automatic rebuild enumerates the target snapshot and writes all keys into a new generation; no old artifacts are copied or deleted. With periodic rebuild disabled, the checker instead marks the index STALE; explicitly rebuild it before relying on it again. Ordinary generation publication and retention govern the switch and the lifetime of older files.
+
+### Physical files versus logical pruning units
+
+A split's physical inventory is used for scheduling and locality; it does not establish that an index on one of those files can exclude the entire split. File-level pruning must use the connector's independently prunable paths. For Paimon, reads that merge primary keys, read changes or use deletion vectors keep the whole logical split. The coordinator still reports all manifest-owned LSM files for locality. Ordinary append-only splits can use file indexes. For joins and runtime Top-K, every independently prunable file must supply complete, comparable bounds for the column; an unknown sibling keeps the split.

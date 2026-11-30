@@ -18,6 +18,7 @@ import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.metadata.table.RetainedLogicalRowIdentity;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.pangrova.connector.api.metadata.table.TableVersionToken;
 import java.util.LinkedHashMap;
@@ -154,6 +155,7 @@ public final class LanceMetadata implements ConnectorMetadata {
             throw new IllegalArgumentException("Lance CREATE requires exact ordered typed columns");
         }
         List<LanceColumn> columns = metadata.typedColumns().stream().map(LanceColumn::from).toList();
+        columns.forEach(column -> requireUserColumnName(column.name()));
         if (!columns.stream().map(LanceColumn::name).toList().equals(metadata.columns())) {
             throw new IllegalArgumentException("Lance CREATE column order differs from typed schema");
         }
@@ -173,6 +175,100 @@ public final class LanceMetadata implements ConnectorMetadata {
                         "Lance CREATE supports managed tables only; external location registration is not supported");
             }
         }
+    }
+
+    private static final List<String> STRUCTURAL_COLUMN_PROPERTIES = List.of(
+            "pangrova.vector.dimension.", "pangrova.array.element.", "pangrova.file.column.", "pangrova.file.storage.");
+
+    @Override public void addColumn(ConnectorSession session, ConnectorTableHandle table, String name,
+            org.pangrova.types.enums.PangrovaType type) {
+        addColumn(session, table, name, type, null);
+    }
+
+    @Override public void addColumn(ConnectorSession session, ConnectorTableHandle table, String name,
+            org.pangrova.types.enums.PangrovaType type, Object defaultValue) {
+        switch (type) {
+            case DECIMAL, ARRAY, MAP, STRUCT, VECTOR -> throw new IllegalArgumentException(
+                    "Lance ADD requires the exact parameterized column declaration");
+            default -> addColumn(session, table, new ConnectorTableMetadata.Column(name, type), Map.of(), defaultValue);
+        }
+    }
+
+    @Override public void addColumn(ConnectorSession session, ConnectorTableHandle table,
+            ConnectorTableMetadata.Column column, Map<String, String> structuralProperties, Object defaultValue) {
+        var current = unpublished(session, table);
+        requireUserColumnName(column.name());
+        if (defaultValue != null) throw new UnsupportedOperationException("Lance ADD COLUMN DEFAULT is unsupported");
+        if (current.columns().stream().anyMatch(value -> value.name().equals(column.name()))) {
+            throw new IllegalArgumentException("Lance column already exists");
+        }
+        var added = LanceColumn.from(column);
+        added.requireManagedWriteSupported();
+        var columns = new java.util.ArrayList<>(current.columns());
+        columns.add(added);
+        var properties = new LinkedHashMap<>(current.properties());
+        for (var entry : structuralProperties.entrySet()) {
+            if (STRUCTURAL_COLUMN_PROPERTIES.stream().noneMatch(prefix -> entry.getKey().equals(prefix + column.name()))
+                    || properties.putIfAbsent(entry.getKey(), entry.getValue()) != null) {
+                throw new IllegalArgumentException("Lance column structural property differs from exact declaration");
+            }
+        }
+        replaceUnpublishedColumns(session, current, columns, properties);
+    }
+
+    @Override public void dropColumn(ConnectorSession session, ConnectorTableHandle table, String column) {
+        var current = unpublished(session, table);
+        var columns = new java.util.ArrayList<>(current.columns());
+        if (!columns.removeIf(value -> value.name().equals(column)) || columns.isEmpty()) {
+            throw new IllegalArgumentException("Lance DROP requires an existing non-final column");
+        }
+        var properties = new LinkedHashMap<>(current.properties());
+        STRUCTURAL_COLUMN_PROPERTIES.forEach(prefix -> properties.remove(prefix + column));
+        replaceUnpublishedColumns(session, current, columns, properties);
+    }
+
+    @Override public void renameColumn(ConnectorSession session, ConnectorTableHandle table, String from, String to) {
+        var current = unpublished(session, table);
+        requireUserColumnName(to);
+        if (current.columns().stream().noneMatch(value -> value.name().equals(from))
+                || current.columns().stream().anyMatch(value -> value.name().equals(to))) {
+            throw new IllegalArgumentException("Lance RENAME requires an existing source and unused destination");
+        }
+        var columns = current.columns().stream().map(value -> value.name().equals(from)
+                ? new LanceColumn(to, value.type(), value.signature()) : value).toList();
+        var properties = new LinkedHashMap<>(current.properties());
+        for (String prefix : STRUCTURAL_COLUMN_PROPERTIES) {
+            String value = properties.remove(prefix + from);
+            if (value != null && properties.putIfAbsent(prefix + to, value) != null) {
+                throw new IllegalArgumentException("Lance RENAME destination has stale structural properties");
+            }
+        }
+        replaceUnpublishedColumns(session, current, columns, properties);
+    }
+
+    private LanceTableHandle unpublished(ConnectorSession session, ConnectorTableHandle table) {
+        var selected = requireTable(session, table);
+        if (selected.version() != 0 || selected.rowCount() != 0) {
+            throw new UnsupportedOperationException(
+                    "Lance published schema evolution requires a qualified Native commit");
+        }
+        return selected;
+    }
+
+    private static void requireUserColumnName(String name) {
+        if (name == null || name.isBlank()
+                || RetainedLogicalRowIdentity.FIELD_NAME.equalsIgnoreCase(name)) {
+            throw new IllegalArgumentException("Lance column name is empty or reserved");
+        }
+    }
+
+    private void replaceUnpublishedColumns(ConnectorSession session, LanceTableHandle current,
+            List<LanceColumn> columns, Map<String, String> properties) {
+        byte[] schema = nativeControl().schemaFingerprint(session,
+                columns.stream().map(LanceColumn::metadata).toList());
+        var next = new LanceTableHandle(catalog, current.tenantId(), current.table(), current.tableId(),
+                current.datasetUri(), columns, properties, schema, 0, Math.addExact(current.revision(), 1), 0);
+        store.get().replaceUnpublishedDefinition(current, next);
     }
 
     @Override public ConnectorOutputTableHandle beginInsert(ConnectorSession session, ConnectorTableHandle table) {
@@ -278,6 +374,14 @@ public final class LanceMetadata implements ConnectorMetadata {
     }
     private LanceOutputHandle allocate(LanceTableHandle table,
             NativeWriteOperation operation, String mode) {
+        if (table.version() == 0) {
+            var current = store.get().load(table.catalog(), table.tenantId(), table.table());
+            if (current == null || !current.tableId().equals(table.tableId())
+                    || current.version() != 0 || current.revision() != table.revision()
+                    || !java.security.MessageDigest.isEqual(current.schemaFence(), table.schemaFence())) {
+                throw new IllegalStateException("Unpublished Lance write definition is stale");
+            }
+        }
         table.columns().forEach(LanceColumn::requireManagedWriteSupported);
         String writeId = UUID.randomUUID().toString();
         return new LanceOutputHandle(table, new NativeWriteAllocation(table.datasetUri(), operation, table.version(),

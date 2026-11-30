@@ -56,6 +56,13 @@ public record CatalogDescriptor(
         }
     }
 
+    /** Compare the declaration without conflating it with a live deployment identity. */
+    public boolean sameDefinition(CatalogDescriptor other) {
+        return other != null && name.equals(other.name) && type == other.type && provider.equals(other.provider)
+                && state == other.state && properties.equals(other.properties) && comment.equals(other.comment)
+                && allowedTenants.equals(other.allowedTenants);
+    }
+
     /** The immutable revision that created a catalog handle or background operation. */
     public CatalogDeploymentIdentity identity() {
         return new CatalogDeploymentIdentity(name, incarnationId, revision);

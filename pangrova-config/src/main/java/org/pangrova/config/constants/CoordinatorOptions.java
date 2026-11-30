@@ -279,6 +279,10 @@ public final class CoordinatorOptions {
 
     // ---- Metadata ----
 
+    public static final ConfigOption<String> METADATA_CATALOG_SEED_DIRECTORY =
+            ConfigOptions.key("metadata.catalog-seed-directory").stringType()
+                    .withDescription("Optional directory of operator-selected, one-time catalog declarations").build();
+
     public static final ConfigOption<String> METADATA_JDBC_URL = ConfigOptions.key("metadata.jdbc-url")
             .stringType()
             .withDescription("JDBC URL for the metadata catalog store")

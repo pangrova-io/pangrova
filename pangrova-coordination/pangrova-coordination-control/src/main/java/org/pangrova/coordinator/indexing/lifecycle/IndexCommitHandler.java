@@ -5,6 +5,7 @@ import org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver;
 import org.pangrova.coordinator.indexing.ddl.IndexSourceAuthority;
 import org.pangrova.persistence.indexing.api.metadata.CommitEventRequest;
 import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
+import org.pangrova.persistence.indexing.api.metadata.IndexGenerationFormat;
 import org.pangrova.persistence.indexing.api.metadata.IndexGenerationManifest;
 import org.pangrova.connector.api.index.CommitEvent;
 import org.pangrova.connector.api.enums.CommitEventType;
@@ -19,7 +20,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.Instant;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
@@ -177,12 +177,12 @@ public final class IndexCommitHandler implements CommitListener, AutoCloseable {
             markIndexStale(store, descriptor, "missing_active_generation_manifest");
             return null;
         }
-        if (active.sourceSnapshot().equals(event.snapshotId)) {
-            return null;
-        }
-        boolean replace = active.sourceSnapshot().isBlank();
+        boolean same = active.sourceSnapshot().equals(event.snapshotId);
+        boolean legacy = !IndexGenerationFormat.permitsScalarProjection(descriptor, active.format().writerBuildId());
+        if (same && !legacy) return null;
+        boolean replace = active.sourceSnapshot().isBlank() || legacy;
         SnapshotFileDelta delta;
-        if (replace) {
+        if (active.sourceSnapshot().isBlank() || same) {
             delta = fullReplacement(descriptor, active, snapshotMetadata.listFilesAtSnapshot(event.snapshotId));
         } else {
             var advance = snapshotMetadata.observeAdvance(active.sourceSnapshot(), event.snapshotId);
@@ -196,7 +196,8 @@ public final class IndexCommitHandler implements CommitListener, AutoCloseable {
                 markIndexStale(store, descriptor, "source_snapshot_lineage_diverged");
                 return null;
             }
-            delta = validatedDelta(descriptor, active, event, advance);
+            delta = legacy ? fullReplacement(descriptor, active, advance.targetFiles())
+                    : validatedDelta(descriptor, active, event, advance);
         }
         return new IndexRefreshInput(event.snapshotId,
                 delta.added().stream().map(IndexCommitHandler::toDataFileInfo).toList(), delta.removed(), replace);
@@ -208,21 +209,10 @@ public final class IndexCommitHandler implements CommitListener, AutoCloseable {
             MergedCommitFiles event,
             SnapshotAwareMetadata.SnapshotAdvance advance) {
         var delta = advance.delta();
-        var targetFiles = advance.targetFiles();
-        Set<String> indexed = coverageReader.read(descriptor, active);
-        Set<String> predicted = new HashSet<>(indexed);
-        predicted.removeAll(delta.removed());
-        predicted.addAll(delta.added().stream().map(SnapshotDataFile::path).toList());
-        Set<String> target = targetFiles.stream().map(SnapshotDataFile::path)
-                .collect(java.util.stream.Collectors.toUnmodifiableSet());
-        if (!predicted.equals(target)) {
-            LOG.warn("action=commit_delta_validation_failed indexId={} "
-                            + "predictedFiles={} targetFiles={} action=full_replacement",
-                    descriptor.indexId(), predicted.size(), target.size());
-            if (descriptor.generation() == active.generation()) {
-                return new SnapshotFileDelta(targetFiles, List.copyOf(indexed));
-            }
-            return fullReplacement(descriptor, active, targetFiles);
+        var coverage = new IndexSnapshotCoverage(advance.targetFiles(), coverageReader.read(descriptor, active));
+        if (!coverage.proves(delta)) {
+            LOG.warn("action=commit_delta_validation_failed indexId={} action=full_replacement", descriptor.indexId());
+            return coverage.replacement();
         }
         logEventDrift(descriptor.indexId(), event, delta);
         return delta;
@@ -232,8 +222,7 @@ public final class IndexCommitHandler implements CommitListener, AutoCloseable {
             IndexDescriptor descriptor,
             IndexGenerationManifest active,
             List<SnapshotDataFile> targetFiles) {
-        Set<String> indexed = coverageReader.read(descriptor, active);
-        return new SnapshotFileDelta(targetFiles, List.copyOf(indexed));
+        return new IndexSnapshotCoverage(targetFiles, coverageReader.read(descriptor, active)).replacement();
     }
 
     private static DataFileInfo toDataFileInfo(SnapshotDataFile file) {

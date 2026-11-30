@@ -8,6 +8,7 @@ import org.pangrova.persistence.indexing.api.metadata.IndexBuildGenerations.Inde
 import org.pangrova.persistence.indexing.api.metadata.IndexBuildGenerations.IndexBuildCandidate;
 import org.pangrova.persistence.indexing.api.metadata.IndexBuildGenerations.NativeSubmissionCandidate;
 import org.pangrova.persistence.indexing.api.metadata.IndexFileMapping;
+import org.pangrova.persistence.indexing.api.metadata.IndexGenerationFormat;
 import org.pangrova.indexing.api.exception.IndexAlreadyExistsException;
 import org.pangrova.persistence.catalog.api.exception.MetastoreException;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
@@ -25,6 +26,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -1099,10 +1101,12 @@ final class JdbcIndexDescriptorStore extends JdbcIndexMetadataStoreBase {
         try (var connection = dataSource().getConnection();
                 var selection = JdbcArraySelection.create(connection, columns);
                 var statement = connection.prepareStatement("""
-                        SELECT * FROM index_descriptors
-                        WHERE tenant_id=? AND catalog_name=? AND schema_name=? AND table_name=?
-                        AND (state='READY' OR (? AND state='STALE'))
-                        AND jsonb_exists_any(column_names, ?)
+                        SELECT d.*, m.writer_build_id FROM index_descriptors d
+                        LEFT JOIN index_generation_manifests m ON m.index_id=d.index_id
+                        AND m.generation=d.generation AND m.state='ACTIVE'
+                        WHERE d.tenant_id=? AND d.catalog_name=? AND d.schema_name=? AND d.table_name=?
+                        AND (d.state='READY' OR (? AND d.state='STALE'))
+                        AND jsonb_exists_any(d.column_names, ?)
                         """)) {
             statement.setString(1, tenantId);
             statement.setString(2, catalog);
@@ -1111,9 +1115,15 @@ final class JdbcIndexDescriptorStore extends JdbcIndexMetadataStoreBase {
             statement.setBoolean(5, includeStale);
             statement.setArray(6, selection.array());
             try (var rows = statement.executeQuery()) {
-                return IndexMetadataMapper.mapDescriptorList(rows).stream()
-                        .filter(index -> index.columnNames().stream().anyMatch(columns::contains))
-                        .toList();
+                var indexes = new ArrayList<IndexDescriptor>();
+                while (rows.next()) {
+                    var index = mapDescriptor(rows);
+                    if (IndexGenerationFormat.permitsScalarProjection(index, rows.getString("writer_build_id"))
+                            && index.columnNames().stream().anyMatch(columns::contains)) {
+                        indexes.add(index);
+                    }
+                }
+                return List.copyOf(indexes);
             }
         } catch (SQLException failure) {
             throw new MetastoreException("Ready index selection failed", failure);

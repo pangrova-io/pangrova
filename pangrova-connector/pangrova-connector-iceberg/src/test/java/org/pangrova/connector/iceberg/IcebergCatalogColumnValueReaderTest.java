@@ -60,4 +60,40 @@ class IcebergCatalogColumnValueReaderTest {
             }
         }
     }
+
+    @Test
+    void projectsCompositeScalarKeysInDeclaredOrderIncludingNestedNulls() throws IOException {
+        HadoopTestGuard.assumeHadoopCompatible();
+        Namespace namespace = Namespace.of("db");
+        var nested = Types.StructType.of(Types.NestedField.optional(4, "rank", Types.IntegerType.get()));
+        var definition = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()),
+                Types.NestedField.optional(2, "category", Types.StringType.get()),
+                Types.NestedField.optional(3, "detail", nested));
+        try (var catalog = new HadoopCatalog(new Configuration(), warehouse.toString())) {
+            catalog.createNamespace(namespace);
+            var table = catalog.createTable(TableIdentifier.of(namespace, "items"), definition);
+            var schema = table.schema();
+            String path = table.location() + "/data/items.parquet";
+            try (var appender = Parquet.write(table.io().newOutputFile(path))
+                    .schema(schema).createWriterFunc(GenericParquetWriter::create).build()) {
+                var row = GenericRecord.create(schema);
+                row.setField("id", 17L);
+                row.setField("category", "west");
+                appender.add(row);
+                var rank = GenericRecord.create(schema.findType("detail").asStructType());
+                rank.setField("rank", 5);
+                row.setField("detail", rank);
+                appender.add(row);
+            }
+            try (var reader = new IcebergCatalogColumnValueReader(catalog, table.io())) {
+                var rows = reader.readColumns(path, List.of("category", "detail.rank", "id"));
+                assertThat(rows.next()).containsExactly("west", null, 17L);
+                assertThat(rows.next()).containsExactly("west", 5, 17L);
+                assertThat(rows.hasNext()).isFalse();
+                org.assertj.core.api.Assertions.assertThatThrownBy(
+                        () -> reader.readColumns(path, List.of("id", "missing")))
+                        .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("missing");
+            }
+        }
+    }
 }

@@ -23,7 +23,6 @@ import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.coordinator.worker.WorkerManager;
 import org.pangrova.persistence.ai.postgresql.controlplane.AiInfrastructureStores;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
-import org.pangrova.persistence.catalog.api.catalog.CatalogDeploymentRepository;
 import org.pangrova.persistence.jdbc.datasource.PooledDataSourceFactory;
 import org.pangrova.persistence.streaming.postgresql.JdbcRunningStreamFeed;
 import org.pangrova.persistence.jdbc.migration.SchemaMigrationRunner;
@@ -350,7 +349,7 @@ public final class CoordinatorBootstrap {
                     "coordinator registry");
             aiInfrastructureStores = AiInfrastructureStores.jdbc(
                     metadataDataSource, artifactStores.builds(metadataDataSource));
-            CatalogDeploymentRepository deployments = new PostgresCatalogDeploymentRepository(metadataDataSource);
+            var deployments = new PostgresCatalogDeploymentRepository(metadataDataSource);
             var tables = new PostgresTableProjectionRepository(metadataDataSource);
             var projections = new PostgresMetadataProjectionTransactions(metadataDataSource);
             ClassLoader cl = getClass().getClassLoader();
@@ -359,6 +358,8 @@ public final class CoordinatorBootstrap {
             connectorHandleFactory = new PluginConnectorHandleFactory(
                     cl, secretResolver, nativeDatasetControl::forCatalog, nativeDatasetControl::sourceForCatalog,
                     config.core().pluginDirectory());
+            jdbc.catalogSeedDirectory().ifPresent(directory ->
+                    StartupCatalogs.install(directory, deployments, connectorHandleFactory));
             var cache = jdbc.cache().open(cl);
             try {
                 var federationFactory = new PluginFederationHandleFactory(cl, secretResolver, cache);

@@ -34,22 +34,33 @@ public final class DdlTypeMapper {
             List<CreateTableStatement.ColumnDefinition> columns,
             Map<String, String> properties) {
         for (CreateTableStatement.ColumnDefinition column : columns) {
-            DataTypeSpec type = column.type();
-            if (type instanceof DataTypeSpec.VectorType vector) {
-                properties.put("pangrova.vector.dimension." + column.name(),
-                        String.valueOf(vector.dimension()));
-            }
-            if (type instanceof DataTypeSpec.ArrayType array) {
-                properties.put("pangrova.array.element." + column.name(),
-                        array.elementType().toCanonicalString());
-            }
-            if (type instanceof DataTypeSpec.FileType file) {
-                properties.put("pangrova.file.column." + column.name(), "true");
-                if (file.storage() == FileStorageMode.MANAGED) {
-                    properties.put("pangrova.file.storage." + column.name(), "MANAGED");
-                }
+            properties.putAll(columnStructuralProperties(column.name(), column.type()));
+        }
+    }
+
+    /** Preserves exact ALTER declarations just as CREATE retains structural type parameters. */
+    public static org.pangrova.connector.api.metadata.table.ConnectorTableMetadata.Column typedColumn(
+            String name, DataTypeSpec spec) {
+        return new org.pangrova.connector.api.metadata.table.ConnectorTableMetadata.Column(
+                name, map(spec), java.util.OptionalInt.empty(), parameterizedType(spec));
+    }
+
+    /** Format-independent SQL structural attributes of exactly one declared column. */
+    public static Map<String, String> columnStructuralProperties(String name, DataTypeSpec type) {
+        Map<String, String> properties = new java.util.HashMap<>();
+        if (type instanceof DataTypeSpec.VectorType vector) {
+            properties.put("pangrova.vector.dimension." + name, String.valueOf(vector.dimension()));
+        }
+        if (type instanceof DataTypeSpec.ArrayType array) {
+            properties.put("pangrova.array.element." + name, array.elementType().toCanonicalString());
+        }
+        if (type instanceof DataTypeSpec.FileType file) {
+            properties.put("pangrova.file.column." + name, "true");
+            if (file.storage() == FileStorageMode.MANAGED) {
+                properties.put("pangrova.file.storage." + name, "MANAGED");
             }
         }
+        return Map.copyOf(properties);
     }
 
     /** Maps a parsed DDL type to the engine logical type. */

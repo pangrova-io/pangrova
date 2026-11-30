@@ -66,6 +66,13 @@ public final class TestCatalogRegistrar {
                 config.properties(),
                 "E2E test catalog: " + config.connectorType(),
                 Set.of());
+        var existing = registry.getCatalogDescriptor(descriptor.name());
+        if (existing.isPresent()) {
+            if (!descriptor.sameDefinition(existing.orElseThrow())) {
+                throw new IllegalStateException("Test catalog configuration differs: " + descriptor.name());
+            }
+            return;
+        }
         registry.register(descriptor);
         LOG.info("Registered test catalog '{}' (type={})",
                 config.catalogName(), config.connectorType());

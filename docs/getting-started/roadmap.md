@@ -189,7 +189,7 @@ not claims of Pangrova feature parity or external product integration.
 |---|---|
 | Continuous queries and CDC | Interval-scheduled continuous queries reuse append-only and partition-replacement incremental refresh. Remaining: affected-key refresh, watermark scheduling, partitioned mutation and conflict ordering. |
 | Paimon system tables | Extend file metadata and filesystem coverage; handle quoted table names containing a literal `$`. |
-| Catalog and session management | Durable startup registration, explicit replay/error behavior, server-side `SET` lifetime and client consistency. |
+| Catalog and session management | Opt-in PostgreSQL startup seeds preserve SQL ownership and reject manifest drift. Remaining: server-side `SET` lifetime and cross-client consistency. |
 | Partition-scoped reclustering | Bind `RECLUSTER WHERE` only to eligible partitions and verify preservation of unaffected rows. |
 | SQL retrieval and execution | Expand validated predicate/aggregation shapes and measure Native execution, resource and caching improvements. |
 

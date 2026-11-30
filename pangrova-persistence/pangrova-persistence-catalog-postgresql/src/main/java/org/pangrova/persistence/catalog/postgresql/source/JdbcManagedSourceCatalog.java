@@ -152,6 +152,17 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog {
         });
     }
 
+    @Override public void replaceUnpublishedDefinition(SourceTableState expected, SourceTableState next) {
+        JdbcUnpublishedSourceDefinition.requireTransition(expected, next);
+        transaction(connection -> {
+            requireCatalog(connection, expected.key().tenant());
+            requireBase(head(connection, expected.key(), true), expected);
+            JdbcSourceNamespace.requireCurrent(connection, deployment, expected.datasetUri());
+            JdbcUnpublishedSourceDefinition.replace(connection, deployment, expected, next);
+            return null;
+        });
+    }
+
     @Override public Optional<SourceTableState> load(SourceTableKey key) {
         return transaction(connection -> {
             requireCatalog(connection, key.tenant());

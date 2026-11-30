@@ -153,7 +153,11 @@ class IndexSchemaGuardTest {
         IndexMetadataStore store = (IndexMetadataStore) Proxy.newProxyInstance(
                 IndexSchemaGuardTest.class.getClassLoader(), new Class<?>[] {IndexMetadataStore.class},
                 (proxy, method, arguments) -> switch (method.getName()) {
-                    case "findIndexesByTable" -> List.of(descriptor);
+                    case "findReadyIndexesForColumns" -> {
+                        assertThat(arguments[5]).isEqualTo(false);
+                        yield descriptor.columnNames().stream().anyMatch(((List<?>) arguments[4])::contains)
+                                ? List.of(descriptor) : List.of();
+                    }
                     case "fenceIndexSchemaMismatch" -> {
                         fenced.set((IndexDescriptor) arguments[0]);
                         yield Optional.of(java.util.UUID.randomUUID());

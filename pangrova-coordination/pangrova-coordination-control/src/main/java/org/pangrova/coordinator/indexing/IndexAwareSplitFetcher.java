@@ -120,9 +120,8 @@ public final class IndexAwareSplitFetcher implements org.pangrova.coordinator.qu
         } catch (IllegalArgumentException unresolved) {
             return List.of();
         }
-        return metadataStore.findIndexesByTable(tenantId, parts[0], parts[1], parts[2]).stream()
-                .filter(index -> index.state() == org.pangrova.indexing.api.enums.IndexState.READY)
-                .filter(index -> index.columnNames().contains(resolvedColumn))
+        return metadataStore.findReadyIndexesForColumns(
+                        tenantId, parts[0], parts[1], parts[2], List.of(resolvedColumn), false).stream()
                 .filter(index -> matchesSourceSchema(index, source.orElseThrow()))
                 .toList();
     }
@@ -361,7 +360,7 @@ public final class IndexAwareSplitFetcher implements org.pangrova.coordinator.qu
             return Map.of();
         }
         List<String> dataFilePaths = splits.stream()
-                .flatMap(s -> s.dataFilePaths().stream())
+                .flatMap(s -> s.indexPruningFilePaths().stream())
                 .distinct()
                 .toList();
         if (dataFilePaths.isEmpty()) {

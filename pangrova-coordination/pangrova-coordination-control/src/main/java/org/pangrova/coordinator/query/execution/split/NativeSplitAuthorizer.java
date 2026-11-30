@@ -90,6 +90,7 @@ public final class NativeSplitAuthorizer {
         @Override public SplitProperties typedSplitProperties() { return delegate.typedSplitProperties(); }
         @Override public SplitConstraint splitConstraint() { return delegate.splitConstraint(); }
         @Override public List<String> dataFilePaths() { return delegate.dataFilePaths(); }
+        @Override public List<String> indexPruningFilePaths() { return delegate.indexPruningFilePaths(); }
         @Override public long estimatedScanBytes() { return delegate.estimatedScanBytes(); }
         @Override public long estimatedScanRows() { return delegate.estimatedScanRows(); }
     }

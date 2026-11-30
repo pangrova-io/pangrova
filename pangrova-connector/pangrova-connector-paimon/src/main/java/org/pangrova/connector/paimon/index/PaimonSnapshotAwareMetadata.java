@@ -106,6 +106,9 @@ public final class PaimonSnapshotAwareMetadata implements SnapshotAwareMetadata 
 
     @Override
     public SnapshotFileDelta diffFiles(String fromSnapshotId, String toSnapshotId) {
+        // Retention is mutable: cached file lists may not extend an expired snapshot's lifetime.
+        if (fromSnapshotId != null) validateSnapshotExists(fromSnapshotId);
+        validateSnapshotExists(toSnapshotId);
         String cacheKey = fromSnapshotId + ":" + toSnapshotId;
         return diffCache.get(cacheKey, key -> computeDiff(fromSnapshotId, toSnapshotId));
     }
@@ -143,20 +146,23 @@ public final class PaimonSnapshotAwareMetadata implements SnapshotAwareMetadata 
 
     private static void collectFilesFromSplit(
             Split split, Map<String, SnapshotDataFile> files) {
-        if (split instanceof DataSplit dataSplit) {
-            for (DataFileMeta fileMeta : dataSplit.dataFiles()) {
-                String path = resolvePath(dataSplit, fileMeta);
-                String format = fileMeta.fileFormat();
-                if (format == null || format.isBlank()) {
-                    format = detectFormat(path);
-                }
-                SnapshotDataFile previous = files.put(path, new SnapshotDataFile(
-                        path, fileMeta.rowCount(), fileMeta.fileSize(),
-                        format.toLowerCase(Locale.ROOT)));
-                if (previous != null) {
-                    throw new IllegalStateException(
-                            "Duplicate data file in Paimon snapshot: " + path);
-                }
+        if (!(split instanceof DataSplit dataSplit)) {
+            throw new IllegalStateException(
+                    "Cannot prove file coverage for Paimon split " + split.getClass().getName());
+        }
+
+        for (DataFileMeta fileMeta : dataSplit.dataFiles()) {
+            String path = resolvePath(dataSplit, fileMeta);
+            String format = fileMeta.fileFormat();
+            if (format == null || format.isBlank()) {
+                format = detectFormat(path);
+            }
+            SnapshotDataFile previous = files.put(path, new SnapshotDataFile(
+                    path, fileMeta.rowCount(), fileMeta.fileSize(),
+                    format.toLowerCase(Locale.ROOT)));
+            if (previous != null) {
+                throw new IllegalStateException(
+                        "Duplicate data file in Paimon snapshot: " + path);
             }
         }
     }
