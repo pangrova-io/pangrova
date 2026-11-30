@@ -325,6 +325,49 @@ jobs:
           echo "::add-mask::$capability_key"
           echo "PANGROVA_E2E_FILE_CAPABILITY_KEY=$capability_key" >> "$GITHUB_ENV"
 
+      # Capture the packaged Worker publication before the reactor's checked-in
+      # fixture comparison. Every existing comparison and full-regression gate
+      # still runs against the checked-in files.
+      - name: Capture actual packaged Worker capability handshake
+        id: worker-capability-capture
+        shell: bash
+        run: |
+          set -euo pipefail
+          capture="$RUNNER_TEMP/worker-capabilities"
+          mkdir "$capture"
+          report=pangrova-testing/pangrova-testing-integration-tests/target/surefire-reports/TEST-org.pangrova.testing.integration.e2e.jni.NativeCapabilityHandshakeE2ETest.xml
+          rm -f -- "$report"
+          mvn -B -Pnative-runtime,full-regression \
+            -pl pangrova-testing/pangrova-testing-integration-tests \
+            -Dtest=NativeCapabilityHandshakeE2ETest -DfailIfNoTests=true \
+            -Dpangrova.e2e.excludedGroups=none \
+            -Dpangrova.e2e.native-inventory-output="$capture/actual-native-capability-inventory.bin" \
+            -Dpangrova.lance.fixture.tool="$PANGROVA_JAVA_NATIVE_TEST_RUNTIME/pangrova_lance_fixture_tool" \
+            -Dpangrova.e2e.ai.image-id="$PANGROVA_E2E_AI_IMAGE_ID" \
+            -Dpangrova.e2e.image="$PANGROVA_E2E_IMAGE" -Dpangrova.e2e.image-id="$PANGROVA_E2E_IMAGE_ID" \
+            -Dpangrova.e2e.local.lib-dir="$PANGROVA_LOCAL_STAGE/lib" \
+            -Dpangrova.e2e.local.native-lib="$PANGROVA_LOCAL_STAGE/extracted/META-INF/native/linux/x86_64/libpangrova_native.so" \
+            -Dpangrova.e2e.local.jar-manifest="$PANGROVA_LOCAL_STAGE/runtime.sha256" \
+            -Dpangrova.e2e.local.image-provenance="$PANGROVA_LOCAL_STAGE/image-provenance.properties" \
+            -Dpangrova.e2e.local.source-commit="$GITHUB_SHA" test
+          python3 .pangrova/scripts/record-native-capability-capture.py \
+            --kind worker-inventory --platform linux-x86_64 \
+            --inventory "$capture/actual-native-capability-inventory.bin" \
+            --native-library "$PANGROVA_LOCAL_STAGE/extracted/META-INF/native/linux/x86_64/libpangrova_native.so" \
+            --test-report "$report" \
+            --runtime-manifest "$PANGROVA_LOCAL_STAGE/runtime.sha256" \
+            --image-provenance "$PANGROVA_LOCAL_STAGE/image-provenance.properties" \
+            --output "$capture/capture.json"
+
+      - name: Retain current-source packaged Worker capability inventory
+        if: ${{ !cancelled() && steps.worker-capability-capture.outcome == 'success' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: production-worker-capability-inventory-linux-x86_64-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/worker-capabilities/
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Run full regression
         run: |
           mvn -B -Pnative-runtime,full-regression verify -pl '!pangrova-native-bundle' \

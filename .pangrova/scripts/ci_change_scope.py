@@ -62,6 +62,7 @@ def needs_runtime(paths):
         if (name == ".pangrova/setup.sh" or name.startswith(".pangrova/scripts/")) and not name.startswith((
                 ".pangrova/scripts/ci_change_scope.py",
                 ".pangrova/scripts/stage-production-regression-native.sh",
+                ".pangrova/scripts/record-native-capability-capture.py",
                 ".pangrova/scripts/build-iceberg-sdk-candidate.sh",
                 ".pangrova/scripts/setup-macos-native-test-docker.",
                 ".pangrova/scripts/macos-native-stage.",

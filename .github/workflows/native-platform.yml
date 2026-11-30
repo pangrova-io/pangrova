@@ -426,6 +426,35 @@ jobs:
           command: |
             cmake --build build --target all
 
+      # Retain actual current-source catalogue bytes before any later comparison
+      # can stop the job. This is evidence, not an automatic golden update.
+      - name: Capture actual Native function catalogue
+        id: native-catalogue-capture
+        shell: bash
+        env:
+          PLATFORM: ${{ fromJSON(inputs.platform).name }}
+          NATIVE_LIBRARY: libpangrova_native.${{ fromJSON(inputs.platform).lib-ext }}
+        run: |
+          set -euo pipefail
+          capture="$RUNNER_TEMP/native-catalogue"
+          mkdir "$capture"
+          exporter="$NATIVE_LIB_DIR/pangrova_function_export"
+          "$exporter" --catalogue > "$capture/actual-native-catalogue.bin"
+          python3 .pangrova/scripts/record-native-capability-capture.py \
+            --kind function-catalogue --platform "$PLATFORM" \
+            --inventory "$capture/actual-native-catalogue.bin" \
+            --native-library "$NATIVE_LIB_DIR/$NATIVE_LIBRARY" \
+            --exporter "$exporter" --output "$capture/capture.json"
+
+      - name: Retain current-source Native function catalogue
+        if: ${{ !cancelled() && steps.native-catalogue-capture.outcome == 'success' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-function-catalogue-${{ fromJSON(inputs.platform).name }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/native-catalogue/
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Save completed macOS Native compiler results
         if: runner.os == 'macOS' && steps.macos-native-compiler-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6

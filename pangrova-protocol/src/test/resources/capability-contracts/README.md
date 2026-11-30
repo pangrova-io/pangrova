@@ -296,3 +296,24 @@ mvn -q -pl pangrova-testing/pangrova-testing-integration-tests -Pfull-regression
 The separate cache-disabled fixture is still produced by the matching
 `pangrova_function_export --catalogue`. Record the two actual hashes and counts,
 then run the affected protocol contracts; an export is not a test result.
+
+
+## CI capture retention
+
+The existing Native platform workflow retains `native-function-catalogue-<platform>-attempt-<attempt>`
+after the current-source Native CMake build and before the Native tests. The
+production-regression job retains `production-worker-capability-inventory-linux-x86_64-attempt-<attempt>`
+from the real packaged Worker handshake before the complete reactor regression
+can encounter a stale checked-in fixture. Both artifacts carry unmodified binary
+output and a `capture.json` with the checkout revision, CI run/attempt, platform,
+inventory and Native library hashes. The exporter capture also identifies the
+actual executable. The Worker receipt validates exactly one successful, non-skipped
+handshake against the production image ID, JNI SHA-256, classifier and runtime
+manifest. It records the report summary and hash rather than raw process properties
+or logs.
+
+A capture is **not** a fixture update, permission to ignore a mismatch, or a
+production-readiness claim. Recover the exact run's artifacts, verify their
+hashes and source, review the new complete catalogue and inventory, and explicitly
+update the checked-in binary fixtures and receipt. All ordinary comparison and
+full-regression gates remain in force against the checked-in files.

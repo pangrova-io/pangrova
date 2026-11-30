@@ -408,8 +408,26 @@ class StructuralPolicyTest(unittest.TestCase):
         self.assertNotIn('pangrova/pangrova:latest', production)
         for property_name, variable in [('pangrova.e2e.image', 'PANGROVA_E2E_IMAGE'),
                                         ('pangrova.e2e.image-id', 'PANGROVA_E2E_IMAGE_ID')]:
-            # Full regression and the isolated owner suites both require this identity.
-            self.assertEqual(production.count(f'-D{property_name}="${variable}"'), 2)
+            # Capture, full regression and isolated owner suites all require this identity.
+            self.assertEqual(production.count(f'-D{property_name}="${variable}"'), 3)
+
+    def test_native_capability_capture_precedes_existing_comparison_gates(self):
+        native = (WORKFLOWS / 'native-platform.yml').read_text()
+        self.assertLess(native.index('name: CMake build'), native.index('name: Capture actual Native function catalogue'))
+        self.assertLess(native.index('name: Retain current-source Native function catalogue'),
+                        native.index('name: Run native tests (GTest via CTest)'))
+        self.assertIn('"$exporter" --catalogue > "$capture/actual-native-catalogue.bin"', native)
+        workflow = (WORKFLOWS / 'ci.yml').read_text()
+        production = workflow.split('  production-regression:\n', 1)[1].split('\n  tpch-performance:', 1)[0]
+        self.assertLess(production.index('name: Configure real FILE SQL acceptance'),
+                        production.index('name: Capture actual packaged Worker capability handshake'))
+        self.assertLess(production.index('name: Retain current-source packaged Worker capability inventory'),
+                        production.index('name: Run full regression'))
+        self.assertIn('-Dtest=NativeCapabilityHandshakeE2ETest -DfailIfNoTests=true', production)
+        self.assertIn('-Dpangrova.e2e.native-inventory-output="$capture/actual-native-capability-inventory.bin"', production)
+        self.assertNotIn('src/test/resources/capability-contracts/actual-native-capability-inventory.bin', production)
+        self.assertIn('mvn -B -Pnative-runtime,full-regression verify', production)
+        self.assertNotIn('continue-on-error', production)
 
     def test_production_cache_uses_the_canonical_dependency_stage_and_trusted_writer(self):
         workflow = (WORKFLOWS / 'ci.yml').read_text()
@@ -505,7 +523,8 @@ class RuntimeScopeTest(unittest.TestCase):
     def test_native_fixture_bootstrap_selects_native_checks(self):
         for path in ('.pangrova/scripts/setup-macos-native-test-docker.sh',
                      '.pangrova/scripts/setup-macos-native-test-docker.yaml',
-                     '.pangrova/scripts/linux-asan-stage.sh'):
+                     '.pangrova/scripts/linux-asan-stage.sh',
+                     '.pangrova/scripts/record-native-capability-capture.py'):
             with self.subTest(path=path):
                 self.assertTrue(scope.needs_runtime([path]))
                 self.assertTrue(scope.needs_native_checks([path]))
