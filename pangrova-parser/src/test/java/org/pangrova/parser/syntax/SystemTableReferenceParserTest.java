@@ -3,10 +3,14 @@ package org.pangrova.parser.syntax;
 import org.pangrova.parser.api.exception.ParseException;
 import org.pangrova.parser.format.AstPrinter;
 
-import org.pangrova.parser.api.ast.*;
+import org.pangrova.parser.api.ast.Query;
+import org.pangrova.parser.api.ast.Statement;
+import org.pangrova.parser.api.ast.SystemTableReference;
+import org.pangrova.parser.api.ast.TableRef;
 import org.junit.jupiter.api.Test;
 
-import static org.assertj.core.api.Assertions.*;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Verifies that {@code table$systemTable} syntax is parsed into
@@ -16,6 +20,31 @@ class SystemTableReferenceParserTest {
 
     private final AntlrSqlParser parser = new AntlrSqlParser();
     private final AstPrinter printer = new AstPrinter();
+
+    @Test
+    void describeKeepsQuotedPhysicalAndDecoratedMetadataRelationsDistinct() {
+        var literal = (org.pangrova.parser.api.ast.statement.DescribeTableStatement)
+                parser.parse("DESCRIBE lake.db.\"orders$snapshots\"");
+        var system = (org.pangrova.parser.api.ast.statement.DescribeTableStatement)
+                parser.parse("DESCRIBE lake.db.orders$snapshots");
+        assertThat(literal.tableName().parts()).containsExactly("lake", "db", "orders$snapshots");
+        assertThat(literal.systemTableRef()).isEmpty();
+        assertThat(system.tableName().parts()).containsExactly("lake", "db", "orders");
+        assertThat(system.systemTableRef().orElseThrow().systemTableName()).isEqualTo("snapshots");
+        assertThat(printer.print(literal)).isEqualTo("DESCRIBE lake.db.\"orders$snapshots\"");
+        assertThat(printer.print(system)).isEqualTo("DESCRIBE lake.db.orders$snapshots");
+        assertThat(parser.parse(printer.print(literal))).isEqualTo(literal);
+        assertThat(parser.parse(printer.print(system))).isEqualTo(system);
+    }
+
+    @Test
+    void decoratedReservedBaseIsPrintedAsOneToken() {
+        var statement = parser.parse("DESCRIBE lake.db.select$files");
+        assertThat(printer.print(statement)).isEqualTo("DESCRIBE lake.db.select$files");
+        assertThat(parser.parse(printer.print(statement))).isEqualTo(statement);
+        var query = parser.parse("SELECT * FROM lake.db.select$files");
+        assertThat(parser.parse(printer.print(query))).isEqualTo(query);
+    }
 
     @Test
     void simpleSystemTableReference() {

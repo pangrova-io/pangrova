@@ -139,6 +139,13 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
         publishTwoPartitions(dataSource, builds, publications, indexes);
         assertThat(resolvePublishedVector(builds, false)).containsKey("VECTOR:embedding");
         assertThat(resolvePublishedVector(builds, true)).containsKey("VECTOR:embedding");
+        // The same actual published generation is optional when its task-wide work
+        // is not admissible. Two immutable source objects at 50k each exactly fit.
+        assertThat(resolvePublishedVector(builds, true, 50_000)).containsKey("VECTOR:embedding");
+        assertThat(resolvePublishedVector(builds, true, 50_001)).isEmpty();
+        assertThat(resolvePublishedVector(builds, true, Long.MAX_VALUE)).isEmpty();
+        assertThat(resolvePublishedVector(builds, false, 9)).isEmpty();
+        assertThat(resolvePublishedVector(builds, false, 10)).containsKey("VECTOR:embedding");
 
         CatalogRegistry registry = registry(snapshotMetadata());
         IndexBuildCoordinator coordinator = buildCoordinator();
@@ -395,6 +402,7 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
             assertThat(replacement.addedFiles()).extracting(file -> file.filePath())
                     .containsExactly("data-object-1", "data-object-2", "data-object-3", "unexpected-object");
             assertThat(replacement.removedFiles()).containsExactlyInAnyOrder("data-object-1", "data-object-2");
+            assertThat(replacement.forceReplacement()).isTrue();
 
             try (var connection = dataSource.getConnection(); var statement = connection.createStatement()) {
                 statement.executeUpdate("UPDATE index_generation_manifests SET manifest_sha256='"
@@ -515,6 +523,11 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
     }
 
     private static Map<String, ?> resolvePublishedVector(PostgresGenerationJobStore builds, boolean filtered) {
+        return resolvePublishedVector(builds, filtered, 64);
+    }
+
+    private static Map<String, ?> resolvePublishedVector(
+            PostgresGenerationJobStore builds, boolean filtered, long budget) {
         var resolver = new RetrievalGenerationResolver(new PublishedGenerationBindingResolver(builds));
         var source = "VECTOR:embedding";
         var fragment = new SerializedPlanFragment(new byte[0], List.of(new RetrievalTopKPlanHint(
@@ -522,7 +535,11 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
                 List.of(1), new byte[0])));
         var intent = new RetrievalGenerationIntent(TENANT, source, INDEX, GenerationOutputTypeIds.VECTOR_INDEX,
                 "0", TABLE.toString(), SNAPSHOT, filtered ? BuiltInCapabilityCatalog.filteredDiskAnnRetrievalPlanRef()
-                        : BuiltInCapabilityCatalog.diskAnnRetrievalPlanRef(), List.of(), 10);
+                        : BuiltInCapabilityCatalog.diskAnnRetrievalPlanRef(),
+                List.of(org.pangrova.protocol.v2.NamedValue.newBuilder().setName("search_list_size")
+                        .setValue(org.pangrova.protocol.v2.TypedValue.newBuilder()
+                                .setType(org.pangrova.protocol.v2.LogicalType.newBuilder().setCanonicalSql("BIGINT"))
+                                .setInt64Value(budget)).build()), 10);
         return resolver.resolve(fragment, List.of(intent), Optional.empty(), List.of(
                 new QuerySplit(canonicalSplit("data-object-1", SNAPSHOT), List.of()),
                 new QuerySplit(canonicalSplit("data-object-2", SNAPSHOT), List.of())));

@@ -28,6 +28,9 @@ public record RetrievalTopKSpec(
         double requiredRecallAtK,
         int recallK) {
 
+    /** Matches the Native exact and artifact-backed local Top-K work limit. */
+    public static final int MAX_CANDIDATE_ROWS = 100_000;
+
     /**
      * Approximation-specific state for an artifact-backed retrieval binding.
      *

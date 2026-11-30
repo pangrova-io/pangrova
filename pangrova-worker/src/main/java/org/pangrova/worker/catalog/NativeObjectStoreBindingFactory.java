@@ -1,5 +1,6 @@
 package org.pangrova.worker.catalog;
 
+import org.pangrova.common.enums.StorageAddressingMode;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.ObjectStoreExecutionBinding;
 import org.pangrova.protocol.v2.S3ExecutionSettings;
@@ -57,6 +58,10 @@ final class NativeObjectStoreBindingFactory {
                 .setAccessKey(required(resolved, prefix + "access-key"))
                 .setSecretKey(required(resolved, prefix + "secret-key"))
                 .setSecurityToken(token);
+        if (resolved.containsKey(prefix + StorageAddressingMode.OPTION)) {
+            oss.setAddressingMode(CatalogStorageRoutingContract.wireAddressing(
+                    CatalogStorageRoutingContract.ossAddressing(resolved)));
+        }
         return ObjectStoreExecutionBinding.newBuilder().setCatalog(catalog).setTenantId(tenant)
                 .setWarehouseUri(warehouse).setOss(oss).build();
     }

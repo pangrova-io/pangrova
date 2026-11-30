@@ -1,7 +1,10 @@
 //! Exact, bounded deletion-vector read for the independent modern SDK proof.
 //! The manifest, not a directory or the latest table, names every deletion
 //! object. Overlay semantics are deliberately outside this slice.
-use crate::{accepted_objects::AcceptedObjects, exact_object::MetadataReadBudget};
+use crate::{
+    accepted_objects::AcceptedObjects,
+    exact_object::{ExactObject, MetadataReadBudget},
+};
 use arrow_array::{Array, UInt32Array};
 use arrow_ipc::{
     reader::{read_footer_length, FileReader},
@@ -38,8 +41,20 @@ pub(crate) async fn read_exact_deletion(
     physical_rows: u64,
     metadata: &MetadataReadBudget,
 ) -> Result<DeletionVector> {
+    read_exact_deletion_with_receipt(manifest, fragment, objects, physical_rows, metadata)
+        .await
+        .map(|(vector, _)| vector)
+}
+
+pub(crate) async fn read_exact_deletion_with_receipt(
+    manifest: &Manifest,
+    fragment: &Fragment,
+    objects: &AcceptedObjects,
+    physical_rows: u64,
+    metadata: &MetadataReadBudget,
+) -> Result<(DeletionVector, Option<ExactObject>)> {
     let Some(deletion) = fragment.deletion_file.as_ref() else {
-        return Ok(DeletionVector::NoDeletions);
+        return Ok((DeletionVector::NoDeletions, None));
     };
     if physical_rows == 0 || physical_rows > 1_048_576 || deletion.read_version > manifest.version {
         return Err(invalid(
@@ -84,7 +99,7 @@ pub(crate) async fn read_exact_deletion(
             "Deletion cardinality or physical offsets differ from accepted manifest",
         ));
     }
-    Ok(vector)
+    Ok((vector, Some(exact.clone())))
 }
 
 /// The upstream writer emits one non-null UInt32 Arrow IPC batch, optionally

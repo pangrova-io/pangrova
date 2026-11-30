@@ -68,7 +68,7 @@ public final class OssObjectStoreAccessorProvider implements ObjectStoreAccessor
         String prefix = profile.prefix().endsWith("/")
                 ? profile.prefix().substring(0, profile.prefix().length() - 1) : profile.prefix();
         var settings = new OssBlobStorage.Settings(profile.bucket(), profile.region(), URI.create(profile.endpoint()),
-                prefix, encryption, profile.isPathStyleAccess(), CONNECT_TIMEOUT, READ_TIMEOUT);
+                prefix, encryption, profile.addressingMode(), CONNECT_TIMEOUT, READ_TIMEOUT);
         var credentials = credentials(profile);
         var initial = credentials.getCredentials();
         if (initial == null || !initial.hasKeys()) {

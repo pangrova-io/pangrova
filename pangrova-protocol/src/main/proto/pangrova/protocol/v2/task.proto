@@ -192,6 +192,14 @@ message S3ExecutionSettings {
 // A binding containing this field must not be dispatched to a Worker Native
 // backend until that backend explicitly qualifies OSS support.
 message OssExecutionSettings {
+  // UNSPECIFIED preserves the legacy path_style_access wire meaning.
+  // Explicit modes must agree with that flag. CNAME is never path-style.
+  enum AddressingMode {
+    ADDRESSING_MODE_UNSPECIFIED = 0;
+    ADDRESSING_MODE_VIRTUAL_HOSTED = 1;
+    ADDRESSING_MODE_PATH_STYLE = 2;
+    ADDRESSING_MODE_CNAME = 3;
+  }
   string endpoint = 1;
   string region = 2;
   bool path_style_access = 3;
@@ -199,6 +207,7 @@ message OssExecutionSettings {
   string access_key = 5;
   string secret_key = 6;
   string security_token = 7;
+  AddressingMode addressing_mode = 8;
 }
 
 message ResultColumnLogicalType {

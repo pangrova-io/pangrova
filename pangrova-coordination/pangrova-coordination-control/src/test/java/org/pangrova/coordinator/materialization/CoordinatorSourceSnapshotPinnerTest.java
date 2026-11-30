@@ -139,6 +139,17 @@ class CoordinatorSourceSnapshotPinnerTest {
         assertThat(provider.changeSets).isZero();
     }
 
+    @Test
+    void requiresOneTenantForChangeSetPlanning() {
+        FakeProvider provider = pinningProvider();
+        CoordinatorSourceSnapshotPinner pinning = pinning(provider);
+        PinnedSource other = new PinnedSource("another-tenant", SOURCE, NEXT_SNAPSHOT, "attempt-2");
+        assertThatThrownBy(() -> pinning.changeSet(held("snap-1"), other, ChangeSetMode.APPEND_ONLY))
+                .isInstanceOf(MaterializationException.class)
+                .hasMessageContaining("same source and tenant");
+        assertThat(provider.changeSets).isZero();
+    }
+
     private static PinnedSource held(String token) {
         SourceSnapshotRef snapshot = token.equals("snap-2") ? NEXT_SNAPSHOT : SNAPSHOT;
         return new PinnedSource("tenant", SOURCE, snapshot, "attempt-1");

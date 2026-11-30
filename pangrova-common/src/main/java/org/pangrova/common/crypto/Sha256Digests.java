@@ -2,6 +2,7 @@ package org.pangrova.common.crypto;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.InvalidKeyException;
 import java.security.MessageDigest;
@@ -97,6 +98,15 @@ public final class Sha256Digests {
             }
         }
         return true;
+    }
+
+    /** Adds a length-prefixed UTF-8 field to a digest; null is distinct from empty text. */
+    public static void updateUtf8Frame(MessageDigest digest, String value) {
+        byte[] bytes = value == null ? null : value.getBytes(StandardCharsets.UTF_8);
+        digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(bytes == null ? -1 : bytes.length).array());
+        if (bytes != null) {
+            digest.update(bytes);
+        }
     }
 
     /**

@@ -2,6 +2,8 @@ package org.pangrova.worker.catalog;
 
 import com.google.protobuf.ByteString;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.enums.StorageAddressingMode;
+import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.filesystem.api.object.ObjectLocation;
@@ -62,12 +64,12 @@ public final class WorkerStorageRevisionScope {
         if (revision.provider() == StorageType.S3 && storage.hasS3()) {
             var settings = storage.getS3();
             route = sourceFileRoute(root, StorageType.S3, settings.getEndpoint(), settings.getRegion(),
-                    settings.getPathStyleAccess(), settings.getTlsEnabled(),
+                    StorageAddressingMode.legacy(settings.getPathStyleAccess()), settings.getTlsEnabled(),
                     credentials(settings.getAccessKey(), settings.getSecretKey(), settings.getSecurityToken()));
         } else if (revision.provider() == StorageType.OSS && storage.hasOss()) {
             var settings = storage.getOss();
             route = sourceFileRoute(root, StorageType.OSS, settings.getEndpoint(), settings.getRegion(),
-                    settings.getPathStyleAccess(), settings.getTlsEnabled(),
+                    CatalogStorageRoutingContract.ossAddressing(settings), settings.getTlsEnabled(),
                     credentials(settings.getAccessKey(), settings.getSecretKey(), settings.getSecurityToken()));
         } else {
             throw new SecurityException("Exact source-file receipt cannot use another storage provider");
@@ -77,15 +79,19 @@ public final class WorkerStorageRevisionScope {
     }
 
     private static ObjectLocation sourceFileRoute(String root, StorageType provider, String endpoint, String region,
-            boolean pathStyle, boolean tls, Map<String, String> credentials) {
+            StorageAddressingMode mode, boolean tls, Map<String, String> credentials) {
         var origin = java.net.URI.create(endpoint);
         if (origin.getHost() == null || origin.getRawUserInfo() != null || origin.getRawQuery() != null
                 || origin.getRawFragment() != null || !java.util.Set.of("", "/").contains(origin.getRawPath())
                 || !(tls ? "https" : "http").equals(origin.getScheme()) || region.isBlank()) {
             throw new SecurityException("Exact source-file route requires explicit admitted endpoint and region");
         }
+        mode.requireOrigin(origin);
+        Map<String, String> options = mode == StorageAddressingMode.CNAME
+                ? Map.of("path-style-access", "false", StorageAddressingMode.OPTION, mode.literal())
+                : Map.of("path-style-access", Boolean.toString(mode.pathStyle()));
         return ObjectLocation.forRoot(ExactSourceReadContract.REVISION_PROFILE, provider, root, endpoint, region,
-                credentials, Map.of("path-style-access", Boolean.toString(pathStyle)));
+                credentials, options);
     }
 
     private static Map<String, String> credentials(String accessKey, String secretKey, String token) {

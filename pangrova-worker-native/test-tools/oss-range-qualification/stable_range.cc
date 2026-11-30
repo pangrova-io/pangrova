@@ -47,7 +47,8 @@ std::string framedSha(std::initializer_list<std::string> values) {
 }
 
 pb::TaskRequest fixture(std::string endpoint, bool pathStyle, std::string name, std::string version,
-    uint64_t size, std::string token = "fixture-sts") {
+    uint64_t size, std::string token = "fixture-sts",
+    pb::OssExecutionSettings::AddressingMode mode = pb::OssExecutionSettings::ADDRESSING_MODE_UNSPECIFIED) {
   pb::TaskRequest task;
   task.set_deadline_epoch_ms(std::chrono::duration_cast<std::chrono::milliseconds>(
       (std::chrono::system_clock::now() + 2min).time_since_epoch()).count());
@@ -75,9 +76,10 @@ pb::TaskRequest fixture(std::string endpoint, bool pathStyle, std::string name, 
   detail->mutable_iceberg()->set_snapshot_id(1);
   detail->mutable_iceberg()->set_data_file_size_bytes(size);
   auto* receipt = split.mutable_exact_source_revision();
-  const auto scope = framedSha({"pangrova-object-route-v1", "ordinary-source-file-v1", "OSS",
-      "fixture-bucket", "warehouse", endpoint, "cn-hangzhou", "warehouse",
-      pathStyle ? "true" : "false", "", ""});
+  const bool cname = mode == pb::OssExecutionSettings::ADDRESSING_MODE_CNAME;
+  const auto scope = framedSha({cname ? "pangrova-object-route-v2" : "pangrova-object-route-v1",
+      "ordinary-source-file-v1", "OSS", "fixture-bucket", "warehouse", endpoint, "cn-hangzhou",
+      "warehouse", cname ? "cname" : (pathStyle ? "true" : "false"), "", ""});
   receipt->set_provider(pb::ExactObjectRevisionRef::PROVIDER_OSS);
   receipt->set_scope_sha256(scope);
   receipt->set_object_key(key);
@@ -93,6 +95,7 @@ pb::TaskRequest fixture(std::string endpoint, bool pathStyle, std::string name, 
   settings->set_endpoint(endpoint);
   settings->set_region("cn-hangzhou");
   settings->set_path_style_access(pathStyle);
+  if (mode != pb::OssExecutionSettings::ADDRESSING_MODE_UNSPECIFIED) settings->set_addressing_mode(mode);
   settings->set_tls_enabled(true);
   settings->set_access_key("fixture-access");
   settings->set_secret_key("fixture-secret");
@@ -114,6 +117,7 @@ int main(int argc, char** argv) {
   if (error != std::errc{} || end != arg.data() + arg.size() || !port || port > 65535) return 2;
   const std::string endpoint = "https://127.0.0.1:" + std::to_string(port);
   const std::string dnsEndpoint = "https://localhost:" + std::to_string(port);
+  const std::string cnameEndpoint = "https://fixture-bucket.localhost:" + std::to_string(port);
   auto budget = std::make_shared<TaskObjectReadBudget>(64ULL * 1024 * 1024);
   auto lease = std::make_shared<StorageReadLease>(budget, Clock::now() + 2min, 2, kLimit);
   auto make = [&](const pb::TaskRequest& task, const std::shared_ptr<StorageReadLease>& owner,
@@ -126,8 +130,16 @@ int main(int argc, char** argv) {
   auto original = [&](std::string name) {
     return fixture(endpoint, true, std::move(name), "version+/=7", kSize);
   };
-  if (argc == 4 && (std::string_view(argv[3]) == "lifecycle" || std::string_view(argv[3]) == "task-cancel")) {
-    const bool cancel_task = std::string_view(argv[3]) == "task-cancel";
+  const std::string_view operation = argc == 4 ? argv[3] : "";
+  if (operation == "lifecycle" || operation == "task-cancel"
+      || operation == "cname-lifecycle" || operation == "cname-task-cancel") {
+    const bool cancel_task = operation.ends_with("task-cancel");
+    const bool cname = operation.starts_with("cname-");
+    auto lifecycleTask = [&](std::string name, std::string version, std::string token = "fixture-sts") {
+      return fixture(cname ? cnameEndpoint : endpoint, !cname, std::move(name), std::move(version), 4,
+          std::move(token), cname ? pb::OssExecutionSettings::ADDRESSING_MODE_CNAME
+                                  : pb::OssExecutionSettings::ADDRESSING_MODE_UNSPECIFIED);
+    };
     auto common = std::make_shared<TaskObjectReadBudget>(12);
     // An existing Native metadata/payload path spends the same task grant.
     {
@@ -137,7 +149,7 @@ int main(int argc, char** argv) {
     }
     auto old = std::make_shared<StorageReadLease>(common, Clock::now() + 90s, 1, 4);
     auto newer = std::make_shared<StorageReadLease>(common, Clock::now() + 90s, 1, 4);
-    auto object = make(fixture(endpoint, true, "blocked", "old", 4), old);
+    auto object = make(lifecycleTask("blocked", "old"), old);
     std::array<uint8_t, 4> dst{}, second{};
     auto active = std::async(std::launch::async, [&] { return object.readAt(0, dst, Clock::now() + 30s); });
     std::string cmd;
@@ -145,7 +157,7 @@ int main(int argc, char** argv) {
     if (common->activeReads() != 1 || common->requestedBytes() != 8 ||
         object.readAt(0, second, deadline()) != RangeStatus::BUSY || common->requestedBytes() != 8)
       return 22;
-    auto current = make(fixture(endpoint, true, "rotated", "new", 4, "rotated-sts"), newer);
+    auto current = make(lifecycleTask("rotated", "new", "rotated-sts"), newer);
     if (current.readAt(0, second, deadline()) != RangeStatus::OK ||
         second != std::array<uint8_t, 4>{1, 2, 3, 4})
       return 23;
@@ -166,14 +178,14 @@ int main(int argc, char** argv) {
       return 27;
     const auto post = cancel_task ? RangeStatus::REVOKED : RangeStatus::BUDGET_EXHAUSTED;
     if (current.readAt(0, second, deadline()) != post) return 28;
-    if (make(fixture(endpoint, true, "timed", "old", 4), lease).readAt(0, dst, Clock::now() + 1500ms) != RangeStatus::DEADLINE ||
+    if (make(lifecycleTask("timed", "old"), lease).readAt(0, dst, Clock::now() + 1500ms) != RangeStatus::DEADLINE ||
         dst != std::array<uint8_t, 4>{})
       return 25;
     if (budget->requestedBytes() != 4 || budget->completedReturnedBytes() != 0 ||
         budget->snapshot().failed_calls != 1 || budget->activeReads() != 0)
       return 29;
     std::cout << (cancel_task ? "PASS common task cancel/drain" : "PASS credential lease revoke/drain")
-              << ", shared cumulative budget, live TLS saturation, rotation, expiry, partial erasure.\n";
+              << (cname ? " with CNAME" : " with path-style") << ", shared cumulative budget, live TLS saturation, rotation, expiry, partial erasure.\n";
     return 0;
   }
   if (argc == 4) {
@@ -231,6 +243,37 @@ int main(int argc, char** argv) {
   }
   dst.fill(42);
   if (read("short") != RangeStatus::TRANSPORT || dst != std::array<uint8_t, 4>{0,0,0,42}) return 5;
+  // A true bucket-bound CNAME must neither prepend the bucket to its host nor append it to the resource path.
+  using Mode = pb::OssExecutionSettings;
+  auto cnameTask = [&](std::string version) {
+    return fixture(cnameEndpoint, false, "cname-historical", std::move(version), 4,
+        "fixture-sts", Mode::ADDRESSING_MODE_CNAME);
+  };
+  auto cnameOldTask = cnameTask("old");
+  auto cnameOld = make(cnameOldTask, lease);
+  auto cnameNew = make(cnameTask("new"), lease);
+  if (cnameOld.readAt(0, dst, deadline()) != RangeStatus::OK || dst != std::array<uint8_t,4>{'o','l','d','!'}
+      || cnameNew.readAt(0, dst, deadline()) != RangeStatus::OK || dst != std::array<uint8_t,4>{'n','e','w','!'}
+      || cnameOld.readAt(0, dst, deadline()) != RangeStatus::OK || dst != std::array<uint8_t,4>{'o','l','d','!'})
+    return 36;
+  auto wrongMode = cnameOldTask;
+  wrongMode.mutable_worker_local_storage_bindings(0)->mutable_oss()->clear_addressing_mode();
+  if (!rejected([&] { (void)make(wrongMode, lease); })) return 37;
+  wrongMode = cnameOldTask;
+  wrongMode.mutable_worker_local_storage_bindings(0)->mutable_oss()->set_path_style_access(true);
+  if (!rejected([&] { (void)make(wrongMode, lease); })) return 38;
+  // Single-label localhost is not an admitted custom DNS origin: the Java V2 SDK
+  // deliberately interprets that endpoint as path-style even when CNAME is selected.
+  if (!rejected([&] {
+        (void)make(fixture(dnsEndpoint, false, "forbidden", "old", 4,
+            "fixture-sts", Mode::ADDRESSING_MODE_CNAME), lease);
+      })) return 40;
+  // The independent test producer must match the same fixed golden proven by the Java API test.
+  const auto golden = fixture("https://custom.example", false, "data", "version", 5,
+      "fixture-sts", Mode::ADDRESSING_MODE_CNAME);
+  if (hex(golden.splits(0).exact_source_revision().scope_sha256())
+      != "c2a11b12962f2159016c0ffee4112476845e7d1de2ec49eb21006860968c655e") return 39;
+  (void)make(golden, lease);  // Authority creation is local only; no network call.
   auto historical = make(fixture(endpoint, true, "historical", "old", 4), lease);
   auto newer = make(fixture(endpoint, true, "historical", "new", 4), lease);
   if (historical.readAt(0, dst, deadline()) != RangeStatus::OK

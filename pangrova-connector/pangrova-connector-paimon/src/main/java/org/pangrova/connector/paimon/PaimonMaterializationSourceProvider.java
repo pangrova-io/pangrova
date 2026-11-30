@@ -4,7 +4,9 @@ import org.pangrova.connector.api.enums.MaterializationSourceFailureReason;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 
+import java.security.MessageDigest;
 import java.time.Instant;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
 import org.apache.paimon.Snapshot;
@@ -36,7 +38,7 @@ import static org.pangrova.common.validation.Preconditions.requireText;
 public final class PaimonMaterializationSourceProvider implements SourceProvider {
 
     private static final String CONNECTOR_ID = "paimon";
-    private static final String STRATEGY_VERSION = "paimon-append-v1";
+    private static final String STRATEGY_VERSION = "paimon-append-v2";
     private static final String TAG_PREFIX = "pangrova_materialization_";
 
     private final Catalog catalog;
@@ -154,9 +156,12 @@ public final class PaimonMaterializationSourceProvider implements SourceProvider
         FileStoreTable table = load(source);
         long fromId = snapshotId(from, table);
         long toId = snapshotId(to, table);
+        if (!sameCurrentShape(table, from.snapshot(), to.snapshot())) {
+            throw new MaterializationSourceException(MaterializationSourceFailureReason.SHAPE_MISMATCH,
+                    "Paimon source " + source.canonicalName() + " changed schema since planning");
+        }
         requireAppendOnly(table, fromId, toId, source);
-        String fingerprint = Sha256Digests.sha256Hex("paimon-change-set-v1|" + source.canonicalName()
-                + '|' + fromId + '|' + toId + '|' + mode.name());
+        String fingerprint = changeFingerprint(table, source, from.snapshot(), to.snapshot(), mode);
         return new ChangeSetPlan(source, from.snapshot(), to.snapshot(), mode,
                 fingerprint, Instant.now(), List.of());
     }
@@ -165,10 +170,16 @@ public final class PaimonMaterializationSourceProvider implements SourceProvider
     public ChangeProof verify(ChangeSetPlan plan) {
         SourceRef source = plan.source();
         requireSource(source);
+        if (plan.mode() != ChangeSetMode.APPEND_ONLY) {
+            throw unsupported(source, plan.mode());
+        }
         FileStoreTable table = load(source);
         long fromId = parseSnapshot(plan.fromSnapshot(), source);
         long toId = parseSnapshot(plan.toSnapshot(), source);
-        boolean complete = appendOnly(table, fromId, toId, source);
+        boolean complete = sameCurrentShape(table, plan.fromSnapshot(), plan.toSnapshot())
+                && appendOnly(table, fromId, toId, source)
+                && Sha256Digests.equalSha256(plan.planFingerprint(),
+                        changeFingerprint(table, source, plan.fromSnapshot(), plan.toSnapshot(), plan.mode()));
         return new ChangeProof(source, Long.toString(fromId), Long.toString(toId),
                 plan.mode(), Sha256Digests.sha256Hex(plan.planFingerprint() + "|verified|" + complete),
                 STRATEGY_VERSION, Instant.now(), complete);
@@ -202,7 +213,27 @@ public final class PaimonMaterializationSourceProvider implements SourceProvider
                     "Paimon snapshot " + snapshotId + " of "
                             + pinned.source().canonicalName() + " is no longer available");
         }
+        String tag = tagName(pinned.pinOwner(), snapshotId);
+        requireExact(taggedSnapshot(table, tag), snapshotId, tag);
         return snapshotId;
+    }
+
+    private static boolean sameCurrentShape(FileStoreTable table, SourceSnapshotRef from, SourceSnapshotRef to) {
+        String shape = schemaFingerprint(table.schema());
+        return Sha256Digests.equalSha256(shape, from.schemaFingerprint())
+                && Sha256Digests.equalSha256(shape, to.schemaFingerprint());
+    }
+
+    private static String changeFingerprint(FileStoreTable table, SourceRef source, SourceSnapshotRef from,
+            SourceSnapshotRef to, ChangeSetMode mode) {
+        MessageDigest digest = Sha256Digests.sha256();
+        for (String value : List.of("paimon-change-set-v2", source.connectorId(), source.catalog(), source.schema(),
+                source.table(), table.uuid(), table.location().toString(), from.snapshotToken(), to.snapshotToken(),
+                from.schemaFingerprint(), to.schemaFingerprint(), from.policyFingerprint(), to.policyFingerprint(),
+                mode.name())) {
+            Sha256Digests.updateUtf8Frame(digest, value);
+        }
+        return HexFormat.of().formatHex(digest.digest());
     }
 
     private static void requireAppendOnly(
@@ -217,26 +248,29 @@ public final class PaimonMaterializationSourceProvider implements SourceProvider
 
     private static boolean appendOnly(
             FileStoreTable table, long fromId, long toId, SourceRef source) {
-        if (!table.primaryKeys().isEmpty()) {
+        if (!table.primaryKeys().isEmpty() || fromId > toId) {
             return false;
         }
-        if (fromId == toId) {
-            return true;
-        }
         SnapshotManager snapshots = table.snapshotManager();
-        for (long id = fromId + 1; id <= toId; id++) {
-            Snapshot snapshot = snapshots.snapshot(id);
-            if (snapshot == null) {
-                throw new MaterializationSourceException(
-                        MaterializationSourceFailureReason.SNAPSHOT_UNAVAILABLE,
-                        "Paimon snapshot " + id + " of " + source.canonicalName()
-                                + " is no longer available");
-            }
-            if (snapshot.commitKind() != Snapshot.CommitKind.APPEND) {
+        long schemaId = table.schema().id();
+        if (requireSnapshot(snapshots, fromId, source).schemaId() != schemaId) {
+            return false;
+        }
+        for (long id = fromId; id < toId;) {
+            Snapshot snapshot = requireSnapshot(snapshots, ++id, source);
+            if (snapshot.schemaId() != schemaId || snapshot.commitKind() != Snapshot.CommitKind.APPEND) {
                 return false;
             }
         }
         return true;
+    }
+
+    private static Snapshot requireSnapshot(SnapshotManager snapshots, long id, SourceRef source) {
+        if (!snapshots.snapshotExists(id)) {
+            throw new MaterializationSourceException(MaterializationSourceFailureReason.SNAPSHOT_UNAVAILABLE,
+                    "Paimon snapshot " + id + " of " + source.canonicalName() + " is no longer available");
+        }
+        return snapshots.snapshot(id);
     }
 
     private static long parseSnapshot(SourceSnapshotRef snapshot, SourceRef source) {
@@ -245,7 +279,11 @@ public final class PaimonMaterializationSourceProvider implements SourceProvider
 
     private static long parseSnapshotToken(String token, SourceRef source) {
         try {
-            return Long.parseLong(token);
+            long value = Long.parseLong(token);
+            if (value <= 0 || !Long.toString(value).equals(token)) {
+                throw new NumberFormatException("Snapshot token must be a canonical positive integer");
+            }
+            return value;
         } catch (NumberFormatException invalid) {
             throw new MaterializationSourceException(
                     MaterializationSourceFailureReason.SNAPSHOT_UNAVAILABLE,
@@ -299,8 +337,8 @@ public final class PaimonMaterializationSourceProvider implements SourceProvider
         if (from == null || to == null) {
             throw new IllegalArgumentException("from and to must not be null");
         }
-        if (!from.source().equals(to.source())) {
-            throw new IllegalArgumentException("change-set endpoints belong to different sources");
+        if (!from.source().equals(to.source()) || !from.tenant().equals(to.tenant())) {
+            throw new IllegalArgumentException("change-set endpoints belong to different source or tenant");
         }
     }
 

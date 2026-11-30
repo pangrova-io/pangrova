@@ -169,7 +169,7 @@ ExactSourceStorageRoute requireExactSourceStorageRoute(const ExactSourceIdentity
       || !key.starts_with(std::string(prefix) + "/")) {
     throw std::invalid_argument("Exact source object escapes its original warehouse");
   }
-  ExactSourceStorageRoute route{std::string(bucket), {}, {}, false, false};
+  ExactSourceStorageRoute route{std::string(bucket), {}, {}, ObjectAddressingMode::VirtualHosted, false};
   auto settings = [&](const auto& value) {
     if (!known(value) || !bounded(value.endpoint(), 4096) || !bounded(value.region(), 4096)
         || !value.endpoint().starts_with(value.tls_enabled() ? "https://" : "http://")) {
@@ -177,16 +177,35 @@ ExactSourceStorageRoute requireExactSourceStorageRoute(const ExactSourceIdentity
     }
     route.endpoint = value.endpoint();
     route.region = value.region();
-    route.path_style = value.path_style_access();
+    route.addressing = value.path_style_access() ? ObjectAddressingMode::PathStyle : ObjectAddressingMode::VirtualHosted;
     route.tls = value.tls_enabled();
   };
   if (source.provider == ExactObjectRevisionRef::PROVIDER_S3 && storage.has_s3()) settings(storage.s3());
-  else if (source.provider == ExactObjectRevisionRef::PROVIDER_OSS && storage.has_oss()) settings(storage.oss());
-  else throw std::invalid_argument("Exact source provider differs from its actual storage authority");
+  else if (source.provider == ExactObjectRevisionRef::PROVIDER_OSS && storage.has_oss()) {
+    const auto& oss = storage.oss();
+    settings(oss);
+    using Mode = protocol::v2::OssExecutionSettings;
+    switch (oss.addressing_mode()) {
+      case Mode::ADDRESSING_MODE_UNSPECIFIED: break;
+      case Mode::ADDRESSING_MODE_VIRTUAL_HOSTED:
+        if (oss.path_style_access()) throw std::invalid_argument("Conflicting OSS addressing mode");
+        break;
+      case Mode::ADDRESSING_MODE_PATH_STYLE:
+        if (!oss.path_style_access()) throw std::invalid_argument("Conflicting OSS addressing mode");
+        break;
+      case Mode::ADDRESSING_MODE_CNAME:
+        if (oss.path_style_access() || !route.tls) throw std::invalid_argument("Conflicting OSS CNAME route");
+        route.addressing = ObjectAddressingMode::Cname;
+        break;
+      default: throw std::invalid_argument("Unknown OSS addressing mode");
+    }
+  } else throw std::invalid_argument("Exact source provider differs from its actual storage authority");
   std::string framed;
   for (const auto field : std::array<std::string_view, 11>{
-      "pangrova-object-route-v1", "ordinary-source-file-v1", providerName(source.provider),
-      bucket, prefix, route.endpoint, route.region, prefix, route.path_style ? "true" : "false", "", ""}) {
+      route.cname() ? "pangrova-object-route-v2" : "pangrova-object-route-v1",
+      "ordinary-source-file-v1", providerName(source.provider), bucket, prefix,
+      route.endpoint, route.region, prefix, route.cname() ? "cname" : (route.pathStyle() ? "true" : "false"),
+      "", ""}) {
     frame(framed, field);
   }
   const auto expected = digest(framed);

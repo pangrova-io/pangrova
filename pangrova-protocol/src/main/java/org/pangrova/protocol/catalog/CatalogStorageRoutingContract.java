@@ -1,5 +1,9 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.common.enums.StorageAddressingMode;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.protocol.v2.OssExecutionSettings;
+
 import java.net.URI;
 import java.util.List;
 import java.util.Map;
@@ -58,9 +62,16 @@ public final class CatalogStorageRoutingContract {
         if (S3_PREFIX.equals(prefix)) {
             requireS3Routing(raw);
             rejectSettings(resolved, OSS_PREFIX, "S3");
+            if (resolved.containsKey(S3_PREFIX + StorageAddressingMode.OPTION)) {
+                throw new IllegalArgumentException("Native S3 addressing must match the immutable descriptor");
+            }
         } else {
             requireOssRouting(raw);
             rejectSettings(resolved, S3_PREFIX, "OSS");
+            String mode = OSS_PREFIX + StorageAddressingMode.OPTION;
+            if (!java.util.Objects.equals(raw.get(mode), resolved.get(mode))) {
+                throw new IllegalArgumentException("OSS addressing must match the immutable descriptor");
+            }
         }
         for (String property : ROUTING) {
             if (!raw.get(prefix + property).equals(resolved.get(prefix + property))) {
@@ -73,12 +84,65 @@ public final class CatalogStorageRoutingContract {
     public static void requireS3Routing(Map<String, String> properties) {
         rejectSettings(properties, OSS_PREFIX, "S3");
         requireRouting(properties, S3_PREFIX, "S3");
+        if (properties.containsKey(S3_PREFIX + StorageAddressingMode.OPTION)) {
+            throw new IllegalArgumentException("Native S3 uses its existing explicit path-style flag");
+        }
     }
 
     /** OSS is a distinct provider, not an alias for an S3 endpoint or credential namespace. */
     public static void requireOssRouting(Map<String, String> properties) {
         rejectSettings(properties, S3_PREFIX, "OSS");
         requireRouting(properties, OSS_PREFIX, "OSS");
+        ossAddressing(properties);
+    }
+
+    /** Validate the immutable raw addressing mode without resolving a credential. */
+    public static StorageAddressingMode ossAddressing(Map<String, String> properties) {
+        String explicit = properties.get(OSS_PREFIX + StorageAddressingMode.OPTION);
+        if (explicit != null) requireLiteral(explicit, OSS_PREFIX + StorageAddressingMode.OPTION);
+        String path = properties.get(OSS_PREFIX + "path-style-access");
+        if (!"true".equals(path) && !"false".equals(path)) {
+            throw new IllegalArgumentException("OSS requires its explicit path-style flag");
+        }
+        var mode = StorageAddressingMode.resolve(StorageType.OSS, Boolean.parseBoolean(path), explicit);
+        if (mode == StorageAddressingMode.CNAME) {
+            String endpoint = properties.get(OSS_PREFIX + "endpoint");
+            requireLiteral(endpoint, OSS_PREFIX + "endpoint");
+            if (!"true".equals(properties.get(OSS_PREFIX + "tls-enabled"))) {
+                throw new IllegalArgumentException("OSS CNAME requires TLS");
+            }
+            mode.requireOrigin(URI.create(endpoint));
+        }
+        return mode;
+    }
+
+    /** Decode both old and explicit-mode authorities; inconsistent fields fail closed. */
+    public static StorageAddressingMode ossAddressing(OssExecutionSettings settings) {
+        if (!settings.getUnknownFields().asMap().isEmpty()) {
+            throw new IllegalArgumentException("Unknown OSS routing fields");
+        }
+        String explicit = switch (settings.getAddressingMode()) {
+            case ADDRESSING_MODE_UNSPECIFIED -> null;
+            case ADDRESSING_MODE_VIRTUAL_HOSTED -> StorageAddressingMode.VIRTUAL_HOSTED.literal();
+            case ADDRESSING_MODE_PATH_STYLE -> StorageAddressingMode.PATH_STYLE.literal();
+            case ADDRESSING_MODE_CNAME -> StorageAddressingMode.CNAME.literal();
+            case UNRECOGNIZED -> throw new IllegalArgumentException("Unknown OSS addressing mode");
+        };
+        var mode = StorageAddressingMode.resolve(StorageType.OSS, settings.getPathStyleAccess(), explicit);
+        if (mode == StorageAddressingMode.CNAME) {
+            if (!settings.getTlsEnabled()) throw new IllegalArgumentException("OSS CNAME requires TLS");
+            mode.requireOrigin(URI.create(settings.getEndpoint()));
+        }
+        return mode;
+    }
+
+    /** Encode an explicitly admitted mode without changing the legacy boolean interpretation. */
+    public static OssExecutionSettings.AddressingMode wireAddressing(StorageAddressingMode mode) {
+        return switch (mode) {
+            case VIRTUAL_HOSTED -> OssExecutionSettings.AddressingMode.ADDRESSING_MODE_VIRTUAL_HOSTED;
+            case PATH_STYLE -> OssExecutionSettings.AddressingMode.ADDRESSING_MODE_PATH_STYLE;
+            case CNAME -> OssExecutionSettings.AddressingMode.ADDRESSING_MODE_CNAME;
+        };
     }
 
     private static void requireRouting(Map<String, String> properties, String prefix, String provider) {

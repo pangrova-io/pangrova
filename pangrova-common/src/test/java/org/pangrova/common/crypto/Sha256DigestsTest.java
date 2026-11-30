@@ -18,6 +18,16 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class Sha256DigestsTest {
 
     @Test
+    void utf8FramesPreserveFieldBoundariesNullAndMultibyteLength() {
+        MessageDigest digest = Sha256Digests.sha256();
+        Sha256Digests.updateUtf8Frame(digest, "水");
+        Sha256Digests.updateUtf8Frame(digest, null);
+        Sha256Digests.updateUtf8Frame(digest, "");
+        byte[] exact = {0, 0, 0, 3, (byte) 0xe6, (byte) 0xb0, (byte) 0xb4, -1, -1, -1, -1, 0, 0, 0, 0};
+        assertThat(digest.digest()).isEqualTo(Sha256Digests.sha256().digest(exact));
+    }
+
+    @Test
     void keyedMacMatchesRfc4231TestCaseOneAcrossUpdates() {
         byte[] key = new byte[20];
         java.util.Arrays.fill(key, (byte) 0x0b);
@@ -84,13 +94,13 @@ class Sha256DigestsTest {
     // ── Known SHA-256 hash verification (Requirements 5.2, 5.6) ──
 
     @Test
-    void sha256Hex_emptyString_returnsKnownHash() {
+    void sha256HexEmptyStringReturnsKnownHash() {
         assertThat(Sha256Digests.sha256Hex(""))
                 .isEqualTo("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
     }
 
     @Test
-    void sha256Hex_hello_returnsKnownHash() {
+    void sha256HexHelloReturnsKnownHash() {
         assertThat(Sha256Digests.sha256Hex("hello"))
                 .isEqualTo("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824");
     }
@@ -98,7 +108,7 @@ class Sha256DigestsTest {
     // ── String and byte[] consistency (Requirements 5.2, 5.3) ──
 
     @Test
-    void sha256Hex_stringAndBytes_produceSameResult() {
+    void sha256HexStringAndBytesProduceSameResult() {
         String input = "pangrova-common-digest-test";
         String fromString = Sha256Digests.sha256Hex(input);
         String fromBytes = Sha256Digests.sha256Hex(input);
@@ -108,7 +118,7 @@ class Sha256DigestsTest {
     // ── sha256() returns usable MessageDigest (Requirement 5.4, 5.5) ──
 
     @Test
-    void sha256_returnsMessageDigestThatCanDigest() {
+    void sha256ReturnsMessageDigestThatCanDigest() {
         MessageDigest digest = Sha256Digests.sha256();
         assertThat(digest).isNotNull();
         assertThat(digest.getAlgorithm()).isEqualTo("SHA-256");
@@ -120,7 +130,7 @@ class Sha256DigestsTest {
     // ── Output format: always 64 hex chars ──
 
     @Test
-    void sha256Hex_outputIsAlways64Characters() {
+    void sha256HexOutputIsAlways64Characters() {
         assertThat(Sha256Digests.sha256Hex("")).hasSize(64);
         assertThat(Sha256Digests.sha256Hex("hello")).hasSize(64);
         assertThat(Sha256Digests.sha256Hex("a longer input string for testing")).hasSize(64);
@@ -129,7 +139,7 @@ class Sha256DigestsTest {
     // ── Output format: only lowercase hex [0-9a-f] ──
 
     @Test
-    void sha256Hex_outputContainsOnlyLowercaseHex() {
+    void sha256HexOutputContainsOnlyLowercaseHex() {
         String hex = Sha256Digests.sha256Hex("hello world");
         assertThat(hex).matches("[0-9a-f]{64}");
     }

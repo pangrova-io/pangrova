@@ -2,13 +2,17 @@ package org.pangrova.connector.iceberg;
 
 import org.pangrova.connector.api.enums.MaterializationSourceFailureReason;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.text.SqlNumericLiterals;
 
 import java.math.BigDecimal;
+import java.nio.ByteBuffer;
+import java.security.MessageDigest;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -258,9 +262,7 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
         } else {
             throw unsupported(source, mode);
         }
-        String fingerprint = Sha256Digests.sha256Hex("iceberg-change-set-v2|" + source.canonicalName()
-                + '|' + fromId + '|' + toId + '|' + mode.name()
-                + '|' + partitionFingerprint(changedPartitions));
+        String fingerprint = changeFingerprint(source, from.snapshot(), to.snapshot(), mode, changedPartitions);
         return new ChangeSetPlan(source, from.snapshot(), to.snapshot(), mode,
                 fingerprint, Instant.now(), changedPartitions);
     }
@@ -272,14 +274,24 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
         Table table = load(source);
         long fromId = parseSnapshot(plan.fromSnapshot(), source);
         long toId = parseSnapshot(plan.toSnapshot(), source);
+        List<PartitionChange> actual;
         boolean complete;
-        if (plan.mode() == ChangeSetMode.PARTITION_REPLACE) {
-            requirePartitionReplaceable(table, source);
-            complete = plan.changedPartitions()
-                    .equals(changedPartitions(table, fromId, toId, source));
-        } else {
-            complete = appendOnly(table, fromId, toId, source);
+        switch (plan.mode()) {
+            case PARTITION_REPLACE -> {
+                requirePartitionReplaceable(table, source);
+                actual = changedPartitions(table, fromId, toId, source);
+                complete = plan.changedPartitions().equals(actual);
+            }
+            case APPEND_ONLY -> {
+                actual = List.of();
+                complete = appendOnly(table, fromId, toId, source);
+            }
+            default -> throw unsupported(source, plan.mode());
         }
+        String actualSchema = schemaFingerprint(table);
+        complete = complete && Sha256Digests.equalSha256(actualSchema, plan.fromSnapshot().schemaFingerprint())
+                && Sha256Digests.equalSha256(actualSchema, plan.toSnapshot().schemaFingerprint())
+                && matchesChangeFingerprint(plan, fromId, toId, actual);
         return new ChangeProof(source, Long.toString(fromId), Long.toString(toId),
                 plan.mode(), Sha256Digests.sha256Hex(plan.planFingerprint() + "|verified|" + complete),
                 STRATEGY_VERSION, Instant.now(), complete);
@@ -317,6 +329,8 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
                     "Iceberg snapshot " + snapshotId + " of "
                             + pinned.source().canonicalName() + " is no longer available");
         }
+        String tag = tagName(pinned.pinOwner(), snapshotId);
+        requireExact(table.refs().get(tag), snapshotId, tag);
         return snapshotId;
     }
 
@@ -423,7 +437,7 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
             return List.of();
         }
         PartitionSpec spec = table.spec();
-        Map<String, PartitionChange> changes = new LinkedHashMap<>();
+        Map<PartitionChange, String> changes = new LinkedHashMap<>();
         for (Snapshot snapshot : snapshotsAfter(table, fromId, toId, source)) {
             collectPartitions(table, spec, snapshot.addedDataFiles(table.io()), changes, source);
             collectPartitions(table, spec, snapshot.removedDataFiles(table.io()), changes, source);
@@ -432,14 +446,17 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
             collectPartitions(table, spec, snapshot.addedDeleteFiles(table.io()), changes, source);
             collectPartitions(table, spec, snapshot.removedDeleteFiles(table.io()), changes, source);
         }
+        // Keep the historical order for ordinary partitions, with a typed tie-breaker
+        // so punctuation in values cannot collapse distinct legitimate partitions.
         return changes.entrySet().stream()
-                .sorted(Map.Entry.comparingByKey(Comparator.naturalOrder()))
-                .map(Map.Entry::getValue)
+                .sorted(Map.Entry.<PartitionChange, String>comparingByValue(Comparator.naturalOrder())
+                        .thenComparing(Map.Entry::getKey, IcebergMaterializationSourceProvider::comparePartitions))
+                .map(Map.Entry::getKey)
                 .toList();
     }
 
     private static void collectPartitions(Table table, PartitionSpec spec,
-            Iterable<? extends ContentFile<?>> files, Map<String, PartitionChange> changes,
+            Iterable<? extends ContentFile<?>> files, Map<PartitionChange, String> changes,
             SourceRef source) {
         Types.StructType partitionType = spec.partitionType();
         for (ContentFile<?> file : files) {
@@ -466,7 +483,7 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
                 values.add(new PartitionValue(column, literal(partitionField, value, source)));
             }
             PartitionChange change = new PartitionChange(values);
-            changes.putIfAbsent(partitionFingerprint(List.of(change)), change);
+            changes.computeIfAbsent(change, item -> partitionFingerprint(List.of(item)));
         }
     }
 
@@ -481,12 +498,88 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
             case DATE -> "DATE '" + LocalDate.ofEpochDay(((Number) value).longValue()) + "'";
             case STRING -> "'" + value.toString().replace("'", "''") + "'";
             case BOOLEAN -> ((Boolean) value) ? "TRUE" : "FALSE";
-            case DECIMAL -> ((BigDecimal) value).toPlainString();
+            case DECIMAL -> decimalPartitionLiteral((BigDecimal) value, source);
             default -> throw new MaterializationSourceException(
                     MaterializationSourceFailureReason.CHANGESET_UNSUPPORTED,
                     "Iceberg partition type " + field.type() + " of " + source.canonicalName()
                             + " cannot be expressed as a SQL literal");
         };
+    }
+
+    private static String decimalPartitionLiteral(BigDecimal value, SourceRef source) {
+        try {
+            String exact = SqlNumericLiterals.decimal(value);
+            if (value.scale() == 0) {
+                try {
+                    // Preserve the existing plan text for integral values already representable as BIGINT.
+                    value.longValueExact();
+                    return value.toPlainString();
+                } catch (ArithmeticException outsideBigint) {
+                    return exact;
+                }
+            }
+            return exact;
+        } catch (IllegalArgumentException invalid) {
+            throw new MaterializationSourceException(MaterializationSourceFailureReason.CHANGESET_UNSUPPORTED,
+                    "Iceberg decimal partition of " + source.canonicalName()
+                            + " cannot be expressed as a supported exact SQL literal", invalid);
+        }
+    }
+
+    private static int comparePartitions(PartitionChange left, PartitionChange right) {
+        int count = Integer.compare(left.values().size(), right.values().size());
+        if (count != 0) {
+            return count;
+        }
+        Comparator<String> values = Comparator.nullsFirst(Comparator.naturalOrder());
+        for (int index = 0; index < left.values().size(); index++) {
+            PartitionValue a = left.values().get(index);
+            PartitionValue b = right.values().get(index);
+            int column = a.column().compareTo(b.column());
+            int result = column == 0 ? values.compare(a.literal(), b.literal()) : column;
+            if (result != 0) {
+                return result;
+            }
+        }
+        return 0;
+    }
+
+    private static String changeFingerprint(SourceRef source, SourceSnapshotRef from, SourceSnapshotRef to,
+            ChangeSetMode mode, List<PartitionChange> partitions) {
+        MessageDigest digest = Sha256Digests.sha256();
+        Sha256Digests.updateUtf8Frame(digest, "iceberg-change-set-v3");
+        Sha256Digests.updateUtf8Frame(digest, source.connectorId());
+        Sha256Digests.updateUtf8Frame(digest, source.catalog());
+        Sha256Digests.updateUtf8Frame(digest, source.schema());
+        Sha256Digests.updateUtf8Frame(digest, source.table());
+        Sha256Digests.updateUtf8Frame(digest, from.snapshotToken());
+        Sha256Digests.updateUtf8Frame(digest, to.snapshotToken());
+        Sha256Digests.updateUtf8Frame(digest, from.schemaFingerprint());
+        Sha256Digests.updateUtf8Frame(digest, to.schemaFingerprint());
+        Sha256Digests.updateUtf8Frame(digest, from.policyFingerprint());
+        Sha256Digests.updateUtf8Frame(digest, to.policyFingerprint());
+        Sha256Digests.updateUtf8Frame(digest, mode.name());
+        digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(partitions.size()).array());
+        for (PartitionChange partition : partitions) {
+            digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(partition.values().size()).array());
+            for (PartitionValue value : partition.values()) {
+                Sha256Digests.updateUtf8Frame(digest, value.column());
+                Sha256Digests.updateUtf8Frame(digest, value.literal());
+            }
+        }
+        return HexFormat.of().formatHex(digest.digest());
+    }
+
+    private static boolean matchesChangeFingerprint(ChangeSetPlan plan, long fromId, long toId,
+            List<PartitionChange> actual) {
+        String exact = changeFingerprint(plan.source(), plan.fromSnapshot(), plan.toSnapshot(), plan.mode(), actual);
+        if (Sha256Digests.equalSha256(plan.planFingerprint(), exact)) {
+            return true;
+        }
+        // Existing durable v2 plans remain readable only after the exact typed membership agrees.
+        String legacy = Sha256Digests.sha256Hex("iceberg-change-set-v2|" + plan.source().canonicalName()
+                + '|' + fromId + '|' + toId + '|' + plan.mode().name() + '|' + partitionFingerprint(actual));
+        return Sha256Digests.equalSha256(plan.planFingerprint(), legacy);
     }
 
     private static String partitionFingerprint(List<PartitionChange> partitions) {
@@ -533,8 +626,8 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
         if (from == null || to == null) {
             throw new IllegalArgumentException("from and to must not be null");
         }
-        if (!from.source().equals(to.source())) {
-            throw new IllegalArgumentException("change-set endpoints belong to different sources");
+        if (!from.source().equals(to.source()) || !from.tenant().equals(to.tenant())) {
+            throw new IllegalArgumentException("change-set endpoints belong to different source or tenant");
         }
     }
 

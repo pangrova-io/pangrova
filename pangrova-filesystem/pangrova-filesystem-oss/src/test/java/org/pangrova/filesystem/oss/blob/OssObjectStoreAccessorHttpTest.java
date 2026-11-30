@@ -21,6 +21,7 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.api.object.UploadedPart;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -40,6 +41,29 @@ class OssObjectStoreAccessorHttpTest {
         http.versionedMode = true;
         http.filePlaneMode = true;
         http.versioning = "Enabled";
+    }
+
+    @Test
+    void v1SdkLegacyVirtualRouteCannotBeSilentlyReinterpretedAsCname() {
+        String origin = "https://custom.example";
+        var credentials = Map.of("access-key-id", "fixture-access", "secret-access-key", "fixture-secret");
+        var profile = new StorageProfile("files", StorageType.OSS, "test-bucket", "files", origin,
+                "cn-hangzhou", credentials, Map.of("path-style-access", "false"));
+        var client = (com.aliyun.oss.OSSClient) OssV1SdkClients.explicit(profile).open();
+        try {
+            var actual = com.aliyun.oss.internal.OSSUtils.determineFinalEndpoint(
+                    java.net.URI.create(origin), "test-bucket", client.getClientConfiguration());
+            assertThat(actual.toString()).isEqualTo("https://test-bucket.custom.example");
+            // Preserve the pinned builder's legacy false default; the base SDK configuration defaults true.
+            var defaultRoute = com.aliyun.oss.internal.OSSUtils.determineFinalEndpoint(
+                    java.net.URI.create(origin), "test-bucket", new com.aliyun.oss.ClientBuilderConfiguration());
+            assertThat(defaultRoute).isEqualTo(actual);
+            var baseRoute = com.aliyun.oss.internal.OSSUtils.determineFinalEndpoint(
+                    java.net.URI.create(origin), "test-bucket", new com.aliyun.oss.ClientConfiguration());
+            assertThat(baseRoute.toString()).isEqualTo(origin);
+        } finally {
+            client.shutdown();
+        }
     }
 
     @Test
@@ -377,6 +401,32 @@ class OssObjectStoreAccessorHttpTest {
             assertThat(http.abortedUploads).hasValue(1);
             assertThat(http.multipart).isEmpty();
             assertThat(accessor.head(location, "part").immutableVersionId()).isEqualTo("completed-version");
+        }
+    }
+
+    @Test
+    void multipartManifestValidationIsSharedAndCompletionRequiresExactAcknowledgedLength() throws Exception {
+        var profile = profile("files");
+        var location = new ObjectLocation(profile, "files");
+        try (var provider = provider()) {
+            var accessor = provider.accessor(profile);
+            var upload = accessor.beginMultipart(location, "multipart", null);
+            var part = accessor.uploadPart(upload, 1, new ByteArrayInputStream(new byte[]{1, 2, 3}), 3);
+            int versioningCalls = http.versions.get();
+            for (var parts : List.of(List.of(new UploadedPart(2, part.etag(), 3)),
+                    List.of(new UploadedPart(1, " ", 3)), List.of(new UploadedPart(1, part.etag(), Long.MAX_VALUE),
+                            new UploadedPart(2, part.etag(), 1)))) {
+                assertThatThrownBy(() -> accessor.completeMultipart(upload, parts))
+                        .isInstanceOfSatisfying(PangrovaException.class, failure -> assertThat(failure.getErrorCode())
+                                .isEqualTo(org.pangrova.common.enums.PangrovaErrorCode.FILE_UPLOAD_STATE_INVALID));
+            }
+            assertThat(http.versions).hasValue(versioningCalls);
+            assertThat(http.multipart).containsKey(upload.uploadId());
+            http.putVersion = "completed-unverified";
+            assertThatThrownBy(() -> accessor.completeMultipart(upload, List.of(new UploadedPart(1, part.etag(), 4))))
+                    .isInstanceOf(PangrovaException.class).hasMessageContaining("receipt differs");
+            assertThat(http.abortedUploads).hasValue(0);
+            assertThat(http.lastHeadVersion).isEqualTo("completed-unverified");
         }
     }
 

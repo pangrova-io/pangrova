@@ -14,6 +14,7 @@ import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.sink.BatchTableCommit;
@@ -104,6 +105,80 @@ class PaimonMaterializationSourceProviderTest {
                     .isInstanceOf(MaterializationSourceException.class)
                     .extracting(failure -> ((MaterializationSourceException) failure).reason())
                     .isEqualTo(MaterializationSourceFailureReason.CHANGESET_UNSUPPORTED);
+        }
+    }
+
+    @Test
+    void verifiesOrderedRetainedIntervalsAndRequiresReplanningLegacyProofs() throws Exception {
+        try (Catalog catalog = catalog()) {
+            createTable(catalog, false);
+            commit(catalog, 1);
+            var provider = new PaimonMaterializationSourceProvider("lake", catalog);
+            var from = provider.pin(SOURCE, "t1", describe(provider, catalog), "attempt-1");
+            commit(catalog, 2);
+            var to = provider.pin(SOURCE, "t1", describe(provider, catalog), "attempt-2");
+            var plan = provider.changeSet(from, to, ChangeSetMode.APPEND_ONLY);
+            assertThat(provider.verify(plan).complete()).isTrue();
+            assertThat(provider.verify(provider.changeSet(to, to, ChangeSetMode.APPEND_ONLY)).complete()).isTrue();
+            assertThatThrownBy(() -> provider.changeSet(to, from, ChangeSetMode.APPEND_ONLY))
+                    .isInstanceOf(MaterializationSourceException.class)
+                    .extracting(failure -> ((MaterializationSourceException) failure).reason())
+                    .isEqualTo(MaterializationSourceFailureReason.PROOF_INCOMPLETE);
+            String legacy = org.pangrova.common.crypto.Sha256Digests.sha256Hex("paimon-change-set-v1|"
+                    + SOURCE.canonicalName() + "|1|2|APPEND_ONLY");
+            var old = new ChangeSetPlan(SOURCE, from.snapshot(), to.snapshot(), ChangeSetMode.APPEND_ONLY,
+                    legacy, java.time.Instant.now(), List.of());
+            assertThat(provider.verify(old).complete()).isFalse();
+            provider.unpin(from);
+            assertThatThrownBy(() -> provider.changeSet(from, to, ChangeSetMode.APPEND_ONLY))
+                    .isInstanceOf(MaterializationSourceException.class)
+                    .extracting(failure -> ((MaterializationSourceException) failure).reason())
+                    .isEqualTo(MaterializationSourceFailureReason.PIN_UNSUPPORTED);
+        }
+    }
+
+    @Test
+    void shapeEvolutionRequiresNewPlanEvenWhenSnapshotsRemainRetained() throws Exception {
+        try (Catalog catalog = catalog()) {
+            createTable(catalog, false);
+            commit(catalog, 1);
+            var provider = new PaimonMaterializationSourceProvider("lake", catalog);
+            var from = provider.pin(SOURCE, "t1", describe(provider, catalog), "attempt-1");
+            commit(catalog, 2);
+            var to = provider.pin(SOURCE, "t1", describe(provider, catalog), "attempt-2");
+            var plan = provider.changeSet(from, to, ChangeSetMode.APPEND_ONLY);
+            assertThat(provider.verify(plan).complete()).isTrue();
+            catalog.alterTable(Identifier.create("db", "items"), SchemaChange.addColumn("extra", DataTypes.STRING()), false);
+            assertThat(provider.verify(plan).complete()).isFalse();
+            assertThatThrownBy(() -> provider.changeSet(from, to, ChangeSetMode.APPEND_ONLY))
+                    .isInstanceOf(MaterializationSourceException.class)
+                    .extracting(failure -> ((MaterializationSourceException) failure).reason())
+                    .isEqualTo(MaterializationSourceFailureReason.SHAPE_MISMATCH);
+        }
+    }
+
+    @Test
+    void physicalIdentityChangesRequireNewProofWhenSnapshotNumbersAreReused() throws Exception {
+        try (Catalog catalog = catalog()) {
+            createTable(catalog, false);
+            commit(catalog, 1);
+            var provider = new PaimonMaterializationSourceProvider("lake", catalog);
+            var from = provider.pin(SOURCE, "t1", describe(provider, catalog), "attempt-1");
+            commit(catalog, 2);
+            var to = provider.pin(SOURCE, "t1", describe(provider, catalog), "attempt-2");
+            var oldPlan = provider.changeSet(from, to, ChangeSetMode.APPEND_ONLY);
+            assertThat(provider.verify(oldPlan).complete()).isTrue();
+
+            var id = Identifier.create("db", "items");
+            String original = ((FileStoreTable) catalog.getTable(id)).uuid();
+            catalog.renameTable(id, Identifier.create("db", "archived"), false);
+            catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.BIGINT())
+                    .column("value", DataTypes.STRING()).option("bucket", "1")
+                    .option("bucket-key", "id").build(), false);
+            commit(catalog, 10);
+            commit(catalog, 20);
+            assertThat(((FileStoreTable) catalog.getTable(id)).uuid()).isNotEqualTo(original);
+            assertThat(provider.verify(oldPlan).complete()).isFalse();
         }
     }
 

@@ -13,6 +13,7 @@ import org.pangrova.connector.api.index.SnapshotAwareMetadata;
 import org.pangrova.connector.api.index.SnapshotDataFile;
 import org.pangrova.connector.api.index.SnapshotFileDelta;
 import org.pangrova.connector.api.enums.SnapshotRelation;
+import org.pangrova.connector.api.exception.SnapshotExpiredException;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.indexing.api.enums.IndexState;
 import org.slf4j.Logger;
@@ -103,7 +104,7 @@ public final class IndexCommitHandler implements CommitListener, AutoCloseable {
                 yield refreshed;
             }
             case DELETE, MERGE -> {
-                markIndexesStale(store, files);
+                invalidateDestructiveCommit(store, files);
                 yield true;
             }
         };
@@ -178,31 +179,96 @@ public final class IndexCommitHandler implements CommitListener, AutoCloseable {
         }
         boolean same = active.sourceSnapshot().equals(event.snapshotId);
         boolean legacy = IndexGenerationAdmission.incompatibility(descriptor, active).isPresent();
-        if (same && !legacy) return null;
-        boolean replace = active.sourceSnapshot().isBlank() || legacy;
-        SnapshotFileDelta delta;
+        if (coversQualifiedSnapshot(active, event.snapshotId, legacy)) return null;
         if (active.sourceSnapshot().isBlank() || same) {
-            delta = fullReplacement(descriptor, active, snapshotMetadata.listFilesAtSnapshot(event.snapshotId));
-        } else {
+            return recoverCurrentSnapshot(store, snapshotMetadata, descriptor, active,
+                    event, legacy, "source_replacement_required");
+        }
+        String replacementReason;
+        try {
+            var current = snapshotMetadata.currentSnapshotId();
+            if (current.isEmpty()) {
+                markIndexStale(store, descriptor, "source_snapshot_unavailable");
+                return null;
+            }
+            String currentSnapshot = current.orElseThrow();
+            if (coversQualifiedSnapshot(active, currentSnapshot, legacy)) {
+                return null; // A delayed or abandoned-branch event cannot unpublish current coverage.
+            }
             var advance = snapshotMetadata.observeAdvance(active.sourceSnapshot(), event.snapshotId);
             if (advance.relation() == SnapshotRelation.SAME) return null;
             if (advance.relation() == SnapshotRelation.RIGHT_ANCESTOR) {
-                LOG.info("action=stale_commit_event_ignored indexId={} activeSnapshot={} eventSnapshot={}",
-                        descriptor.indexId(), active.sourceSnapshot(), event.snapshotId);
-                return null;
+                // Ignore an older event only when the published base still
+                // belongs to the current lineage. A rollback to that older
+                // snapshot requires replacement, not reuse or an ignored event.
+                if (isSupersededHistoricalEvent(snapshotMetadata, active.sourceSnapshot(),
+                        event.snapshotId, currentSnapshot)) {
+                    LOG.info("action=stale_commit_event_ignored indexId={} activeSnapshot={} eventSnapshot={}",
+                            descriptor.indexId(), active.sourceSnapshot(), event.snapshotId);
+                    return null;
+                }
+                replacementReason = "source_snapshot_rolled_back";
+            } else if (advance.relation() == SnapshotRelation.DIVERGED) {
+                replacementReason = "source_snapshot_lineage_diverged";
+            } else if (!isCurrentLineage(snapshotMetadata, event.snapshotId, currentSnapshot)) {
+                // The event is forward from the base, but not causal to the
+                // current table. Never rebuild an abandoned branch.
+                replacementReason = "source_commit_abandoned_branch";
+            } else {
+                // Ordinary current/causal event: retain its exact immutable
+                // delta and complete target inventory observed together.
+                return legacy ? replacementInput(descriptor, active, event.snapshotId, advance.targetFiles())
+                        : validatedDelta(descriptor, active, event, advance);
             }
-            if (advance.relation() == SnapshotRelation.DIVERGED) {
-                markIndexStale(store, descriptor, "source_snapshot_lineage_diverged");
-                return null;
-            }
-            delta = legacy ? fullReplacement(descriptor, active, advance.targetFiles())
-                    : validatedDelta(descriptor, active, event, advance);
+        } catch (SnapshotExpiredException expired) {
+            // An old durable event is still replayed to other processors, but
+            // index maintenance must not retry its unreadable history forever.
+            replacementReason = "source_snapshot_history_expired";
         }
-        return new IndexRefreshInput(event.snapshotId,
-                delta.added().stream().map(IndexCommitHandler::toDataFileInfo).toList(), delta.removed(), replace);
+        // Keep this outside the catch: an unavailable current observation
+        // itself must fail closed and be retried rather than acknowledged.
+        return recoverCurrentSnapshot(store, snapshotMetadata, descriptor, active,
+                event, legacy, replacementReason);
     }
 
-    private SnapshotFileDelta validatedDelta(
+    private static boolean coversQualifiedSnapshot(
+            IndexGenerationManifest active, String snapshot, boolean legacy) {
+        return !legacy && active.sourceSnapshot().equals(snapshot);
+    }
+
+    private static boolean isCurrentLineage(
+            SnapshotAwareMetadata metadata, String snapshot, String currentSnapshot) {
+        return snapshot.equals(currentSnapshot)
+                || metadata.relation(snapshot, currentSnapshot) == SnapshotRelation.LEFT_ANCESTOR;
+    }
+
+    private static boolean isSupersededHistoricalEvent(
+            SnapshotAwareMetadata metadata, String activeSnapshot, String eventSnapshot, String currentSnapshot) {
+        return !eventSnapshot.equals(currentSnapshot)
+                && metadata.relation(activeSnapshot, currentSnapshot) == SnapshotRelation.LEFT_ANCESTOR;
+    }
+
+    private IndexRefreshInput recoverCurrentSnapshot(
+            IndexMetadataStore store, SnapshotAwareMetadata metadata,
+            IndexDescriptor descriptor, IndexGenerationManifest active,
+            MergedCommitFiles event, boolean legacy, String reason) {
+        var current = metadata.currentSnapshotFiles();
+        if (current.isEmpty()) {
+            markIndexStale(store, descriptor, "source_snapshot_unavailable");
+            return null;
+        }
+        var target = current.orElseThrow();
+        if (coversQualifiedSnapshot(active, target.snapshotId(), legacy)) {
+            LOG.info("action=unreadable_commit_event_superseded indexId={} eventSnapshot={} currentSnapshot={}",
+                    descriptor.indexId(), event.snapshotId, target.snapshotId());
+            return null;
+        }
+        LOG.info("action=commit_history_full_replacement indexId={} eventSnapshot={} currentSnapshot={} reason={}",
+                descriptor.indexId(), event.snapshotId, target.snapshotId(), reason);
+        return replacementInput(descriptor, active, target.snapshotId(), target.files());
+    }
+
+    private IndexRefreshInput validatedDelta(
             IndexDescriptor descriptor,
             IndexGenerationManifest active,
             MergedCommitFiles event,
@@ -211,10 +277,21 @@ public final class IndexCommitHandler implements CommitListener, AutoCloseable {
         var coverage = new IndexSnapshotCoverage(advance.targetFiles(), coverageReader.read(descriptor, active));
         if (!coverage.proves(delta)) {
             LOG.warn("action=commit_delta_validation_failed indexId={} action=full_replacement", descriptor.indexId());
-            return coverage.replacement();
+            return refreshInput(event.snapshotId, coverage.replacement(), true);
         }
         logEventDrift(descriptor.indexId(), event, delta);
-        return delta;
+        return refreshInput(event.snapshotId, delta, false);
+    }
+
+    private IndexRefreshInput replacementInput(IndexDescriptor descriptor,
+            IndexGenerationManifest active, String snapshot, List<SnapshotDataFile> targetFiles) {
+        return refreshInput(snapshot, fullReplacement(descriptor, active, targetFiles), true);
+    }
+
+    private static IndexRefreshInput refreshInput(String snapshot, SnapshotFileDelta delta, boolean forceReplacement) {
+        return new IndexRefreshInput(snapshot,
+                delta.added().stream().map(IndexCommitHandler::toDataFileInfo).toList(),
+                delta.removed(), forceReplacement);
     }
 
     private SnapshotFileDelta fullReplacement(
@@ -295,20 +372,57 @@ public final class IndexCommitHandler implements CommitListener, AutoCloseable {
         }
     }
 
-    private void markIndexesStale(IndexMetadataStore store, MergedCommitFiles files) {
-        List<IndexDescriptor> indexes = store.findIndexesByTable(
-                files.tenantId, files.catalog, files.schema, files.table).stream()
-                .filter(d -> d.state() == IndexState.READY)
-                .toList();
-        markIndexesStale(store, indexes, "source_delete_commit");
-    }
-
-    private void markIndexesStale(
-            IndexMetadataStore store,
-            List<IndexDescriptor> indexes,
-            String reason) {
-        for (IndexDescriptor desc : indexes) {
-            markIndexStale(store, desc, reason);
+    private void invalidateDestructiveCommit(IndexMetadataStore store, MergedCommitFiles files) {
+        for (IndexDescriptor descriptor : store.findIndexesByTable(
+                files.tenantId, files.catalog, files.schema, files.table)) {
+            if (descriptor.state() != IndexState.READY) continue;
+            var active = store.findActiveIndexGeneration(descriptor.indexId()).orElse(null);
+            if (active == null) {
+                markIndexStale(store, descriptor, "missing_active_generation_manifest");
+                continue;
+            }
+            var incompatible = IndexGenerationAdmission.incompatibility(descriptor, active);
+            if (incompatible.isPresent()) {
+                markIndexStale(store, descriptor, incompatible.orElseThrow());
+                continue;
+            }
+            if (active.sourceSnapshot().equals(files.snapshotId)) {
+                continue; // Replay of a destructive commit already covered by the published generation.
+            }
+            var accessors = IndexSourceAuthority.forDescriptor(
+                    store, deps.buildServices(), deps.connectorAccessorResolver(), descriptor);
+            var metadata = accessors.resolveSnapshotAwareMetadata(files.catalog, files.schema, files.table);
+            if (metadata == null) {
+                markIndexStale(store, descriptor, "snapshot_metadata_unavailable");
+                continue;
+            }
+            var current = metadata.currentSnapshotId();
+            if (current.isEmpty()) {
+                markIndexStale(store, descriptor, "source_snapshot_unavailable");
+                continue;
+            }
+            String currentSnapshot = current.orElseThrow();
+            if (active.sourceSnapshot().equals(currentSnapshot)) {
+                continue; // Includes a rolled-back branch's late destructive event.
+            }
+            if (active.sourceSnapshot().isBlank()) {
+                markIndexStale(store, descriptor, "source_delete_commit");
+                continue;
+            }
+            try {
+                var lineage = metadata.relation(active.sourceSnapshot(), files.snapshotId);
+                if (lineage == SnapshotRelation.SAME) continue;
+                if (lineage == SnapshotRelation.RIGHT_ANCESTOR
+                        && isSupersededHistoricalEvent(metadata, active.sourceSnapshot(),
+                                files.snapshotId, currentSnapshot)) {
+                    continue; // The newer base still belongs to current history.
+                }
+                markIndexStale(store, descriptor, "source_delete_commit");
+            } catch (SnapshotExpiredException expired) {
+                // Current source drift is established, but the intervening
+                // destructive history is not. Rebuild rather than reuse.
+                markIndexStale(store, descriptor, "source_snapshot_history_expired");
+            }
         }
     }
 
@@ -319,6 +433,11 @@ public final class IndexCommitHandler implements CommitListener, AutoCloseable {
                 descriptor.updatedAt(), descriptor.state().name(), descriptor.generation());
         LOG.info("action=index_marked_stale indexId={} reason={} updated={}",
                 descriptor.indexId(), reason, updated);
+        if (!updated) {
+            // The durable event is not acknowledged on an unproven state
+            // transition. Replay re-evaluates the new descriptor and generation.
+            throw new IllegalStateException("Index changed during commit invalidation: " + descriptor.indexId());
+        }
     }
 
     private void logBuildDeferred(MergedCommitFiles files) {

@@ -66,6 +66,7 @@ final class OssHttpFixture implements AutoCloseable {
     volatile long streamedBytes;
     volatile String streamedSha256;
     volatile String lastHeadVersion;
+    volatile String lastHeadAuthorization;
     volatile boolean badUploadCrc;
     volatile Runnable onVersioning;
     volatile PutEvidence lastPut;
@@ -76,16 +77,21 @@ final class OssHttpFixture implements AutoCloseable {
     private final ExecutorService executor = ManagedExecutorFactory.newFixedThreadPool("oss-http-fixture", 2);
 
     OssHttpFixture(Path directory) throws Exception {
+        this(directory, "localhost");
+    }
+
+    OssHttpFixture(Path directory, String hostname) throws Exception {
         try {
             authority = new TestTlsAuthority(directory);
-            var identity = authority.issue("oss", "localhost", false);
+            var identity = authority.issue("oss", hostname, false);
             SSLContext serverTls = serverContext(identity);
-            server = HttpsServer.create(new InetSocketAddress("localhost", 0), 0);
+            String listenHost = "localhost".equals(hostname) ? hostname : "127.0.0.1";
+            server = HttpsServer.create(new InetSocketAddress(listenHost, 0), 0);
             server.setHttpsConfigurator(new HttpsConfigurator(serverTls));
             server.setExecutor(executor);
             server.createContext("/", this::serve);
             server.start();
-            endpoint = URI.create("https://localhost:" + server.getAddress().getPort());
+            endpoint = URI.create("https://" + hostname + ":" + server.getAddress().getPort());
         } catch (Exception | Error failure) {
             try {
                 close();
@@ -127,6 +133,7 @@ final class OssHttpFixture implements AutoCloseable {
         streamedBytes = 0;
         streamedSha256 = null;
         lastHeadVersion = null;
+        lastHeadAuthorization = null;
         badUploadCrc = false;
         onVersioning = null;
         lastPut = null;
@@ -191,6 +198,7 @@ final class OssHttpFixture implements AutoCloseable {
             if ("HEAD".equals(exchange.getRequestMethod())) {
                 heads.incrementAndGet();
                 lastHeadVersion = version;
+                lastHeadAuthorization = exchange.getRequestHeaders().getFirst("Authorization");
                 exchange.sendResponseHeaders(200, -1);
             } else {
                 gets.incrementAndGet();
@@ -403,7 +411,7 @@ final class OssHttpFixture implements AutoCloseable {
         }
     }
 
-    private X509TrustManager trustManager() throws Exception {
+    X509TrustManager trustManager() throws Exception {
         var store = KeyStore.getInstance("JKS");
         store.load(null, null);
         store.setCertificateEntry("test-ca", certificate(authority.root()));

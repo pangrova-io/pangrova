@@ -1,7 +1,15 @@
 package org.pangrova.planner.analysis;
 
 import org.pangrova.parser.api.enums.BinaryExpressionOperator;
-import org.pangrova.parser.api.ast.*;
+import org.pangrova.parser.api.ast.AllColumns;
+import org.pangrova.parser.api.ast.Expression;
+import org.pangrova.parser.api.ast.ExpressionItem;
+import org.pangrova.parser.api.ast.Identifier;
+import org.pangrova.parser.api.ast.InsertStatement;
+import org.pangrova.parser.api.ast.Literal;
+import org.pangrova.parser.api.ast.Query;
+import org.pangrova.parser.api.ast.ShowSchemasStatement;
+import org.pangrova.parser.api.ast.TableRef;
 import org.pangrova.parser.api.ast.expression.BinaryExpression;
 import org.pangrova.parser.api.ast.expression.ArrayConstructor;
 import org.pangrova.parser.api.ast.expression.FunctionCall;
@@ -20,7 +28,16 @@ import org.pangrova.parser.api.ast.statement.maintenance.OptimizeStatement;
 import org.pangrova.parser.api.ast.statement.maintenance.VacuumStatement;
 import org.pangrova.planner.sqlnode.AstToSqlNodeConverter;
 import org.pangrova.planner.sqlnode.PangrovaParserFactory;
-import org.apache.calcite.sql.*;
+import org.apache.calcite.sql.SqlBasicCall;
+import org.apache.calcite.sql.SqlCall;
+import org.apache.calcite.sql.SqlCharStringLiteral;
+import org.apache.calcite.sql.SqlIdentifier;
+import org.apache.calcite.sql.SqlInsert;
+import org.apache.calcite.sql.SqlKind;
+import org.apache.calcite.sql.SqlNode;
+import org.apache.calcite.sql.SqlNumericLiteral;
+import org.apache.calcite.sql.SqlOrderBy;
+import org.apache.calcite.sql.SqlSelect;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -364,6 +381,20 @@ class AstToSqlNodeConverterTest {
         DescribeTableStatement stmt = new DescribeTableStatement(Identifier.of("db", "tbl"));
         SqlNode node = converter.convert(stmt);
         assertThat(node).isInstanceOf(SqlBasicCall.class);
+    }
+
+    @Test
+    void describePreservesPhysicalIdentitySeparatelyFromMetadataKind() {
+        var factory = new PangrovaParserFactory();
+        var literal = (SqlCall) factory.parseToSqlNode("DESCRIBE lake.db.\"orders$snapshots\"");
+        var metadata = (SqlCall) factory.parseToSqlNode("DESCRIBE lake.db.orders$snapshots");
+
+        assertThat(literal.getOperator()).isEqualTo(metadata.getOperator());
+        assertThat(literal.getOperandList()).hasSize(1);
+        assertThat(((SqlIdentifier) literal.operand(0)).names).containsExactly("lake", "db", "orders$snapshots");
+        assertThat(metadata.getOperandList()).hasSize(2);
+        assertThat(((SqlIdentifier) metadata.operand(0)).names).containsExactly("lake", "db", "orders");
+        assertThat(((SqlCharStringLiteral) metadata.operand(1)).getNlsString().getValue()).isEqualTo("snapshots");
     }
 
     @Test

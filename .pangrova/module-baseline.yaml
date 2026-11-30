@@ -2416,6 +2416,7 @@ artifacts:
     exportedPackages:
       - org.pangrova.persistence.ai.postgresql.controlplane
       - org.pangrova.persistence.ai.postgresql.embedding
+      - org.pangrova.persistence.ai.postgresql.feature
     providers:
       {}
   pangrova-persistence-catalog-api:
@@ -3082,6 +3083,7 @@ artifacts:
       - org.pangrova.persistence.query.postgresql.exception
       - org.pangrova.persistence.query.postgresql.journal
       - org.pangrova.persistence.query.postgresql.lineage
+      - org.pangrova.persistence.query.postgresql.session
       - org.pangrova.persistence.query.postgresql.shuffle
       - org.pangrova.persistence.query.postgresql.state
       - org.pangrova.persistence.query.postgresql.transaction
@@ -3091,6 +3093,7 @@ artifacts:
       pangrova-execution-api: compile
       pangrova-governance-api: compile
       pangrova-persistence-jdbc-api: compile
+      pangrova-persistence-jdbc-support: compile
       pangrova-persistence-query-api: compile
       pangrova-query: compile
       pangrova-schema-migrations: test
@@ -3105,6 +3108,7 @@ artifacts:
         - pangrova-execution-api
         - pangrova-governance-api
         - pangrova-persistence-jdbc-api
+        - pangrova-persistence-jdbc-support
         - pangrova-persistence-query-api
         - pangrova-query
         - pangrova-security-codec
@@ -3123,6 +3127,7 @@ artifacts:
       - org.pangrova.persistence.query.postgresql.coordination
       - org.pangrova.persistence.query.postgresql.event
       - org.pangrova.persistence.query.postgresql.lineage
+      - org.pangrova.persistence.query.postgresql.session
       - org.pangrova.persistence.query.postgresql.shuffle
       - org.pangrova.persistence.query.postgresql.state
       - org.pangrova.persistence.query.postgresql.transaction

@@ -46,13 +46,17 @@ bool hostLabels(std::string_view value) {
 
 // Signer's actual destination must match the independently admitted HTTPS
 // origin, not a URL supplied in a task. No custom path or userinfo is accepted.
-std::string exactOrigin(std::string_view endpoint, std::string_view bucket, bool pathStyle) {
+std::string exactOrigin(std::string_view endpoint, std::string_view bucket,
+    const split::ExactSourceStorageRoute& route) {
   if (!clean(endpoint, 4096) || !endpoint.starts_with("https://")) invalidScope();
   endpoint.remove_prefix(8);
-  if (endpoint.ends_with('/')) endpoint.remove_suffix(1);
+  if (endpoint.ends_with('/')) {
+    if (route.cname()) invalidScope();
+    endpoint.remove_suffix(1);
+  }
   const auto separator = endpoint.find(':');
   const auto host = endpoint.substr(0, separator);
-  if (host.size() > 253 || !hostLabels(host)) invalidScope();
+  if (host.size() > 253 || !hostLabels(host) || (route.cname() && host.find('.') == host.npos)) invalidScope();
   if (separator != std::string_view::npos) {
     const auto port = endpoint.substr(separator + 1);
     unsigned number = 0;
@@ -67,10 +71,11 @@ std::string exactOrigin(std::string_view endpoint, std::string_view bucket, bool
   if (!parsed || curl_url_set(parsed.get(), CURLUPART_URL, bare.c_str(), 0) != CURLUE_OK
       || curl_url_get(parsed.get(), CURLUPART_HOST, &value, 0) != CURLUE_OK) invalidScope();
   std::unique_ptr<char, decltype(&curl_free)> normalized(value, curl_free);
-  if (host != normalized.get() || (!pathStyle && host.find_first_not_of("0123456789.") == host.npos)) {
+  if (host != normalized.get() || (!route.pathStyle() && host.find_first_not_of("0123456789.") == host.npos)) {
     invalidScope();
   }
-  return pathStyle ? bare : "https://" + std::string(bucket) + "." + std::string(endpoint);
+  return route.pathStyle() || route.cname() ? bare
+      : "https://" + std::string(bucket) + "." + std::string(endpoint);
 }
 
 // The upstream C++ SDK may only sign. No SDK retry, ambient metadata
@@ -202,11 +207,12 @@ class OssScopedVersionReader final : public ScopedObjectVersionReader {
       std::string workerCaBundle)
       : bucket_(std::move(route.bucket)), objectKey_(source.object_key),
         version_(source.provider_version), size_(source.size),
-        origin_(exactOrigin(route.endpoint, bucket_, route.path_style)),
+        origin_(exactOrigin(route.endpoint, bucket_, route)),
         workerCaBundle_(std::move(workerCaBundle)) {
     sdk::ClientConfiguration config;
     config.scheme = sdk::Http::HTTPS;
-    config.isPathStyle = route.path_style;
+    config.isPathStyle = route.pathStyle();
+    config.isCname = route.cname();
     config.signatureVersion = sdk::SignatureVersionType::V4;
     config.httpClient = std::make_shared<LocalSigningOnly>();
     signer_ = std::make_unique<sdk::OssClient>(route.endpoint, settings.access_key(),

@@ -124,6 +124,89 @@ class IcebergMaterializationSourceProviderTest {
     }
 
     @Test
+    void changeSetRequiresBothIndependentPhysicalHolds() throws IOException {
+        HadoopTestGuard.assumeHadoopCompatible();
+        SourceRef source = new SourceRef("iceberg", "lake", "db", "items");
+        try (var catalog = catalog()) {
+            Table table = table(catalog);
+            append(table, "first");
+            var provider = new IcebergMaterializationSourceProvider("lake", catalog);
+            var from = provider.pin(source, "t1", describe(provider, source, table), "attempt-1");
+            table.refresh();
+            append(table, "second");
+            var to = provider.pin(source, "t1", describe(provider, source, table), "attempt-2");
+            assertThat(provider.verify(provider.changeSet(from, to, ChangeSetMode.APPEND_ONLY)).complete()).isTrue();
+            provider.unpin(from);
+            assertThatThrownBy(() -> provider.changeSet(from, to, ChangeSetMode.APPEND_ONLY))
+                    .isInstanceOf(MaterializationSourceException.class)
+                    .extracting(failure -> ((MaterializationSourceException) failure).reason())
+                    .isEqualTo(MaterializationSourceFailureReason.PIN_UNSUPPORTED);
+        }
+    }
+
+    @Test
+    void verifiesOnlyExactSupportedPlansAndPreservesValidLegacyFingerprints() throws IOException {
+        HadoopTestGuard.assumeHadoopCompatible();
+        SourceRef source = new SourceRef("iceberg", "lake", "db", "items");
+        try (var catalog = catalog()) {
+            Table table = table(catalog);
+            append(table, "first");
+            var provider = new IcebergMaterializationSourceProvider("lake", catalog);
+            PinnedSource from = provider.pin(source, "t1", describe(provider, source, table), "attempt-1");
+            table.refresh();
+            append(table, "second");
+            PinnedSource to = provider.pin(source, "t1", describe(provider, source, table), "attempt-2");
+            ChangeSetPlan plan = provider.changeSet(from, to, ChangeSetMode.APPEND_ONLY);
+            assertThat(provider.verify(plan).complete()).isTrue();
+
+            String legacy = org.pangrova.common.crypto.Sha256Digests.sha256Hex("iceberg-change-set-v2|"
+                    + source.canonicalName() + '|' + from.snapshot().snapshotToken() + '|'
+                    + to.snapshot().snapshotToken() + "|APPEND_ONLY|");
+            ChangeSetPlan oldPlan = new ChangeSetPlan(source, from.snapshot(), to.snapshot(),
+                    ChangeSetMode.APPEND_ONLY, legacy, java.time.Instant.now(), java.util.List.of());
+            assertThat(provider.verify(oldPlan).complete()).isTrue();
+            ChangeSetPlan wrongFingerprint = new ChangeSetPlan(source, from.snapshot(), to.snapshot(),
+                    ChangeSetMode.APPEND_ONLY, "0".repeat(64), java.time.Instant.now(), java.util.List.of());
+            assertThat(provider.verify(wrongFingerprint).complete()).isFalse();
+            for (ChangeSetMode mode : java.util.List.of(ChangeSetMode.AFFECTED_KEY, ChangeSetMode.CDC)) {
+                ChangeSetPlan unsupported = new ChangeSetPlan(source, from.snapshot(), to.snapshot(), mode,
+                        plan.planFingerprint(), java.time.Instant.now(), java.util.List.of());
+                assertThatThrownBy(() -> provider.verify(unsupported))
+                        .isInstanceOf(MaterializationSourceException.class)
+                        .extracting(failure -> ((MaterializationSourceException) failure).reason())
+                        .isEqualTo(MaterializationSourceFailureReason.CHANGESET_UNSUPPORTED);
+            }
+            table.refresh();
+            table.updateSchema().addColumn("extra", Types.IntegerType.get()).commit();
+            assertThat(provider.verify(plan).complete()).isFalse();
+        }
+    }
+
+    @Test
+    void decimalIdentityPartitionPreservesFullDecimal38() throws IOException {
+        HadoopTestGuard.assumeHadoopCompatible();
+        try (var catalog = catalog()) {
+            catalog.createNamespace(Namespace.of("db"));
+            var schema = new Schema(Types.NestedField.required(1, "amount", Types.DecimalType.of(38, 0)));
+            var spec = org.apache.iceberg.PartitionSpec.builderFor(schema).identity("amount").build();
+            Table table = catalog.createTable(TableIdentifier.of("db", "items"), schema, spec);
+            String large = "9".repeat(38);
+            table.newAppend().appendFile(DataFiles.builder(spec).withPath(table.location() + "/data/first.parquet")
+                    .withFileSizeInBytes(64).withRecordCount(1).withPartitionPath("amount=42").build()).commit();
+            SourceRef source = new SourceRef("iceberg", "lake", "db", "items");
+            var provider = new IcebergMaterializationSourceProvider("lake", catalog);
+            PinnedSource from = provider.pin(source, "t1", describe(provider, source, table), "attempt-1");
+            table.newAppend().appendFile(DataFiles.builder(spec).withPath(table.location() + "/data/second.parquet")
+                    .withFileSizeInBytes(64).withRecordCount(1).withPartitionPath("amount=" + large).build()).commit();
+            PinnedSource to = provider.pin(source, "t1", describe(provider, source, table), "attempt-2");
+            ChangeSetPlan plan = provider.changeSet(from, to, ChangeSetMode.PARTITION_REPLACE);
+            assertThat(plan.changedPartitions()).containsExactly(new PartitionChange(
+                    java.util.List.of(new PartitionValue("amount", large + "E+0"))));
+            assertThat(provider.verify(plan).complete()).isTrue();
+        }
+    }
+
+    @Test
     void deleteIntervalIsNotProvable() throws IOException {
         HadoopTestGuard.assumeHadoopCompatible();
         SourceRef source = new SourceRef("iceberg", "lake", "db", "items");

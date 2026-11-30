@@ -211,8 +211,7 @@ final class StatementPrinter {
                 // Show/Describe
                 Map.entry(ShowTablesStatement.class, s -> printShowTables((ShowTablesStatement) s)),
                 Map.entry(ShowSchemasStatement.class, s -> printShowSchemas((ShowSchemasStatement) s)),
-                Map.entry(DescribeTableStatement.class, s -> "DESCRIBE " + printer.printId(((
-                        DescribeTableStatement) s).tableName())),
+                Map.entry(DescribeTableStatement.class, s -> printDescribeTable((DescribeTableStatement) s)),
                 Map.entry(ShowSemanticViewsStatement.class,
                         s -> semanticFeaturePrinter.printShowSemanticViews((ShowSemanticViewsStatement) s)),
                 // Index DDL
@@ -644,6 +643,12 @@ final class StatementPrinter {
         });
         sb.append(" VALUES (").append(printer.joinExprs(i.values())).append(")");
         return sb.toString();
+    }
+
+    private String printDescribeTable(DescribeTableStatement statement) {
+        String relation = statement.systemTableRef().map(printer::printSystemTableReference)
+                .orElseGet(() -> printer.printId(statement.tableName()));
+        return "DESCRIBE " + relation;
     }
 
     private String printShowTables(ShowTablesStatement s) {

@@ -49,3 +49,17 @@ V115 records the current federation observation epoch on the locked catalog depl
 V116 binds an optional CDC source identity (stream, ownership epoch, and exact
 topic/partition offset ranges) to the durable write commit journal. The identity is
 all-or-nothing, immutable after insertion, and included in the CDC commit fingerprint.
+
+
+V184 owns explicitly opened SQL client session heads and immutable assignment
+revisions in Query persistence. A revision is also the exact accepted mutation
+receipt; the head and new revision commit atomically. Authentication sessions
+remain separate. Revisions and terminal identities are not deleted or reissued
+by this internal qualification; a bounded retention policy must preserve the
+accepted-query replay window before public activation.
+
+V185 preserves the original network issuance for undrained managed-source
+read roots and freezes the irreversible reader drain ledger. Recovery checks
+the retained exact roots before reusing a cached drain confirmation. Missing
+pre-upgrade issuance is not reconstructed from expiry, journal absence or a
+logical terminal event; it remains held. This enables no physical deletion.

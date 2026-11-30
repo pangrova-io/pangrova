@@ -16,7 +16,7 @@ catalog = ["dep:lance-table", "dep:lance-io", "dep:lance-core", "dep:lance-file"
 object_store = { version = "=0.14.2", features = ["aws"] }
 bytes = "1"
 futures = "0.3"
-tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync"] }
 uuid = { version = "1", features = ["v4"] }
 lance-table = { version = "=14.0.2", optional = true }
 lance-io = { version = "=14.0.2", default-features = false, optional = true }

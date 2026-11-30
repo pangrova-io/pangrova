@@ -128,8 +128,7 @@ public final class TrainingDatasetStatementService {
         Key key = key(statement.datasetName(), statement.version(), session);
         var candidate = requireOwner(key, session);
         Version version = requireVersion(key);
-        authorizeSource(version, session);
-        authorizeTarget(key, session);
+        authorizeSingleSource(version, candidate, session);
         requireSourceDeployment(version);
         if (version.definition().strategy() == ReadStrategy.SNAPSHOT && version.state() == State.PUBLISHED) {
             // A logical publication has no physical export to refresh.
@@ -196,9 +195,9 @@ public final class TrainingDatasetStatementService {
 
     /** Inspects a version under its immutable owner and current source/target authority. */
     public Version describe(Key key, QuerySession session) {
-        requireOwner(key, session);
+        var candidate = requireOwner(key, session);
         Version version = requireVersion(key);
-        authorizeSource(version, session);
+        authorizeSource(version, candidate, session);
         authorizeTarget(key, session);
         if (version.export().isPresent()
                 && (version.state() == State.PUBLISHING || version.state() == State.PUBLISHED)) {
@@ -327,11 +326,7 @@ public final class TrainingDatasetStatementService {
 
     private boolean releaseMember(Version version, TrainingDatasetLifecycleStore.SourceHoldStatus member) {
         var claim = member.hold();
-        var definition = version.definition();
-        String expectedOwner = definition.source().id().equals(claim.source().id()) ? definition.pinOwner()
-                : SnapshotPinOwner.forTrainingDataset(DatasetSourceHold.ownerDigest(
-                        definition.pinOwner(), claim.source().id())).id();
-        if (!expectedOwner.equals(claim.owner())) throw invalid("Dataset member owner differs from its version");
+        DatasetRetainedSourceAuthority.requireOwner(version.definition(), claim);
         var session = TrainingDatasetSourceRetention.retainedSession(version, claim.source());
         if (member.state() == TrainingDatasetLifecycleStore.PinState.INTENDED) {
             return retention.revokeUnconfirmed(claim.source(), claim.owner(), session, claim.catalogSha256());
@@ -444,8 +439,7 @@ public final class TrainingDatasetStatementService {
     SnapshotRead snapshotRead(Key key, QuerySession caller, String manifestSha256) {
         var candidate = requireOwner(key, caller);
         var version = requireVersion(key);
-        authorizeSource(version, caller);
-        authorizeTarget(key, caller);
+        var members = authorizeSingleSource(version, candidate, caller);
         if (version.definition().strategy() != ReadStrategy.SNAPSHOT || version.state() != State.PUBLISHED
                 || !version.definition().retentionUntil().isAfter(clock.instant())
                 || version.readManifestSha256()
@@ -479,9 +473,7 @@ public final class TrainingDatasetStatementService {
                         snapshotFingerprint(version.definition(), candidate, intent, sourceIdentity))) {
             throw invalid("Dataset snapshot manifest or policy identity changed");
         }
-        var sourceKey = pinnedSession.sourceSnapshots().keySet().iterator().next();
-        var fence = new QuerySession.SnapshotReadFence(sourceKey, Long.parseLong(definition.snapshot()),
-                sourceIdentity, version.definition().sourceCatalogSha256(), candidate.normalizedPlanSha256());
+        var fence = DatasetRetainedSourceAuthority.pinnedFence(version, candidate, members, compiled);
         return new SnapshotRead(version, pinnedSession.withSnapshotReadFence(fence), definition.query(), intent);
     }
 
@@ -554,9 +546,19 @@ public final class TrainingDatasetStatementService {
         access.checkCanAlterTable(session.userIdentity(), id.catalogName(), id.schemaName(), id.datasetName());
     }
 
-    private void authorizeSource(Version version, QuerySession session) {
-        var source = TrainingDatasetSourceRetention.name(version.definition().source());
-        access.checkCanSelectFromTable(session.userIdentity(), source.catalog(), source.schema(), source.table());
+    private List<TrainingDatasetLifecycleStore.SourceHoldStatus> authorizeSingleSource(Version version,
+            TrainingDatasetVersion logical, QuerySession session) {
+        var members = authorizeSource(version, logical, session);
+        authorizeTarget(version.definition().key(), session);
+        if (members.size() > 1) throw invalid("Multi-source Dataset reads are not yet qualified");
+        return members;
+    }
+
+    private List<TrainingDatasetLifecycleStore.SourceHoldStatus> authorizeSource(Version version,
+            TrainingDatasetVersion logical, QuerySession session) {
+        return DatasetRetainedSourceAuthority.requireSelect(version, logical, lifecycle.sourceHolds(
+                version.definition().key()), source -> access.checkCanSelectFromTable(session.userIdentity(),
+                        source.catalog(), source.schema(), source.table()));
     }
 
     private QuerySession sourceSession(QuerySession session, TrainingDatasetDefinitionValidator.Definition definition) {

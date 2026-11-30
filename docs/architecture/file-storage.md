@@ -126,7 +126,32 @@ the production assembly and HTTP/SQL paths. Filesystem API tests load every API 
 SPI and Persistence API have separate exhaustive contract-classpath tests; no provider
 URLs are filtered out of a larger runtime classpath.
 
+## Private OSS addressing qualification
+
+OSS CNAME is a bucket-bound custom DNS origin, not a virtual-hosted or path-style
+alias. The private typed route keeps the legacy boolean field for old wire
+consumers; an explicit mode must agree with it. The old path/virtual exact scope
+digest retains the v1 framing byte for byte. CNAME alone uses a distinct v2 mode
+and literal HTTPS DNS origin, rejecting IPs and single-label endpoints that the
+official Java V2 SDK can otherwise reinterpret as path-style. Credential rotation
+does not alter any of these scope identities. The shared filesystem OSS provider
+and scoped Native component use their official SDK mode setting, without
+constructing a second provider URL in a caller. Paimon metadata remains gated for
+CNAME until its pinned format SDK supports and qualifies the corresponding route.
+No Native public execution, catalog dispatch, data retention or write/GC gate is
+opened by this component qualification.
+
 ## Reservation-addressed immutable object writes
+
+Both providers use the filesystem SPI's single-pass exact upload window for
+reservation-addressed PUTs. S3 conditional immutable creation uses the same
+window but retains its separate atomic precondition and version-specific
+verification. The bounded window borrows the stream, prevents SDK mark/replay,
+and requires complete consumption before an acknowledgement is accepted.
+The pinned AWS SDK 2.44.4 local protocol regression transfers 96 MiB in a
+64 MiB heap and checks complete wire content, single submission, and ownership;
+an independent TLS request exercises the same non-replay contract. These
+component proofs are not real-cloud or distributed Native qualification.
 
 A versioned object PUT is not a compare-and-set. The shared filesystem
 `putReservedRevision` SPI requires an independently durable, never-reused physical
@@ -153,6 +178,17 @@ suspended. Therefore S3 conditional-create semantics must not be mapped to an OS
 versioned bucket. Native's existing content-addressed staging paths can be reused
 by another attempt and do not establish a durable single-submit permit. The Native
 OSS write route remains disabled.
+
+The shared multipart transfer manifest validates the contiguous acknowledged
+part numbers, provider ETags and exact total length before any completion
+request on either S3 or OSS. Both providers consume single-pass borrowed part
+windows and suppress hidden retries of initiation, part, completion and abort;
+explicit reconciliation/retry belongs to the caller's lifecycle. A completed
+object is not reported until the original completion identity and total size
+are confirmed. S3's older unversioned ETag-conditioned cohort remains distinct:
+a versionless acknowledgement cannot be promoted to a later immutable version
+observed by HEAD. Neither an unacknowledged operation nor a successful abort
+alone proves durable publication or reader drain.
 
 Large multipart publication must additionally retain the original upload ID and
 the ordered part receipts (length, expected digest and provider ETag), fence
@@ -182,6 +218,15 @@ An accepted append retains the parent snapshot's known content roots together
 with its new roots. This is internal retention groundwork, not a physical deletion
 permit or a public Stage import availability claim. Legacy and unknown writers
 must remain held until their complete references are proved.
+
+Managed-source query tasks retain exact accepted snapshot roots with durable
+network issuance. An individual task's verified physical exit does not release
+the source while the execution may issue further participants. Original
+issuance cannot be retired while its exact reader is undrained. Recovery checks
+the durable root ledger before confirming exit, even if an earlier version
+cached a drain confirmation. Lost historical issuance remains an explicit hold,
+not proof of cleanup. These are positive retention facts, not a physical GC
+permission or a completeness claim for legacy readers.
 
 ## Current status and gaps
 

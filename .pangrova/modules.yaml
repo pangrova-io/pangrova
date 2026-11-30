@@ -1184,7 +1184,7 @@ artifacts:
     moduleName: org.pangrova.persistence.query.postgresql
     packageRoots: [org.pangrova.persistence.query.postgresql]
     exports: [org.pangrova.persistence.query.postgresql]
-    allowedImports: [pangrova-governance-api, pangrova-execution-api, pangrova-common, pangrova-query, pangrova-persistence-query-api, pangrova-connector-api, pangrova-persistence-jdbc-api, pangrova-security-codec, pangrova-shuffle-api]
+    allowedImports: [pangrova-governance-api, pangrova-execution-api, pangrova-common, pangrova-query, pangrova-persistence-query-api, pangrova-connector-api, pangrova-persistence-jdbc-api, pangrova-persistence-jdbc-support, pangrova-security-codec, pangrova-shuffle-api]
     forbiddenImports: [pangrova-coordination-control, pangrova-worker, pangrova-server-coordinator, pangrova-metadata-catalog, pangrova-persistence-generation-postgresql, pangrova-persistence-table-postgresql, pangrova-persistence-table-memory]
     friendExports:
       pangrova-query: [org.pangrova.query.api]

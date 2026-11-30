@@ -162,6 +162,9 @@ public final class RetrievalGenerationResolver {
                 return Optional.empty();
             }
         }
+        if (!RetrievalWorkBudget.eligible(intent, sourceSplits.size())) {
+            return Optional.empty(); // A qualified artifact may still exceed the task's bounded work contract.
+        }
         return bindingResolver.resolveTemplate(
                 new PublishedGenerationBindingResolver.GenerationResolutionIntent(
                         intent.tenantId(), intent.artifactId(), intent.artifactType(), intent.generation(),

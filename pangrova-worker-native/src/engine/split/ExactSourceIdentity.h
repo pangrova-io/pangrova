@@ -28,12 +28,16 @@ ExactSourceIdentity requireExactSourceIdentity(const protocol::v2::DataSplit& sp
 
 // Non-secret literal route derived from the original receipt. This is not a
 // permission or the provider's transport endpoint validation.
+enum class ObjectAddressingMode { VirtualHosted, PathStyle, Cname };
+
 struct ExactSourceStorageRoute {
   std::string bucket;
   std::string endpoint;
   std::string region;
-  bool path_style;
+  ObjectAddressingMode addressing;
   bool tls;
+  bool pathStyle() const { return addressing == ObjectAddressingMode::PathStyle; }
+  bool cname() const { return addressing == ObjectAddressingMode::Cname; }
 };
 ExactSourceStorageRoute requireExactSourceStorageRoute(const ExactSourceIdentity& source,
     const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& tenant);

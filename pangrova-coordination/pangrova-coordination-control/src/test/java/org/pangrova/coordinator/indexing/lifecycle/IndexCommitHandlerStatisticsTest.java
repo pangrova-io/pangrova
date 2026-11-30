@@ -7,7 +7,6 @@ import org.pangrova.metadata.api.catalog.CatalogDeploymentIdentity;
 
 import static org.pangrova.metadata.testinfra.TableStoreFixtures.memoryTableStores;
 
-
 import org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver;
 import org.pangrova.indexing.strategy.IndexEngineRegistry;
 import org.pangrova.indexing.build.IndexBuildContext;
@@ -130,9 +129,28 @@ class IndexCommitHandlerStatisticsTest {
             env.handler.processTableCommit(merged(CommitEventType.APPEND, List.of(), List.of()));
         }
 
-        assertThat(snapshots.lineageReads.get()).isOne();
+        assertThat(snapshots.lineageReads.get()).isZero();
         assertThat(snapshots.fileLists.get()).isZero();
         assertThat(processed.get()).isEqualTo(2);
+    }
+
+    @Test
+    void lostInvalidationFenceKeepsCommitPendingBeforeOtherProcessors() {
+        var env = createEnv(List.of());
+        var timestamp = Instant.now();
+        env.store.indexesForTable = List.of(new IndexDescriptor(
+                "index-1", "test-index", "cat", "sch", "tbl", List.of("col1"),
+                IndexType.BLOOM_FILTER, Map.of(), IndexState.READY, null, 0,
+                "snap-0", "snap-0", timestamp, timestamp, "tenant-a"));
+        // The active manifest is absent. A concurrent descriptor transition
+        // defeats the CAS; the handler must not announce durable completion.
+        var processed = new AtomicInteger();
+        env.handler.registerDurableCommitProcessor(event -> processed.incrementAndGet());
+        assertThatThrownBy(() -> env.handler.processTableCommit(
+                merged(CommitEventType.DELETE, List.of(), List.of())))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Index changed during commit invalidation");
+        assertThat(processed.get()).isZero();
     }
 
     @Test
@@ -381,6 +399,8 @@ class IndexCommitHandlerStatisticsTest {
 
         @Override public void registerIndex(IndexDescriptor d) {}
         @Override public void updateIndexState(String id, String s, Instant t) {}
+        @Override public boolean updateIndexState(String id, String s, Instant t, String reason,
+                Instant expected, String state, int generation) { return false; }
         @Override public boolean beginIndexGeneration(String id, int next, String snapshot,
                 Instant timestamp, Instant expected, IndexState state, int generation) { return false; }
         @Override public org.pangrova.persistence.indexing.api.metadata.IndexGenerationManifest publishIndexGeneration(
@@ -416,7 +436,7 @@ class IndexCommitHandlerStatisticsTest {
         private final AtomicInteger lineageReads = new AtomicInteger();
         private final AtomicInteger fileLists = new AtomicInteger();
 
-        @Override public Optional<String> currentSnapshotId() { throw new AssertionError("Expected exact commit"); }
+        @Override public Optional<String> currentSnapshotId() { return Optional.of("snap-2"); }
         @Override public Optional<CurrentSnapshotFiles> currentSnapshotFiles() {
             throw new AssertionError("Expected exact commit");
         }
@@ -488,6 +508,7 @@ class IndexCommitHandlerStatisticsTest {
     /** Minimal Connector delegating to a ConnectorMetadata. */
     static final class MinimalConnector implements Connector {
         private final ConnectorMetadata metadata;
+
         MinimalConnector(ConnectorMetadata metadata) { this.metadata = metadata; }
 
         @Override public ConnectorMetadata getMetadata(ConnectorSession s) { return metadata; }
@@ -504,6 +525,7 @@ class IndexCommitHandlerStatisticsTest {
         }
 
         private final CatalogDescriptor descriptor;
+
         MinimalPersistenceStore(CatalogDescriptor d) { this.descriptor = d; }
 
         @Override public void saveCatalogDescriptor(CatalogDescriptor d) {}

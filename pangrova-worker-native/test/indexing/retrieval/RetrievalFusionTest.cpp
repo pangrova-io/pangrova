@@ -202,6 +202,84 @@ TEST(RetrievalFusionTest, TieBreakUsesStableKeyAndTopKIsBounded) {
   EXPECT_EQ(result[1].stable_key, "m");
 }
 
+TEST(RetrievalFusionTest, BoundedSelectionMatchesFullRankingOfLongBinaryKeys) {
+  const std::vector<SourceConfig> sources = {
+      {"vector", ScoreDirection::kLowerIsBetter, .25},
+      {"text", ScoreDirection::kHigherIsBetter, .75},
+      {"overlap", ScoreDirection::kHigherIsBetter, 1.0},
+      {"absent", ScoreDirection::kLowerIsBetter, 0.5}};
+  std::vector<Candidate> candidates;
+  for (size_t i = 0; i < 180; ++i) {
+    std::string key(192, 'x');
+    key.append(1, '\0');
+    key.append(std::to_string(i));
+    for (size_t source = 0; source < 3; ++source) {
+      if ((i + source) % 5 == 0) continue;
+      // Repeated scores and asymmetric partial overlap exercise ties and
+      // representative choice at the precise selection boundary.
+      candidates.push_back({key, sources[source].source_id,
+                            static_cast<double>((i * (source + 1)) % 17),
+                            candidates.size()});
+    }
+  }
+  std::mt19937 rng(2031);
+  for (size_t round = 0; round < 4; ++round) {
+    std::shuffle(candidates.begin(), candidates.end(), rng);
+    for (size_t i = 0; i < candidates.size(); ++i) {
+      candidates[i].input_ordinal = i;
+    }
+    const auto full_rrf = RetrievalFusion::rrf(
+        candidates, sources, 60, 180, kMaxRows, kMaxFanIn);
+    const auto full_linear = RetrievalFusion::linear(
+        candidates, sources, 180, kMaxRows, kMaxFanIn);
+    expectLinearOracle(candidates, sources, full_linear);
+    ASSERT_EQ(full_rrf.size(), 180);
+    ASSERT_EQ(full_linear.size(), 180);
+    for (const size_t limit : {1U, 7U, 179U, 180U, 181U}) {
+      const auto rrf = RetrievalFusion::rrf(
+          candidates, sources, 60, limit, kMaxRows, kMaxFanIn);
+      const auto linear = RetrievalFusion::linear(
+          candidates, sources, limit, kMaxRows, kMaxFanIn);
+      const auto check_prefix = [&](const auto& actual, const auto& full) {
+        ASSERT_EQ(actual.size(), std::min(limit, full.size()));
+        for (size_t i = 0; i < actual.size(); ++i) {
+          EXPECT_EQ(actual[i].stable_key, full[i].stable_key);
+          EXPECT_EQ(actual[i].fused_score, full[i].fused_score);
+          EXPECT_EQ(actual[i].representative_ordinal,
+                    full[i].representative_ordinal);
+        }
+      };
+      check_prefix(rrf, full_rrf);
+      check_prefix(linear, full_linear);
+    }
+  }
+}
+
+TEST(RetrievalFusionTest, ReturnedKeysOutliveInputCandidateStorage) {
+  std::string best(256, 'a');
+  best.append("\0tail", 5);
+  const std::string second(256, 'b');
+  std::vector<FusedCandidate> rrf;
+  std::vector<FusedCandidate> linear;
+  {
+    std::vector<Candidate> candidates = {
+        {second, "vector", 2.0, 0}, {best, "vector", 1.0, 1}};
+    rrf = RetrievalFusion::rrf(candidates, twoSources(), 60, 1,
+                               kMaxRows, kMaxFanIn);
+    linear = RetrievalFusion::linear(candidates, twoSources(), 1,
+                                     kMaxRows, kMaxFanIn);
+    for (auto& row : candidates) {
+      std::fill(row.stable_key.begin(), row.stable_key.end(), 'z');
+    }
+  }
+  ASSERT_EQ(rrf.size(), 1);
+  ASSERT_EQ(linear.size(), 1);
+  EXPECT_EQ(rrf.front().stable_key, best);
+  EXPECT_EQ(linear.front().stable_key, best);
+  EXPECT_EQ(rrf.front().representative_ordinal, 1);
+  EXPECT_EQ(linear.front().representative_ordinal, 1);
+}
+
 TEST(RetrievalFusionTest, RejectsDuplicateKeyWithinSource) {
   std::vector<Candidate> candidates = {
       {"a", "vector", 0.1, 0},

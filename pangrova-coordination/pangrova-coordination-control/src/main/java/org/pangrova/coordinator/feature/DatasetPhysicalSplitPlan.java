@@ -24,6 +24,7 @@ import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.planner.analysis.AuthorizedRelation;
 import org.pangrova.planner.generation.PhysicalLocatorPagePlan;
 import org.pangrova.protocol.source.CanonicalConnectorSplit;
+import org.pangrova.protocol.source.ExactSourceReadContract;
 import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.common.api.annotation.Internal;
@@ -33,8 +34,6 @@ import org.pangrova.protocol.catalog.CatalogObjectScope;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.generation.api.page.GenerationSplit;
 import org.pangrova.protocol.v2.DataSplit;
-import org.pangrova.protocol.v2.FileFormat;
-import org.pangrova.protocol.v2.IcebergReadMode;
 import org.pangrova.query.api.session.QuerySession;
 
 /**
@@ -50,10 +49,10 @@ public final class DatasetPhysicalSplitPlan {
     private static final int MAX_DESCRIPTOR_BYTES = 256 * 1024;
     private static final long MAX_PLAN_BYTES = 64L * 1024 * 1024;
 
-    /** Reuse the provider-neutral exact revision from the trusted storage authority, not a HEAD of a mutable key. */
+    /** The admitted provider revision travels inside the canonical Native descriptor, not as a sidecar-only hint. */
     public record QualifiedFile(GenerationSplit encoded, ExactObjectRevision revision) {
         public QualifiedFile(DataSplit descriptor, ExactObjectRevision revision) {
-            this(GenerationSplit.of(descriptor.getDataObjectId(), canonical(descriptor)), revision);
+            this(qualify(descriptor, revision), revision);
         }
 
         public QualifiedFile {
@@ -63,10 +62,20 @@ public final class DatasetPhysicalSplitPlan {
                 throw new IllegalArgumentException("Oversized encoded physical split");
             }
             DataSplit descriptor = parse(encoded);
+            // Restored execution bytes must already contain the exact receipt;
+            // never silently upgrade a path-only descriptor after its commitment.
+            if (!revision.equals(ExactSourceReadContract.require(descriptor))) {
+                throw new IllegalArgumentException("Physical split receipt differs from its retained revision");
+            }
             if (!encoded.dataObjectId().equals(descriptor.getDataObjectId())
                     || !Arrays.equals(encoded.canonicalSplitBytes(), canonical(descriptor))) {
                 throw new IllegalArgumentException("Physical split bytes are not canonical");
             }
+        }
+
+        private static GenerationSplit qualify(DataSplit descriptor, ExactObjectRevision revision) {
+            var exact = ExactSourceReadContract.attach(descriptor, revision);
+            return GenerationSplit.of(exact.getDataObjectId(), canonical(exact));
         }
 
         /** Decode independent immutable execution bytes; the plan owns no live plugin or builder. */
@@ -201,8 +210,9 @@ public final class DatasetPhysicalSplitPlan {
     }
 
     static DatasetPhysicalSplitPlan prepare(Context context, ObjectLocation route, List<QualifiedFile> files) {
-        if (!context.storageScopeSha256().equals(route.revisionScopeSha256())) {
-            throw new IllegalArgumentException("Physical split route differs from its bound scope");
+        if (!ExactSourceReadContract.REVISION_PROFILE.equals(route.profile().name())
+                || !context.storageScopeSha256().equals(route.revisionScopeSha256())) {
+            throw new IllegalArgumentException("Physical split route differs from its ordinary exact source scope");
         }
         if (files.size() > MAX_SPLITS) throw new IllegalArgumentException("Physical split plan exceeds its bound");
         var ordered = new TreeMap<String, QualifiedFile>();
@@ -218,7 +228,7 @@ public final class DatasetPhysicalSplitPlan {
                 throw new IllegalArgumentException("Physical split plan is oversized or repeats an object");
             }
             var hash = Sha256Digests.sha256();
-            field(hash, "dataset-physical-member-v1");
+            field(hash, "dataset-physical-member-v2");
             field(hash, context.manifestSha256());
             field(hash, file.revision().provider().name());
             field(hash, file.revision().scopeSha256());
@@ -229,7 +239,7 @@ public final class DatasetPhysicalSplitPlan {
             if (ordered.put(hex(hash), file) != null) throw new IllegalArgumentException("Duplicate physical split");
         }
         var hash = Sha256Digests.sha256();
-        for (String value : List.of("dataset-physical-plan-v1", ORDER, context.manifestSha256(),
+        for (String value : List.of("dataset-physical-plan-v2", ORDER, context.manifestSha256(),
                 context.schemaSha256(), context.planSha256(), context.qualifiedSource(), context.snapshot(),
                 context.sourceIdentity(), context.catalogSha256(), context.storageScopeSha256(),
                 Integer.toString(ordered.size()))) {
@@ -274,37 +284,14 @@ public final class DatasetPhysicalSplitPlan {
                 || !context.storageScopeSha256().equals(revision.scopeSha256())) {
             throw new IllegalArgumentException("Stable cursor split differs from its retained source authority");
         }
-        requireWholeParquet(context, split, revision);
+        // Shape, snapshot mode and immutable object length are already enforced
+        // by the shared protocol contract in QualifiedFile.
         String provider = revision.provider().name().toLowerCase(java.util.Locale.ROOT);
         var uri = CatalogObjectScope.canonical(provider, split.getOpaqueLocation());
         route.requireRevisionPath(revision.provider(), revision);
         if (!route.profile().bucket().equals(uri.getHost())
                 || !uri.getPath().substring(1).equals(revision.objectKey())) {
             throw new IllegalArgumentException("Exact revision does not address the physical split object");
-        }
-    }
-
-    private static void requireWholeParquet(Context context, DataSplit split, ExactObjectRevision revision) {
-        var detail = split.getFileDetail();
-        var iceberg = detail.getIceberg();
-        var mode = iceberg.getReadMode();
-        if (!detail.hasIceberg() || detail.hasScanPartition() || detail.hasPhysicalFileScan()
-                || detail.hasSchemaDescriptorRef() || detail.getIndexEvalHintsCount() != 0
-                || detail.getFileFormat() != FileFormat.FILE_FORMAT_PARQUET || iceberg.getDeleteFilesCount() != 0
-                || (mode != IcebergReadMode.ICEBERG_READ_MODE_SNAPSHOT
-                        && mode != IcebergReadMode.ICEBERG_READ_MODE_TIME_TRAVEL)
-                || !context.snapshot().equals(Long.toString(iceberg.getSnapshotId())) || iceberg.getContent() != 0) {
-            throw new IllegalArgumentException("Stable cursor requires a qualified whole Parquet snapshot read");
-        }
-        requireWholeObject(split, revision);
-    }
-
-    private static void requireWholeObject(DataSplit split, ExactObjectRevision revision) {
-        if (split.getSplitId().isBlank() || !split.getDataObjectId().equals(split.getOpaqueLocation())
-                || split.getStartOffset() != 0 || split.getLength() <= 0
-                || split.getLength() != split.getFileDetail().getIceberg().getDataFileSizeBytes()
-                || split.getLength() != revision.sizeBytes()) {
-            throw new IllegalArgumentException("Stable cursor requires one whole Parquet file and exact revision");
         }
     }
 

@@ -47,7 +47,7 @@ TEST(ExactSourceIdentityTest, OssAndS3ShareIdentityContractButCannotSubstitutePr
   EXPECT_EQ(route.bucket, "bucket");
   EXPECT_EQ(route.endpoint, "https://127.0.0.1:9000");
   EXPECT_EQ(route.region, "cn-hangzhou");
-  EXPECT_TRUE(route.path_style);
+  EXPECT_TRUE(route.pathStyle());
   EXPECT_TRUE(route.tls);
   EXPECT_THROW(split::requireExactSourceStorageRoute(oss, storage, "other"), std::invalid_argument);
   auto drift = storage;

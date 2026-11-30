@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from re import fullmatch
 from typing import Any, Protocol
@@ -160,6 +160,95 @@ class DatasetRangeRequest:
         object.__setattr__(self, "columns", _projection(self.columns))
         if not set(self.columns).issubset(self.manifest.columns):
             raise ValueError("projection contains a column absent from the published manifest")
+
+
+@dataclass(frozen=True, slots=True)
+class DatasetRangeCheckpoint:
+    """Application-confirmed position in one exact, immutable materialized range.
+
+    This is a serializable storage read value, not a server receipt, consumption
+    transaction or automatic acknowledgement. Advance only after the external
+    consumer has successfully processed the exact delivered ordinal interval.
+    """
+
+    request: DatasetRangeRequest
+    next_position: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.request, DatasetRangeRequest):
+            raise ValueError("Dataset checkpoint requires its original immutable range")
+        _integer(self.next_position, "dataset checkpoint position", self.request.start)
+        if self.next_position > self.request.stop:
+            raise ValueError("Dataset checkpoint position exceeds its original logical range")
+
+    @classmethod
+    def begin(cls, request: DatasetRangeRequest) -> DatasetRangeCheckpoint:
+        """Start at the logical range's first ordinal, including a nonzero start."""
+        if not isinstance(request, DatasetRangeRequest):
+            raise ValueError("Dataset checkpoint requires its original immutable range")
+        return cls(request, request.start)
+
+    @property
+    def complete(self) -> bool:
+        return self.next_position == self.request.stop
+
+    def advance(self, start: int, stop: int) -> DatasetRangeCheckpoint:
+        """Return a new checkpoint for a caller-confirmed contiguous interval."""
+        _integer(start, "consumed start")
+        _integer(stop, "consumed stop")
+        if start != self.next_position or not start < stop <= self.request.stop:
+            raise DatasetReadError("Confirmed Dataset interval must advance the exact contiguous checkpoint")
+        return replace(self, next_position=stop)
+
+    def remaining_request(self, expected: DatasetRangeRequest | None = None) -> DatasetRangeRequest | None:
+        """Resume the saved range, or return None once all its rows are confirmed.
+
+        An independently loaded expected original request, if supplied, must
+        match every manifest/projection/range field. This method performs no I/O;
+        normal range admission still reauthorizes and verifies retention.
+        """
+        if expected is not None and (not isinstance(expected, DatasetRangeRequest) or expected != self.request):
+            raise DatasetReadError("Dataset checkpoint differs from the exact manifest, projection or logical range")
+        if self.complete:
+            return None
+        return replace(self.request, start=self.next_position)
+
+    def to_dict(self) -> dict:
+        """Versioned JSON-compatible metadata, without a Client, credential or read ticket."""
+        manifest = self.request.manifest
+        return {
+            "checkpoint_version": 1,
+            "manifest": {
+                "catalog": manifest.catalog, "schema": manifest.schema, "name": manifest.name,
+                "version": manifest.version, "manifest_sha256": manifest.manifest_sha256,
+                "schema_sha256": manifest.schema_sha256, "order_version": manifest.order_version,
+                "columns": list(manifest.columns), "row_count": manifest.row_count,
+                "retention_until_epoch_ms": manifest.retention_until_epoch_ms,
+            },
+            "range": {"start": self.request.start, "stop": self.request.stop,
+                      "columns": list(self.request.columns)},
+            "next_position": self.next_position,
+        }
+
+    @classmethod
+    def from_dict(cls, payload: dict) -> DatasetRangeCheckpoint:
+        """Restore the exact saved value; malformed or unknown encodings fail locally."""
+        if (type(payload) is not dict or set(payload) != {"checkpoint_version", "manifest", "range", "next_position"}
+                or type(payload["checkpoint_version"]) is not int or payload["checkpoint_version"] != 1):
+            raise ValueError("Unsupported Dataset checkpoint encoding")
+        manifest, logical = payload["manifest"], payload["range"]
+        if (type(manifest) is not dict or set(manifest) != {
+                "catalog", "schema", "name", "version", "manifest_sha256", "schema_sha256",
+                "order_version", "columns", "row_count", "retention_until_epoch_ms"}
+                or type(logical) is not dict or set(logical) != {"start", "stop", "columns"}
+                or type(manifest["columns"]) is not list or type(logical["columns"]) is not list):
+            raise ValueError("Malformed Dataset checkpoint manifest or range")
+        try:
+            exact = MaterializedDatasetManifest(**manifest)
+            request = DatasetRangeRequest(exact, logical["start"], logical["stop"], logical["columns"])
+            return cls(request, payload["next_position"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Malformed Dataset checkpoint") from exc
 
 
 class RecordBatch(Protocol):

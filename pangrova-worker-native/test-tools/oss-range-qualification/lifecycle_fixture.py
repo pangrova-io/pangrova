@@ -11,17 +11,20 @@ from signature_oracle import verify
 
 admitted, release = threading.Event(), threading.Event()
 seen = []
+cname = sys.argv[2].startswith("cname-")
 
 
 class Service(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         url = urllib.parse.urlsplit(self.path)
-        prefix = "/fixture-bucket/warehouse/"
+        prefix = "/warehouse/" if cname else "/fixture-bucket/warehouse/"
         path = urllib.parse.unquote(url.path)
         key = path[len(prefix) : -len(".parquet")]
         version = "new" if key == "rotated" else "old"
         token = "rotated-sts" if key == "rotated" else "fixture-sts"
         try:
+            expected_host = "fixture-bucket.localhost" if cname else "127.0.0.1"
+            assert self.headers["Host"].split(":")[0] == expected_host
             assert path.startswith(prefix) and path.endswith(".parquet")
             assert key in ("blocked", "rotated", "timed")
             verify(

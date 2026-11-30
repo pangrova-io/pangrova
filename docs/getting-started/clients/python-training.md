@@ -58,7 +58,7 @@ replacement route or reopening the ticket.
 ```python
 import os
 from pangrova import Client
-from pangrova.dataset import DatasetRangeRequest
+from pangrova.dataset import DatasetRangeCheckpoint, DatasetRangeRequest
 from pangrova.dataset_client import get_materialized_dataset_manifest, iter_dataset_range
 
 def connect():
@@ -69,24 +69,43 @@ with connect() as client:
 
 if manifest.row_count:
     request = DatasetRangeRequest(manifest, 0, manifest.row_count, ("id",))
+    checkpoint = DatasetRangeCheckpoint.begin(request)
     with iter_dataset_range(connect, request) as batches:
         for start, stop, batch in batches:
             # Hand the Arrow RecordBatch to the external consumer.
             print(start, stop, batch)
-            # Persist stop only after the application's own processing succeeds.
+            # Only after the application's own processing succeeds:
+            checkpoint = checkpoint.advance(start, stop)
+            # Persist checkpoint.to_dict() in the application's durable state.
 ```
 
 A caller may assign independent nonoverlapping half-open ranges to its
-framework workers. Save the immutable manifest identity, projection and next
-ordinal in application-owned state. Resume only after matching the saved
-identity, using the saved ordinal as the new range start. The SDK neither
-acknowledges consumer processing nor transparently retries expired tickets.
-Delivery is not an exactly-once processing guarantee.
+framework workers. A `DatasetRangeCheckpoint` binds the complete immutable
+manifest, projection, original logical range and explicitly confirmed next
+ordinal. Serialize `checkpoint.to_dict()` as JSON in application-owned state
+and restore it with `DatasetRangeCheckpoint.from_dict(saved)`. Call
+`restored.remaining_request()` for the exact remaining request, or pass the
+independently loaded original request to require complete identity agreement.
+A completed checkpoint returns `None`: do not open an empty range or establish
+a new read. It remains a local value even after retention expires.
+
+The checkpoint is not a signed server receipt or proof that application
+processing committed. The application owns persistence and the coordination
+of its consumed results and checkpoint. Actual remaining requests still
+reauthorize the exact version and retention. The SDK neither acknowledges
+consumer processing nor transparently retries expired tickets. Delivery is
+not an exactly-once processing guarantee.
 
 Each bounded page obtains a fresh Client from the supplied factory and
 reauthorizes planning and opening. The server chooses the page boundary based
 on the complete storage object sizes, not an assumed row size. The SDK
 validates the exact range echo, projection, count and final Flight EOF.
+The page's final batch is withheld until the exact read query also reports
+`FINISHED` through the ordinary authenticated status endpoint. A late
+`FAILED`, `CANCELLED`, or unavailable owner prevents final delivery and does
+not advance the application's checkpoint. Like the snapshot read, this
+receipt has no signed HA owner route: the SDK cannot fabricate completion or
+replay the ticket after owner loss.
 Closing the context early releases its exact read ID. Close acknowledgment
 does not assert physical drain or object deletion.
 

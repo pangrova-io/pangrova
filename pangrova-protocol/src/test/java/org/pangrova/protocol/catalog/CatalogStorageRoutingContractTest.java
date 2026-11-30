@@ -5,6 +5,7 @@ import org.junit.jupiter.api.Test;
 import java.util.HashMap;
 import java.util.Map;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -15,6 +16,34 @@ class CatalogStorageRoutingContractTest {
             "native.storage.s3.path-style-access", "true",
             "native.storage.s3.tls-enabled", "true",
             "native.storage.s3.access-key", "${ENV:KEY}");
+
+    @Test
+    void ossCnameIsLiteralTlsOnlyAndCannotBeChangedBySecretResolution() {
+        var config = new java.util.HashMap<>(Map.of(
+                "warehouse", "oss://bucket/root",
+                "native.storage.oss.endpoint", "https://custom.example",
+                "native.storage.oss.region", "cn-hangzhou",
+                "native.storage.oss.path-style-access", "false",
+                "native.storage.oss.tls-enabled", "true",
+                "native.storage.oss.addressing-mode", "cname"));
+        CatalogStorageRoutingContract.validateRaw("iceberg", config);
+        assertThat(CatalogStorageRoutingContract.ossAddressing(config).literal()).isEqualTo("cname");
+        var resolved = new java.util.HashMap<>(config);
+        resolved.remove("native.storage.oss.addressing-mode");
+        assertThatThrownBy(() -> CatalogStorageRoutingContract.validateResolved("iceberg", config, resolved))
+                .isInstanceOf(IllegalArgumentException.class);
+        resolved.put("native.storage.oss.addressing-mode", "virtual-hosted");
+        assertThatThrownBy(() -> CatalogStorageRoutingContract.validateResolved("iceberg", config, resolved))
+                .isInstanceOf(IllegalArgumentException.class);
+        config.put("native.storage.oss.path-style-access", "true");
+        assertThatThrownBy(() -> CatalogStorageRoutingContract.requireOssRouting(config))
+                .isInstanceOf(IllegalArgumentException.class);
+        config.put("native.storage.oss.path-style-access", "false");
+        config.put("native.storage.oss.tls-enabled", "false");
+        config.put("native.storage.oss.endpoint", "http://custom.example");
+        assertThatThrownBy(() -> CatalogStorageRoutingContract.requireOssRouting(config))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
 
     @Test
     void immutableRouteAllowsIndependentCredentialResolution() {

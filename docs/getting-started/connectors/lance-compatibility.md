@@ -435,10 +435,13 @@ lineage fixture roots:
 
 ```sh
 schema_root="$(mktemp -d)"
+partition_root="$(mktemp -d)"
 /tmp/pangrova-lance-modern/bin/python pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog/schema_evolution_fixtures.py "$schema_root"
+/tmp/pangrova-lance-modern/bin/python pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog/partition_fixtures.py "$partition_root"
 PANGROVA_LANCE_PHYSICAL_FIXTURE_ROOT="$fixture_root" \
 PANGROVA_LANCE_LINEAGE_FIXTURE_ROOT="$lineage_root" \
-PANGROVA_LANCE_SCHEMA_FIXTURE_ROOT="$schema_root" CARGO_BUILD_JOBS=1 \
+PANGROVA_LANCE_SCHEMA_FIXTURE_ROOT="$schema_root" \
+PANGROVA_LANCE_PARTITION_FIXTURE_ROOT="$partition_root" CARGO_BUILD_JOBS=1 \
   cargo test --locked --manifest-path pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog/Cargo.toml --features schema-fixtures
 ```
 
@@ -529,10 +532,37 @@ one exact stable visible row and descriptor to a bounded byte stream; null
 and empty values are distinct, and external references are not implicitly
 authorized. No raw object capability or provider selector is returned.
 
+Ordinary reads admit exact manifest metadata once, then resolve only the
+selected fragment's deletion receipt and physical visibility. A partition
+page carries one receipt-admission identity and bounded original offsets;
+it cannot cross an independent admission with the same manifest digest or
+claim stable logical identity. The ordinary path works with or without
+stable row IDs. It never builds a table-wide row index. The selected
+partition remains capped at 1,048,576 physical rows and each page at 4096
+rows. The selected field-ID plan and official FileReaders are reused across
+pages, with one aggregate partition metadata budget; ordered pages need
+no additional scatter copy. Every page revalidates the exact manifest,
+deletion object and selected carrier receipts. This includes position-only
+reads of a deletion vector without opening ordinary data carriers.
+
+The independent SDK corpus includes a 1,220,000-row stable table with only
+the selected 20,000-row partition's two data-carrier receipts and one
+deletion receipt. Its 11,807 visible rows and original positions are
+compared against the official scanner, without collecting the entire
+table. A 15,000-row non-stable V2.0 table supplies just the selected
+7,000-row partition with 4,951 visible rows. Same-size replacement of
+admitted manifest, deletion and carrier files must fail a retained
+reader instead of following the new object. These are actual local SDK
+fixtures, not production cloud revision or throughput measurements.
+
 The modern seam is **not a production route**. Catalog V1 continues to reject
-semantic Blob schemas. Production modernization must still qualify the full
-Rust/Native cohort, canonical receipt inventory and source pin ownership,
-partition-scale lineage and reusable carrier readers, object-store backends,
-and SQL integration. The present stable-row proof has a bounded snapshot-wide
-index and opens carrier metadata per page; it is deliberately not a claim of
-production-scale performance, modern writes, overlay support, or physical GC.
+semantic Blob schemas. Explicit stable-ID-to-Blob lookup still builds a
+separate lazy snapshot-wide index within its previous row bound; ordinary
+physical visibility is not a scalable global stable-ID lookup or mutation
+proof. Production modernization must still qualify the full Rust/Native
+cohort, canonical receipt inventory and actual source pin ownership,
+large partition/receipt metadata and task-wide budgets, object-store
+backends, SQL integration and performance. Reused readers currently
+revalidate receipts per page and use bounded fully decoded file metadata;
+this is deliberately not a production-scale performance claim, modern
+write activation, overlay support, or physical GC.

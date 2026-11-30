@@ -257,6 +257,17 @@ authenticated query path: `SHOW CATALOGS`, `SHOW SCHEMAS IN`,
 `SHOW TABLES IN`, and `DESCRIBE TABLE`. Names supplied to metadata helpers are
 quoted as identifiers, not interpolated as SQL values.
 
+For DESCRIBE, a quoted final table name containing a dollar character is a
+physical identifier; unquoted `table$suffix` explicitly selects a supported
+metadata relation. Physical DESCRIBE requires SHOW_COLUMNS on the exact
+catalog/schema/table; decorated metadata DESCRIBE requires the base table's
+unfiltered metadata authority. The engine never falls back between the two.
+Literal-dollar Paimon DESCRIBE is qualified on the direct filesystem catalog
+with `cache-enabled=false`; unqualified SDK wrappers fail closed. Controlled
+metadata relations require a captured base ownership proof, and unsupported
+cases remain closed. This does not enable quoted dollar names in SELECT or
+write statements.
+
 ```python
 with Client(os.environ["PANGROVA_URL"], token=os.environ["PANGROVA_TOKEN"]) as client:
     print(client.list_catalogs())

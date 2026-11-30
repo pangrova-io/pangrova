@@ -20,6 +20,8 @@ import org.pangrova.query.api.journal.QueryAcceptance;
 import org.pangrova.query.api.journal.QueryAcceptanceAdmission;
 import org.pangrova.query.api.journal.QueryAcceptanceRequest;
 import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.query.api.session.SqlSessionException;
+import org.pangrova.query.api.session.SqlSessionState;
 import org.pangrova.security.api.tenant.ResolvedTenantContext;
 
 import java.time.Duration;
@@ -83,6 +85,7 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
     private final TracingProvider tracingProvider;
     private final ExecutionTraceContextFactory traceContexts;
     private final TenantAdmissionPort tenantAdmission;
+    private final SqlSessionQueryAdmission sqlSessionAdmission;
     private final Function<String, TenantAdmissionPort.LocalUsage> tenantUsage;
     private final QueryRetentionScheduler cleanupScheduler;
     private final org.pangrova.query.lifecycle.QueryAuditPort auditBridge;
@@ -131,6 +134,7 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
         this.auditBridge = java.util.Objects.requireNonNull(deps.audit(), "audit");
         this.admission = java.util.Objects.requireNonNull(deps.admission(), "admission");
         this.journalLifecycle = deps.journal();
+        this.sqlSessionAdmission = new SqlSessionQueryAdmission(deps.sqlSessions(), journalLifecycle);
         this.durableRetirement = journalLifecycle.durableRetirement();
         this.cleanupScheduler = new QueryRetentionScheduler(queries,
                 terminalCleanup::isPending, this::retryPendingTerminalCompletions,
@@ -210,6 +214,19 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
         return startSubmission(queryId, sql, session, acceptance, null).receipt().minimalCompletionStage();
     }
 
+    /** Internal, explicitly assembled client SQL session submission. Stateless public requests use the old entry. */
+    @org.pangrova.common.api.annotation.Internal
+    public CompletionStage<QuerySubmissionResult> submitSessionQueryAsync(String queryId, String sql,
+            QuerySession session, QueryAcceptanceRequest acceptance, SqlSessionState.Selection selection) {
+        if (!sqlSessionAdmission.enabled() || tenantAdmission == null) {
+            throw new SqlSessionException(SqlSessionException.Reason.UNAVAILABLE);
+        }
+        checkNotNull(acceptance, "SQL session requires durable query acceptance");
+        checkNotNull(selection, "SQL session requires an explicit revision");
+        return startSubmission(queryId, sql, session, acceptance, null, selection)
+                .receipt().minimalCompletionStage();
+    }
+
     /** Submits a server-authored read through normal tenant, query and durable execution admission.
      * The diagnostic label is audit metadata, not executable SQL or a client-supplied command.
      */
@@ -221,9 +238,18 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
 
     private QueryAsyncSubmission.Pending startSubmission(String queryId, String sql, QuerySession session,
             QueryAcceptanceRequest acceptance, QueryExecutionPort.AdmittedRead read) {
+        return startSubmission(queryId, sql, session, acceptance, read, null);
+    }
+
+    private QueryAsyncSubmission.Pending startSubmission(String queryId, String sql, QuerySession session,
+            QueryAcceptanceRequest acceptance, QueryExecutionPort.AdmittedRead read,
+            SqlSessionState.Selection sqlSession) {
         checkNotNull(queryId, "queryId must not be null");
         checkNotNull(sql, "sql must not be null");
         checkNotNull(session, "session must not be null");
+        if (session.sqlSessionAdmission().isPresent()) {
+            throw new IllegalArgumentException("Submitted query cannot supply an already admitted SQL session");
+        }
         if (acceptance != null && (session.userIdentity() == null
                 || !acceptance.principal().equals(session.userIdentity().principal()))) {
             throw new IllegalArgumentException("Acceptance principal does not match the query session");
@@ -244,8 +270,10 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
                 submittedSession = submittedSession.withTraceContext(traceContexts.capture());
                 LogContext.set(submittedSession.traceContext().traceId(), submittedSession.traceContext().spanId());
                 LogContext.setQueryId(queryId);
-                auditBridge.prepareSubmittedLineage(queryId, stateMachine.getSql(), submittedSession, stateMachine);
-                started = executeQuery(queryId, sql, submittedSession, stateMachine, acceptance, read);
+                if (sqlSession == null) {
+                    auditBridge.prepareSubmittedLineage(queryId, stateMachine.getSql(), submittedSession, stateMachine);
+                }
+                started = executeQuery(queryId, sql, submittedSession, stateMachine, acceptance, read, sqlSession);
             } finally {
                 LogContext.restore(previousLogContext);
             }
@@ -348,7 +376,8 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
     }
 
     private StartedSubmission executeQuery(String queryId, String sql, QuerySession session,
-            QueryStateMachine sm, QueryAcceptanceRequest acceptanceRequest, QueryExecutionPort.AdmittedRead read) {
+            QueryStateMachine sm, QueryAcceptanceRequest acceptanceRequest, QueryExecutionPort.AdmittedRead read,
+            SqlSessionState.Selection sqlSession) {
         QuerySession enriched;
         boolean registered = false;
         QueryAcceptanceAdmission acceptanceAdmission = null;
@@ -358,6 +387,16 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
             String tenantId = tenant == null ? unscopedTenantId(session) : tenant.tenantId();
             sm.setTenantId(tenantId);
             enriched = session.withTenantId(tenantId);
+            if (sqlSession != null) {
+                if (tenant == null) throw new SqlSessionException(SqlSessionException.Reason.UNAVAILABLE);
+                var admitted = sqlSessionAdmission.admit(enriched, acceptanceRequest, sqlSession);
+                if (admitted.replay().isPresent()) {
+                    return replayAcceptance(queryId, sm, admitted.replay().orElseThrow());
+                }
+                acceptanceRequest = admitted.acceptance();
+                enriched = admitted.session();
+                auditBridge.prepareSubmittedLineage(queryId, sm.getSql(), enriched, sm);
+            }
             try {
                 admission.checkThrottle(queryId, enriched);
             } catch (QueryRejectedException throttled) {

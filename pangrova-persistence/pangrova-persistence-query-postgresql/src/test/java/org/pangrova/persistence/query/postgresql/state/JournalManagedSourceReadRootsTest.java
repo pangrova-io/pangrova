@@ -1,18 +1,25 @@
 package org.pangrova.persistence.query.postgresql.state;
 
+import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
-import org.pangrova.query.api.journal.JournalEventContext;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.persistence.query.api.enums.RecoveredTaskDrainOutcome;
+import org.pangrova.persistence.query.api.state.RecoveredTaskDrainJournal;
+import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionRetirement;
+import org.pangrova.query.api.journal.JournalEventContext;
 import org.pangrova.query.api.journal.ManagedSourceReadSet;
 import org.pangrova.query.api.journal.TaskIssuance;
 import org.pangrova.query.api.journal.TaskStateEvent;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
+import org.pangrova.testing.testkit.postgres.SharedPostgres;
 
 import javax.sql.DataSource;
 import java.sql.Connection;
+import java.sql.SQLException;
 import java.time.Instant;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -25,11 +32,10 @@ class JournalManagedSourceReadRootsTest {
         exerciseLegacy(MigratedPostgres.create());
     }
 
-    static void exerciseLegacy(DataSource source) throws Exception {
+    private static TaskIssuance seedIssuance(DataSource source) throws Exception {
         String inc = UUID.randomUUID().toString();
         String fingerprint = "a".repeat(64);
         String attempt = "b".repeat(64);
-        String receipt = "c".repeat(64);
         try (var connection = source.getConnection(); var statement = connection.createStatement()) {
             statement.execute("INSERT INTO catalog_definitions(name,type,provider,state,properties,incarnation_id,revision) "
                     + "VALUES ('reads','CONNECTOR','lance','ACTIVE','{\"warehouse\":\"/tmp/reads\"}','" + inc + "',1)");
@@ -48,8 +54,15 @@ class JournalManagedSourceReadRootsTest {
         var membership = new ManagedSourceReadSet.Membership("reads", inc, 1, "tenant", "table-id", 1,
                 "/tmp/reads/table.lance", 1, fingerprint, 1, "_pangrova/prepared/" + fingerprint + ".manifest",
                 "cd".repeat(32), "ab".repeat(32), 1024, "V2");
-        var issuance = new TaskIssuance("worker", 8080, "process", 1, new byte[]{1}, null,
+        return new TaskIssuance("worker", 8080, "process", 1, new byte[]{1}, null,
                 new ManagedSourceReadSet(attempt, List.of(membership)));
+    }
+
+    static void exerciseLegacy(DataSource source) throws Exception {
+        var issuance = seedIssuance(source);
+        var membership = issuance.managedSourceReads().memberships().get(0);
+        String attempt = issuance.managedSourceReads().attemptSha256();
+        String receipt = "c".repeat(64);
         var event = event("task-1", issuance);
         var other = event("task-2", issuance);
         var retained = event("task-retained", issuance);
@@ -90,14 +103,25 @@ class JournalManagedSourceReadRootsTest {
             // Existing recovery receipt publication is the authority; expiry and retention are not.
             statement.execute("UPDATE task_state_journal SET recovery_drain_receipt=decode('0102','hex') "
                     + "WHERE task_id='task-2'");
-            statement.execute("DELETE FROM task_state_journal WHERE query_id='query'");
+            assertThatThrownBy(() -> statement.execute("DELETE FROM task_state_journal WHERE query_id='query'"))
+                    .isInstanceOf(SQLException.class).hasMessageContaining("physical drain");
+            // Drained issuance can retire while the durable snapshot roots remain held.
+            assertThat(statement.executeUpdate("DELETE FROM task_state_journal WHERE task_id IN ('task-1','task-2')"))
+                    .isEqualTo(2);
         }
-        // An unjoined root survives even if its task journal was independently retained/purged.
+        // The unjoined root and its original network issuance must survive retention.
+        assertThat(count(source, "SELECT count(*) FROM task_state_journal WHERE task_id='task-retained'")).isOne();
         assertThat(active(source)).isEqualTo(1);
         try (var connection = source.getConnection()) {
             JournalManagedSourceReadRoots.drain(connection, "query", "task-retained", "process", 1, attempt, receipt);
         }
         assertThat(active(source)).isZero();
+        execute(source, "DELETE FROM task_state_journal WHERE task_id='task-retained'");
+        requireExactRetirement(source, membership, attempt);
+    }
+
+    private static void requireExactRetirement(DataSource source, ManagedSourceReadSet.Membership membership,
+            String attempt) throws Exception {
         // Joined task receipts alone must not release the source while this execution can issue new participants.
         assertThat(held(source)).isEqualTo(3);
         var now = Instant.now();
@@ -115,6 +139,15 @@ class JournalManagedSourceReadRootsTest {
             connection.commit();
         }
         assertThat(held(source)).isZero();
+        assertThatThrownBy(() -> execute(source, "UPDATE managed_source_task_read_roots SET drained_at=NULL,"
+                + "drain_receipt_sha256=NULL,execution_drained_at=NULL")).isInstanceOf(SQLException.class)
+                .hasMessageContaining("irreversible drain evidence");
+        assertThatThrownBy(() -> execute(source, "UPDATE managed_source_task_read_roots SET execution_drained_at=NULL"))
+                .isInstanceOf(SQLException.class).hasMessageContaining("irreversible drain evidence");
+        assertThatThrownBy(() -> execute(source, "DELETE FROM managed_source_task_read_roots"))
+                .isInstanceOf(SQLException.class).hasMessageContaining("irreversible");
+        assertThatThrownBy(() -> execute(source, "TRUNCATE managed_source_task_read_roots"))
+                .isInstanceOf(SQLException.class).hasMessageContaining("irreversible");
         try (var connection = source.getConnection(); var statement = connection.createStatement()) {
             statement.execute("INSERT INTO execution_anchor(execution_id,owner_id,owner_incarnation,fencing_token,"
                     + "acquired_at,expires_at) VALUES ('query','coordinator','process',2,clock_timestamp(),"
@@ -203,6 +236,144 @@ class JournalManagedSourceReadRootsTest {
             JournalTaskIssuanceSql.commit(connection, List.of(admitted));
         }
         assertThat(active(source)).isOne();
+    }
+
+    @Test
+    void recoveryRequiresExactOriginalIssuanceAndPhysicalReceipt() throws Exception {
+        exerciseRecovery(MigratedPostgres.create());
+    }
+
+    static void exerciseRecovery(DataSource source) throws Exception {
+        var claim = seedRecovery(source);
+        assertThatThrownBy(() -> execute(source, "UPDATE task_state_journal SET managed_source_reads=NULL"))
+                .isInstanceOf(SQLException.class).hasMessageContaining("physical drain");
+        assertThatThrownBy(() -> execute(source, "TRUNCATE task_state_journal"))
+                .isInstanceOf(SQLException.class).hasMessageContaining("undrained managed source issuance");
+        assertThatThrownBy(() -> execute(source, "UPDATE managed_source_task_read_roots SET task_id='changed'"))
+                .isInstanceOf(SQLException.class).hasMessageContaining("irreversible");
+        assertThatThrownBy(() -> execute(source,
+                "UPDATE managed_source_task_read_roots SET drained_at=clock_timestamp(),"
+                + "drain_receipt_sha256=repeat('e',64),execution_drained_at=clock_timestamp()"))
+                .isInstanceOf(SQLException.class).hasMessageContaining("irreversible");
+        assertThat(confirm(source, claim)).isEqualTo(RecoveredTaskDrainOutcome.PENDING_RECEIPTS);
+        assertThat(count(source, "SELECT count(*) FROM execution_anchor WHERE recovery_drain_state=1")).isOne();
+        assertThat(terminal(source)).isZero();
+        try (var connection = source.getConnection()) {
+            var attempts = JournalTaskDrainSql.pending(connection, claim, 0);
+            assertThat(attempts).hasSize(1);
+            assertThat(JournalTaskDrainSql.retain(connection, claim, List.of(
+                    new RecoveredTaskDrainJournal.DrainReceipt(attempts.get(0).rowId(), new byte[]{1, 2})))).isTrue();
+            assertThat(JournalTaskDrainSql.pending(connection, claim, 0)).isEmpty();
+        }
+        assertThat(active(source)).isZero();
+        assertThat(held(source)).isOne();
+        assertThat(confirm(source, claim)).isEqualTo(RecoveredTaskDrainOutcome.CONFIRMED);
+        assertThat(terminal(source)).isOne();
+        assertThat(confirm(source, claim)).isEqualTo(RecoveredTaskDrainOutcome.CONFIRMED);
+        assertThat(new JdbcExecutionAnchorStore(source).releaseDrainedQuery(claim, false)).isTrue();
+        assertThat(held(source)).isZero();
+        assertThat(count(source, "SELECT count(*) FROM managed_source_task_read_roots")).isOne();
+        assertThat(count(source, "SELECT count(*) FROM task_state_journal")).isZero();
+    }
+
+    @Test
+    void upgradeCannotReuseCachedConfirmationWithLostOriginalIssuance() throws Exception {
+        exerciseUpgradeMissing(SharedPostgres.isolatedDataSource());
+    }
+
+    static void exerciseUpgradeMissing(DataSource source) throws Exception {
+        migrate184(source);
+        var claim = seedRecovery(source);
+        // This deletion was permitted under V170 despite the independent undrained root.
+        execute(source, "DELETE FROM task_state_journal");
+        assertThat(active(source)).isOne();
+        execute(source, "UPDATE execution_anchor SET recovery_drain_state=2");
+        migrate185(source);
+        assertThat(confirm(source, claim)).isEqualTo(RecoveredTaskDrainOutcome.MISSING_ISSUANCE);
+        assertThat(terminal(source)).isZero();
+        assertThat(new JdbcExecutionAnchorStore(source).releaseDrainedQuery(claim, false)).isFalse();
+        assertThat(held(source)).isOne();
+        execute(source, "DELETE FROM query_state_journal");
+        try (var connection = source.getConnection()) {
+            // A retained source root is itself recovery work, even if the old
+            // journal no longer has a query or task row.
+            assertThat(JournalTaskDrainSql.observed(connection, Set.of("query", "unseen"))).containsExactly("query");
+        }
+        assertThat(confirm(source, claim)).isEqualTo(RecoveredTaskDrainOutcome.MISSING_ISSUANCE);
+    }
+
+    @Test
+    void upgradeRejectsMismatchedHistoricalIssuanceInsteadOfInventingDrain() throws Exception {
+        exerciseUpgradeMismatch(SharedPostgres.isolatedDataSource());
+    }
+
+    static void exerciseUpgradeMismatch(DataSource source) throws Exception {
+        migrate184(source);
+        var claim = seedRecovery(source);
+        execute(source, "UPDATE task_state_journal SET managed_source_reads=NULL");
+        migrate185(source);
+        assertThat(confirm(source, claim)).isEqualTo(RecoveredTaskDrainOutcome.MISSING_ISSUANCE);
+        try (var connection = source.getConnection()) {
+            assertThat(JournalTaskDrainSql.pending(connection, claim, 0)).isEmpty();
+            // Even a stale receipt submitted independently of the now-fenced pending selector must fail atomically.
+            var receipt = new RecoveredTaskDrainJournal.DrainReceipt(
+                    count(source, "SELECT id FROM task_state_journal"), new byte[]{1, 2});
+            assertThatThrownBy(() -> JournalTaskDrainSql.retain(connection, claim, List.of(receipt)))
+                    .isInstanceOf(SQLException.class).hasMessageContaining("differs from retained source issuance");
+        }
+        assertThat(count(source, "SELECT count(*) FROM task_state_journal WHERE recovery_drain_receipt IS NULL"))
+                .isOne();
+        assertThat(active(source)).isOne();
+        assertThat(terminal(source)).isZero();
+    }
+
+    private static void migrate184(DataSource source) {
+        Flyway.configure().dataSource(source).locations("classpath:db/migration").target("184").load().migrate();
+    }
+
+    private static void migrate185(DataSource source) {
+        var migration = Flyway.configure().dataSource(source).locations("classpath:db/migration").target("185").load();
+        assertThat(migration.migrate().migrationsExecuted).isOne();
+        assertThat(migration.validateWithResult().validationSuccessful).isTrue();
+        assertThat(migration.migrate().migrationsExecuted).isZero();
+    }
+
+    private static ExecutionAnchor seedRecovery(DataSource source) throws Exception {
+        var issuance = seedIssuance(source);
+        try (var connection = source.getConnection()) {
+            JournalTaskIssuanceSql.commit(connection, List.of(event("task-recover", issuance)));
+        }
+        execute(source, "INSERT INTO query_state_journal(query_id,state,timestamp_ms,event_id)"
+                + " VALUES ('query','QUEUED',1,gen_random_uuid())");
+        execute(source, "UPDATE execution_anchor SET owner_id='recovery',owner_incarnation='recovery-process',"
+                + "fencing_token=2,recovery_drain_state=1");
+        var now = Instant.now();
+        return new ExecutionAnchor("query", "recovery", "recovery-process", 2, now, now.plusSeconds(600));
+    }
+
+    private static RecoveredTaskDrainOutcome confirm(DataSource source, ExecutionAnchor claim) throws Exception {
+        try (var connection = source.getConnection()) {
+            return JournalTaskDrainSql.confirm(connection, claim);
+        }
+    }
+
+    private static long terminal(DataSource source) throws SQLException {
+        return count(source, "SELECT count(*) FROM query_state_journal "
+                + "WHERE state IN ('FINISHED','FAILED','CANCELLED')");
+    }
+
+    private static long count(DataSource source, String sql) throws SQLException {
+        try (var connection = source.getConnection(); var statement = connection.createStatement();
+             var result = statement.executeQuery(sql)) {
+            assertThat(result.next()).isTrue();
+            return result.getLong(1);
+        }
+    }
+
+    private static void execute(DataSource source, String sql) throws SQLException {
+        try (var connection = source.getConnection(); var statement = connection.createStatement()) {
+            statement.execute(sql);
+        }
     }
 
     private static TaskStateEvent event(String taskId, TaskIssuance issuance) {

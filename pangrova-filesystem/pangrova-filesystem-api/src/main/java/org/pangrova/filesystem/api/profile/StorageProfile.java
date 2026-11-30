@@ -2,6 +2,7 @@ package org.pangrova.filesystem.api.profile;
 
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.enums.StorageAddressingMode;
 
 import java.net.URI;
 import java.net.URISyntaxException;
@@ -45,6 +46,8 @@ public record StorageProfile(
         if (region == null) region = "";
         credentials = credentials == null ? Map.of() : Map.copyOf(credentials);
         options = options == null ? Map.of() : Map.copyOf(options);
+        // An explicitly declared route cannot be ignored by a legacy provider caller.
+        if (options.containsKey(StorageAddressingMode.OPTION)) resolveAddressing(type, endpoint, options);
     }
 
     /** Returns true only for an unambiguous object URL within this profile's scope. */
@@ -112,6 +115,24 @@ public record StorageProfile(
      */
     public boolean isPathStyleAccess() {
         return "true".equalsIgnoreCase(options.getOrDefault("path-style-access", "false"));
+    }
+
+    /** Explicit addressing is optional; historical path/virtual profiles retain their original mode. */
+    public StorageAddressingMode addressingMode() {
+        return resolveAddressing(type, endpoint, options);
+    }
+
+    private static StorageAddressingMode resolveAddressing(StorageType type, String endpoint,
+            Map<String, String> options) {
+        String explicit = options.get(StorageAddressingMode.OPTION);
+        String legacy = options.getOrDefault("path-style-access", "false");
+        boolean pathStyle = "true".equalsIgnoreCase(legacy);
+        if (explicit != null && !pathStyle && !"false".equalsIgnoreCase(legacy)) {
+            throw new IllegalArgumentException("Explicit object addressing requires a boolean path-style flag");
+        }
+        var mode = StorageAddressingMode.resolve(type, pathStyle, explicit);
+        if (mode == StorageAddressingMode.CNAME) mode.requireOrigin(URI.create(endpoint));
+        return mode;
     }
 
     /**

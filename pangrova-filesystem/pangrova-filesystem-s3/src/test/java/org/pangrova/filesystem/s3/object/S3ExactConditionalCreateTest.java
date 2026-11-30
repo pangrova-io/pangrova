@@ -2,16 +2,23 @@ package org.pangrova.filesystem.s3.object;
 
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import com.sun.net.httpserver.HttpsConfigurator;
+import com.sun.net.httpserver.HttpsServer;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.profile.StorageProfile;
+import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
+import org.pangrova.testing.testkit.security.TestTlsAuthority;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 
+import java.io.BufferedInputStream;
 import java.io.ByteArrayInputStream;
+import java.io.InputStream;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.URI;
@@ -19,6 +26,8 @@ import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.S3Configuration;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -30,6 +39,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class S3ExactConditionalCreateTest {
     private static final byte[] OLD = "immutable metadata".getBytes(StandardCharsets.UTF_8);
     private static final String VERSION = "version-one";
+
+    @TempDir java.nio.file.Path directory;
 
     @Test
     void conditionalCreateReturnsExactVersionAndHistoricalRangeNeverHeadsLatest() throws Exception {
@@ -204,6 +215,106 @@ class S3ExactConditionalCreateTest {
     }
 
     @Test
+    void reservedWriteStreamsLargeBorrowedMarkableInput() throws Exception {
+        // The same real SDK test is qualified separately under -Xmx64m.
+        long size = 96L * 1024 * 1024;
+        var source = new RepeatedInput(size + 1);
+        try (var fixture = new Fixture(true); var input = noMark(source)) {
+            var receipt = fixture.accessor.putReservedRevision(fixture.location, "large", input, size, null);
+            assertThat(receipt).isEqualTo(fixture.location.exactRevision("large", VERSION, size));
+            assertThat(fixture.uploadBytes).isEqualTo(size);
+            var digest = org.pangrova.common.crypto.Sha256Digests.sha256();
+            byte[] chunk = new byte[64 * 1024];
+            Arrays.fill(chunk, (byte) 42);
+            for (long offset = 0; offset < size; offset += chunk.length) digest.update(chunk);
+            assertThat(fixture.uploadSha256).isEqualTo(HexFormat.of().formatHex(digest.digest()));
+            assertThat(source.closed).isFalse();
+            assertThat(input.read()).isEqualTo(42);
+            assertThat(fixture.calls).containsExactly("GET versioning", "PUT null");
+        }
+        assertThat(source.closed).isTrue();
+    }
+
+    @Test
+    void conditionalWriteBorrowsOneExactWindowWithoutMarkingOrReplay() throws Exception {
+        var source = new RepeatedInput(OLD.length + 1);
+        try (var fixture = new Fixture(true); var input = noMark(source)) {
+            var result = fixture.accessor.createIfAbsent(fixture.location, "schema", input, OLD.length, null);
+            assertThat(result.orElseThrow().immutableVersionId()).isEqualTo(VERSION);
+            assertThat(fixture.uploadBytes).isEqualTo(OLD.length);
+            assertThat(source.closed).isFalse();
+            assertThat(input.read()).isEqualTo(42);
+            assertThat(fixture.calls).containsExactly("GET versioning", "PUT *", "HEAD versionId=" + VERSION);
+        }
+        assertThat(source.closed).isTrue();
+    }
+
+    @Test
+    void exactReservedWriteUsesTheSameNonReplayWindowThroughTls() throws Exception {
+        try (var ca = new TestTlsAuthority(directory)) {
+            var identity = ca.issue("s3", "localhost", false);
+            var server = HttpsServer.create(new InetSocketAddress("localhost", 0), 0);
+            server.setHttpsConfigurator(new HttpsConfigurator(TestHttpsEndpoint.serverContext(ca.root(), identity)));
+            try (var fixture = new Fixture(false, server, "https://localhost")) {
+                var trust = java.security.KeyStore.getInstance("JKS");
+                trust.load(null, null);
+                try (var certificate = java.nio.file.Files.newInputStream(ca.root())) {
+                    trust.setCertificateEntry("test-ca", java.security.cert.CertificateFactory.getInstance("X.509")
+                            .generateCertificate(certificate));
+                }
+                var managers = javax.net.ssl.TrustManagerFactory.getInstance(
+                        javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm());
+                managers.init(trust);
+                var profile = fixture.location.profile();
+                var builder = S3SdkClients.syncBuilder(profile.region(), URI.create(profile.endpoint()), true,
+                        StaticCredentialsProvider.create(AwsBasicCredentials.create("fixture", "secret")));
+                ObjectStoreS3ClientPolicy.configure(builder);
+                builder.httpClientBuilder(software.amazon.awssdk.http.apache.ApacheHttpClient.builder()
+                        .tlsTrustManagersProvider(managers::getTrustManagers));
+                var source = new RepeatedInput(1024 * 1024 + 1);
+                try (var client = S3SdkClients.openSync(builder, profile); var input = noMark(source)) {
+                    var accessor = S3ObjectStoreAccessor.forScopedClient(client, profile);
+                    var receipt = accessor.putReservedRevision(fixture.location, "tls-object", input, 1024 * 1024, null);
+                    assertThat(receipt.versionId()).isEqualTo(VERSION);
+                    assertThat(fixture.uploadBytes).isEqualTo(1024 * 1024);
+                    assertThat(fixture.calls).containsExactly("GET versioning", "PUT null");
+                    assertThat(source.closed).isFalse();
+                    assertThat(input.read()).isEqualTo(42);
+                }
+            }
+        }
+    }
+
+    private static BufferedInputStream noMark(InputStream source) {
+        return new BufferedInputStream(source, 8192) {
+            @Override public synchronized void mark(int readLimit) {
+                throw new AssertionError("S3 SDK must not mark caller-owned buffered input");
+            }
+        };
+    }
+
+    private static final class RepeatedInput extends InputStream {
+        private long remaining;
+        private boolean closed;
+
+        private RepeatedInput(long remaining) { this.remaining = remaining; }
+        @Override public int read() {
+            if (remaining == 0) return -1;
+            remaining--;
+            return 42;
+        }
+        @Override public int read(byte[] bytes, int offset, int length) {
+            if (length == 0) return 0;
+            if (remaining == 0) return -1;
+            int count = (int) Math.min(remaining, length);
+            Arrays.fill(bytes, offset, offset + count, (byte) 42);
+            remaining -= count;
+            return count;
+        }
+        @Override public void close() { closed = true; }
+    }
+
+    @Test
     void ambiguousWriteIsNeverRetriedOrClassifiedAsConflict() throws Exception {
         try (var fixture = new Fixture(true)) {
             fixture.mode = Mode.AMBIGUOUS;
@@ -256,12 +367,18 @@ class S3ExactConditionalCreateTest {
         final List<String> calls = new CopyOnWriteArrayList<>();
         volatile Mode mode = Mode.SUCCESS;
         volatile boolean acknowledgeSse;
+        volatile long uploadBytes;
+        volatile String uploadSha256;
 
         Fixture(boolean qualified) throws IOException {
-            server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            this(qualified, HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0), "http://127.0.0.1");
+        }
+
+        Fixture(boolean qualified, HttpServer server, String origin) {
+            this.server = server;
             server.createContext("/", this::handle);
             server.start();
-            String endpoint = "http://127.0.0.1:" + server.getAddress().getPort();
+            String endpoint = origin + ":" + server.getAddress().getPort();
             var credentials = StaticCredentialsProvider.create(AwsBasicCredentials.create("fixture", "secret"));
             provider = new S3ObjectStoreAccessorProvider(credentials, Set.of(),
                     qualified ? Set.of(endpoint) : Set.of());
@@ -294,7 +411,7 @@ class S3ExactConditionalCreateTest {
                             + "</Contents></ListBucketResult>");
                 } else if ("PUT".equals(method)) {
                     calls.add("PUT " + exchange.getRequestHeaders().getFirst("If-None-Match"));
-                    exchange.getRequestBody().readAllBytes();
+                    recordUpload(exchange);
                     if (mode == Mode.CONFLICT) {
                         send(exchange, 412, "<Error><Code>PreconditionFailed</Code></Error>");
                     } else if (mode == Mode.AMBIGUOUS) {
@@ -337,6 +454,12 @@ class S3ExactConditionalCreateTest {
                     exchange.sendResponseHeaders(405, -1);
                 }
             }
+        }
+
+        private void recordUpload(HttpExchange exchange) throws IOException {
+            var recorded = S3UploadWire.read(exchange);
+            uploadSha256 = recorded.sha256();
+            uploadBytes = recorded.bytes();
         }
 
         private static void metadata(HttpExchange exchange) {

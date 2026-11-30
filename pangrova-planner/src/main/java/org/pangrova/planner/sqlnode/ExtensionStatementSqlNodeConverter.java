@@ -134,8 +134,14 @@ final class ExtensionStatementSqlNodeConverter {
     private void addMetadataQueryHandlers(Map<Class<? extends Statement>, Function<Statement, SqlNode>> map) {
         map.put(ShowSchemasStatement.class, s -> ext(PangrovaOperatorTable.SHOW_SCHEMAS));
         map.put(ShowTablesStatement.class, s -> ext(PangrovaOperatorTable.SHOW_TABLES));
-        map.put(DescribeTableStatement.class,
-                s -> ext(PangrovaOperatorTable.DESCRIBE_TABLE, id(((DescribeTableStatement) s).tableName())));
+        map.put(DescribeTableStatement.class, s -> convertDescribeTable((DescribeTableStatement) s));
+    }
+
+    private SqlNode convertDescribeTable(DescribeTableStatement statement) {
+        SqlNode base = id(statement.tableName());
+        return statement.systemTableRef().map(ref ->
+                ext(PangrovaOperatorTable.DESCRIBE_TABLE, base, str(ref.systemTableName())))
+                .orElseGet(() -> ext(PangrovaOperatorTable.DESCRIBE_TABLE, base));
     }
 
     private SqlNode convertDelete(DeleteStatement d) {

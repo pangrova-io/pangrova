@@ -37,8 +37,8 @@ to the pinned SDK's deprecated libcurl calls, not first-party sources.
   remains old after a replacement. No S3 alias. The SDK's presigned URL is
   an in-process bearer for the original version, not necessarily only the
   requested range; it never leaves the provider call or diagnostics.
-- HTTPS with a test-only ephemeral trusted root; both path-style and
-  literal virtual-host routes, Unicode/escaped key and version, wrong SAN
+- HTTPS with a test-only ephemeral trusted root; path-style, virtual-host and
+  explicit CNAME routes, Unicode/escaped key and version, wrong SAN
   and missing trust. Explicit no proxy, redirect, retry, netrc or content
   decoding. Fresh HTTP/1.1 connections prevent hidden stale-connection or
   HTTP/2 stream replay in this cohort. Each borrowed destination is at most
@@ -60,9 +60,9 @@ to the pinned SDK's deprecated libcurl calls, not first-party sources.
 - A range must fit the original object, 8 MiB, caller deadline, authenticated
   task deadline, credential lease expiry and the provider's fixed 30-second
   transfer cap. Nonempty signing needs at least one whole second remaining.
-  Two coordinated TLS lifecycle runs preserve the prior saturation, budget
-  exhaustion, credential rotation and independent lease revoke versus
-  common task cancellation/drain assertions. An already admitted non-OSS
+  Coordinated TLS lifecycle runs for both path-style and explicit CNAME
+  preserve saturation, budget exhaustion, credential rotation and independent
+  lease revoke versus common task cancellation/drain assertions. An already admitted non-OSS
   operation spends the same budget; actual successful bytes, unsuccessful
   starts and final active-read count are checked. A separately stalled
   transfer stops at the earlier deadline. No detached writer remains.
@@ -94,11 +94,13 @@ and qualify the locked Linux and macOS ABI. Do not import a second TLS
 library, SDK HTTP retry path or global shutdown owner simply because an
 isolated system-link test passes.
 
-The typed route presently distinguishes only path-style and virtual-host
-addressing. Alibaba's [SDK guidance](https://www.alibabacloud.com/help/en/oss/user-guide/oss-sdk-quick-start)
-requires a custom domain for certain mainland-China users. A CNAME-specific
-addressing mode must be explicitly represented and independently qualified;
-do not reinterpret an existing route or its digest. Full real OSS and S3
+The private typed route now represents CNAME separately from path-style and
+virtual-hosted addressing. Alibaba's [SDK guidance](https://www.alibabacloud.com/help/en/oss/user-guide/oss-sdk-quick-start)
+requires a custom domain for certain mainland-China users. Legacy path/virtual
+scope digests retain the v1 framing; explicit CNAME uses a distinct v2 scope and
+requires a literal HTTPS DNS origin. The loopback fixture verifies three actual
+historical CNAME GETs with full official V4 signature and unchanged budget. This
+is component qualification only; do not reinterpret an existing route or its digest. Full real OSS and S3
 cloud TLS/versioning, credential lifecycle, actual distributed DWIO and
 Lance/Paimon/Iceberg integration, cache identity, cancellation/drain,
 resource limits, connection pooling/retry accounting, performance/long-soak,

@@ -33,9 +33,9 @@ final class CoordinatorSourceSnapshotPinner implements SourceSnapshotPinner {
 
     @Override
     public ChangeSetPlan changeSet(PinnedSource from, PinnedSource to, ChangeSetMode mode) {
-        if (!from.source().equals(to.source())) {
+        if (!from.source().equals(to.source()) || !from.tenant().equals(to.tenant())) {
             throw MaterializationException.requestRejected(
-                    "a change set requires two pinned snapshots of the same source");
+                    "a change set requires two pinned snapshots of the same source and tenant");
         }
         SourceProvider provider = provider(from.source());
         MaterializationCapabilities capabilities = capabilities(provider, from.source());

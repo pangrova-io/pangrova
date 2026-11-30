@@ -2,10 +2,10 @@
 //! The manifest's field identities select the carrier and physical columns;
 //! raw names/positions never determine the logical data or a type coercion.
 use crate::{
-    accepted_objects::{physical_field_map, AcceptedObjects},
-    exact_object::MetadataReadBudget,
+    accepted_objects::{physical_field_map, AcceptedObjects, SnapshotAuthority},
+    exact_object::{ExactObject, MetadataReadBudget},
     physical_file::{open_scoped_file_with_budget, read_accepted_indices, METADATA_BUDGET},
-    row_lineage::SnapshotRow,
+    row_lineage::{PartitionPage, SnapshotRow},
 };
 use arrow_array::{new_null_array, ArrayRef, RecordBatch, UInt32Array};
 use arrow_schema::{Schema as ArrowSchema, SchemaRef};
@@ -292,6 +292,153 @@ async fn read_carrier(
     Ok(output)
 }
 
+struct OpenedCarrier {
+    positions: Vec<usize>,
+    schema: SchemaRef,
+    exact: ExactObject,
+    reader: FileReader,
+}
+
+/// Exact field-ID plan and already opened file readers for one immutable
+/// partition. All carrier metadata is charged once into the caller's shared
+/// metadata budget. Each page still reads exact revision ranges and owns its
+/// own decoded byte budget. No cross-partition reader/cache is retained.
+pub(crate) struct OpenedFragmentProjection {
+    authority: SnapshotAuthority,
+    fragment: u32,
+    physical_rows: u64,
+    schema: SchemaRef,
+    carriers: Vec<OpenedCarrier>,
+    absent: Vec<usize>,
+}
+
+impl OpenedFragmentProjection {
+    #[cfg(test)]
+    pub(crate) fn carrier_count(&self) -> usize {
+        self.carriers.len()
+    }
+
+    pub(crate) async fn open(
+        manifest: &Manifest,
+        objects: &AcceptedObjects,
+        fragment: &Fragment,
+        schema: &Schema,
+        metadata: &MetadataReadBudget,
+    ) -> Result<Self> {
+        objects.require_manifest(manifest)?;
+        if !manifest
+            .fragments
+            .iter()
+            .any(|accepted| std::ptr::eq(accepted, fragment))
+        {
+            return Err(invalid(
+                "Projection fragment is not the exact admitted manifest member",
+            ));
+        }
+        let physical_rows = fragment
+            .physical_rows
+            .ok_or_else(|| invalid("Missing accepted physical row count"))?
+            as u64;
+        let plan = plan_fragment(manifest, fragment, schema)?;
+        let mut carriers = Vec::with_capacity(plan.carriers.len());
+        for carrier in plan.carriers {
+            let file = &fragment.files[carrier.file];
+            let exact = objects.file(manifest, file)?;
+            let reader = open_scoped_file_with_budget(
+                exact.clone(),
+                file.file_version()?,
+                physical_rows,
+                Some(carrier.projection),
+                metadata.clone(),
+            )
+            .await?;
+            verify_physical_types(&reader, file, &carrier.schema)?;
+            carriers.push(OpenedCarrier {
+                positions: carrier.positions,
+                schema: Arc::new(ArrowSchema::from(&carrier.schema)),
+                exact,
+                reader,
+            });
+        }
+        Ok(Self {
+            authority: objects.authority.clone(),
+            fragment: u32::try_from(fragment.id)
+                .map_err(|_| invalid("Invalid accepted partition ID"))?,
+            physical_rows,
+            schema: Arc::new(ArrowSchema::from(schema)),
+            carriers,
+            absent: plan.absent,
+        })
+    }
+
+    /// The partition cursor already supplies strictly increasing visible
+    /// address capabilities. There is no scatter or Arrow take-copy on this
+    /// path and no carrier metadata reopening for later pages.
+    pub(crate) async fn read_ordered(
+        &self,
+        page: &PartitionPage,
+        decoded_budget: usize,
+    ) -> Result<RecordBatch> {
+        if decoded_budget == 0 || decoded_budget > MAX_DECODED_BUDGET {
+            return Err(invalid("Invalid bounded accepted partition page"));
+        }
+        if !page.belongs_to(&self.authority, self.fragment) {
+            return Err(invalid(
+                "Visible page capability differs from the opened partition",
+            ));
+        }
+        let mut budget = DecodedBudget {
+            remaining: decoded_budget,
+        };
+        self.read_offsets(page.offsets(), &mut budget).await
+    }
+
+    async fn read_offsets(
+        &self,
+        offsets: &[u32],
+        budget: &mut DecodedBudget,
+    ) -> Result<RecordBatch> {
+        if offsets.is_empty()
+            || offsets.len() > MAX_SELECTED_ROWS
+            || offsets.windows(2).any(|pair| pair[0] >= pair[1])
+            || offsets
+                .last()
+                .is_some_and(|offset| u64::from(*offset) >= self.physical_rows)
+        {
+            return Err(invalid("Invalid ordered accepted physical offsets"));
+        }
+        let mut values = vec![None::<ArrayRef>; self.schema.fields().len()];
+        for carrier in &self.carriers {
+            // A retained reader is not a new provider authority. Revalidate its
+            // exact receipt, even if the SDK can satisfy a page from cache.
+            carrier.exact.verify().await?;
+            let batch =
+                read_carrier(&carrier.reader, carrier.schema.clone(), offsets, budget).await?;
+            for (&position, column) in carrier.positions.iter().zip(batch.columns()) {
+                if values[position].replace(column.clone()).is_some() {
+                    return Err(invalid("Ambiguous decoded logical field"));
+                }
+            }
+        }
+        for &position in &self.absent {
+            let array = new_null_array(self.schema.field(position).data_type(), offsets.len());
+            budget.charge(array.get_array_memory_size())?;
+            values[position] = Some(array);
+        }
+        let arrays = values
+            .into_iter()
+            .map(|value| value.ok_or_else(|| invalid("Unresolved accepted projected column")))
+            .collect::<Result<Vec<_>>>()?;
+        let batch = RecordBatch::try_new(self.schema.clone(), arrays)?;
+        if batch.num_rows() != offsets.len() {
+            return Err(invalid(
+                "Decoded partition page differs from accepted visibility",
+            ));
+        }
+        Ok(batch)
+    }
+}
+
 /// Bounded scatter selection, grouped by physical fragment and carrier.
 /// Outputs retain the exact requested logical field order and stable-ID input
 /// order (including duplicate requests), regardless of historical file order.
@@ -355,38 +502,9 @@ pub(crate) async fn read_visible_projection(
         {
             return Err(invalid("Visible row offset outside accepted fragment"));
         }
-        let plan = plan_fragment(manifest, fragment, &schema)?;
-        let mut values = vec![None::<ArrayRef>; schema.fields.len()];
-        for carrier in plan.carriers {
-            let file = &fragment.files[carrier.file];
-            let exact = objects.file(manifest, file)?;
-            let reader = open_scoped_file_with_budget(
-                exact,
-                file.file_version()?,
-                physical_rows,
-                Some(carrier.projection),
-                metadata.clone(),
-            )
-            .await?;
-            verify_physical_types(&reader, file, &carrier.schema)?;
-            let carrier_schema = Arc::new(ArrowSchema::from(&carrier.schema));
-            let batch = read_carrier(&reader, carrier_schema, &offsets, &mut budget).await?;
-            for (position, column) in carrier.positions.into_iter().zip(batch.columns()) {
-                if values[position].replace(column.clone()).is_some() {
-                    return Err(invalid("Ambiguous decoded logical field"));
-                }
-            }
-        }
-        for position in plan.absent {
-            let array = new_null_array(output_schema.field(position).data_type(), offsets.len());
-            budget.charge(array.get_array_memory_size())?;
-            values[position] = Some(array);
-        }
-        let arrays = values
-            .into_iter()
-            .map(|value| value.ok_or_else(|| invalid("Unresolved accepted projected column")))
-            .collect::<Result<Vec<_>>>()?;
-        let batch = RecordBatch::try_new(output_schema.clone(), arrays)?;
+        let plan =
+            OpenedFragmentProjection::open(manifest, objects, fragment, &schema, &metadata).await?;
+        let batch = plan.read_offsets(&offsets, &mut budget).await?;
         unique_bytes = unique_bytes
             .checked_add(batch.get_array_memory_size())
             .ok_or_else(|| invalid("Visible output byte count overflow"))?;
@@ -410,6 +528,14 @@ pub(crate) async fn read_visible_projection(
     };
     if unique.num_rows() != unique_rows {
         return Err(invalid("Unique visible output count differs"));
+    }
+    if unique_rows == rows.len()
+        && reordered
+            .iter()
+            .enumerate()
+            .all(|(position, index)| position == *index as usize)
+    {
+        return Ok(unique);
     }
     // Request duplicates can expand the output, conservatively bound the
     // output allocation before Arrow take. No full-fragment materialization.

@@ -415,6 +415,37 @@ Index descriptor caching, mapping persistence orchestration and evaluation metri
 now belong to Indexing Core; the catalog-scoped connector access adapter is separate
 from DDL command handling.
 
+### Durable client SQL session authority (internal qualification)
+
+SQL session defaults are not authentication sessions or tenant-wide preferences.
+An explicitly opened client session has a server-issued UUID, authenticated
+tenant/principal scope, finite database-clock lifetime, and a monotonic revision.
+V184 places the head and immutable revisions in the existing PostgreSQL query
+persistence domain. A revision records the exact accepted `SET` query ID and
+assignment; the head advance and receipt commit atomically. A competing
+assignment against the same revision fails; a retry with the same query ID and
+assignment returns the original revision, even after a later assignment or
+closure. No closed identity is reopened.
+
+The private QueryManager admission accepts an explicit session revision. It
+resolves current authenticated tenant membership, reads that exact active
+revision, and freezes the effective properties (stored defaults overridden by
+the qualified per-request values) before dispatch. The durable query acceptance
+fingerprint includes the resolved tenant, session ID and revision. The existing
+query journal retains only the qualified effective defaults and identity;
+matching retained acceptance replays without rereading a stale session. Subsequent
+`SET` or close does not affect an already admitted read. The current allowed
+properties are `catalog`, `schema`, `timezone`, and `locale`. Generic or
+authority-bearing request properties are not persisted. `SET` is a distinct
+session operation, not catalog DDL or a cluster-wide cache invalidation.
+
+This is an internal qualified implementation, not a public server-side session
+API. REST/JDBC/Python/CLI open, revision propagation, closure and retry contract,
+terminal revision retention/GC, and multi-Coordinator fault qualification
+remain required before public activation. Stateless submissions retain their
+previous behavior, including the explicit unsupported response for server-side
+`SET`.
+
 ## 2. Calcite Integration
 
 ### AST package ownership

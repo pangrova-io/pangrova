@@ -11,6 +11,7 @@ import java.util.Objects;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.enums.StorageAddressingMode;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.api.annotation.Experimental;
@@ -137,9 +138,13 @@ public record ObjectLocation(StorageProfile profile, String baseKey) {
      */
     public String revisionScopeSha256() {
         var digest = Sha256Digests.sha256();
-        for (String field : List.of("pangrova-object-route-v1", profile.name(), profile.type().name(), profile.bucket(),
-                profile.prefix(), profile.endpoint(), profile.region(), baseKey,
-                Boolean.toString(profile.isPathStyleAccess()), profile.options().getOrDefault("sse-type", ""),
+        var mode = profile.addressingMode();
+        boolean cname = mode == StorageAddressingMode.CNAME;
+        // Existing path/virtual scopes retain every v1 byte. Only the new CNAME route uses v2.
+        for (String field : List.of(cname ? "pangrova-object-route-v2" : "pangrova-object-route-v1",
+                profile.name(), profile.type().name(), profile.bucket(), profile.prefix(), profile.endpoint(),
+                profile.region(), baseKey, cname ? mode.literal() : Boolean.toString(mode.pathStyle()),
+                profile.options().getOrDefault("sse-type", ""),
                 profile.options().getOrDefault("sse-kms-key-id", ""))) {
             if (field.length() > MAX_ROUTING_FIELD_LENGTH || !StandardCharsets.UTF_8.newEncoder().canEncode(field)) {
                 throw new IllegalArgumentException("Invalid exact storage routing identity");

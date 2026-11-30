@@ -21,15 +21,15 @@ class Service(http.server.BaseHTTPRequestHandler):
         path = urllib.parse.unquote(url.path)
         try:
             if self.headers["Host"].split(":")[0] == "fixture-bucket.localhost":
-                assert path == "/warehouse/virtual.parquet"
-                key = "virtual"
+                assert path in ("/warehouse/virtual.parquet", "/warehouse/cname-historical.parquet")
+                key = path[len("/warehouse/") : -len(".parquet")]
             else:
                 prefix = "/fixture-bucket/warehouse/"
                 assert path.startswith(prefix) and path.endswith(".parquet")
                 key = path[len(prefix) : -len(".parquet")]
             assert key != "forbidden"
             version = dict(urllib.parse.parse_qsl(url.query))["versionId"]
-            historical = key == "historical"
+            historical = key in ("historical", "cname-historical")
             expected = version if historical else "version+/=7"
             assert not historical or version in ("old", "new")
             verify(
@@ -101,7 +101,7 @@ class Service(http.server.BaseHTTPRequestHandler):
             self.send_header("x-oss-version-id", version)
         self.end_headers()
         try:
-            if key in ("valid", "virtual", "unicode-雪", "historical", "short"):
+            if key in ("valid", "virtual", "unicode-雪", "historical", "cname-historical", "short"):
                 self.wfile.write(body)
             else:
                 # Invalid header/status responses must return before any body.
@@ -140,12 +140,17 @@ with server(Service) as (port, ca):
     ), "unsafe SDK log"
     assert result.returncode == 0, (result.returncode, bad, seen)
     print(result.stdout.decode().rstrip())
-assert not bad and len(seen) == 24, (bad, seen)
+assert not bad and len(seen) == 27, (bad, seen)
+assert seen[-6:-3] == [
+    ("cname-historical", "old"),
+    ("cname-historical", "new"),
+    ("cname-historical", "old"),
+]
 assert seen[-3:] == [
     ("historical", "old"),
     ("historical", "new"),
     ("historical", "old"),
 ]
 print(
-    "PASS 24 actual V4 HMAC-authenticated loopback requests, no retry/redirect/latest lookup."
+    "PASS 27 actual V4 HMAC-authenticated loopback requests including explicit CNAME historical reads, no retry/redirect/latest lookup."
 )

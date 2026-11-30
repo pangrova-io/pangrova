@@ -1,5 +1,7 @@
 package org.pangrova.client.jdbc;
 
+import org.pangrova.common.text.SqlNumericLiterals;
+
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.sql.Date;
@@ -20,7 +22,6 @@ final class SqlParameterSubstitutor {
 
     /** Rough size estimate of one inlined literal, used for buffer sizing. */
     private static final int LITERAL_SIZE_ESTIMATE = 10;
-    private static final int MAX_DECIMAL_PRECISION = 38;
 
     private SqlParameterSubstitutor() {}
 
@@ -117,15 +118,11 @@ final class SqlParameterSubstitutor {
     }
 
     private static String exactDecimalLiteral(BigDecimal value) throws SQLException {
-        long scale = Math.max(0L, value.scale());
-        long integerDigits = value.signum() == 0 ? 0 : Math.max(0L, (long) value.precision() - value.scale());
-        long precision = Math.max(1L, integerDigits + scale);
-        if (precision > MAX_DECIMAL_PRECISION) {
-            throw new SQLException("Decimal parameter exceeds DECIMAL(38) precision or scale", "22003");
+        try {
+            return SqlNumericLiterals.decimal(value);
+        } catch (IllegalArgumentException invalid) {
+            throw new SQLException("Decimal parameter exceeds DECIMAL(38) precision or scale", "22003", invalid);
         }
-        String text = value.signum() == 0 && value.scale() < 0 ? "0" : value.toPlainString();
-        // Preserve scale zero and force an actual decimal parser token.
-        return scale == 0 ? text + "E+0" : text;
     }
 
     private static String toTemporalLiteral(Object value) throws SQLException {

@@ -2,6 +2,10 @@ package org.pangrova.coordinator.query.statement;
 
 import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.query.session.SessionTableNames;
+import org.pangrova.query.statement.DescribeRelation;
+import org.pangrova.common.enums.PangrovaErrorCode;
+import org.pangrova.common.exception.PangrovaException;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSchemaIdentity;
 import org.pangrova.metadata.resolution.ConnectorTableLookup;
 import org.pangrova.materialization.api.domain.InternalNamespace;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
@@ -17,7 +21,6 @@ import org.pangrova.types.value.TypedRow;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
-import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.metadata.table.TableVersionToken;
@@ -141,16 +144,36 @@ public final class ShowDescribeExecutor {
 
     /** Describes a table in the current session context. */
     public List<TypedRow> executeDescribeTable(DescribeTableStatement stmt, QuerySession context) {
-        QualifiedTableName ref = SessionTableNames.resolveTableRef(
-                stmt.tableName().parts(), context);
+        var target = DescribeRelation.resolve(stmt, context);
+        var ref = target.base();
         rejectReservedNamespace(ref.schema(), ref.table());
         ConnectorSession session = SessionContextConverter.toConnectorSession(context, ref.catalog(), ref.schema());
-        ConnectorMetadata metadata = ConnectorTableLookup.getMetadata(
-                catalogRegistry, ref.catalog(), session);
-        ConnectorTableHandle handle = ConnectorTableLookup.requireTableHandle(
-                metadata, session, ref);
-        ConnectorTableMetadata tableMeta =
-                metadata.getTableMetadata(session, handle);
+        var control = catalogRegistry.tableControl();
+        var owned = control.enabled() ? control.findForRead(ref, "DESCRIBE") : Optional.<TableControlRecord>empty();
+        ConnectorMetadata metadata = catalogRegistry.metadataForQuery(ref.catalog(), session);
+        var discovered = metadata.discoverRelation(session, ref.schema(), target.relation());
+        if (discovered == null) {
+            throw new PangrovaException(PangrovaErrorCode.METADATA_TABLE_NOT_FOUND,
+                    "Table not found: " + ref.catalog() + "." + ref.schema() + "." + target.relation().displayName());
+        }
+        ConnectorTableMetadata tableMeta;
+        if (owned.isPresent()) {
+            var record = owned.orElseThrow();
+            var read = discovered.binder().bind(session, discovered.handle(),
+                    identity -> control.requireReadIdentity(record, identity, "DESCRIBE"));
+            control.requireReadIdentity(record, read.schemaIdentity().map(ConnectorReadSchemaIdentity::tableIdentity)
+                    .or(() -> metadata.getTableIdentity(session, discovered.handle())), "DESCRIBE");
+            tableMeta = read.declaration().requireExactDeclaration();
+            control.requireReadOwner(record, "DESCRIBE");
+        } else {
+            tableMeta = metadata.getTableMetadata(session, discovered.handle());
+            if (control.enabled() && control.find(ref.catalog(), ref.schema(), ref.table()).isPresent()) {
+                throw new AccessDeniedException("DESCRIBE owner changed during metadata discovery");
+            }
+        }
+        if (!tableMeta.table().equals(new SchemaTableName(ref.schema(), target.relation().displayName()))) {
+            throw new IllegalStateException("DESCRIBE declaration resolved another relation");
+        }
         return tableMeta.typedColumns().stream()
                 .map(col -> TypedRow.builder()
                         .putString("column_name", col.name())

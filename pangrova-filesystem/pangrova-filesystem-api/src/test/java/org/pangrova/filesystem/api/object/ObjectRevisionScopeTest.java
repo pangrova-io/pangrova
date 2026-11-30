@@ -2,6 +2,7 @@ package org.pangrova.filesystem.api.object;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.enums.StorageAddressingMode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.filesystem.api.profile.StorageProfile;
@@ -48,6 +49,41 @@ class ObjectRevisionScopeTest {
             assertThatThrownBy(() -> new ObjectLocation(oversizedProfile, "root").exactTarget("item", 1))
                     .isInstanceOf(IllegalArgumentException.class);
         }
+    }
+
+    @Test
+    void cnameHasDistinctScopeWhileLegacyAddressingRetainsExactDigestBytes() {
+        String root = "oss://fixture-bucket/warehouse";
+        String endpoint = "https://custom.example";
+        var virtual = ObjectLocation.forRoot("ordinary-source-file-v1", StorageType.OSS, root,
+                endpoint, "cn-hangzhou", Map.of(), Map.of("path-style-access", "false"));
+        var path = ObjectLocation.forRoot("ordinary-source-file-v1", StorageType.OSS, root,
+                endpoint, "cn-hangzhou", Map.of(), Map.of("path-style-access", "true"));
+        var explicit = ObjectLocation.forRoot("ordinary-source-file-v1", StorageType.OSS, root,
+                endpoint, "cn-hangzhou", Map.of(),
+                Map.of("path-style-access", "false", StorageAddressingMode.OPTION, "virtual-hosted"));
+        var cname = ObjectLocation.forRoot("ordinary-source-file-v1", StorageType.OSS, root,
+                endpoint, "cn-hangzhou", Map.of(),
+                Map.of("path-style-access", "false", StorageAddressingMode.OPTION, "cname"));
+        assertThat(virtual.revisionScopeSha256())
+                .isEqualTo("24612624960f3bdb3f111c0d89c20cc230f9d83243d972f40e9463d06e320f82");
+        assertThat(path.revisionScopeSha256())
+                .isEqualTo("0327d3aeec92e2f9dc62a033851d07041ce51e97677814fdabe120767ee4bcdb");
+        assertThat(explicit.revisionScopeSha256()).isEqualTo(virtual.revisionScopeSha256());
+        assertThat(cname.revisionScopeSha256())
+                .isEqualTo("c2a11b12962f2159016c0ffee4112476845e7d1de2ec49eb21006860968c655e");
+        assertThatThrownBy(() -> virtual.requireRevisionPath(StorageType.OSS,
+                cname.exactRevision("data.parquet", "version", 5))).isInstanceOf(PangrovaException.class);
+        assertThatThrownBy(() -> new StorageProfile("fixture", StorageType.OSS, "bucket", "root",
+                endpoint, "cn-hangzhou", Map.of(),
+                Map.of("path-style-access", "true", StorageAddressingMode.OPTION, "cname")))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new StorageProfile("fixture", StorageType.S3, "bucket", "root",
+                endpoint, "region", Map.of(), Map.of(StorageAddressingMode.OPTION, "cname")))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new StorageProfile("fixture", StorageType.OSS, "bucket", "root",
+                "https://localhost", "cn-hangzhou", Map.of(), Map.of(StorageAddressingMode.OPTION, "cname")))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test

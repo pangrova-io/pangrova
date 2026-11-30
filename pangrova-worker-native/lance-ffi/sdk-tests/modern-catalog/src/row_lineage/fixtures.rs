@@ -237,7 +237,7 @@ fn real_sdk_spilled_lineage_matches_historical_rows_across_layouts_updates_and_c
                 identifier.clone(),
                 &manifest,
                 &objects,
-                MAX_ROWS,
+                MAX_STABLE_SCOPE_ROWS,
                 METADATA_BUDGET,
             )
             .await
@@ -292,7 +292,7 @@ fn real_sdk_spilled_lineage_matches_historical_rows_across_layouts_updates_and_c
                 identifier.clone(),
                 &stale,
                 &objects,
-                MAX_ROWS,
+                MAX_STABLE_SCOPE_ROWS,
                 METADATA_BUDGET
             )
             .await
@@ -313,7 +313,7 @@ fn real_sdk_spilled_lineage_matches_historical_rows_across_layouts_updates_and_c
                     identifier.clone(),
                     &overlay,
                     &objects,
-                    MAX_ROWS,
+                    MAX_STABLE_SCOPE_ROWS,
                     METADATA_BUDGET
                 )
                 .await
@@ -326,7 +326,7 @@ fn real_sdk_spilled_lineage_matches_historical_rows_across_layouts_updates_and_c
                     identifier.clone(),
                     &duplicate,
                     &objects,
-                    MAX_ROWS,
+                    MAX_STABLE_SCOPE_ROWS,
                     METADATA_BUDGET
                 )
                 .await
@@ -337,7 +337,7 @@ fn real_sdk_spilled_lineage_matches_historical_rows_across_layouts_updates_and_c
                     identifier.clone(),
                     &absent,
                     &objects,
-                    MAX_ROWS,
+                    MAX_STABLE_SCOPE_ROWS,
                     METADATA_BUDGET,
                 )
                 .await
@@ -361,7 +361,7 @@ fn real_sdk_spilled_lineage_matches_historical_rows_across_layouts_updates_and_c
                     identifier.clone(),
                     &manifest,
                     &missing,
-                    MAX_ROWS,
+                    MAX_STABLE_SCOPE_ROWS,
                     METADATA_BUDGET
                 )
                 .await
@@ -375,7 +375,7 @@ fn real_sdk_spilled_lineage_matches_historical_rows_across_layouts_updates_and_c
                     identifier.clone(),
                     &manifest,
                     &wrong_root,
-                    MAX_ROWS,
+                    MAX_STABLE_SCOPE_ROWS,
                     METADATA_BUDGET
                 )
                 .await
@@ -393,7 +393,7 @@ fn real_sdk_spilled_lineage_matches_historical_rows_across_layouts_updates_and_c
                     identifier.clone(),
                     &duplicate,
                     &objects,
-                    MAX_ROWS,
+                    MAX_STABLE_SCOPE_ROWS,
                     METADATA_BUDGET
                 )
                 .await
@@ -408,7 +408,7 @@ fn real_sdk_spilled_lineage_matches_historical_rows_across_layouts_updates_and_c
                     identifier.clone(),
                     &absent,
                     &objects,
-                    MAX_ROWS,
+                    MAX_STABLE_SCOPE_ROWS,
                     METADATA_BUDGET
                 )
                 .await
@@ -429,7 +429,7 @@ fn real_sdk_spilled_lineage_matches_historical_rows_across_layouts_updates_and_c
                     identifier.clone(),
                     &bad_column,
                     &objects,
-                    MAX_ROWS,
+                    MAX_STABLE_SCOPE_ROWS,
                     METADATA_BUDGET
                 )
                 .await
@@ -440,7 +440,7 @@ fn real_sdk_spilled_lineage_matches_historical_rows_across_layouts_updates_and_c
                     identifier.clone(),
                     &no_flag,
                     &objects,
-                    MAX_ROWS,
+                    MAX_STABLE_SCOPE_ROWS,
                     METADATA_BUDGET
                 )
                 .await
@@ -449,7 +449,7 @@ fn real_sdk_spilled_lineage_matches_historical_rows_across_layouts_updates_and_c
                     identifier.clone(),
                     &manifest,
                     &objects,
-                    MAX_ROWS,
+                    MAX_STABLE_SCOPE_ROWS,
                     1
                 )
                 .await

@@ -59,6 +59,25 @@ provider-qualified exact-object reads, catalog-exclusive physical DROP/expiry an
 independently fenced Native reads still need acceptance. Existing append-only
 publication roots remain permanent, and no owner tombstone grants physical GC.
 
+Multi-member retention preparation uses the exact persisted catalog/source map,
+each independently derived owner, every current source SELECT obligation, and
+the protected compilation's exact per-source identities and policy. The
+coordinator can assemble an internal candidate read fence only after all
+members are durably confirmed; an incomplete or ambiguous member set cannot
+fall back to the primary source. This does not grant multi-source publication,
+SQL execution, or public read admission; the existing lifecycle barrier remains
+closed until that execution cohort is independently qualified.
+
+The version set is explicit and per-source. For example, selecting
+`A@old` and `B@new` is valid retained-source preparation even if A's head
+changed before B's selected version existed. Independent later commits and
+moving an ordinary mutable tag must not replace either retained numeric
+snapshot or its physical read identity. This is not a globally simultaneous
+snapshot, distributed transaction, or atomic cut across tables or providers.
+Applications that require cross-source transactional consistency must supply
+an already established consistent version set; Dataset retention does not
+create one.
+
 ### Stable physical locator page qualification
 
 Whole-file Iceberg Parquet is the first narrow internal planning cohort. It
@@ -71,7 +90,11 @@ Lance manifest counter or estimated row count as a provider version.
 
 The complete candidate split plan is content-addressed from the immutable
 Dataset manifest/schema/protected plan, selected catalog/source, exact object
-versions and full deterministic typed split bytes. It reuses ordinary guarded
+versions and full deterministic typed split bytes. The coordinator embeds the
+accepted revision in the shared exact-source descriptor before committing the
+plan. Its version-scoped split identity cannot be restored as a path-only
+descriptor or change to another revision. Candidate plan commitments created
+before this typed identity are not reusable checkpoints. It reuses ordinary guarded
 whole-object enumeration; list order cannot change identity, while a changed
 version, schema mapping, split descriptor or source selection changes it. It
 has explicit descriptor, member count and metadata byte budgets.

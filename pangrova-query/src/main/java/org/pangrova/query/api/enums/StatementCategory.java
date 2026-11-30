@@ -21,6 +21,7 @@ public enum StatementCategory {
     TENANT,
     STREAM,
     QUERY,
+    SESSION,
     UNKNOWN;
 
 }

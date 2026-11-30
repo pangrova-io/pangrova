@@ -1,6 +1,7 @@
 package org.pangrova.connector.iceberg;
 
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.enums.StorageAddressingMode;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.protocol.catalog.CatalogObjectScope;
 
@@ -23,8 +24,13 @@ final class IcebergStorageProfile {
         credentials.put("secret-access-key", config.get(prefix + "secret-key"));
         String token = config.get(prefix + "security-token");
         if (token != null && !token.isBlank()) credentials.put("session-token", token);
+        var options = new HashMap<String, String>();
+        options.put("path-style-access", config.get(prefix + "path-style-access"));
+        if (config.containsKey(prefix + StorageAddressingMode.OPTION)) {
+            options.put(StorageAddressingMode.OPTION, config.get(prefix + StorageAddressingMode.OPTION));
+        }
         return new StorageProfile("iceberg-warehouse", type, uri.getAuthority(), root,
                 config.get(prefix + "endpoint").replaceAll("/+$", ""), config.get(prefix + "region"),
-                credentials, Map.of("path-style-access", config.get(prefix + "path-style-access")));
+                credentials, options);
     }
 }

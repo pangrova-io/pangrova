@@ -35,7 +35,12 @@ use crate::{
     row_visibility::read_exact_deletion,
 };
 
-const MAX_ROWS: u64 = 1_048_576;
+#[cfg(feature = "schema-fixtures")]
+use crate::{exact_object::ExactObject, row_visibility::read_exact_deletion_with_receipt};
+
+#[cfg(feature = "schema-fixtures")]
+pub(crate) const MAX_PARTITION_ROWS: u64 = 1_048_576;
+const MAX_STABLE_SCOPE_ROWS: u64 = 1_048_576;
 const MAX_FRAGMENTS: usize = 4096;
 const BATCH_ROWS: u32 = 65_536;
 
@@ -43,7 +48,9 @@ fn invalid(message: &'static str) -> Error {
     Error::invalid_input(message)
 }
 
-/// Selected physical address for one accepted snapshot, never a naked stable ID.
+/// Selected visible physical address for one accepted snapshot. Ordinary
+/// partition scans do not claim global stable-ID uniqueness; an explicit
+/// stable-ID lookup still requires the independently validated row index.
 #[derive(Debug, Clone)]
 pub(crate) struct SnapshotRow {
     authority: SnapshotAuthority,
@@ -110,6 +117,155 @@ impl LineageKind {
     }
 }
 
+/// One admitted manifest can span many partitions. Structural validation is
+/// bounded by fragment metadata rather than constructing an index per row.
+pub(crate) fn require_readable_fragments(manifest: &Manifest) -> Result<()> {
+    if !can_read_dataset(manifest.reader_feature_flags) || manifest.fragments.len() > 65_536 {
+        return Err(invalid(
+            "Unsupported or unbounded accepted fragment metadata",
+        ));
+    }
+    let mut ids = HashSet::new();
+    ids.try_reserve(manifest.fragments.len())
+        .map_err(|_| invalid("Accepted fragment metadata exceeds its count bound"))?;
+    for fragment in manifest.fragments.iter() {
+        let id = u32::try_from(fragment.id).map_err(|_| invalid("Invalid accepted fragment ID"))?;
+        if id == RowAddress::TOMBSTONE_FRAG
+            || !ids.insert(id)
+            || !fragment.overlays.is_empty()
+            || fragment.physical_rows.is_none()
+        {
+            return Err(invalid(
+                "Accepted fragments require unique physical bounds and supported visibility",
+            ));
+        }
+        if manifest.uses_stable_row_ids() && fragment.row_id_meta.is_none() {
+            return Err(invalid("Missing accepted stable-row sequence"));
+        }
+        if fragment.has_spilled_row_lineage()
+            && (manifest.reader_feature_flags & FLAG_SPILLED_ROW_LINEAGE == 0
+                || manifest.writer_feature_flags & FLAG_SPILLED_ROW_LINEAGE == 0)
+        {
+            return Err(invalid(
+                "Spilled row lineage is missing its paired feature evidence",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A single immutable partition-page capability with one authority owner
+/// and bounded physical offsets. It cannot claim an arbitrary stable ID,
+/// and never clones the accepted path/digest once per visible row.
+#[cfg(feature = "schema-fixtures")]
+pub(crate) struct PartitionPage {
+    authority: SnapshotAuthority,
+    partition: u32,
+    offsets: Vec<u32>,
+    next_offset: u64,
+}
+
+#[cfg(feature = "schema-fixtures")]
+impl PartitionPage {
+    pub(crate) fn belongs_to(&self, authority: &SnapshotAuthority, partition: u32) -> bool {
+        &self.authority == authority && self.partition == partition
+    }
+    pub(crate) fn offsets(&self) -> &[u32] {
+        &self.offsets
+    }
+    pub(crate) fn next_offset(&self) -> u64 {
+        self.next_offset
+    }
+}
+
+#[cfg(feature = "schema-fixtures")]
+pub(crate) struct PartitionVisibility {
+    authority: SnapshotAuthority,
+    partition: u32,
+    physical_rows: u64,
+    deletions: DeletionVector,
+    receipt: Option<ExactObject>,
+}
+
+#[cfg(feature = "schema-fixtures")]
+impl PartitionVisibility {
+    /// Only the named fragment's exact deletion vector affects ordinary
+    /// physical visibility. No row-ID sequence from this or other fragments
+    /// is materialized, and no global logical-ID claim is minted.
+    pub(crate) async fn open(
+        manifest: &Manifest,
+        objects: &AcceptedObjects,
+        fragment: &Fragment,
+        row_budget: u64,
+        metadata: &MetadataReadBudget,
+    ) -> Result<Self> {
+        objects.require_manifest(manifest)?;
+        if !manifest
+            .fragments
+            .iter()
+            .any(|accepted| std::ptr::eq(accepted, fragment))
+        {
+            return Err(invalid(
+                "Visibility fragment is not the exact admitted manifest member",
+            ));
+        }
+        let partition =
+            u32::try_from(fragment.id).map_err(|_| invalid("Invalid accepted partition ID"))?;
+        let physical_rows = fragment
+            .physical_rows
+            .ok_or_else(|| invalid("Missing accepted partition row bound"))?
+            as u64;
+        if partition == RowAddress::TOMBSTONE_FRAG
+            || !fragment.overlays.is_empty()
+            || row_budget == 0
+            || row_budget > MAX_PARTITION_ROWS
+            || physical_rows > row_budget
+        {
+            return Err(invalid(
+                "Unsupported or unbounded accepted partition visibility",
+            ));
+        }
+        let (deletions, receipt) =
+            read_exact_deletion_with_receipt(manifest, fragment, objects, physical_rows, metadata)
+                .await?;
+        Ok(Self {
+            authority: objects.authority.clone(),
+            partition,
+            physical_rows,
+            deletions,
+            receipt,
+        })
+    }
+
+    /// A retained decoder is not permission to follow a replaced object. The
+    /// exact receipt is revalidated at every emitted page, including position-
+    /// only scans that otherwise need no user data reads.
+    pub(crate) async fn page(&self, after: u64, limit: usize) -> Result<PartitionPage> {
+        if after > self.physical_rows || limit == 0 || limit > 4096 {
+            return Err(invalid("Invalid bounded accepted partition cursor"));
+        }
+        if let Some(receipt) = &self.receipt {
+            receipt.verify().await?;
+        }
+        let mut offsets = Vec::with_capacity(limit);
+        let mut next = after;
+        while next < self.physical_rows && offsets.len() < limit {
+            let offset =
+                u32::try_from(next).map_err(|_| invalid("Physical row offset overflow"))?;
+            next += 1;
+            if !self.deletions.contains(offset) {
+                offsets.push(offset);
+            }
+        }
+        Ok(PartitionPage {
+            authority: self.authority.clone(),
+            partition: self.partition,
+            offsets,
+            next_offset: next,
+        })
+    }
+}
+
 struct FragmentVersions {
     physical_rows: u64,
     deletions: Arc<DeletionVector>,
@@ -136,51 +292,28 @@ impl StableRowScope {
         objects.require_manifest(manifest)?;
         if snapshot.is_empty()
             || !manifest.uses_stable_row_ids()
-            || !can_read_dataset(manifest.reader_feature_flags)
             || row_budget == 0
-            || row_budget > MAX_ROWS
+            || row_budget > MAX_STABLE_SCOPE_ROWS
             || metadata_budget == 0
             || metadata_budget > METADATA_BUDGET
             || manifest.fragments.len() > MAX_FRAGMENTS
         {
             return Err(invalid("Unsupported or unbounded stable row scope"));
         }
-        // Preflight all fragments before reading any carrier. Overlay semantics
-        // are not qualified; visibility requires the exact deletion object.
+        require_readable_fragments(manifest)?;
+        // Explicit logical-ID lookup still proves the whole bounded population
+        // and duplicate live IDs. It is separate from a physical partition scan.
         let mut rows = 0_u64;
-        let mut fragment_ids = HashSet::with_capacity(manifest.fragments.len());
         for fragment in manifest.fragments.iter() {
-            let id = u32::try_from(fragment.id)
-                .map_err(|_| invalid("Invalid stable row fragment ID"))?;
-            if !fragment_ids.insert(id)
-                || id == RowAddress::TOMBSTONE_FRAG
-                || !fragment.overlays.is_empty()
-            {
-                return Err(invalid(
-                    "Stable row scope rejects overlays and requires unique accepted fragments",
-                ));
-            }
             let count = fragment
                 .physical_rows
-                .ok_or_else(|| invalid("Missing stable-row physical count"))?
-                as u64;
+                .expect("preflight physical row bound") as u64;
             rows = rows
                 .checked_add(count)
                 .filter(|total| *total <= row_budget)
                 .ok_or_else(|| {
                     invalid("Stable-row index exceeds its row and decoded byte budget")
                 })?;
-            if fragment.row_id_meta.is_none() {
-                return Err(invalid("Missing accepted stable-row sequence"));
-            }
-            if fragment.has_spilled_row_lineage()
-                && (manifest.reader_feature_flags & FLAG_SPILLED_ROW_LINEAGE == 0
-                    || manifest.writer_feature_flags & FLAG_SPILLED_ROW_LINEAGE == 0)
-            {
-                return Err(invalid(
-                    "Spilled row lineage is missing its paired feature evidence",
-                ));
-            }
         }
         let shared_metadata = MetadataReadBudget::new(metadata_budget);
         let mut indices = Vec::with_capacity(manifest.fragments.len());
@@ -315,40 +448,6 @@ impl StableRowScope {
             snapshot: self.snapshot.clone(),
             address,
         })
-    }
-
-    /// Forward-only page of live physical slots in one accepted partition.
-    /// Deletion holes are skipped, never re-numbered. The caller advances the
-    /// returned cursor only after transferring the corresponding Arrow data.
-    #[cfg(feature = "schema-fixtures")]
-    pub(crate) fn partition_page(
-        &self,
-        partition: u32,
-        after: u64,
-        limit: usize,
-    ) -> Result<(Vec<SnapshotRow>, u64)> {
-        let fragment = self
-            .versions
-            .get(&partition)
-            .ok_or_else(|| invalid("Partition is absent from the accepted row scope"))?;
-        if after > fragment.physical_rows || limit == 0 || limit > 4096 {
-            return Err(invalid("Invalid bounded accepted partition cursor"));
-        }
-        let mut rows = Vec::with_capacity(limit);
-        let mut next = after;
-        while next < fragment.physical_rows && rows.len() < limit {
-            let offset =
-                u32::try_from(next).map_err(|_| invalid("Physical row offset overflow"))?;
-            next += 1;
-            if !fragment.deletions.contains(offset) {
-                rows.push(SnapshotRow {
-                    authority: self.authority.clone(),
-                    snapshot: self.snapshot.clone(),
-                    address: RowAddress::new_from_parts(partition, offset),
-                });
-            }
-        }
-        Ok((rows, next))
     }
 
     pub(crate) fn visible_rows(&self) -> u64 {

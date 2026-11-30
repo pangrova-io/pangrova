@@ -42,6 +42,9 @@ import org.pangrova.coordinator.feature.DatasetPhysicalSplitPlan.QualifiedFile;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.DataSplit;
+import org.pangrova.protocol.source.DataSplitProtoCodec;
+import org.pangrova.protocol.source.ExactSourceReadContract;
+import org.pangrova.generation.api.page.GenerationSplit;
 import org.pangrova.protocol.v2.FileFormat;
 import org.pangrova.protocol.v2.FileSplitDetail;
 import org.pangrova.protocol.v2.IcebergReadMode;
@@ -65,8 +68,8 @@ class DatasetPhysicalSplitPlanTest {
     void providerScopeAndAllCanonicalSplitBytesDefineStableMembership() {
         for (StorageType provider : List.of(StorageType.S3, StorageType.OSS)) {
             String scheme = provider.name().toLowerCase(java.util.Locale.ROOT);
-            var route = ObjectLocation.forRoot("fixture", provider, scheme + "://bucket/table",
-                    "https://storage.example.com", "region", Map.of(), Map.of());
+            var route = ObjectLocation.forRoot(ExactSourceReadContract.REVISION_PROFILE, provider,
+                    scheme + "://bucket/table", "https://storage.example.com", "region", Map.of(), Map.of());
             var context = new Context(SHA, SHA, SHA, "lake.raw.source", "17", "selection-id",
                     Sha256Digests.sha256Hex(CATALOG.toByteArray()), route.revisionScopeSha256());
             var a = new QualifiedFile(split(scheme, "a.parquet", false),
@@ -81,29 +84,61 @@ class DatasetPhysicalSplitPlanTest {
             var checkpoint = new DatasetPhysicalSplitPlan.Checkpoint(first.sha256(), first.members().get(0).id(), 99);
             assertThat(second.requireCheckpoint(checkpoint)).isEqualTo(first.members().get(0));
 
-            var replaced = new QualifiedFile(a.descriptor(), route.exactRevision("a.parquet", "v2", 100));
+            assertThat(a.descriptor().hasExactSourceRevision()).isTrue();
+            assertThat(a.descriptor().getSplitId()).startsWith(ExactSourceReadContract.ID_PREFIX);
+            assertThat(ExactSourceReadContract.require(a.descriptor())).isEqualTo(a.revision());
+            assertThatThrownBy(() -> ExactSourceReadContract.requireOrdinaryReaderSupported(a.descriptor()))
+                    .hasMessageContaining("qualified version-aware Native reader");
+            var replacement = route.exactRevision("a.parquet", "v2", 100);
+            assertThatThrownBy(() -> new QualifiedFile(a.descriptor(), replacement))
+                    .hasMessageContaining("cannot be replaced");
+            var replaced = new QualifiedFile(split(scheme, "a.parquet", false), replacement);
             var changed = DatasetPhysicalSplitPlan.prepare(context, route, List.of(replaced, b));
-            assertThatThrownBy(() -> changed.requireCheckpoint(checkpoint)).hasMessageContaining("another Dataset plan");
+            assertThatThrownBy(() -> changed.requireCheckpoint(checkpoint))
+                    .hasMessageContaining("another Dataset plan");
             var detail = a.descriptor().getFileDetail().toBuilder()
                     .putRequiredSubfields("c", RequiredSubfields.newBuilder().addPaths("new").build());
-            var physicalChanged = new QualifiedFile(a.descriptor().toBuilder().setFileDetail(detail).build(), a.revision());
+            var physicalChanged = new QualifiedFile(
+                    a.descriptor().toBuilder().setFileDetail(detail).build(), a.revision());
             assertThat(DatasetPhysicalSplitPlan.prepare(context, route, List.of(physicalChanged, b)).sha256())
                     .isNotEqualTo(first.sha256());
             assertThatThrownBy(() -> DatasetPhysicalSplitPlan.prepare(context, route, List.of(a, replaced)))
                     .hasMessageContaining("repeats");
             assertThatThrownBy(() -> DatasetPhysicalSplitPlan.prepare(context, route, List.of(new QualifiedFile(
                     a.descriptor().toBuilder().setLength(90).build(), a.revision()))))
-                    .hasMessageContaining("whole Parquet");
+                    .hasMessageContaining("whole object identity");
             var other = scheme + "://other-bucket/table/a.parquet";
-            assertThatThrownBy(() -> DatasetPhysicalSplitPlan.prepare(context, route, List.of(new QualifiedFile(
-                    a.descriptor().toBuilder().setDataObjectId(other).setOpaqueLocation(other).build(), a.revision()))))
+            var wrongBucket = split(scheme, "a.parquet", false).toBuilder()
+                    .setDataObjectId(other).setOpaqueLocation(other)
+                    .setSplitId(DataSplitProtoCodec.stableSplitId("iceberg", "lake.raw.source", "17",
+                            other, other, 0, 100)).build();
+            assertThatThrownBy(() -> DatasetPhysicalSplitPlan.prepare(
+                    context, route, List.of(new QualifiedFile(wrongBucket, a.revision()))))
                     .hasMessageContaining("physical split object");
             var unknown = UnknownFieldSet.newBuilder().addField(666, UnknownFieldSet.Field.newBuilder()
                     .addVarint(1).build()).build();
             var unsupported = a.descriptor().toBuilder().setFileDetail(
                     a.descriptor().getFileDetail().toBuilder().mergeUnknownFields(unknown)).build();
             assertThatThrownBy(() -> DatasetPhysicalSplitPlan.prepare(context, route, List.of(new QualifiedFile(
-                    unsupported, a.revision())))).hasMessageContaining("Unsupported physical split descriptor");
+                    unsupported, a.revision())))).isInstanceOf(IllegalArgumentException.class);
+            // A restored immutable commitment is not allowed to upgrade a legacy
+            // path-only descriptor or overwrite a previously attached receipt.
+            var legacy = split(scheme, "a.parquet", false);
+            assertThatThrownBy(() -> new QualifiedFile(
+                    GenerationSplit.of(legacy.getDataObjectId(), legacy.toByteArray()), a.revision()))
+                    .hasMessageContaining("lacks its exact immutable object revision");
+            assertThatThrownBy(() -> new QualifiedFile(a.encoded(), replacement))
+                    .hasMessageContaining("differs from its retained revision");
+            var stripped = a.descriptor().toBuilder().clearExactSourceRevision().build();
+            assertThatThrownBy(() -> new QualifiedFile(
+                    GenerationSplit.of(stripped.getDataObjectId(), stripped.toByteArray()), a.revision()))
+                    .hasMessageContaining("lacks its exact immutable object revision");
+            var wrongScope = ObjectLocation.forRoot("other-profile", provider, scheme + "://bucket/table",
+                    "https://storage.example.com", "region", Map.of(), Map.of());
+            var wrongContext = new Context(SHA, SHA, SHA, "lake.raw.source", "17", "selection-id",
+                    Sha256Digests.sha256Hex(CATALOG.toByteArray()), wrongScope.revisionScopeSha256());
+            assertThatThrownBy(() -> DatasetPhysicalSplitPlan.prepare(wrongContext, wrongScope, List.of()))
+                    .hasMessageContaining("ordinary exact source scope");
         }
     }
 
@@ -137,8 +172,8 @@ class DatasetPhysicalSplitPlanTest {
             var exact = metadata.bindRead(session, handle);
             metadata.validateReadBinding(session, exact);
             var relation = compile(exact);
-            var route = ObjectLocation.forRoot("fixture", StorageType.S3, "s3://bucket/table",
-                    "https://storage.example.com", "region", Map.of(), Map.of());
+            var route = ObjectLocation.forRoot(ExactSourceReadContract.REVISION_PROFILE, StorageType.S3,
+                    "s3://bucket/table", "https://storage.example.com", "region", Map.of(), Map.of());
             long snapshot = exact.snapshotId().orElseThrow();
             var context = new Context(SHA, SHA, Sha256Digests.sha256Hex(relation.planBytes()),
                     "lake.raw.source", Long.toString(snapshot), exact.sourceIdentity(),
@@ -150,6 +185,11 @@ class DatasetPhysicalSplitPlanTest {
             var checkpoint = new DatasetPhysicalSplitPlan.Checkpoint(
                     physical.sha256(), physical.members().get(0).id(), 9);
             var page = physical.preparePage(checkpoint, relation, 3);
+            var exactDescriptor = page.member().file().descriptor();
+            assertThat(ExactSourceReadContract.require(exactDescriptor))
+                    .isEqualTo(page.member().file().revision());
+            assertThatThrownBy(() -> ExactSourceReadContract.requireOrdinaryReaderSupported(exactDescriptor))
+                    .hasMessageContaining("qualified version-aware Native reader");
             var fetch = org.pangrova.protocol.substrait.SubstraitPlanCodec.parse(page.planBytes())
                     .getRelations(0).getRoot().getInput().getFetch();
             assertThat(fetch.getCountExpr().getLiteral().getI64()).isEqualTo(3);
@@ -190,7 +230,9 @@ class DatasetPhysicalSplitPlanTest {
                         .setSnapshotId(snapshot).setDataFileSizeBytes(100));
         var paths = RequiredSubfields.newBuilder().addPaths("field").build();
         for (String key : reversed ? List.of("b", "a") : List.of("a", "b")) detail.putRequiredSubfields(key, paths);
-        return DataSplit.newBuilder().setSplitId(name).setConnectorId("iceberg").setSourceId("lake.raw.source")
+        return DataSplit.newBuilder().setSplitId(DataSplitProtoCodec.stableSplitId("iceberg", "lake.raw.source",
+                        Long.toString(snapshot), uri, uri, 0, 100))
+                .setConnectorId("iceberg").setSourceId("lake.raw.source")
                 .setSourceSnapshot(Long.toString(snapshot)).setDataObjectId(uri).setOpaqueLocation(uri).setLength(100)
                 .setCatalog(CATALOG).setFileDetail(detail).build();
     }

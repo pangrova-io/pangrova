@@ -17,8 +17,12 @@ use crate::exact_object::ExactObject;
 /// Identity of the exact accepted manifest bytes in this independent scope.
 /// The verified receipt and digest, not a human label or version number alone,
 /// fence logical row capabilities across historical snapshots and clones.
+/// The admission also owns one immutable receipt inventory. Equal manifest
+/// bytes alone do not permit transferring a previously decoded visibility
+/// capability into a second independent provider/receipt admission.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub(crate) struct SnapshotAuthority {
+    admission_id: uuid::Uuid,
     path: Path,
     version: u64,
     sha256: String,
@@ -27,6 +31,7 @@ pub(crate) struct SnapshotAuthority {
 impl SnapshotAuthority {
     pub(crate) fn verified(path: Path, version: u64, sha256: String) -> Self {
         Self {
+            admission_id: uuid::Uuid::new_v4(),
             path,
             version,
             sha256,

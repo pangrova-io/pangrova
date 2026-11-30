@@ -7,7 +7,6 @@ import java.time.Instant;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
@@ -40,6 +39,7 @@ import org.pangrova.filesystem.api.blob.BlobInputStream;
 import org.pangrova.filesystem.api.object.ExactUploadStream;
 import org.pangrova.filesystem.api.object.FileListing;
 import org.pangrova.filesystem.api.object.FileStat;
+import org.pangrova.filesystem.api.object.MultipartPartManifest;
 import org.pangrova.filesystem.api.object.MultipartUpload;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
@@ -271,8 +271,8 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
                     .uploadId(upload.uploadId()).partNumber((long) partNumber).contentLength(size)
                     .body(BinaryData.fromStream(input, size)).build(), ONCE);
             input.requireConsumed();
-            if (result.statusCode() != SUCCESS) {
-                throw unavailable("OSS multipart part did not acknowledge successful storage", null);
+            if (result.statusCode() != SUCCESS || result.eTag() == null || result.eTag().isBlank()) {
+                throw unavailable("OSS multipart part did not acknowledge successful storage and ETag", null);
             }
             return new UploadedPart(partNumber, result.eTag(), size);
         } catch (RuntimeException failure) {
@@ -283,21 +283,16 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
     @Override
     public FileStat completeMultipart(MultipartUpload upload, List<UploadedPart> parts) {
         String key = objectKey(upload.location(), upload.path());
-        if (parts.isEmpty() || parts.size() > MAX_PART_NUMBER) throw invalidParts();
-        long size = 0;
-        var manifest = new ArrayList<Part>(parts.size());
-        for (var part : parts.stream().sorted(Comparator.comparingInt(UploadedPart::partNumber)).toList()) {
-            if (part.partNumber() != manifest.size() + 1) throw invalidParts();
-            size = Math.addExact(size, part.size());
-            manifest.add(Part.newBuilder().partNumber((long) part.partNumber()).eTag(part.etag()).build());
-        }
+        var manifest = MultipartPartManifest.of(parts);
+        var completed = manifest.parts().stream().map(part -> Part.newBuilder()
+                .partNumber((long) part.partNumber()).eTag(part.etag()).build()).toList();
         requireVersionedBucket();
         try {
             var result = client.completeMultipartUpload(CompleteMultipartUploadRequest.newBuilder()
                     .bucket(profile.bucket()).key(key).uploadId(upload.uploadId()).completeMultipartUpload(
-                            CompleteMultipartUpload.newBuilder().parts(manifest).build()).build(), ONCE);
+                            CompleteMultipartUpload.newBuilder().parts(completed).build()).build(), ONCE);
             return committed(upload.location(), upload.path(), result.versionId(),
-                    result.completeMultipartUpload().eTag(), size);
+                    result.completeMultipartUpload().eTag(), manifest.sizeBytes());
         } catch (PangrovaException failure) {
             throw failure;
         } catch (RuntimeException failure) {

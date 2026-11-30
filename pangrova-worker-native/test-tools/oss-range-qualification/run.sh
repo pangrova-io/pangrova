@@ -58,4 +58,6 @@ export PYTHONDONTWRITEBYTECODE=1
 python3 "$here/stable_fixture.py" "$cache/oss-range-probe"
 python3 "$here/lifecycle_fixture.py" "$cache/oss-range-probe" lifecycle
 python3 "$here/lifecycle_fixture.py" "$cache/oss-range-probe" task-cancel
+python3 "$here/lifecycle_fixture.py" "$cache/oss-range-probe" cname-lifecycle
+python3 "$here/lifecycle_fixture.py" "$cache/oss-range-probe" cname-task-cancel
 python3 "$here/bench_fixture.py" "$cache/oss-range-probe"

@@ -839,14 +839,9 @@ public class AstBuilder extends PangrovaSqlBaseVisitor<Object> {
                     finalIdentifier.getStart().getLine(),
                     finalIdentifier.getStart().getCharPositionInLine());
         }
-        if (dollarIdx > 0 && dollarIdx < lastPart.length() - 1) {
-            String baseTablePart = lastPart.substring(0, dollarIdx);
-            String systemTableName = lastPart.substring(dollarIdx + 1);
-            List<String> baseParts = new java.util.ArrayList<>(parts.subList(0, parts.size() - 1));
-            baseParts.add(baseTablePart);
-            Identifier baseTable = new Identifier(baseParts);
-            var sysRef = new SystemTableReference(baseTable, systemTableName);
-            return TableRef.systemTable(sysRef, timeTravel, alias);
+        var systemTable = systemTableReference(ctx.qualifiedName(), name);
+        if (systemTable.isPresent()) {
+            return TableRef.systemTable(systemTable.orElseThrow(), timeTravel, alias);
         }
 
         if (ctx.tableSampleClause() != null) {
@@ -855,6 +850,19 @@ public class AstBuilder extends PangrovaSqlBaseVisitor<Object> {
         }
 
         return new TableRef(name, timeTravel, alias);
+    }
+
+    /** Only the decorated lexer token denotes a system table; quoted identifiers remain physical. */
+    static Optional<SystemTableReference> systemTableReference(
+            PangrovaSqlParser.QualifiedNameContext ctx, Identifier name) {
+        var finalIdentifier = ctx.identifier().get(ctx.identifier().size() - 1);
+        if (finalIdentifier.DOLLAR_IDENTIFIER() == null) return Optional.empty();
+        List<String> parts = name.parts();
+        String last = parts.get(parts.size() - 1);
+        int separator = last.indexOf('$');
+        var base = new java.util.ArrayList<>(parts.subList(0, parts.size() - 1));
+        base.add(last.substring(0, separator));
+        return Optional.of(new SystemTableReference(new Identifier(base), last.substring(separator + 1)));
     }
 
     private TableSample buildTableSample(PangrovaSqlParser.TableSampleClauseContext ctx) {

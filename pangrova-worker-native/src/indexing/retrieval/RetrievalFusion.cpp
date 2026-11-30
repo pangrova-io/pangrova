@@ -31,6 +31,10 @@ struct SourceStats {
 // Lexicographic source order fixes floating-point addition and equal-rank payload selection.
 using SourceMap = std::map<std::string, SourceStats>;
 
+// The input candidate vector is const and outlives both aggregation and
+// selection. Borrow keys within this call; only returned rows own copies.
+using AggregateMap = std::unordered_map<std::string_view, Aggregate>;
+
 SourceMap validateInputs(
     const std::vector<Candidate>& candidates,
     const std::vector<SourceConfig>& sources,
@@ -84,6 +88,9 @@ SourceMap validateInputs(
         std::max(source->second.max_score, candidate.score);
   }
   for (auto& [id, source] : source_map) {
+    // Duplicate detection is complete. Release its temporary per-key nodes
+    // and buckets before aggregation allocates the distinct candidates.
+    decltype(source.keys){}.swap(source.keys);
     std::sort(source.ordinals.begin(), source.ordinals.end(), [&](size_t left, size_t right) {
       const auto& a = candidates[left];
       const auto& b = candidates[right];
@@ -95,11 +102,11 @@ SourceMap validateInputs(
 }
 
 template <typename Contribution>
-std::unordered_map<std::string, Aggregate> accumulate(
+AggregateMap accumulate(
     const std::vector<Candidate>& candidates,
     const SourceMap& sources,
     Contribution contribution) {
-  std::unordered_map<std::string, Aggregate> aggregates;
+  AggregateMap aggregates;
   aggregates.reserve(candidates.size());
   for (const auto& [id, source] : sources) {
     uint64_t rank = 0;
@@ -120,30 +127,42 @@ std::unordered_map<std::string, Aggregate> accumulate(
 }
 
 std::vector<FusedCandidate> finish(
-    std::unordered_map<std::string, Aggregate> aggregates,
+    const AggregateMap& aggregates,
     size_t output_limit) {
-  std::vector<FusedCandidate> result;
-  result.reserve(aggregates.size());
-  for (auto& [key, aggregate] : aggregates) {
-    if (!std::isfinite(aggregate.score)) {
+  // Keep the same exact ranking and selection algorithm, but rank borrowed
+  // entries, not N independently allocated result objects and key strings.
+  using Entry = AggregateMap::value_type;
+  std::vector<const Entry*> ranked;
+  ranked.reserve(aggregates.size());
+  for (const auto& entry : aggregates) {
+    if (!std::isfinite(entry.second.score)) {
       throw std::invalid_argument("retrieval fusion produced a non-finite score");
     }
-    result.push_back(FusedCandidate{
-        std::move(key), aggregate.score, aggregate.representative_ordinal});
+    ranked.push_back(&entry);
   }
-  const auto better = [](const FusedCandidate& left,
-                         const FusedCandidate& right) {
-    if (left.fused_score != right.fused_score) {
-      return left.fused_score > right.fused_score;
+  const auto better = [](const Entry* left, const Entry* right) {
+    if (left->second.score != right->second.score) {
+      return left->second.score > right->second.score;
     }
-    return left.stable_key < right.stable_key;
+    return left->first < right->first;
   };
-  if (result.size() > output_limit) {
-    auto boundary = result.begin() + static_cast<ptrdiff_t>(output_limit);
-    std::nth_element(result.begin(), boundary, result.end(), better);
-    result.resize(output_limit);
+  if (ranked.size() > output_limit) {
+    auto boundary = ranked.begin() + static_cast<ptrdiff_t>(output_limit);
+    std::nth_element(ranked.begin(), boundary, ranked.end(), better);
+    ranked.resize(output_limit);
   }
-  std::sort(result.begin(), result.end(), better);
+  std::sort(ranked.begin(), ranked.end(), better);
+
+  // Neither map-entry nor input-vector views escape the call. In particular,
+  // callers may release their entire candidate batch as soon as fusion returns.
+  std::vector<FusedCandidate> result;
+  result.reserve(ranked.size());
+  for (const auto* entry : ranked) {
+    result.push_back(FusedCandidate{
+        std::string(entry->first),
+        entry->second.score,
+        entry->second.representative_ordinal});
+  }
   return result;
 }
 
@@ -192,7 +211,7 @@ std::vector<FusedCandidate> RetrievalFusion::rrf(
   auto aggregates = accumulate(candidates, source_map, [rrf_k](const SourceStats&, double, uint64_t rank) {
     return static_cast<double>(1.0L / (static_cast<long double>(rrf_k) + static_cast<long double>(rank)));
   });
-  return finish(std::move(aggregates), output_limit);
+  return finish(aggregates, output_limit);
 }
 
 std::vector<FusedCandidate> RetrievalFusion::linear(
@@ -223,7 +242,7 @@ std::vector<FusedCandidate> RetrievalFusion::linear(
   auto aggregates = accumulate(candidates, source_map, [&](const SourceStats& source, double value, uint64_t) {
     return ((source.weight / max_weight) / total_scaled_weight) * normalizedScore(value, source);
   });
-  return finish(std::move(aggregates), output_limit);
+  return finish(aggregates, output_limit);
 }
 
 }  // namespace pangrova::retrieval

@@ -8,6 +8,7 @@ import org.apache.paimon.fs.Path;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.oss.OSSLoader;
 import org.apache.paimon.s3.S3Loader;
+import org.pangrova.common.enums.StorageAddressingMode;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 
 import java.net.URI;
@@ -107,8 +108,8 @@ final class PaimonObjectStoreCatalog {
             result.putAll(bucket);
         } else {
             CatalogStorageRoutingContract.requireOssRouting(config);
-            if (!"false".equals(require(config, prefix + "path-style-access"))) {
-                throw new IllegalArgumentException("Paimon OSS metadata requires virtual-hosted addressing");
+            if (CatalogStorageRoutingContract.ossAddressing(config) != StorageAddressingMode.VIRTUAL_HOSTED) {
+                throw new IllegalArgumentException("Paimon OSS metadata requires qualified virtual-hosted addressing");
             }
             result.put("fs.oss.endpoint", require(config, prefix + "endpoint"));
             result.put("fs.oss.connection.secure.enabled", require(config, prefix + "tls-enabled"));

@@ -12,18 +12,24 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use futures::TryStreamExt;
 use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore as LanceStore;
-use lance_table::{format::Manifest, io::manifest::read_manifest};
+use lance_table::{
+    format::{Fragment, Manifest},
+    io::manifest::read_manifest,
+};
 use object_store::path::Path;
 use sha2::{Digest, Sha256};
+use tokio::sync::OnceCell;
 
 use crate::{
     accepted_objects::{AcceptedObjects, SnapshotAuthority},
     blob_descriptor::{self, DataFileLocation, ResolvedBlob},
-    exact_object::{ExactObject, ExactReadOnlyStore},
+    exact_object::{ExactObject, ExactReadOnlyStore, MetadataReadBudget},
     physical_file::{legacy_digest, open_exact_blob_file, read_accepted_indices, METADATA_BUDGET},
     reader_output::{ExportedBatch, ReadProgress, ROW_POSITION},
-    row_lineage::StableRowScope,
-    schema_projection::{read_visible_projection, select_schema},
+    row_lineage::{
+        require_readable_fragments, PartitionVisibility, StableRowScope, MAX_PARTITION_ROWS,
+    },
+    schema_projection::{select_schema, OpenedFragmentProjection},
 };
 
 const PAGE_ROWS: usize = 4096;
@@ -128,8 +134,10 @@ pub(crate) struct SnapshotReadInput {
 /// after admission, including a different manifest with the same version.
 pub(crate) struct SnapshotReadSession {
     manifest: Manifest,
+    manifest_object: ExactObject,
     objects: AcceptedObjects,
-    rows: StableRowScope,
+    stable_rows: OnceCell<StableRowScope>,
+    row_budget: u64,
     membership: String,
     manifest_sha256: [u8; 32],
     metadata_budget: u64,
@@ -144,6 +152,8 @@ impl SnapshotReadSession {
         decoded_budget: usize,
     ) -> Result<Self> {
         if input.version == 0
+            || row_budget == 0
+            || row_budget > MAX_PARTITION_ROWS
             || input.manifest.size() == 0
             || input.manifest.size() > metadata_budget
             || metadata_budget == 0
@@ -175,7 +185,10 @@ impl SnapshotReadSession {
         let location = input.manifest.location().clone();
         let size = input.manifest.size();
         let mut sdk = LanceStore::memory();
-        sdk.inner = Arc::new(ExactReadOnlyStore::new(input.manifest, metadata_budget));
+        sdk.inner = Arc::new(ExactReadOnlyStore::new(
+            input.manifest.clone(),
+            metadata_budget,
+        ));
         let manifest = read_manifest(&sdk, &location, Some(size)).await?;
         if manifest.version != input.version || manifest.base_paths.len() != input.bases.len() {
             return Err(invalid(
@@ -183,6 +196,7 @@ impl SnapshotReadSession {
             ));
         }
         input.membership.require_manifest(&manifest)?;
+        require_readable_fragments(&manifest)?;
         let mut roots = HashMap::from([(None, input.dataset_root)]);
         for (&id, definition) in &manifest.base_paths {
             let base = input
@@ -219,18 +233,15 @@ impl SnapshotReadSession {
             base_roots: roots,
             receipts: input.objects,
         };
-        let rows = StableRowScope::from_manifest(
-            input.membership.id().to_owned(),
-            &manifest,
-            &objects,
-            row_budget,
-            metadata_budget,
-        )
-        .await?;
+        // Admission is exact manifest metadata, not a whole-table row index.
+        // Only an explicit stable-ID lookup below lazily builds that separately
+        // bounded index. Ordinary Native reads qualify one partition at a time.
         Ok(Self {
             manifest,
+            manifest_object: input.manifest,
             objects,
-            rows,
+            stable_rows: OnceCell::new(),
+            row_budget,
             membership: input.membership.id().to_owned(),
             manifest_sha256: hash,
             metadata_budget,
@@ -261,16 +272,21 @@ impl SnapshotReadSession {
             .iter()
             .find(|fragment| fragment.id == partition_id)
             .ok_or_else(|| invalid("Read unit partition is absent from its accepted manifest"))?;
-        if fragment.physical_rows.map(|rows| rows as u64) != Some(physical_rows) {
+        if fragment.physical_rows.map(|rows| rows as u64) != Some(physical_rows)
+            || physical_rows > self.row_budget
+        {
             return Err(invalid(
                 "Read unit physical row count differs from the accepted manifest",
             ));
         }
         Ok(PartitionReader {
             session: self,
-            partition: u32::try_from(partition_id).map_err(|_| invalid("Invalid partition ID"))?,
+            fragment,
             next_offset: 0,
             columns: None,
+            visibility: None,
+            projection: None,
+            metadata: MetadataReadBudget::new(self.metadata_budget),
             progress: ReadProgress::default(),
         })
     }
@@ -288,7 +304,20 @@ impl SnapshotReadSession {
         stable_row_id: u64,
         column: &str,
     ) -> Result<Option<BlobRead<'_>>> {
-        let row = self.rows.resolve(stable_row_id)?;
+        self.manifest_object.verify().await?;
+        let stable_rows = self
+            .stable_rows
+            .get_or_try_init(|| {
+                StableRowScope::from_manifest(
+                    self.membership.clone(),
+                    &self.manifest,
+                    &self.objects,
+                    self.row_budget,
+                    self.metadata_budget,
+                )
+            })
+            .await?;
+        let row = stable_rows.resolve(stable_row_id)?;
         let address = row.address();
         let (reader, field_id) = open_exact_blob_file(
             &self.objects,
@@ -352,7 +381,7 @@ impl SnapshotReadSession {
         )
         .map(|blob| {
             Some(BlobRead {
-                _session: self,
+                session: self,
                 blob,
             })
         })
@@ -363,7 +392,7 @@ impl SnapshotReadSession {
 /// use the underlying object key for another read. The borrow keeps the
 /// admitted session live until its stream is dropped.
 pub(crate) struct BlobRead<'a> {
-    _session: &'a SnapshotReadSession,
+    session: &'a SnapshotReadSession,
     blob: ResolvedBlob,
 }
 
@@ -376,6 +405,7 @@ impl BlobRead<'_> {
         &self,
         chunk_size: usize,
     ) -> Result<futures::stream::BoxStream<'_, object_store::Result<bytes::Bytes>>> {
+        self.session.manifest_object.verify().await?;
         self.blob.stream(chunk_size).await
     }
 }
@@ -383,11 +413,20 @@ impl BlobRead<'_> {
 /// Private counterpart of the opaque LanceCReader's single-partition shape:
 /// schema, projection before first read, bounded next, EOF, close by drop.
 /// It uses the same Arrow C Data ownership and terminal-failure state.
+struct PartitionProjection {
+    columns: Vec<String>,
+    schema: SchemaRef,
+    ordinary: Option<OpenedFragmentProjection>,
+}
+
 pub(crate) struct PartitionReader<'a> {
     session: &'a SnapshotReadSession,
-    partition: u32,
+    fragment: &'a Fragment,
     next_offset: u64,
     columns: Option<Vec<String>>,
+    visibility: Option<PartitionVisibility>,
+    projection: Option<PartitionProjection>,
+    metadata: MetadataReadBudget,
     progress: ReadProgress,
 }
 
@@ -443,45 +482,94 @@ impl PartitionReader<'_> {
         )))
     }
 
+    async fn open_projection(&self) -> Result<PartitionProjection> {
+        let columns = self.columns.clone().unwrap_or_else(|| {
+            self.session
+                .manifest
+                .schema
+                .fields
+                .iter()
+                .map(|field| field.name.clone())
+                .collect()
+        });
+        let names = columns.iter().map(String::as_str).collect::<Vec<_>>();
+        let schema = self.projected_schema(&names)?;
+        let ordinary = names
+            .iter()
+            .copied()
+            .filter(|name| *name != ROW_POSITION)
+            .collect::<Vec<_>>();
+        let ordinary = if ordinary.is_empty() {
+            None
+        } else {
+            let selected = select_schema(&self.session.manifest, &ordinary)?;
+            Some(
+                OpenedFragmentProjection::open(
+                    &self.session.manifest,
+                    &self.session.objects,
+                    self.fragment,
+                    &selected,
+                    &self.metadata,
+                )
+                .await?,
+            )
+        };
+        Ok(PartitionProjection {
+            columns,
+            schema,
+            ordinary,
+        })
+    }
+
     pub(crate) async fn next(&mut self, max_rows: u64) -> Result<Option<ExportedBatch>> {
         let Some(limit) = self.progress.begin(max_rows, PAGE_ROWS).map_err(invalid)? else {
             return Ok(None);
         };
-        let (rows, next) =
-            self.session
-                .rows
-                .partition_page(self.partition, self.next_offset, limit)?;
-        if rows.is_empty() {
+        self.session.manifest_object.verify().await?;
+        if self.visibility.is_none() {
+            self.visibility = Some(
+                PartitionVisibility::open(
+                    &self.session.manifest,
+                    &self.session.objects,
+                    self.fragment,
+                    self.session.row_budget,
+                    &self.metadata,
+                )
+                .await?,
+            );
+        }
+        let page = self
+            .visibility
+            .as_ref()
+            .unwrap()
+            .page(self.next_offset, limit)
+            .await?;
+        if page.offsets().is_empty() {
             self.progress.exhausted();
             return Ok(None);
         }
-        let default_names: Vec<&str> = self
-            .session
-            .manifest
-            .schema
-            .fields
-            .iter()
-            .map(|field| field.name.as_str())
-            .collect();
-        let explicit = self
+        if self.projection.is_none() {
+            self.projection = Some(self.open_projection().await?);
+        }
+        let projection = self.projection.as_ref().unwrap();
+        let columns = projection
             .columns
-            .as_ref()
-            .map(|columns| columns.iter().map(String::as_str).collect::<Vec<_>>());
-        let columns = explicit.as_deref().unwrap_or(&default_names);
-        let schema = self.projected_schema(columns)?;
-        let ordinary: Vec<_> = columns
             .iter()
-            .copied()
-            .filter(|column| *column != ROW_POSITION)
-            .collect();
+            .map(String::as_str)
+            .collect::<Vec<_>>();
         let position = if columns.contains(&ROW_POSITION) {
-            if rows.len().saturating_mul(std::mem::size_of::<i64>()) > self.session.decoded_budget {
+            if page
+                .offsets()
+                .len()
+                .saturating_mul(std::mem::size_of::<i64>())
+                > self.session.decoded_budget
+            {
                 return Err(invalid(
                     "Physical position output exceeds decoded byte budget",
                 ));
             }
             Some(Arc::new(Int64Array::from_iter_values(
-                rows.iter().map(|row| i64::from(row.address().row_offset())),
+                page.offsets().iter().copied().map(i64::from),
             )) as ArrayRef)
         } else {
             None
@@ -495,24 +583,13 @@ impl PartitionReader<'_> {
                     .map_or(0, |array| array.get_array_memory_size()),
             )
             .ok_or_else(|| invalid("Physical position allocation exceeds decoded byte budget"))?;
-        let batch = if ordinary.is_empty() {
-            None
-        } else {
-            Some(
-                read_visible_projection(
-                    &self.session.manifest,
-                    &self.session.objects,
-                    &rows,
-                    &ordinary,
-                    self.session.metadata_budget,
-                    remaining,
-                )
-                .await?,
-            )
+        let batch = match &projection.ordinary {
+            None => None,
+            Some(plan) => Some(plan.read_ordered(&page, remaining).await?),
         };
         let mut arrays: Vec<ArrayRef> = Vec::with_capacity(columns.len());
         for column in columns {
-            if *column == ROW_POSITION {
+            if column == ROW_POSITION {
                 arrays.push(
                     position
                         .as_ref()
@@ -529,8 +606,8 @@ impl PartitionReader<'_> {
                 );
             }
         }
-        let output = RecordBatch::try_new(schema, arrays)?;
-        if output.num_rows() != rows.len()
+        let output = RecordBatch::try_new(projection.schema.clone(), arrays)?;
+        if output.num_rows() != page.offsets().len()
             || output.get_array_memory_size() > self.session.decoded_budget
         {
             return Err(invalid(
@@ -538,7 +615,7 @@ impl PartitionReader<'_> {
             ));
         }
         let exported = self.progress.emit(output).map_err(invalid)?;
-        self.next_offset = next;
+        self.next_offset = page.next_offset();
         Ok(Some(exported))
     }
 }

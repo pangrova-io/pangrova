@@ -145,3 +145,20 @@ A pinned incremental strategy must be installed and supported by the planned def
 incremental refresh the kernel tries partition replacement before append-only, independently of provider
 discovery order. Proof validation still runs against the selected generation and actual source interval.
 Only the kernel owns pins, attempt state and publication.
+
+Both Iceberg and Paimon require the live independent physical hold for each
+endpoint of an incremental plan. Paimon append verification also requires a
+forward interval with every snapshot available under the same schema id. Its
+v2 plan digest binds the physical table UUID and location, the exact source and
+shape, and the interval. Existing completed v1 receipts remain as recorded,
+but an unfinished v1 interval must be replanned rather than re-verified
+without the physical identity evidence.
+
+Iceberg change-set plans bind the source identity, exact snapshot interval,
+observed schema and policy shape, strategy mode, and typed partition membership
+in a length-framed digest. Verification re-derives the complete membership from
+the source SDK and rejects an unsupported mode or a changed schema. Historical
+v2 fingerprints can be reconciled only when the original exact typed membership
+still agrees; no missing partition is inferred from a legacy digest. Identity
+DECIMAL partitions retain exact SQL precision, including values wider than BIGINT.
+This does not admit affected-key or CDC refresh strategies.

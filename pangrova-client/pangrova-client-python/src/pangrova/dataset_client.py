@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from re import fullmatch
 from datetime import datetime, timezone
+from time import monotonic
 from urllib.parse import quote
 
 from .client import Client, QueryBatchStream
@@ -116,6 +117,27 @@ def get_materialized_dataset_manifest(client: Client, catalog: str, schema: str,
 
 
 @contextmanager
+def _open_dataset_query_stream(client: Client, read_id: str, endpoint_wire: dict,
+                               expires: datetime) -> Iterator[QueryBatchStream]:
+    """Use the existing admitted query authority for either Dataset read strategy."""
+    _check_expiry(expires)
+    endpoint = ResultEndpoint.from_wire(endpoint_wire)
+    remaining = min(client.query_timeout, (expires - datetime.now(timezone.utc)).total_seconds())
+    if remaining <= 0:
+        raise DatasetRangeExpired("Dataset read expired before Flight open")
+    # readId is the server's exact ordinary query execution. These receipts do
+    # not carry a signed HA owner route: never invent one, follow a replacement
+    # ingress, or replay a consumed Flight result after owner unavailability.
+    query = client.resume_query({"query_id": read_id, "state": "RUNNING",
+                                 "result_disposition": "STREAM", "result_endpoint": endpoint_wire})
+    deadline = monotonic() + remaining
+    with client.open_result(endpoint, timeout=remaining) as flight:
+        _check_expiry(expires)
+        with QueryBatchStream(query, flight, deadline, None) as stream:
+            yield stream
+
+
+@contextmanager
 def open_snapshot_dataset(client: Client, manifest: SnapshotDatasetManifest) -> Iterator[QueryBatchStream]:
     """Stream the full defined snapshot projection through an ordinary SQL query.
 
@@ -123,8 +145,6 @@ def open_snapshot_dataset(client: Client, manifest: SnapshotDatasetManifest) -> 
     must confirm terminal query success after Flight EOF. No fabricated HA route
     ticket, automatic retry or fallback to a new snapshot is used.
     """
-    from time import monotonic
-
     _check_expiry(manifest.retention_until)
     path = _version_path(manifest.catalog, manifest.schema, manifest.name, manifest.version)
     _, response = client._request_json("POST", path + "/open-snapshot",
@@ -142,23 +162,10 @@ def open_snapshot_dataset(client: Client, manifest: SnapshotDatasetManifest) -> 
             raise ProtocolError("Invalid snapshot read deadline") from exc
         if expires > manifest.retention_until:
             raise ProtocolError("Snapshot read deadline exceeds immutable retention")
-        _check_expiry(expires)
-        endpoint = ResultEndpoint.from_wire(response.get("resultEndpoint"))
-        remaining = min(client.query_timeout, (expires - datetime.now(timezone.utc)).total_seconds())
-        if remaining <= 0:
-            raise DatasetRangeExpired("snapshot read expired before Flight open")
-        # The server's readId is the ordinary query ID. It deliberately does
-        # not include a signed owner-routing receipt, so only the configured
-        # ingress's authenticated live status can confirm completion.
-        query = client.resume_query({"query_id": read_id, "state": "RUNNING",
-                                     "result_disposition": "STREAM",
-                                     "result_endpoint": response["resultEndpoint"]})
-        deadline = monotonic() + remaining
-        with client.open_result(endpoint, timeout=remaining) as flight:
-            if tuple(flight.schema.names) != manifest.columns:
+        with _open_dataset_query_stream(client, read_id, response.get("resultEndpoint"), expires) as stream:
+            if tuple(stream.schema.names) != manifest.columns:
                 raise ProtocolError("Snapshot result schema differs from the defined projection")
-            with QueryBatchStream(query, flight, deadline, None) as stream:
-                yield stream
+            yield stream
     except BaseException as exc:
         primary = exc
         raise
@@ -218,12 +225,13 @@ def next_dataset_page(client: Client, request: DatasetRangeRequest) -> DatasetPa
     return DatasetPage(replace(request, stop=page_stop), full_bytes, object_count)
 
 
-def _verified_page_batches(stream, request: DatasetRangeRequest, expires: datetime):
+def _verified_page_batches(stream: QueryBatchStream, request: DatasetRangeRequest, expires: datetime):
     """Verify the transport page itself, including direct SDK callers.
 
     Earlier delivered batches cannot be recalled after a later failure. The
-    final batch is withheld until clean EOF proves the exact page cardinality.
-    This iterator retains only the current Arrow batch and the final EOF probe.
+    final batch is withheld until clean EOF proves the exact page cardinality
+    and the authoritative live query confirms FINISHED. This iterator retains
+    only the current Arrow batch and the final EOF/status probe.
     """
     position = request.start
     while position < request.stop:
@@ -248,8 +256,9 @@ def _verified_page_batches(stream, request: DatasetRangeRequest, expires: dateti
             try:
                 next(stream)
             except StopIteration:
-                if not stream.eof:
-                    raise DatasetReadError("dataset stream lacks clean Flight EOF")
+                terminal = stream.terminal_status
+                if terminal is None or terminal.state != "FINISHED":
+                    raise DatasetReadError("dataset stream lacks confirmed successful terminal EOF")
             else:
                 raise DatasetReadError("dataset stream contains extra rows after the requested range")
             _check_expiry(expires)
@@ -262,8 +271,9 @@ def open_dataset_range(client: Client, request: DatasetRangeRequest) -> Iterator
     """Open exactly one admitted page; own its receipt until idempotent close.
 
     Direct callers receive streaming bounded batches; the last one is not
-    exposed until exact cardinality and clean Flight EOF are verified. A
-    successful DELETE acknowledges close/cancel intent; physical Worker drain
+    exposed until exact cardinality, clean Flight EOF and the exact query's
+    terminal FINISHED status are verified. A successful DELETE acknowledges
+    close/cancel intent; physical Worker drain
     remains the server's responsibility. No request or expired ticket is retried.
     """
     body = _wire_range(request)
@@ -284,13 +294,7 @@ def open_dataset_range(client: Client, request: DatasetRangeRequest) -> Iterator
             raise ProtocolError("Invalid dataset read expiry") from exc
         if expires > request.manifest.retention_until:
             raise ProtocolError("Dataset read expiry exceeds immutable manifest retention")
-        _check_expiry(expires)
-        endpoint = ResultEndpoint.from_wire(response.get("resultEndpoint"))
-        remaining = (expires - datetime.now(timezone.utc)).total_seconds()
-        if remaining <= 0:
-            raise DatasetRangeExpired("dataset read expired before Flight open")
-        with client.open_result(endpoint, timeout=min(client.query_timeout, remaining)) as stream:
-            _check_expiry(expires)
+        with _open_dataset_query_stream(client, read_id, response.get("resultEndpoint"), expires) as stream:
             if tuple(stream.schema.names) != request.columns:
                 raise ProtocolError("Dataset result schema differs from the exact projection")
             yield DatasetRangeSession(request, expires, _verified_page_batches(stream, request, expires))

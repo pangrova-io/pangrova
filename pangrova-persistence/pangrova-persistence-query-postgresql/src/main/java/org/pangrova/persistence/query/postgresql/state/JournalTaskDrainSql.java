@@ -26,11 +26,17 @@ final class JournalTaskDrainSql {
                 WHERE query_fact.hit IS NULL AND t.query_id = claims.id LIMIT 1
             ) task_fact ON true
             LEFT JOIN LATERAL (
-                SELECT 1 AS hit FROM execution_anchor a
+                SELECT 1 AS hit FROM managed_source_task_read_roots r
                 WHERE query_fact.hit IS NULL AND task_fact.hit IS NULL
+                  AND r.execution_id=claims.id AND r.execution_drained_at IS NULL LIMIT 1
+            ) source_read ON true
+            LEFT JOIN LATERAL (
+                SELECT 1 AS hit FROM execution_anchor a
+                WHERE query_fact.hit IS NULL AND task_fact.hit IS NULL AND source_read.hit IS NULL
                   AND a.execution_id = claims.id AND a.coordinator_work_exited LIMIT 1
             ) work_exit ON true
-            WHERE query_fact.hit IS NOT NULL OR task_fact.hit IS NOT NULL OR work_exit.hit IS NOT NULL
+            WHERE query_fact.hit IS NOT NULL OR task_fact.hit IS NOT NULL
+                OR source_read.hit IS NOT NULL OR work_exit.hit IS NOT NULL
             """;
     private static final String CLAIM = """
             SELECT execution_id, owner_id, owner_incarnation, fencing_token, expires_at,
@@ -57,6 +63,8 @@ final class JournalTaskDrainSql {
             SELECT t.* FROM claim JOIN task_state_journal t ON t.query_id = claim.execution_id
             WHERE t.owner_fencing_token < claim.fencing_token AND t.id > ?
                 AND t.admission_seal IS NOT NULL AND t.recovery_drain_receipt IS NULL
+                AND NOT EXISTS (SELECT 1 FROM managed_source_task_drain_evidence r
+                    WHERE r.issuance_event_id=t.event_id AND r.issuance_state<>'PENDING_RECEIPT')
             ORDER BY t.id LIMIT ?
             """;
 
@@ -72,12 +80,23 @@ final class JournalTaskDrainSql {
                 SELECT EXISTS (SELECT 1 FROM claim WHERE coordinator_work_exited) AS local_work_exited,
                        EXISTS (SELECT 1 FROM query_state_journal q JOIN claim c ON q.query_id = c.execution_id)
                            AS query_observed
+            ), source_read_evidence AS MATERIALIZED (
+                SELECT r.* FROM managed_source_task_drain_evidence r JOIN claim c ON r.execution_id=c.execution_id
             ), write_state AS MATERIALIZED (
                 SELECT w.query_id, w.commit_fingerprint, w.state, w.staging_drain_token, w.execution_fencing_token
                 FROM write_commit_journal w JOIN claim c ON w.query_id = c.execution_id
             ), outcome AS MATERIALIZED (
                 SELECT CASE
                     WHEN NOT EXISTS (SELECT 1 FROM claim) THEN 'LOST_CLAIM'
+                    -- V170 roots survive journal retention. An absent or changed predecessor
+                    -- cannot be treated as a receipt, including an older cached seal.
+                    WHEN EXISTS (SELECT 1 FROM source_read_evidence r CROSS JOIN claim c
+                        WHERE r.owner_fencing_token>=c.fencing_token OR
+                              r.issuance_state='MISMATCHED_ISSUANCE' OR
+                              (r.drained_at IS NULL AND r.issuance_state<>'PENDING_RECEIPT'))
+                        THEN 'MISSING_ISSUANCE'
+                    WHEN EXISTS (SELECT 1 FROM source_read_evidence WHERE drained_at IS NULL)
+                        THEN 'PENDING_RECEIPTS'
                     WHEN EXISTS (SELECT 1 FROM execution_anchor a JOIN claim c USING (execution_id)
                                  WHERE a.recovery_drain_state = 2) THEN 'CONFIRMED'
                     WHEN NOT query_observed AND NOT local_work_exited THEN 'NO_SQL_EVIDENCE'

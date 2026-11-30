@@ -13,7 +13,7 @@ import pyarrow.flight as flight
 
 from pangrova.client import Client
 from pangrova.errors import ProtocolError, RequestError, QueryError
-from pangrova.dataset import DatasetRangeExpired, DatasetReadError, DatasetRangeRequest
+from pangrova.dataset import DatasetRangeCheckpoint, DatasetRangeExpired, DatasetReadError, DatasetRangeRequest
 from pangrova.dataset_client import get_materialized_dataset_manifest, open_dataset_range, iter_dataset_range, get_snapshot_dataset_manifest, open_snapshot_dataset, get_dataset_version_status
 
 
@@ -58,6 +58,10 @@ class FixtureRest:
         self.echo_changes = {}
         self.close_status = 204
         self.snapshot_state = "FINISHED"
+        self.range_state = "FINISHED"
+        self.range_states = []
+        self.range_observations = []
+        self.range_endpoints = {}
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -79,6 +83,25 @@ class FixtureRest:
                     self._send(200, {"query_id": "fixture-snapshot", "state": owner.snapshot_state,
                                      "result_disposition": "NONE", "version": 2, "drained": True,
                                      **({"error": {"code": "FIXTURE_FAILURE"}} if owner.snapshot_state == "FAILED" else {})})
+                    return
+                if self.path.startswith("/v1/query/fixture-read-"):
+                    read_id = self.path.split("/", 4)[3]
+                    if read_id not in owner.range_endpoints:
+                        self._send(404, {"error_code": "NOT_FOUND"})
+                        return
+                    state = owner.range_states.pop(0) if owner.range_states else owner.range_state
+                    owner.range_observations.append((read_id, state))
+                    owner.authorizations.append((self.path, self.headers.get("Authorization")))
+                    if state == "OWNER_UNAVAILABLE":
+                        self._send(404, {"error_code": "QUERY_OWNER_UNAVAILABLE",
+                                         "message": "Exact read owner unavailable"})
+                        return
+                    terminal = state in ("FINISHED", "FAILED", "CANCELLED")
+                    self._send(200, {"query_id": read_id, "state": state,
+                                     "result_disposition": "NONE" if terminal else "STREAM",
+                                     "version": len(owner.range_observations), "drained": terminal,
+                                     **({} if terminal else {"result_endpoint": owner.range_endpoints[read_id]}),
+                                     **({"error": {"code": "FIXTURE_FAILURE"}} if state == "FAILED" else {})})
                     return
                 if self.path != "/v1/training-datasets/lake/training/samples/versions/7":
                     self._send(404, {"code": "NOT_FOUND"})
@@ -116,10 +139,13 @@ class FixtureRest:
                     return
                 owner.opened += 1
                 ticket = f'fixture-range-ticket:{body["start"]}:{body["stop"]}'
-                self._send(200, {"range": dict(body) | owner.echo_changes, "readId": f"fixture-read-{owner.opened}",
+                read_id = f"fixture-read-{owner.opened}"
+                endpoint = {"host": "127.0.0.1", "port": owner.flight_server.port,
+                            "ticket": ticket, "protocol": "grpc"}
+                owner.range_endpoints[read_id] = endpoint
+                self._send(200, {"range": dict(body) | owner.echo_changes, "readId": read_id,
                                  "expiresAtEpochMs": owner.read_expiry_overrides.get(owner.opened, owner.read_expiry),
-                                 "resultEndpoint": {"host": "127.0.0.1", "port": owner.flight_server.port,
-                                                    "ticket": ticket, "protocol": "grpc"}})
+                                 "resultEndpoint": endpoint})
 
             def do_DELETE(self):
                 owner.events.append(("DELETE", self.path))
@@ -167,12 +193,73 @@ class DatasetClientTest(unittest.TestCase):
         self.assertEqual([x for b in batches for x in b[2].column("id").to_pylist()], [0, 1, 2])
         self.assertEqual(batches[-1][1], 3)
         self.assertEqual(self.flight_server.calls, 1)
-        self.assertEqual([x[0] for x in self.rest.events], ["GET", "POST", "POST", "DELETE"])
+        self.assertEqual([x[0] for x in self.rest.events], ["GET", "POST", "POST", "GET", "DELETE"])
+        self.assertEqual(self.rest.range_observations, [("fixture-read-1", "FINISHED")])
         body = self.rest.events[1][2]
         self.assertEqual(body, {"catalog": "lake", "schema": "training", "name": "samples", "version": 7,
                                "manifestSha256": "a" * 64, "split": "all", "epoch": 0,
                                "orderVersion": "artifact-manifest-order-v1", "start": 0, "stop": 3,
                                "columns": ["id"]})
+
+    def test_materialized_late_failed_or_cancelled_never_exposes_final_checkpoint(self):
+        request = self._request()
+        for failure_state in ("FAILED", "CANCELLED"):
+            with self.subTest(state=failure_state):
+                checkpoint = DatasetRangeCheckpoint.begin(request)
+                self.rest.range_state = failure_state
+                read_number = self.rest.opened + 1
+                with self.assertRaises(QueryError) as failure:
+                    with iter_dataset_range(self.rest.client, request) as stream:
+                        start, stop, batch = next(stream)
+                        checkpoint = checkpoint.advance(start, stop)
+                        self.assertEqual(batch.column("id").to_pylist(), [0, 1])
+                        self.assertEqual(checkpoint.next_position, 2)
+                        # A successful Flight EOF alone is insufficient: the
+                        # exact final batch must wait for live owner terminal.
+                        next(stream)
+                self.assertEqual(failure.exception.state, failure_state)
+                self.assertFalse(checkpoint.complete)
+                self.assertEqual(self.rest.events[-1], ("DELETE", f"/v1/training-datasets/reads/fixture-read-{read_number}"))
+                self.assertEqual(self.rest.range_observations[-1], (f"fixture-read-{read_number}", failure_state))
+                self.rest.range_state = "FINISHED"
+                with iter_dataset_range(self.rest.client, checkpoint.remaining_request(request)) as resumed:
+                    start, stop, batch = next(resumed)
+                    self.assertEqual(batch.column("id").to_pylist(), [2])
+                    checkpoint = checkpoint.advance(start, stop)
+                    self.assertEqual(list(resumed), [])
+                self.assertTrue(checkpoint.complete)
+
+    def test_materialized_final_batch_waits_for_authoritative_terminal_after_eof(self):
+        request = self._request()
+        self.rest.range_states = ["RUNNING", "FINISHING", "FINISHED"]
+        with self.rest.client() as client:
+            with open_dataset_range(client, request) as session:
+                stream = iter(session.batches)
+                self.assertEqual(next(stream).column("id").to_pylist(), [0, 1])
+                self.assertEqual(self.rest.range_observations, [])
+                self.assertEqual(next(stream).column("id").to_pylist(), [2])
+                self.assertEqual(self.rest.range_observations, [
+                    ("fixture-read-1", "RUNNING"), ("fixture-read-1", "FINISHING"), ("fixture-read-1", "FINISHED")])
+                self.assertEqual(list(stream), [])
+        self.assertEqual(self.rest.events[-1], ("DELETE", "/v1/training-datasets/reads/fixture-read-1"))
+
+    def test_materialized_unsigned_owner_loss_never_replays_or_completes(self):
+        request = self._request()
+        self.rest.range_state = "OWNER_UNAVAILABLE"
+        with self.assertRaises(RequestError) as failure:
+            with iter_dataset_range(self.rest.client, request) as stream:
+                checkpoint = DatasetRangeCheckpoint.begin(request)
+                start, stop, batch = next(stream)
+                checkpoint = checkpoint.advance(start, stop)
+                self.assertEqual(batch.column("id").to_pylist(), [0, 1])
+                next(stream)
+        self.assertEqual(failure.exception.code, "QUERY_OWNER_UNAVAILABLE")
+        self.assertFalse(checkpoint.complete)
+        self.assertEqual(self.rest.opened, 1)
+        self.assertEqual(self.flight_server.calls, 1)
+        self.assertEqual(self.rest.range_observations, [("fixture-read-1", "OWNER_UNAVAILABLE")])
+        self.assertFalse(any("receipt-recovery" in event[1] for event in self.rest.events))
+        self.assertEqual(self.rest.events[-1], ("DELETE", "/v1/training-datasets/reads/fixture-read-1"))
 
     def test_direct_range_rejects_short_stream_and_closes_exact_read(self):
         request = self._request()
@@ -293,10 +380,10 @@ class DatasetClientTest(unittest.TestCase):
         opens = [event[2] for event in self.rest.events if event[1] == "/v1/training-datasets/open-range"]
         self.assertEqual([(p["start"], p["stop"]) for p in plans], [(0, 11), (2, 11), (6, 11)])
         self.assertEqual([(p["start"], p["stop"]) for p in opens], [(0, 2), (2, 6), (6, 11)])
-        self.assertEqual([e[0] for e in self.rest.events], ["GET"] + ["POST", "POST", "DELETE"] * 3)
+        self.assertEqual([e[0] for e in self.rest.events], ["GET"] + ["POST", "POST", "GET", "DELETE"] * 3)
         self.assertEqual(factories, ["page-token-1", "page-token-2", "page-token-3"])
         self.assertEqual([token for _, token in self.rest.authorizations],
-                         [f"Bearer page-token-{i}" for i in range(1, 4) for _ in range(3)])
+                         [f"Bearer page-token-{i}" for i in range(1, 4) for _ in range(4)])
 
     def test_interruption_inside_page_replans_from_durable_global_cursor(self):
         mib = 1024 * 1024
@@ -315,6 +402,110 @@ class DatasetClientTest(unittest.TestCase):
         self.assertEqual([(p["start"], p["stop"]) for p in plans], [(0, 9), (2, 9), (5, 9)])
         self.assertEqual([(p["start"], p["stop"]) for p in opens], [(0, 5), (2, 5), (5, 9)])
         self.assertEqual(next_position, 2)  # caller-persisted position
+
+    def test_persisted_checkpoint_resumes_exact_original_range_and_completed_value_has_no_io(self):
+        mib = 1024 * 1024
+        self._configure_segments(9, [(0, 5, 50 * mib), (5, 9, 30 * mib)])
+        # A logical shard is independent of the transport page or Arrow batch.
+        request = replace(self._request(), start=1, stop=8)
+        checkpoint = DatasetRangeCheckpoint.begin(request)
+        consumed = []
+        with iter_dataset_range(self.rest.client, request) as stream:
+            start, stop, batch = next(stream)
+            self.assertEqual((start, stop), (1, 3))
+            consumed.extend(batch.column("id").to_pylist())
+            advanced = checkpoint.advance(start, stop)
+        self.assertEqual(checkpoint.next_position, 1)
+        self.assertEqual(advanced.next_position, 3)
+        self.assertEqual(self.rest.events[-1][0], "DELETE")
+
+        restored = DatasetRangeCheckpoint.from_dict(json.loads(json.dumps(advanced.to_dict())))
+        self.assertEqual(restored, advanced)
+        observed = len(self.rest.events)
+        calls = self.flight_server.calls
+        # Neither the latest alias nor the same number of rows with different
+        # manifest/schema/projection/order/range can reuse a consumed position.
+        mismatches = [
+            replace(request, manifest=replace(request.manifest, version=8)),
+            replace(request, manifest=replace(request.manifest, manifest_sha256="f" * 64)),
+            replace(request, manifest=replace(request.manifest, schema_sha256="c" * 64)),
+            replace(request, manifest=replace(request.manifest, order_version="another-order")),
+            replace(request, columns=("label",)),
+            replace(request, start=0),
+            replace(request, stop=9),
+        ]
+        for changed in mismatches:
+            with self.subTest(changed=changed):
+                with self.assertRaisesRegex(DatasetReadError, "exact manifest, projection or logical range"):
+                    restored.remaining_request(changed)
+        self.assertEqual(len(self.rest.events), observed)
+        self.assertEqual(self.flight_server.calls, calls)
+
+        pending = restored.remaining_request(request)
+        self.assertEqual((pending.start, pending.stop, pending.columns), (3, 8, ("id",)))
+        with iter_dataset_range(self.rest.client, pending) as stream:
+            for start, stop, batch in stream:
+                consumed.extend(batch.column("id").to_pylist())
+                restored = restored.advance(start, stop)
+        self.assertEqual(consumed, list(range(1, 8)))
+        self.assertTrue(restored.complete)
+        self.assertEqual(restored.next_position, request.stop)
+        completed = DatasetRangeCheckpoint.from_dict(json.loads(json.dumps(restored.to_dict())))
+        observed = len(self.rest.events)
+        calls = self.flight_server.calls
+        self.assertIsNone(completed.remaining_request(request))
+        self.assertIsNone(completed.remaining_request())
+        self.assertEqual(len(self.rest.events), observed)
+        self.assertEqual(self.flight_server.calls, calls)
+        with self.assertRaises(DatasetReadError):
+            completed.advance(8, 9)
+        opens = [event[2] for event in self.rest.events if event[1] == "/v1/training-datasets/open-range"]
+        self.assertEqual([(p["start"], p["stop"]) for p in opens], [(1, 5), (3, 5), (5, 8)])
+
+    def test_checkpoint_rejects_noncontiguous_or_malformed_saved_state(self):
+        request = replace(self._request(), start=1)
+        checkpoint = DatasetRangeCheckpoint.begin(request)
+        calls = len(self.rest.events)
+        for interval in ((0, 2), (2, 3), (1, 1), (1, 4)):
+            with self.subTest(interval=interval), self.assertRaises(DatasetReadError):
+                checkpoint.advance(*interval)
+        with self.assertRaises(ValueError):
+            checkpoint.advance(True, 2)
+        advanced = checkpoint.advance(1, 2)
+        for changed in (
+                {"checkpoint_version": True}, {"checkpoint_version": 2}, {"next_position": True},
+                {"next_position": 0}, {"next_position": 4}, {"extra": "unexpected"},
+                {"range": {"start": 1, "stop": 3, "columns": {"id": True}}},
+                {"manifest": dict(advanced.to_dict()["manifest"], manifest_sha256="wrong")},
+        ):
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                DatasetRangeCheckpoint.from_dict(advanced.to_dict() | changed)
+        # Serialized metadata is a detached copy, not shared mutable state.
+        saved = advanced.to_dict()
+        saved["manifest"]["columns"].clear()
+        saved["range"]["columns"].clear()
+        self.assertEqual(advanced.request.columns, ("id",))
+        self.assertEqual(advanced.request.manifest.columns, ("id", "label"))
+        self.assertEqual(len(self.rest.events), calls)
+
+    def test_completed_checkpoint_is_local_after_retention_but_remaining_read_still_expires(self):
+        request = self._request()
+        expired = replace(request, manifest=replace(request.manifest, retention_until_epoch_ms=1))
+        unconsumed = DatasetRangeCheckpoint.begin(expired)
+        completed = unconsumed.advance(expired.start, expired.stop)
+        restored = DatasetRangeCheckpoint.from_dict(json.loads(json.dumps(completed.to_dict())))
+        observed = len(self.rest.events)
+        self.assertTrue(restored.complete)
+        self.assertIsNone(restored.remaining_request(expired))
+        self.assertEqual(len(self.rest.events), observed)
+        self.assertEqual(self.flight_server.calls, 0)
+        with self.assertRaises(DatasetRangeExpired):
+            with iter_dataset_range(self.rest.client, unconsumed.remaining_request(expired)) as stream:
+                next(stream)
+        self.assertEqual(len(self.rest.events), observed)
+        self.assertEqual(self.flight_server.calls, 0)
+        with self.assertRaises(ValueError):
+            DatasetRangeCheckpoint.begin(None)
 
     def test_expired_later_page_is_closed_without_retry_then_resumes_acknowledged_cursor(self):
         mib = 1024 * 1024

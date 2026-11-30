@@ -28,7 +28,6 @@ import org.pangrova.protocol.v2.ScoreDirection;
 
 /** Binds planner retrieval intents to canonical protocol operator bindings. */
 public final class RetrievalPlanBinder {
-    private static final int MAX_CANDIDATES = 100_000;
     private static final double GRAPH_RECALL = 0.95;
     private static final double QUANTIZED_RECALL = 0.90;
 
@@ -243,6 +242,9 @@ public final class RetrievalPlanBinder {
             ScoreDirection direction,
             Optional<ResolvedRetrievalGeneration> retrievalArtifact,
             int candidateLimit, int outputLimit) {
+        if (outputLimit > RetrievalTopKSpec.MAX_CANDIDATE_ROWS) {
+            throw validationFailure("Retrieval output exceeds the bounded Native Top-K contract");
+        }
         if (candidateLimit < outputLimit) {
             throw validationFailure(
                     "Retrieval source candidate limit cannot be below output Top-K");
@@ -257,14 +259,12 @@ public final class RetrievalPlanBinder {
                 BuiltInCapabilityIdentifiers.FILTERED_DISKANN_RETRIEVAL_ID);
         if (filtered) {
             // One task-wide expansion/rescore ceiling, not K multiplied once per file.
-            long perSource = artifact.intent().invocationOptions().stream()
-                    .filter(option -> option.getName().equals("search_list_size"))
-                    .findFirst().orElseThrow().getValue().getInt64Value();
-            long sourceObjects = artifact.sourceObjectCount();
-            candidateLimit = Math.toIntExact(Math.multiplyExact(perSource, sourceObjects));
-            if (candidateLimit < outputLimit || candidateLimit > MAX_CANDIDATES) {
-                throw validationFailure("Filtered retrieval work exceeds the bounded task contract");
-            }
+            candidateLimit = RetrievalWorkBudget.filteredCandidates(
+                    artifact.intent(), artifact.sourceObjectCount(), Math.max(outputLimit, candidateLimit))
+                    .orElseThrow(() -> validationFailure("Filtered retrieval work exceeds the bounded task contract"));
+        } else if (candidateLimit > RetrievalTopKSpec.MAX_CANDIDATE_ROWS
+                || !RetrievalWorkBudget.eligible(artifact.intent(), artifact.sourceObjectCount())) {
+            throw validationFailure("Retrieval artifact work exceeds the bounded Native Top-K contract");
         }
         RetrievalProfile profile = retrievalProfile(
                 artifact.intent().capability().getCapabilityId(), candidateLimit);

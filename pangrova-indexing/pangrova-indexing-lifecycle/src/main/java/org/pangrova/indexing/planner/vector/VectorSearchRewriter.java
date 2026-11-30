@@ -11,6 +11,7 @@ import org.pangrova.indexing.api.enums.DistanceMetric;
 import org.pangrova.indexing.api.vector.RecallEstimationHint;
 import org.pangrova.indexing.api.vector.VectorHybridSearchStrategy;
 import org.pangrova.protocol.capability.BuiltInCapabilityCatalog;
+import org.pangrova.protocol.retrieval.RetrievalTopKSpec;
 import org.pangrova.protocol.v2.CapabilityRef;
 import org.apache.calcite.plan.RelOptUtil;
 import org.apache.calcite.rel.RelNode;
@@ -25,6 +26,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.function.BiFunction;
 
 /**
@@ -111,55 +113,74 @@ public final class VectorSearchRewriter {
         }
 
         List<String> preFilters = extractPreFilters(sortNode.getInput());
-        VectorHybridSearchStrategy strategy;
-        String algorithm = matchingIndex.properties().getOrDefault("algorithm", "HNSW");
-        CapabilityRef retrievalCapability =
-                BuiltInCapabilityCatalog.vectorRetrievalPlanRef(algorithm);
-        if (!org.pangrova.planner.retrieval.PhysicalRetrievalIdentityRewriter
-                .supportedInput(sortNode.getInput())) {
+        if (!PhysicalRetrievalIdentityRewriter.supportedInput(sortNode.getInput())) {
             return Optional.empty();
         }
-        if (!preFilters.isEmpty()) {
-            if (!BuiltInCapabilityIdentifiers.DISKANN_RETRIEVAL_ID.equals(
-                    retrievalCapability.getCapabilityId())
-                    || !org.pangrova.planner.retrieval.FilteredRetrievalEligibility
-                            .supported(sortNode.getInput())) {
-                return Optional.empty();
-            }
-            retrievalCapability = BuiltInCapabilityCatalog.filteredDiskAnnRetrievalPlanRef();
-        }
-        int dimension = Integer.parseInt(matchingIndex.properties().getOrDefault("dimension", "128"));
-        double estimatedRecall = RECALL_ESTIMATOR.estimateRecall(
-                candidate.topK, dimension, algorithm, 0);
-
-        if (preFilters.isEmpty()) {
-            int effectiveK = candidate.topK;
-            if (estimatedRecall < MIN_ACCEPTABLE_RECALL) {
-                effectiveK = (int) Math.ceil(candidate.topK * (1.0 / estimatedRecall));
-            }
-            strategy = new VectorHybridSearchStrategy(
-                    HybridSearchMode.ANN_THEN_FILTER, effectiveK);
-        } else {
-            int effectiveK = candidate.topK;
-            strategy = new VectorHybridSearchStrategy(
-                    HybridSearchMode.ANN_THEN_FILTER, effectiveK);
-        }
-
-        return Optional.of(new VectorSearchNode(
+        var eligible = eligibleRetrieval(matchingIndex, candidate, sortNode.getInput(), preFilters);
+        return eligible.map(retrieval -> new VectorSearchNode(
                 tableName, candidate.call.column, candidate.call.queryVector,
                 candidate.topK, candidate.call.metric,
                 matchingIndex.indexId(),
-                retrievalCapability,
-                searchBudget(matchingIndex, retrievalCapability, strategy.effectiveK()),
+                retrieval.capability(),
+                retrieval.searchBudget(),
                 preFilters,
-                strategy,
+                new VectorHybridSearchStrategy(HybridSearchMode.ANN_THEN_FILTER, retrieval.candidateLimit()),
                 matchingIndex.generation(),
                 "",
                 "",
                 0));
     }
 
-    private static int searchBudget(
+    private static Optional<EligibleRetrieval> eligibleRetrieval(
+            IndexDescriptor descriptor, VectorCandidate candidate, RelNode input, List<String> preFilters) {
+        var properties = descriptor.properties();
+        String algorithm = properties.getOrDefault("algorithm", "HNSW");
+        CapabilityRef capability;
+        try {
+            capability = BuiltInCapabilityCatalog.vectorRetrievalPlanRef(algorithm);
+        } catch (IllegalArgumentException unsupported) {
+            return Optional.empty(); // A legacy/unsupported index is optional for ordinary SQL.
+        }
+        if (BuiltInCapabilityIdentifiers.DISKANN_RETRIEVAL_ID.equals(capability.getCapabilityId())
+                && candidate.call.metric != DistanceMetric.L2) {
+            return Optional.empty();
+        }
+        if (!preFilters.isEmpty()) {
+            if (!BuiltInCapabilityIdentifiers.DISKANN_RETRIEVAL_ID.equals(capability.getCapabilityId())
+                    || !org.pangrova.planner.retrieval.FilteredRetrievalEligibility.supported(input)) {
+                return Optional.empty();
+            }
+            capability = BuiltInCapabilityCatalog.filteredDiskAnnRetrievalPlanRef();
+        }
+        OptionalInt dimension = boundedProperty(properties, "dimension", 128, 1, Integer.MAX_VALUE);
+        if (dimension.isEmpty() || (properties.containsKey("dimension")
+                && dimension.getAsInt() != candidate.call.queryVector.length)) {
+            return Optional.empty();
+        }
+        int candidateLimit = amplifiedCandidateLimit(candidate.topK, dimension.getAsInt(), algorithm, preFilters);
+        if (candidateLimit > RetrievalTopKSpec.MAX_CANDIDATE_ROWS) {
+            return Optional.empty(); // Never silently reduce the requested work or inflate an explicit budget.
+        }
+        OptionalInt budget = searchBudget(descriptor, capability, candidateLimit);
+        if (budget.isEmpty()) {
+            return Optional.empty(); // Keep the ordinary exact plan when the optional artifact cannot serve K.
+        }
+        return Optional.of(new EligibleRetrieval(capability, budget.getAsInt(), candidateLimit));
+    }
+
+    private static int amplifiedCandidateLimit(int topK, int dimension, String algorithm, List<String> preFilters) {
+        if (preFilters.isEmpty()) {
+            double estimatedRecall = RECALL_ESTIMATOR.estimateRecall(topK, dimension, algorithm, 0);
+            if (estimatedRecall < MIN_ACCEPTABLE_RECALL) {
+                return (int) Math.ceil(topK * (1.0 / estimatedRecall));
+            }
+        }
+        return topK;
+    }
+
+    private record EligibleRetrieval(CapabilityRef capability, int searchBudget, int candidateLimit) {}
+
+    private static OptionalInt searchBudget(
             IndexDescriptor descriptor, CapabilityRef retrievalCapability, int effectiveK) {
         Map<String, String> properties = descriptor.properties();
         int dynamic = (int) Math.min(
@@ -170,10 +191,13 @@ public final class VectorSearchRewriter {
                     properties, "ef_search", dynamic, effectiveK, MAX_SEARCH_BUDGET);
         }
         if (BuiltInCapabilityIdentifiers.IVF_PQ_RETRIEVAL_ID.equals(capabilityId)) {
-            int clusters = boundedProperty(
+            OptionalInt clusters = boundedProperty(
                     properties, "coarse_clusters", 64, 1, MAX_COARSE_CLUSTERS);
+            if (clusters.isEmpty()) {
+                return OptionalInt.empty();
+            }
             return boundedProperty(
-                    properties, "nprobes", Math.min(8, clusters), 1, clusters);
+                    properties, "nprobes", Math.min(8, clusters.getAsInt()), 1, clusters.getAsInt());
         }
         if (BuiltInCapabilityIdentifiers.DISKANN_RETRIEVAL_ID.equals(capabilityId)
                 || BuiltInCapabilityIdentifiers.FILTERED_DISKANN_RETRIEVAL_ID.equals(capabilityId)) {
@@ -184,19 +208,16 @@ public final class VectorSearchRewriter {
                 "Unsupported Native vector retrieval capability: " + capabilityId);
     }
 
-    private static int boundedProperty(
+    private static OptionalInt boundedProperty(
             Map<String, String> properties, String key,
             int defaultValue, int minimum, int maximum) {
         final int value;
         try {
             value = Integer.parseInt(properties.getOrDefault(key, Integer.toString(defaultValue)));
         } catch (NumberFormatException failure) {
-            throw new IllegalArgumentException(key + " must be an integer", failure);
+            return OptionalInt.empty();
         }
-        if (value < minimum || value > maximum) {
-            throw new IllegalArgumentException(key + " is outside the bounded range");
-        }
-        return value;
+        return value >= minimum && value <= maximum ? OptionalInt.of(value) : OptionalInt.empty();
     }
 
     /**
@@ -208,7 +229,7 @@ public final class VectorSearchRewriter {
             return null;
         }
         int topK = extractTopK(sortNode);
-        if (topK < 1) {
+        if (topK < 1 || topK > RetrievalTopKSpec.MAX_CANDIDATE_ROWS) {
             return null;
         }
         RexNode sortKey = sortNode.getCollation().getFieldCollations().get(0).getFieldIndex() >= 0
@@ -218,7 +239,19 @@ public final class VectorSearchRewriter {
             return null;
         }
         DistanceCall call = parseDistanceCall(sortKey, sortNode.getInput());
-        return call != null ? new VectorCandidate(topK, call) : null;
+        return call != null && isFiniteAnnVector(call.queryVector) ? new VectorCandidate(topK, call) : null;
+    }
+
+    private static boolean isFiniteAnnVector(float[] values) {
+        if (values.length == 0) {
+            return false;
+        }
+        for (float value : values) {
+            if (!Float.isFinite(value)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private record VectorCandidate(int topK, DistanceCall call) {}
