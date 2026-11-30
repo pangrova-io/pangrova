@@ -8,8 +8,10 @@ from datetime import datetime, timedelta, timezone
 from re import fullmatch
 from typing import Any, Protocol
 
+from .errors import PangrovaError
 
-class DatasetReadError(RuntimeError):
+
+class DatasetReadError(PangrovaError):
     """The authorized range could not be read exactly as requested."""
 
 
@@ -55,6 +57,35 @@ def _check_expiry(expires_at: datetime, clock: Callable[[], datetime] = _now) ->
         raise DatasetReadError("read expiry must be timezone-aware")
     if clock() >= expires_at:
         raise DatasetRangeExpired("dataset read expired; reopen at a caller-persisted ordinal")
+
+
+@dataclass(frozen=True, slots=True)
+class SnapshotDatasetManifest:
+    """An immutable logical Dataset snapshot, without a row ordinal contract."""
+
+    catalog: str
+    schema: str
+    name: str
+    version: int
+    manifest_sha256: str
+    schema_sha256: str
+    columns: tuple[str, ...]
+    retention_until_epoch_ms: int
+
+    def __post_init__(self) -> None:
+        for label in ("catalog", "schema", "name"):
+            _text(getattr(self, label), label)
+        _integer(self.version, "version", 1)
+        for label in ("manifest_sha256", "schema_sha256"):
+            value = getattr(self, label)
+            if not isinstance(value, str) or fullmatch(r"[0-9a-f]{64}", value) is None:
+                raise ValueError(f"{label} must be a lowercase SHA-256 digest")
+        object.__setattr__(self, "columns", _projection(self.columns))
+        _epoch_ms(self.retention_until_epoch_ms, "retention_until_epoch_ms")
+
+    @property
+    def retention_until(self) -> datetime:
+        return _epoch_ms(self.retention_until_epoch_ms, "retention_until_epoch_ms")
 
 
 @dataclass(frozen=True, slots=True)

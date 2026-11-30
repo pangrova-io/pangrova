@@ -110,11 +110,22 @@ query success; explicitly cancel the query if required. A recovered
 `UNAVAILABLE` result cannot be reopened. A consumed or opened ticket is not
 retried.
 
-The stream does not buffer an entire result and does not impose a guaranteed
-PyArrow allocator cap. Configure `query_timeout` (seconds) for a bounded
-status-and-Flight observation horizon, and `timeout` (seconds) for each
-Coordinator request. Do not accumulate batches when a bounded consumer is
-required. The SDK retains no global pool of Flight readers.
+The SDK pulls one batch at a time and applies a gRPC inbound message bound
+(`max_flight_message_bytes`, default 64 MiB) and decoded Arrow acceptance bounds
+(`max_batch_bytes`, default 64 MiB retained buffers, and `max_batch_rows`,
+default 65,536 rows). These are not a strict process memory/RSS or allocator
+cap: decompression and Arrow/transport internals can allocate before decoded
+batch validation. Keep server batch sizes and concurrency within the workload
+memory budget. Do not accumulate batches in a list when a bounded consumer is
+required.
+
+Configure `query_timeout` (seconds) for a bounded status-and-Flight observation
+horizon, including application pauses between batches, and `timeout` (seconds)
+for each Coordinator request. The REST response size is limited by
+`max_response_bytes` (16 MiB by default). The SDK retains no global pool of
+Flight readers. A failed stream is closed; neither the query nor its ticket
+is transparently retried. The caller may submit an explicitly new query or
+use a saved receipt to observe its original outcome.
 
 ## Catalog discovery
 
@@ -141,6 +152,7 @@ not reconstructed local schema guesses.
 | --- | --- | --- |
 | Submission, status, cancellation and profile | REST API v2 | Standard library |
 | Batch streams and SQL metadata | REST API v2 and Arrow Flight result endpoints | `pyarrow>=20,<21` (`arrow` extra) |
+| FILE conditional ranges and Stage jobs | Signed Worker FILE data plane; enabled public Stage import lifecycle | Standard library |
 
 Check `client.server_info()` before starting long-running work. The current
 Flight dependency is constrained to the tested PyArrow 20 series. A matching
@@ -149,7 +161,8 @@ evidence; qualify the supported server and PyArrow build through actual
 distributed smoke and integration runs.
 
 For authenticated versioned data reads, see
-[Python Dataset reader](python-training.md).
+[Python Dataset reader](python-training.md). For model-free FILE management and
+a deployed Stage import example, see [Multimodal storage](multimodal-pilot.md).
 
 ## Local validation
 

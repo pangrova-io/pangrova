@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 from collections.abc import Callable
 
-from .errors import PangrovaError, _close_preserving
+from .errors import PangrovaError, ProtocolError, _close_preserving
 from .models import ResultEndpoint
 
 if TYPE_CHECKING:
@@ -18,7 +18,9 @@ class FlightBatchStream:
     def __init__(self, endpoint: ResultEndpoint, *, timeout: float,
                  allow_insecure: bool, root_certificates: bytes | None,
                  certificate_chain: bytes | None, private_key: bytes | None,
-                 on_close: Callable[[FlightBatchStream], None]):
+                 on_close: Callable[[FlightBatchStream], None],
+                 max_message_bytes: int = 64 * 1024 * 1024,
+                 max_batch_bytes: int = 64 * 1024 * 1024, max_batch_rows: int = 65_536):
         if endpoint.protocol == "grpc" and not allow_insecure:
             raise ValueError("Plain Flight transport requires allow_insecure=True")
         if endpoint.protocol == "grpc" and any(x is not None for x in (
@@ -34,9 +36,12 @@ class FlightBatchStream:
         self._closed = False
         self._eof = False
         self._reader = None
+        self._max_batch_bytes = max_batch_bytes
+        self._max_batch_rows = max_batch_rows
         self._client = flight.FlightClient(
             endpoint.uri, tls_root_certs=root_certificates,
-            cert_chain=certificate_chain, private_key=private_key)
+            cert_chain=certificate_chain, private_key=private_key,
+            generic_options=[("grpc.max_receive_message_length", max_message_bytes)])
         try:
             ticket = flight.Ticket(endpoint.ticket.encode("utf-8"))
             self._reader = self._client.do_get(ticket, flight.FlightCallOptions(timeout=timeout))
@@ -69,6 +74,9 @@ class FlightBatchStream:
             while True:
                 chunk = self._reader.read_chunk()
                 if chunk.data is not None:
+                    if (chunk.data.num_rows > self._max_batch_rows
+                            or chunk.data.get_total_buffer_size() > self._max_batch_bytes):
+                        raise ProtocolError("Flight batch exceeds configured row or retained-byte limit")
                     return chunk.data
         except StopIteration:
             self._eof = True

@@ -35,7 +35,7 @@ import unittest
 
 root = Path(sys.argv[1])
 required = {"test_client.py", "test_flight.py", "test_sql.py",
-            "test_dataset_client.py"}
+            "test_dataset_client.py", "test_files.py", "test_stage.py"}
 if not required <= {path.name for path in root.glob("test_*.py")}:
     raise SystemExit("Required SDK contract suites are missing")
 suite = unittest.defaultTestLoader.discover(str(root))

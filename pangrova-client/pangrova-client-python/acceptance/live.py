@@ -19,7 +19,7 @@ from uuid import uuid4
 from pangrova import Client
 from pangrova.errors import RequestError
 from pangrova.dataset import DatasetRangeRequest
-from pangrova.dataset_client import get_materialized_dataset_manifest, open_dataset_range, iter_dataset_range
+from pangrova.dataset_client import get_materialized_dataset_manifest, open_dataset_range, iter_dataset_range, get_snapshot_dataset_manifest, open_snapshot_dataset
 
 
 def require(condition, message):
@@ -100,14 +100,15 @@ def version_state(client, name, version):
     return body["state"]
 
 
-def create_version(client, name, version, source, snapshot, source_query, retention):
+def create_version(client, name, version, source, snapshot, source_query, retention, strategy="MATERIALIZED"):
     definition = {
         "source_snapshots": {source: snapshot}, "source_query": source_query,
-        "feature_versions": {}, "label": "label", "split": {"kind": "ALL"},
+        "read_strategy": strategy,
         "schema": {"id": "BIGINT", "label": "VARCHAR"},
-        "lineage": [{"source": source}], "retention_until_epoch_ms": retention,
+        "lineage": [source], "retention_until_epoch_ms": retention,
     }
-    run_sql(client, f"CREATE TRAINING DATASET {name} VERSION {version} AS ?", [json.dumps(definition)])
+    literal = "'" + json.dumps(definition).replace("'", "''") + "'"
+    run_sql(client, f"CREATE TRAINING DATASET {name} VERSION {version} AS {literal}")
     run_sql(client, f"ALTER TRAINING DATASET {name} PUBLISH VERSION {version}")
     # Publication is an asynchronous, durable job. DDL completion is not
     # manifest publication; observe the authoritative state with a deadline.
@@ -228,6 +229,18 @@ def main():
         require(Counter(first + remaining) == Counter((index,) for index in range(1, 10)),
                 "Ordinal resume lost or repeated rows")
         print("PASS exact range and caller-owned ordinal resume", flush=True)
+
+        create_version(client, fqn, 3, source, args.snapshot_token, source_query, retention, strategy="SNAPSHOT")
+        reference = get_snapshot_dataset_manifest(client, *namespace, name, 3)
+        with open_snapshot_dataset(client, reference) as stream:
+            direct = [row for batch in stream for row in batch.to_pylist()]
+            require(stream.terminal_status.state == "FINISHED", "Snapshot SQL success absent")
+        require(Counter(tuples(direct, ("id", "label"))) == Counter(ordered),
+                "Logical snapshot did not return its exact retained source")
+        run_sql(client, f"ALTER TRAINING DATASET {fqn} RETIRE VERSION 3")
+        require(version_state(client, fqn, 3) in {"RETIRING", "RETIRED"},
+                "Snapshot retirement did not close admission")
+        print("PASS direct retained snapshot SQL stream without ordinal promises", flush=True)
 
         for manifest in (v1, v2):
             version = manifest.version

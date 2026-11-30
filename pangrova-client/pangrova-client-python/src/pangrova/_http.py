@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import json
+import math
+from http.client import HTTPException
 import ssl
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -31,10 +33,21 @@ def _invalid_constant(value: str) -> None:
     raise ProtocolError("Non-finite Coordinator JSON value")
 
 
+def _finite_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ProtocolError("Non-finite Coordinator JSON value")
+    return number
+
+
 class RestTransport:
     def __init__(self, origin: str, token: str | None, username: str | None,
                  password: str | None, ca_file: str | None, allow_insecure: bool,
                  max_response_bytes: int):
+        if type(origin) is not str or not origin or any(ord(c) < 32 or ord(c) == 127 for c in origin):
+            raise ValueError("Coordinator URL must be a single HTTP(S) origin")
+        if type(allow_insecure) is not bool:
+            raise ValueError("allow_insecure must be boolean")
         parsed = urlsplit(origin)
         if (parsed.scheme not in {"http", "https"} or not parsed.hostname
                 or parsed.username is not None or parsed.password is not None
@@ -51,9 +64,10 @@ class RestTransport:
             raise ValueError("Choose Bearer or Basic authentication, not both")
         if (username is None) != (password is None):
             raise ValueError("Basic authentication requires username and password")
-        if token is not None and (not token or not token.isascii() or not token.isprintable() or any(c.isspace() for c in token)):
+        if token is not None and (type(token) is not str or not token or not token.isascii() or not token.isprintable() or any(c.isspace() for c in token)):
             raise ValueError("Invalid Bearer token")
-        if username is not None and (not username or ":" in username):
+        if username is not None and (type(username) is not str or type(password) is not str
+                                     or not username or ":" in username):
             raise ValueError("Invalid Basic username")
         self.origin = origin.rstrip("/")
         self._max_bytes = max_response_bytes
@@ -80,14 +94,15 @@ class RestTransport:
             request_headers["Content-Type"] = "application/json"
         request = Request(self.origin + path, data=data, headers=request_headers, method=method)
         try:
-            with self._opener.open(request, timeout=timeout) as response:
-                status = response.status
-                raw = self._read(response)
-        except HTTPError as exc:
-            with exc:
-                status = exc.code
-                raw = self._read(exc)
-        except (URLError, OSError, TimeoutError) as exc:
+            try:
+                with self._opener.open(request, timeout=timeout) as response:
+                    status = response.status
+                    raw = self._read(response)
+            except HTTPError as exc:
+                with exc:
+                    status = exc.code
+                    raw = self._read(exc)
+        except (URLError, OSError, TimeoutError, HTTPException) as exc:
             raise ConnectionError(f"Coordinator {method} request could not complete") from exc
         if status not in accepted:
             # Do not present proxy HTML or a malformed body as successful metadata.
@@ -114,7 +129,17 @@ class RestTransport:
         return status, self._decode(raw)
 
     def _read(self, response) -> bytes:
+        length = response.headers.get("Content-Length")
+        if length is not None:
+            try:
+                expected = int(length)
+            except ValueError as exc:
+                raise ProtocolError("Invalid Coordinator response length") from exc
+            if expected < 0 or expected > self._max_bytes:
+                raise ProtocolError("Coordinator JSON response exceeded configured byte limit")
         raw = response.read(self._max_bytes + 1)
+        if length is not None and len(raw) != expected:
+            raise ProtocolError("Truncated Coordinator response")
         if len(raw) > self._max_bytes:
             raise ProtocolError("Coordinator JSON response exceeded configured byte limit")
         return raw
@@ -122,8 +147,8 @@ class RestTransport:
     @staticmethod
     def _decode(raw: bytes) -> dict:
         try:
-            payload = json.loads(raw, object_pairs_hook=_unique_object, parse_constant=_invalid_constant)
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            payload = json.loads(raw, object_pairs_hook=_unique_object, parse_constant=_invalid_constant, parse_float=_finite_float)
+        except (UnicodeDecodeError, ValueError, RecursionError) as exc:
             raise ProtocolError("Coordinator returned invalid JSON") from exc
         if not isinstance(payload, dict):
             raise ProtocolError("Coordinator response must be a JSON object")

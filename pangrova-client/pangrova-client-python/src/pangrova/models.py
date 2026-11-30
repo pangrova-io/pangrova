@@ -34,7 +34,7 @@ def authority(host: str, port: int) -> str:
     host = text(host, "endpoint host")
     if not 1 <= integer(port, "endpoint port") <= 65535:
         raise ProtocolError("Invalid endpoint port")
-    if any(c in host for c in "/?#@[]\\") or any(c.isspace() for c in host):
+    if any(c in host for c in "/?#@[]\\") or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in host):
         raise ProtocolError("Invalid endpoint host")
     # IPv6 addresses are unbracketed in the server DTO.
     addr = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
@@ -125,11 +125,16 @@ class QueryStatus:
         if stats is not None:
             stats = object_value(stats, "query stats")
         version, drained = obj.get("version"), obj.get("drained")
+        if drained is True and state not in TERMINAL:
+            raise ProtocolError("Nonterminal query claimed physical drain")
         if recovered:
-            if version is not None or drained is not True or state not in TERMINAL or endpoint is not None:
+            if (version is not None or drained is not True or state not in TERMINAL or endpoint is not None
+                    or (error is not None and state != "FAILED")):
                 raise ProtocolError("Receipt recovery requires a physically drained terminal query")
             if disposition == "UNAVAILABLE" and state != "FINISHED":
                 raise ProtocolError("Unavailable stream requires successful retirement")
+        elif receipt and (version is not None or drained is not None):
+            raise ProtocolError("Submission receipt cannot contain status drain evidence")
         elif disposition == "UNAVAILABLE":
             raise ProtocolError("Live query cannot have an unavailable result")
         elif not receipt:

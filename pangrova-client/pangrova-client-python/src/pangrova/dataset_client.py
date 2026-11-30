@@ -8,11 +8,11 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from urllib.parse import quote
 
-from .client import Client
+from .client import Client, QueryBatchStream
 from .errors import ProtocolError
 from .models import ResultEndpoint, integer, object_value, text
 from .dataset import (
-    MaterializedDatasetManifest, DatasetRangeExpired, DatasetRangeSession, DatasetRangeRequest, DatasetReadError,
+    SnapshotDatasetManifest, MaterializedDatasetManifest, DatasetRangeExpired, DatasetRangeSession, DatasetRangeRequest, DatasetReadError,
     _check_expiry, _epoch_ms,
 )
 
@@ -29,18 +29,47 @@ def _component(value: str) -> str:
     return quote(value, safe="")
 
 
-def get_materialized_dataset_manifest(client: Client, catalog: str, schema: str, name: str, version: int) -> MaterializedDatasetManifest:
-    """Load an explicitly versioned ordered materialization, never a mutable latest alias."""
+def _version_path(catalog: str, schema: str, name: str, version: int) -> str:
     if type(version) is not int or version <= 0:
         raise ValueError("dataset version must be a positive integer")
-    path = "/v1/training-datasets/" + "/".join(_component(x) for x in (catalog, schema, name))
-    _, response = client._request_json("GET", path + f"/versions/{version}")
+    return "/v1/training-datasets/" + "/".join(_component(x) for x in (catalog, schema, name)) + f"/versions/{version}"
+
+
+def _published(client: Client, catalog: str, schema: str, name: str, version: int) -> dict:
+    _, response = client._request_json("GET", _version_path(catalog, schema, name, version))
     if (response.get("catalog"), response.get("schema"), response.get("name"), response.get("version")) != (
         catalog, schema, name, version
     ) or type(response.get("version")) is not int:
         raise ProtocolError("Dataset identity differs from requested version")
     if response.get("state") != "PUBLISHED":
         raise ProtocolError("Dataset version is not published")
+    return response
+
+
+def get_snapshot_dataset_manifest(client: Client, catalog: str, schema: str, name: str, version: int) -> SnapshotDatasetManifest:
+    """Load one logical Dataset reference, not an ordered materialized range."""
+    response = _published(client, catalog, schema, name, version)
+    if (response.get("readStrategy"), response.get("readCapability")) != ("SNAPSHOT", "SNAPSHOT_SQL"):
+        raise ProtocolError("Dataset is not a logical snapshot")
+    if any(response.get(field) is not None for field in ("orderVersion", "epoch", "splitRowCounts", "generation", "jobId")):
+        raise ProtocolError("Logical snapshot cannot advertise materialized row order or objects")
+    if not isinstance(response.get("columns"), list):
+        raise ProtocolError("Dataset columns must be ordered names")
+    try:
+        manifest = SnapshotDatasetManifest(catalog, schema, name, version, response.get("manifestSha256"),
+                                           response.get("schemaSha256"), tuple(response["columns"]),
+                                           response.get("retentionUntilEpochMs"))
+    except (TypeError, ValueError) as exc:
+        raise ProtocolError("Invalid immutable snapshot dataset manifest") from exc
+    _check_expiry(manifest.retention_until)
+    return manifest
+
+
+def get_materialized_dataset_manifest(client: Client, catalog: str, schema: str, name: str, version: int) -> MaterializedDatasetManifest:
+    """Load an explicitly versioned ordered materialization, never a mutable latest alias."""
+    response = _published(client, catalog, schema, name, version)
+    if (response.get("readStrategy"), response.get("readCapability")) != ("MATERIALIZED", "MATERIALIZED_RANGE"):
+        raise ProtocolError("Dataset is not an ordered materialization")
     if response.get("orderVersion") != _ORDER_VERSION or type(response.get("epoch")) is not int or response["epoch"] != 0:
         raise ProtocolError("Unsupported dataset manifest ordering contract")
     counts = object_value(response.get("splitRowCounts"), "dataset row counts")
@@ -56,6 +85,62 @@ def get_materialized_dataset_manifest(client: Client, catalog: str, schema: str,
         raise ProtocolError("Invalid immutable dataset manifest") from exc
     _check_expiry(manifest.retention_until)
     return manifest
+
+
+@contextmanager
+def open_snapshot_dataset(client: Client, manifest: SnapshotDatasetManifest) -> Iterator[QueryBatchStream]:
+    """Stream the full defined snapshot projection through an ordinary SQL query.
+
+    No stable row count/order or ordinal resume is implied. The current ingress
+    must confirm terminal query success after Flight EOF. No fabricated HA route
+    ticket, automatic retry or fallback to a new snapshot is used.
+    """
+    from time import monotonic
+
+    _check_expiry(manifest.retention_until)
+    path = _version_path(manifest.catalog, manifest.schema, manifest.name, manifest.version)
+    _, response = client._request_json("POST", path + "/open-snapshot",
+                                      body={"manifestSha256": manifest.manifest_sha256})
+    read_id = text(response.get("readId"), "dataset read ID")
+    close_path = "/v1/training-datasets/reads/" + _component(read_id)
+    primary = None
+    try:
+        if response.get("manifestSha256") != manifest.manifest_sha256:
+            raise ProtocolError("Snapshot read receipt differs from the immutable manifest")
+        try:
+            expires = _epoch_ms(integer(response.get("admissionDeadlineEpochMs"), "snapshot read deadline"),
+                                "snapshot read deadline")
+        except ValueError as exc:
+            raise ProtocolError("Invalid snapshot read deadline") from exc
+        if expires > manifest.retention_until:
+            raise ProtocolError("Snapshot read deadline exceeds immutable retention")
+        _check_expiry(expires)
+        endpoint = ResultEndpoint.from_wire(response.get("resultEndpoint"))
+        remaining = min(client.query_timeout, (expires - datetime.now(timezone.utc)).total_seconds())
+        if remaining <= 0:
+            raise DatasetRangeExpired("snapshot read expired before Flight open")
+        # The server's readId is the ordinary query ID. It deliberately does
+        # not include a signed owner-routing receipt, so only the configured
+        # ingress's authenticated live status can confirm completion.
+        query = client.resume_query({"query_id": read_id, "state": "RUNNING",
+                                     "result_disposition": "STREAM",
+                                     "result_endpoint": response["resultEndpoint"]})
+        deadline = monotonic() + remaining
+        with client.open_result(endpoint, timeout=remaining) as flight:
+            if tuple(flight.schema.names) != manifest.columns:
+                raise ProtocolError("Snapshot result schema differs from the defined projection")
+            with QueryBatchStream(query, flight, deadline, None) as stream:
+                yield stream
+    except BaseException as exc:
+        primary = exc
+        raise
+    finally:
+        try:
+            client._request_json("DELETE", close_path, accepted=(204,))
+        except Exception as cleanup:
+            if primary is None or isinstance(primary, GeneratorExit):
+                raise
+            raise primary from cleanup
 
 
 def _wire_range(request: DatasetRangeRequest) -> dict:

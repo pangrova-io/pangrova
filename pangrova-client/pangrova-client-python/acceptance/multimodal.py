@@ -8,6 +8,11 @@ No model, inference runtime, ML training framework or provider is required.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
+from contextlib import contextmanager
+import math
+import platform
+import resource
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -128,6 +133,41 @@ def corpus() -> tuple[Item, ...]:
     )
 
 
+class PilotMetrics:
+    """Observed diagnostic timings, never synthetic performance claims."""
+
+    def __init__(self):
+        self.phases = []
+        self.streams = []
+        self.projection = []
+
+    @contextmanager
+    def phase(self, name):
+        start = monotonic()
+        yield
+        self.phases.append({"phase": name, "elapsedSeconds": monotonic() - start})
+
+    def report(self, deployment):
+        import pyarrow
+        durations = sorted(sample["elapsedSeconds"] for sample in self.streams)
+        def percentile(fraction):
+            return durations[max(0, math.ceil(len(durations) * fraction) - 1)] if durations else None
+        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        rss_bytes = rss if sys.platform == "darwin" else rss * 1024
+        return {
+            "schemaVersion": 1, "qualification": "live-small-corpus-diagnostic-only",
+            "gitRevision": deployment["gitRevision"], "imageDigest": deployment["imageDigest"],
+            "environment": {"platform": platform.platform(), "python": platform.python_version(),
+                            "pyarrow": pyarrow.__version__, "workerCount": len(deployment["workers"])},
+            "clientPeakRssBytes": rss_bytes,
+            "phases": self.phases, "fileStreams": self.streams,
+            "fileStreamLatency": {"sampleCount": len(durations), "p50Seconds": percentile(0.50),
+                                  "p95Seconds": percentile(0.95)},
+            "projectionComparison": self.projection,
+            "limits": "Tiny fixture; no representative throughput, tail-latency or Worker RSS claim",
+        }
+
+
 def connect():
     from pangrova import Client
     token = os.environ.get("PANGROVA_TOKEN")
@@ -217,110 +257,132 @@ def put_versioned(client, stage, path, item, upload_hosts):
 
 
 def stage_import(client, request):
-    _, state = client._request_json("POST", "/v1/stage-imports", body=request, accepted=(202,))
-    return wait_import(client, request["importId"], len(request["sourcePaths"]), state)
+    from pangrova.stage import StageClient
+    jobs = StageClient(client)
+    status = jobs.submit_import(request)
+    if not status.terminal:
+        status = jobs.wait(request.import_id, timeout=PHASE_TIMEOUT)
+    require(status.state == "PUBLISHED", "Stage import did not converge to publication")
+    return status.manifest_sha256
 
 
-def wait_import(client, import_id, source_count, state):
-    deadline = monotonic() + PHASE_TIMEOUT
-    while True:
-        require(state.get("importId") == import_id and state.get("sourceCount") == source_count,
-                "Stage import job identity or cardinality mismatch")
-        phase = state.get("phase")
-        if phase == "PUBLISHED":
-            require(state.get("discoveredCount") == source_count and state.get("verifiedCount") == source_count,
-                    "Stage import published without complete source evidence")
-            snapshot = str(state.get("snapshotId"))
-            require(snapshot.isdecimal() and int(snapshot) > 0, "Published Lance snapshot identity absent")
-            return snapshot
-        require(phase in {"DISCOVERING", "COPYING", "WRITING"}, "Stage import did not converge to publication")
-        require(monotonic() < deadline, "Stage import publication deadline exceeded")
-        sleep(0.5)
-        _, state = client._request_json("GET", "/v1/stage-imports/" + import_id)
+def source_metadata(client, table, workers):
+    # This first-cohort importer writes one managed FILE column. Source
+    # provenance is durable job metadata, not invented public table columns.
+    return read_query(client, f"""SELECT attachment.uri AS file_uri,
+        attachment.mime_type AS mime_type, attachment.size AS size_bytes,
+        attachment.checksum AS checksum FROM {table}""", workers=workers)
 
 
-def source_metadata(client, table, import_id, workers, *, snapshot=None):
-    source = table if snapshot is None else table + " FOR SYSTEM_VERSION AS OF " + snapshot
-    return read_query(client, f"""SELECT source_row_id, source_stage_id, source_path, source_version,
-        attachment.uri AS file_uri, attachment.mime_type AS mime_type,
-        attachment.size AS size_bytes, attachment.checksum AS checksum
-        FROM {source} WHERE import_id = ?""", [import_id], workers=workers)
-
-
-def verify_rows(rows, expected, versions):
+def verify_rows(rows, expected):
     require(len(rows) == len(expected), "Stage import returned unexpected row cardinality")
+    by_digest = {item.sha256: item for item in expected}
     observed = {}
-    row_ids, stage_ids = set(), set()
     for row in rows:
-        path = row["source_path"]
-        require(path in expected and path not in observed, "Stage source row duplicated or substituted")
-        item = expected[path]
-        require(row["source_version"] == versions[path] and row["mime_type"] == item.mime
-                and row["size_bytes"] == len(item.data) and row["checksum"] == item.sha256,
-                "Stage row differs from exact version/bytes/MIME/checksum receipt")
+        checksum = row["checksum"]
+        require(checksum in by_digest and checksum not in observed, "Managed FILE duplicated or substituted")
+        item = by_digest[checksum]
+        require(row["mime_type"] == item.mime and row["size_bytes"] == len(item.data),
+                "Managed FILE differs from expected MIME/size/checksum")
         uri = row["file_uri"]
         require(isinstance(uri, str) and uri.startswith("pangrova-blob://v2/")
-                and uri.endswith("/" + item.sha256),
+                and uri.endswith("/" + checksum),
                 "Stage import did not expose a governed checksum-bound FILE identity")
-        require(isinstance(row["source_row_id"], str) and row["source_row_id"], "Missing durable source row ID")
-        row_ids.add(row["source_row_id"])
-        stage_ids.add(row["source_stage_id"])
-        observed[path] = (row["source_row_id"], row["source_stage_id"], uri)
-    require(len(row_ids) == len(expected) and len(stage_ids) == 1 and None not in stage_ids,
-            "Stage row or incarnation identity mismatch")
+        observed[checksum] = uri
     return observed
 
 
-def destination_target(args):
-    catalog, schema, table = args.destination.split(".")
-    target = {"destinationCatalog": catalog, "destinationSchema": schema, "destinationTable": table}
-    if args.destination_id is not None:
-        target["destinationTableId"] = args.destination_id
-    return target
+def verify_source(client, args, path, item, provider_version, metrics):
+    from pangrova.files import FileClient, FileLocation
+    files = FileClient(client, worker_origins=args.worker_origin,
+                       ca_file=os.environ.get("PANGROVA_FILE_CA"),
+                       allow_insecure=os.environ.get("PANGROVA_ALLOW_INSECURE") == "1")
+    catalog, schema, name = args.stage.split(".")
+    observed = files.stat(FileLocation("stages", catalog, schema, name, path))
+    require(observed.version == provider_version and observed.size == len(item.data),
+            "Stage provider version or size differs from the upload receipt")
+    digest = hashlib.sha256()
+    transferred = count = maximum = 0
+    started = monotonic()
+    with files.open_range(observed) as chunks:
+        for chunk in chunks:
+            digest.update(chunk)
+            transferred += len(chunk)
+            count += 1
+            maximum = max(maximum, len(chunk))
+    duration = monotonic() - started
+    require(transferred == observed.size and digest.hexdigest() == item.sha256,
+            "Stage conditional stream differs from source bytes")
+    metrics.streams.append({"mediaType": item.mime, "bytes": transferred, "chunks": count,
+                            "maxChunkBytes": maximum, "elapsedSeconds": duration,
+                            "bytesPerSecond": transferred / duration if duration > 0 else None})
+    return observed
 
 
-def stage_replay(client, args, workers, items):
+def stage_replay(client, args, workers, items, metrics):
+    from pangrova.stage import StageImportRequest
     prefix = "pilot-" + args.run_id
     expected = {prefix + "/" + item.name: item for item in items}
     catalog, schema, destination_name = args.destination.split(".")
     columns = client.describe_table((catalog, schema), destination_name)
-    require({column.get("column_name") for column in columns} ==
-            {"import_id", "source_row_id", "source_stage_id", "source_path", "source_version", "attachment"},
-            "Managed Stage import destination schema differs from fixed pilot contract")
+    require({column.get("column_name") for column in columns} == {"attachment"},
+            "Managed Stage import destination must have only the fixture FILE column")
     require(sql(client, f"SELECT COUNT(*) AS n FROM {args.destination}") == [{"n": 0}],
             "Stage import destination must be empty and isolated")
-    versions = {path: put_versioned(client, args.stage, path, item, args.upload_host)
-                for path, item in expected.items()}
-    catalog, schema, name = args.stage.split(".")
-    request = {"importId": args.run_id, "stageCatalog": catalog, "stageSchema": schema, "stageName": name,
-               **destination_target(args), "sourcePaths": list(expected)}
-    snapshot = stage_import(client, request)
-    _, original = source_metadata(client, args.destination, args.run_id, workers)
-    identities = verify_rows(original, expected, versions)
+    versions = {}
+    for path, item in expected.items():
+        with metrics.phase("stage_put"):
+            version = put_versioned(client, args.stage, path, item, args.upload_host)
+        versions[path] = verify_source(client, args, path, item, version, metrics)
+    request = StageImportRequest(args.run_id, args.stage_id, args.destination_id, tuple(expected))
+    with metrics.phase("stage_import_publish"):
+        manifest = stage_import(client, request)
+    with metrics.phase("managed_metadata_sql"):
+        _, original = source_metadata(client, args.destination, workers)
+    identities = verify_rows(original, items)
     replacement_path = prefix + "/images/red-square.png"
     replacement = Item("images/red-square.png", "image/png", png("green"))
     replacement_version = put_versioned(client, args.stage, replacement_path, replacement, args.upload_host)
-    require(replacement_version != versions[replacement_path], "Source overwrite reused an immutable version")
-    require(stage_import(client, request) == snapshot, "Exact Stage replay changed published snapshot")
-    _, replayed = source_metadata(client, args.destination, args.run_id, workers)
-    require(verify_rows(replayed, expected, versions) == identities, "Exact Stage replay changed managed FILE identities")
-    # A new import of overwritten source must reference the new immutable
-    # source version, without changing the old managed FILE rows/snapshot.
-    followup = dict(request, importId=args.overwrite_import_id, sourcePaths=[replacement_path])
-    later_snapshot = stage_import(client, followup)
-    require(later_snapshot != snapshot, "New source version did not publish a different snapshot")
-    _, new_rows = source_metadata(client, args.destination, args.overwrite_import_id, workers)
-    current = verify_rows(new_rows, {replacement_path: replacement}, {replacement_path: replacement_version})
-    require(current[replacement_path][0] != identities[replacement_path][0]
-            and current[replacement_path][2] != identities[replacement_path][2],
-            "New version reused old row or FILE identity")
-    _, historical = source_metadata(client, args.destination, args.run_id, workers, snapshot=snapshot)
-    require(verify_rows(historical, expected, versions) == identities,
-            "Historical Lance snapshot changed after overwrite")
+    require(replacement_version != versions[replacement_path].version, "Source overwrite reused an immutable version")
+    verify_source(client, args, replacement_path, replacement, replacement_version, metrics)
+    # Original exact request is an idempotency replay, even after replacement.
+    with metrics.phase("stage_import_replay"):
+        require(stage_import(client, request) == manifest, "Exact Stage replay changed its manifest")
+    _, replayed = source_metadata(client, args.destination, workers)
+    require(verify_rows(replayed, items) == identities, "Exact Stage replay changed managed FILE identities")
+    followup = StageImportRequest(args.overwrite_import_id, args.stage_id, args.destination_id, (replacement_path,))
+    with metrics.phase("stage_import_replacement"):
+        require(stage_import(client, followup) != manifest, "New source version reused old manifest")
+    _, current = source_metadata(client, args.destination, workers)
+    combined = verify_rows(current, (*items, replacement))
+    require(all(combined[digest] == uri for digest, uri in identities.items()),
+            "New import changed previous managed FILE identities")
     require(sql(client, f"SELECT COUNT(*) AS n FROM {args.destination}") == [{"n": len(items) + 1}],
             "Stage replay duplicated rows or lost source versions")
-    return {"snapshot": snapshot, "later_snapshot": later_snapshot, "expected": expected, "versions": versions,
-            "identities": identities}
+
+
+    # Same deployed resources, same public SQL and result path. Compare
+    # selected fields + server filter to the equivalent client-side subset
+    # from a full metadata struct. The tiny diagnostic is not a benchmark.
+    for _ in range(args.projection_repeats):
+        started = monotonic()
+        _, baseline = read_query(client, f"SELECT attachment FROM {args.destination}", workers=workers)
+        full_duration = monotonic() - started
+        started = monotonic()
+        _, selected = read_query(client, f"""SELECT attachment.mime_type AS mime_type,
+            attachment.size AS size_bytes, attachment.checksum AS checksum
+            FROM {args.destination} WHERE attachment.mime_type = ?""",
+            ["image/png"], workers=workers)
+        selected_duration = monotonic() - started
+        expected = Counter((row["attachment"]["mime_type"], row["attachment"]["size"],
+                            row["attachment"]["checksum"])
+                           for row in baseline if row["attachment"]["mime_type"] == "image/png")
+        actual = Counter((row["mime_type"], row["size_bytes"], row["checksum"]) for row in selected)
+        require(actual == expected and len(selected) == 3, "Projection/filter differs from full metadata baseline")
+        metrics.projection.append({"baselineRows": len(baseline), "filteredRows": len(selected),
+                                   "baselineElapsedSeconds": full_duration,
+                                   "filteredElapsedSeconds": selected_duration,
+                                   "equivalent": True})
 
 
 def failure_detail(error):
@@ -342,29 +404,44 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage", required=True, type=qualified)
     parser.add_argument("--destination", required=True, type=qualified)
-    parser.add_argument("--destination-id", type=uuid_value,
-                        help="Optional exact table-control UUID; server verifies it agrees with names")
+    parser.add_argument("--stage-id", type=uuid_value, required=True,
+                        help="Operator-verified exact Stage incarnation UUID")
+    parser.add_argument("--destination-id", type=uuid_value, required=True,
+                        help="Operator-verified exact table-control UUID")
+    parser.add_argument("--worker-origin", action="append", required=True,
+                        help="Explicit Worker FILE data-plane origin")
     parser.add_argument("--run-id", required=True, type=uuid_value)
     parser.add_argument("--overwrite-import-id", required=True, type=uuid_value)
     parser.add_argument("--deployment-evidence", required=True, type=Path)
     parser.add_argument("--upload-host", action="append", required=True,
                         help="Explicit approved HTTPS host for versioned Stage PUT")
+    parser.add_argument("--metrics", type=Path, help="New local JSON diagnostics path (optional)")
+    parser.add_argument("--projection-repeats", type=int, default=3)
     args = parser.parse_args()
+    require(1 <= args.projection_repeats <= 10, "Projection repeats must be 1–10")
+    if args.metrics is not None:
+        require(not args.metrics.exists(), "Metrics path must be new")
     require(args.run_id != args.overwrite_import_id, "Import UUIDs must be distinct")
     workers, deployment = verify_deployment(args.deployment_evidence)
     require(deployment.get("stage") == args.stage
             and deployment.get("destinationTable") == args.destination
-            and (args.destination_id is None or deployment.get("destinationControlId") == args.destination_id),
+            and deployment.get("stageId") == args.stage_id
+            and deployment.get("destinationControlId") == args.destination_id,
             "Operator-provisioned isolated Stage/destination identity differs from deployment evidence")
     require(all(re.fullmatch(r"[A-Za-z0-9.-]+", host) for host in args.upload_host),
             "Exact HTTPS upload host names required")
     items = corpus()
     print("PILOT fixture bytes=" + str(sum(len(item.data) for item in items)) + " objects=" + str(len(items)), flush=True)
+    metrics = PilotMetrics()
     with connect() as client:
         info = client.server_info()
         require(info.get("server_name") == "Pangrova" and info.get("api_version", 0) >= 2,
                 "Authenticated Pangrova REST v2 unavailable")
-        stage_replay(client, args, workers, items)
+        stage_replay(client, args, workers, items, metrics)
+    if args.metrics is not None:
+        with args.metrics.open("x", encoding="utf-8") as output:
+            json.dump(metrics.report(deployment), output, indent=2)
+            output.write("\n")
     print("LIVE MULTIMODAL STORAGE ACCEPTANCE PASSED", flush=True)
 
 

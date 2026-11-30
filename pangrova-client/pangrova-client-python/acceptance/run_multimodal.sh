@@ -5,9 +5,9 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 package="$(cd "$here/.." && pwd)"
 root="$(git -C "$package" rev-parse --show-toplevel)"
 if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
-    printf '%s\n' "Usage: run_multimodal.sh --stage C.S.STAGE --destination C.S.TABLE [--destination-id UUID]" \
+    printf '%s\n' "Usage: run_multimodal.sh --stage C.S.STAGE --stage-id UUID --destination C.S.TABLE --destination-id UUID" \
         "  --run-id UUID --overwrite-import-id UUID" \
-        "  --deployment-evidence PATH --upload-host HTTPS_HOST" \
+        "  --deployment-evidence PATH --upload-host HTTPS_HOST --worker-origin HTTPS_ORIGIN [--metrics PATH]" \
         "This is a strict live acceptance gate, not a fixture simulation. See multimodal-pilot.md."
     exit 0
 fi

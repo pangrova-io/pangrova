@@ -1,99 +1,204 @@
 ---
-title: "Live multimodal storage acceptance"
-description: "Strict Stage and managed Lance FILE storage acceptance"
+title: "Multimodal storage with Python"
+description: "Governed Stage and Lance FILE management without model or training dependencies"
 ---
 
-# Live multimodal storage acceptance
+# Multimodal storage with Python
 
-This opt-in deployed storage gate uses an independently deployed Coordinator
-and at least two Workers from one committed source revision. It exercises
-public REST/SQL, real Native execution and Arrow Flight using an installed
-Python SDK wheel. It requires no model, inference provider, training framework,
-or GPU. A pass demonstrates only the named storage contracts, not retrieval
-quality, model inference, training, or end-to-end ML acceptance.
+Pangrova manages images, documents, audio and text as governed FILE references
+with normal SQL metadata. Media payloads are transferred through authorized
+storage endpoints, not collected in the Coordinator response. External
+processors and training frameworks can use this data without being part of
+the storage engine.
 
-## Provision an isolated test deployment
+## Stream a large FILE
 
-An operator provisions:
+The public FILE plane supports short-lived signed Worker grants and conditional
+ranges. A caller needs the Coordinator credentials and the deployment's exact
+reachable Worker FILE origins; no object-store access key or internal Worker
+secret is required.
 
-- A versioned S3-compatible source with an HTTPS endpoint and an authorized
-  isolated external Stage. The Stage `files/presign` write URL must preserve
-  the PUT content type and the backend must return immutable object versions.
-  The client never needs backend access keys.
-- An empty, managed Lance test table with the exact import schema:
+```python
+import hashlib
+import os
+from pangrova import Client
+from pangrova.files import FileClient, FileLocation
 
-  ```sql
-  CREATE TABLE pilot_lance.media.imported (
-      import_id VARCHAR,
-      source_row_id VARCHAR,
-      source_stage_id VARCHAR,
-      source_path VARCHAR,
-      source_version VARCHAR,
-      attachment FILE
-  );
-  ```
-
-  The public import job resolves the qualified table to its table-control
-  identity. An optional table-control UUID must agree with the name; do not
-  use a physical dataset UUID or a production table. The driver writes only
-  unique fixture-owned Stage paths and new import jobs.
-- Governed FILE storage, tenant policy, applicable private Worker transport
-  and independent REST/Flight/S3 trust settings. Configure normal
-  authenticated SDK credentials with the required isolated test privileges.
-
-Use the same-revision deployment evidence from
-[Live Python SDK acceptance](python-acceptance.md), with the Stage and
-destination table identities:
-
-```json
-{
-  "gitRevision": "<exact committed SHA>",
-  "imageDigest": "sha256:<exact deployment image digest>",
-  "coordinator": "https://coordinator.example.test",
-  "workers": [
-    {"id": "<worker-1>", "endpoint": "<worker-1 endpoint>"},
-    {"id": "<worker-2>", "endpoint": "<worker-2 endpoint>"}
-  ],
-  "stage": "pilot_lance.media.landing",
-  "destinationTable": "pilot_lance.media.imported"
-}
+with Client(os.environ["PANGROVA_URL"], token=os.environ["PANGROVA_TOKEN"]) as client:
+    files = FileClient(client, worker_origins=["https://worker.example.test:8081"],
+                       ca_file=os.environ.get("PANGROVA_FILE_CA"),
+                       chunk_bytes=1024 * 1024)
+    location = FileLocation("stages", "lake", "media", "landing", "videos/inspection.mp4")
+    version = files.stat(location)
+    digest = hashlib.sha256()
+    position = 0
+    with files.open_range(version) as chunks:
+        for chunk in chunks:
+            digest.update(chunk)
+            # A real consumer writes/processes this bounded chunk before advancing.
+            position += len(chunk)
+    assert position == version.size
+    print(digest.hexdigest())
 ```
 
-## Run the storage gate
+`FileVersion` records the current provider version, object size and observed
+entity tag. A fresh read checks that version before opening; an overwrite
+rejects the old version rather than substituting newer bytes. This is not an
+arbitrary historical-version retrieval API. To resume, the caller persists
+the exact observed version and acknowledged byte offset, then calls
+`open_range(version, start=offset, stop=...)` with a fresh grant. Range
+responses must match the requested offset, length and strong entity tag
+when available. Premature EOF, failed preconditions, expired grants and
+redirects fail explicitly. No partial transfer is retried automatically.
 
-From a clean committed checkout, set SDK authentication as documented for
-the live SDK runner. Set `PANGROVA_STAGE_CA` if the test backend needs a
-custom trusted CA. Supply new UUIDs on each isolated run.
+Chunks are limited to 8 MiB (default 1 MiB); the SDK does not concatenate
+them. Keep downstream processing bounded too. Metadata projection through SQL
+does not itself read media bytes. The
+bounded multipart writer described next uses the same governed FILE plane;
+the small live fixture below does not qualify arbitrary large uploads.
+
+## Upload a large file without collecting it in memory
+
+The executable example `examples/python/stream_file.py` supports an explicit
+multipart upload of a local nonempty file and a conditional streamed download.
+Its upload adapter uses the real Worker begin/part/complete/abort endpoints.
+It does not issue storage credentials, invent an upload status operation, or
+implicitly retry writes.
+
+```bash
+python examples/python/stream_file.py \
+  --kind stages --catalog lake --schema media --space landing \
+  --path videos/inspection.mp4 --worker-origin https://worker.example.test:8081 \
+  upload --source /approved/inspection.mp4 --content-type video/mp4 \
+  --receipt /private/new-upload-receipt.json
+```
+
+The source length is known before opening the session. The Worker offers
+64 MiB parts in the current cohort; the SDK streams one part at a time using
+bounded reads (1 MiB default, at most 8 MiB), keeps only exact provider part
+metadata, and requests a fresh signed write grant before each operation.
+Part count is bounded to 10,000. The source must remain unchanged and the
+caller must preserve the receipt securely.
+
+The receipt captures acknowledged parts and records intent before every part
+and completion request. The caller saves it atomically through the provided
+callback. If a part's response is ambiguous, the receipt remains marked
+uncertain and the adapter blocks accidental repeat/complete. The caller may
+explicitly abort a pre-completion session. If completion was attempted but
+the response is uncertain, both repeat completion and abort are blocked:
+reconcile operator/provider evidence instead. The existing Worker protocol
+does not expose a durable upload status/list-parts operation; a local receipt
+is not proof of restart-safe resumption. A successful response is an exact
+provider version receipt, which the caller may verify using conditional read.
+
+## Submit a managed Stage import
+
+An operator provisions an external, versioned S3 Stage and isolated managed
+Lance table whose first-cohort target is exactly one FILE MANAGED column:
+
+```sql
+CREATE EXTERNAL STAGE lake.media.landing
+  URL = 's3://approved-bucket/landing'
+  STORAGE_PROFILE = 'media_profile';
+
+CREATE TABLE lance.media.imported (attachment FILE MANAGED);
+```
+
+Provision the exact Stage incarnation UUID and destination table-control UUID
+using the actual administrative catalog identity; names are not UUIDs and the
+Lance physical dataset UUID is not a table-control identity. Bind the Stage
+import service to the actual authorized managed FILE backend in Coordinator
+configuration. The first cohort supports versioned S3 and managed Lance, not
+all object stores.
+
+```python
+import os
+from uuid import uuid4
+from pangrova import Client
+from pangrova.stage import StageClient, StageImportRequest
+
+with Client(os.environ["PANGROVA_URL"], token=os.environ["PANGROVA_TOKEN"]) as client:
+    jobs = StageClient(client)
+    # Persist this UUID and exact request before submitting; use the same
+    # request for explicit reconciliation of an uncertain acceptance.
+    request = StageImportRequest(
+        str(uuid4()), os.environ["PANGROVA_STAGE_ID"],
+        os.environ["PANGROVA_DESTINATION_TABLE_ID"],
+        ("images/inspection.png", "documents/report.pdf"),
+    )
+    status = jobs.submit_import(request)
+    if not status.terminal:
+        status = jobs.wait(request.import_id)
+
+    assert status.state == "PUBLISHED"
+    print(status.manifest_sha256)
+    with client.submit(
+        "SELECT attachment.mime_type, attachment.size, attachment.checksum "
+        "FROM lance.media.imported"
+    ).batches() as batches:
+        for batch in batches:
+            print(batch)
+        assert batches.terminal_status.state == "FINISHED"
+```
+
+The job stores immutable source discovery and exact publication evidence. This
+cohort does not synthesize source-lineage columns in the managed table or
+expose a publication snapshot ID in the public job status. Cancellation
+requests are intent acknowledgments rather than physical drain evidence.
+
+## Run the independent live storage gate
+
+The opt-in gate requires real Coordinator and at least two independent Workers
+from one committed source revision, reachable TLS data-plane origins, and
+the above isolated, empty destination. It uses a fresh installed SDK wheel
+and actual public REST, SQL, Native execution, Arrow Flight and versioned
+Stage PUT/range requests. It does not qualify inference, model training, or
+vector relevance.
+
+Provide a deployment evidence file as documented in
+[Live Python SDK acceptance](python-acceptance.md), including exact
+`stage`, `stageId`, `destinationTable` and `destinationControlId` fields.
+Use approved upload hosts and exact Worker FILE origins; configure
+`PANGROVA_STAGE_CA` and `PANGROVA_FILE_CA` where custom trust is needed.
 
 ```bash
 pangrova-client/pangrova-client-python/acceptance/run_multimodal.sh \
-  --stage pilot_lance.media.landing \
-  --destination pilot_lance.media.imported \
-  --run-id "$PILOT_IMPORT_UUID" \
-  --overwrite-import-id "$PILOT_OVERWRITE_UUID" \
+  --stage lake.media.landing --stage-id "$PANGROVA_STAGE_ID" \
+  --destination lance.media.imported --destination-id "$PANGROVA_DESTINATION_TABLE_ID" \
+  --run-id "$PILOT_IMPORT_UUID" --overwrite-import-id "$PILOT_OVERWRITE_UUID" \
   --deployment-evidence /approved/deployment-evidence.json \
-  --upload-host objectstore.example.test
+  --upload-host objectstore.example.test \
+  --worker-origin https://worker-one.example.test:8081 \
+  --worker-origin https://worker-two.example.test:8081
 ```
 
-Set an exact `--upload-host` for every approved object-store host. The
-driver never follows signed PUT redirects or logs a signed URL.
+The driver uploads seven deterministic, valid PNG/PDF/text fixtures to new
+isolated Stage paths, requires actual version receipts and conditional byte
+stream SHA matches, imports all files into managed storage, and verifies
+exact MIME, size, SHA and governed URI metadata via SQL. It then overwrites
+one source path, replays the original exact job UUID without changing the
+manifest or duplicating rows, and imports the new source version using a new
+UUID while preserving earlier managed FILE identities. Real queries must
+finish and physically drain, with actual Worker attempt evidence.
 
-## What counts as evidence
+The local contract fixtures do not qualify the deployed server. Historical
+Lance version retention, representative large-object write/GC, and data
+plane throughput are independent gates. The driver does not claim historical
+snapshot identity from an API that does not expose it.
 
-Seven deterministic fixtures include two valid PNG images, two single-page
-PDFs and three UTF-8 text files. The driver requires:
+### Observed performance diagnostics
 
-1. Real versioned Stage PUT receipts and complete durable import publication.
-2. Exact managed FILE identities, source version, MIME, size, checksum and
-   row identity through authenticated SQL/Flight.
-3. After source overwrite, replay of the original import UUID keeps the same
-   snapshot and FILE identities without duplicates.
-4. A new import UUID publishes the new source version; the old historical
-   Lance snapshot still returns the exact original FILE metadata.
-5. Actual successful and drained queries from qualified deployed Workers.
+Add `--metrics /approved/new-metrics.json` to retain same-revision diagnostic
+evidence from a successful run. The report contains actual elapsed times for
+Stage PUT/import/replay and metadata SQL, observed FILE stream bytes, chunk
+counts and maximum chunk size, sample latency percentiles, Python process
+peak RSS, software/platform versions and actual deployment image digest.
+`--projection-repeats` (default 3, maximum 10) executes the full FILE metadata
+struct and selected MIME/size/checksum with server-side image filter on the
+same deployment resources; results must exactly match the filtered baseline.
+Both elapsed-time sample series are recorded, not a claimed speedup.
 
-The local fixture/contract tests check PNG/PDF validity and receipt parsing;
-they do not qualify deployed storage. Metadata projection correctness alone
-does not measure physical storage bytes. Retrieval, external model
-qualification and training-framework evaluation are separate concerns and
-are not claimed by this driver.
+These are small-corpus diagnostics, not representative performance results.
+The report does not assert Worker memory, physical scan bytes, cache hit
+rate or model/retrieval quality. Representative scale, concurrency, cold/warm
+storage and controlled same-resource benchmark qualification remain separate.

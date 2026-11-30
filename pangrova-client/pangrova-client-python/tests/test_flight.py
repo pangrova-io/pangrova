@@ -3,12 +3,13 @@
 from contextlib import contextmanager
 from pathlib import Path
 import threading
+from time import sleep
 import unittest
 
 import pyarrow as pa
 import pyarrow.flight as flight
 
-from pangrova import Client, PangrovaError, QueryError, ResultEndpoint
+from pangrova import Client, PangrovaError, ProtocolError, QueryError, ResultEndpoint
 from test_client import CoordinatorFixture, coordinator
 
 
@@ -116,6 +117,50 @@ class FlightTest(unittest.TestCase):
                 self.assertIsNone(stream.terminal_status)
                 self.assertEqual(client._streams, set())
         self.assertFalse(any("until=TERMINAL" in p for _, p, _, _ in fixture.requests))
+
+    def test_recovered_acceptance_stream_cannot_reopen_stale_ticket(self):
+        fixture = CoordinatorFixture()
+        with result_server() as server:
+            receipt = fixture.receipt(None) | {"state": "RUNNING", "result_disposition": "STREAM",
+                "result_endpoint": {"host": "127.0.0.1", "port": server.port,
+                                    "ticket": "old-ticket", "protocol": "grpc"}}
+            with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
+                query = client.resume_query(receipt)
+                self.assertEqual(query.recover().disposition, "UNAVAILABLE")
+                with self.assertRaisesRegex(PangrovaError, "unavailable"):
+                    query.batches()
+            self.assertEqual(server.tickets, [])
+
+    def test_application_pause_obeys_query_deadline_and_closes(self):
+        fixture = CoordinatorFixture()
+        with result_server() as server:
+            fixture.override = lambda method, path, body: (
+                (200, fixture.receipt(body)) if path == "/v1/query/submit"
+                else (200, streaming_status(fixture, server)))
+            with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
+                with client.submit("SELECT id").batches(timeout=0.4) as stream:
+                    next(stream)
+                    sleep(0.45)
+                    with self.assertRaises(TimeoutError):
+                        next(stream)
+                    self.assertIsNone(stream.terminal_status)
+                    self.assertEqual(client._streams, set())
+
+    def test_flight_receive_frame_and_batch_bounds(self):
+        with result_server() as server:
+            server.schema = pa.schema([("payload", pa.binary())])
+            server.batches = [pa.record_batch([pa.array([b"x" * (256 * 1024)])], schema=server.schema)]
+            endpoint = ResultEndpoint("127.0.0.1", server.port, "large-ticket", "grpc")
+            with Client("http://127.0.0.1:1", allow_insecure=True, max_flight_message_bytes=32 * 1024) as client:
+                with self.assertRaisesRegex(Exception, "(?i)(larger|size|limit|received message)"):
+                    with client.open_result(endpoint) as stream:
+                        next(stream)
+                self.assertEqual(client._streams, set())
+            with Client("http://127.0.0.1:1", allow_insecure=True, max_batch_bytes=1024) as client:
+                with self.assertRaisesRegex(ProtocolError, "row or retained-byte limit"):
+                    with client.open_result(endpoint) as stream:
+                        next(stream)
+                self.assertEqual(client._streams, set())
 
     def test_independent_range_transport_releases_client_resources(self):
         with result_server() as server:

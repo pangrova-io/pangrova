@@ -144,6 +144,19 @@ class ClientTest(unittest.TestCase):
             self.assertEqual(query.cancel(), "ALREADY_TERMINAL")
         self.assertTrue(any(path.endswith("/receipt-recovery") for _, path, _, _ in fixture.requests))
 
+    def test_recovery_owner_unavailable_does_not_repeat_failed_request(self):
+        fixture = CoordinatorFixture()
+        def response(method, path, body):
+            if path == "/v1/query/submit":
+                return 200, fixture.receipt(body)
+            return 503, {"error_code": "QUERY_OWNER_UNAVAILABLE", "message": "owner unavailable"}
+        fixture.override = response
+        with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
+            query = client.submit("SELECT 1")
+            with self.assertRaises(RequestError):
+                query.wait(timeout=1)
+        self.assertEqual(sum(p.endswith("/receipt-recovery") for _, p, _, _ in fixture.requests), 1)
+
     def test_basic_auth_requires_explicit_insecure_transport_consent(self):
         fixture = CoordinatorFixture()
         with coordinator(fixture) as url:
@@ -197,6 +210,33 @@ class ClientTest(unittest.TestCase):
             self.assertEqual(client._request_json("DELETE", "/v1/fixture", accepted=(204,)), (204, {}))
             with self.assertRaises(RequestError):
                 client._request_json("DELETE", "/v1/fixture")
+
+    def test_nonterminal_drain_rejected_even_for_status(self):
+        fixture = CoordinatorFixture()
+        fixture.drained = True
+        with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
+            query = client.submit("SELECT 1")
+            with self.assertRaisesRegex(ProtocolError, "Nonterminal"):
+                query.status()
+
+    def test_invalid_auth_types_and_plaintext_opt_in(self):
+        for kwargs in ({"allow_insecure": 1}, {"allow_insecure": "yes"}, {"token": 123},
+                       {"username": "user", "password": 123}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                Client("https://localhost:1", **kwargs)
+
+    def test_nonfinite_and_truncated_json_rejected(self):
+        from pangrova._http import RestTransport
+
+        with self.assertRaisesRegex(ProtocolError, "Non-finite"):
+            RestTransport._decode(b'{"number":1e999}')
+        class Response:
+            headers = {"Content-Length": "100"}
+
+            def read(self, size):
+                return b'{"valid":true}'
+        with self.assertRaisesRegex(ProtocolError, "Truncated"):
+            RestTransport("https://localhost", None, None, None, None, False, 1024)._read(Response())
 
     def test_closed_client_rejects_requests(self):
         with Client("http://127.0.0.1:1", allow_insecure=True) as client:

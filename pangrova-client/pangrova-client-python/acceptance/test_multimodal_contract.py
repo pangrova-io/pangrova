@@ -53,26 +53,22 @@ class FixtureTest(unittest.TestCase):
 
     def test_managed_metadata_receipt_rejects_duplicate_and_mutated_row(self):
         items = pilot.corpus()
-        expected = {item.name: item for item in items}
-        versions = {item.name: f"version-{index}" for index, item in enumerate(items)}
-        rows = [{"source_path": item.name, "source_version": versions[item.name],
-                 "mime_type": item.mime, "size_bytes": len(item.data), "checksum": item.sha256,
-                 "file_uri": "pangrova-blob://v2/" + "a" * 64 + "/" + "b" * 64 + "/" + item.sha256,
-                 "source_row_id": f"row-{index}", "source_stage_id": "stage-id"}
-                for index, item in enumerate(items)]
-        self.assertEqual(len(items), len(pilot.verify_rows(rows, expected, versions)))
+        rows = [{"mime_type": item.mime, "size_bytes": len(item.data), "checksum": item.sha256,
+                 "file_uri": "pangrova-blob://v2/" + "a" * 64 + "/" + "b" * 64 + "/" + item.sha256}
+                for item in items]
+        self.assertEqual(len(items), len(pilot.verify_rows(rows, items)))
         changed = [dict(row) for row in rows]
-        changed[0]["source_version"] = "overwritten"
+        changed[0]["checksum"] = "overwritten"
         with self.assertRaises(AssertionError):
-            pilot.verify_rows(changed, expected, versions)
+            pilot.verify_rows(changed, items)
         changed = [dict(row) for row in rows]
         changed[0]["file_uri"] = "s3://raw/key"
         with self.assertRaises(AssertionError):
-            pilot.verify_rows(changed, expected, versions)
+            pilot.verify_rows(changed, items)
         changed = [dict(row) for row in rows]
-        changed[1]["source_row_id"] = changed[0]["source_row_id"]
+        changed[1] = changed[0]
         with self.assertRaises(AssertionError):
-            pilot.verify_rows(changed, expected, versions)
+            pilot.verify_rows(changed, items)
 
 
 if __name__ == "__main__":

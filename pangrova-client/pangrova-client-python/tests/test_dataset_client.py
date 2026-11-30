@@ -12,9 +12,9 @@ import pyarrow as pa
 import pyarrow.flight as flight
 
 from pangrova.client import Client
-from pangrova.errors import ProtocolError, RequestError
+from pangrova.errors import ProtocolError, RequestError, QueryError
 from pangrova.dataset import DatasetRangeExpired, DatasetReadError, DatasetRangeRequest
-from pangrova.dataset_client import get_materialized_dataset_manifest, open_dataset_range, iter_dataset_range
+from pangrova.dataset_client import get_materialized_dataset_manifest, open_dataset_range, iter_dataset_range, get_snapshot_dataset_manifest, open_snapshot_dataset
 
 
 class FixtureFlight(flight.FlightServerBase):
@@ -49,13 +49,14 @@ class FixtureRest:
         self.read_expiry_overrides = {}
         self.manifest = {
             "catalog": "lake", "schema": "training", "name": "samples", "version": 7,
-            "state": "PUBLISHED", "manifestSha256": "a" * 64, "schemaSha256": "b" * 64,
+            "state": "PUBLISHED", "readStrategy": "MATERIALIZED", "readCapability": "MATERIALIZED_RANGE", "manifestSha256": "a" * 64, "schemaSha256": "b" * 64,
             "columns": ["id", "label"], "splitRowCounts": {"all": 3},
             "orderVersion": "artifact-manifest-order-v1", "epoch": 0,
             "retentionUntilEpochMs": self.retention,
         }
         self.echo_changes = {}
         self.close_status = 204
+        self.snapshot_state = "FINISHED"
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -73,6 +74,11 @@ class FixtureRest:
 
             def do_GET(self):
                 owner.events.append(("GET", self.path))
+                if self.path.startswith("/v1/query/fixture-snapshot/state"):
+                    self._send(200, {"query_id": "fixture-snapshot", "state": owner.snapshot_state,
+                                     "result_disposition": "NONE", "version": 2, "drained": True,
+                                     **({"error": {"code": "FIXTURE_FAILURE"}} if owner.snapshot_state == "FAILED" else {})})
+                    return
                 if self.path != "/v1/training-datasets/lake/training/samples/versions/7":
                     self._send(404, {"code": "NOT_FOUND"})
                 else:
@@ -82,6 +88,13 @@ class FixtureRest:
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 owner.events.append(("POST", self.path, body))
                 owner.authorizations.append((self.path, self.headers.get("Authorization")))
+                if self.path.endswith("/open-snapshot"):
+                    owner.opened += 1
+                    self._send(200, {"manifestSha256": body["manifestSha256"], "readId": "fixture-snapshot",
+                                     "admissionDeadlineEpochMs": owner.read_expiry,
+                                     "resultEndpoint": {"host": "127.0.0.1", "port": owner.flight_server.port,
+                                                        "ticket": "fixture-range-ticket:0:3", "protocol": "grpc"}})
+                    return
                 if self.path == "/v1/training-datasets/next-page":
                     start, stop = body["start"], body["stop"]
                     page_stop, full_bytes, count = start, 0, 0
@@ -110,7 +123,7 @@ class FixtureRest:
             def do_DELETE(self):
                 owner.events.append(("DELETE", self.path))
                 owner.authorizations.append((self.path, self.headers.get("Authorization")))
-                if self.path.startswith("/v1/training-datasets/reads/fixture-read-"):
+                if self.path.startswith("/v1/training-datasets/reads/fixture-read-") or self.path == "/v1/training-datasets/reads/fixture-snapshot":
                     self._send(owner.close_status, None if owner.close_status == 204 else {"code": "CLOSE_FAILED"})
                 else:
                     self._send(404, {"code": "NOT_FOUND"})
@@ -340,6 +353,38 @@ class DatasetClientTest(unittest.TestCase):
                 list(stream)
         self.assertEqual(self.rest.opened, 0)
         self.assertEqual(self.flight_server.calls, 0)
+
+    def _snapshot(self, client):
+        self.rest.manifest.update(readStrategy="SNAPSHOT", readCapability="SNAPSHOT_SQL",
+                                  orderVersion=None, epoch=None, splitRowCounts=None, columns=["id"])
+        return get_snapshot_dataset_manifest(client, "lake", "training", "samples", 7)
+
+    def test_snapshot_stream_has_no_ordinal_contract_and_confirms_actual_query_terminal(self):
+        with self.rest.client() as client:
+            snapshot = self._snapshot(client)
+            self.assertFalse(hasattr(snapshot, "row_count"))
+            with self.assertRaisesRegex(ProtocolError, "not an ordered materialization"):
+                get_materialized_dataset_manifest(client, "lake", "training", "samples", 7)
+            with open_snapshot_dataset(client, snapshot) as stream:
+                self.assertEqual([x for b in stream for x in b.column("id").to_pylist()], [0, 1, 2])
+                self.assertEqual(stream.terminal_status.state, "FINISHED")
+            self.assertEqual(self.rest.events[-1], ("DELETE", "/v1/training-datasets/reads/fixture-snapshot"))
+            self.assertTrue(any(event[1].startswith("/v1/query/fixture-snapshot/state") for event in self.rest.events))
+
+    def test_snapshot_late_failure_and_early_close_do_not_claim_success(self):
+        with self.rest.client() as client:
+            snapshot = self._snapshot(client)
+            self.rest.snapshot_state = "FAILED"
+            with self.assertRaises(QueryError):
+                with open_snapshot_dataset(client, snapshot) as stream:
+                    for _ in stream:
+                        pass
+            self.assertIsNone(stream.terminal_status)
+            self.assertEqual(self.rest.events[-1][0], "DELETE")
+            with open_snapshot_dataset(client, snapshot) as stream:
+                self.assertEqual(next(stream).num_rows, 2)
+            self.assertIsNone(stream.terminal_status)
+            self.assertEqual(self.rest.events[-1][0], "DELETE")
 
     def test_pending_or_changed_manifest_is_not_admitted(self):
         self.rest.manifest["state"] = "RETIRED"

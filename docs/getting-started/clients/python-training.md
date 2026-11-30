@@ -10,9 +10,38 @@ manifest-bound ordinal ranges, column projection and bounded page planning.
 External frameworks own distributed worker assignment, shuffle, batching,
 prefetch, training checkpoints and model state.
 
-The current server exposes the published artifact-backed version lifecycle
-through its Training Dataset SQL and REST contracts. The SDK presents a
-framework-neutral range interface; it does not install or import PyTorch.
+The current server exposes the Dataset lifecycle through its Training Dataset
+SQL and REST names. It supports distinct read strategies:
+
+- `SNAPSHOT`: reference a retained source and stream the defined SQL projection
+  without duplicating data. The query must confirm terminal success after
+  Flight EOF; no ordinal order, count or range resume is promised.
+- `MATERIALIZED`: explicitly export immutable, ordered artifacts; the exact
+  range and ordinal protocol below applies only to this strategy.
+
+The SDK does not install or import PyTorch.
+
+## Logical retained snapshot
+
+```python
+import os
+from pangrova import Client
+from pangrova.dataset_client import get_snapshot_dataset_manifest, open_snapshot_dataset
+
+with Client(os.environ["PANGROVA_URL"], token=os.environ["PANGROVA_TOKEN"]) as client:
+    snapshot = get_snapshot_dataset_manifest(client, "lake", "analytics", "samples", 1)
+    with open_snapshot_dataset(client, snapshot) as batches:
+        for batch in batches:
+            print(batch.num_rows)
+        assert batches.terminal_status.state == "FINISHED"
+```
+
+The direct read uses the configured authenticated ingress to observe the
+ordinary query ID. The current open-snapshot response does not carry a signed
+HA route receipt: owner unavailability fails the read rather than guessing a
+replacement route or reopening the ticket.
+
+## Ordered materialized range
 
 ```python
 import os
@@ -52,3 +81,37 @@ does not assert physical drain or object deletion.
 Local tests verify real loopback HTTP/Flight protocol behavior. A deployed
 same-revision acceptance run is separately required; see
 [Live Python SDK acceptance](python-acceptance.md).
+
+## External PyTorch consumption
+
+Pangrova does not run the trainer. Install PyTorch separately in your own
+application environment along with the SDK's Arrow extra. The runnable
+`examples/python/pytorch_arrow.py` example receives a JSON array of
+application-assigned disjoint SELECT statements (one per DataLoader worker).
+For example, with a single process and an existing numeric table:
+
+```json
+["SELECT feature, label FROM lake.analytics.numeric_samples"]
+```
+
+```bash
+python examples/python/pytorch_arrow.py --queries /approved/queries.json \
+  --column feature --column label --workers 0
+```
+
+The example opens one process-local Client per DataLoader iterator, pulls one
+Arrow RecordBatch, validates nonnull numeric projection and converts only
+that batch to tensors. PyTorch's DataLoader uses `batch_size=None` because a
+RecordBatch is already a batch, with external-worker prefetch limited in the
+example. Increasing worker count requires explicitly disjoint caller queries
+and appropriate cluster memory/concurrency allocation; the SDK does not
+infer sharding or create identical readers on every worker.
+
+For deterministic materialized data, callers can instead assign separate
+nonoverlapping ordinal ranges through `DatasetRangeRequest`; the application
+owns those assignments and durable consumed positions. A direct snapshot SQL
+read does not promise global order or restart ordinals. Image/audio/document
+bytes should be streamed through the authorized FILE chunk reader into a
+bounded external decoder or sink, not accumulated or converted to a giant
+tensor. Model state, optimizer/checkpoint, shuffle and distributed training
+remain the application's responsibility.

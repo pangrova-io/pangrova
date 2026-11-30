@@ -107,7 +107,9 @@ The driver uses the actual authenticated SQL and Flight entry points to verify:
   changing or losing the first version.
 - Caller-owned ordinal resume across independently authenticated bounded ranges,
   with exact duplicate-free coverage.
-- Retirement of both test versions and rejection of further range reads.
+- A third logical retained snapshot read, ordinary query terminal success and
+  retirement; no ordinal guarantee.
+- Retirement of the two materialized versions and rejection of further range reads.
 
 Only `LIVE P1 ACCEPTANCE PASSED` with a successful process exit constitutes
 a complete harness pass; dependency installation or fixture tests alone do not.
@@ -115,7 +117,7 @@ a complete harness pass; dependency installation or fixture tests alone do not.
 ## Cleanup and limitations
 
 The driver logs a uniquely generated Training Dataset name before creating it.
-On success it retires only those two generated versions. If any phase fails,
+On success it retires only those three generated versions. If any phase fails,
 record the failing phase, inspect the logged name with
 `DESCRIBE TRAINING DATASET <name> VERSION <version>`, and retire the versions
 that were actually created. A failure must not be hidden by cleanup retries.
@@ -124,5 +126,5 @@ Retirement denies new reads but does not prove physical release, object
 deletion, or pin cleanup. Do not drop the source table or remove export objects
 until the deployment has verified retention expiry, physical read drain and
 pin release. Cross-host placement, provider object lifecycle, representative
-training scale, recovery, upgrade/rollback and GC qualification remain separate
+data scale, recovery, upgrade/rollback and GC qualification remain separate
 P0/P1 production gates.

@@ -59,11 +59,21 @@ class Client:
                  flight_ca_file: str | None = None,
                  flight_certificate_file: str | None = None,
                  flight_key_file: str | None = None,
-                 max_response_bytes: int = 16 * 1024 * 1024):
+                 max_response_bytes: int = 16 * 1024 * 1024,
+                 max_flight_message_bytes: int = 64 * 1024 * 1024,
+                 max_batch_bytes: int = 64 * 1024 * 1024,
+                 max_batch_rows: int = 65_536):
         self.timeout = _positive(timeout, "timeout")
         self.query_timeout = _positive(query_timeout, "query_timeout")
         if type(max_response_bytes) is not int or max_response_bytes <= 0:
             raise ValueError("max_response_bytes must be a positive integer")
+        for name, value in (("max_flight_message_bytes", max_flight_message_bytes),
+                            ("max_batch_bytes", max_batch_bytes), ("max_batch_rows", max_batch_rows)):
+            if type(value) is not int or not 0 < value <= 2_147_483_647:
+                raise ValueError(f"{name} must be a positive signed 32-bit integer")
+        self._max_flight_message_bytes = max_flight_message_bytes
+        self._max_batch_bytes = max_batch_bytes
+        self._max_batch_rows = max_batch_rows
         if (flight_certificate_file is None) != (flight_key_file is None):
             raise ValueError("Flight mutual TLS requires both certificate and private key")
         self._rest = RestTransport(coordinator_url, token, username, password,
@@ -145,7 +155,8 @@ class Client:
         stream = FlightBatchStream(endpoint, timeout=self.query_timeout if timeout is None else _positive(timeout, "timeout"),
             allow_insecure=self._allow_insecure, root_certificates=self._flight_ca,
             certificate_chain=self._flight_certificate, private_key=self._flight_key,
-            on_close=self._streams.discard)
+            on_close=self._streams.discard, max_message_bytes=self._max_flight_message_bytes,
+            max_batch_bytes=self._max_batch_bytes, max_batch_rows=self._max_batch_rows)
         self._streams.add(stream)
         return stream
 
@@ -272,7 +283,7 @@ class Query:
                 status = self.recover(timeout=remaining) if recovering else self._read_status(target,
                     min(5000, max(0, int(min(remaining, self._client.timeout) * 500))), remaining)
             except RequestError as exc:
-                if exc.code == "QUERY_OWNER_UNAVAILABLE" and self._owner is not None and self._owner.route_ticket:
+                if not recovering and exc.code == "QUERY_OWNER_UNAVAILABLE" and self._owner is not None and self._owner.route_ticket:
                     recovering = True
                     continue
                 if recovering and exc.code == "QUERY_RECOVERY_PENDING":
@@ -338,7 +349,10 @@ class Query:
         deadline = monotonic() + (self._client.query_timeout if timeout is None else _positive(timeout, "timeout"))
         # Acceptance is ordinarily PENDING; wait for stream readability before
         # waiting for completion, because bounded Worker output needs a reader.
-        status = self._receipt if self._receipt.disposition == "STREAM" else self._wait_deadline("RESULT_OR_TERMINAL", deadline)
+        # Always consult the current owner/recovered outcome, even if the
+        # original acceptance advertised a stream. Saved receipts and a prior
+        # recovery may refer to an endpoint whose execution already retired.
+        status = self._wait_deadline("RESULT_OR_TERMINAL", deadline)
         _require_success(status)
         if status.disposition == "UNAVAILABLE":
             raise PangrovaError("Recovered query result stream is unavailable")
@@ -349,7 +363,10 @@ class Query:
             return QueryBatchStream(self, None, deadline, terminal)
         if status.endpoint is None:
             raise ProtocolError("Readable query result has no endpoint")
-        stream = self._client.open_result(status.endpoint, timeout=_positive(deadline - monotonic(), "remaining query timeout"))
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"Query {self.query_id} result deadline exceeded")
+        stream = self._client.open_result(status.endpoint, timeout=remaining)
         return QueryBatchStream(self, stream, deadline, None)
 
 
@@ -376,6 +393,8 @@ class QueryBatchStream:
         return self._terminal
 
     def __enter__(self) -> QueryBatchStream:
+        if self._closed and self._terminal is None:
+            raise PangrovaError("Query result is closed")
         return self
 
     def __exit__(self, exc_type, exc, traceback) -> None:
@@ -390,12 +409,19 @@ class QueryBatchStream:
         if self._closed:
             raise PangrovaError("Query result is closed")
         try:
+            if monotonic() >= self._deadline:
+                raise TimeoutError(f"Query {self._query.query_id} result deadline exceeded")
             batch = next(self._stream)
+            if monotonic() >= self._deadline:
+                raise TimeoutError(f"Query {self._query.query_id} result deadline exceeded")
         except StopIteration:
             self._closed = True
             terminal = self._query._wait_deadline("TERMINAL", self._deadline)
             _require_success(terminal)
             self._terminal = terminal
+            raise
+        except BaseException as primary:
+            _close_preserving(self.close, primary)
             raise
         return batch
 
