@@ -119,11 +119,11 @@ TEST(AdaptiveBatchSizerTest, ComputeOptimalCustomTargetBytes) {
 // R18.4: Boundary clamping
 TEST(AdaptiveBatchSizerTest, ComputeOptimalClampedToMin) {
   AdaptiveBatchSizer sizer;
-  // Very small target_bytes forces result below min.
-  // 1 BIGINT = 8 bytes/row. 100 bytes / 8 = 12 → clamped to 256.
+  // A byte target smaller than the estimated width still permits one row.
+  // A small but attainable target must not be inflated to a 256-row floor.
   auto row_type = ROW({"id"}, {BIGINT()});
-  auto result = sizer.computeOptimalBatchSize(row_type, 100);
-  EXPECT_EQ(result, kMinBatchRows);
+  EXPECT_EQ(sizer.computeOptimalBatchSize(row_type, 100), 12);
+  EXPECT_EQ(sizer.computeOptimalBatchSize(row_type, 1), kMinBatchRows);
 }
 
 TEST(AdaptiveBatchSizerTest, ComputeOptimalClampedToMax) {
@@ -170,7 +170,9 @@ TEST(AdaptiveBatchSizerTest, MemoryPressureFloorsAtMin) {
   sizer.adjustForMemoryPressure(0.90);  // 256
   EXPECT_EQ(sizer.getCurrentBatchSize(), 256);
 
-  sizer.adjustForMemoryPressure(0.90);  // 128 → clamped to 256
+  sizer.adjustForMemoryPressure(0.90);
+  EXPECT_EQ(sizer.getCurrentBatchSize(), 128);
+  for (int i = 0; i < 10; ++i) sizer.adjustForMemoryPressure(0.90);
   EXPECT_EQ(sizer.getCurrentBatchSize(), kMinBatchRows);
 }
 
@@ -280,15 +282,13 @@ TEST(AdaptiveBatchSizerTest, FullPressureRecoveryCycle) {
   // 8 bytes/row. 16384 / 8 = 2048.
   EXPECT_EQ(sizer.getCurrentBatchSize(), 2048);
 
-  // Pressure: 2048 → 1024 → 512 → 256 (min).
+  // Pressure: 2048 → 1024 → 512 → 256.
   sizer.adjustForMemoryPressure(0.90);
   EXPECT_EQ(sizer.getCurrentBatchSize(), 1024);
   sizer.adjustForMemoryPressure(0.90);
   EXPECT_EQ(sizer.getCurrentBatchSize(), 512);
   sizer.adjustForMemoryPressure(0.90);
   EXPECT_EQ(sizer.getCurrentBatchSize(), 256);
-  sizer.adjustForMemoryPressure(0.90);
-  EXPECT_EQ(sizer.getCurrentBatchSize(), 256);  // Stays at min.
 
   // Recovery: 256 → 320 → 400 → 500 → 625 → 781 → 976 → 1220→2048
   sizer.adjustForMemoryPressure(0.50);
@@ -311,6 +311,31 @@ TEST(AdaptiveBatchSizerTest, FullPressureRecoveryCycle) {
   EXPECT_EQ(sizer.getCurrentBatchSize(), 1906);
   sizer.adjustForMemoryPressure(0.50);
   EXPECT_EQ(sizer.getCurrentBatchSize(), 2048);  // Caps at optimal.
+}
+
+TEST(AdaptiveBatchSizerTest, ObservedWidthPreservesConfiguredTargetAndLaterWideBatches) {
+  AdaptiveBatchSizer sizer;
+  sizer.computeOptimalBatchSize(ROW({"payload"}, {VARCHAR()}), 1024);
+  sizer.calibrate(1024, 16);
+  EXPECT_EQ(sizer.getOptimalBatchSize(), 16);
+  sizer.calibrate(16 * 1024, 16);
+  EXPECT_EQ(sizer.getOptimalBatchSize(), 1);
+  sizer.calibrate(16, 16);
+  EXPECT_EQ(sizer.getOptimalBatchSize(), 1);
+}
+
+TEST(AdaptiveBatchSizerTest, RemoteLatencyCannotUndoBackpressureOrExceedByteTarget) {
+  AdaptiveBatchSizer sizer;
+  sizer.computeOptimalBatchSize(ROW({"payload"}, {BIGINT()}), 8192);
+  sizer.adjustForMemoryPressure(0.90);
+  EXPECT_EQ(sizer.getCurrentBatchSize(), 512);
+  sizer.adjustForIOLatency(150);
+  EXPECT_EQ(sizer.getCurrentBatchSize(), 512);
+  sizer.adjustForMemoryPressure(0.20);
+  sizer.adjustForIOLatency(150);
+  EXPECT_EQ(sizer.getCurrentBatchSize(), 1024);
+  sizer.adjustForIOLatency(150);
+  EXPECT_EQ(sizer.getCurrentBatchSize(), 1024);
 }
 
 }  // namespace

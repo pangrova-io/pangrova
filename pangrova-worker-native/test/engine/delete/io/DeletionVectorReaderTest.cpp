@@ -13,6 +13,10 @@
 #include <roaring.hh>
 
 #include "engine/delete/io/DeletionVectorReader.h"
+#include "engine/delete/io/PuffinRangeReader.h"
+#include "engine/resource/TaskObjectReadBudget.h"
+#include "engine/velox/connector/MetadataReadContext.h"
+#include "velox/common/file/FileSystems.h"
 
 namespace pangrova::delete_filter::io {
 namespace {
@@ -62,6 +66,64 @@ std::string buildPaimonDVFile(const roaring::Roaring& bitmap) {
 }
 
 // Actual pinned Iceberg BaseDVFileWriter output, including a 64-bit position.
+TEST(DeletionVectorReaderTest, ReadsOnlyHeaderFooterAndSelectedSdkBlobAcross64BitObject) {
+  const auto fixture = sdkPuffin("multiple");
+  uint64_t bytes = 0;
+  auto direct = [&](uint64_t offset, uint64_t length) {
+    bytes += length;
+    return fixture.substr(offset, length);
+  };
+  const auto footer = PuffinRangeReader::footer(fixture.size(), direct);
+  const auto selected = PuffinRangeReader::bitmap(fixture.size(), footer.dataEnd, 4, 42, direct);
+  const auto expectedBytes = bytes;
+  EXPECT_EQ(selected, fixture.substr(4, 42));
+  EXPECT_LT(expectedBytes, fixture.size());
+
+  constexpr uint64_t gap = 5ULL * 1024 * 1024 * 1024;
+  uint64_t calls = 0;
+  bytes = 0;
+  auto large = [&](uint64_t offset, uint64_t length) {
+    ++calls;
+    bytes += length;
+    return fixture.substr(offset >= gap + footer.dataEnd ? offset - gap : offset, length);
+  };
+  const auto largeFooter = PuffinRangeReader::footer(gap + fixture.size(), large);
+  EXPECT_EQ(largeFooter.json, footer.json);
+  EXPECT_EQ(largeFooter.dataEnd, gap + footer.dataEnd);
+  EXPECT_EQ(PuffinRangeReader::bitmap(gap + fixture.size(), largeFooter.dataEnd, 4, 42, large), selected);
+  EXPECT_EQ(calls, 4);
+  EXPECT_EQ(bytes, expectedBytes);
+}
+
+TEST(DeletionVectorReaderTest, CompleteTaskReaderNeverRequestsTheWholeSdkContainer) {
+  TempFile fixture(sdkPuffin("multiple"));
+  // Smaller than the 596-byte SDK file. A whole-object read must fail its grant.
+  constexpr uint64_t kGrantedBytes = 532;
+  auto owner = std::make_shared<resource::TaskObjectReadBudget>(kGrantedBytes);
+  facebook::velox::filesystems::registerLocalFileSystem();
+  pangrova::velox::MetadataReadContext reads(owner, {});
+  const auto result = DeletionVectorReader::readIcebergDV(fixture.path(), "s3://fixture/a.parquet", &reads);
+  EXPECT_TRUE(result.contains(1U));
+  EXPECT_EQ(result.cardinality(), 1);
+  const auto counters = owner->snapshot();
+  EXPECT_EQ(counters.payload_calls, 4);
+  EXPECT_EQ(counters.requested_bytes, kGrantedBytes);
+  EXPECT_EQ(counters.returned_bytes, kGrantedBytes);
+  EXPECT_EQ(counters.failed_calls, 0);
+  EXPECT_EQ(owner->activeReads(), 0);
+}
+
+TEST(DeletionVectorReaderTest, RejectsOversizedBitmapBeforeObjectRead) {
+  bool called = false;
+  auto read = [&](uint64_t, uint64_t) {
+    called = true;
+    return std::string{};
+  };
+  EXPECT_THROW(PuffinRangeReader::bitmap(1ULL << 32, 1ULL << 32, 4,
+      PuffinRangeReader::kMaximumBitmapBytes + 1, read), std::runtime_error);
+  EXPECT_FALSE(called);
+}
+
 TEST(DeletionVectorReaderTest, ReadsSdkDeletionVectorContainer) {
   const auto path = std::filesystem::path(__FILE__).parent_path().parent_path()
       / "fixtures/iceberg-sdk-multiple-dv.puffin";

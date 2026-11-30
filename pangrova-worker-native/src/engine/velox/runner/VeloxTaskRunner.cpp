@@ -23,6 +23,7 @@
 #include "engine/velox/runner/TaskStatsEncoding.h"
 #include "engine/result/FlightResultServer.h"
 #include "engine/result/ResultPayloadProducer.h"
+#include "engine/result/ResultFrameCredit.h"
 #include "capabilities/capability/LogicalTypeContract.h"
 
 // Logging for dynamic filter injection warnings.
@@ -196,7 +197,11 @@ VeloxTaskRunner::VeloxTaskRunner(
   if (config_.is_result_task) {
     result_ownership_ = std::make_shared<result::ResultOwnershipState>();
     result_queue_ = std::make_shared<result::ResultPayloadQueue>(
-        config_.serialized_output_buffer_threshold_bytes);
+        config_.serialized_output_buffer_threshold_bytes, [](std::function<void()> work) {
+          auto executor = pangrova::jni::globalExecutor();
+          VELOX_CHECK_NOT_NULL(executor);
+          executor->add(std::move(work));
+        });
   }
   if (!output_queue && !config_.is_result_task) {
     throw std::invalid_argument(
@@ -470,25 +475,14 @@ void VeloxTaskRunner::start(const std::vector<split::SplitConfig>& splits) {
       if (!self || !rows || rows->size() == 0 || self->cancelled_.load()) {
         return facebook::velox::exec::BlockingReason::kNotBlocked;
       }
-      // Count work that races cancellation before there is an IPC frame.
-      // A revoked attempt cannot start another allocation or publish drain early.
-      if (!self->result_ownership_->tryAcquireBatch()) {
-        return facebook::velox::exec::BlockingReason::kNotBlocked;
-      }
-      const auto preparation = folly::makeGuard([&] { self->result_ownership_->releaseBatch(); });
-      auto prepared = self->result_producer_->prepare(rows, self->velox_task_);
-      VELOX_USER_CHECK(prepared.ok(), "Cannot encode result payload: {}", prepared.status().ToString());
-      auto frames = std::move(*prepared);
-      if (frames.size() == 1) {
-        const auto pushed = self->result_queue_->tryPush(frames.front());
-        if (pushed.status().IsCancelled()) return facebook::velox::exec::BlockingReason::kNotBlocked;
-        VELOX_USER_CHECK(pushed.ok(), "Cannot publish result payload: {}", pushed.status().ToString());
-        if (*pushed) return facebook::velox::exec::BlockingReason::kNotBlocked;
-      }
+      auto source = self->result_producer_->source(rows, self->velox_task_);
+      if (source.status().IsCancelled()) return facebook::velox::exec::BlockingReason::kNotBlocked;
+      VELOX_USER_CHECK(source.ok(), "Cannot retain result source: {}", source.status().ToString());
       VELOX_CHECK_NOT_NULL(future);
       auto [promise, resume] = facebook::velox::makeVeloxContinuePromiseContract("Result Flight credit");
       auto wake = std::make_shared<facebook::velox::ContinuePromise>(std::move(promise));
-      const auto queued = self->result_queue_->pushOrDefer(std::move(frames),
+      const auto queued = self->result_queue_->submit(
+          self->result_producer_->maximumFrameBytes(), std::move(*source),
           [wake](const arrow::Status&) { wake->setValue(); });
       if (queued.IsCancelled()) return facebook::velox::exec::BlockingReason::kNotBlocked;
       VELOX_USER_CHECK(queued.ok(), "Cannot queue result payload: {}", queued.ToString());
@@ -796,7 +790,8 @@ void VeloxTaskRunner::start(const std::vector<split::SplitConfig>& splits) {
       info.queue = result_queue_;
       result_producer_ = std::make_unique<result::ResultPayloadProducer>(
           *config_.canonical_output_schema, info.wire_schema, info.result_column_types,
-          info.pool, result_ownership_);
+          info.pool, result_ownership_, result::ResultFrameCredit::limit(
+              config_.serialized_output_buffer_threshold_bytes, columnar::kMaximumBatchStreamBytes));
       // Direct runner tests have no executor registry owner. Canonical Task
       // execution always binds a positive handle before the runner is built.
       if (config_.executor_handle > 0) {

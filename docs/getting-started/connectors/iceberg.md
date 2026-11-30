@@ -176,7 +176,12 @@ unqualified equality deletes and unknown delete types; they cannot silently skip
 filtering or enter the experimental equality reader through a direct split.
 
 Iceberg v3 deletion-vector reads select the Puffin blob by its referenced data
-file and preserve 64-bit row positions. Readers validate the container, payload
+file and preserve 64-bit row positions. Native reads the header, fixed tail,
+footer and selected blob through the same file handle; unrelated packed blobs
+are not downloaded. The serialized JSON footer is limited to 64 MiB and the
+selected serialized bitmap to 256 MiB. Oversized inputs fail before a request
+for that range. These are per-input limits, not a guarantee on decoded bitmap
+memory or aggregate query RSS. Readers validate the container, payload
 length, IEEE CRC-32 and cardinality before applying deletes. Ambiguous or missing
 blob identity and corrupt payloads fail the query; compressed Puffin footers and
 compressed DV blobs are currently rejected explicitly.

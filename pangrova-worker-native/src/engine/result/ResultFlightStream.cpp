@@ -1,7 +1,8 @@
 #include "engine/result/FlightResultServer.h"
 #include "engine/result/ResultPayloadQueue.h"
+#include "engine/result/ResultFrameCredit.h"
+#include "engine/columnar/CanonicalBatchStream.h"
 
-#include <arrow/ipc/dictionary.h>
 #include <arrow/util/key_value_metadata.h>
 #include <folly/ScopeGuard.h>
 
@@ -61,12 +62,24 @@ class ResultFlightStream final : public arrow::flight::FlightDataStream {
 
   arrow::Result<FlightPayload> GetSchemaPayload() override {
     if (!live()) return fail(arrow::Status::Cancelled("Result authority was revoked or expired"));
-    FlightPayload payload;
-    const arrow::ipc::DictionaryFieldMapper mapper(*display_);
-    auto status = arrow::ipc::GetSchemaPayload(*display_, arrow::ipc::IpcWriteOptions::Defaults(),
-        mapper, &payload.ipc_message);
-    if (!status.ok()) return fail(status);
-    return payload;
+    if (schema_frame_) return schema_frame_.flightPayload();
+    // Schema must precede data, even when every data credit is occupied.
+    // Keep its independently bounded owner in the actual task pool; do not
+    // charge it against a data queue that the reader has not started draining.
+    if (!info_.ownership->tryAcquireBatch()) {
+      return fail(arrow::Status::Cancelled("Result schema authority was revoked"));
+    }
+    const auto preparation = folly::makeGuard([this] { info_.ownership->releaseBatch(); });
+    try {
+      const auto limit = ResultFrameCredit::limit(info_.queue->windowBytes(), columnar::kMaximumBatchStreamBytes);
+      auto frame = ResultPayloadQueue::Frame::encodeSchema(*display_, limit, info_.pool, info_.ownership);
+      if (!frame.ok()) return fail(frame.status());
+      if (!live()) return fail(arrow::Status::Cancelled("Result schema authority was revoked or expired"));
+      schema_frame_ = std::move(*frame);
+      return schema_frame_.flightPayload();
+    } catch (const std::exception& error) {
+      return fail(arrow::Status::IOError("Result schema serialization failed: ", error.what()));
+    }
   }
 
   arrow::Result<FlightPayload> Next() override {
@@ -117,6 +130,7 @@ class ResultFlightStream final : public arrow::flight::FlightDataStream {
         }
       }
     }
+    schema_frame_ = ResultPayloadQueue::Frame{};
     info_.ownership->revokeAuthority();
     info_.queue->abort(arrow::Status::Cancelled("Result Flight reader closed"));
     info_.ownership->revokeAndClearQueue();
@@ -159,6 +173,7 @@ class ResultFlightStream final : public arrow::flight::FlightDataStream {
   const arrow::flight::ServerCallContext* context_;
   const std::chrono::steady_clock::time_point opened_at_ = std::chrono::steady_clock::now();
   protocol::v2::NativeResultDeliveryStats delivery_;
+  ResultPayloadQueue::Frame schema_frame_;
   bool eof_ = false;
   bool closed_ = false;
   arrow::Status failure_;

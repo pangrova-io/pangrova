@@ -255,7 +255,7 @@ void PangrovaVeloxDataSource::addSplit(
 
   // Reset batch calibration for the new split — different files may have
   // different actual row widths (e.g., different VARCHAR lengths).
-  batch_calibrated_ = false;
+  batch_sizer_.beginSplit();
 
   if (splitConfig.system_table.has_value()) {
     const MetadataReadContext reads(read_budget_, cancellation_token_, splitConfig.file_system_config);
@@ -1234,7 +1234,14 @@ std::optional<facebook::velox::RowVectorPtr> PangrovaVeloxDataSource::next(
       return facebook::velox::RowVectorPtr(nullptr);
     }
     completed_rows_ += rowVector->size();
-    completed_bytes_ += rowVector->estimateFlatSize();
+    const auto flatSize = rowVector->estimateFlatSize();
+    completed_bytes_ += flatSize;
+    batch_sizer_.calibrate(static_cast<int64_t>(flatSize), static_cast<int64_t>(rowVector->size()));
+    auto* parent = pool_->parent();
+    if (parent && parent->capacity() > 0) {
+      batch_sizer_.adjustForMemoryPressure(
+          static_cast<double>(parent->reservedBytes()) / static_cast<double>(parent->capacity()));
+    }
     facebook::velox::VectorPtr datasetPositions;
     if (!physical_lance_file_) {
       auto channel = rowVector->type()->asRow().getChildIdxIfExists(kPhysicalRowPositionColumnName);
@@ -1311,15 +1318,9 @@ std::optional<facebook::velox::RowVectorPtr> PangrovaVeloxDataSource::next(
   auto flatSize = rowVector->estimateFlatSize();
   completed_bytes_ += flatSize;
 
-  // Calibrate batch sizer with actual row width from the first batch.
-  // Replaces the schema-based estimate (which uses fixed 32 bytes for
-  // VARCHAR) with the real average row width observed in data.
-  if (!batch_calibrated_) {
-    batch_sizer_.calibrate(
-        static_cast<int64_t>(flatSize),
-        static_cast<int64_t>(rowVector->size()));
-    batch_calibrated_ = true;
-  }
+  // A later variable-width batch can be larger than the first. Keep the
+  // observed width conservative for the split, without changing its byte target.
+  batch_sizer_.calibrate(static_cast<int64_t>(flatSize), static_cast<int64_t>(rowVector->size()));
 
   // Heuristic memory pressure check with hysteresis: halve batch size
   // above high watermark, recover below low watermark, hold steady in

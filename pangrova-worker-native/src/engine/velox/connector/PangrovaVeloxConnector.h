@@ -283,7 +283,6 @@ class PangrovaVeloxDataSource : public facebook::velox::connector::DataSource {
   // use within this DataSource instance.
   AdaptiveBatchSizer batch_sizer_;
   // True after the first batch calibrates batch_sizer_ with actual row width.
-  bool batch_calibrated_ = false;
 
   // Partition column values from the current split (Iceberg or Paimon).
   // Used by injectPartitionColumns() in next() to synthesize constant

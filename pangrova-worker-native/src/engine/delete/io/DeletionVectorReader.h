@@ -1,8 +1,5 @@
-// DeletionVectorReader: Reads deletion vector files for both Iceberg v3
-// (Puffin format with Roaring Bitmap payload) and Paimon (raw Roaring
-// Bitmap bytes). Shared utility reusable across both connectors.
-//
-// All I/O uses Velox FileSystem API (supports S3/HDFS/GCS/Local).
+// Read Iceberg v3 deletion vectors and standalone portable Roaring bitmaps.
+// Task-owned I/O goes through the admitted metadata read context.
 //
 // Placement: delete/io/ — file reading and caching utilities.
 #pragma once
@@ -16,16 +13,6 @@ class MetadataReadContext;
 }
 
 namespace pangrova::delete_filter::io {
-
-// Puffin file constants (Iceberg v3 deletion vector container format).
-// Puffin spec: https://iceberg.apache.org/puffin-spec/
-struct PuffinConstants {
-  // Magic bytes at file start and end: "PFA1" (4 bytes).
-  static constexpr char kMagic[] = "PFA1";
-  static constexpr size_t kMagicSize = 4;
-  // Footer fixed fields: footer_payload_size (4) + flags (4) + magic (4).
-  static constexpr size_t kFooterFixedSize = 12;
-};
 
 // Reads deletion vector files and returns Roaring Bitmaps.
 //
@@ -56,11 +43,6 @@ class DeletionVectorReader {
   static roaring::Roaring readRawRoaringBitmap(const std::string& filePath);
 
  private:
-  // Read entire file content via Velox FileSystem API.
-  // Supports local, S3, HDFS, GCS paths based on registered filesystems.
-  static std::string readFileBytes(const std::string& filePath,
-      const pangrova::velox::MetadataReadContext* reads);
-
   // Parse Puffin footer to extract blob metadata.
   // Returns the offset and length of the matching blob payload.
   struct BlobLocation {
@@ -69,13 +51,7 @@ class DeletionVectorReader {
     uint64_t cardinality;
   };
   static BlobLocation parsePuffinFooter(
-      const std::string& fileContent, const std::string& dataFilePath);
-
-  // Validate Puffin magic bytes at the given offset.
-  static void validatePuffinMagic(
-      const std::string& data,
-      size_t offset,
-      const std::string& context);
+      const std::string& json, uint64_t blobEnd, const std::string& dataFilePath);
 };
 
 }  // namespace pangrova::delete_filter::io

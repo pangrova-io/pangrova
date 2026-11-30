@@ -99,3 +99,47 @@ All ranges returned the expected bytes. Both HEAD and conditional openRange curr
 - Cleanup must check all independent owners (source snapshots, FILE references, publication/write intents, admitted reads) against the exact physical receipt. Logical pointer removal or cache eviction cannot authorize physical deletion.
 
 Acceptance requires actual 64 MiB and 5 GiB objects, 512-byte ranges around the 4 GiB boundary and EOF, exact provider bytes and RSS/cgroup measurement. Test concurrent replacement, equal-content replacement, same-size external mutation with restored timestamps, crash boundaries before/after durable pointer publication, missing/corrupt receipts, cancellation, handoff and historical retention. Managed reads must preserve exact-version authority and reduce amplification; external reads keep conservative strong hashing. No production claim until these actual tests pass.
+
+## Native result credit and Iceberg deletion-vector I/O
+
+On Linux, with JDK 17, a C++20 compiler with UBSan, a Python environment with
+`pyarrow==20.0.0` (Flight enabled), and the project's Maven artifacts installed,
+run from the checkout root:
+
+```bash
+cpfile=$(mktemp)
+mvn -q -pl pangrova-connector/pangrova-connector-iceberg dependency:build-classpath \
+  -DincludeScope=runtime -Dmdep.outputFile="$cpfile"
+python pangrova-testing/pangrova-testing-benchmark/scripts/native_result_io/run.py \
+  --iceberg-classpath-file "$cpfile"
+```
+
+The first case links the production result queue, lazy batch cursor, schema
+encoder and ownership tracker to Arrow C++. It verifies that an unadmitted
+source is not encoded, a cancelled active preparation remains an owner until
+its actual exit, more than one frame can coexist in a larger window, and an
+oversized late row produces an error rather than EOF. It then exercises 16
+concurrent Arrow sources under a two-frame serialized window and a slow Arrow
+Flight client reading 192 ordered 256 KiB values (48 MiB) from 16-row source
+batches over loopback gRPC with one-frame credit. It checks payload contents,
+EOF, reservations and actual source/transport drain.
+
+The slow-client producer's Arrow proxy pool reported an 8,389,184-byte
+high-water mark in one run, including the two overlapping 4 MiB source batches;
+this is not the process RSS or the serialized-credit limit. The packaged Worker
+must separately verify its Velox task memory arbitration while the Driver
+yields and serialization runs on the existing executor.
+
+The second case writes **one real, non-sparse 66-blob Puffin object** with the
+project's Iceberg SDK, then reads the same selected 42-byte DV by two strategies.
+For a 67,116,619-byte file, the whole-object comparison requested 67,116,619 bytes
+in one call; the production range helper requested 7,691 bytes in four calls.
+Both matched bytes independently returned by the SDK. This isolates data-read
+amplification; the SDK supplies the selected offset, and the full Worker must
+also verify footer identity and bitmap CRC/cardinality. The task-level
+`CompleteTaskReaderNeverRequestsTheWholeSdkContainer` test covers that route
+under a grant smaller than its SDK fixture. It requires a full Native build.
+
+Neither case measures cross-host throughput, object-store RTT, the packaged
+Velox scan path, concurrent query RSS, or long-run stability. Use the full
+comparison protocol above with S3 and OSS before making performance claims.

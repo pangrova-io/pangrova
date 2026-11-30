@@ -18,8 +18,10 @@ class ResultPayloadProducer final {
       std::shared_ptr<ResultOwnershipState> ownership,
       int64_t maximumFrameBytes = columnar::kMaximumBatchStreamBytes);
 
-  arrow::Result<std::vector<ResultPayloadQueue::Frame>> prepare(
+  arrow::Result<ResultPayloadQueue::FrameSource> source(
       const facebook::velox::RowVectorPtr& rows, std::shared_ptr<void> source) const;
+
+  int64_t maximumFrameBytes() const { return maximum_frame_bytes_; }
 
  private:
   facebook::velox::RowTypePtr canonical_type_;

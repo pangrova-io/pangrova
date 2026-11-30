@@ -1,0 +1,20 @@
+# Native OSS exact-range qualification
+
+This **isolated Linux test**, not a Worker backend, evaluates the stable official [OSS C++ SDK 1.10.1](https://github.com/aliyun/aliyun-oss-cpp-sdk/tree/c42600fb0b2057494ae3b77b93afeff42dfba0a4) **only for V4 signing**, and libcurl for bounded transport. It does not enable OSS, send cloud requests, or require credentials. All requests use short-lived synthetic credentials and loopback HTTP. Production requires a registered HTTPS endpoint and certificate verification. The server checks wire shape, routing and exact-version selection; it is not Alibaba OSS and does not authenticate signatures.
+
+## Run
+
+Install git, a C++20 compiler, CMake 3+, Ninja, Python 3, OpenSSL and **libcurl 7.85+** development files. Run `./run.sh` in this directory. It verifies the exact SDK commit and builds outside the repository. Set `QUALIFY_CACHE`, `CMAKE_BIN`, `NINJA_BIN`, `CXX`, or `JOBS` if needed. The GCC warning override applies only to the pinned SDK's deprecated libcurl calls, not the probe. Compilation uses `-O1` for comparability, not peak performance.
+
+## What this measures
+
+* A GET is generated from an explicit catalog-like synthetic key, region and STS token with the SDK's V4 presigner. Only the native process sees the resulting short-lived bearer URL. The version must be nonempty and not the null version. Range behavior is explicitly standard.
+* The libcurl header callback admits only status 206, the exact Content-Length and Content-Range (including total size), and one matching version ID. Invalid status is rejected before reading its body. Duplicate identity/framing headers, encoding, chunked transfer, and an aggregate header block above 16 KiB are rejected. The body writes directly into a bounded borrowed buffer, valid only on success; no error body is materialized. Redirect, retry, implicit proxy, netrc and payload decoding are disabled. Deadline: four seconds per fixture request, including connect. An EOF empty read performs no request; a read crossing EOF is an error rather than a clipped success.
+* The tail of a **logical 128 GiB + 5 byte object** tests large offsets. Only four payload bytes are transferred in the successful case. Negative cases include a server ignoring Range, HTTP 203/416/503/redirect, duplicate/wrong range, incorrect size/version, compression, truncation and oversized headers. They do not imply a large-object throughput result.
+* A separate benchmark creates a **real 64 MiB file** of random bytes and checks the SHA-256 of each full pass. Each configuration performs three passes at concurrency one, 1 MiB versus 8 MiB per GET. It reports client throughput including signing, GET, validation and hashing, and peak whole-process RSS, excluding the Python server. Repeated reads are cache-warm; connections are not pooled. This is neither cloud nor Worker/Lance/Paimon/Iceberg performance.
+
+## Integration boundary
+
+The Consumer should receive a reader attached to a validated, immutable catalog/tenant/credential lease and a sealed object identity `(backend, bucket, key, version, size)`. A range call borrows a caller-owned span and returns only a validated byte count or a typed redacted error. Do not accept caller-supplied signed URLs, endpoints, credentials or keys; do not export/log presigned URLs, credentials, opaque version IDs or SDK diagnostics. This probe deliberately cannot be used as a general network client. An in-process URL authorizes a versioned GET, not necessarily only the requested byte range.
+
+Before any production route: scoped client/connection pool and handle ownership across Velox and Lance; total deadline/cancellation, global in-flight byte budget and bounded concurrency; approved endpoint/region/TLS/STS refresh; exact-version recovery/GC; pinned native build and format integrations; live TLS/credential-rotation/version/range/multipart/fault tests on real OSS and equally real S3; and representative latency, throughput, peak-memory and soak comparisons. Do not infer create-if-absent, multipart fencing, retention or commit safety from a successful range read.
