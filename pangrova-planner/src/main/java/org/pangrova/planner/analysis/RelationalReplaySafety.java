@@ -37,13 +37,15 @@ final class RelationalReplaySafety {
 
         @Override
         public RexNode visitCall(RexCall call) {
-            safe &= stable(call.getOperator());
+            boolean callStable = stable(call.getOperator());
+            safe = safe && callStable;
             return super.visitCall(call);
         }
 
         @Override
         public RexNode visitSubQuery(RexSubQuery subQuery) {
-            safe &= stable(subQuery.getOperator()) && cacheable(subQuery.rel);
+            boolean subqueryStable = stable(subQuery.getOperator()) && cacheable(subQuery.rel);
+            safe = safe && subqueryStable;
             return super.visitSubQuery(subQuery);
         }
     }
