@@ -1,7 +1,7 @@
 package org.pangrova.coordinator.scheduler.placement;
 
 import org.pangrova.scheduler.api.resource.SpillBudget;
-
+import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 
 import org.pangrova.scheduler.api.exception.NoAvailableWorkerException;
 import org.pangrova.scheduler.placement.TaskScheduler;
@@ -15,6 +15,7 @@ import org.pangrova.coordination.api.heartbeat.CacheCatalogSummary;
 import org.junit.jupiter.api.Test;
 
 import java.time.Instant;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -94,6 +95,94 @@ class DefaultWorkerSelectorMemoryFitTest {
                 .isEqualTo(512L * 1024 * 1024);
         assertThat(large.getNativeMemoryBytes() + large.getShuffleBufferBytes())
                 .isEqualTo(2L * 1024 * 1024 * 1024);
+    }
+
+    @Test
+    void completeCohortGrantsFitEachHeterogeneousTarget() {
+        var manager = buildWorkerManager();
+        long mib = 1024L * 1024;
+        manager.registerWorker(worker("large", 2048 * mib));
+        manager.registerWorker(worker("small", 512 * mib));
+        var selector = new DefaultWorkerSelector(manager,
+                new TaskScheduler(new LoadBalancedStrategy(), tenant -> Optional.of("default")),
+                null, new SpillBudget(0L), null, ignored -> 0,
+                worker -> worker.workerId().equals("small") ? 128 * mib : 0).bindStagePlacement("tenant");
+        Map<WorkerExecutionIdentity, Integer> assigned = new HashMap<>();
+        Map<WorkerExecutionIdentity, Double> work = new HashMap<>();
+        for (int partition = 0; partition < 8; partition++) {
+            var target = selector.selectCohortWorker("tenant", List.of(), List.of(), 1, work, assigned);
+            assigned.merge(target.workerExecutionIdentity(), 1, Integer::sum);
+            work.merge(target.workerExecutionIdentity(), 1.0, Double::sum);
+        }
+        assertThat(assigned).hasSize(2);
+        assertThat(assigned.values()).containsExactlyInAnyOrder(4, 4);
+        for (var worker : manager.getActiveWorkers()) {
+            int count = assigned.get(worker.workerExecutionIdentity());
+            var grant = selector.computeCohortResourceLimit(8, 1, worker, count);
+            long total = grant.getNativeMemoryBytes() + grant.getShuffleBufferBytes();
+            assertThat(total).isGreaterThanOrEqualTo(MIN_TASK_MEMORY_BYTES);
+            assertThat(total * count).isLessThanOrEqualTo(worker.availableMemoryBytes()
+                    - (worker.workerId().equals("small") ? 128 * mib : 0));
+            assertThat(grant.getNativeMemoryBytes()).isPositive();
+            assertThat(grant.getShuffleBufferBytes()).isPositive();
+        }
+        var small = manager.getWorker("small");
+        var oldSizing = selector.computeResourceLimit(8, 1, small);
+        assertThat((oldSizing.getNativeMemoryBytes() + oldSizing.getShuffleBufferBytes()) * 4)
+                .as("the former whole-cluster per-task estimate oversubscribes this target")
+                .isGreaterThan(small.availableMemoryBytes());
+    }
+
+    @Test
+    void completeCohortPlacementExcludesTargetsWithoutTheFullMinimumGrant() {
+        var manager = buildWorkerManager();
+        manager.registerWorker(worker("fit", 3 * MIN_TASK_MEMORY_BYTES));
+        var selector = new DefaultWorkerSelector(manager,
+                new TaskScheduler(new LoadBalancedStrategy(), tenant -> Optional.of("default")),
+                null, new SpillBudget(0L), null, ignored -> 0,
+                ignored -> 2 * MIN_TASK_MEMORY_BYTES).bindStagePlacement("tenant");
+        var worker = selector.selectCohortWorker("tenant", List.of(), List.of(), 0, Map.of(), Map.of());
+        var grant = selector.computeCohortResourceLimit(2, 1, worker, 1);
+        assertThat(grant.getNativeMemoryBytes() + grant.getShuffleBufferBytes()).isEqualTo(MIN_TASK_MEMORY_BYTES);
+        assertThatThrownBy(() -> selector.selectCohortWorker("tenant", List.of(), List.of(), 0, Map.of(),
+                Map.of(worker.workerExecutionIdentity(), 1))).isInstanceOf(NoAvailableWorkerException.class);
+        assertThatThrownBy(() -> selector.computeCohortResourceLimit(2, 1, worker, 2))
+                .isInstanceOf(NoAvailableWorkerException.class);
+    }
+
+    @Test
+    void zeroWorkCohortPreservesOrdinaryPlacementUntilCapacityIsExhausted() {
+        var manager = buildWorkerManager();
+        manager.registerWorker(worker("first", MIN_TASK_MEMORY_BYTES, null, false, 0, 0.1));
+        manager.registerWorker(worker("second", MIN_TASK_MEMORY_BYTES, null, false, 0, 0.8));
+        var locallyBusy = new java.util.concurrent.atomic.AtomicReference<String>();
+        var selector = new DefaultWorkerSelector(manager,
+                new TaskScheduler(new LoadBalancedStrategy(), tenant -> Optional.of("default")),
+                null, new SpillBudget(0L), null,
+                target -> target.workerId().equals(locallyBusy.get()) ? 10 : 0);
+        var ordinary = selector.selectForBindings("tenant", List.of(), List.of());
+        locallyBusy.set(ordinary.workerId());
+        assertThat(ordinary.workerId()).isEqualTo("first");
+        assertThat(selector.selectScanWorker("tenant", List.of(), List.of(), 1, Map.of()).workerId())
+                .isEqualTo("second");
+        assertThat(selector.selectCohortWorker("tenant", List.of(), List.of(), 0, Map.of(), Map.of()).workerId())
+                .isEqualTo("first");
+        assertThat(selector.selectCohortWorker("tenant", List.of(), List.of(), 0, Map.of(),
+                Map.of(ordinary.workerExecutionIdentity(), 1)).workerId()).isEqualTo("second");
+    }
+
+    @Test
+    void completeCohortGrantRevalidatesCapacityBeforeIssuance() {
+        var manager = buildWorkerManager();
+        manager.registerWorker(worker("fit", 2 * MIN_TASK_MEMORY_BYTES));
+        var selector = newSelector(manager).bindStagePlacement(null);
+        var worker = manager.getWorker("fit");
+        var identity = worker.workerExecutionIdentity();
+        manager.onHeartbeat(new org.pangrova.coordination.api.membership.WorkerRegistrationIdentity(
+                worker.workerId(), identity.admissionDomainId(), identity.incarnationId()),
+                new WorkerManager.HeartbeatData(MemoryPressure.NONE, 0.0, 0, MIN_TASK_MEMORY_BYTES));
+        assertThatThrownBy(() -> selector.computeCohortResourceLimit(2, 1, worker, 2))
+                .isInstanceOf(NoAvailableWorkerException.class);
     }
 
     @Test
@@ -309,9 +398,14 @@ class DefaultWorkerSelectorMemoryFitTest {
 
     private static WorkerInfo worker(String id, long availableMemoryBytes, CacheCatalogSummary cacheSummary,
                                      boolean cdcIngestSupported, int runningTasks) {
+        return worker(id, availableMemoryBytes, cacheSummary, cdcIngestSupported, runningTasks, 0.1);
+    }
+
+    private static WorkerInfo worker(String id, long availableMemoryBytes, CacheCatalogSummary cacheSummary,
+                                     boolean cdcIngestSupported, int runningTasks, double cpuUtilization) {
         return new WorkerInfo(
                 id, "host-" + id, 8080, 9090, 9091,
-                HealthState.ACTIVE, MemoryPressure.NONE, 0.1, runningTasks,
+                HealthState.ACTIVE, MemoryPressure.NONE, cpuUtilization, runningTasks,
                 availableMemoryBytes, Instant.now(), 1.0,
                 "default", 2, null, List.of(), cacheSummary,
                 org.pangrova.coordinator.worker.TestWorkerInfoBuilder.canonicalInventory(), 0,

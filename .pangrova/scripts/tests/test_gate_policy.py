@@ -398,6 +398,17 @@ class StructuralPolicyTest(unittest.TestCase):
             # Full regression and the isolated owner suites both require this identity.
             self.assertEqual(production.count(f'-D{property_name}="${variable}"'), 2)
 
+    def test_production_regression_stages_the_separate_shuffle_executable(self):
+        dockerfile = (ROOT / 'deploy/docker/Dockerfile').read_text()
+        self.assertIn('pangrova-shuffle/pangrova-shuffle-service,', dockerfile)
+        self.assertIn('shuffle_exec=(pangrova-shuffle/pangrova-shuffle-service/target/'
+                      'pangrova-shuffle-service-*-exec.jar)', dockerfile)
+        self.assertIn('cp "${shuffle_exec[0]}" /dist/shuffle/', dockerfile)
+        stage = (ROOT / '.pangrova/scripts/stage-production-regression-native.sh').read_text()
+        self.assertIn('docker cp "$native_container:/opt/pangrova/shuffle" "$native_stage/shuffle"', stage)
+        self.assertIn('${#shuffle_jars[@]} -eq 1', stage)
+        self.assertIn('lib/worker/classpath.list lib/worker/*.jar shuffle/*.jar', stage)
+
     def test_production_cache_uses_the_canonical_dependency_stage_and_trusted_writer(self):
         workflow = (WORKFLOWS / 'ci.yml').read_text()
         image = workflow.split('  production-image:\n', 1)[1].split('  production-regression:', 1)[0]
@@ -430,6 +441,21 @@ class StructuralPolicyTest(unittest.TestCase):
         self.assertIn("needs.linux-native.result == 'success'", regression)
         self.assertNotIn('needs.native-sanitizers', regression)
         self.assertIn("'native-build', 'native-sanitizers'", jobs['validation'])
+
+    def test_failed_daily_java_reports_are_retained_without_weakening_gate(self):
+        workflow = (WORKFLOWS / 'ci.yml').read_text()
+        java = workflow.split('  java-build:\n', 1)[1].split('  production-image:', 1)[0]
+        daily, report = java.split('      - name: Retain failed daily Java test reports\n', 1)
+        self.assertIn('id: daily-tests', daily)
+        self.assertIn("mvn -B verify -Pnative-runtime -pl '!pangrova-native-bundle'", daily)
+        self.assertNotIn('continue-on-error:', daily)
+        report = report.split('      - name: Retain same-source CLI', 1)[0]
+        self.assertIn("if: failure() && steps.daily-tests.outcome == 'failure'", report)
+        self.assertIn('actions/upload-artifact@v7', report)
+        self.assertIn('java-daily-failure-jdk-${{ matrix.java }}-attempt-${{ github.run_attempt }}', report)
+        self.assertIn("path: '**/target/surefire-reports/'", report)
+        self.assertIn('if-no-files-found: warn', report)
+        self.assertIn('retention-days: 7', report)
 
     def test_local_file_acceptance_runs_in_its_own_native_process(self):
         workflow = (ROOT / '.github/workflows/ci.yml').read_text()

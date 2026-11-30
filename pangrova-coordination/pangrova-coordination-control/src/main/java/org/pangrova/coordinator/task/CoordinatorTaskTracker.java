@@ -520,6 +520,16 @@ public class CoordinatorTaskTracker {
         return taskIdentityStore.placementLoad(worker.workerExecutionIdentity(), worker.inFlightTaskCount());
     }
 
+    /**
+     * Exact locally retained memory grants; the heartbeat's available memory remains a separate
+     * observation and may already reflect entered grants.
+     */
+    public OutstandingMemoryGrants outstandingMemoryGrants(WorkerInfo worker) {
+        return taskIdentityStore.outstandingGrants(worker.workerExecutionIdentity());
+    }
+
+    public record OutstandingMemoryGrants(long preparedBytes, long enteredBytes) {}
+
     /** Finds only issued direct result streams whose Worker domain has an exclusive successor. */
     public Set<UnavailableOutput> pendingOutputsOnSupersededWorkers(List<WorkerInfo> currentWorkers) {
         return taskIdentityStore.pendingOutputsOnSupersededWorkers(currentWorkers);

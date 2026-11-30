@@ -150,11 +150,21 @@ jobs:
             -Dpackaging=jar
 
       - name: Compile and run daily filtered tests
+        id: daily-tests
         run: |
           export LD_LIBRARY_PATH="$NATIVE_LIB_DIR:$PANGROVA_JAVA_NATIVE_TEST_RUNTIME/lib"
           mvn -B verify -Pnative-runtime -pl '!pangrova-native-bundle' \
             -Djava.library.path="$NATIVE_LIB_DIR" \
             -Dpangrova.lance.fixture.tool="$PANGROVA_JAVA_NATIVE_TEST_RUNTIME/pangrova_lance_fixture_tool"
+
+      - name: Retain failed daily Java test reports
+        if: failure() && steps.daily-tests.outcome == 'failure'
+        uses: actions/upload-artifact@v7
+        with:
+          name: java-daily-failure-jdk-${{ matrix.java }}-attempt-${{ github.run_attempt }}
+          path: '**/target/surefire-reports/'
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: Retain same-source CLI for benchmark transport checks
         if: matrix.java == '17'

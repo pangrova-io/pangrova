@@ -36,6 +36,7 @@ import org.pangrova.protocol.execution.BoundExecutionPlan;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.OperatorBinding;
+import org.pangrova.protocol.v2.StageResourceGrant;
 import org.pangrova.persistence.query.api.state.QueryStateJournal;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -150,21 +151,70 @@ final class LeafStageDispatcher {
     private void dispatchPreparedWindow(LeafDispatch input, PreparedDispatch prepared,
             List<DAGDispatchEngine.PartitionDispatch> dispatches, int first, int last,
             List<List<OperatorBinding>> taskBindings) {
+        // Only a complete stage cohort has exact target counts before any task is issued.
+        // A later issuance window may overlap earlier windows, so do not treat its partial
+        // target count as the whole stage's resource budget.
+        var candidates = first == 0 && last == prepared.taskCount()
+                ? completeCohort(input, prepared, taskBindings)
+                : partialCohort(input, prepared, first, last, taskBindings);
+        var issued = partitions.dispatchCohort(candidates);
+        for (int index = 0; index < issued.size(); index++) {
+            dispatches.add(dispatchRecord(issued.get(index), candidates.get(index).worker()));
+        }
+    }
+
+    private List<StagePartitionDispatcher.Candidate> partialCohort(LeafDispatch input, PreparedDispatch prepared,
+            int first, int last, List<List<OperatorBinding>> taskBindings) {
         List<StagePartitionDispatcher.Candidate> candidates = new ArrayList<>(last - first);
         Map<WorkerExecutionIdentity, Double> windowWork = new HashMap<>();
         for (int partition = first; partition < last; partition++) {
             long work = prepared.partitionWork().get(partition);
             var worker = selectWorker(input, prepared, partition, work, windowWork);
-            var request = buildTaskRequest(input, prepared, partition, worker, taskBindings.get(partition - first));
+            var limit = prepared.placement().computeResourceLimit(stageParallelism(input), 1, worker);
+            var request = buildTaskRequest(input, prepared, partition, worker, taskBindings.get(partition - first),
+                    limit);
             candidates.add(new StagePartitionDispatcher.Candidate(request, worker));
             if (work > 0) {
                 windowWork.merge(worker.workerExecutionIdentity(), (double) work, Double::sum);
             }
         }
-        var issued = partitions.dispatchCohort(candidates);
-        for (int index = 0; index < issued.size(); index++) {
-            dispatches.add(dispatchRecord(issued.get(index), candidates.get(index).worker()));
+        return candidates;
+    }
+
+    private List<StagePartitionDispatcher.Candidate> completeCohort(LeafDispatch input, PreparedDispatch prepared,
+            List<List<OperatorBinding>> taskBindings) {
+        List<WorkerInfo> selected = new ArrayList<>(prepared.taskCount());
+        Map<WorkerExecutionIdentity, Integer> assigned = new HashMap<>();
+        Map<WorkerExecutionIdentity, Double> windowWork = new HashMap<>();
+        var bindings = input.boundPlan().operatorBindings();
+        for (int partition = 0; partition < prepared.taskCount(); partition++) {
+            long work = prepared.partitionWork().get(partition);
+            var worker = prepared.placement().selectCohortWorker(input.session().tenantId(),
+                    work > 0 ? prepared.partitionFilePaths().get(partition) : List.of(),
+                    bindings, work, windowWork, assigned);
+            selected.add(worker);
+            assigned.merge(worker.workerExecutionIdentity(), 1, Integer::sum);
+            if (work > 0) {
+                windowWork.merge(worker.workerExecutionIdentity(), (double) work, Double::sum);
+            }
         }
+
+        // Revalidate each exact incarnation once and use one common grant for all its
+        // tasks; a heartbeat received between partitions cannot split one budget into
+        // inconsistent per-task resource limits. This is a sizing snapshot, not an
+        // atomic multi-stage admission reservation: another dispatch or Worker
+        // allocation can still change capacity before prepare and transport.
+        Map<WorkerExecutionIdentity, StageResourceGrant> grants = new HashMap<>();
+        List<StagePartitionDispatcher.Candidate> candidates = new ArrayList<>(selected.size());
+        for (int partition = 0; partition < selected.size(); partition++) {
+            var worker = selected.get(partition);
+            var identity = worker.workerExecutionIdentity();
+            var limit = grants.computeIfAbsent(identity, ignored -> prepared.placement()
+                    .computeCohortResourceLimit(stageParallelism(input), 1, worker, assigned.get(identity)));
+            var request = buildTaskRequest(input, prepared, partition, worker, taskBindings.get(partition), limit);
+            candidates.add(new StagePartitionDispatcher.Candidate(request, worker));
+        }
+        return candidates;
     }
 
     private PreparedDispatch prepareDispatch(LeafDispatch input) {
@@ -312,15 +362,17 @@ final class LeafStageDispatcher {
         return prepared.placement().selectForBindings(tenantId, List.of(), bindings);
     }
 
+    private static int stageParallelism(LeafDispatch input) {
+        var stage = input.dag().findStage(input.plan().stageId());
+        return stage == null ? input.plan().parallelism() : stage.physicalTaskCount();
+    }
+
     private SubmitTaskRequest buildTaskRequest(
             LeafDispatch input, PreparedDispatch prepared, int partition,
-            WorkerInfo selectedWorker, List<OperatorBinding> taskBindings) {
+            WorkerInfo selectedWorker, List<OperatorBinding> taskBindings, StageResourceGrant limit) {
         var attempt = org.pangrova.protocol.rest.task.TaskAttemptDescriptor.of(
                 input.planEpoch(), 0);
         var sources = prepared.exchangeInputs().bind(partition, localShuffle ? selectedWorker : null);
-        var stage = input.dag().findStage(input.plan().stageId());
-        var limit = prepared.placement().computeResourceLimit(
-                stage == null ? input.plan().parallelism() : stage.physicalTaskCount(), 1, selectedWorker);
         List<DataSplit> taskSplits = prepared.partitionedSplits().get(partition);
         if (input.writeConfig() != null) {
             return TaskRequestFactory.buildDmlWriteRequest(

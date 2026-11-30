@@ -61,9 +61,9 @@ RUN --mount=type=cache,target=/root/.m2 bash -euo pipefail -c '\
     mvn -B -q install:install-file -Dfile="$bundle" -DpomFile=pangrova-native-bundle/pom.xml \
         -Dclassifier="$classifier" -Dpackaging=jar; \
     mvn -B -q -Pnative-runtime -DskipTests \
-        -pl pangrova-standalone,pangrova-client/pangrova-client-cli,pangrova-connector/pangrova-connector-iceberg,pangrova-connector/pangrova-connector-paimon,pangrova-connector/pangrova-connector-lance,\!pangrova-native-bundle \
+        -pl pangrova-standalone,pangrova-client/pangrova-client-cli,pangrova-shuffle/pangrova-shuffle-service,pangrova-connector/pangrova-connector-iceberg,pangrova-connector/pangrova-connector-paimon,pangrova-connector/pangrova-connector-lance,\!pangrova-native-bundle \
         -am install; \
-    mkdir -p /dist/lib /dist/cli /dist/bin /dist/config/catalog; \
+    mkdir -p /dist/lib /dist/cli /dist/shuffle /dist/bin /dist/config/catalog; \
     python3 deploy/docker/stage-role-classpaths.py . /dist/lib; \
     jersey_servers=(/dist/lib/jersey-server-*.jar); \
     test "${#jersey_servers[@]}" -eq 1; \
@@ -101,6 +101,8 @@ RUN --mount=type=cache,target=/root/.m2 bash -euo pipefail -c '\
     rm -r "$provider_check"; \
     cli_exec=(pangrova-client/pangrova-client-cli/target/pangrova-client-cli-*-exec.jar); \
     test "${#cli_exec[@]}" -eq 1; test -f "${cli_exec[0]}"; cp "${cli_exec[0]}" /dist/cli/; \
+    shuffle_exec=(pangrova-shuffle/pangrova-shuffle-service/target/pangrova-shuffle-service-*-exec.jar); \
+    test "${#shuffle_exec[@]}" -eq 1; test -f "${shuffle_exec[0]}"; cp "${shuffle_exec[0]}" /dist/shuffle/; \
     test -f "/dist/lib/$(basename "$bundle")"; \
     lance_jars=(/dist/lib/pangrova-connector-lance-*.jar); \
     test "${#lance_jars[@]}" -eq 1; \

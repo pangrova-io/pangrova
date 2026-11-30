@@ -17,7 +17,8 @@ import org.pangrova.coordinator.worker.WorkerInfo;
 final class TaskIdentityRegistry {
     private final ConcurrentHashMap<String, Identity> identities = new ConcurrentHashMap<>();
     // Published under the issuance lock and read by placement without locking or scanning attempts.
-    private final ConcurrentHashMap<WorkerExecutionIdentity, WorkerLoad> workerLoads = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<WorkerExecutionIdentity, WorkerPlacementLoad> workerLoads =
+            new ConcurrentHashMap<>();
     // This is the admission state of the SAME issued identities, not a second
     // completion registry. All mutations below are local; no RPC runs here.
     @javax.annotation.concurrent.GuardedBy("this")
@@ -256,10 +257,12 @@ final class TaskIdentityRegistry {
             }
             return;
         }
+        java.util.Objects.requireNonNull(worker, "worker");
+        long bytes = grantBytes(request);
+        workerLoads.compute(worker.workerExecutionIdentity(), (key, load) ->
+                (load == null ? WorkerPlacementLoad.EMPTY : load).prepare(bytes));
         identities.put(taskId, new Identity(existing.attempt(), existing.request(), existing.drainReceipt(),
-                java.util.Objects.requireNonNull(worker, "worker"), existing.entered()));
-        workerLoads.compute(worker.workerExecutionIdentity(), (key, load) -> load == null
-                ? new WorkerLoad(1, 0) : new WorkerLoad(load.prepared() + 1, load.entered()));
+                worker, existing.entered()));
     }
 
     CoordinatorTaskTracker.IssuedTask liveReadTarget(String taskId, String queryId) {
@@ -278,6 +281,12 @@ final class TaskIdentityRegistry {
         // Prepared attempts cannot be in a Worker heartbeat until transport has been entered.
         long estimated = (long) load.prepared() + Math.max(load.entered(), heartbeatInFlight);
         return (int) Math.min(estimated, Integer.MAX_VALUE);
+    }
+
+    /** Exact grant bytes owned by this Coordinator; a Worker heartbeat is a separate observation. */
+    CoordinatorTaskTracker.OutstandingMemoryGrants outstandingGrants(WorkerExecutionIdentity worker) {
+        var load = workerLoads.getOrDefault(worker, WorkerPlacementLoad.EMPTY);
+        return new CoordinatorTaskTracker.OutstandingMemoryGrants(load.preparedBytes(), load.enteredBytes());
     }
 
     Set<CoordinatorTaskTracker.UnavailableOutput> pendingOutputsOnSupersededWorkers(List<WorkerInfo> currentWorkers) {
@@ -323,8 +332,7 @@ final class TaskIdentityRegistry {
         var target = identity.worker().workerExecutionIdentity();
         workerLoads.compute(target, (key, load) -> {
             if (load == null) throw new IllegalStateException("Issued Worker has no placement load: " + key);
-            var remaining = identity.entered() ? new WorkerLoad(load.prepared(), load.entered() - 1)
-                    : new WorkerLoad(load.prepared() - 1, load.entered());
+            var remaining = load.release(identity.entered(), grantBytes(identity.request()));
             return remaining.prepared() == 0 && remaining.entered() == 0 ? null : remaining;
         });
     }
@@ -337,18 +345,20 @@ final class TaskIdentityRegistry {
         }
         workerLoads.compute(existing.worker().workerExecutionIdentity(), (key, load) -> {
             if (load == null) throw new IllegalStateException("Issued Worker has no placement load: " + key);
-            return new WorkerLoad(load.prepared() - 1, load.entered() + 1);
+            return load.enter(grantBytes(request));
         });
         identities.put(request.taskRequest().getAttempt().getTaskId(),
                 new Identity(existing.attempt(), existing.request(), existing.drainReceipt(), existing.worker(), true));
     }
 
-    private record WorkerLoad(int prepared, int entered) {
-        private WorkerLoad {
-            if (prepared < 0 || entered < 0) {
-                throw new IllegalStateException("Issued Worker placement load underflow");
-            }
+    private static long grantBytes(SubmitTaskRequest request) {
+        var grant = request.taskRequest().getResourceGrant();
+        long nativeBytes = grant.getNativeMemoryBytes();
+        long bufferBytes = grant.getShuffleBufferBytes();
+        if (nativeBytes < 0 || bufferBytes < 0) {
+            throw new IllegalArgumentException("Task memory grant exceeds signed byte accounting");
         }
+        return Math.addExact(nativeBytes, bufferBytes);
     }
 
     synchronized List<CoordinatorTaskTracker.IssuedTask> sealQuery(String queryId) {

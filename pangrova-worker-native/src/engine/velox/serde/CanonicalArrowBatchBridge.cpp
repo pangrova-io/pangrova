@@ -4,8 +4,12 @@
 #include <arrow/c/bridge.h>
 #include <arrow/util/bitmap_ops.h>
 
+#include <utility>
+#include <vector>
+
 #include "engine/velox/serde/ArrowBatchVectorSerde.h"
 #include "velox/common/base/Exceptions.h"
+#include "velox/vector/ComplexVector.h"
 #include "velox/vector/arrow/Bridge.h"
 
 namespace pangrova::velox {
@@ -43,6 +47,73 @@ void reconcileExportedNullCounts(ArrowArray& array) {
   if (array.dictionary) reconcileExportedNullCounts(*array.dictionary);
 }
 
+// Velox's scalar Arrow flattener requires a flat innermost vector. A null-extended
+// outer join can produce a dictionary over a scalar constant instead. Materialize
+// only these unsupported scalar encodings; retain the buffers and selection of
+// unchanged columns and complex wrappers. Never mutate the task's input batch.
+facebook::velox::VectorPtr normalizeScalarArrowEncodings(
+    const facebook::velox::VectorPtr& vector,
+    facebook::velox::memory::MemoryPool* pool) {
+  using namespace facebook::velox;
+  VELOX_CHECK_NOT_NULL(vector, "Arrow export contains an absent vector");
+  if (vector->isLazy()) {
+    return normalizeScalarArrowEncodings(BaseVector::loadedVectorShared(vector), pool);
+  }
+  const bool dictionary = vector->encoding() == VectorEncoding::Simple::DICTIONARY;
+  const bool constant = vector->isConstantEncoding();
+  if (vector->isScalar()) {
+    if ((dictionary || constant) && vector->valueVector() &&
+        !vector->wrappedVector()->isFlatEncoding()) {
+      return BaseVector::copy(*vector, pool);
+    }
+    return vector;
+  }
+  if (dictionary || constant) {
+    if (constant && (vector->size() == 0 || vector->isNullAt(0))) return vector;
+    const auto values = vector->valueVector();
+    if (!values) return vector;
+    auto normalized = normalizeScalarArrowEncodings(values, pool);
+    if (normalized == values) return vector;
+    if (dictionary) {
+      return BaseVector::wrapInDictionary(vector->nulls(), vector->wrapInfo(),
+          vector->size(), std::move(normalized));
+    }
+    return BaseVector::wrapInConstant(vector->size(),
+        vector->wrapInfo()->as<vector_size_t>()[0], std::move(normalized));
+  }
+  if (vector->encoding() == VectorEncoding::Simple::ROW) {
+    const auto* row = vector->asUnchecked<RowVector>();
+    std::vector<VectorPtr> children;
+    for (uint32_t i = 0; i < row->childrenSize(); ++i) {
+      const auto& child = row->childAt(i);
+      auto normalized = normalizeScalarArrowEncodings(child, pool);
+      if (normalized == child) continue;
+      if (children.empty()) children = row->children();
+      children[i] = std::move(normalized);
+    }
+    if (children.empty()) return vector;
+    return std::make_shared<RowVector>(vector->pool(), vector->type(),
+        vector->nulls(), vector->size(), std::move(children));
+  }
+  if (vector->encoding() == VectorEncoding::Simple::ARRAY) {
+    const auto* array = vector->asUnchecked<ArrayVector>();
+    auto elements = normalizeScalarArrowEncodings(array->elements(), pool);
+    if (elements == array->elements()) return vector;
+    return std::make_shared<ArrayVector>(vector->pool(), vector->type(),
+        vector->nulls(), vector->size(), array->offsets(), array->sizes(), std::move(elements));
+  }
+  if (vector->encoding() == VectorEncoding::Simple::MAP) {
+    const auto* map = vector->asUnchecked<MapVector>();
+    auto keys = normalizeScalarArrowEncodings(map->mapKeys(), pool);
+    auto values = normalizeScalarArrowEncodings(map->mapValues(), pool);
+    if (keys == map->mapKeys() && values == map->mapValues()) return vector;
+    return std::make_shared<MapVector>(vector->pool(), vector->type(),
+        vector->nulls(), vector->size(), map->offsets(), map->sizes(),
+        std::move(keys), std::move(values));
+  }
+  return vector;
+}
+
 // Validates that all column types in the RowVector are representable in Arrow
 // IPC format. Throws ArrowBatchUnsupportedTypeException for opaque types.
 void validateExportType(const facebook::velox::TypePtr& type) {
@@ -67,8 +138,9 @@ std::shared_ptr<arrow::RecordBatch> exportArrowRecordBatch(
   // Transport schema is fixed by the logical types, not per-batch encodings.
   arrow_opts.flattenDictionary = true;
   arrow_opts.flattenConstant = true;
-  facebook::velox::exportToArrow(vector, data.array, pool, arrow_opts);
-  facebook::velox::exportToArrow(vector, data.schema, arrow_opts);
+  auto normalized = normalizeScalarArrowEncodings(vector, pool);
+  facebook::velox::exportToArrow(normalized, data.array, pool, arrow_opts);
+  facebook::velox::exportToArrow(normalized, data.schema, arrow_opts);
   reconcileExportedNullCounts(data.array);
 
   auto result = arrow::ImportRecordBatch(&data.array, &data.schema);

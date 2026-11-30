@@ -940,6 +940,17 @@ class PhysicalTwoWorkerShuffleE2ETest extends SqlE2ETestBase {
         return BuildKeyRange.newBuilder().setMinimum(minimum).setMaximum(maximum).build();
     }
 
+    private static List<TypedRow> executeSqlWithFailureDrain(String sql, Set<String> before) {
+        return FailedPhysicalQueryDrain.execute(() -> sqlRunner.execute(sql), before,
+                () -> queryManager.getStateMachines().keySet(),
+                queryId -> Awaitility.await("failed Native execution drained").atMost(Duration.ofSeconds(30))
+                        .ignoreExceptionsInstanceOf(IllegalStateException.class).until(() -> {
+                            taskTracker.requireQueryExecutionDrained(queryId);
+                            var state = queryManager.getStateMachines().get(queryId);
+                            return state != null && state.physicalCleanupApplied();
+                        }));
+    }
+
     private static DrainedQuery executeWithDrainedReports(String sql) {
         var capture = new AtomicReference<>(new ConcurrentHashMap<String, TaskReport>());
         taskTracker.addExecutionDrainListener(report -> {
@@ -951,7 +962,7 @@ class PhysicalTwoWorkerShuffleE2ETest extends SqlE2ETestBase {
         var before = new HashSet<>(queryManager.getStateMachines().keySet());
         long started = System.nanoTime();
         try {
-            var rows = sqlRunner.execute(sql);
+            var rows = executeSqlWithFailureDrain(sql, before);
             long completed = System.nanoTime() - started;
             var issued = new HashSet<>(queryManager.getStateMachines().keySet());
             issued.removeAll(before);
@@ -1026,7 +1037,7 @@ class PhysicalTwoWorkerShuffleE2ETest extends SqlE2ETestBase {
         var before = new HashSet<>(queryManager.getStateMachines().keySet());
         long started = System.nanoTime();
         try {
-            var rows = sqlRunner.execute(sql);
+            var rows = executeSqlWithFailureDrain(sql, before);
             long completed = System.nanoTime() - started;
             var issued = new HashSet<>(queryManager.getStateMachines().keySet());
             issued.removeAll(before);
@@ -1197,7 +1208,8 @@ class PhysicalTwoWorkerShuffleE2ETest extends SqlE2ETestBase {
                             timings.put(key + ".items", Integer.toString(interval.itemCount()));
                         }
                     }
-                    System.out.println("[E2E-DIAG] Observed stage dispatch work: " + timings);
+                    org.slf4j.LoggerFactory.getLogger(PhysicalTwoWorkerShuffleE2ETest.class).info(
+                            "event=stage_dispatch_work timings={}", timings);
                 });
     }
 
