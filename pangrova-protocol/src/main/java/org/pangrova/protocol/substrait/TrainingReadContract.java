@@ -26,7 +26,8 @@ public final class TrainingReadContract {
                 || read.getManifestSha256().size() != SHA256_BYTES
                 || read.getSchemaSha256().size() != SHA256_BYTES
                 || !read.hasSourceSchema() || !read.hasOutputSchema()
-                || !read.getSchemaSha256().equals(ProtocolChecksums.sha256(read.getSourceSchema().toByteString()).getDigest())
+                || !read.getSchemaSha256().equals(
+                        ProtocolChecksums.sha256(read.getSourceSchema().toByteString()).getDigest())
                 || !read.getFormat().equals(BuiltInCapabilityCatalog.tabularExportFormat())
                 || read.getSplitRowCount() < 0 || read.getRangeStart() < 0
                 || read.getRangeStop() < read.getRangeStart() || read.getRangeStop() > read.getSplitRowCount()
@@ -121,13 +122,16 @@ public final class TrainingReadContract {
                     || (expected == 0 && read.getObjectRangesCount() != 1)
                     || (expected > 0 && (start == stop || (i > 0 && start != 0)
                     || (i + 1 < read.getObjectRangesCount() && stop != object.getRowCount())))) {
-                throw new IllegalArgumentException("Training object range is incomplete, contradictory or not TABULAR_DATA");
+                throw new IllegalArgumentException(
+                        "Training object range is incomplete, contradictory or not TABULAR_DATA");
             }
             currentWorkUnit = work;
             previousOrdinal = ordinal;
             rows += stop - start;
         }
-        if (rows != expected) throw new IllegalArgumentException("Training object ranges do not cover the exact row count");
+        if (rows != expected) {
+            throw new IllegalArgumentException("Training object ranges do not cover the exact row count");
+        }
         objectBytes(read);
     }
 }

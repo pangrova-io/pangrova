@@ -8,9 +8,11 @@ public final class ArtifactStorageAuthorityContract {
     public static final long MAX_VERSIONED_OBJECT_BYTES = 64L * 1024 * 1024;
     public static final int MAX_TABULAR_COHORT_OBJECTS = 1024;
     public static final int MAX_TABULAR_COHORT_REPORT_BYTES = 4 * 1024 * 1024;
+    private static final int MAX_ROOT_URI_LENGTH = 8192;
 
     private ArtifactStorageAuthorityContract() {}
 
+    /** Rejects incomplete catalog identities, storage roots and version requirements. */
     public static void validate(ArtifactStorageAuthority authority) {
         var catalog = authority.getCatalog();
         String root = authority.getRootUri();
@@ -20,10 +22,11 @@ public final class ArtifactStorageAuthorityContract {
                 || catalog.getCatalogIncarnationId().isBlank() || catalog.getCatalogRevision() <= 0
                 || catalog.getConfigurationFingerprint().getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256
                 || catalog.getConfigurationFingerprint().getDigest().size() != 32
-                || root.isBlank() || root.length() > 8192
+                || root.isBlank() || root.length() > MAX_ROOT_URI_LENGTH
                 || !(root.startsWith("/") || root.startsWith("file:/") || root.startsWith("s3://"))
                 || authority.getRequireS3Version() != root.startsWith("s3://")) {
-            throw new IllegalArgumentException("Artifact storage requires an exact authorized catalog deployment and root");
+            throw new IllegalArgumentException(
+                    "Artifact storage requires an exact authorized catalog deployment and root");
         }
     }
 
