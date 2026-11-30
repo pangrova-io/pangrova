@@ -151,7 +151,7 @@ struct Quota {
 impl Quota {
     fn reserve(&self, bytes: usize) -> Result<()> {
         self.used
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 used.checked_add(bytes as u64)
                     .filter(|next| *next <= self.limit)
             })

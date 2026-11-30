@@ -304,9 +304,10 @@ fn modern_blob_semantics_cannot_be_admitted_by_legacy_schema_fingerprint_or_memb
         Field::new("size", DataType::UInt64, true),
     ]));
     let ordinary = Field::new("payload", logical, true);
-    let modern = ordinary.clone().with_metadata(HashMap::from([
-        ("ARROW:extension:name".to_owned(), "lance.blob.v2".to_owned()),
-    ]));
+    let modern = ordinary.clone().with_metadata(HashMap::from([(
+        "ARROW:extension:name".to_owned(),
+        "lance.blob.v2".to_owned(),
+    )]));
     let plain_schema = Schema::new(vec![ordinary]);
     let modern_schema = Schema::new(vec![modern]);
 
@@ -314,11 +315,17 @@ fn modern_blob_semantics_cannot_be_admitted_by_legacy_schema_fingerprint_or_memb
     // be accepted through the metadata-free compatibility hash.
     let ffi_plain = FFI_ArrowSchema::try_from(&plain_schema).unwrap();
     let mut actual = [0u8; 32];
-    assert_eq!(crate::lance_ffi_schema_fingerprint(&ffi_plain, actual.as_mut_ptr(), actual.len()), 0);
+    assert_eq!(
+        crate::lance_ffi_schema_fingerprint(&ffi_plain, actual.as_mut_ptr(), actual.len()),
+        0
+    );
     assert_eq!(actual, crate::canonical_schema_fingerprint(&plain_schema));
     let ffi_modern = FFI_ArrowSchema::try_from(&modern_schema).unwrap();
     let mut sentinel = [0xa5u8; 32];
-    assert_eq!(crate::lance_ffi_schema_fingerprint(&ffi_modern, sentinel.as_mut_ptr(), sentinel.len()), -1);
+    assert_eq!(
+        crate::lance_ffi_schema_fingerprint(&ffi_modern, sentinel.as_mut_ptr(), sentinel.len()),
+        -1
+    );
     assert_eq!(sentinel, [0xa5; 32]);
 
     let sdk_schema = LanceSchema::try_from(&modern_schema).unwrap();
@@ -326,7 +333,7 @@ fn modern_blob_semantics_cannot_be_admitted_by_legacy_schema_fingerprint_or_memb
         sdk_schema,
         Arc::new(vec![]),
         DataStorageFormat::new(LanceFileVersion::V2_0),
-        Some(1),
+        None,
     );
     let error = managed_data_objects(&manifest).unwrap_err();
     assert!(error.contains("blob v2"), "{error}");
