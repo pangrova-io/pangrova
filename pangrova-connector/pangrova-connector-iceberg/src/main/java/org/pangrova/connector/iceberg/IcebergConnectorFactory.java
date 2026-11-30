@@ -2,8 +2,10 @@ package org.pangrova.connector.iceberg;
 
 import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.catalog.Catalog;
-import org.apache.iceberg.rest.RESTCatalog;
+
 import org.apache.iceberg.hadoop.HadoopFileIO;
+import org.apache.iceberg.io.FileIO;
+import org.apache.iceberg.jdbc.JdbcCatalog;
 import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.connector.api.constants.ConnectorFactoryContract;
 import org.pangrova.connector.api.enums.ConnectorRole;
@@ -38,7 +40,7 @@ public class IcebergConnectorFactory implements ConnectorFactory {
 
     @Override
     public void validateConfiguration(Map<String, String> config) {
-        normalizeCatalogProperties(config);
+        IcebergS3Storage.validate(normalizeCatalogProperties(config));
     }
 
     @Override
@@ -51,13 +53,29 @@ public class IcebergConnectorFactory implements ConnectorFactory {
     @Override
     public Connector create(String catalogName, Map<String, String> config, ConnectorContext context) {
         Map<String, String> properties = normalizeCatalogProperties(config);
+        IcebergS3Storage.validate(properties);
         Set<String> accessibleKeys = parseAccessibleKeys(properties.get(ENCRYPTION_ACCESSIBLE_KEYS));
         var hadoopConf = new org.apache.hadoop.conf.Configuration();
         Catalog catalog;
-        HadoopFileIO fileIO = null;
-        if (CATALOG_TYPE_REST.equals(properties.get("type"))) {
+        FileIO fileIO = null;
+        if (IcebergS3Storage.isS3(properties)) {
+            var scoped = IcebergS3Storage.create(properties);
+            var jdbc = new JdbcCatalog(ignored -> scoped, null, true);
+            try {
+                jdbc.initialize(catalogName, properties);
+            } catch (RuntimeException | Error failure) {
+                ResourceCloser.closeOnFailure(failure, jdbc);
+                ResourceCloser.closeOnFailure(failure, scoped);
+                throw failure;
+            }
+            catalog = jdbc;
+            fileIO = scoped;
+        } else if (CATALOG_TYPE_REST.equals(properties.get("type"))) {
             properties.forEach(hadoopConf::set);
-            var rest = new RESTCatalog();
+            hadoopConf.set("fs.defaultFS", "file:///");
+            hadoopConf.set("fs.file.impl", org.apache.hadoop.fs.RawLocalFileSystem.class.getName());
+            hadoopConf.setBoolean("fs.file.impl.disable.cache", true);
+            var rest = new IcebergRestCatalogWithoutImplicitS3();
             try {
                 rest.setConf(hadoopConf);
                 rest.initialize(catalogName, properties);

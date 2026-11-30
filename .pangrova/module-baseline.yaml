@@ -1354,6 +1354,8 @@ artifacts:
     providers:
       "org.pangrova.filesystem.api.blob.BlobStorageFactory":
         - org.pangrova.filesystem.oss.blob.OssBlobStorageFactory
+      "org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider":
+        - org.pangrova.filesystem.oss.blob.OssObjectStoreAccessorProvider
   pangrova-filesystem-s3:
     path: pangrova-filesystem/pangrova-filesystem-s3
     mainPackages:
@@ -5372,6 +5374,7 @@ artifacts:
       pangrova-file: compile
       pangrova-filesystem-api: compile
       pangrova-filesystem-local: test
+      pangrova-filesystem-oss: runtime
       pangrova-filesystem-s3: compile
       pangrova-function-api: compile
       pangrova-indexing-api: compile

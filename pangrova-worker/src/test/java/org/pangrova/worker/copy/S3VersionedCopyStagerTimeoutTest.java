@@ -97,7 +97,7 @@ class S3VersionedCopyStagerTimeoutTest {
             }
         });
         server.start();
-        long started = System.nanoTime();
+        Duration stageElapsed;
         try (S3Client source = S3Client.builder()
                 .region(Region.US_EAST_1)
                 .endpointOverride(URI.create("http://127.0.0.1:" + server.getAddress().getPort()))
@@ -119,9 +119,11 @@ class S3VersionedCopyStagerTimeoutTest {
                     stageWallTime);
             var profile = new StorageProfile("incoming", StorageType.S3, "source-copy",
                     "data/", "", "us-east-1", Map.of(), Map.of());
+            long started = System.nanoTime();
             assertThatThrownBy(() -> stager.stage(profile,
                     "s3://source-copy/data/part.parquet", "tenant-one", budget()))
                     .isInstanceOf(IOException.class);
+            stageElapsed = Duration.ofNanos(System.nanoTime() - started);
             if (trickle) assertThat(bodyBytesSent.get()).isGreaterThan(1);
             try (var files = Files.list(drafts)) {
                 assertThat(files).isEmpty();
@@ -132,7 +134,7 @@ class S3VersionedCopyStagerTimeoutTest {
             server.stop(0);
             executor.shutdownNow();
         }
-        assertThat(Duration.ofNanos(System.nanoTime() - started)).isLessThan(allowed);
+        assertThat(stageElapsed).isLessThan(allowed);
     }
     private static CopyPreparation budget() {
         return new CopyPreparation(org.pangrova.protocol.v2.StageResourceGrant.newBuilder()

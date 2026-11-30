@@ -31,7 +31,7 @@ connector: iceberg
 
 properties:
   type: hadoop          # hadoop, hive, rest, jdbc
-  warehouse: "s3://my-bucket/iceberg-warehouse"
+  warehouse: "/var/lib/pangrova/iceberg"
   # uri: "thrift://hive-metastore:9083"  # Required when type=hive
 ```
 
@@ -42,9 +42,22 @@ CREATE CATALOG my_iceberg
 USING iceberg
 WITH (
   'type' = 'hadoop',
-  'warehouse' = 's3://my-bucket/iceberg-warehouse'
+  'warehouse' = '/var/lib/pangrova/iceberg'
 );
 ```
+
+### Scoped S3 catalog
+
+For S3 and qualified S3-compatible endpoints use the JDBC metadata catalog
+and the exact same explicit storage route on Coordinator and Worker. See
+[the S3 example](../../configuration/connectors.md#example-iceberg-on-scoped-s3).
+The warehouse, endpoint, region, path-style and TLS settings are immutable
+literals. Only credential values may use secret references. The SDK uses
+catalog-scoped sync and async S3 clients, not ambient credentials. All metadata
+and objects must remain under the configured warehouse directory. REST-vended
+S3, Hadoop S3A, OSS aliases and implicit credentials are not part of this cohort.
+Training Dataset artifact reclamation additionally requires an actual versioned
+S3 bucket and exact creation receipt.
 
 ### Catalog Types
 

@@ -50,42 +50,15 @@ public final class WorkerNativeStorageTasks {
                 bindings.putIfAbsent(authority.getCatalog(), Optional.empty());
             }
         }
-        trainingRead.filter(TrainingReadDetail::hasStorageAuthority).ifPresent(read -> {
-            ArtifactStorageAuthorityContract.validate(read.getStorageAuthority());
-            bindings.putIfAbsent(read.getStorageAuthority().getCatalog(), Optional.empty());
-        });
-        return bindings;
-    }
-
-    private static void requireLocations(TaskRequest request, Optional<TrainingReadDetail> trainingRead,
-            CatalogExecutionBinding catalog, CatalogControlLease lease) {
-        var output = request.getExecutionOptions().getWrite().getOutputBinding();
-        if (output.hasLance() && output.getLance().getCatalog().equals(catalog)) {
-            lease.requireDatasetLocation(output.getLance().getDatasetUri());
-        }
-        if (output.hasPhysical() && output.getPhysical().getCatalog().equals(catalog)) {
-            lease.requireDatasetLocation(output.getPhysical().getAllocationPrefix());
-            lease.requireDatasetLocation(output.getPhysical().getAttemptPrefix());
-            output.getPhysical().getFilesList().forEach(file -> lease.requireDatasetLocation(file.getOpaqueLocation()));
-        }
-        for (var operator : request.getOperatorBindingsList()) {
-            var artifact = operator.getOutputArtifact();
-            if (artifact.hasStorageAuthority() && artifact.getStorageAuthority().getCatalog().equals(catalog)) {
-                var authority = artifact.getStorageAuthority();
-                lease.requireDatasetLocation(authority.getRootUri());
-                lease.requireDatasetLocation(artifact.getStagingUri());
-                requireArtifactChild(authority, artifact.getStagingUri(), true);
-            }
-        }
         trainingRead.filter(read -> read.hasStorageAuthority()
                 && read.getStorageAuthority().getCatalog().equals(catalog)).ifPresent(read -> {
-            var authority = read.getStorageAuthority();
-            lease.requireDatasetLocation(authority.getRootUri());
-            read.getObjectRangesList().forEach(range -> {
-                lease.requireDatasetLocation(range.getObject().getOpaqueUri());
-                requireArtifactChild(authority, range.getObject().getOpaqueUri(), false);
-            });
-        });
+                    var authority = read.getStorageAuthority();
+                    lease.requireDatasetLocation(authority.getRootUri());
+                    read.getObjectRangesList().forEach(range -> {
+                        lease.requireDatasetLocation(range.getObject().getOpaqueUri());
+                        requireArtifactChild(authority, range.getObject().getOpaqueUri(), false);
+                    });
+                });
         for (var split : request.getSplitsList()) {
             if (split.getCatalog().equals(catalog)) {
                 lease.requireDatasetLocation(split.getOpaqueLocation());

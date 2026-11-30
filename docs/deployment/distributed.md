@@ -192,81 +192,35 @@ cp /opt/pangrova/etc/catalog/s3-iceberg.yml /etc/pangrova/catalog/lakehouse.yml
 Edit `/etc/pangrova/catalog/lakehouse.yml`:
 
 ```yaml
+# Scoped Iceberg S3 uses one explicit JDBC metadata catalog and the exact
+# same literal storage routing for Coordinator and Native Worker.
+# Use secret references only for credentials; set literal warehouse/endpoint/region.
 connector: iceberg
 properties:
-  type: hadoop
+  type: jdbc
+  uri: "jdbc:postgresql://postgres:5432/pangrova_iceberg"
+  jdbc.user: "${ENV:ICEBERG_JDBC_USER}"
+  jdbc.password: "${ENV:ICEBERG_JDBC_PASSWORD}"
+  jdbc.schema-version: "V1"
   warehouse: "s3://my-lakehouse-bucket/warehouse"
-  s3.region: "us-east-1"
-  s3.access-key-id: "${AWS_ACCESS_KEY_ID}"
-  s3.secret-access-key: "${AWS_SECRET_ACCESS_KEY}"
+  native.storage.s3.endpoint: "https://s3.us-east-1.amazonaws.com"
+  native.storage.s3.region: "us-east-1"
+  native.storage.s3.path-style-access: "false"
+  native.storage.s3.tls-enabled: "true"
+  native.storage.s3.access-key: "${ENV:AWS_ACCESS_KEY_ID}"
+  native.storage.s3.secret-key: "${ENV:AWS_SECRET_ACCESS_KEY}"
+  # Optional temporary credential:
+  # native.storage.s3.security-token: "${ENV:AWS_SESSION_TOKEN}"
 ```
 
-**IAM Role alternative** (recommended for AWS deployments):
-
-```bash
-# No static credentials needed. Attach an IAM role to your EC2 instances:
-# {
-#   "Effect": "Allow",
-#   "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:ListBucket"],
-#   "Resource": [
-#     "arn:aws:s3:::my-lakehouse-bucket",
-#     "arn:aws:s3:::my-lakehouse-bucket/*"
-#   ]
-# }
-```
+Scoped Iceberg S3 requires explicit catalog credentials; an ambient IAM role
+does not establish immutable Native storage authority.
 
 ### Option B: Alibaba Cloud OSS
 
-```bash
-# /etc/pangrova/pangrova-env.sh (on all nodes)
-export ALIBABA_CLOUD_ACCESS_KEY_ID="<your-access-key-id>"
-export ALIBABA_CLOUD_ACCESS_KEY_SECRET="<your-access-key-secret>"
-```
-
-Create the catalog config:
-
-```bash
-cp /opt/pangrova/etc/catalog/oss-iceberg.yml /etc/pangrova/catalog/lakehouse.yml
-```
-
-Edit `/etc/pangrova/catalog/lakehouse.yml`:
-
-```yaml
-connector: iceberg
-properties:
-  type: hadoop
-  warehouse: "s3://my-oss-bucket/warehouse"
-  s3.endpoint: "https://oss-cn-hangzhou-internal.aliyuncs.com"
-  s3.region: "cn-hangzhou"
-  s3.path-style-access: "false"
-  s3.access-key-id: "${ALIBABA_CLOUD_ACCESS_KEY_ID}"
-  s3.secret-access-key: "${ALIBABA_CLOUD_ACCESS_KEY_SECRET}"
-```
-
-**OSS Endpoint selection**:
-- Same region VPC: `https://oss-{region}-internal.aliyuncs.com` (no bandwidth fee)
-- Cross-region or public: `https://oss-{region}.aliyuncs.com`
-
-**RAM policy** (minimum permissions):
-
-```json
-{
-  "Version": "1",
-  "Statement": [
-    {
-      "Effect": "Allow",
-      "Action": [
-        "oss:GetObject", "oss:PutObject", "oss:DeleteObject",
-        "oss:ListObjects", "oss:ListObjectsV2", "oss:GetBucketLocation"
-      ],
-      "Resource": [
-        "acs:oss:*:*:my-oss-bucket",
-        "acs:oss:*:*:my-oss-bucket/*"
-      ]
-    }
-  ]
-}
-```
+The OSS provider is separate from Native Iceberg table storage. This scoped
+Iceberg deployment does not qualify OSS-backed reads/writes or exact-version
+Training Dataset artifacts.
 
 ### Option C: MinIO (Self-Hosted)
 
@@ -285,15 +239,25 @@ cp /opt/pangrova/etc/catalog/minio-iceberg.yml /etc/pangrova/catalog/lakehouse.y
 Edit `/etc/pangrova/catalog/lakehouse.yml`:
 
 ```yaml
+# Scoped Iceberg S3 uses one explicit JDBC metadata catalog and the exact
+# same literal storage routing for Coordinator and Native Worker.
+# Use secret references only for credentials; set literal warehouse/endpoint/region.
 connector: iceberg
 properties:
-  type: hadoop
+  type: jdbc
+  uri: "jdbc:postgresql://postgres:5432/pangrova_iceberg"
+  jdbc.user: "${ENV:ICEBERG_JDBC_USER}"
+  jdbc.password: "${ENV:ICEBERG_JDBC_PASSWORD}"
+  jdbc.schema-version: "V1"
   warehouse: "s3://pangrova-data/warehouse"
-  s3.endpoint: "http://minio.internal:9000"
-  s3.path-style-access: "true"
-  s3.region: "us-east-1"
-  s3.access-key-id: "${MINIO_ACCESS_KEY}"
-  s3.secret-access-key: "${MINIO_SECRET_KEY}"
+  native.storage.s3.endpoint: "http://minio.internal:9000"
+  native.storage.s3.region: "us-east-1"
+  native.storage.s3.path-style-access: "true"
+  native.storage.s3.tls-enabled: "false"
+  native.storage.s3.access-key: "${ENV:MINIO_ACCESS_KEY}"
+  native.storage.s3.secret-key: "${ENV:MINIO_SECRET_KEY}"
+  # Optional temporary credential:
+  # native.storage.s3.security-token: "${ENV:AWS_SESSION_TOKEN}"
 ```
 
 **Pre-create the MinIO bucket**:

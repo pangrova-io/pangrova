@@ -22,7 +22,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  *
  * <p>No Docker dependency — uses {@code @TempDir} for local warehouse storage.
  */
-class IcebergMinioIntegrationTest {
+class IcebergLocalCatalogTest {
 
     @TempDir
     static Path warehouseDir;

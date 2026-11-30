@@ -390,6 +390,7 @@ artifacts:
     forbiddenImports: [pangrova-coordination-control, pangrova-worker, pangrova-ai-worker, pangrova-ai-control]
     providers:
       org.pangrova.filesystem.api.blob.BlobStorageFactory: [org.pangrova.filesystem.oss.blob.OssBlobStorageFactory]
+      org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider: [org.pangrova.filesystem.oss.blob.OssObjectStoreAccessorProvider]
 
   pangrova-ai-control:
     path: pangrova-ai/pangrova-ai-control

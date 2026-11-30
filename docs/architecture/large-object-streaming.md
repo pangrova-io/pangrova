@@ -1,0 +1,142 @@
+---
+title: "Large object and streaming data access"
+description: "Storage-native range reads, bounded Arrow streams, transfer admission, and recovery"
+---
+
+# Large object and streaming data access
+
+Large files are a storage problem, not a model-runtime problem. Pangrova must
+make them accessible without requiring the complete object or result set to
+fit in Coordinator, Worker, or client memory. This document defines the
+design and acceptance criteria; it is not a claim that every large-object
+workflow is already qualified.
+
+## Industry alignment
+
+| Existing standard or implementation | Adopted design |
+|---|---|
+| [Parquet row groups and pages](https://parquet.apache.org/docs/concepts/) and [Iceberg read planning](https://iceberg.apache.org/spec/) | Project columns, prune metadata, split physical work and read bounded batches. A query is not a request to load an entire file or table. |
+| [Lance Blob API](https://lance.org/guide/blob/) and [Blob v2 format](https://lance.org/format/table/blob/) | Store compact descriptors and read selected byte ranges or file-like handles. Do not place an arbitrarily large media payload in every Arrow result. Qualify the pinned SDK and format version; newer upstream capabilities are not automatically available. |
+| [S3 range fetch](https://docs.aws.amazon.com/AmazonS3/latest/userguide/optimizing-performance-guidelines.html) and [GetObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html) | Request bounded ranges against the expected object identity. Retry only an immutable, verified range; tune concurrency and range sizes based on actual throughput and memory. |
+| [OSS range download](https://www.alibabacloud.com/help/en/oss/developer-reference/range-download-8) and [resumable download](https://www.alibabacloud.com/help/en/oss/developer-reference/resumable-upload) | Incremental stream reads, exact interval/length checks and temporary-file resume. Some invalid ranges can return a full response; reject unexpected full responses rather than accumulate them. OSS support requires its own provider evidence. |
+| [AWS SDK streaming upload](https://docs.aws.amazon.com/sdk-for-java/latest/developer-guide/best-practices-s3-uploads.html) and [OSS multipart upload](https://www.alibabacloud.com/help/en/oss/developer-reference/multipart-upload-11) | Use known exact length or bounded multipart parts. Unknown-length synchronous SDK buffering is not a large-object strategy. Persist exact upload/part/completion ownership for recovery. |
+| [Arrow Flight](https://arrow.apache.org/docs/format/Flight), [PyArrow FlightStreamReader](https://arrow.apache.org/docs/python/generated/pyarrow.flight.FlightStreamReader.html), and [gRPC flow control](https://grpc.io/docs/guides/flow-control/) | Stream record batches, set transport message limits, retain byte credit until delivery ownership releases, and propagate cancellation. Transport flow control is not an application memory or process RSS guarantee. |
+| [Ray Data](https://docs.ray.io/en/latest/train/user-guides/data-loading-preprocessing.html) and [Mosaic Streaming](https://docs.mosaicml.com/projects/streaming/en/stable/api_reference/generated/streaming.StreamingDataset.html) | External loaders coordinate sampling, bounded data cache, batching and training progress. Pangrova exposes versioned data and safe bounded streams; no training runtime is required. |
+
+## Two distinct data paths
+
+### Relational and tabular data
+
+The existing Connector/Planner/Scheduler enumerates splits over exact retained
+snapshots. Native Workers read projected columns and selected physical groups;
+the result path emits bounded Arrow batches through Flight. Never make
+`read_all`, `to_table` or full DataFrame materialization the default client
+behavior. Any convenience materialization must be explicitly bounded by the
+caller or rejected when the bound cannot be proven.
+
+The limit is in bytes as well as rows. Variable-length columns and a single
+oversized value can invalidate row-count targets. Enforce a hard wire ceiling
+before transmission and a resource-accounted batch/row ceiling before
+materialization where available. Receiver-side validation after decoding is
+an additional contract, not protection against allocating a huge wire message.
+
+### Large file and Blob payloads
+
+SQL and dataset results carry governed FILE or format-owned Blob descriptors,
+stable identity, size and optional metadata; query metadata without fetching
+payload bytes. After selection, the client opens an authorized file stream or
+a requested byte window. The storage provider returns bytes incrementally
+through the existing FileSpace/Blob data plane, rather than wrapping a
+multi-GiB payload into one Arrow binary value or routing bytes through the
+Coordinator. File/Blob content access must be separately governed and bounded.
+
+A fixed range must bind the exact version or a strong validator, expected total
+size, offset and length. Verify response status, interval, length and stream
+completion; a replacement, partial response, expired grant or changed identity
+must fail rather than silently switch versions. The current FileSpace public
+version precondition checks the current object before opening the pinned
+stream, and **is not arbitrary historical-version access**. Historical
+FILE/Blob data requires an actual retained source-version route.
+
+A local consumer may write chunks directly to a sink or a temporary file.
+Downloading to disk is not proof that a complete object is in memory.
+Publish a local completed file only after exact receipt/checksum validation.
+Do not treat an ETag as SHA-256 or a transport byte count as model consumption.
+
+## Resource and ownership invariants
+
+- Bound concurrent streams and provider operations before acquiring remote
+  bodies. Count admitted, waiting, actively sent and not-yet-released buffers,
+  including serialization scratch and blocked producers, against appropriate
+  Worker/task/transport budgets. Do not equate queue credit with total RSS.
+- A chunk window, batch frame, range request, multipart part and concurrency
+  count are independent controls; choose them for provider and workload, not
+  by a fixed row-count proxy. For example, AWS discusses 8/16 MiB range windows
+  as tuning starting points, not mandatory Pangrova limits.
+- Backpressure must reach the producer: slow consumers must not cause
+  unlimited read-ahead, queued frames, decompression or multipart buffers.
+  Any spill is quota-accounted and has durable ownership/cleanup.
+- Each stream has bounded admission, transfer and cancellation semantics.
+  Closing or timing out a client request is not proof of physical provider
+  drain. Release pins, resource credits and multipart ownership only on
+  the applicable completed or reconciled evidence.
+- Known-length upload validates exact bytes and uses a streaming request.
+  Large/unknown streams use bounded multipart with exact part identity,
+  checksum and completion/abort receipts. Content-addressed managed
+  publication must use conditional completion or other proven atomic
+  publication; ambiguous completion must be reconciled, never blindly replayed.
+- No unbounded model-specific media decode or model payload in core.
+  A model or application pipeline can consume bounded data but owns its
+  transforms, training batches and optimizer checkpoints outside Pangrova.
+
+## Current code and gaps
+
+- `FileSpaceFileResource` already streams a provider InputStream to HTTP and
+  checks transferred length. `FileReadPreconditions` and `FileReadWatchdog`
+  preserve the observed identity and absolute ticket deadline. The current
+  code does not by itself establish an explicit full-transfer concurrency
+  bound before provider open or a total deadline for HEAD/open. Qualify and
+  close those admission/resource gaps.
+- The Native `ResultPayloadProducer` validates a batch, computes exact IPC
+  size and splits oversized frames, rejecting a single row above the wire
+  ceiling. `ResultPayloadQueue` accounts admitted ready/in-flight frames,
+  while blocked producers retain prepared frames and their source owner until
+  credit is available. Prove the task-pool, pending-producer, and transport
+  accounting together; do not report the queue window as the process memory
+  ceiling.
+- Python Flight batch stream consumes chunks instead of a whole Table.
+  General Flight and file APIs require explicit receive/retained-byte bounds,
+  exact terminal/close semantics and a bounded file iterator/sink.
+- The existing managed Stage copy candidate reads/hashes through bounded
+  buffers and a file-backed draft, but single PUT publication must not be
+  presented as unrestricted multi-GiB managed import. Extend the shared
+  provider multipart publication contract rather than build a second uploader.
+- Current pinned Lance writer compatibility is narrower than Blob v2. Keep
+  unsupported file versions or retention semantics disabled until real
+  Native SDK, object identity, and maintenance compatibility are qualified.
+
+## Acceptance
+
+1. The same generated object content is streamed through a real supported
+   backend, independent Worker and Python client at progressively larger
+   sizes (including multi-GiB and the documented 100 GiB target before
+   advertising that target). Verify exact bytes using incremental digests,
+   range coverage and provider receipts.
+2. Measure peak JVM/native/client RSS, task memory, allocator/IPC queues,
+   in-flight chunks, disk spool, request concurrency and throughput while
+   increasing object size with fixed resource budgets. Resource usage must
+   be bounded by configured working set rather than grow linearly with object
+   length. A postdecode check is not a memory measurement.
+3. Run slow consumer, constrained resources, parallel clients, cancellation,
+   provider/Worker loss, expired grant, stale object replacement, partial
+   range, wrong range response, interrupted multipart and ambiguous
+   completion cases. Verify no incomplete published object or lost ownership.
+4. Repeat on actual supported S3/OSS cohorts separately, with exact provider
+   versions. Validate ordinary distributed tabular Flight and metadata-only
+   scans, independently of media payload transfer.
+5. Publish measured limits, topology, provider, schema, data scale, configuration
+   and exact commit. Fixtures, local mocks and component tests alone cannot
+   qualify production throughput or memory claims.
+
+The [Product Boundary](product-boundary.md) applies: this work hardens the
+general storage and data access plane, not a new training service.

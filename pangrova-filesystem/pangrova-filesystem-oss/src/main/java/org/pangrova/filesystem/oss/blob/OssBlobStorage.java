@@ -149,7 +149,7 @@ public final class OssBlobStorage implements BlobStorage {
                 + object.tenantScope() + "/" + object.checksum() + ".blob";
     }
 
-    private static OSSClient buildClient(Settings settings, CredentialsProvider credentials, SSLContext tlsContext) {
+    static OSSClient buildClient(Settings settings, CredentialsProvider credentials, SSLContext tlsContext) {
         Objects.requireNonNull(settings, "settings");
         var transport = new OssHttpTransport(settings, tlsContext);
         try {

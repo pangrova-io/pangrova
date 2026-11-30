@@ -19,7 +19,7 @@ CREATE CATALOG prod_iceberg
 USING iceberg
 WITH (
   'type' = 'hive',
-  'warehouse' = 's3://prod-bucket/iceberg',
+  'warehouse' = 'hdfs://namenode:8020/prod-bucket/iceberg',
   'uri' = 'thrift://hive-metastore:9083'
 );
 

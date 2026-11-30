@@ -1,6 +1,7 @@
 package org.pangrova.coordinator.metadata;
 
 import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
+import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.catalog.CatalogHandle;
 import org.pangrova.metadata.connector.ConnectorCatalogHandle;
@@ -84,7 +85,9 @@ public final class PluginConnectorHandleFactory implements ConnectorHandleFactor
     }
 
     private Connector createConnector(ConnectorFactory factory, CatalogDescriptor descriptor) {
+        CatalogStorageRoutingContract.validateRaw(descriptor.provider(), descriptor.properties());
         Map<String, String> resolvedProps = resolveProperties(descriptor.properties());
+        CatalogStorageRoutingContract.validateResolved(descriptor.provider(), descriptor.properties(), resolvedProps);
         Optional<NativeDatasetControlPlane> port = java.util.Objects.requireNonNull(nativeControl.apply(descriptor));
         var source = java.util.Objects.requireNonNull(sourceCatalog.apply(descriptor));
         ConnectorContext context = new ConnectorContext() {

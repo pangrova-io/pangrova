@@ -7,6 +7,7 @@ import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.protocol.v2.ArtifactStorageAuthority;
+import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.security.api.exception.AccessDeniedException;
 
 import java.net.URI;
@@ -35,33 +36,13 @@ final class TrainingDatasetStorageAuthority {
                     + "configure the artifact storage root within that warehouse");
         }
         if ("s3".equals(root.getScheme())) {
-            requireS3Routing(descriptor.properties());
+            CatalogStorageRoutingContract.requireS3Routing(descriptor.properties());
         }
         return ArtifactStorageAuthority.newBuilder()
                 .setCatalog(CatalogExecutionBindingFactory.from(descriptor))
                 .setRootUri(generationRoot)
                 .setRequireS3Version("s3".equals(root.getScheme()))
                 .build();
-    }
-
-    private static void requireS3Routing(java.util.Map<String, String> properties) {
-        for (String setting : java.util.List.of("endpoint", "region", "path-style-access", "tls-enabled")) {
-            String literal = properties.get("native.storage.s3." + setting);
-            if (literal == null || literal.isBlank() || literal.contains("${")) {
-                throw new IllegalArgumentException(
-                        "Training Dataset storage routing settings must be immutable literals");
-            }
-        }
-        var endpoint = URI.create(properties.get("native.storage.s3.endpoint"));
-        String tls = properties.get("native.storage.s3.tls-enabled");
-        String pathStyle = properties.get("native.storage.s3.path-style-access");
-        if (!java.util.Set.of("true", "false").contains(tls)
-                || !java.util.Set.of("true", "false").contains(pathStyle)
-                || !("true".equals(tls) ? "https" : "http").equals(endpoint.getScheme())
-                || endpoint.getHost() == null || endpoint.getUserInfo() != null
-                || endpoint.getQuery() != null || endpoint.getFragment() != null) {
-            throw new IllegalArgumentException("Invalid immutable Training Dataset S3 routing");
-        }
     }
 
     static ArtifactStorageAuthority requireCurrent(CatalogRegistry catalogs, Version version) {

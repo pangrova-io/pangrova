@@ -365,9 +365,9 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
                 && !conditionalDeleteEndpoints.contains(location.profile().endpoint())) {
             throw storageFailure("Mutable-version deletion requires a qualified conditional-delete endpoint", null);
         } else if (current.etag() != null && !current.etag().isBlank()) {
-            // The pinned SDK predates modeled conditional deletes; this header
-            // participates in its normal signing and HTTP request pipeline.
-            request.overrideConfiguration(config -> config.putHeader("If-Match", current.etag()));
+            // The pinned SDK models the condition and signs it in its normal
+            // HTTP pipeline. Endpoint qualification remains mandatory.
+            request.ifMatch(current.etag());
         } else {
             throw storageFailure("S3 returned no identity for conditional deletion of '" + path + "'", null);
         }
@@ -510,7 +510,7 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
         // ETag shape does not prove content MD5: encryption, multipart and
         // compatible providers have different semantics. Keep checksum unknown.
         return new FileStat(path, size, modified, etag, response.contentType(),
-                version != null ? version : etag, null);
+                version != null ? version : etag, null, version);
     }
 
     private static FileStat listing(ObjectLocation location, S3Object object) {

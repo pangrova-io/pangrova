@@ -131,7 +131,8 @@
 
         <!-- Infrastructure -->
         <tomcat-annotations-api.version>6.0.53</tomcat-annotations-api.version>
-        <awssdk.version>2.25.16</awssdk.version>
+        <!-- Match the AWS SDK cohort of the pinned Iceberg source. -->
+        <awssdk.version>2.44.4</awssdk.version>
         <oss-sdk.version>0.6.1</oss-sdk.version>
         <findsecbugs.version>1.13.0</findsecbugs.version>
 
@@ -755,6 +756,11 @@
             <dependency>
                 <groupId>org.apache.iceberg</groupId>
                 <artifactId>iceberg-core</artifactId>
+                <version>${iceberg.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.apache.iceberg</groupId>
+                <artifactId>iceberg-aws</artifactId>
                 <version>${iceberg.version}</version>
             </dependency>
             <dependency>

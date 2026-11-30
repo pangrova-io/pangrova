@@ -56,18 +56,10 @@ itself authorization to access a catalog or tenant's objects.
 
 ### Alibaba Cloud OSS
 
-OSS is S3-compatible. Configure as S3 with a custom endpoint:
-
-| Variable / Property | Type | Required | Description |
-|---------------------|------|----------|-------------|
-| `AWS_ACCESS_KEY_ID` or `ALIBABA_CLOUD_ACCESS_KEY_ID` | string | Yes | OSS AccessKey ID |
-| `AWS_SECRET_ACCESS_KEY` or `ALIBABA_CLOUD_ACCESS_KEY_SECRET` | string | Yes | OSS AccessKey Secret |
-| `AWS_ENDPOINT_URL` | string | Yes | OSS endpoint (e.g. `https://oss-cn-hangzhou.aliyuncs.com`) |
-| `s3.endpoint` | string | Yes | Per-catalog OSS endpoint |
-| `s3.path-style-access` | bool | Yes | Must be `false` for OSS (virtual-hosted style) |
-| `s3.region` | string | Yes | OSS region (e.g. `cn-hangzhou`) |
-
-**OSS endpoint format**: `https://oss-{region}.aliyuncs.com` (public) or `https://oss-{region}-internal.aliyuncs.com` (VPC internal).
+The dedicated OSS file/object provider is independent of the Native Iceberg
+table read/write path. OSS-backed Iceberg tables and exact-version Training
+Dataset artifacts are not qualified by the scoped S3 cohort. Do not configure
+an OSS endpoint as a substitute for S3 authority.
 
 ### MinIO / S3-Compatible
 
@@ -134,16 +126,21 @@ The Iceberg connector supports **hadoop** (default) and **REST** catalog modes.
 | `warehouse` | string | — | Yes (required for `hadoop`/`jdbc`) | Root storage path for table data and metadata (e.g. `s3://bucket/warehouse`) |
 | `catalog-impl` | string | — | No | Fully-qualified class name for a custom Iceberg catalog implementation |
 
-All other properties are passed through to Hadoop Configuration (supporting S3, HDFS, GCS, ADLS settings):
+For S3, use the explicit JDBC mode, not Hadoop S3A or SDK defaults.
+The following catalog settings identify the same Coordinator and Worker authority:
 
-| Property | Type | Description |
-|----------|------|-------------|
-| `s3.endpoint` | string | S3-compatible endpoint URL |
-| `s3.region` | string | AWS/OSS region |
-| `s3.access-key-id` | string | Static access key |
-| `s3.secret-access-key` | string | Static secret key |
-| `s3.path-style-access` | bool | `true` for MinIO/Ceph, `false` for AWS/OSS |
-| `fs.s3a.*` | string | Any Hadoop S3A filesystem property |
+| Property | Required | Description |
+|----------|----------|-------------|
+| `native.storage.s3.endpoint` | Yes | Literal S3 endpoint |
+| `native.storage.s3.region` | Yes | Literal AWS region |
+| `native.storage.s3.path-style-access` | Yes | Literal true or false |
+| `native.storage.s3.tls-enabled` | Yes | Must agree with endpoint scheme |
+| `native.storage.s3.access-key` | Yes | Dedicated scoped credential or secret reference |
+| `native.storage.s3.secret-key` | Yes | Dedicated scoped credential or secret reference |
+| `native.storage.s3.security-token` | No | Optional temporary session token |
+
+Other non-S3 catalog types retain their established SDK configuration. REST
+catalogs are restricted to explicit local/Hadoop FileIO; vended S3 is not admitted.
 
 #### REST mode properties (`catalog-type: rest`)
 
@@ -230,30 +227,28 @@ properties:
   warehouse: "s3://analytics-lance/warehouse"
 ```
 
-### Example: Iceberg on S3 (hadoop mode)
+### Example: Iceberg on scoped S3
 
 ```yaml
+# Scoped Iceberg S3 uses one explicit JDBC metadata catalog and the exact
+# same literal storage routing for Coordinator and Native Worker.
+# Use secret references only for credentials; set literal warehouse/endpoint/region.
 connector: iceberg
 properties:
-  type: hadoop
-  warehouse: "s3://my-bucket/warehouse"
-  s3.region: "us-east-1"
-  s3.access-key-id: "${AWS_ACCESS_KEY_ID}"
-  s3.secret-access-key: "${AWS_SECRET_ACCESS_KEY}"
-```
-
-### Example: Iceberg on OSS
-
-```yaml
-connector: iceberg
-properties:
-  type: hadoop
-  warehouse: "s3://my-oss-bucket/warehouse"
-  s3.endpoint: "https://oss-cn-hangzhou-internal.aliyuncs.com"
-  s3.region: "cn-hangzhou"
-  s3.path-style-access: "false"
-  s3.access-key-id: "${ALIBABA_CLOUD_ACCESS_KEY_ID}"
-  s3.secret-access-key: "${ALIBABA_CLOUD_ACCESS_KEY_SECRET}"
+  type: jdbc
+  uri: "jdbc:postgresql://postgres:5432/pangrova_iceberg"
+  jdbc.user: "${ENV:ICEBERG_JDBC_USER}"
+  jdbc.password: "${ENV:ICEBERG_JDBC_PASSWORD}"
+  jdbc.schema-version: "V1"
+  warehouse: "s3://my-lakehouse-bucket/warehouse"
+  native.storage.s3.endpoint: "https://s3.us-east-1.amazonaws.com"
+  native.storage.s3.region: "us-east-1"
+  native.storage.s3.path-style-access: "false"
+  native.storage.s3.tls-enabled: "true"
+  native.storage.s3.access-key: "${ENV:AWS_ACCESS_KEY_ID}"
+  native.storage.s3.secret-key: "${ENV:AWS_SECRET_ACCESS_KEY}"
+  # Optional temporary credential:
+  # native.storage.s3.security-token: "${ENV:AWS_SESSION_TOKEN}"
 ```
 
 ### Example: Iceberg REST Catalog
@@ -263,7 +258,7 @@ connector: iceberg
 properties:
   catalog-type: rest
   uri: "https://iceberg-rest-catalog.example.com"
-  warehouse: "s3://my-bucket/warehouse"
+  warehouse: "/var/lib/pangrova/iceberg"
   credential: "${ICEBERG_REST_CREDENTIAL}"
   oauth2-server-uri: "https://auth.example.com/oauth/token"
 ```

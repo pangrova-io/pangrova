@@ -56,6 +56,15 @@ fi
 
 tar -xzf "$archive" -C "$build_root"
 source_root="$build_root/iceberg-$source_commit"
+# The AWS module uses SDK APIs introduced after the previous project BOM.
+# Failing the build on cohort drift prevents an apparently successful publication
+# that would later fail Java linkage at runtime.
+upstream_aws_version="$(sed -nE 's/^awssdk-bom[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$source_root/gradle/libs.versions.toml")"
+project_aws_version="$(sed -nE 's/.*<awssdk.version>([^<]+)<\/awssdk.version>.*/\1/p' "$repo_root/pom.xml")"
+if [[ -z "$upstream_aws_version" || "$upstream_aws_version" != "$project_aws_version" ]]; then
+  echo "Iceberg AWS SDK cohort differs: upstream=$upstream_aws_version project=$project_aws_version" >&2
+  exit 1
+fi
 patch -p1 -d "$source_root" < "$patch_file"
 patch -p1 -d "$source_root" < "$fixed_patch_file"
 printf '%s\n' "$candidate_version" > "$source_root/version.txt"
@@ -84,11 +93,12 @@ fi
   :iceberg-bundled-guava:publishToMavenLocal \
   :iceberg-common:publishToMavenLocal \
   :iceberg-core:publishToMavenLocal \
+  :iceberg-aws:publishToMavenLocal \
   :iceberg-orc:publishToMavenLocal \
   :iceberg-parquet:publishToMavenLocal
 
 if [[ -n "${PANGROVA_ICEBERG_MAVEN_REPOSITORY:-}" ]]; then
-  for module in api bundled-guava common core orc parquet; do
+  for module in api bundled-guava common core aws orc parquet; do
     artifact="$PANGROVA_ICEBERG_MAVEN_REPOSITORY/org/apache/iceberg/iceberg-$module/$candidate_version/iceberg-$module-$candidate_version"
     for extension in jar pom; do
       if [[ ! -s "$artifact.$extension" ]]; then

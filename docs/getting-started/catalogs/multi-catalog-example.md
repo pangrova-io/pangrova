@@ -15,12 +15,12 @@ This configuration and SQL walkthrough illustrates a multi-catalog evaluation. I
 **Step 1: Register catalogs**
 
 ```sql
--- Iceberg catalog for historical analytics (S3 + Hive Metastore)
+-- Iceberg catalog for historical analytics (HDFS + Hive Metastore)
 CREATE CATALOG prod_iceberg
 USING iceberg
 WITH (
   'type' = 'hive',
-  'warehouse' = 's3://data-lake-prod/iceberg',
+  'warehouse' = 'hdfs://namenode:8020/data-lake-prod/iceberg',
   'uri' = 'thrift://hive-metastore:9083'
 );
 

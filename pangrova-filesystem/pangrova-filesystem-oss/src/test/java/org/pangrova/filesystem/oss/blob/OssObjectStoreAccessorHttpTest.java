@@ -1,0 +1,155 @@
+package org.pangrova.filesystem.oss.blob;
+
+import java.io.ByteArrayInputStream;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
+
+import com.aliyun.sdk.service.oss2.credentials.StaticCredentialsProvider;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.exception.PangrovaException;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.api.profile.StorageProfile;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/** Actual OSS SDK file-plane operations over the local verified TLS fixture. */
+@TestInstance(TestInstance.Lifecycle.PER_CLASS)
+class OssObjectStoreAccessorHttpTest {
+    @TempDir static Path directory;
+    private OssHttpFixture http;
+
+    @BeforeAll void start() throws Exception { http = new OssHttpFixture(directory); }
+    @AfterAll void stop() throws Exception { if (http != null) http.close(); }
+
+    @BeforeEach void reset() {
+        http.reset();
+        http.versionedMode = true;
+        http.filePlaneMode = true;
+        http.versioning = "Enabled";
+    }
+
+    @Test
+    void rangeAndReclaimUseAcknowledgedImmutableVersionsAfterReplacement() throws Exception {
+        var profile = profile("files");
+        var location = new ObjectLocation(profile, "files");
+        byte[] first = {1, 2, 3, 4};
+        byte[] second = {9, 8, 7, 6};
+        try (var provider = provider()) {
+            var accessor = provider.accessor(profile);
+            http.putVersion = "first-version";
+            var original = accessor.put(location, "part", new ByteArrayInputStream(first), first.length, null);
+            assertThat(original.immutableVersionId()).isEqualTo("first-version");
+            http.putVersion = "second-version";
+            var replacement = accessor.put(location, "part", new ByteArrayInputStream(second), second.length, null);
+            assertThat(replacement.immutableVersionId()).isEqualTo("second-version");
+            try (var input = accessor.openRange(location, "part", 1, 2, original.immutableVersionId())) {
+                assertThat(input.readAllBytes()).containsExactly(2, 3);
+            }
+            assertThatThrownBy(() -> accessor.delete(location, "part", null)).isInstanceOf(PangrovaException.class);
+            assertThatThrownBy(() -> accessor.reclaimExactVersion(location, "part",
+                    original.immutableVersionId(), 4, digest(second))).isInstanceOf(PangrovaException.class);
+            assertThat(http.deletes).hasValue(0);
+            accessor.reclaimExactVersion(location, "part", original.immutableVersionId(), 4, digest(first));
+            accessor.reclaimExactVersion(location, "part", original.immutableVersionId(), 4, digest(first));
+            assertThat(http.deletes).hasValue(1);
+            assertThat(accessor.head(location, "part").immutableVersionId()).isEqualTo("second-version");
+            try (var input = accessor.openRange(location, "part", 0, -1, replacement.immutableVersionId())) {
+                assertThat(input.readAllBytes()).containsExactly(second);
+            }
+        }
+    }
+
+    @Test
+    void multipartCompletionReturnsExactVersionAndAbortDoesNotPublish() throws Exception {
+        var profile = profile("files");
+        var location = new ObjectLocation(profile, "files");
+        try (var provider = provider()) {
+            var accessor = provider.accessor(profile);
+            var upload = accessor.beginMultipart(location, "part", null);
+            var part = accessor.uploadPart(upload, 1, new ByteArrayInputStream(new byte[]{1, 2, 3}), 3);
+            http.putVersion = "completed-version";
+            var stat = accessor.completeMultipart(upload, List.of(part));
+            assertThat(stat.immutableVersionId()).isEqualTo("completed-version");
+            assertThat(stat.size()).isEqualTo(3);
+            var aborted = accessor.beginMultipart(location, "part", null);
+            accessor.uploadPart(aborted, 1, new ByteArrayInputStream(new byte[]{8, 9}), 2);
+            accessor.abortMultipart(aborted);
+            assertThat(http.abortedUploads).hasValue(1);
+            assertThat(http.multipart).isEmpty();
+            assertThat(accessor.head(location, "part").immutableVersionId()).isEqualTo("completed-version");
+        }
+    }
+
+    @Test
+    void listingDoesNotInventVersionAndProviderConfinesProfiles() throws Exception {
+        var profile = profile("files");
+        var location = new ObjectLocation(profile, "files");
+        try (var provider = provider()) {
+            var accessor = provider.accessor(profile);
+            assertThat(provider.accessor(profile)).isSameAs(accessor);
+            http.putVersion = "listed-version";
+            accessor.put(location, "folder/part", new ByteArrayInputStream(new byte[]{1}), 1, null);
+            var listed = accessor.list(location, "folder", null, 100);
+            assertThat(listed.files()).singleElement().satisfies(stat -> {
+                assertThat(stat.path()).isEqualTo("folder/part");
+                assertThat(stat.immutableVersionId()).isNull();
+                assertThat(stat.providerVersion()).isNull();
+            });
+            assertThatThrownBy(() -> accessor.list(new ObjectLocation(profile, ""), "", null, 100))
+                    .isInstanceOf(PangrovaException.class);
+            assertThatThrownBy(() -> accessor.head(new ObjectLocation(profile("other"), "other"), "part"))
+                    .isInstanceOf(PangrovaException.class);
+        }
+    }
+
+    @Test
+    void writesFailClosedWhenBucketVersioningIsUnavailable() throws Exception {
+        var profile = profile("files");
+        var location = new ObjectLocation(profile, "files");
+        try (var provider = provider()) {
+            var accessor = provider.accessor(profile);
+            http.versioning = "Suspended";
+            assertThatThrownBy(() -> accessor.put(location, "part", new ByteArrayInputStream(new byte[]{1}), 1, null))
+                    .isInstanceOf(PangrovaException.class);
+            assertThatThrownBy(() -> accessor.beginMultipart(location, "part", null))
+                    .isInstanceOf(PangrovaException.class);
+            assertThat(http.puts).hasValue(0);
+            assertThat(http.multipart).isEmpty();
+        }
+    }
+
+    @Test
+    void serviceDiscoveryExposesOssWithoutAllocatingCredentialsUntilSelected() {
+        var services = java.util.ServiceLoader.load(org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider.class);
+        var oss = services.stream().filter(provider -> provider.type() == OssObjectStoreAccessorProvider.class)
+                .findFirst().orElseThrow().get();
+        try (oss) {
+            assertThat(oss.storageType()).isEqualTo(StorageType.OSS);
+        }
+        assertThatThrownBy(() -> oss.accessor(profile("files"))).isInstanceOf(IllegalStateException.class);
+    }
+
+    private StorageProfile profile(String prefix) {
+        return new StorageProfile(prefix, StorageType.OSS, "test-bucket", prefix, http.endpoint.toString(),
+                "cn-hangzhou", Map.of(), Map.of("path-style-access", "true"));
+    }
+
+    private OssObjectStoreAccessorProvider provider() throws Exception {
+        return new OssObjectStoreAccessorProvider(new StaticCredentialsProvider("test-id", "test-secret"),
+                http.trustContext());
+    }
+
+    private static String digest(byte[] bytes) throws Exception {
+        return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+    }
+}

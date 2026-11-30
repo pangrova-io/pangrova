@@ -7,6 +7,7 @@ import org.pangrova.connector.api.plugin.ConnectorContext;
 import org.pangrova.connector.api.plugin.ConnectorFactory;
 import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
 import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
+import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.protocol.rest.catalog.CatalogDeploymentResponse;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.security.api.secret.SecretResolver;
@@ -219,7 +220,10 @@ final class WorkerCatalogRegistry implements AutoCloseable {
             throw new IllegalStateException(
                     "Connector plugin is not installed: " + deployment.connectorProvider());
         }
+        CatalogStorageRoutingContract.validateRaw(deployment.connectorProvider(), deployment.properties());
         Map<String, String> resolved = resolveSecrets(deployment.properties(), tenantId);
+        CatalogStorageRoutingContract.validateResolved(
+                deployment.connectorProvider(), deployment.properties(), resolved);
         factory.validateConfiguration(resolved);
         Connector connector =
                 factory.create(deployment.catalogName(), resolved, new WorkerConnectorContext());

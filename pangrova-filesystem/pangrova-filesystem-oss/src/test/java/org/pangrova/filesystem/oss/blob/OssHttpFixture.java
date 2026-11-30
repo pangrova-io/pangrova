@@ -37,6 +37,13 @@ import java.util.concurrent.atomic.AtomicInteger;
 /** Actual SDK/TLS/HTTP protocol fixture. Its object map is not an Alibaba Cloud OSS qualification. */
 final class OssHttpFixture implements AutoCloseable {
     final Map<String, Stored> objects = new ConcurrentHashMap<>();
+    final Map<String, Stored> immutableVersions = new ConcurrentHashMap<>();
+    final AtomicInteger deletes = new AtomicInteger();
+    volatile boolean versionedMode;
+    volatile boolean filePlaneMode;
+    final Map<String, Map<Integer, byte[]>> multipart = new ConcurrentHashMap<>();
+    final AtomicInteger abortedUploads = new AtomicInteger();
+    volatile String deleteVersion;
     final AtomicInteger puts = new AtomicInteger();
     final AtomicInteger gets = new AtomicInteger();
     final AtomicInteger versions = new AtomicInteger();
@@ -77,6 +84,13 @@ final class OssHttpFixture implements AutoCloseable {
         if (bodyBlock != null) bodyBlock.close();
         if (controlBlock != null) controlBlock.close();
         objects.clear();
+        immutableVersions.clear();
+        deletes.set(0);
+        versionedMode = false;
+        filePlaneMode = false;
+        multipart.clear();
+        abortedUploads.set(0);
+        deleteVersion = null;
         puts.set(0);
         gets.set(0);
         versions.set(0);
@@ -115,17 +129,32 @@ final class OssHttpFixture implements AutoCloseable {
                 return;
             }
             String key = exchange.getRequestURI().getRawPath();
+            String query = exchange.getRequestURI().getRawQuery();
+            if (filePlaneMode && serveFileControl(exchange, key, query)) return;
             if ("PUT".equals(exchange.getRequestMethod())) {
                 put(exchange, key);
                 return;
             }
-            Stored object = objects.get(key);
+            String version = query != null && query.startsWith("versionId=")
+                    ? query.substring("versionId=".length()) : null;
+            if (versionedMode && version != null && "DELETE".equals(exchange.getRequestMethod())) {
+                deletes.incrementAndGet();
+                immutableVersions.remove(key + "#" + version);
+                exchange.getResponseHeaders().set("x-oss-version-id", deleteVersion == null ? version : deleteVersion);
+                exchange.sendResponseHeaders(204, -1);
+                return;
+            }
+            Stored object = versionedMode && version != null
+                    ? immutableVersions.get(key + "#" + version) : objects.get(key);
             if (object == null) {
-                error(exchange, 404, "NoSuchKey");
+                error(exchange, 404, version == null ? "NoSuchKey" : "NoSuchVersion");
                 return;
             }
             object.metadata().forEach((name, value) -> exchange.getResponseHeaders().set("x-oss-meta-" + name, value));
             exchange.getResponseHeaders().set("Content-Length", Long.toString(object.length()));
+            exchange.getResponseHeaders().set("Last-Modified", "Mon, 30 Nov 2026 00:00:00 GMT");
+            exchange.getResponseHeaders().set("ETag", etag(object.bytes()));
+            exchange.getResponseHeaders().set("Content-Type", "application/octet-stream");
             if (object.encryption() != null) {
                 exchange.getResponseHeaders().set("x-oss-server-side-encryption", object.encryption());
             }
@@ -137,6 +166,19 @@ final class OssHttpFixture implements AutoCloseable {
                 exchange.sendResponseHeaders(200, -1);
             } else {
                 gets.incrementAndGet();
+                String range = exchange.getRequestHeaders().getFirst("Range");
+                if (filePlaneMode && range != null) {
+                    String[] bounds = range.substring("bytes=".length()).split("-");
+                    int start = Integer.parseInt(bounds[0]);
+                    int end = Integer.parseInt(bounds[1]);
+                    byte[] slice = Arrays.copyOfRange(object.bytes(), start, end + 1);
+                    exchange.getResponseHeaders().set("Content-Length", Integer.toString(slice.length));
+                    exchange.getResponseHeaders().set("Content-Range",
+                            "bytes " + start + "-" + end + "/" + object.length());
+                    exchange.sendResponseHeaders(206, slice.length);
+                    exchange.getResponseBody().write(slice);
+                    return;
+                }
                 exchange.sendResponseHeaders(200, object.length() == 0 ? -1 : object.length());
                 BodyBlock block = bodyBlock;
                 if (block != null) block.awaitRelease();
@@ -155,7 +197,7 @@ final class OssHttpFixture implements AutoCloseable {
             error(exchange, errorStatus, errorCode);
             return;
         }
-        if (objects.containsKey(key)) {
+        if (!versionedMode && objects.containsKey(key)) {
             error(exchange, 409, "FileAlreadyExists");
             return;
         }
@@ -165,20 +207,94 @@ final class OssHttpFixture implements AutoCloseable {
         } catch (java.security.NoSuchAlgorithmException failure) {
             throw new IOException(failure);
         }
-        if (!expectedMd5.equals(lastPut.md5()) || !"true".equals(lastPut.forbidOverwrite())) {
+        if ((!filePlaneMode || lastPut.md5() != null) && !expectedMd5.equals(lastPut.md5())
+                || (!versionedMode && !"true".equals(lastPut.forbidOverwrite()))) {
             error(exchange, 400, "InvalidArgument");
             return;
         }
-        objects.put(key, new Stored(content, content.length,
-                Map.of("sha256", headers.getFirst("x-oss-meta-sha256"), "size", headers.getFirst("x-oss-meta-size")),
+        var stored = new Stored(content, content.length,
+                filePlaneMode ? Map.of() : Map.of("sha256", headers.getFirst("x-oss-meta-sha256"),
+                        "size", headers.getFirst("x-oss-meta-size")),
                 headers.getFirst("x-oss-server-side-encryption"), headers.getFirst("x-oss-server-side-encryption-key-id"),
-                putVersion));
+                putVersion);
+        objects.put(key, stored);
+        if (versionedMode && putVersion != null) immutableVersions.put(key + "#" + putVersion, stored);
         if (putVersion != null) exchange.getResponseHeaders().set("x-oss-version-id", putVersion);
+        exchange.getResponseHeaders().set("ETag", etag(content));
         var crc = new CRC64();
         crc.update(content, 0, content.length);
         exchange.getResponseHeaders().set("x-oss-hash-crc64ecma",
                 badUploadCrc ? "0" : Long.toUnsignedString(crc.getValue()));
         exchange.sendResponseHeaders(200, -1);
+    }
+
+    private boolean serveFileControl(HttpExchange exchange, String key, String query) throws IOException {
+        if (query == null) return false;
+        String method = exchange.getRequestMethod();
+        Map<String, String> params = new java.util.HashMap<>();
+        for (String component : query.split("&")) {
+            String[] pair = component.split("=", 2);
+            params.put(pair[0], pair.length == 2 ? java.net.URLDecoder.decode(pair[1], StandardCharsets.UTF_8) : "");
+        }
+        if (params.containsKey("uploads") && "POST".equals(method)) {
+            String id = UUID.randomUUID().toString();
+            multipart.put(id, new ConcurrentHashMap<>());
+            send(exchange, 200, "<InitiateMultipartUploadResult><Bucket>test-bucket</Bucket><Key>"
+                    + key + "</Key><UploadId>" + id + "</UploadId></InitiateMultipartUploadResult>");
+            return true;
+        }
+        if (params.containsKey("uploadId")) {
+            String id = params.get("uploadId");
+            var parts = multipart.get(id);
+            if (parts == null) {
+                error(exchange, 404, "NoSuchUpload");
+                return true;
+            }
+            if ("PUT".equals(method)) {
+                byte[] bytes = exchange.getRequestBody().readAllBytes();
+                parts.put(Integer.parseInt(params.get("partNumber")), bytes);
+                exchange.getResponseHeaders().set("ETag", etag(bytes));
+                var crc = new CRC64();
+                crc.update(bytes, 0, bytes.length);
+                exchange.getResponseHeaders().set("x-oss-hash-crc64ecma", Long.toUnsignedString(crc.getValue()));
+                exchange.sendResponseHeaders(200, -1);
+            } else if ("DELETE".equals(method)) {
+                multipart.remove(id);
+                abortedUploads.incrementAndGet();
+                exchange.sendResponseHeaders(204, -1);
+            } else {
+                exchange.getRequestBody().readAllBytes();
+                var buffer = new java.io.ByteArrayOutputStream();
+                for (var part : new java.util.TreeMap<>(parts).values()) buffer.write(part);
+                byte[] data = buffer.toByteArray();
+                var stored = new Stored(data, data.length, Map.of(), "AES256", null, putVersion);
+                objects.put(key, stored);
+                immutableVersions.put(key + "#" + putVersion, stored);
+                multipart.remove(id);
+                exchange.getResponseHeaders().set("x-oss-version-id", putVersion);
+                send(exchange, 200, "<CompleteMultipartUploadResult><Bucket>test-bucket</Bucket><Key>"
+                        + key + "</Key><ETag>" + etag(data) + "</ETag></CompleteMultipartUploadResult>");
+            }
+            return true;
+        }
+        if (params.containsKey("list-type")) {
+            String prefix = "/test-bucket/" + params.getOrDefault("prefix", "");
+            StringBuilder xml = new StringBuilder("<ListBucketResult><IsTruncated>false</IsTruncated>");
+            objects.entrySet().stream().filter(entry -> entry.getKey().startsWith(prefix)).forEach(entry -> {
+                var obj = entry.getValue();
+                xml.append("<Contents><Key>").append(entry.getKey().substring("/test-bucket/".length()))
+                        .append("</Key><LastModified>2026-11-30T00:00:00.000Z</LastModified><ETag>")
+                        .append(etag(obj.bytes())).append("</ETag><Size>").append(obj.length())
+                        .append("</Size></Contents>");
+            });
+            send(exchange, 200, xml.append("</ListBucketResult>").toString());
+            return true;
+        }
+        return false;
+    }
+
+    private static String etag(byte[] bytes) {
+        return "\"" + Integer.toHexString(Arrays.hashCode(bytes)) + "\"";
     }
 
     private static void error(HttpExchange exchange, int status, String code) throws IOException {

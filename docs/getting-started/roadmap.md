@@ -39,6 +39,9 @@ and remain optional.
 ## Priority 0: Reliable storage and execution foundation
 
 The foundation takes precedence over adding new modalities or AI workflows.
+Large file and tabular access must use bounded streaming, explicit backpressure,
+exact object versions and recoverable transfer ownership; see
+[Large object and streaming data access](../architecture/large-object-streaming.md).
 
 | Area | Existing engineering foundation | Target work |
 |---|---|---|
