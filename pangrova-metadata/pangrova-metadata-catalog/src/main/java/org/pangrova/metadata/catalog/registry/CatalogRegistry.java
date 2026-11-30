@@ -39,6 +39,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.catalog.CatalogHandle;
 import org.pangrova.metadata.api.enums.CatalogState;
@@ -79,7 +80,7 @@ public class CatalogRegistry implements CatalogReadAccess {
     private final MetadataEventDispatcher eventDispatcher;
     // Ownership and write admission share this authority with DDL and resolution.
     private final TableControlService tableControl;
-    private final TablePolicyAssignmentService governance;
+    private final Supplier<TablePolicyAssignmentService> governance;
     private final TableControlMaintenanceService tableMaintenance;
     // ANALYZE results bound to a controlled table's stable ID and version token.
     private final TableControlStatisticsService tableStatistics;
@@ -118,7 +119,8 @@ public class CatalogRegistry implements CatalogReadAccess {
         this.tableStatistics = new TableControlStatisticsService(this.tableControl, stores.statistics(),
                 java.time.Clock.systemUTC(), statisticsSnapshots == null ? null
                         : owners -> identities.observePlanningStatistics(statisticsSnapshots, owners));
-        this.governance = new TablePolicyAssignmentService(tableControl, stores.governance());
+        var policyRepository = stores.governance();
+        this.governance = () -> new TablePolicyAssignmentService(tableControl, policyRepository);
         this.tableMaintenance = new TableControlMaintenanceService(stores.maintenance());
     }
 
@@ -350,9 +352,9 @@ public class CatalogRegistry implements CatalogReadAccess {
         return tableControl;
     }
 
-    /** Shares the stable-identity governance authority with metadata DDL and replay. */
+    /** Returns a stateless policy facade over the shared stable-identity authority. */
     public TablePolicyAssignmentService tableGovernance() {
-        return governance;
+        return governance.get();
     }
 
     /** Fences an already observed PostgreSQL deployment against the serving catalog handle. */
