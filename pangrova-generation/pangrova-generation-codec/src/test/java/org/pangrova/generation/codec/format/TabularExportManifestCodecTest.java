@@ -131,6 +131,10 @@ class TabularExportManifestCodecTest {
                 .isEqualTo(new TabularReadIndex.Segment(1, 3, 7, B));
         assertThatThrownBy(() -> TabularReadIndex.verify("different-binding", index.root(), 2, first))
                 .hasMessageContaining("differs");
+        assertThatThrownBy(() -> TabularReadIndex.verify(manifest.manifestSha256(), null, 2, first))
+                .hasMessageContaining("differs");
+        assertThatThrownBy(() -> TabularReadIndex.verify(manifest.manifestSha256(), "invalid-root", 2, first))
+                .hasMessageContaining("differs");
         var changed = new TabularReadIndex.ProvenSegment(new TabularReadIndex.Segment(1, 4, 8, B), second.proof());
         assertThatThrownBy(() -> TabularReadIndex.verify(manifest.manifestSha256(), index.root(), 2, changed))
                 .hasMessageContaining("differs");

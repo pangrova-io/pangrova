@@ -125,7 +125,8 @@ public final class TabularReadIndex {
             hash = (index & 1) == 0 ? node(hash, sibling) : node(sibling, hash);
             index >>>= 1;
         }
-        if (!hash.equals(root)) {
+        if (root == null || !MessageDigest.isEqual(hash.getBytes(StandardCharsets.UTF_8),
+                root.getBytes(StandardCharsets.UTF_8))) {
             throw new IllegalStateException("Immutable row segment differs from published proof");
         }
         return segment;
