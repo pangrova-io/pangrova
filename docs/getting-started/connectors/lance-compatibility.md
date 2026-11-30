@@ -38,10 +38,11 @@ full Rust/C++/JNI/package requalification.
 
 | Format or capability | Legacy 0.1 | V2.0 | V2.1 | Managed Pangrova status |
 |---|---|---|---|---|
-| Scalar columns | Fixture verified | Supported | Supported | Managed create/append/overwrite and snapshot reads are supported |
+| Scalar columns | Fixture verified | Supported | Fixture verified | Managed create/append/overwrite uses V2.0; V2.1 scalar SDK readback does not qualify managed reads or writes |
 | `LIST` and `STRUCT` | Fixture verified | Fixture verified | Rejected by pinned SDK structural encoder | V2.0 Native/Java qualification remains open; V2.1 nested writes are not enabled |
-| Arrow `MAP` | Rejected | Rejected | Rejected | Pinned SDK schema conversion rejects `Map` |
-| Blob v2 file encoding | Not qualified | Fixture verified | Rejected by pinned SDK structural encoder | Blob file encoding can be produced independently; managed dataset publication rejects `blob_dataset_version` |
+| Arrow `MAP` | Rejected | Rejected | Rejected | Managed CREATE and write allocation reject `MAP`, including nested Maps, before publication; pinned SDK rejects `Map` |
+| Legacy blob-marked `LargeBinary` | Not qualified | Fixture verified | Not qualified | V2.0 file encoding can be produced independently; managed dataset publication rejects `blob_dataset_version` |
+| Blob v2 (`lance.blob.v2` extension) | Not supported | Not supported | Not supported | Upstream requires file format 2.2 or later; pinned cohort does not provide it |
 | Stable row IDs | Not qualified | Fixture verified | Fixture verified | Managed publication rejects fragments with `row_id_meta` |
 | Deletion files | Not qualified | Fixture verified | Fixture verified | Managed publication rejects fragments with deletion files |
 | SDK scalar/vector indexes | Not qualified | Not qualified | Not qualified | Managed publication rejects manifests with `index_section` |
@@ -50,6 +51,11 @@ full Rust/C++/JNI/package requalification.
 | External snapshot registration/import | Not implemented | Not implemented | Not implemented | No public entry point |
 | Row `UPDATE`/`DELETE`/`MERGE` | Unsupported | Unsupported | Unsupported | Connector declares no row-level mutation capability |
 | Column DDL, views, system tables, maintenance | Unsupported | Unsupported | Unsupported | Connector does not advertise these operations |
+
+The file format version V2.0 is not the Blob v2 logical type. The current upstream
+[Blob v2 specification](https://lance.org/format/table/blob/) describes a logical
+`lance.blob.v2` extension and descriptor layout requiring file version 2.2 or later.
+The pinned fixture uses older blob-marked binary metadata and does not test this extension.
 
 ### Legacy null normalization
 
@@ -66,9 +72,9 @@ writer. They use fixed values and temporary object stores, so no generated binar
 | Fixture | Generator test | Verified property |
 |---|---|---|
 | Legacy/V2.0 nested list and struct | `legacy_and_v2_nested_datasets_round_trip_through_the_sdk` | Values round-trip; Legacy null normalization is asserted explicitly |
-| V2.1 scalar | `v2_1_scalar_dataset_round_trips_through_the_sdk` | Scalar values round-trip and managed object validation accepts them |
+| V2.1 scalar | `v2_1_scalar_dataset_round_trips_through_the_sdk` | Scalar values round-trip through the SDK and managed object validation accepts the manifest shape; no managed V2.1 read/write qualification |
 | Arrow map | `arrow_map_is_rejected_by_the_pinned_sdk_schema_contract` | SDK schema conversion rejects `Map` |
-| Blob v2 file | `blob_v2_file_encoding_is_accepted_and_manifest_is_rejected_by_managed_publication` | V2.0 file writer accepts small/null/large binary values; managed manifest validation rejects Blob datasets |
+| Legacy blob-marked V2.0 file | `legacy_blob_marked_v2_file_is_accepted_and_manifest_is_rejected_by_managed_publication` | V2.0 file writer accepts small/null/large binary values; managed manifest validation rejects Blob datasets |
 | Stable row IDs and deletion files | `stable_row_ids_and_deletion_files_are_rejected_by_managed_publication` | SDK can create both features; managed publication rejects them |
 | Unknown feature flags | `unknown_reader_feature_flags_are_rejected_before_dataset_open` | SDK open returns `NotSupported` before dataset access |
 

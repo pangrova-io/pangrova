@@ -15,6 +15,9 @@ authority. The connector never opens its own JDBC connection.
 > version. Row-level `UPDATE`/`DELETE`/`MERGE`, column DDL, views, system tables, and table
 > maintenance are not supported by this adapter. See the
 > [Lance compatibility matrix](lance-compatibility.md) for pinned SDK and file-format boundaries.
+> Managed writes use the V2.0 file encoding. `MAP` columns, including Maps
+> nested in arrays or rows, are rejected at CREATE and write allocation because
+> the pinned SDK cannot encode their dataset schema.
 
 ### Physical cleanup after commit or abort
 
@@ -87,6 +90,26 @@ properties:
 A trailing slash is removed before table paths are allocated. The catalog name, table name,
 tenant, table UUID, and dataset URI form the durable identity; a dropped-and-recreated table
 is a different incarnation even when it reuses the same name.
+
+## Ownership and data import
+
+`CREATE TABLE` always allocates a new managed dataset inside the configured catalog
+warehouse. Table properties `location` and `external` are not supported: they
+cannot attach an existing Lance dataset or change ownership. An externally created
+Lance dataset is not a registered read-only table in this connector yet.
+
+To copy data from a table already readable through a registered Pangrova catalog,
+use CTAS into a new managed Lance table. For a versioned source, select the exact
+snapshot when supported by its connector:
+
+```sql
+CREATE TABLE lake_lance.sales.orders_copy AS
+SELECT * FROM lake_lance.sales.orders FOR SYSTEM_VERSION AS OF 42;
+```
+
+The target is an independent managed dataset, not an alias or ownership transfer
+of the source. Source retention and snapshot availability still apply while the
+copy is running. CTAS from an unregistered external Lance URI is not supported.
 
 ## Reading data
 

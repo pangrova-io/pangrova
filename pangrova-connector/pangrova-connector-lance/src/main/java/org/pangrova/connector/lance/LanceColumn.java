@@ -37,6 +37,20 @@ public record LanceColumn(String name, PangrovaType type, TypeSignature signatur
         return new LanceColumn(column.name(), column.type(), parameterized.getTypeSignature());
     }
 
+    /** The pinned SDK rejects Arrow Map in dataset schema conversion, including nested Maps. */
+    void requireManagedWriteSupported() {
+        if (containsMap(signature)) {
+            throw new IllegalArgumentException("Lance managed write does not support MAP in column " + name);
+        }
+    }
+
+    private static boolean containsMap(TypeSignature signature) {
+        return "MAP".equals(signature.base()) || signature.parameters().stream()
+                .map(TypeSignature.TypeParameter::typeSignature)
+                .filter(java.util.Objects::nonNull)
+                .anyMatch(LanceColumn::containsMap);
+    }
+
     ConnectorTableMetadata.Column metadata() {
         return new ConnectorTableMetadata.Column(name, type, OptionalInt.empty(), decode(signature));
     }

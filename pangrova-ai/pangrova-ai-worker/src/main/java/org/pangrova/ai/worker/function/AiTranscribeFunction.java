@@ -68,7 +68,7 @@ public final class AiTranscribeFunction implements ScalarFunction {
 
     @Override
     public ColumnValue invoke(List<ColumnValue> arguments) {
-        if (arguments.size() < 2) {
+        if (arguments.size() != 2) {
             throw new IllegalArgumentException(
                     "ai_transcribe requires 2 arguments: model, file");
         }
@@ -94,7 +94,7 @@ public final class AiTranscribeFunction implements ScalarFunction {
                             + "Supported modalities: " + provider.supportedModalities());
         }
 
-        MultimodalPrompt prompt = FilePrompt.from(DEFAULT_PROMPT, fileArg);
+        MultimodalPrompt prompt = FilePrompt.forMedia("ai_transcribe", DEFAULT_PROMPT, fileArg, Modality.AUDIO);
         InferenceResult result = provider.completeMultimodal(prompt, GenerationParameters.DEFAULTS);
         return new ColumnValue.StringValue(result.text());
     }

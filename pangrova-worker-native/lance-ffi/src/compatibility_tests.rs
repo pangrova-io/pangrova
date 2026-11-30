@@ -246,8 +246,8 @@ async fn stable_row_ids_and_deletion_files_are_rejected_by_managed_publication()
 }
 
 #[tokio::test]
-async fn blob_v2_file_encoding_is_accepted_and_manifest_is_rejected_by_managed_publication() {
-    let fixture = TempDataset::new("blob-v2");
+async fn legacy_blob_marked_v2_file_is_accepted_and_manifest_is_rejected_by_managed_publication() {
+    let fixture = TempDataset::new("legacy-blob-v2-file");
     let large = vec![0x5a_u8; 2 * 1024 * 1024];
     let blob_field =
         Field::new("payload", DataType::LargeBinary, true).with_metadata(HashMap::from([

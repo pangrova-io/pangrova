@@ -148,6 +148,7 @@ public final class LanceMetadata implements ConnectorMetadata {
     }
     @Override public ConnectorOutputTableHandle createTable(ConnectorSession session, ConnectorTableMetadata metadata) {
         String tenant = LanceSessionIdentity.tenant(session);
+        requireManagedDeclaration(metadata);
         if (metadata.typedColumns().isEmpty() || metadata.columns().size() != metadata.typedColumns().size()) {
             throw new IllegalArgumentException("Lance CREATE requires exact ordered typed columns");
         }
@@ -155,6 +156,7 @@ public final class LanceMetadata implements ConnectorMetadata {
         if (!columns.stream().map(LanceColumn::name).toList().equals(metadata.columns())) {
             throw new IllegalArgumentException("Lance CREATE column order differs from typed schema");
         }
+        columns.forEach(LanceColumn::requireManagedWriteSupported);
         byte[] fence = nativeControl().schemaFingerprint(session, metadata.typedColumns());
         String tableId = UUID.randomUUID().toString();
         var table = new LanceTableHandle(catalog, tenant, metadata.table(), tableId,
@@ -162,6 +164,16 @@ public final class LanceMetadata implements ConnectorMetadata {
         store.get().create(table);
         return allocate(table, NativeWriteOperation.CREATE, "INSERT");
     }
+    /** CREATE allocates a fresh managed dataset, never attaches existing files. */
+    private static void requireManagedDeclaration(ConnectorTableMetadata metadata) {
+        for (String property : metadata.properties().keySet()) {
+            if ("location".equalsIgnoreCase(property) || "external".equalsIgnoreCase(property)) {
+                throw new IllegalArgumentException(
+                        "Lance CREATE supports managed tables only; external location registration is not supported");
+            }
+        }
+    }
+
     @Override public ConnectorOutputTableHandle beginInsert(ConnectorSession session, ConnectorTableHandle table) {
         var pinned = requireTable(session, table);
         return allocate(pinned, pinned.version() == 0
@@ -265,6 +277,7 @@ public final class LanceMetadata implements ConnectorMetadata {
     }
     private LanceOutputHandle allocate(LanceTableHandle table,
             NativeWriteOperation operation, String mode) {
+        table.columns().forEach(LanceColumn::requireManagedWriteSupported);
         String writeId = UUID.randomUUID().toString();
         return new LanceOutputHandle(table, new NativeWriteAllocation(table.datasetUri(), operation, table.version(),
                 table.schemaFence(), writeId, "_pangrova/write-staging/" + writeId, UUID.randomUUID().toString(),

@@ -402,7 +402,8 @@ FROM product_photos;
 ```
 
 **Notes:**
-- The model must support IMAGE modality
+- The model must support IMAGE modality; document and audio FILE inputs are rejected
+  even when the same model supports those modalities
 - The FILE MIME type must be enabled by the Worker allowlist and accepted by the selected provider dialect
 - The built-in OpenAI chat-completions dialect accepts governed `image/*` content and verifies the declared size and SHA-256 before transmission
 
@@ -441,7 +442,10 @@ FROM contracts;
 **Notes:**
 - The built-in Responses dialect admits PDF, DOCX, PPTX, plain text, and Markdown;
   the Worker FILE MIME allowlist can narrow this set further
-- The model must advertise DOCUMENT; image-only chat models are not treated as document providers
+- The model must advertise DOCUMENT, including when parsing plain text or Markdown
+  FILE values. Image-only chat models are not document providers.
+- Raster images belong to AI_DESCRIBE_IMAGE or AI_OCR; audio and video inputs
+  are not document inputs. The provider still determines its supported document MIME types.
 
 **See Also:** [AI_DESCRIBE_IMAGE](#ai_describe_image), [AI_OCR](#ai_ocr)
 
@@ -516,6 +520,8 @@ SELECT AI_OCR(
 **Notes:**
 - The model argument is mandatory; Pangrova does not silently select a default model
 - The FILE MIME type must be enabled by the Worker allowlist and accepted by the provider dialect
+- AI_OCR requires an image FILE (including rasterized document scans).
+  For PDF or other supported document formats, use AI_PARSE_DOCUMENT.
 
 **See Also:** [AI_DESCRIBE_IMAGE](#ai_describe_image), [AI_PARSE_DOCUMENT](#ai_parse_document)
 

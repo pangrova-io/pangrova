@@ -38,6 +38,55 @@ class LanceFactoryWiringTest {
     }
 
     @Test
+    void unsupportedMapDeclarationsCannotPublishOrAllocateManagedTables() {
+        var connector = new LanceConnectorFactory().create("lance_catalog", CONFIG, Optional::empty);
+        var session = LanceSplitManagerTest.session("tenant-a");
+        var metadata = connector.getMetadata(session);
+        var map = new org.pangrova.types.MapType(org.pangrova.types.primitive.IntegerType.INSTANCE,
+                new org.pangrova.types.primitive.VarcharType(20));
+        for (org.pangrova.types.Type type : List.of(map, new org.pangrova.types.ArrayType(map),
+                new org.pangrova.types.RowType(List.of(new org.pangrova.types.RowField("attributes", map))))) {
+            var column = new ConnectorTableMetadata.Column("payload",
+                    org.pangrova.types.mapping.PangrovaTypeConverter.toPangrovaType(type),
+                    java.util.OptionalInt.empty(), type);
+            var declaration = new ConnectorTableMetadata(new SchemaTableName("db", "unsupported"),
+                    List.of("payload"), List.of(column), Map.of());
+            // No Native control or persistent catalog is available. Rejection
+            // therefore occurs before reaching either external operation.
+            assertThatThrownBy(() -> metadata.createTable(session, declaration))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("does not support MAP in column payload");
+            // Preserve old payload decoding; a metadata-only legacy table may
+            // still be inspected or dropped, but cannot start a managed write.
+            var legacy = new LanceTableHandle("lance_catalog", "tenant-a", declaration.table(), "legacy",
+                    CONFIG.get("warehouse") + "/legacy.lance", List.of(LanceColumn.from(column)),
+                    Map.of(), new byte[32], 0, 1, 0);
+            assertThatThrownBy(() -> metadata.beginInsert(session, legacy))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("does not support MAP");
+            assertThatThrownBy(() -> metadata.beginOverwrite(session, legacy))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("does not support MAP");
+        }
+    }
+
+    @Test
+    void explicitLocationOrExternalDeclarationDoesNotCreateAnEmptyManagedTable() {
+        var connector = new LanceConnectorFactory().create("lance_catalog", CONFIG, Optional::empty);
+        var session = LanceSplitManagerTest.session("tenant-a");
+        var metadata = connector.getMetadata(session);
+        for (Map<String, String> properties : List.of(
+                Map.of("location", "/existing.lance"),
+                Map.of("LOCATION", "s3://external/dataset.lance"),
+                Map.of("external", "true"))) {
+            var declaration = new ConnectorTableMetadata(new SchemaTableName("db", "existing"),
+                    List.of("id"), List.of(new ConnectorTableMetadata.Column("id", PangrovaType.INTEGER)),
+                    properties);
+            assertThatThrownBy(() -> metadata.createTable(session, declaration))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("external location registration is not supported");
+        }
+    }
+
+    @Test
     void rejectsUnsupportedWarehouseAndMissingPersistentCatalog() {
         var factory = new LanceConnectorFactory();
         var workerConnector = factory.create("lance_catalog", Map.of("warehouse", "s3://warehouse"), Optional::empty);
