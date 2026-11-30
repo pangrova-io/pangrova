@@ -1,41 +1,32 @@
-"""Strict opt-in P2 acceptance against a deployed same-source Pangrova cluster.
+"""Strict opt-in storage acceptance against an independently deployed Pangrova cluster.
 
-Only real public SQL/API/Flight results are accepted. Unsupported paths fail,
-including the current managed Lance generated-column/training restrictions.
-The operator provides an isolated versioned Stage, an empty managed Lance
-import table, a signed qualification and complete Worker logs. No deployment
-or private authority is manufactured by this driver.
+Only real public Stage/SQL/Flight results are accepted. The operator provides
+an isolated versioned Stage and an empty managed Lance import table.
+No model, inference runtime, ML training framework or provider is required.
 """
 
 from __future__ import annotations
 
 import argparse
-from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
-import math
 import os
 from pathlib import Path
 import re
 import ssl
-import stat
 import struct
 import sys
 from time import monotonic, sleep
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPSHandler, HTTPRedirectHandler, ProxyHandler, Request, build_opener
-from uuid import UUID, uuid5
+from uuid import UUID
 import zlib
 
 
-CLIP_ARTIFACT_SHA256 = "35cb9077eb46de00e60ed518c1a6e760e0eefb7d77d1ab048139f9f18fb9377b"
-CLIP_DIMENSION = 512
-MAX_LOG_BYTES = 64 * 1024 * 1024
 PHASE_TIMEOUT = 240
-IMAGE_QUERY = {"red": "a red square on white background", "blue": "a blue circle on white background"}
 
 
 @dataclass(frozen=True)
@@ -43,8 +34,6 @@ class Item:
     name: str
     mime: str
     data: bytes
-    label: str
-    caption: str
 
     @property
     def sha256(self) -> str:
@@ -74,10 +63,6 @@ def uuid_value(value):
         return str(UUID(value))
     except ValueError as error:
         raise argparse.ArgumentTypeError("A valid UUID is required") from error
-
-
-def sql_literal(value: str) -> str:
-    return "'" + value.replace("'", "''") + "'"
 
 
 def png(shape: str) -> bytes:
@@ -133,20 +118,13 @@ def pdf(text: str) -> bytes:
 
 def corpus() -> tuple[Item, ...]:
     return (
-        Item("images/red-square.png", "image/png", png("red"), "red",
-             "crimson red square geometric sample"),
-        Item("images/blue-circle.png", "image/png", png("blue"), "blue",
-             "azure blue circle geometric sample"),
-        Item("documents/specification.pdf", "application/pdf", pdf("Geometry specification. Red square."),
-             "specification", "geometry specification"),
-        Item("documents/report.pdf", "application/pdf", pdf("Inspection report. Blue circle."),
-             "report", "inspection report"),
-        Item("text/description.txt", "text/plain", b"Known red square annotation.\n", "description",
-             "red square annotation"),
-        Item("text/labels.txt", "text/plain", b"crimson=red; azure=blue\n", "labels",
-             "fixture taxonomy"),
-        Item("text/review.txt", "text/plain", b"Review passed on both geometry samples.\n", "review",
-             "fixture review"),
+        Item("images/red-square.png", "image/png", png("red")),
+        Item("images/blue-circle.png", "image/png", png("blue")),
+        Item("documents/specification.pdf", "application/pdf", pdf("Geometry specification. Red square.")),
+        Item("documents/report.pdf", "application/pdf", pdf("Inspection report. Blue circle.")),
+        Item("text/description.txt", "text/plain", b"Known red square annotation.\n"),
+        Item("text/labels.txt", "text/plain", b"crimson=red; azure=blue\n"),
+        Item("text/review.txt", "text/plain", b"Review passed on both geometry samples.\n"),
     )
 
 
@@ -165,44 +143,21 @@ def connect():
                   query_timeout=float(os.environ.get("PANGROVA_QUERY_TIMEOUT", str(PHASE_TIMEOUT))))
 
 
-def read_query(client, statement, parameters=(), *, workers=None, required_operators=(),
-               model_preflight=False, observed_workers=None):
+def read_query(client, statement, parameters=(), *, workers=None):
     query = client.submit(statement, parameters)
     with query.batches() as stream:
         rows = [row for batch in stream for row in batch.to_pylist()]
         require(stream.terminal_status.state == "FINISHED", "Terminal SQL success absent after EOF")
     require(query.wait("DRAINED").drained, "Query did not physically drain")
-    if workers is not None or required_operators or model_preflight:
+    if workers is not None:
         profile = query.profile()
         require(profile.get("queryId") == query.query_id and profile.get("success") is True
                 and profile.get("telemetryAvailable") is True, "Actual query profile is unavailable")
         attempts = profile.get("attempts")
         require(isinstance(attempts, list) and bool(attempts), "No actual Worker attempt evidence")
-        if workers is not None:
-            actual_workers = {attempt["workerId"] for attempt in attempts}
-            require(actual_workers <= workers, "Query executed on an unqualified Worker")
-            if observed_workers is not None:
-                observed_workers.update(actual_workers)
-        validate_retrieval_profile(attempts, required_operators, model_preflight)
+        actual_workers = {attempt["workerId"] for attempt in attempts}
+        require(actual_workers <= workers, "Query executed on an unqualified Worker")
     return query.query_id, rows
-
-
-def validate_retrieval_profile(attempts, required_operators, model_preflight):
-    successful = [attempt for attempt in attempts if attempt.get("reportState") == "FINISHED"]
-    operators = [operator for attempt in successful for operator in attempt.get("operators", [])]
-    for name in required_operators:
-        require(any(operator.get("operatorType") == name
-                    and type(operator.get("outputRows")) is int and operator["outputRows"] > 0
-                    for operator in operators),
-                "Actual successful query profile lacks nonempty " + name + " operator")
-    if model_preflight:
-        preflight = [attempt for attempt in attempts if attempt.get("stageId") == 1_000_000_000]
-        require(len(preflight) == 1 and preflight[0].get("reportState") == "FINISHED",
-                "Exact one-task model query preflight evidence is absent")
-        delivery = preflight[0].get("nativeResultDelivery")
-        require(isinstance(delivery, dict) and type(delivery.get("payloadBatches")) is int
-                and delivery["payloadBatches"] > 0 and delivery.get("transportCompleteNanos") is not None,
-                "Model query preflight did not prove completed Native result delivery")
 
 
 def sql(client, statement, parameters=()):
@@ -343,7 +298,7 @@ def stage_replay(client, args, workers, items):
     _, original = source_metadata(client, args.destination, args.run_id, workers)
     identities = verify_rows(original, expected, versions)
     replacement_path = prefix + "/images/red-square.png"
-    replacement = Item("images/red-square.png", "image/png", png("green"), "green", "overwritten source")
+    replacement = Item("images/red-square.png", "image/png", png("green"))
     replacement_version = put_versioned(client, args.stage, replacement_path, replacement, args.upload_host)
     require(replacement_version != versions[replacement_path], "Source overwrite reused an immutable version")
     require(stage_import(client, request) == snapshot, "Exact Stage replay changed published snapshot")
@@ -366,283 +321,6 @@ def stage_replay(client, args, workers, items):
             "Stage replay duplicated rows or lost source versions")
     return {"snapshot": snapshot, "later_snapshot": later_snapshot, "expected": expected, "versions": versions,
             "identities": identities}
-
-
-def log_positions(arguments, workers):
-    positions = {}
-    for entry in arguments:
-        worker, separator, value = entry.partition("=")
-        require(separator and worker in workers and worker not in positions,
-                "Each Worker must have exactly one independently collected log")
-        path = Path(value)
-        metadata = path.stat()
-        require(stat.S_ISREG(metadata.st_mode), "Worker log must be a regular file")
-        positions[worker] = (path, metadata.st_ino, metadata.st_size)
-    require(set(positions) == workers, "Complete log coverage for every deployed Worker is required")
-    return positions
-
-
-def blob_events(positions, query_id):
-    events = []
-    token = re.compile(r"(?:^|\s)queryId=" + re.escape(query_id) + r"(?=\s|$)")
-    for worker, (path, inode, offset) in positions.items():
-        with path.open("rb") as stream:
-            now = os.fstat(stream.fileno())
-            require(now.st_ino == inode and offset <= now.st_size <= offset + MAX_LOG_BYTES,
-                    "Worker log rotated, truncated or exceeded bounded observation window")
-            stream.seek(offset)
-            text = stream.read(MAX_LOG_BYTES + 1).decode("utf-8", errors="strict")
-        for line in text.splitlines():
-            if "event=ai_blob_read " in line and token.search(line):
-                match = re.search(r"\bchecksum=([0-9a-f]{64}) size=(\d+)\b", line)
-                require(match is not None, "Malformed governed blob read event")
-                events.append((worker, match[1], int(match[2])))
-    return events
-
-
-def validate_vector(vector):
-    require(isinstance(vector, (list, tuple)) and len(vector) == CLIP_DIMENSION
-            and all(type(value) in (int, float) and math.isfinite(value) for value in vector),
-            "Actual CLIP result is not finite FP32 VECTOR(512)")
-    norm = math.sqrt(sum(value * value for value in vector))
-    require(abs(norm - 1.0) < 0.001, "Actual CLIP projection is not normalized")
-
-
-def metadata_zero_payload(client, args, workers, stage):
-    positions = log_positions(args.worker_log, workers)
-    source = args.destination + " FOR SYSTEM_VERSION AS OF " + stage["snapshot"]
-    metadata_workers = set()
-    query_id, rows = read_query(client, f"SELECT source_path, attachment.checksum AS checksum "
-                                f"FROM {source} WHERE import_id = ?", [args.run_id], workers=workers,
-                                observed_workers=metadata_workers)
-    require(len(rows) == len(stage["expected"]) and {row["source_path"]: row["checksum"] for row in rows}
-            == {path: item.sha256 for path, item in stage["expected"].items()},
-            "Metadata-only projection differs from pinned Stage manifest")
-    red_path = next(path for path, item in stage["expected"].items() if item.label == "red")
-    red_item = stage["expected"][red_path]
-    positive_ids, positive_events = [], []
-    # An absent event is evidence only when each Worker participating in the
-    # metadata query also demonstrates the real payload-call instrumentation.
-    # Repeating this tiny read is bounded; no placement guarantee is invented.
-    for _ in range(max(4, 2 * len(metadata_workers))):
-        positive_id, positive = read_query(client, f"SELECT AI_EMBED({sql_literal(args.model)}, attachment, 'DOCUMENT') "
-                                           f"AS embedding FROM {source} WHERE import_id = ? AND source_path = ?",
-                                           [args.run_id, red_path], workers=workers)
-        positive_ids.append(positive_id)
-        require(len(positive) == 1, "Governed FILE positive control did not yield one row")
-        validate_vector(positive[0]["embedding"])
-        deadline = monotonic() + 30
-        while True:
-            read_events = blob_events(positions, positive_id)
-            if read_events:
-                break
-            require(monotonic() < deadline, "No positive governed payload-read event; instrumentation not qualified")
-            sleep(0.2)
-        require(all(checksum == red_item.sha256 and size == len(red_item.data)
-                    for _, checksum, size in read_events), "Positive control read an unexpected payload")
-        positive_events.extend(read_events)
-        if metadata_workers <= {worker for worker, _, _ in positive_events}:
-            break
-    require(metadata_workers <= {worker for worker, _, _ in positive_events},
-            "Not every metadata-query Worker has a real positive payload-read observation")
-    metadata_events = blob_events(positions, query_id)
-    require(not metadata_events, "Metadata-only query opened governed FILE payload")
-    print(json.dumps({"metric": "governed_blob_read_events", "metadata_query_id": query_id,
-                      "metadata_events": 0, "metadata_declared_payload_bytes": 0,
-                      "positive_query_ids": positive_ids, "positive_events": len(positive_events),
-                      "positive_declared_payload_bytes": sum(event[2] for event in positive_events)}), flush=True)
-
-def qualify_model(client, args):
-    evidence = json.loads(args.qualification.read_text(encoding="utf-8"))
-    require(evidence.get("modelName") == args.model and evidence.get("provider") == "local-clip"
-            and evidence.get("immutableProviderRevisionSha256") == CLIP_ARTIFACT_SHA256
-            and evidence.get("metric") == "L2" and evidence.get("dimension") == CLIP_DIMENSION,
-            "Qualification is not for exact pinned local CLIP L2 deployment")
-    models = sql(client, "SHOW EMBEDDING MODELS")
-    matched = [row for row in models if row.get("name") == args.model]
-    require(len(matched) == 1 and matched[0].get("provider") == "local-clip"
-            and matched[0].get("dimension") == CLIP_DIMENSION
-            and matched[0].get("deployment_version") == evidence.get("deploymentVersion")
-            and matched[0].get("deployment_signature_sha256") == evidence.get("deploymentSignatureSha256"),
-            "Preprovisioned catalog model is absent or differs from qualification")
-    _, identity = client._request_json("GET", "/v1/embedding-space-qualifications/" + args.model)
-    for field in ("modelName", "modelIncarnation", "configurationVersion", "deploymentVersion",
-                  "deploymentSignatureSha256", "provider", "dimension"):
-        require(field in identity and identity[field] == evidence.get(field),
-                "Signed qualification does not match current catalog/Worker identity")
-    _, receipt = client._request_json("POST", "/v1/embedding-space-qualifications", body=evidence)
-    require(re.fullmatch(r"[0-9a-f]{64}", receipt.get("evidenceSha256", "")) is not None,
-            "No durable provider qualification digest")
-    print("QUALIFICATION " + receipt["evidenceSha256"], flush=True)
-
-
-def case_for(expected, field):
-    return "CASE source_path " + " ".join(
-        "WHEN " + sql_literal(path) + " THEN " + sql_literal(getattr(item, field))
-        for path, item in expected.items()) + " ELSE NULL END"
-
-
-def wait_index(client, table, name):
-    deadline = monotonic() + PHASE_TIMEOUT
-    while True:
-        rows = sql(client, "SHOW INDEXES FROM " + table)
-        matched = [row for row in rows if row.get("index_name") == name]
-        if len(matched) == 1 and matched[0].get("state") == "READY":
-            return
-        require(monotonic() < deadline, "Index did not publish an exact READY generation")
-        sleep(0.5)
-
-
-def generated_retrieval(client, args, workers, stage):
-    # Stage import publishes a fixed FILE-reference schema. This derived
-    # managed Lance table binds those exact imported image references and
-    # fixture annotations without reading or replacing image payloads.
-    catalog, schema, _ = args.destination.split(".")
-    table = f"{catalog}.{schema}.pilot_generated_{UUID(args.run_id).hex}"
-    source = args.destination + " FOR SYSTEM_VERSION AS OF " + stage["snapshot"]
-    images = {path: item for path, item in stage["expected"].items() if item.mime.startswith("image/")}
-    sql(client, f"CREATE TABLE {table} (source_row_id VARCHAR, source_path VARCHAR, label VARCHAR, "
-        f"caption VARCHAR, attachment FILE, embedding VECTOR(512) GENERATED ALWAYS AS "
-        f"(ai_embed({sql_literal(args.model)}, attachment)) EMBEDDING MODE ASYNC)")
-    sql(client, f"INSERT INTO {table} (source_row_id, source_path, label, caption, attachment) "
-        f"SELECT source_row_id, source_path, {case_for(images, 'label')}, {case_for(images, 'caption')}, attachment "
-        f"FROM {source} WHERE import_id = ? AND attachment.mime_type = 'image/png'", [args.run_id])
-    deadline = monotonic() + PHASE_TIMEOUT
-    while True:
-        _, rows = read_query(client, f"SELECT source_path, embedding FROM {table}", workers=workers,
-                             required_operators=("GeneratedValuesOverlay",))
-        if len(rows) == len(images) and all(row.get("embedding") is not None for row in rows):
-            break
-        require(monotonic() < deadline, "Generated sidecar did not publish complete visible vectors")
-        sleep(0.5)
-    require({row["source_path"] for row in rows} == set(images), "Generated sidecar image coverage mismatch")
-    for row in rows:
-        validate_vector(row["embedding"])
-    vector_index = "pilot_vec"
-    fts_index = "pilot_fts"
-    sql(client, f"CREATE INDEX {vector_index} ON {table}(embedding) USING VECTOR "
-        "WITH ('algorithm'='DISK_ANN','metric'='L2','source_mode'='generated')")
-    sql(client, f"CREATE INDEX {fts_index} ON {table}(caption) USING INVERTED WITH ('analyzer'='standard-v1')")
-    wait_index(client, table, vector_index)
-    wait_index(client, table, fts_index)
-    for label, query in IMAGE_QUERY.items():
-        literal = sql_literal(query)
-        vector = f"SELECT label FROM {table} ORDER BY L2_DISTANCE(embedding,{literal}) ASC LIMIT 1"
-        _, result = read_query(client, vector, workers=workers, model_preflight=True)
-        require(result == [{"label": label}], "Indexed cross-modal retrieval violated exact CLIP oracle")
-        filtered = (f"SELECT label FROM {table} WHERE label={sql_literal(label)} "
-                    f"ORDER BY L2_DISTANCE(embedding,{literal}) ASC LIMIT 1")
-        require(read_query(client, filtered, workers=workers,
-                           required_operators=("FilteredArtifactRetrieval",), model_preflight=True)[1]
-                == [{"label": label}],
-                "Filtered indexed ANN returned wrong label")
-        keyword = "crimson" if label == "red" else "azure"
-        fts = f"SELECT label FROM {table} WHERE MATCH(caption,{sql_literal(keyword)})"
-        require(read_query(client, fts, workers=workers)[1] == [{"label": label}], "FTS fixture oracle mismatch")
-        # The scalar-filtered BM25 route establishes real Native indexed FTS,
-        # separately from ordinary MATCH correctness and positive hybrid.
-        filtered_fts = (f"SELECT label FROM {table} WHERE label={sql_literal(label)} "
-                        f"AND MATCH(caption,{sql_literal(keyword)}) "
-                        f"ORDER BY BM25_SCORE(caption,{sql_literal(keyword)}) DESC LIMIT 1")
-        require(read_query(client, filtered_fts, workers=workers,
-                           required_operators=("FilteredBm25Retrieval",))[1] == [{"label": label}],
-                "Filtered Native BM25 fixture oracle mismatch")
-        hybrid = (fts + f" ORDER BY L2_DISTANCE(embedding,{literal}) ASC LIMIT 1 RERANK BY rrf(60)")
-        require(read_query(client, hybrid, workers=workers,
-                           required_operators=("RetrievalMerge",), model_preflight=True)[1] == [{"label": label}],
-                "Hybrid FTS + vector oracle mismatch")
-
-
-def read_loader(spec, checkpoint, rank, stop_after_first=False):
-    from pangrova.pytorch import TrainingIterableDataset
-    from pangrova.training_client import TrainingClientReader
-    from torch.utils.data import DataLoader
-    dataset = TrainingIterableDataset(spec, checkpoint, TrainingClientReader(connect),
-                                      rank=rank, prefetch_batches=1)
-    loader = DataLoader(dataset, batch_size=None, num_workers=spec.worker_count, prefetch_factor=1,
-                        multiprocessing_context="spawn")
-    rows = []
-    iterator = iter(loader)
-    try:
-        for positioned in iterator:
-            rows.extend(tuple(row[column] for column in spec.columns) for row in positioned.payload.to_pylist())
-            checkpoint = checkpoint.acknowledge(positioned.cursor)
-            if stop_after_first:
-                break
-    finally:
-        del iterator
-        del loader
-    return rows, checkpoint
-
-
-def same_snapshot_training(client, args, stage):
-    from pangrova.training import TrainingCheckpoint, TrainingReadRequest, TrainingSpec
-    from pangrova.training_client import get_training_manifest, open_training_range
-    from pangrova.errors import RequestError
-    catalog, schema, _ = args.destination.split(".")
-    name = "pilot_training_" + UUID(args.run_id).hex
-    fqn = f"{catalog}.{schema}.{name}"
-    expected = stage["expected"]
-    query = (f"SELECT source_path, {case_for(expected, 'label')} AS label FROM {args.destination} "
-             f"WHERE import_id={sql_literal(args.run_id)}")
-    retention = int(datetime.now(timezone.utc).timestamp() * 1000) + 24 * 3_600_000
-    definition = {"source_snapshots": {args.destination: stage["snapshot"]}, "source_query": query,
-                  "feature_versions": {}, "label": "label", "split": {"kind": "ALL"},
-                  "schema": {"source_path": "VARCHAR", "label": "VARCHAR"},
-                  "lineage": [{"source": args.destination}], "retention_until_epoch_ms": retention}
-    # Exact same-Lance snapshot is mandatory. Do not copy to an unrelated
-    # Iceberg table and report same-snapshot multimodal acceptance.
-    sql(client, f"CREATE TRAINING DATASET {fqn} VERSION 1 AS ?", [json.dumps(definition)])
-    sql(client, f"ALTER TRAINING DATASET {fqn} PUBLISH VERSION 1")
-    path = f"/v1/training-datasets/{catalog}/{schema}/{name}/versions/1"
-    deadline = monotonic() + PHASE_TIMEOUT
-    while True:
-        _, metadata = client._request_json("GET", path)
-        if metadata.get("state") == "PUBLISHED":
-            break
-        require(metadata.get("state") in {"DEFINED", "PUBLISHING"} and monotonic() < deadline,
-                "Same-Lance-snapshot training dataset did not publish")
-        sleep(0.5)
-    manifest = get_training_manifest(client, catalog, schema, name, 1)
-    require(manifest.columns == ("source_path", "label") and manifest.rows("all") == len(expected),
-            "Published training manifest differs from pinned Stage rows")
-    # Publish before another exact source-version mutation. Reads must retain
-    # old source/labels despite the new Lance commit after dataset publication.
-    red_path = next(path for path, item in expected.items() if item.label == "red")
-    replacement = Item("images/red-square.png", "image/png", png("blue"), "blue", "post-publication overwrite")
-    new_version = put_versioned(client, args.stage, red_path, replacement, args.upload_host)
-    require(new_version != stage["versions"][red_path], "Post-publication overwrite reused source version")
-    stage_catalog, stage_schema, stage_name = args.stage.split(".")
-    new_import_id = str(uuid5(UUID(args.run_id), "training-post-publication"))
-    new_snapshot = stage_import(client, {"importId": new_import_id, "stageCatalog": stage_catalog,
-        "stageSchema": stage_schema, "stageName": stage_name, **destination_target(args),
-        "sourcePaths": [red_path]})
-    require(new_snapshot not in {stage["snapshot"], stage["later_snapshot"]},
-            "Post-publication source commit did not create a new snapshot")
-    require(get_training_manifest(client, catalog, schema, name, 1) == manifest,
-            "Training manifest identity changed after publication and source mutation")
-    spec = TrainingSpec(manifest, "all", ("source_path", "label"), world_size=2, worker_count=2, epoch=0)
-    initial = TrainingCheckpoint.initial(spec)
-    first, checkpoint = read_loader(spec, initial, 0, stop_after_first=True)
-    require(0 < len(first) < len(expected), "Checkpoint interruption did not split training traversal")
-    # Actual serialization roundtrip; no live connection or ticket persisted.
-    restored = TrainingCheckpoint.from_dict(json.loads(json.dumps(checkpoint.to_dict())))
-    remaining, checkpoint = read_loader(spec, restored, 0)
-    other_rank, done = read_loader(spec, checkpoint, 1)
-    require(Counter(first + remaining + other_rank) == Counter((path, item.label) for path, item in expected.items()),
-            "Two ranks × two spawned workers lost or duplicated pinned training rows")
-    require(all(value == spec.bounds(shard)[1] for shard, value in enumerate(done.positions)),
-            "Final acknowledgements did not reach all fixed shard ends")
-    require(get_training_manifest(client, catalog, schema, name, 1) == manifest,
-            "Immutable training identity changed after Stage overwritten source")
-    sql(client, f"ALTER TRAINING DATASET {fqn} RETIRE VERSION 1")
-    _, retired = client._request_json("GET", path)
-    require(retired.get("state") in {"RETIRING", "RETIRED"}, "Retirement did not close new admission")
-    try:
-        with open_training_range(client, TrainingReadRequest(manifest, "all", 0, 0, 1, ("label",))):
-            raise AssertionError("Retired dataset still admits new reads")
-    except RequestError as error:
-        require(error.status in (404, 409, 410), "Unexpected retired training range response")
 
 
 def failure_detail(error):
@@ -668,14 +346,9 @@ def main():
                         help="Optional exact table-control UUID; server verifies it agrees with names")
     parser.add_argument("--run-id", required=True, type=uuid_value)
     parser.add_argument("--overwrite-import-id", required=True, type=uuid_value)
-    parser.add_argument("--model", required=True, type=identifier)
-    parser.add_argument("--qualification", required=True, type=Path,
-                        help="Operator-signed exact catalog model qualification JSON; no private key")
     parser.add_argument("--deployment-evidence", required=True, type=Path)
     parser.add_argument("--upload-host", action="append", required=True,
                         help="Explicit approved HTTPS host for versioned Stage PUT")
-    parser.add_argument("--worker-log", action="append", required=True,
-                        help="Independent complete Worker log, workerId=/absolute/path (one for every Worker)")
     args = parser.parse_args()
     require(args.run_id != args.overwrite_import_id, "Import UUIDs must be distinct")
     workers, deployment = verify_deployment(args.deployment_evidence)
@@ -687,44 +360,12 @@ def main():
             "Exact HTTPS upload host names required")
     items = corpus()
     print("PILOT fixture bytes=" + str(sum(len(item.data) for item in items)) + " objects=" + str(len(items)), flush=True)
-    failures = []
-
-    def phase(name, operation):
-        try:
-            value = operation()
-            print("PASS " + name, flush=True)
-            return True, value
-        except Exception as error:
-            # Never log server error detail, signed URL, credentials or Flight tickets.
-            detail = failure_detail(error)
-            failures.append(name)
-            print("FAIL " + name + ": " + detail, file=sys.stderr, flush=True)
-            return False, None
-
     with connect() as client:
         info = client.server_info()
         require(info.get("server_name") == "Pangrova" and info.get("api_version", 0) >= 2,
                 "Authenticated Pangrova REST v2 unavailable")
-        stage_ok, stage = phase("Stage versioned import, overwrite, replay and historical Lance retention",
-                                lambda: stage_replay(client, args, workers, items))
-        model_ok, _ = phase("Exact signed local CLIP deployment qualification",
-                            lambda: qualify_model(client, args))
-        if stage_ok:
-            phase("Metadata-only projection with zero governed payload reads and actual positive control",
-                  lambda: metadata_zero_payload(client, args, workers, stage))
-            if model_ok:
-                phase("Generated Lance sidecar, DISK_ANN, FTS and hybrid exact oracle",
-                      lambda: generated_retrieval(client, args, workers, stage))
-            else:
-                failures.append("Generated Lance retrieval prerequisite")
-                print("FAIL Generated Lance retrieval: exact qualification absent", file=sys.stderr)
-            phase("Same-Lance-snapshot training publication, PyTorch resume and retirement",
-                  lambda: same_snapshot_training(client, args, stage))
-        else:
-            failures.append("Stage-dependent retrieval and training prerequisites")
-            print("FAIL Stage-dependent retrieval and training: exact source publication absent", file=sys.stderr)
-    require(not failures, "Unqualified pilot phases: " + ", ".join(failures))
-    print("LIVE P2 MULTIMODAL PILOT ACCEPTANCE PASSED", flush=True)
+        stage_replay(client, args, workers, items)
+    print("LIVE MULTIMODAL STORAGE ACCEPTANCE PASSED", flush=True)
 
 
 if __name__ == "__main__":
@@ -732,5 +373,5 @@ if __name__ == "__main__":
         main()
     except Exception as error:
         detail = failure_detail(error)
-        print("LIVE P2 MULTIMODAL PILOT ACCEPTANCE FAILED: " + detail, file=sys.stderr)
+        print("LIVE MULTIMODAL STORAGE ACCEPTANCE FAILED: " + detail, file=sys.stderr)
         raise SystemExit(1)

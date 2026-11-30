@@ -22,8 +22,7 @@
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-security-secrets</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-execution-api</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-ai-qwen</artifactId><scope>test</scope></dependency>
-        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-ai-voyage</artifactId><scope>test</scope></dependency>
-        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-ai-clip</artifactId><scope>test</scope></dependency>
+
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-ai-openai</artifactId><scope>test</scope></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-shuffle-api</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-shuffle-native</artifactId></dependency>
@@ -96,7 +95,6 @@
             <groupId>org.pangrova</groupId>
             <artifactId>pangrova-config</artifactId>
         </dependency>
-
 
 
         <dependency>

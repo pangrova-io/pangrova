@@ -8,8 +8,11 @@ sidebar_label: "AI-Native Architecture"
 
 This document describes the intended execution boundary and implementation contracts
 for Pangrova AI SQL, model invocation, generated values, retrieval, and multimodal data.
-A contract or operator does not prove that every SQL shape or lifecycle is wired and
-qualified.
+Pangrova is the governed data and retrieval foundation, not a model hosting,
+training, serving, evaluation or data-loader orchestration platform. Model
+invocations are optional, explicitly configured external integrations. A
+contract or operator does not prove that every SQL shape or lifecycle is wired
+and qualified.
 Current implementation evidence and open admission gates are tracked in the
 [Roadmap](../getting-started/roadmap.md).
 
@@ -442,30 +445,24 @@ audio through chat or Responses.
 If the exact dialect and governed content path are unavailable, that modality is
 not advertised and admission fails.
 
-## Durable dataset and feature infrastructure
+## Durable dataset and derived data infrastructure
 
-Feature definitions and training datasets are catalog objects, not in-process
-maps or Coordinator scanners. A feature definition owns entity keys, event time,
-typed output schema, source query, transformation hash, freshness, lineage, and
-privileges. Offline materialization is a Native distributed job over pinned
-snapshots; point-in-time joins prevent future-data leakage. Online publication,
-when configured, uses an atomic version plus CDC watermark.
+Dataset versions are catalog objects that identify immutable source selection,
+schema, lineage and retention. The storage engine owns version identity and
+governed access; external training and evaluation systems own sampling policies,
+rank topology, epochs, training checkpoints and model lifecycle. A retained
+snapshot or selection is preferred where the access contract is proven.
+Materialized outputs are an explicit strategy, not a requirement for every
+logical version. See the proposed [Dataset read strategy ADR](training-dataset-read-adr.md).
 
-A dataset generation stores its normalized plan, all source snapshots, feature
-versions, labels, deterministic split specification and seed, schema, lineage,
-and immutable output manifest. Native Workers scan and export it. Streaming reads
-consume published generations from the data plane; the Coordinator neither scans
-rows nor serves batches.
+Existing tenant-scoped Feature View create/publish/materialize supports one
+source pinned to a snapshot via the shared Native `TABULAR_EXPORT` artifact
+job. The catalog export link, job, dispatch spec and pages are recorded
+transactionally; zero-row input publishes the schema-bearing empty object and
+manifest. These general derived-data capabilities are not a commitment to
+build a separate online Feature Store or model-serving system.
 
-The current production slice is narrower than this target: tenant-scoped Feature
-View create/publish/materialize supports a single source pinned to one snapshot
-and submits a canonical Native `TABULAR_EXPORT` durable artifact job. Creation of
-the catalog export link, job, dispatch spec, and pages is one JDBC transaction;
-zero-row input publishes a schema-bearing, checksummed empty object and manifest.
-Point-in-time multi-source joins, online serving, and CDC watermark publication
-are not complete, so they are not advertised.
-
-The initial Training Dataset cohort reuses the relational export graph, rather
+The current materialized Training Dataset cohort reuses the relational export graph, rather
 than adding another SQL compiler, task scheduler, or Arrow Flight service. It
 defines an immutable version with one explicit Iceberg snapshot, one
 authenticated source query and a scalar output schema. The initial deterministic
@@ -544,7 +541,7 @@ initial cohort. The production claim remains gated on actual Native distributed
 execution, hosted versioned object-store and end-to-end Flight tests; component
 tests and migration validation alone are not completion evidence.
 
-## Cache, optimization, governance, and evaluation
+## Cache, optimization, and governance
 
 Semantic reuse is non-authoritative. Its partition key includes tenant,
 principal/policy hash, capability, exact model version, normalized input,
@@ -557,24 +554,18 @@ benefit, resource cost, quality profile, shadow result, and rollback condition.
 Only a fenced, evaluated proposal may schedule the same durable Native artifact
 workflow used by manual operations.
 
-The target Evaluation service uses immutable, version-bound datasets and runs.
-The current implementation is limited to durable metadata: dataset versions,
-version-pinned run records, atomic terminal metrics, and one release decision.
-A candidate pinned to a baseline cannot be approved unless it covers every
-baseline metric with the same unit and all gate results pass. Candidate-only
-absolute-policy metrics are permitted. There is not yet a
-canonical Native Evaluation capability or a fenced terminal metric report, so
-no production run submission is advertised and the metadata store must not be
-treated as an executable Evaluation service. The eventual promotion gate covers
-output validity, recall/NDCG/MRR, safety, latency, provider errors, resource use,
-and cost; sensitive prompt/result access remains distinct from aggregate
-telemetry access.
+Existing evaluation metadata can identify data versions and external run
+records; it is not an executable evaluation service. Model training,
+evaluation, serving and promotion remain external platform responsibilities.
+Pangrova supplies retained data identity, access, provenance, and independent
+data-plane quality measurements such as exact query equivalence, index
+coverage and retrieval accuracy.
 
 ## Scale and failure invariants
 
 - Every queue, batch, buffer, candidate set, merge heap, cache, and artifact read
   has an admission-derived bound.
-- Foreground query, serving, and background build/export capacity are isolated.
+- Foreground query and background build/export capacity are isolated.
 - One query/job owner and fencing epoch guard every externally visible mutation.
 - Retries use stable work identity and new attempt identity; stale attempts are
   unable to publish.

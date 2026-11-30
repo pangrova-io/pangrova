@@ -133,7 +133,7 @@ An industry label alone does not establish customer fit.
 | Second | Operational analytics teams using Paimon | Queries over changing data, primary-key merge semantics, and freshness | Real-time warehouse leads, data infrastructure leads | Read-correctness and refresh-latency validation |
 | Second | Industry software vendors and data platform integrators | An extensible SQL engine embedded in deployments they operate | CTOs, product architects, platform engineering leads | Custom integration and joint development |
 | Medium term | Financial services, telecommunications, and large manufacturing enterprises | Deployment control, auditing, access governance, and operational stability | Data, infrastructure, and security teams | Expanded pilots after production qualification |
-| Long term | Robotics and embodied AI data platforms | Multimodal selection, versioned datasets, and training delivery | Data platform and training infrastructure leads | Architecture collaboration; domain workflows remain to be built |
+| Long term | Robotics and embodied AI data platforms | Multimodal selection, versioned datasets, and governed external access | Data platform and training infrastructure leads | Data access integration with external domain workflows |
 
 Initial partners should ideally have:
 
@@ -194,9 +194,10 @@ Sufficient reproducible performance evidence is still needed to support speedup 
 cost-reduction percentages, PB-scale capacity, or cache hit-rate gains. Comparisons should
 fix hardware, data snapshots, SQL, cache state, resource budgets, and result-consumption scope.
 
-Complete Feature Store and training-dataset services, full dynamic-table/materialized-view
-refresh and publication lifecycles, and embodied AI ingestion, time alignment, episode semantics,
-and training delivery remain implementation or qualification work.
+Versioned dataset access, dynamic-table and materialized-view refresh and
+publication lifecycles, and interoperable dataset delivery remain implementation
+or qualification work. Modality-specific processing, training orchestration and
+model serving are external integration responsibilities.
 
 Start by validating correctness, permissions, retrieval quality, latency, resource cost, and
 recovery for one real customer scenario. Expand delivery scope based on the results. Customer
@@ -205,8 +206,8 @@ performance and reliability commitments should come from evidence for the deploy
 ## Project Descriptions and Discovery
 
 Use a consistent introduction across the repository and website: position the engine for open
-lakehouses, then explain the execution stack and intended uses. Describe Iceberg and Paimon
-as the current built-in connectors, with the Connector SPI as the extension point for additional
+lakehouses, then explain the execution stack and intended uses. Describe Iceberg, Paimon and managed Lance
+as the current built-in connector paths, with the Connector SPI as the extension point for additional
 table formats and data sources. The main positioning should accommodate that expansion.
 
 ### GitHub About Description
@@ -218,13 +219,13 @@ table formats and data sources. The main positioning should accommodate that exp
 Pangrova is an open-source distributed SQL query engine for open lakehouse
 architectures. It uses Apache Calcite for SQL planning and optimization, C++20 /
 Velox for vectorized execution, and Apache Arrow and Arrow Flight for columnar
-interoperability and transport. Apache Iceberg and Apache Paimon connectors are
-built in, and the pluggable Connector SPI provides the extension point for more
+interoperability and transport. Apache Iceberg, Apache Paimon and managed Lance connector paths are
+provided, and the pluggable Connector SPI provides the extension point for more
 table formats and data sources. The project targets data platform teams that
 already operate a lakehouse, as well as developers who want to combine business
 data with AI retrieval. It provides SQL capabilities and engineering foundations
 for relational analytics, data processing, vector search, full-text search, and
-model invocation. The SQL reference and connector guides describe supported query
+optional, governed external model invocation for data derivatives. The SQL reference and connector guides describe supported query
 combinations and connector limits.
 
 ### Suggested Repository Topics

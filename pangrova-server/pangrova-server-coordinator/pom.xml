@@ -41,8 +41,7 @@
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-execution-api</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-persistence-table-api</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-ai-qwen</artifactId><scope>runtime</scope></dependency>
-        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-ai-voyage</artifactId><scope>runtime</scope></dependency>
-        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-ai-clip</artifactId><scope>runtime</scope></dependency>
+
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-ai-openai</artifactId><scope>runtime</scope></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-server-bootstrap</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-persistence-materialization-api</artifactId></dependency>

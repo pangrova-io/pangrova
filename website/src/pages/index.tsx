@@ -83,9 +83,9 @@ const features: {
   },
   {
     icon: 'sparkles',
-    title: 'Analytics and AI in SQL',
+    title: 'Storage-native analytics and retrieval',
     description:
-      'Relational SQL, vector and full-text retrieval, and governed model invocation share one planning, execution, and governance path.',
+      'Relational SQL, governed data, scalar, vector and full-text retrieval share one planning and execution path. Optional external model integrations consume the same data boundary.',
     link: '/docs/architecture/ai-native/',
     linkLabel: 'AI-native architecture',
   },

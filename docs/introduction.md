@@ -57,9 +57,11 @@ Statement and subsystem pages call out connector requirements, runtime dependenc
 known maturity limits where they apply. Overall production qualification remains open; component
 test results do not establish complete distributed recovery or release qualification. Comparative
 speedups, cost reductions, PB-scale capacity, and semantic-cache hit-rate gains are not established
-by a qualified performance baseline. Complete Feature Store, training-dataset services,
-qualified dynamic-table refresh, and materialized-view lifecycle support remain development
-or qualification work.
+by a qualified performance baseline. Versioned dataset reads, qualified dynamic-table
+refresh, and materialized-view lifecycle support remain development or qualification
+work. Pangrova provides governed data access for external training and AI systems;
+model training, serving, evaluation and online feature-store services are outside
+its product scope.
 
 ## Explore the documentation
 

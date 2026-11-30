@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Fresh installed SDK wheel against an independently deployed same-source P2 pilot.
+# Fresh installed SDK wheel against an independently deployed same-source storage pilot.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 package="$(cd "$here/.." && pwd)"
 root="$(git -C "$package" rev-parse --show-toplevel)"
 if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
     printf '%s\n' "Usage: run_multimodal.sh --stage C.S.STAGE --destination C.S.TABLE [--destination-id UUID]" \
-        "  --run-id UUID --overwrite-import-id UUID --model NAME --qualification PATH" \
-        "  --deployment-evidence PATH --upload-host HTTPS_HOST --worker-log WORKER_ID=/path/to/log ..." \
+        "  --run-id UUID --overwrite-import-id UUID" \
+        "  --deployment-evidence PATH --upload-host HTTPS_HOST" \
         "This is a strict live acceptance gate, not a fixture simulation. See multimodal-pilot.md."
     exit 0
 fi
@@ -25,7 +25,7 @@ python="$work/venv/bin/python"
 "$python" -m pip wheel --no-deps --wheel-dir "$work/wheel" "$package"
 wheels=("$work"/wheel/*.whl)
 [[ "${#wheels[@]}" == 1 && -f "${wheels[0]}" ]]
-"$python" -m pip install "${wheels[0]}[pytorch]"
+"$python" -m pip install "${wheels[0]}[arrow]"
 "$python" -m pip check
-"$python" -I -c 'import importlib.metadata as m; import pangrova, torch, pyarrow; print("Installed wheel:", m.version("pangrova"), "PyTorch:", torch.__version__, "PyArrow:", pyarrow.__version__)'
+"$python" -I -c 'import importlib.metadata as m; import pangrova, pyarrow; print("Installed wheel:", m.version("pangrova"), "PyArrow:", pyarrow.__version__)'
 "$python" -I "$here/multimodal.py" "$@"

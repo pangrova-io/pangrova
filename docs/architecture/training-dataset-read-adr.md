@@ -1,0 +1,179 @@
+---
+title: "Dataset version and read strategy ADR"
+description: "Proposed logical dataset versions, reproducible streaming reads, and optional shared materialization"
+---
+
+# ADR: Logical Dataset Versions and Explicit Read Strategies
+
+Status: proposed; this document is an architecture decision candidate, not an
+implemented or production-qualified feature. The current draft implements the
+materialized export path. This decision supersedes the requirement that every
+Training Dataset publication must first copy its projected rows into Arrow IPC.
+
+## Decision
+
+A dataset version is an immutable **logical** definition: authenticated source
+query, exact source incarnation/snapshot, canonical output schema, effective
+compiled plan and policy identity, lineage, retention deadline, and read-order
+contract. A version has an explicitly selected realization strategy:
+
+- **Snapshot read** (preferred where proven): retain the source's selected
+  snapshot and read through the existing connector, Native query execution
+  and Arrow Flight. A reproducible relational result does not require a
+  globally ordered training stream. Stable split cursors are an additional
+  capability, separately qualified; never claim them from a snapshot alone. Do not create a copy of the rows or require a separate artifact
+  warehouse merely to define or publish the logical version.
+- **Selection references** (later cohort): freeze exact version-bound row or
+  file membership. Reuse source objects; apply the same retention and access
+  authority. Do not require copied media or data rows.
+- **Materialized read**: the caller explicitly chooses to produce a reusable
+  immutable tabular realization when its computation, ordering, repeat-read
+  cost, or source guarantees justify one. Reuse the existing generic generation
+  job, manifest, exact output receipts and verified tabular range reader. It
+  is a strategy, not a second execution engine.
+
+No implicit fallback changes a version from snapshot to materialized. An
+unsupported direct read is rejected with an exact reason; a caller may choose
+materialization explicitly. A strategy change creates a new immutable version
+or explicitly named realization, never silently changes an existing cursor.
+
+## Existing extension points and actual limits
+
+| Existing code | Reuse | What it does not yet prove |
+|---|---|---|
+| `ConnectorReadBinding`, `SplitFetcher`, `NativeReadSplitBinding` | Exact snapshot, connector schema, deployment and ordinary split dispatch | Stable logical row order inside a split across independent reads |
+| `SnapshotGenerationSplitPlanner`, `DataSplitProtoCodec` | Canonical split bytes and immutable split identity | Exhaustive ordered live-row ordinals after filtering/deletes; generic split ID alone omits some file/manifest detail |
+| `LanceSnapshotResolver`, accepted source membership, connector `SnapshotPinProvider` | Managed Lance manifest/schema/version proof; Iceberg physical tags | External Lance retention, an accepted source's physical row count equalling visible projected rows |
+| `PhysicalRowLocatorPlanAugmenter` and the Native physical row locator | A proven connector-specific physical locator for eligible plans | A dense cross-file ordinal or deterministic output from a general relational plan |
+| `TrainingDatasetReadService`, `TaskRequestFactory`, query execution journal, Flight | Existing admission, owner fencing, bounded transport, close/cancel intent and actual drain | The current specialized one-task read lease does not describe arbitrary multi-stage direct executions |
+| `GenerationJob`, `GenerationManifest`, `TabularOutputCohortContract`, `VerifiedTabularRangeReader` | Durable generic tabular publication, physical schema proof, bounded materialized reads | A general source snapshot reader; its Arrow object offsets must not be applied to source files |
+| Python client range reader | Authenticated Arrow streams, exact close intent, version/range and consumer acknowledgement | Current range contract uses dense global ranges; it cannot be relabelled as an ordered split cursor. External loaders own topology and checkpoints |
+
+A pinned snapshot is necessary but insufficient for reproducible training. A
+normal distributed SQL query can interleave outputs, apply row deletion masks,
+filter or reorder rows, and produce different task/batch boundaries. A source
+fragment's physical row count is not its logical delivered count. Do not
+invent global ordinals from such statistics or use an unqualified `OFFSET`
+query.
+
+## Snapshot streaming contract (proposed v1)
+
+The Coordinator publishes a canonical split-plan identity, derived from
+authenticated connector enumeration after the source pin is confirmed:
+
+1. Bind tenant, catalog deployment and exact snapshot membership, source
+   incarnation, canonical schema, effective plan and policy fingerprint.
+2. Freeze all immutable canonical split descriptors, deterministically ordered
+   by the versioned connector split-order contract. Commit their full canonical
+   bytes/digests, not merely `split_id` or a mutable path. Public metadata uses
+   opaque split identities; a client never supplies a URI or connector token.
+3. Expose opaque, independent split identities and the order/cursor contract
+   to external loaders. They assign splits to rank/worker topology, epochs and
+   shuffle policies, own their assignment digest and avoid duplicate coverage.
+   Pangrova does not manage training topology or model checkpoints.
+4. Open only an admitted split and resume cursor for that version, with a
+   projection and bounded resource/transport parameters. Use the ordinary
+   connector + Native read + Flight path. Read/validate a deterministic
+   within-split order; a supported physical locator or equivalent connector
+   proof can establish this. Replaying a within-split prefix is valid if the
+   exact order is proven; it is not a claim of efficient random access.
+5. Advance the delivered cursor only after checked Arrow schema and batch
+   boundaries; complete a split only on clean exact EOF and terminal success,
+   not on cancellation, timeout or an incomplete stream. Transport batch
+   boundaries are not durable positions. Physical execution drain is an
+   independent lifetime obligation.
+
+An external loader can record the following in its own checkpoint:
+
+```text
+dataset version + read-manifest digest + source-plan digest + schema digest
++ order/cursor contract versions + projection identity
++ external assignment/epoch/topology metadata, if required by the loader
++ per split: opaque identity and next confirmed within-split position
+```
+
+It does not contain a Flight ticket, credentials, query ID or a permanent open
+server cursor. The consumer acknowledges only the next contiguous delivered
+position; observing/prefetching a batch does not acknowledge it. Persist model
+and checkpoint atomically; transport replay is at-least-once until consumer
+commit. Global row count may be unknown. Do not infer it from source statistics;
+if exact count is advertised, prove it separately. The loader, not Pangrova,
+owns epoch, sampling and elastic topology semantics.
+
+Initial versioned query eligibility should be a single retained managed source
+and deterministic relational content. Resumable split eligibility additionally
+requires connector/Native semantics that prove within-split logical order. Arbitrary filtering, join/aggregate/global ordering,
+volatile expressions, unproven deletion semantics, ambiguous source membership
+and changing policy results are not automatically eligible. A deterministic
+filtered plan may later stream without a global count only once the
+post-selection order and replay cursor are proven; a metadata-only locator
+index is an optional optimization, not a reason to copy the dataset.
+
+Materialized mode retains dense immutable row ranges and the current
+manifest-index paging algorithm. It can also expose split streaming using
+verified immutable tabular objects, but does not redefine a v1 checkpoint.
+
+## Lifetime and authorization ownership
+
+- The logical dataset version owns one durable source retention root, through
+  the connector's exact `SnapshotPinProvider`. Retention is separate from
+  temporary execution ownership. A pin is established before publishing the
+  read plan; ambiguous external effects retain their intent for reconciliation.
+- Every read independently reauthorizes the current actor, source and version,
+  compares the frozen policy/plan identity, and binds the exact query execution
+  owner. If policy changes can alter the projected rows or ordering, reject
+  replay, even if the actor remains authorized; create a new version with new
+  policy identity. A revocation always denies new reads.
+- Join source reads to the proposed V170 generic accepted-source execution
+  admission/retirement root before dispatch. Keep it until all issued
+  participants' real Native drain or exact retired-incarnation evidence is
+  durable. Neither a client close/expiry, query terminal state, nor a failed
+  submission proves physical drain. Dataset state must not release a source
+  merely because a local read row disappeared.
+- For materialized reads, use generic artifact-generation consumer roots and
+  exact backend-version reclaim receipts. Multiple logical consumers can retain
+  a realization; retire only when every consumer and execution has drained.
+  A derived read index is never a GC authority. Do not reuse index path-only
+  cleanup as if it proved object version deletion.
+- Dataset retirement immediately fences new reads; retention deadlines,
+  source pins and accepted execution roots remain binding until their own
+  conditions converge. Snapshot mode has no output objects to reclaim.
+
+## Phased migration and acceptance
+
+1. **Logical separation:** keep the existing definition/catalog owner. Add an
+   explicit strategy and canonical logical read-manifest identity to the
+   existing dataset lifecycle; preserve historical materialized rows as
+   MATERIALIZED and their actual artifact manifest identity separately. Remove
+   the artifact-root requirement from snapshot definition/publish. Permit a
+   snapshot-published version without export job/generation/storage/object
+   counts; retain current materialized shape checks. No fake empty artifact
+   placeholder. Logical version publication requires verified source retention
+   and a real authorized read route, not a fake export. Snapshot query and
+   ordered resumable split capabilities are separately admitted.
+2. **One proven direct cohort:** first verify the exact retained source and
+   ordinary authorized Native/Flight query. Then freeze a canonical split plan
+   and demonstrate ordered within-split replay before enabling that capability. Introduce a versioned split cursor on the existing
+   SDK, not a second transport/runtime. Bind V170 generic read admission before
+   dispatch. If stable order is unproven, do not advertise resumable splits;
+   ordinary version-bound relational reads may still be available when proven.
+3. **Shared realization retirement:** move current Training-specific cleanup
+   markers (`artifact_build_outputs.training_reclaimed_at` and
+   `JdbcTrainingArtifactRetirement`) into generic generation consumer/reclaim
+   authority. Existing materialized rows/receipts migrate without weakening
+   exact backend-version proof; unresolved legacy receipts remain held.
+   Reuse ordinary query journal participant drain rather than duplicating
+   worker-specific leases; keep a thin dataset-version admission link so
+   retirement and read admission serialize atomically.
+4. **Qualification:** require actual independent Coordinator/Workers, real
+   retained source, process restart/replay, fixed multi-rank/worker coverage,
+   unknown-count streaming EOF, empty/deleted/filtered cases, policy change,
+   source head advance/drop/recreate, overlapping cancel/expiry/retirement,
+   stale owner and exact GC proof. Compare scan-only vs materialized bytes,
+   startup latency and replay cost; no performance or release claims without
+   measurements and full hosted CI.
+
+The minimum coherent implementation is a real versioned query for a retained
+source, with explicit materialized support. Add resumable splits only with
+separate execution evidence; neither an enum alone nor a renamed Arrow export
+is a functional direct snapshot read.

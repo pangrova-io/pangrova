@@ -17,9 +17,12 @@ This page summarizes source ownership and design constraints. Use the
 
 ## 1. Product Direction
 
-The intended product is a distributed SQL engine over existing lakehouse assets,
-with relational processing and bounded AI/retrieval paths in a shared execution
-framework. The [positioning guide](../getting-started/project-positioning.md)
+The intended product is a distributed SQL and governed data foundation over
+existing lakehouse assets, with relational processing, versioned tables and
+files, and bounded retrieval in a shared execution framework. Curated Dataset
+versions provide an access boundary for downstream applications; training,
+model serving, evaluation and data-loader orchestration remain external.
+See the [roadmap](../getting-started/roadmap.md) for scope and priorities. The [positioning guide](../getting-started/project-positioning.md)
 explains the problems, proposed customer profiles, advantages, and evidence limits.
 
 ## 2. Planning and Execution Stack
