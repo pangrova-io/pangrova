@@ -23,6 +23,7 @@ import org.pangrova.persistence.workflow.api.security.TableControlWriteAuthority
 import org.pangrova.persistence.jdbc.api.query.ExecutionTransactionFence;
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
 import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
 import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec;
 import org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
@@ -558,7 +559,8 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog {
     }
 
     private void requireWriteAuthority(Connection connection, WriteCommitEntry intent) throws SQLException {
-        var scope = DeferredAuthorizationScopeCodec.decode(intent.authorizationReceipt().authorizationScope());
+        DeferredAuthorizationScope scope =
+            DeferredAuthorizationScopeCodec.decode(intent.authorizationReceipt().authorizationScope());
         if (!DeferredAuthorizationScopeCodec.decodeWriteReceipt(intent.authorizationReceipt().authorizationScope())
             .equals(intent.authorizationReceipt())) {
             throw new SecurityException("Noncanonical source write receipt");

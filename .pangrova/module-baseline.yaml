@@ -2473,7 +2473,7 @@ artifacts:
       pangrova-persistence-query-postgresql: compile
       pangrova-persistence-security-postgresql: compile
       pangrova-persistence-workflow-api: compile
-      pangrova-security-api: test
+      pangrova-security-api: compile
       pangrova-security-codec: compile
       pangrova-testing-kit: test
     imports:
@@ -2490,6 +2490,7 @@ artifacts:
         - pangrova-persistence-query-postgresql
         - pangrova-persistence-security-postgresql
         - pangrova-persistence-workflow-api
+        - pangrova-security-api
         - pangrova-security-codec
       test:
         - pangrova-connector-api
