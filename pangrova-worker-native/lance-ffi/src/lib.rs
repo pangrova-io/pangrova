@@ -32,6 +32,7 @@ use prost::Message;
 use sha2::{Digest, Sha256};
 use tokio::runtime::Runtime;
 mod managed;
+mod control_metadata;
 mod preparation;
 mod cleanup;
 mod physical;
@@ -166,15 +167,12 @@ async fn verify_conditional_create(
             }
             Err(error) => return Err(CommitError::OtherError(error.into())),
         }
-        let payload = object_store
-            .inner
-            .get(&probe_path)
-            .await
-            .map_err(|error| CommitError::OtherError(error.into()))?
-            .bytes()
-            .await
-            .map_err(|error| CommitError::OtherError(error.into()))?;
-        if payload.as_ref() != first_payload {
+        let payload = control_metadata::read(
+            object_store.inner.as_ref(), &probe_path, Some(first_payload.len()), first_payload.len(), None,
+        )
+        .await
+        .map_err(|error| CommitError::OtherError(error.into()))?;
+        if payload.as_slice() != first_payload {
             return Err(CommitError::OtherError(
                 std::io::Error::other(
                     "S3 backend changed the object after rejecting conditional create",
@@ -619,43 +617,10 @@ async fn read_transaction_sidecar(
     .map_err(|error| format!("failed to open Lance transaction object store: {error}"))?;
     let path = object_path(&base, relative_key)?;
     validate_sidecar_version(dataset_uri, version)?;
-    if !version.is_empty() {
-        let options = object_store::GetOptions {
-            version: Some(version.to_owned()), range: Some((0..expected_size).into()), ..Default::default()
-        };
-        let response = store.inner.get_opts(&path, options).await.map_err(|error| format!("Versioned sidecar GET: {error}"))?;
-        if response.meta.version.as_deref() != Some(version) || response.meta.size != expected_size {
-            return Err("Versioned sidecar identity or size differs from the winning PUT".into());
-        }
-        let bytes = response.bytes().await.map_err(|error| format!("Versioned sidecar payload: {error}"))?;
-        if bytes.len() != expected_size { return Err("Versioned sidecar range differs from receipt".into()); }
-        return Ok(bytes.to_vec());
-    }
-    let reader = store
-        .open(&path)
-        .await
-        .map_err(|error| format!("failed to open Lance transaction sidecar: {error}"))?;
-    let actual_size = reader
-        .size()
-        .await
-        .map_err(|error| format!("failed to inspect Lance transaction sidecar: {error}"))?;
-    if actual_size != expected_size {
-        return Err(format!(
-            "Lance transaction sidecar size mismatch before download: \
-             expected {expected_size}, got {actual_size}"
-        ));
-    }
-    let bytes = reader
-        .get_range(0..expected_size)
-        .await
-        .map_err(|error| format!("failed to read Lance transaction sidecar: {error}"))?;
-    if bytes.len() != expected_size {
-        return Err(format!(
-            "Lance transaction sidecar range size mismatch: expected {expected_size}, got {}",
-            bytes.len()
-        ));
-    }
-    Ok(bytes.to_vec())
+    control_metadata::read(
+        store.inner.as_ref(), &path, Some(expected_size), MAX_TRANSACTION_SIDECAR_BYTES,
+        (!version.is_empty()).then_some(version),
+    ).await.map_err(|error| format!("Lance transaction sidecar: {error}"))
 }
 
 

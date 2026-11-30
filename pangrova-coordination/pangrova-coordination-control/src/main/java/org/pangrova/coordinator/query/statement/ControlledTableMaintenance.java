@@ -137,10 +137,6 @@ public final class ControlledTableMaintenance {
 
     /** Runs a journaled clustering rewrite and returns the confirmed snapshot. */
     public List<TypedRow> recluster(ReclusterTableStatement statement, QuerySession context) {
-        if (statement.whereCondition().isPresent()) {
-            throw new PangrovaException(PangrovaErrorCode.PARSER_UNSUPPORTED_FEATURE,
-                    "RECLUSTER WHERE requires a partition-scoped connector rewrite");
-        }
         var target = clusteringTarget(statement.tableName(), context, true);
         var dispatcher = reclusterDispatcher;
         if (dispatcher == null) {
@@ -149,7 +145,9 @@ public final class ControlledTableMaintenance {
         return withClusteringLease(target, authority -> {
             requireConfirmedClustering(target, context, authority);
             String actor = context.userIdentity() == null ? "" : context.userIdentity().principal();
-            String revision = target.connector().revision();
+            String revision = statement.whereCondition().map(predicate ->
+                    target.connector().partitionRevision(ReclusterPartitionTerms.from(predicate)))
+                    .orElseGet(target.connector()::revision);
             TableMaintenanceRun run = policyService.beginRun(target.record(), MaintenanceOperation.RECLUSTER,
                     MODE_MANUAL, observeVersion(target.metadata(), target.session(), target.handle()), actor,
                     Map.of(CLUSTERING_REVISION, revision));

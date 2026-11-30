@@ -205,13 +205,12 @@ async fn aggregate(storage: &StorageContext, inputs: &Inputs, fingerprint: &str)
 async fn candidate_reference(store: &ObjectStore, base: &Path, inputs: &Inputs, fingerprint: &str)
         -> Result<Option<wire::AcceptedSourceSnapshotRef>, String> {
     let path = crate::object_path(base, &inputs.reservation.manifest_relative_path)?;
-    let metadata = match store.inner.head(&path).await {
+    let metadata = match crate::control_metadata::observe(store.inner.as_ref(), &path, None).await {
         Ok(value) => value, Err(object_store::Error::NotFound { .. }) => return Ok(None),
         Err(error) => return Err(format!("Candidate HEAD outcome is unknown: {error}")),
     };
-    if metadata.size == 0 || metadata.size > MAX_MANIFEST_BYTES { return Err("Candidate manifest exceeds its bound".into()); }
-    let bytes = store.inner.get(&path).await.map_err(|e| e.to_string())?.bytes().await.map_err(|e| e.to_string())?;
-    if bytes.len() != metadata.size { return Err("Candidate manifest changed while reading".into()); }
+    let bytes = crate::control_metadata::read_observed(store.inner.as_ref(), &metadata, None, MAX_MANIFEST_BYTES)
+        .await.map_err(|error| error.to_string())?;
     Ok(Some(wire::AcceptedSourceSnapshotRef { catalog: inputs.binding.catalog.clone(),
         table_id: inputs.reservation.table_id.clone(), table_generation: inputs.reservation.table_generation,
         dataset_uri: inputs.binding.dataset_uri.clone(), version: inputs.binding.expected_read_version + 1,

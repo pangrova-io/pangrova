@@ -30,6 +30,9 @@ import org.apache.iceberg.types.Types;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.iceberg.expressions.Expression;
+import org.apache.iceberg.expressions.Expressions;
+
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
@@ -75,9 +78,15 @@ public final class IcebergCompactionExecutor {
     /** Writes one disjoint set of replacement files without publishing a snapshot. */
     public static List<String> stageRecluster(Table table, SortOrder order, UUID attemptId,
             Consumer<List<Record>> arrange, Runnable requireActive) {
+        return stageRecluster(table, order, attemptId, arrange, requireActive, Expressions.alwaysTrue());
+    }
+
+    /** Stages only whole partitions selected by the bound identity predicate. */
+    public static List<String> stageRecluster(Table table, SortOrder order, UUID attemptId,
+            Consumer<List<Record>> arrange, Runnable requireActive, Expression scope) {
         Snapshot base = table.currentSnapshot();
         if (base == null) return List.of();
-        var groups = planClustering(table, base);
+        var groups = planClustering(table, base, scope);
         List<String> fragments = new ArrayList<>();
         for (List<FileScanTask> group : groups.values()) {
             List<Record> rows = new ArrayList<>();
@@ -101,8 +110,15 @@ public final class IcebergCompactionExecutor {
     /** Publishes only the replacement files produced for the winning attempt and exact base. */
     public static boolean publishRecluster(Table table, SortOrder order, UUID runId, String generation,
             UUID attemptId, List<String> fragments) {
+        return publishRecluster(table, order, runId, generation, attemptId, fragments, Expressions.alwaysTrue());
+    }
+
+    /** Recomputes the same scope at publication; no staged path can add or remove another partition. */
+    public static boolean publishRecluster(Table table, SortOrder order, UUID runId, String generation,
+            UUID attemptId, List<String> fragments, Expression scope) {
         Snapshot base = table.currentSnapshot();
-        var groups = base == null ? Map.<StructLikeWrapper, List<FileScanTask>>of() : planClustering(table, base);
+        var groups = base == null ? Map.<StructLikeWrapper, List<FileScanTask>>of()
+                : planClustering(table, base, scope);
         Set<DataFile> previous = new HashSet<>();
         Map<StructLikeWrapper, Long> remaining = new LinkedHashMap<>();
         var partitionType = table.spec().partitionType();
@@ -119,7 +135,10 @@ public final class IcebergCompactionExecutor {
         }
         Set<DataFile> replacement = new HashSet<>();
         Set<String> paths = new HashSet<>();
-        String prefix = table.location() + "/data/recluster-" + attemptId + "-";
+        // Validate the exact representation emitted by the same SDK FileIO as the writer.
+        // For example Hadoop serializes file:///warehouse as file:/warehouse. Never normalize
+        // an untrusted fragment, translate storage authorities, or discard URI components.
+        String prefix = table.io().newOutputFile(table.location() + "/data/recluster-" + attemptId + "-").location();
         for (String fragment : fragments) {
             DataFile file = parseReclusterFile(fragment, table.spec(), order, prefix);
             if (!paths.add(file.path().toString())) {
@@ -164,13 +183,17 @@ public final class IcebergCompactionExecutor {
         return file;
     }
 
-    private static Map<StructLikeWrapper, List<FileScanTask>> planClustering(Table table, Snapshot snapshot) {
+    private static Map<StructLikeWrapper, List<FileScanTask>> planClustering(Table table, Snapshot snapshot,
+            Expression scope) {
         Map<StructLikeWrapper, List<FileScanTask>> groups = new LinkedHashMap<>();
         long bytes = 0;
         long rows = 0;
         int files = 0;
-        try (var tasks = table.newScan().useSnapshot(snapshot.snapshotId()).planFiles()) {
+        try (var tasks = table.newScan().useSnapshot(snapshot.snapshotId()).filter(scope).planFiles()) {
             for (FileScanTask task : tasks) {
+                if (task.residual().op() != Expression.Operation.TRUE) {
+                    throw new IllegalArgumentException("RECLUSTER predicate does not select whole partitions");
+                }
                 if (task.spec().specId() != table.spec().specId()
                         || task.file().format() != FileFormat.PARQUET
                         || !task.deletes().isEmpty()) {

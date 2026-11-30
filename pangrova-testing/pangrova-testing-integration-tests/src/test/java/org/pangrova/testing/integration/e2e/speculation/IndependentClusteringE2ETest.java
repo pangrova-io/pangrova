@@ -75,6 +75,26 @@ class IndependentClusteringE2ETest extends ContainerTestBase {
         }
     }
 
+    @Test
+    void scopedSqlAcrossWorkerProcessesPreservesUnselectedRowsAndCoverage() throws Exception {
+        try (var processes = new IndependentLocalProcesses(false)) {
+            processes.startCoordinatorAndFirstWorker();
+            processes.createSourceCatalog();
+            processes.command("CREATE SCHEMA IF NOT EXISTS spec_catalog.default", FLIGHT);
+            processes.command("CREATE TABLE " + TABLE + " (id BIGINT, payload VARCHAR) PARTITIONED BY (payload)", FLIGHT);
+            processes.command("INSERT INTO " + TABLE + " VALUES (3, 'blue'), (1, 'blue'), (2, 'red')", FLIGHT);
+            processes.query("ALTER TABLE " + TABLE + " SET CLUSTERING ORDER (id, payload) MODE INTERLEAVE", FLIGHT);
+            for (String group : java.util.List.of("blue", "red")) {
+                assertThat(processes.query("RECLUSTER TABLE " + TABLE + " WHERE payload = '" + group + "'",
+                        FLIGHT).output()).contains("RECLUSTER SUCCEEDED");
+            }
+            assertThat(processes.query("SHOW CLUSTERING STATUS FOR TABLE " + TABLE, FLIGHT).output())
+                    .contains("100.00%");
+            assertThat(processes.query("SELECT SUM(id) AS retained_total FROM " + TABLE, FLIGHT).output())
+                    .contains("6");
+        }
+    }
+
     private static void assertUnauthenticatedStagingIsRejected(ProcessWorkerHttpRelay worker) throws Exception {
         var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + worker.port()
                         + ReclusterStageRequest.PATH))

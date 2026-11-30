@@ -103,7 +103,69 @@ class IcebergCompactionExecutorTest {
     }
 
     @Test
-    void compact_tableWithDeletionVectors_materializesDvsIntoCleanDataFiles() {
+    void scopedStageAndPublicationPreserveOtherPartitionAndRejectMixedReceipts() throws Exception {
+        var id = TableIdentifier.of(NAMESPACE, "partition_scope");
+        var table = catalog.createTable(id, TEST_SCHEMA, PartitionSpec.builderFor(TEST_SCHEMA).identity("name").build(),
+                Map.of("format-version", "2"));
+        writePartitionFile(table, "blue", 4);
+        writePartitionFile(table, "blue", 3);
+        writePartitionFile(table, "red", 1);
+        long before = table.currentSnapshot().snapshotId();
+        table.replaceSortOrder().asc("id", NullOrder.NULLS_LAST).commit();
+        var blue = org.apache.iceberg.expressions.Expressions.equal("name", "blue");
+        var red = org.apache.iceberg.expressions.Expressions.equal("name", "red");
+        var externalCatalog = buildHadoopCatalog();
+        try {
+            var worker = externalCatalog.loadTable(id);
+            UUID attempt = UUID.randomUUID();
+            var selected = IcebergCompactionExecutor.stageRecluster(worker, worker.sortOrder(), attempt,
+                    rows -> IcebergCompactionExecutor.sortBySortOrder(rows, worker.sortOrder(), worker.schema()),
+                    () -> {}, blue);
+            var outside = IcebergCompactionExecutor.stageRecluster(worker, worker.sortOrder(), attempt,
+                    ignored -> {}, () -> {}, red);
+            assertThat(selected).hasSize(1);
+            String other;
+            try (var files = table.newScan().filter(red).planFiles()) {
+                other = files.iterator().next().file().path().toString();
+            }
+            assertThatThrownBy(() -> IcebergCompactionExecutor.publishRecluster(table, table.sortOrder(),
+                    UUID.randomUUID(), "order", attempt, outside, blue)).hasMessageContaining("partition row count");
+            assertThat(table.currentSnapshot().snapshotId()).isEqualTo(before);
+            assertThat(IcebergCompactionExecutor.publishRecluster(table, table.sortOrder(),
+                    UUID.randomUUID(), "order", attempt, selected, blue)).isTrue();
+            assertThat(readAllRows(table)).extracting(row -> row.getField("id")).containsExactlyInAnyOrder(4L, 3L, 1L);
+            try (var files = table.newScan().filter(red).planFiles()) {
+                assertThat(files).singleElement().satisfies(task -> assertThat(task.file().path().toString())
+                        .isEqualTo(other));
+            }
+            try (var files = table.newScan().useSnapshot(before).planFiles()) {
+                assertThat(files).hasSize(3);
+            }
+            var absent = org.apache.iceberg.expressions.Expressions.equal("name", "absent");
+            assertThat(IcebergCompactionExecutor.publishRecluster(table, table.sortOrder(),
+                    UUID.randomUUID(), "order", attempt, List.of(), absent)).isFalse();
+        } finally {
+            ((AutoCloseable) externalCatalog).close();
+        }
+    }
+
+    private static void writePartitionFile(Table table, String name, long id) throws IOException {
+        var partition = new org.apache.iceberg.PartitionKey(table.spec(), table.schema());
+        var row = GenericRecord.create(table.schema());
+        row.setField("id", id);
+        row.setField("name", name);
+        partition.partition(row);
+        var output = table.io().newOutputFile(table.location() + "/data/" + UUID.randomUUID() + ".parquet");
+        var writer = Parquet.writeData(output).schema(table.schema()).createWriterFunc(GenericParquetWriter::create)
+                .withSpec(table.spec()).withPartition(partition).build();
+        try (writer) {
+            writer.write(row);
+        }
+        table.newAppend().appendFile(writer.toDataFile()).commit();
+    }
+
+    @Test
+    void compactTableWithDeletionVectorsMaterializesDvsIntoCleanDataFiles() {
         Table table = createV3Table("dv_compact_test");
         writeDataFile(table, 20);
 
@@ -147,7 +209,7 @@ class IcebergCompactionExecutorTest {
     }
 
     @Test
-    void compact_tableWithPositionDeletes_materializesIntoCleanDataFiles() {
+    void compactTableWithPositionDeletesMaterializesIntoCleanDataFiles() {
         // Position deletes are a v2 feature; DVs are v3
         Table table = createTable("pos_delete_compact_test", "2");
         writeDataFile(table, 10);
@@ -218,7 +280,7 @@ class IcebergCompactionExecutorTest {
     }
 
     @Test
-    void compact_manySmallFilesWithoutDeletes_mergesIntoOneTargetSizedFile() {
+    void compactManySmallFilesWithoutDeletesMergesIntoOneTargetSizedFile() {
         Table table = createV3Table("small_files_merge_test");
         for (int file = 0; file < 6; file++) {
             writeDataFile(table, 5);
@@ -305,7 +367,7 @@ class IcebergCompactionExecutorTest {
     }
 
     @Test
-    void compact_tableWithNoDeletes_skipsCompaction() {
+    void compactTableWithNoDeletesSkipsCompaction() {
         Table table = createV3Table("no_deletes_test");
         writeDataFile(table, 5);
 
@@ -323,7 +385,7 @@ class IcebergCompactionExecutorTest {
     }
 
     @Test
-    void compact_multipleDvsOnSameFile_mergesAndMaterializes() {
+    void compactMultipleDvsOnSameFileMergesAndMaterializes() {
         Table table = createV3Table("multi_dv_compact_test");
         writeDataFile(table, 20);
 
@@ -369,7 +431,7 @@ class IcebergCompactionExecutorTest {
     }
 
     @Test
-    void compact_allRowsDeleted_producesNoNewDataFile() {
+    void compactAllRowsDeletedProducesNoNewDataFile() {
         Table table = createV3Table("all_deleted_test");
         writeDataFile(table, 3);
 
@@ -391,7 +453,7 @@ class IcebergCompactionExecutorTest {
     }
 
     @Test
-    void compact_multipleDataFilesWithDvs_compactsAllAndTracksMetrics() {
+    void compactMultipleDataFilesWithDvsCompactsAllAndTracksMetrics() {
         Table table = createV3Table("multi_file_dv_compact_test");
 
         // Write two separate data files
