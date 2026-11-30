@@ -10,6 +10,7 @@ name = "lance_c_ffi"
 crate-type = ["staticlib"]
 
 [dependencies]
+pangrova-lance-schema-fence = { path = "schema-fence" }
 lance = "0.20"
 lance-io = "0.20"
 lance-core = "0.20"

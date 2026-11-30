@@ -5,6 +5,11 @@ import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.metadata.api.enums.CatalogState;
+import org.pangrova.metadata.api.catalog.CatalogDescriptor;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
+import com.google.protobuf.ByteString;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.protocol.v2.ArtifactStorageAuthority;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
@@ -12,6 +17,8 @@ import org.pangrova.security.api.exception.AccessDeniedException;
 
 import java.net.URI;
 import java.util.Base64;
+import java.util.HexFormat;
+import java.util.Map;
 
 /** Explicit first-cohort storage scope: exact catalog deployment and immutable generation prefix. */
 final class TrainingDatasetStorageAuthority {
@@ -38,11 +45,16 @@ final class TrainingDatasetStorageAuthority {
         if ("s3".equals(root.getScheme())) {
             CatalogStorageRoutingContract.requireS3Routing(descriptor.properties());
         }
-        return ArtifactStorageAuthority.newBuilder()
+        var authority = ArtifactStorageAuthority.newBuilder()
                 .setCatalog(CatalogExecutionBindingFactory.from(descriptor))
                 .setRootUri(generationRoot)
-                .setRequireS3Version("s3".equals(root.getScheme()))
-                .build();
+                .setRequireS3Version("s3".equals(root.getScheme()));
+        if (authority.getRequireS3Version()) {
+            var location = exactLocation(authority.build(), descriptor, Map.of());
+            authority.setExactRevisionScopeSha256(ByteString.copyFrom(
+                    HexFormat.of().parseHex(location.revisionScopeSha256())));
+        }
+        return authority.build();
     }
 
     static ArtifactStorageAuthority requireCurrent(CatalogRegistry catalogs, Version version) {
@@ -52,6 +64,11 @@ final class TrainingDatasetStorageAuthority {
                     Base64.getDecoder().decode(export.storageAuthorityBase64()));
             var actual = bind(catalogs, TrainingDatasetSourceRetention.name(version.definition().source()),
                     TrainingDatasetSourceRetention.retainedSession(version), stored.getRootUri());
+            // Historical deployments deliberately did not persist a filesystem scope proof.
+            // Never upgrade an old receipt by interpreting the current configuration as newly observed evidence.
+            if (stored.getExactRevisionScopeSha256().isEmpty()) {
+                actual = actual.toBuilder().clearExactRevisionScopeSha256().build();
+            }
             if (!actual.equals(stored)) {
                 throw new AccessDeniedException(
                         "Training Dataset storage deployment differs from publication authority");
@@ -60,6 +77,29 @@ final class TrainingDatasetStorageAuthority {
         } catch (com.google.protobuf.InvalidProtocolBufferException invalid) {
             throw new IllegalStateException("Invalid persisted Training Dataset storage authority", invalid);
         }
+    }
+
+    /** One literal filesystem route for submission and eventual historical reclamation. */
+    static ObjectLocation exactLocation(ArtifactStorageAuthority authority, CatalogDescriptor descriptor,
+            Map<String, String> credentials) {
+        ArtifactStorageAuthorityContract.validate(authority);
+        if (!authority.getRequireS3Version()
+                || !CatalogExecutionBindingFactory.from(descriptor).equals(authority.getCatalog())) {
+            throw new IllegalStateException("Artifact revision requires its original catalog deployment");
+        }
+        canonicalRoot(authority.getRootUri());
+        var properties = descriptor.properties();
+        CatalogStorageRoutingContract.requireS3Routing(properties);
+        var location = ObjectLocation.forRoot(ArtifactStorageAuthorityContract.REVISION_PROFILE, StorageType.S3,
+                authority.getRootUri(), properties.get("native.storage.s3.endpoint"),
+                properties.get("native.storage.s3.region"), credentials,
+                Map.of("path-style-access", properties.get("native.storage.s3.path-style-access")));
+        if (!authority.getExactRevisionScopeSha256().isEmpty()
+                && !location.revisionScopeSha256().equals(
+                        HexFormat.of().formatHex(authority.getExactRevisionScopeSha256().toByteArray()))) {
+            throw new IllegalStateException("Artifact revision route differs from its persisted scope");
+        }
+        return location;
     }
 
     static boolean ownsObject(ArtifactStorageAuthority authority, String uri) {

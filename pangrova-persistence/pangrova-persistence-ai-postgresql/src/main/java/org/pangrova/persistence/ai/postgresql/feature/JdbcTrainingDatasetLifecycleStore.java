@@ -1,11 +1,14 @@
 package org.pangrova.persistence.ai.postgresql.feature;
 
+import org.pangrova.common.file.ExactObjectRevision;
+
 import com.fasterxml.jackson.core.JsonProcessingException;
 import org.pangrova.ai.control.enums.CatalogExportKind;
 import org.pangrova.ai.control.exception.AiControlException;
 import org.pangrova.ai.control.feature.CatalogExportRequest;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersion;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
+import org.pangrova.ai.control.feature.DatasetSourceHold;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.generation.api.job.GenerationDispatchSpec;
 import org.pangrova.generation.api.job.GenerationJob;
@@ -53,9 +56,21 @@ public final class JdbcTrainingDatasetLifecycleStore implements TrainingDatasetL
     @Override
     public Version create(TrainingDatasetVersion catalogVersion, Definition definition,
             boolean ifNotExists, Instant now) {
+        return create(catalogVersion, definition, List.of(), ifNotExists, now);
+    }
+
+    @Override
+    public Version createWithSources(TrainingDatasetVersion catalogVersion, Definition definition,
+            List<DatasetSourceHold> holds, boolean ifNotExists, Instant now) {
+        return create(catalogVersion, definition, DatasetSourceHold.validate(holds, definition,
+                catalogVersion.sourceSnapshots()), ifNotExists, now);
+    }
+
+    private Version create(TrainingDatasetVersion catalogVersion, Definition definition, List<DatasetSourceHold> holds,
+            boolean ifNotExists, Instant now) {
         if (!definition.key().equals(new Key(catalogVersion.id(), catalogVersion.version()))
-                || !catalogVersion.sourceSnapshots().equals(
-                        java.util.Map.of(definition.source().id(), definition.source().snapshot()))
+                || (holds.isEmpty() && !catalogVersion.sourceSnapshots().equals(
+                        java.util.Map.of(definition.source().id(), definition.source().snapshot())))
                 || !definition.retentionUntil().isAfter(now)) {
             throw new IllegalArgumentException("Training Dataset definition and source identity differ or expired");
         }
@@ -63,72 +78,21 @@ public final class JdbcTrainingDatasetLifecycleStore implements TrainingDatasetL
             return transaction(connection -> {
                 var existing = find(connection, definition.key(), true);
                 if (existing.isPresent()) {
-                    return acceptExisting(connection, existing.orElseThrow(), catalogVersion, definition, ifNotExists);
+                    return JdbcDatasetDefinitions.acceptExisting(connection, existing.orElseThrow(),
+                            catalogVersion, definition, holds, ifNotExists);
                 }
                 JdbcFeatureCatalogStore.insertTrainingDataset(connection, catalogVersion);
-                insertDefinition(connection, definition, now);
+                JdbcDatasetDefinitions.insertDefinition(connection, definition, now);
+                JdbcDatasetSourceHolds.insert(connection, definition.key(), holds);
                 return require(connection, definition.key(), false);
             });
         } catch (AiControlException possibleRace) {
             if (ifNotExists && possibleRace.getCause() instanceof SQLException sql
                     && "23505".equals(sql.getSQLState())) {
-                return transaction(connection -> acceptExisting(connection,
-                        require(connection, definition.key(), true), catalogVersion, definition, true));
+                return transaction(connection -> JdbcDatasetDefinitions.acceptExisting(connection,
+                        require(connection, definition.key(), true), catalogVersion, definition, holds, true));
             }
             throw possibleRace;
-        }
-    }
-
-    private static Version acceptExisting(Connection connection, Version existing,
-            TrainingDatasetVersion catalogVersion, Definition definition, boolean ifNotExists) throws SQLException {
-        if (!ifNotExists || !existing.definition().equals(definition)) {
-            throw new IllegalStateException("Training Dataset version already exists with different content");
-        }
-        try (var statement = connection.prepareStatement(
-                "SELECT * FROM training_dataset_versions" + WHERE_KEY)) {
-            bindKey(statement, definition.key(), 1);
-            try (var result = statement.executeQuery()) {
-                if (!result.next()) {
-                    throw new IllegalStateException("Training Dataset version definition disappeared");
-                }
-                var stored = JdbcFeatureCatalogStore.mapDataset(result);
-                if (!stored.ownerPrincipal().equals(catalogVersion.ownerPrincipal())
-                        || !stored.definitionSha256().equals(catalogVersion.definitionSha256())
-                        || !stored.normalizedPlanSha256().equals(catalogVersion.normalizedPlanSha256())) {
-                    throw new IllegalStateException("Training Dataset version already exists with different content");
-                }
-                return existing;
-            }
-        }
-    }
-
-    private static void insertDefinition(Connection connection, Definition definition, Instant now)
-            throws SQLException {
-        try (var statement = connection.prepareStatement("""
-                INSERT INTO training_dataset_lifecycle (
-                    tenant_id,catalog_name,schema_name,dataset_name,version,source_id,source_snapshot,
-                    source_format,source_uuid,source_location,source_schema_fingerprint,source_catalog_sha256,
-                    read_strategy,columns_json,
-                    output_schema_bytes,output_schema_sha256,retention_until,pin_owner,updated_at)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                """)) {
-            int i = bindKey(statement, definition.key(), 1);
-            var source = definition.source();
-            statement.setString(i++, source.id());
-            statement.setString(i++, source.snapshot());
-            statement.setString(i++, source.format());
-            statement.setString(i++, source.uuid());
-            statement.setString(i++, source.location());
-            statement.setString(i++, source.schemaFingerprint());
-            statement.setString(i++, definition.sourceCatalogSha256());
-            statement.setString(i++, definition.strategy().name());
-            setColumns(statement, i++, definition.columns());
-            statement.setBytes(i++, java.util.Base64.getDecoder().decode(definition.outputSchemaBase64()));
-            statement.setString(i++, definition.outputSchemaSha256());
-            setInstant(statement, i++, definition.retentionUntil());
-            statement.setString(i++, definition.pinOwner());
-            setInstant(statement, i, now);
-            one(statement, "create Training Dataset lifecycle");
         }
     }
 
@@ -249,7 +213,8 @@ public final class JdbcTrainingDatasetLifecycleStore implements TrainingDatasetL
                 return List.of();
             }
             try (var statement = connection.prepareStatement("""
-                    SELECT job_id,page_id,object_id,opaque_uri,size_bytes,checksum_sha256,s3_version_id
+                    SELECT job_id,page_id,object_id,opaque_uri,size_bytes,checksum_sha256,s3_version_id,
+                        exact_revision_provider,exact_revision_scope_sha256,exact_revision_key,exact_revision_version
                     FROM artifact_build_outputs
                     WHERE tenant_id=? AND job_id=? AND training_reclaimed_at IS NULL
                     AND s3_version_id IS NOT NULL AND object_role='TABULAR_DATA' AND object_scope='WORK_UNIT'
@@ -263,7 +228,11 @@ public final class JdbcTrainingDatasetLifecycleStore implements TrainingDatasetL
                     while (rows.next()) {
                         objects.add(new ArtifactReclaim(rows.getString("job_id"), rows.getString("page_id"),
                                 rows.getString("object_id"), rows.getString("opaque_uri"), rows.getLong("size_bytes"),
-                                rows.getString("checksum_sha256"), rows.getString("s3_version_id")));
+                                rows.getString("checksum_sha256"), rows.getString("s3_version_id"),
+                                ExactObjectRevision.restore(rows.getString("exact_revision_provider"),
+                                        rows.getString("exact_revision_scope_sha256"),
+                                        rows.getString("exact_revision_key"), rows.getString("exact_revision_version"),
+                                        rows.getLong("size_bytes"))));
                     }
                 }
                 return List.copyOf(objects);
@@ -282,17 +251,27 @@ public final class JdbcTrainingDatasetLifecycleStore implements TrainingDatasetL
                     UPDATE artifact_build_outputs SET training_reclaimed_at=COALESCE(training_reclaimed_at,?)
                     WHERE tenant_id=? AND job_id=? AND page_id=? AND object_id=? AND opaque_uri=?
                     AND size_bytes=? AND checksum_sha256=? AND s3_version_id=?
+                    AND exact_revision_provider IS NOT DISTINCT FROM ?
+                    AND exact_revision_scope_sha256 IS NOT DISTINCT FROM ?
+                    AND exact_revision_key IS NOT DISTINCT FROM ?
+                    AND exact_revision_version IS NOT DISTINCT FROM ?
                     AND object_role='TABULAR_DATA' AND object_scope='WORK_UNIT'
                     """)) {
-                setInstant(statement, 1, now);
-                statement.setString(2, key.id().tenantId());
-                statement.setString(3, receipt.jobId());
-                statement.setString(4, receipt.pageId());
-                statement.setString(5, receipt.objectId());
-                statement.setString(6, receipt.uri());
-                statement.setLong(7, receipt.sizeBytes());
-                statement.setString(8, receipt.checksumSha256());
-                statement.setString(9, receipt.s3VersionId());
+                int parameter = 1;
+                setInstant(statement, parameter++, now);
+                statement.setString(parameter++, key.id().tenantId());
+                statement.setString(parameter++, receipt.jobId());
+                statement.setString(parameter++, receipt.pageId());
+                statement.setString(parameter++, receipt.objectId());
+                statement.setString(parameter++, receipt.uri());
+                statement.setLong(parameter++, receipt.sizeBytes());
+                statement.setString(parameter++, receipt.checksumSha256());
+                statement.setString(parameter++, receipt.s3VersionId());
+                var revision = receipt.exactRevision();
+                statement.setString(parameter++, revision.map(value -> value.provider().name()).orElse(null));
+                statement.setString(parameter++, revision.map(ExactObjectRevision::scopeSha256).orElse(null));
+                statement.setString(parameter++, revision.map(ExactObjectRevision::objectKey).orElse(null));
+                statement.setString(parameter, revision.map(ExactObjectRevision::versionId).orElse(null));
                 return statement.executeUpdate() == 1;
             }
         });
@@ -356,6 +335,7 @@ public final class JdbcTrainingDatasetLifecycleStore implements TrainingDatasetL
             if (version.state() != State.DEFINED) {
                 throw new IllegalStateException("Training Dataset version cannot begin publication");
             }
+            JdbcDatasetSourceHolds.reserve(connection, version, intent);
             try (var statement = connection.prepareStatement(
                     "UPDATE training_dataset_lifecycle SET state='PUBLISHING',pin_state='INTENDED',"
                             + "publication_principal=?,authorization_scope_bytes=?,updated_at=?" + WHERE_KEY)) {
@@ -387,6 +367,9 @@ public final class JdbcTrainingDatasetLifecycleStore implements TrainingDatasetL
             }
             // Intent was committed before this operation. Keep lifecycle serialization across the
             // connector CAS; an uncertain transaction leaves INTENDED for explicit reconciliation.
+            if (JdbcDatasetSourceHolds.find(connection, key).size() > 1) {
+                throw new IllegalStateException("Dataset multi-source acquisition requires member confirmation");
+            }
             pinEffect.accept(version.definition());
             try (var statement = connection.prepareStatement(
                     "UPDATE training_dataset_lifecycle SET pin_state='PINNED',updated_at=?" + WHERE_KEY)) {
@@ -396,6 +379,23 @@ public final class JdbcTrainingDatasetLifecycleStore implements TrainingDatasetL
             }
             return require(connection, key, false);
         });
+    }
+
+    @Override public List<SourceHoldStatus> sourceHolds(Key key) {
+        return transaction(connection -> JdbcDatasetSourceHolds.find(connection, key));
+    }
+
+    @Override public Version confirmSourceHold(Key key, Intent intent, DatasetSourceHold hold,
+            java.util.function.Consumer<DatasetSourceHold> effect, Instant now) {
+        return transaction(connection -> {
+            authorize(connection, key, intent);
+            return JdbcDatasetSourceHolds.confirm(connection, key, intent, hold, effect, now);
+        });
+    }
+
+    @Override public boolean releaseSourceHold(Key key, DatasetSourceHold hold,
+            java.util.function.BiPredicate<Version, SourceHoldStatus> effect, Instant now) {
+        return transaction(connection -> JdbcDatasetSourceHolds.release(connection, key, hold, effect, now));
     }
 
     @Override

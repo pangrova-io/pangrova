@@ -80,6 +80,8 @@ final class TrainingDatasetReadPlan {
                 .setFormat(BuiltInCapabilityCatalog.tabularExportFormat())
                 .setStorageAuthority(storageAuthority(publication));
         for (var range : ranges) {
+            org.pangrova.generation.codec.format.TabularOutputCohortContract.requirePersistedRevision(
+                    read.getStorageAuthority(), range.output());
             read.addObjectRanges(TrainingReadObjectRange.newBuilder().setObject(object(range.output()))
                     .setStartRow(range.start()).setStopRow(range.stop()));
         }
@@ -175,7 +177,7 @@ final class TrainingDatasetReadPlan {
                 .setSizeBytes(output.sizeBytes()).setRowCount(output.rowCount())
                 .setChecksum(Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
                         .setDigest(digest(output.checksumSha256())))
-                .setEncryptionKeyRef(output.encryptionKeyRef()).setS3VersionId(output.s3VersionId()).build();
+                .setEncryptionKeyRef(output.encryptionKeyRef()).setS3VersionId(output.wireS3VersionId()).build();
     }
 
     private static ByteString digest(String hex) {

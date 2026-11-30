@@ -1,5 +1,8 @@
 package org.pangrova.ai.control.feature;
 
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
+
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersion;
 import org.pangrova.common.api.annotation.Internal;
@@ -239,10 +242,43 @@ public interface TrainingDatasetLifecycleStore {
     /** Creates definition and lifecycle together or returns the identical existing definition. */
     Version create(TrainingDatasetVersion catalogVersion, Definition definition, boolean ifNotExists, Instant now);
 
+    /** Enrolls source holds atomically with the immutable catalog version; legacy scalar rows stay readable. */
+    default Version createWithSources(TrainingDatasetVersion version, Definition definition,
+            List<DatasetSourceHold> holds, boolean ifNotExists, Instant now) {
+        throw new UnsupportedOperationException("Dataset member enrollment unavailable");
+    }
+
+    record SourceHoldStatus(DatasetSourceHold hold, PinState state) {
+        public SourceHoldStatus {
+            Objects.requireNonNull(hold);
+            Objects.requireNonNull(state);
+        }
+    }
+
+    /** A canonical bounded list. Empty means a legacy scalar version with no manufactured manifest evidence. */
+    default List<SourceHoldStatus> sourceHolds(Key key) { return List.of(); }
+
+    /** Holding one source does not make a multi-source publication readable. */
+    default Version confirmSourceHold(Key key, Intent intent, DatasetSourceHold hold,
+            java.util.function.Consumer<DatasetSourceHold> effect, Instant now) {
+        throw new UnsupportedOperationException("Dataset member confirmation unavailable");
+    }
+
+    /** Idempotent per-member cleanup. An uncertain acquisition requires connector terminal-revocation proof. */
+    default boolean releaseSourceHold(Key key, DatasetSourceHold hold,
+            java.util.function.BiPredicate<Version, SourceHoldStatus> effect, Instant now) {
+        return false;
+    }
+
     Optional<Version> find(Key key);
 
     record ArtifactReclaim(String jobId, String pageId, String objectId, String uri, long sizeBytes,
-                           String checksumSha256, String s3VersionId) {
+                           String checksumSha256, String s3VersionId, Optional<ExactObjectRevision> exactRevision) {
+        public ArtifactReclaim(String jobId, String pageId, String objectId, String uri, long sizeBytes,
+                String checksumSha256, String s3VersionId) {
+            this(jobId, pageId, objectId, uri, sizeBytes, checksumSha256, s3VersionId, Optional.empty());
+        }
+
         public ArtifactReclaim {
             requireText(jobId, "job id");
             requireText(pageId, "page id");
@@ -253,6 +289,13 @@ public interface TrainingDatasetLifecycleStore {
             if (sizeBytes <= 0 || !uri.startsWith("s3://") || s3VersionId.equals("null")) {
                 throw new IllegalArgumentException("Artifact reclaim requires an exact version receipt");
             }
+            java.util.Objects.requireNonNull(exactRevision, "exactRevision");
+            exactRevision.ifPresent(revision -> {
+                if (revision.provider() != StorageType.S3 || !revision.versionId().equals(s3VersionId)
+                        || revision.sizeBytes() != sizeBytes) {
+                    throw new IllegalArgumentException("Artifact reclaim revision differs from legacy write receipt");
+                }
+            });
         }
     }
 

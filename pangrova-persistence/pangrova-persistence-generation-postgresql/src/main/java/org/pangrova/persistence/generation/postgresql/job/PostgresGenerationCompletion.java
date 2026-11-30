@@ -111,19 +111,24 @@ final class PostgresGenerationCompletion {
                 : INPUTS.loadSplits(connection, completion.tenantId(), completion.jobId(), completion.pageId())
                         .stream().map(GenerationSplit::dataObjectId).toList();
         var cohort = orderedCohort(connection, job, page, completion.outputs());
+        List<GenerationOutput> admitted;
         if (cohort.isPresent()) {
             var report = new TabularOutputCohortContract.ReportIdentity(
                     new GenerationJobKey(job.tenantId(), job.jobId()).executionId(),
                     page.pageId(), job.stagingGeneration(), job.sourceId(), job.sourceSnapshot(),
                     completion.fencingToken(), completion.ownerEpoch(), completion.executionOwner());
-            cohort.orElseThrow().requireReportEvidence(completion.reportBytes(), completion.reportSha256(),
+            admitted = cohort.orElseThrow().admitReportEvidence(completion.reportBytes(), completion.reportSha256(),
                     report, completion.outputs());
             requireManifestBudget(connection, job, completion.outputs().size());
         } else {
             PostgresGenerationJobStoreTransitions.validateOutputCoverage(
                     job, page, expectedSources, completion.outputs());
+            if (completion.outputs().stream().anyMatch(output -> output.exactRevision().isPresent())) {
+                throw new IllegalArgumentException("Artifact revision requires an authorized durable write cohort");
+            }
+            admitted = completion.outputs();
         }
-        for (GenerationOutput output : completion.outputs()) {
+        for (GenerationOutput output : admitted) {
             PostgresGenerationJobStoreTransitions.insertOutput(
                     connection, completion.tenantId(),
                     completion.jobId(), completion.pageId(), output);

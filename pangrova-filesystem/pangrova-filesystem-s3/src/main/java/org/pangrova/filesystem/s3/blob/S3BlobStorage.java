@@ -418,7 +418,8 @@ public final class S3BlobStorage implements ManagedBlobStorage {
         Objects.requireNonNull(settings, "settings must not be null");
         var builder = S3SdkClients.syncBuilder(settings.region(), settings.endpoint(), settings.pathStyleAccess(),
                 DefaultCredentialsProvider.create());
-        return builder.build();
+        return S3SdkClients.openSync(builder, settings.bucket(), settings.region(), settings.endpoint(),
+                settings.pathStyleAccess());
     }
 
     private static S3Client buildCopyClient(Settings settings) {
@@ -426,7 +427,8 @@ public final class S3BlobStorage implements ManagedBlobStorage {
         var builder = S3SdkClients.syncBuilder(settings.region(), settings.endpoint(), settings.pathStyleAccess(),
                 DefaultCredentialsProvider.create());
         CopyS3ClientPolicy.configure(builder);
-        return builder.build();
+        return S3SdkClients.openSync(builder, settings.bucket(), settings.region(), settings.endpoint(),
+                settings.pathStyleAccess());
     }
 
     private static IOException ioFailure(String message, Exception failure) {

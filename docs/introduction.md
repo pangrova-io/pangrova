@@ -56,7 +56,7 @@ The presence of syntax or an SPI does not by itself mean a feature is end-to-end
 Statement and subsystem pages call out connector requirements, runtime dependencies, and
 known maturity limits where they apply. Overall production qualification remains open; component
 test results do not establish complete distributed recovery or release qualification. Comparative
-speedups, cost reductions, PB-scale capacity, and semantic-cache hit-rate gains are not established
+speedups, cost reductions, and PB-scale capacity are not established
 by a qualified performance baseline. Versioned dataset reads, qualified dynamic-table
 refresh, and materialized-view lifecycle support remain development or qualification
 work. Pangrova provides governed data access for external training and AI systems;

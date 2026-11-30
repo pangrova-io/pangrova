@@ -22,6 +22,7 @@ final class JdbcDatasetSourceRetirement {
 
     static Optional<Version> claim(Connection connection, Key key, Instant now) throws SQLException {
         Version version = require(connection, key, true);
+        if (JdbcDatasetSourceHolds.find(connection, key).size() > 1) return Optional.empty();
         if (version.state() != State.RETIRING || version.definition().retentionUntil().isAfter(now)) {
             return Optional.empty();
         }
@@ -92,6 +93,7 @@ final class JdbcDatasetSourceRetirement {
     static boolean revokeUnconfirmed(Connection connection, Key key, Instant now, Predicate<Version> terminalRevoke)
             throws SQLException {
         var version = require(connection, key, true);
+        if (JdbcDatasetSourceHolds.find(connection, key).size() > 1) return false;
         if (version.state() != State.RETIRING || version.pinState() != PinState.INTENDED
                 || version.definition().retentionUntil().isAfter(now) || version.intent().isEmpty()
                 || version.export().isPresent() || version.snapshot().isPresent()) {

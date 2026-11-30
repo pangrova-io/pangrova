@@ -183,8 +183,7 @@ class CopySourceReadHttpE2ETest extends ContainerTestBase {
                         var client = CopySourceReadClient.forLoopbackTest(
                                 fixture.baseUri(), authority.secret());
                         var command = CopySourceStagingCommand.forLoopbackTest(
-                                client, () -> new org.pangrova.worker.file.ObjectStoreAccessorFactory(java.util.List.of(
-                                        new org.pangrova.filesystem.s3.object.S3ObjectStoreAccessorProvider(credentials()))), managed, stagingRoot, 1024 * 1024);
+                                client, type -> new org.pangrova.filesystem.s3.object.S3ObjectStoreAccessorProvider(credentials()), managed, stagingRoot, 1024 * 1024);
                         // The same logical s3:// URI on another physical endpoint
                         // must fail before redeem or any managed-object I/O.
                         try (var otherBackend = new S3BlobStorage(
@@ -196,8 +195,7 @@ class CopySourceReadHttpE2ETest extends ContainerTestBase {
                             assertThat(otherBackend.backendIdentitySha256())
                                     .isNotEqualTo(managed.backendIdentitySha256());
                             var redirected = CopySourceStagingCommand.forLoopbackTest(
-                                    client, () -> new org.pangrova.worker.file.ObjectStoreAccessorFactory(java.util.List.of(
-                                        new org.pangrova.filesystem.s3.object.S3ObjectStoreAccessorProvider(credentials()))), otherBackend, stagingRoot, 1024 * 1024);
+                                    client, type -> new org.pangrova.filesystem.s3.object.S3ObjectStoreAccessorProvider(credentials()), otherBackend, stagingRoot, 1024 * 1024);
                             assertThatThrownBy(() -> redirected.execute(ticket.nonce(), wireScope, preparationBudget(wireScope)))
                                     .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class)
                                     .hasMessageContaining("admitted backend");

@@ -3,6 +3,7 @@ package org.pangrova.persistence.generation.postgresql.publication;
 import static org.pangrova.persistence.jdbc.operation.JdbcOperations.rollbackAfterFailure;
 
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.generation.codec.format.GenerationRevisionDigest;
 
 import org.pangrova.persistence.jdbc.api.generation.GenerationTransactionAuthority;
 import org.pangrova.persistence.jdbc.api.generation.GenerationExecutionTransactionFence;
@@ -328,6 +329,7 @@ public final class JdbcGeneratedValuePublicationStore
                         update(digest, output.s3VersionId());
                     });
         }
+        GenerationRevisionDigest.updateManifest(digest, outputs);
         return HexFormat.of().formatHex(digest.digest());
     }
 

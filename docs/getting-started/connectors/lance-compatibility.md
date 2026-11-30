@@ -133,6 +133,101 @@ has no Blob semantics. The existing ordinary schema hash and accepted snapshot i
 stay unchanged. A governed Pangrova `FILE` reference is also not the Lance Blob v2 logical
 extension. No new storage provider route or physical reclamation authority is introduced.
 
+### Durable schema identity during the SDK upgrade
+
+Accepted manifests, indexed scan splits and distributed write receipts contain the
+historical `physical_schema_sha256`. It is SHA-256 of the metadata-free Arrow IPC V5
+message produced by Arrow Rust 53.4.1, not a fingerprint that may silently change with
+the current SDK. Modern Arrow 58 allocates dictionary IDs in traversal order, whereas
+53 preserves the IDs in the schema (including repeated zero values). A direct change
+of IPC writers can invalidate an accepted snapshot without changing its data.
+
+The schema-only V1 codec is now independent of Arrow IPC and array execution; it uses
+the fixed Arrow Schema 53 model and FlatBuffers 24.12.23. This is important because
+Arrow 53's `chrono <0.4.40` and Arrow 58's `chrono >=0.4.40` requirements cannot
+coexist in one Cargo graph. The historical codec preserves the original FlatBuffer
+table write order, defaults and dictionary IDs. Existing production fingerprint calls
+use that codec; the Native archive provenance also includes its source and manifest.
+
+Reproduce independent exact-wire and modern ABI checks with the pinned Rust toolchain:
+
+```sh
+cd pangrova-worker-native/lance-ffi
+cargo test --locked --manifest-path schema-fence/Cargo.toml
+cargo test --locked --manifest-path sdk-tests/schema-fence-modern/Cargo.toml
+```
+
+Both commands also run in the existing Native CI build before compilation.
+The first checks exact IPC bytes against the official Arrow 53 encoder for every
+legacy-encodable type, nested schemas, vector dimensions, timezone and decimal
+precision, multiple dictionary IDs, and metadata removal. The second uses the official
+Arrow 58.4.0 array and IPC cohort from the Lance 14.0.2 release lock, proves that its
+dictionary encoding is not the V1 digest, and checks borrowed C Schema and batch
+ownership without linking the incompatible legacy Arrow array engine.
+
+The old codec is a compatibility contract, **not** a new Blob-v2 fingerprint.
+Modern semantic schema extensions and new types require an explicit versioned schema
+authority; they must never be stripped and accepted as legacy data. C Data carries
+no IPC dictionary ID. For external C Schema imports the V1 import semantics are
+retained; managed manifest schemas require the exact SDK field conversion semantics.
+
+### Modern cohort migration and acceptance sequence
+
+The upgrade must replace the Rust Lance family coherently (including core, table,
+file, encoding, IO and Arrow); the production C ABI, canonical Pangrova protocol, and
+filesystem SPI remain the cross-language and cross-provider boundaries.
+
+| SDK boundary | Exact 14.0.2 migration requirement |
+|---|---|
+| Managed manifest authority | `CommitHandler` now returns `ManifestLocation` with opaque ETag/identity, receives the transaction during commit, and exposes version-exists, detached/list-since and predecessor APIs. Override every authority-sensitive path; never fall back to SDK latest/list/delete discovery, and keep catalog CAS as the sole publication authority. |
+| Filesystem SPI | `object_store` 0.14.2 has u64 ranges/sizes, `ObjectStoreExt`, `delete_stream`, static listing streams and typed copy/rename options. Use one scoped provider-neutral implementation and its exact revision receipts, not another S3/OSS client in format logic. Preserve frozen accepted manifest and immutable transaction protections. |
+| Physical file and writer | Reader/writer modules move from `v2` to the public version-dispatching APIs. File reader async decode/metadata-index paths and writer `FileWriteSummary` must retain exact range, projection, memory limits, row counts and receipt identity. Modern writer drain/abort behavior must be qualified against the original append/abort/recovery contract before retiring the owned patches. |
+| Native and persistence | Keep ABI 13 symbols and C Data release ownership through ordinary legacy reads/writes; preserve V1 accepted snapshot digests, manifest naming, transaction bytes/replay and source incarnations. Compare exact same-SHA Rust → C++ → JNI → SQL qualification before upgrading dependencies. |
+| Modern format enablement | Add versioned semantic Blob v2 schema identity, descriptor-to-object range resolution through the SPI, stable-row ID/physical address separation, exact owned revision inventory and retention evidence. Roll out read compatibility before writes; no external-object deletion or legacy GC inference. |
+
+Upgrade/rollback tests must start from actual accepted 0.20 snapshots (not rewritten
+synthetic manifests), verify the same identity through a modern reader, exercise
+uncommitted write/drain/CAS recovery and the old reader after rollback, then qualify
+separate modern create/append/delete/update/compaction paths against the upstream
+Blob and row-ID corpus. Real S3 and OSS, Native/JNI cross-platform CI, and long-running
+resource/retention qualification remain mandatory before advertising the newer format.
+
+### Modern resolver and Object Store adapter qualification
+
+The exact-control metadata policy is shared source, not a new provider implementation.
+The compatibility adapter in `sdk-tests/modern-catalog` compiles
+`src/control_metadata.rs` against official Object Store 0.14.2; only native offsets
+and the returned SDK response representation differ. The same historical version,
+conditional ETag, range, allocation bound and exact EOF checks apply to both cohorts.
+The modern fixture additionally checks >4 GiB metadata size observation without
+truncation or payload allocation, and preservation of response extensions.
+
+Run the independent Object Store and catalog SDK tests:
+
+```sh
+cd pangrova-worker-native/lance-ffi
+cargo test --locked --manifest-path sdk-tests/modern-catalog/Cargo.toml
+# Requires the pinned protoc and its well-known-type include directory.
+CARGO_BUILD_JOBS=1 cargo test --locked --manifest-path sdk-tests/modern-catalog/Cargo.toml --features catalog
+```
+
+The catalog feature uses the official Lance 14.0.2 table/read/write SDK, without
+the full execution engine, to qualify a read-only accepted-membership resolver.
+It overrides latest/version/existence/list/detached/list-since/identity operations
+and refuses publication, predecessor commit, forget, deletion and raw store
+enumeration. A bounded provider read verifies exact bytes and the accepted digest
+before placing them in an immutable view for the official manifest parser. The
+frozen bytes and resolver must identify the same membership; manifest extent,
+intent, version, explicit legacy fragment references, features and V1 physical schema digest are checked before
+returning the result. A physical newer object cannot become an accepted version.
+
+This is an independent read-only SDK adapter, not a production storage route.
+Canonical tenant/incarnation conversion, modern candidate preparation/transaction
+replay, actual historical 0.20-produced data scans, native provider leases, Blob v2
+semantic identity and physical object inventory still require their own integrated
+qualification. The adapter does not authorize SDK auto-cleanup or external-object
+deletion. No modern Lance version or provider feature is activated in the product.
+
 ### Legacy null normalization
 
 The independent Legacy fixture confirms that the pinned SDK normalizes a null `LIST` parent

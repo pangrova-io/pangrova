@@ -20,7 +20,7 @@ import org.pangrova.coordinator.scheduler.placement.DefaultWorkerSelector;
 import org.pangrova.coordinator.scheduler.placement.CacheAffinityAssigner;
 import org.pangrova.scheduler.placement.TaskScheduler;
 import org.pangrova.coordinator.worker.WorkerManager;
-import org.pangrova.persistence.ai.postgresql.controlplane.AiInfrastructureStores;
+import org.pangrova.persistence.ai.postgresql.controlplane.DataCatalogStores;
 import org.pangrova.persistence.generation.api.job.GenerationJobStore;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.security.api.authorization.AccessControl;
@@ -82,32 +82,32 @@ final class QueryMaterializationFactory {
 
     Function<FeatureSourceCompiler, FeatureViewStatementService> createFeatureView(CatalogRegistry catalog) {
         if (catalog == null || dependencies.artifactBuildStore() == null
-                || dependencies.aiInfrastructureStores() == null
+                || dependencies.dataCatalogStores() == null
                 || dependencies.moduleBootstrap() == null
                 || dependencies.moduleBootstrap().getIndexingBootstrap() == null) {
             return null;
         }
         var exportService = new DurableFeatureExportService(
-                dependencies.aiInfrastructureStores().catalogExports(),
+                dependencies.dataCatalogStores().catalogExports(),
                 new SnapshotGenerationSplitPlanner(catalog),
                 dependencies.config().baseIndexPath(), catalog);
         return compiler -> new FeatureViewStatementService(
-                dependencies.aiInfrastructureStores().features(), exportService,
+                dependencies.dataCatalogStores().features(), exportService,
                 dependencies.accessControl(), compiler);
     }
 
     Function<FeatureSourceCompiler, TrainingDatasetStatementService> createTrainingDataset(CatalogRegistry catalog) {
         if (catalog == null || dependencies.artifactBuildStore() == null || dependencies.metadataDataSource() == null
-                || dependencies.aiInfrastructureStores() == null || dependencies.accessControl() == null
+                || dependencies.dataCatalogStores() == null || dependencies.accessControl() == null
                 || dependencies.moduleBootstrap() == null
                 || dependencies.moduleBootstrap().getIndexingBootstrap() == null) {
             return null;
         }
         var database = dependencies.metadataDataSource();
-        var lifecycle = AiInfrastructureStores.trainingDatasets(database, artifactStores.builds(database),
+        var lifecycle = DataCatalogStores.trainingDatasets(database, artifactStores.builds(database),
                 artifactStores.authority(),
                 new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence());
-        return compiler -> new TrainingDatasetStatementService(dependencies.aiInfrastructureStores().features(),
+        return compiler -> new TrainingDatasetStatementService(dependencies.dataCatalogStores().features(),
                 lifecycle, dependencies.artifactBuildStore(), dependencies.accessControl(), compiler,
                 new SnapshotGenerationSplitPlanner(catalog), dependencies.config().baseIndexPath(), catalog,
                 dependencies.secretResolver());
@@ -128,7 +128,7 @@ final class QueryMaterializationFactory {
             WorkerManager workerManager,
             TaskScheduler taskScheduler,
             CacheAffinityAssigner cacheAffinityAssigner,
-            AiInfrastructureStores aiInfrastructureStores,
+            DataCatalogStores dataCatalogStores,
             AccessControl accessControl,
             org.pangrova.ai.control.embedding.EmbeddingModelRegistry
                     embeddingModelRegistry,

@@ -20,7 +20,8 @@ class LanceArchiveProvenanceTest(unittest.TestCase):
         self.native = self.root / "pangrova-worker-native"
         self.crate = self.native / "lance-ffi"
         files = ["Cargo.toml", "Cargo.lock", "build.rs", "rust-toolchain.toml", ".cargo/config.toml",
-                 ".cargo/owned-lance-sdk.toml", "src/lib.rs", "include/lance_c_ffi.h"]
+                 ".cargo/owned-lance-sdk.toml", "src/lib.rs", "include/lance_c_ffi.h",
+                 "schema-fence/Cargo.toml", "schema-fence/src/lib.rs"]
         for name in files:
             self.write(self.crate / name, name)
         self.write(self.native / "bin/build-lance-ffi.sh", "build the verified SDK")
@@ -74,6 +75,12 @@ class LanceArchiveProvenanceTest(unittest.TestCase):
             self.seal()
         self.assertFalse(Path(str(self.archive) + ".provenance.json").exists())
 
+    def test_schema_codec_source_is_part_of_the_native_archive_receipt(self):
+        self.seal()
+        self.write(self.crate / "schema-fence/src/lib.rs", "changed the persisted schema codec")
+        with self.assertRaisesRegex(ValueError, "provenance differs"):
+            self.verify()
+
     def test_rejects_changed_sdk_override_configuration(self):
         self.seal()
         self.write(self.crate / ".cargo/owned-lance-sdk.toml", "changed the SDK inputs")
@@ -93,8 +100,14 @@ class LanceArchiveProvenanceTest(unittest.TestCase):
             {"name": "object_store", "version": "0.11.2",
              "source": "registry+https://github.com/rust-lang/crates.io-index"},
         ]
+        packages.append({"name": "pangrova-lance-schema-fence", "version": "0.1.0", "source": None,
+                         "manifest_path": str(self.crate / "schema-fence/Cargo.toml")})
         packages += objects
         PROVENANCE.verify_sdk_resolution(self.root, {"packages": packages})
+        for invalid_codec in (packages[:-3] + packages[-2:],
+                              packages[:-3] + [packages[-3] | {"manifest_path": "/other/Cargo.toml"}] + packages[-2:]):
+            with self.assertRaisesRegex(ValueError, "V1 schema fence"):
+                PROVENANCE.verify_sdk_resolution(self.root, {"packages": invalid_codec})
         for invalid in (packages[:-1], packages[:-1] + [objects[1] | {"source": None}],
                         packages[:-2] + [objects[0] | {"manifest_path": "/other/Cargo.toml"}, objects[1]]):
             with self.assertRaisesRegex(ValueError, "object_store"):

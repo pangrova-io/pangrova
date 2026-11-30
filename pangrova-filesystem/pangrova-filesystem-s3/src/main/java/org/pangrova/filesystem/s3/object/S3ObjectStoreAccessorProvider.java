@@ -11,6 +11,8 @@ import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.api.object.VersionedObjectNamespace;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.common.enums.StorageType;
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
@@ -97,6 +99,28 @@ public final class S3ObjectStoreAccessorProvider implements ObjectStoreAccessorP
     }
 
     @Override
+    public VersionedObjectNamespace openVersionedNamespace(ObjectLocation location,
+            VersionedObjectNamespace.Timeouts limits) {
+        StorageProfile profile = location.profile();
+        if (profile.type() != storageType() || location.baseKey().isEmpty()) {
+            throw new IllegalArgumentException("Expected a nonempty S3 namespace");
+        }
+        var lock = lifecycle.readLock();
+        lock.lock();
+        try {
+            if (closed) throw new IllegalStateException("Object store accessor factory is closed");
+            var client = S3SdkClients.syncBuilder(profile.region(), profile.endpoint().isEmpty()
+                            ? null : URI.create(profile.endpoint()), profile.isPathStyleAccess(), credentials(profile))
+                    .overrideConfiguration(config -> config.apiCallTimeout(limits.call())
+                            .apiCallAttemptTimeout(limits.attempt())
+                            .retryPolicy(S3VersionedObjectNamespace.requestSafeRetries())).build();
+            return S3VersionedObjectNamespace.takeOwnership(client, location);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
     public StorageType storageType() {
         return StorageType.S3;
     }
@@ -149,7 +173,7 @@ public final class S3ObjectStoreAccessorProvider implements ObjectStoreAccessorP
                 profile.endpoint().isEmpty() ? null : URI.create(profile.endpoint()),
                 profile.isPathStyleAccess(), credentials(profile));
         ObjectStoreS3ClientPolicy.configure(builder, singleAttempt);
-        return builder.build();
+        return S3SdkClients.openSync(builder, profile);
     }
 
     private AwsCredentialsProvider credentials(StorageProfile profile) {

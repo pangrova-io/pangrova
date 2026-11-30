@@ -4,8 +4,10 @@
 use bytes::Bytes;
 use futures::stream::{self, BoxStream};
 use futures::StreamExt;
-use object_store::{path::Path, Error, GetOptions, GetRange, GetResult, GetResultPayload, ObjectMeta, ObjectStore};
+use object_store::{path::Path, Error, GetOptions, GetRange, GetResult, ObjectMeta, ObjectStore};
 use std::ops::Range;
+
+use crate::storage_sdk::{ObjectOffset, wrap_get_stream};
 
 fn violation(message: &'static str) -> Error {
     Error::Generic {
@@ -37,29 +39,28 @@ pub(crate) async fn observe(
             return Err(violation("Invalid exact control-object storage version"));
         }
     }
-    let meta = if let Some(version) = version {
-        store
-            .get_opts(path, GetOptions {
-                head: true,
-                version: Some(version.to_owned()),
-                ..Default::default()
-            })
-            .await?
-            .meta
-    } else {
-        store.head(path).await?
-    };
+    // Both SDK cohorts expose the same explicit HEAD options; historical
+    // version and conditional semantics must not use a latest-object fallback.
+    let meta = store.get_opts(path, GetOptions {
+        head: true,
+        version: version.map(str::to_owned),
+        ..Default::default()
+    }).await?.meta;
     if &meta.location != path || version.is_some_and(|version| exact_version(meta.version.as_deref()) != Some(version)) {
         return Err(violation("Control-object HEAD differs from its requested identity"));
     }
     Ok(meta)
 }
 
-fn require_size(meta: &ObjectMeta, expected: Option<usize>, maximum: usize) -> object_store::Result<()> {
-    if meta.size == 0 || meta.size > maximum || expected.is_some_and(|expected| expected != meta.size) {
+fn require_size(meta: &ObjectMeta, expected: Option<usize>, maximum: usize) -> object_store::Result<usize> {
+    // SDK 0.14 returns a u64 size even on 32-bit platforms. Convert only at the
+    // bounded control allocation boundary, never truncate a storage offset.
+    let size: usize = meta.size.try_into()
+        .map_err(|_| violation("Control-object size cannot be represented in memory"))?;
+    if size == 0 || size > maximum || expected.is_some_and(|expected| expected != size) {
         return Err(violation("Control-object size mismatch before download"));
     }
-    Ok(())
+    Ok(size)
 }
 
 struct ObservedRevision<'a> {
@@ -78,7 +79,7 @@ impl<'a> ObservedRevision<'a> {
         Ok(Self { metadata, version, etag })
     }
 
-    fn constrain(&self, mut options: GetOptions, range: Range<usize>) -> GetOptions {
+    fn constrain(&self, mut options: GetOptions, range: Range<ObjectOffset>) -> GetOptions {
         // Keep the SDK caller's existing conditions. Add the observed ETag only when it cannot
         // supersede the caller's If-Unmodified-Since condition. The response is compared again below.
         options.version = self.version.map(str::to_owned);
@@ -89,11 +90,11 @@ impl<'a> ObservedRevision<'a> {
         options
     }
 
-    fn require_response(&self, response: &GetResult, range: Range<usize>) -> object_store::Result<()> {
+    fn require_response(&self, response: &GetResult, range: &Range<ObjectOffset>) -> object_store::Result<()> {
         if response.meta.location != self.metadata.location || response.meta.size != self.metadata.size
             || exact_version(response.meta.version.as_deref()) != self.version
             || self.etag.is_some_and(|value| response.meta.e_tag.as_deref() != Some(value))
-            || response.range != range {
+            || &response.range != range {
             return Err(violation("Control-object GET differs from its observed identity or exact byte range"));
         }
         Ok(())
@@ -107,16 +108,16 @@ pub(crate) async fn read_observed(
     expected: Option<usize>,
     maximum: usize,
 ) -> object_store::Result<Vec<u8>> {
-    require_size(observed, expected, maximum)?;
+    let bounded_size = require_size(observed, expected, maximum)?;
     let revision = ObservedRevision::new(observed)?;
     let requested = 0..observed.size;
     let response = store.get_opts(&observed.location,
         revision.constrain(GetOptions::default(), requested.clone())).await?;
-    revision.require_response(&response, requested)?;
+    revision.require_response(&response, &requested)?;
     let mut bytes = Vec::new();
-    bytes.try_reserve_exact(observed.size)
+    bytes.try_reserve_exact(bounded_size)
         .map_err(|_| violation("Control-object allocation exceeds available memory"))?;
-    let mut chunks = bound_stream(response.into_stream(), observed.size);
+    let mut chunks = bound_stream(response.into_stream(), bounded_size);
     while let Some(chunk) = chunks.next().await {
         bytes.extend_from_slice(&chunk?);
     }
@@ -135,7 +136,7 @@ pub(crate) async fn read(
 }
 
 /// Validate the SDK's requested range before exposing any aggregate metadata payload to its reader.
-fn expected_range(requested: Option<&GetRange>, size: usize) -> object_store::Result<Range<usize>> {
+fn expected_range(requested: Option<&GetRange>, size: ObjectOffset) -> object_store::Result<Range<ObjectOffset>> {
     match requested {
         None => Ok(0..size),
         Some(GetRange::Bounded(range)) if range.start < range.end && range.start < size => {
@@ -173,12 +174,10 @@ pub(crate) async fn sdk_get(
     let requested = expected_range(options.range.as_ref(), observed.size)?;
     let revision = ObservedRevision::new(&observed)?;
     let response = store.get_opts(path, revision.constrain(options, requested.clone())).await?;
-    revision.require_response(&response, requested)?;
-    let meta = response.meta.clone();
-    let attributes = response.attributes.clone();
-    let range = response.range.clone();
-    let payload = GetResultPayload::Stream(bound_stream(response.into_stream(), range.len()));
-    Ok(GetResult { payload, meta, range, attributes })
+    revision.require_response(&response, &requested)?;
+    let length: usize = (requested.end - requested.start).try_into()
+        .map_err(|_| violation("Control-object range cannot be represented in memory"))?;
+    Ok(wrap_get_stream(response, |source| bound_stream(source, length)))
 }
 
 /// A stream cannot allocate or forward bytes beyond the independently checked range, and must reach exact EOF.
@@ -239,9 +238,9 @@ mod tests {
         runtime().block_on(async {
             let store = InMemory::new();
             let path = Path::from("candidate");
-            store.put(&path, Bytes::from_static(b"abc").into()).await.unwrap();
+            store.put_opts(&path, Bytes::from_static(b"abc").into(), Default::default()).await.unwrap();
             let old = observe(&store, &path, None).await.unwrap();
-            store.put(&path, Bytes::from_static(b"xyz").into()).await.unwrap();
+            store.put_opts(&path, Bytes::from_static(b"xyz").into(), Default::default()).await.unwrap();
             assert!(read_observed(&store, &old, Some(3), 3).await.is_err());
             assert_eq!(read(&store, &path, Some(3), 3, None).await.unwrap(), b"xyz");
         });
@@ -252,7 +251,7 @@ mod tests {
         runtime().block_on(async {
             let store = InMemory::new();
             let path = Path::from("transaction");
-            store.put(&path, Bytes::from_static(b"abcdef").into()).await.unwrap();
+            store.put_opts(&path, Bytes::from_static(b"abcdef").into(), Default::default()).await.unwrap();
             let options = || GetOptions { range: Some((2..4).into()), ..Default::default() };
             let result = sdk_get(&store, &path, options(), 6).await.unwrap();
             assert_eq!(result.range, 2..4);

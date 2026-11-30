@@ -233,7 +233,7 @@ artifacts:
       - org.pangrova.shuffle.deployment
       - org.pangrova.shuffle.config
       - org.pangrova.shuffle.server
-    allowedImports: [pangrova-persistence-jdbc-support, pangrova-common, pangrova-protocol, pangrova-shuffle-api]
+    allowedImports: [pangrova-filesystem-api, pangrova-persistence-jdbc-support, pangrova-common, pangrova-protocol, pangrova-shuffle-api]
     forbiddenImports: [pangrova-shuffle-exchange, pangrova-coordination-control, pangrova-worker]
     providers: {}
 
@@ -689,7 +689,7 @@ artifacts:
     moduleName: org.pangrova.testing.integration
     testSurface: true
     packageRoots: [org.pangrova.testing.integration.chaos, org.pangrova.testing.integration.e2e, org.pangrova.testing.integration.enums, org.pangrova.testing.integration.exception]
-    testPackageRoots: [org.pangrova.testing.integration.control, org.pangrova.testing.integration.smoke]
+    testPackageRoots: [org.pangrova.testing.integration.control, org.pangrova.testing.integration.smoke, org.pangrova.testing.integration.catalog]
     exports: []
     allowedImports: [pangrova-client-http, pangrova-shuffle-pangrova, pangrova-common, pangrova-metadata-catalog, pangrova-observability-sdk, pangrova-query, pangrova-table, pangrova-testing-kit, pangrova-types, pangrova-batch, pangrova-connector-api, pangrova-metadata-api, pangrova-governance-api, pangrova-governance-runtime, pangrova-persistence-governance-postgresql, pangrova-streaming-api, pangrova-streaming-pipeline, pangrova-persistence-streaming-postgresql, pangrova-security-secrets]
     forbiddenImports: []
@@ -1314,7 +1314,9 @@ artifacts:
     moduleName: org.pangrova.persistence.catalog.postgresql
     packageRoots: [org.pangrova.persistence.catalog.postgresql.enums, org.pangrova.persistence.catalog.postgresql.catalog, org.pangrova.persistence.catalog.postgresql.projection, org.pangrova.persistence.catalog.postgresql.invalidation, org.pangrova.persistence.catalog.postgresql.synchronization, org.pangrova.persistence.catalog.postgresql.transaction, org.pangrova.persistence.catalog.postgresql.dependency, org.pangrova.persistence.catalog.postgresql.source]
     exports: [org.pangrova.persistence.catalog.postgresql.catalog, org.pangrova.persistence.catalog.postgresql.projection, org.pangrova.persistence.catalog.postgresql.invalidation, org.pangrova.persistence.catalog.postgresql.synchronization, org.pangrova.persistence.catalog.postgresql.source]
-    allowedImports: [pangrova-execution-api, pangrova-common, pangrova-metadata-api, pangrova-metadata-codec, pangrova-persistence-catalog-api, pangrova-persistence-jdbc-support, pangrova-connector-api, pangrova-persistence-jdbc-api, pangrova-persistence-query-api, pangrova-persistence-query-postgresql, pangrova-persistence-security-postgresql, pangrova-security-api, pangrova-security-codec, pangrova-persistence-workflow-api]
+    allowedImports: [pangrova-execution-api, pangrova-common, pangrova-metadata-api, pangrova-metadata-codec, pangrova-persistence-catalog-api, pangrova-persistence-jdbc-support, pangrova-connector-api, pangrova-persistence-jdbc-api, pangrova-persistence-query-api, pangrova-persistence-query-postgresql, pangrova-persistence-security-postgresql, pangrova-security-api, pangrova-security-codec, pangrova-persistence-workflow-api, pangrova-protocol]
+    friendExports:
+      pangrova-protocol: [org.pangrova.protocol.catalog]
     forbiddenImports: [pangrova-metadata-catalog, pangrova-coordination-control, pangrova-worker, pangrova-server-coordinator, pangrova-planner]
     providers: {}
 

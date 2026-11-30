@@ -53,6 +53,7 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
     private static final int MAX_PART_NUMBER = 10_000;
     private static final int MAX_PAGE_SIZE = 1000;
     private static final int SUCCESS = 200;
+    private static final int NO_CONTENT = 204;
     private static final int PARTIAL_CONTENT = 206;
     private static final int NOT_FOUND = 404;
     private static final int PRECONDITION_FAILED = 412;
@@ -330,17 +331,37 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
     }
 
     @Override
+    public void reclaimRevision(ObjectLocation location, ExactObjectRevision receipt, String sha256)
+            throws IOException {
+        String path = location.requireRevisionPath(storageType(), receipt);
+        reclaimExactVersion(location, path, receipt.versionId(), receipt.sizeBytes(), sha256);
+    }
+
+    @Override
     public void reclaimExactVersion(ObjectLocation location, String path, String versionId, long sizeBytes,
                                     String sha256) throws IOException {
-        String version = requireVersion(versionId);
-        if (sizeBytes < 0 || !Sha256Digests.isSha256Hex(sha256)) throw precondition("Invalid OSS byte receipt");
-        // HEAD 404 may have an empty body; only the exact GET can supply
-        // the provider's explicit NoSuchVersion error code.
+        var receipt = location.exactRevision(path, versionId, sizeBytes);
+        location.requireRevisionPath(storageType(), receipt);
+        if (!Sha256Digests.isSha256Hex(sha256)) throw precondition("Invalid OSS byte receipt");
+        var request = GetObjectRequest.newBuilder().bucket(profile.bucket())
+                .key(objectKey(location, path)).versionId(receipt.versionId()).build();
+        if (!verifyExactStorageGeneration(request, receipt, sha256)) return;
         try {
-            var result = client.getObject(GetObjectRequest.newBuilder().bucket(profile.bucket())
-                    .key(objectKey(location, path)).versionId(version).build(), ONCE);
+            deleteExact(location, path, receipt.versionId());
+        } catch (RuntimeException failure) {
+            if (!exactAbsent(failure)) throw failure;
+        }
+        confirmExactAbsence(request);
+    }
+
+    private boolean verifyExactStorageGeneration(GetObjectRequest request, ExactObjectRevision receipt,
+            String sha256) throws IOException {
+        // HEAD 404 may have an empty body; only the exact GET can supply
+        // the provider's explicit absent-object or absent-version error code.
+        try {
+            var result = client.getObject(request, ONCE);
             var digest = Sha256Digests.sha256();
-            try (var input = verifiedBody(result, version, sizeBytes, null)) {
+            try (var input = verifiedBody(result, receipt.versionId(), receipt.sizeBytes(), null)) {
                 byte[] buffer = new byte[BUFFER_SIZE];
                 int count;
                 while ((count = input.read(buffer)) != -1) digest.update(buffer, 0, count);
@@ -348,11 +369,23 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
             if (!HexFormat.of().formatHex(digest.digest()).equals(sha256)) {
                 throw precondition("OSS reclaim digest differs");
             }
-            deleteExact(location, path, version);
+        } catch (RuntimeException failure) {
+            if (exactAbsent(failure)) return false;
+            if (failure instanceof PangrovaException translated) throw translated;
+            throw translate("OSS exact reclaim verification failed", failure);
+        }
+        return true;
+    }
+
+    private void confirmExactAbsence(GetObjectRequest request) {
+        try {
+            var unexpected = client.getObject(request, ONCE);
+            unexpected.abort();
+            throw unavailable("Exact OSS storage generation is still present after reclaim", null);
         } catch (RuntimeException failure) {
             if (exactAbsent(failure)) return;
             if (failure instanceof PangrovaException translated) throw translated;
-            throw translate("OSS exact reclaim failed", failure);
+            throw translate("OSS exact reclaim confirmation failed", failure);
         }
     }
 
@@ -360,7 +393,8 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
         try {
             var result = client.deleteObject(DeleteObjectRequest.newBuilder().bucket(profile.bucket())
                     .key(objectKey(location, path)).versionId(version).build(), ONCE);
-            if (!version.equals(result.versionId()) || Boolean.TRUE.equals(result.deleteMarker())) {
+            if (result.statusCode() != NO_CONTENT || !version.equals(result.versionId())
+                    || Boolean.TRUE.equals(result.deleteMarker())) {
                 throw unavailable("OSS exact delete did not acknowledge the data version", null);
             }
         } catch (PangrovaException failure) {
@@ -434,7 +468,14 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
 
     private static boolean exactAbsent(Throwable failure) {
         var service = ServiceException.asCause(failure);
-        return service != null && service.statusCode() == NOT_FOUND && "NoSuchVersion".equals(service.errorCode());
+        if (service == null || service.statusCode() != NOT_FOUND
+                || service.headers() == null || service.headers().entrySet().stream().anyMatch(entry ->
+                        "x-oss-delete-marker".equalsIgnoreCase(entry.getKey())
+                                && "true".equalsIgnoreCase(entry.getValue()))) {
+            return false;
+        }
+        // OSS documents NoSuchKey for an absent requested version as well.
+        return "NoSuchVersion".equals(service.errorCode()) || "NoSuchKey".equals(service.errorCode());
     }
 
     private static PangrovaException translate(String message, RuntimeException failure) {

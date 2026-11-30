@@ -19,6 +19,7 @@ import org.pangrova.coordinator.testinfra.SharedPostgresContainer;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
+import org.pangrova.persistence.catalog.api.catalog.CatalogDeploymentRepository;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.security.secret.resolution.SecretResolverRegistry;
 import org.pangrova.connector.api.plugin.ConnectorFactory;
@@ -46,6 +47,15 @@ public final class ReadBindingSdkFixture implements AutoCloseable {
     private final PluginConnectorHandleFactory factory;
 
     public ReadBindingSdkFixture(Path warehouse) throws Exception {
+        this(warehouse, SharedPostgresContainer.migratedDataSource("read_binding"));
+    }
+
+    /** The embedded qualification harness can supply its own isolated, fully migrated PostgreSQL database. */
+    ReadBindingSdkFixture(Path warehouse, DataSource source) throws Exception {
+        this(warehouse, source, new PostgresCatalogDeploymentRepository(source));
+    }
+
+    ReadBindingSdkFixture(Path warehouse, DataSource source, CatalogDeploymentRepository store) throws Exception {
         var options = new Options();
         options.setString("warehouse", warehouse.toString());
         sdk = CatalogFactory.createCatalog(CatalogContext.create(options));
@@ -53,16 +63,15 @@ public final class ReadBindingSdkFixture implements AutoCloseable {
                 new SecretResolverRegistry(), ignored -> Optional.empty());
         try {
             sdk.createDatabase("db", false);
-            dataSource = SharedPostgresContainer.migratedDataSource("read_binding");
-            var store = new PostgresCatalogDeploymentRepository(dataSource);
+            dataSource = java.util.Objects.requireNonNull(source);
             store.saveCatalogDescriptor(new CatalogDescriptor("bound", CatalogType.CONNECTOR, "paimon",
                     CatalogState.ACTIVE, Map.of("warehouse", warehouse.toString()), "", Set.of("tenant")));
             bootstrap = TestMetadataBootstrap.initialize(new PostgresTableStoreFactory().create(Optional.of(dataSource)),
                     store, new PostgresTableProjectionRepository(dataSource), new PostgresMetadataProjectionTransactions(dataSource),
                     new PostgresMetadataSyncRepository(dataSource), factory);
         } catch (Exception | Error failure) {
-            try { factory.shutdown(); } catch (Throwable error) { failure.addSuppressed(error); }
-            try { sdk.close(); } catch (Throwable error) { failure.addSuppressed(error); }
+            close(factory::shutdown, failure);
+            close(sdk::close, failure);
             throw failure;
         }
     }
@@ -90,13 +99,21 @@ public final class ReadBindingSdkFixture implements AutoCloseable {
     public List<org.pangrova.connector.api.metadata.ConnectorSplit> splits(
             org.pangrova.connector.api.metadata.table.ConnectorReadSelection binding,
             Map<String, Long> overrides) {
+        return splits(binding, overrides, Optional.empty(), org.pangrova.connector.api.metadata.Constraint.EMPTY);
+    }
+
+    public List<org.pangrova.connector.api.metadata.ConnectorSplit> splits(
+            org.pangrova.connector.api.metadata.table.ConnectorReadSelection binding, Map<String, Long> overrides,
+            Optional<QuerySession.SnapshotReadFence> fence, org.pangrova.connector.api.metadata.Constraint constraint) {
         var descriptor = new org.pangrova.planner.analysis.SplitSourceDescriptor("bound", "db",
-                binding.declaration().metadata().table().table(), org.pangrova.connector.api.metadata.Constraint.EMPTY,
+                binding.declaration().metadata().table().table(), constraint,
                 binding.declaration().metadata().columns(), Optional.of(binding));
         var tracker = new org.pangrova.coordinator.task.CoordinatorTaskTracker();
         var state = new org.pangrova.query.lifecycle.QueryStateMachine();
         var authority = state.bindConnectorAuthority(tracker.openQueryIssuance(context.queryId()));
-        var admitted = context.withQueryAuthority(authority);
+        var scoped = context.withQueryAuthority(authority);
+        var admitted = fence.map(captured -> scoped.withSourceSnapshots(overrides).withSnapshotReadFence(captured))
+                .orElse(scoped);
         var actor = SessionContextConverter.toConnectorSession(admitted, "bound", "db");
         try {
             authority.beginMetadata("bound", () -> bootstrap.catalogRegistry().getCatalog("bound").getMetadata(actor));
@@ -113,15 +130,20 @@ public final class ReadBindingSdkFixture implements AutoCloseable {
     }
 
     @Override public void close() throws Exception {
-        Throwable failure = null;
-        try { bootstrap.shutdown(); } catch (Throwable error) { failure = error; }
-        try { factory.shutdown(); } catch (Throwable error) {
-            if (failure == null) failure = error; else failure.addSuppressed(error);
-        }
-        try { sdk.close(); } catch (Throwable error) {
-            if (failure == null) failure = error; else failure.addSuppressed(error);
-        }
+        Throwable failure = close(bootstrap::shutdown, null);
+        failure = close(factory::shutdown, failure);
+        failure = close(sdk::close, failure);
         if (failure instanceof Error error) throw error;
         if (failure instanceof Exception error) throw error;
+    }
+
+    private static Throwable close(AutoCloseable component, Throwable pending) {
+        try {
+            component.close();
+        } catch (Throwable failure) {
+            if (pending == null) return failure;
+            pending.addSuppressed(failure);
+        }
+        return pending;
     }
 }

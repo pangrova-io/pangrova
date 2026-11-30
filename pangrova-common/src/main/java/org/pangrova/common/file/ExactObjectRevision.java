@@ -5,6 +5,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 
 import java.nio.charset.StandardCharsets;
+import java.util.Optional;
 
 /**
  * Immutable remote object identity, not a mutable ETag, authorization, content checksum or GC proof.
@@ -23,6 +24,18 @@ public record ExactObjectRevision(StorageType provider, String scopeSha256, Stri
         }
         requireObjectKey(objectKey);
         requireVersionId(versionId);
+    }
+
+    /** Restore an all-or-none durable identity; partial metadata never means a legacy object. */
+    public static Optional<ExactObjectRevision> restore(String provider, String scope, String key,
+            String version, long sizeBytes) {
+        if (provider == null && scope == null && key == null && version == null) {
+            return Optional.empty();
+        }
+        if (provider == null || scope == null || key == null || version == null) {
+            throw new IllegalArgumentException("Incomplete durable exact revision");
+        }
+        return Optional.of(new ExactObjectRevision(StorageType.valueOf(provider), scope, key, version, sizeBytes));
     }
 
     private static void requireObjectKey(String key) {

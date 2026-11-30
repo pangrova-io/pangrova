@@ -426,7 +426,7 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
             }
             client.putObject(request -> request.bucket(bucket).key(neighbor), RequestBody.fromString("neighbor"));
 
-            var storage = S3ShuffleObjectStorage.testing(client, bucket, "integration");
+            var storage = ShuffleStorageFixture.open(client, bucket, "integration");
             var cleanup = new ShuffleCleanupCoordinator(store, storage, Clock.systemUTC());
             assertThat(cleanup.cleanup(new CleanupCommand(query, owner())).uncertainWriteHandoff()).isFalse();
 
@@ -451,12 +451,12 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
                 client.putObject(request -> request.bucket(bucket).key(key), RequestBody.fromString("version-" + index));
             }
             client.deleteObject(request -> request.bucket(bucket).key(key));
-            var storage = S3ShuffleObjectStorage.testing(client, bucket, "integration");
+            var storage = ShuffleStorageFixture.open(client, bucket, "integration");
             for (int index = 0; index < 3; index++) {
                 var page = storage.listVersions("one/", 2);
                 assertThat(page.versions()).hasSize(2);
                 if (index < 2) assertThat(page.truncated()).isTrue();
-                storage.deleteVersions(page.versions());
+                storage.deleteVersions("one/", page.versions());
             }
             var empty = client.listObjectVersions(request -> request.bucket(bucket).prefix(key));
             assertThat(empty.versions()).isEmpty();
@@ -477,7 +477,7 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
             String held = client.putObject(request -> request.bucket(bucket).key(prefix + "held")
                     .objectLockLegalHoldStatus(ObjectLockLegalHoldStatus.ON), RequestBody.fromString("held")).versionId();
             client.putObject(request -> request.bucket(bucket).key(prefix + "released"), RequestBody.fromString("free"));
-            var storage = S3ShuffleObjectStorage.testing(client, bucket, "integration");
+            var storage = ShuffleStorageFixture.open(client, bucket, "integration");
             var cleanup = new ShuffleCleanupCoordinator(store, storage, Clock.systemUTC());
 
             assertThatThrownBy(() -> cleanup.cleanup(new CleanupCommand(query, owner())))
@@ -514,7 +514,7 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
             client.createBucket(request -> request.bucket(bucket));
             client.putBucketVersioning(request -> request.bucket(bucket)
                     .versioningConfiguration(config -> config.status(BucketVersioningStatus.ENABLED)));
-            var storage = S3ShuffleObjectStorage.testing(client, bucket, "integration");
+            var storage = ShuffleStorageFixture.open(client, bucket, "integration");
             storage.putManifestNode(key, bytes, digest, written);
             client.deleteObject(request -> request.bucket(bucket).key("integration/" + key));
             expireWriteReservations(shuffle, 2);
@@ -535,7 +535,7 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
         String prefix = "paged-cleanup-" + UUID.randomUUID();
         var payload = RequestBody.fromBytes(new byte[] {1});
         try (S3Client client = s3Client()) {
-            var storage = S3ShuffleObjectStorage.testing(client, BUCKET, "integration");
+            var storage = ShuffleStorageFixture.open(client, BUCKET, "integration");
             var keys = List.of("0/part/0", "0/part/1", "1/part/0", "manifest/a", "manifest/b");
             for (String key : keys) {
                 client.putObject(PutObjectRequest.builder().bucket(BUCKET)
@@ -546,13 +546,13 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
 
             var first = storage.listVersions(prefix + "/", 2);
             assertThat(first.truncated()).isTrue();
-            storage.deleteVersions(first.versions());
+            storage.deleteVersions(prefix + "/", first.versions());
             var second = storage.listVersions(prefix + "/", 2);
             assertThat(second.truncated()).isTrue();
-            storage.deleteVersions(second.versions());
+            storage.deleteVersions(prefix + "/", second.versions());
             var last = storage.listVersions(prefix + "/", 2);
             assertThat(last.truncated()).isFalse();
-            storage.deleteVersions(last.versions());
+            storage.deleteVersions(prefix + "/", last.versions());
             assertThat(client.listObjectsV2(ListObjectsV2Request.builder().bucket(BUCKET)
                     .prefix("integration/" + prefix).build()).contents())
                     .singleElement().satisfies(object -> assertThat(object.key()).isEqualTo("integration/" + other));
@@ -829,9 +829,9 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
     private static ShuffleServiceEngine engineWithConditionalResponse(
             PostgresShuffleStore store, ConditionalPutResponseServer response) {
         var client = s3ClientBuilder().endpointOverride(response.endpoint())
-                .overrideConfiguration(configuration -> configuration.retryPolicy(S3ShuffleObjectStorage.requestSafeRetries())).build();
+                .overrideConfiguration(configuration -> configuration.retryPolicy(org.pangrova.filesystem.s3.object.S3VersionedObjectNamespace.requestSafeRetries())).build();
         return new ShuffleServiceEngine(config(), store, store.batchStore(),
-                S3ShuffleObjectStorage.testing(client, BUCKET, "integration"),
+                ShuffleStorageFixture.open(client, BUCKET, "integration"),
                 ShuffleCapabilityAuthority.testing(SECRET), Clock.systemUTC());
     }
 
@@ -844,14 +844,14 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
         var store = PostgresShuffleStore.create(config().database());
         var putAttempts = new AtomicInteger();
         var client = s3ClientBuilder().overrideConfiguration(configuration ->
-                configuration.retryPolicy(S3ShuffleObjectStorage.requestSafeRetries())
+                configuration.retryPolicy(org.pangrova.filesystem.s3.object.S3VersionedObjectNamespace.requestSafeRetries())
                         .addExecutionInterceptor(new ExecutionInterceptor() {
                             @Override
                             public void beforeTransmission(BeforeTransmission context, ExecutionAttributes attributes) {
                                 if (context.request() instanceof PutObjectRequest) putAttempts.incrementAndGet();
                             }
                         })).build();
-        var missing = S3ShuffleObjectStorage.testing(client, "missing-" + UUID.randomUUID(), "integration");
+        var missing = ShuffleStorageFixture.open(client, "missing-" + UUID.randomUUID(), "integration");
         try (var engine = healthy.engine;
              var unavailable = new ShuffleServiceEngine(config(), store, store.batchStore(), missing,
                      ShuffleCapabilityAuthority.testing(SECRET), Clock.systemUTC());
@@ -1519,7 +1519,7 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
         var store = PostgresShuffleStore.create(config.database());
         var limits = new ShuffleServiceConfig.Limits(1024, 1024, 3072, 1, 1, 1);
         try (var engine = new ShuffleServiceEngine(config, store, store.batchStore(),
-                S3ShuffleObjectStorage.testing(client, BUCKET, "integration"),
+                ShuffleStorageFixture.open(client, BUCKET, "integration"),
                 ShuffleCapabilityAuthority.testing(SECRET), Clock.systemUTC());
                 var transport = new CanonicalShuffleGrpcServer(engine, limits)) {
             var heldAllocation = engine.register(held);
@@ -1837,7 +1837,7 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
         try (S3Client client = s3Client()) {
             client.putObject(PutObjectRequest.builder().bucket(BUCKET).key("integration/" + objectKey).build(),
                     RequestBody.fromBytes(late));
-            S3ShuffleObjectStorage.testing(client, BUCKET, "integration")
+            ShuffleStorageFixture.open(client, BUCKET, "integration")
                     .putManifestNode(manifestKey, late, manifestDigest, manifestReservation);
             assertThat(client.listObjectsV2(ListObjectsV2Request.builder().bucket(BUCKET)
                     .prefix("integration/" + shuffleId + "/").build()).contents()).hasSize(2);
@@ -1890,7 +1890,7 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
             String sweeper = UUID.randomUUID().toString();
             assertThat(store.claimUncertainSweep(sweeper, 300_000)).contains(shuffleId);
             assertShuffleStatementCount(beforeClaim, 1);
-            var objectStorage = S3ShuffleObjectStorage.testing(client, BUCKET, "integration");
+            var objectStorage = ShuffleStorageFixture.open(client, BUCKET, "integration");
             var page = objectStorage.listVersions(shuffleId + "/", 100);
             assertThat(page.truncated()).isFalse();
             assertThat(page.versions()).isEmpty();
@@ -1948,7 +1948,7 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
             UUID first = UUID.fromString(store.beginManifestWrite(allocation, key, 300_000));
             UUID second = UUID.fromString(store.beginManifestWrite(allocation, key, 300_000));
             expireWriteReservations(shuffleId, 2);
-            var objects = S3ShuffleObjectStorage.testing(client, BUCKET, "integration");
+            var objects = ShuffleStorageFixture.open(client, BUCKET, "integration");
             if (beforeScopeRemoval) {
                 objects.putManifestNode(key, content, digest, first);
             }
@@ -2484,7 +2484,7 @@ class DurableShuffleIntegrationTest extends ContainerTestBase {
         try {
             ShuffleServiceConfig config = config();
             PostgresShuffleStore store = PostgresShuffleStore.create(config.database());
-            S3ShuffleObjectStorage objects = S3ShuffleObjectStorage.testing(
+            FilesystemShuffleStorage objects = ShuffleStorageFixture.open(
                     s3Client(), BUCKET, "integration");
             ShuffleServiceEngine engine = new ShuffleServiceEngine(config, store,
                     store.batchStore(), objects,

@@ -1,6 +1,7 @@
 package org.pangrova.persistence.generation.postgresql.publication;
 
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.generation.codec.format.GenerationRevisionDigest;
 
 import org.pangrova.generation.api.output.GenerationOutput;
 
@@ -49,6 +50,7 @@ final class GenerationPublicationManifestDigest {
                         update(digest, output.s3VersionId());
                     });
         }
+        GenerationRevisionDigest.updateManifest(digest, outputs);
         return HexFormat.of().formatHex(digest.digest());
     }
 

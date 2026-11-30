@@ -6,6 +6,8 @@ import org.pangrova.generation.api.dependency.GenerationDependencySet;
 import org.pangrova.generation.api.dependency.GenerationDependency;
 import org.pangrova.generation.api.execution.GenerationExecutionOwner;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.generation.api.enums.GenerationOutputScope;
 import org.pangrova.generation.api.graph.GenerationStageGraph.StagePlan;
 import org.pangrova.generation.api.output.GenerationOutput;
@@ -220,6 +222,54 @@ public final class TabularOutputCohortContract {
      */
     public void requireReportEvidence(byte[] bytes, String reportSha256, ReportIdentity expected,
             List<GenerationOutput> outputs) {
+        var admitted = verifiedReport(bytes, reportSha256, expected).stream()
+                .map(this::persistedReceipt).toList();
+        if (!admitted.equals(outputs)) {
+            throw invalid("Ordered tabular artifact cohort differs from its original durable report and scope");
+        }
+    }
+
+    /** Admission derives a receipt once from original write evidence and the frozen deployment. */
+    public List<GenerationOutput> admitReportEvidence(byte[] bytes, String reportSha256, ReportIdentity expected,
+            List<GenerationOutput> outputs) {
+        var reported = verifiedReport(bytes, reportSha256, expected);
+        if (!reported.equals(outputs)) {
+            throw invalid("Ordered tabular artifact cohort differs from its original durable report");
+        }
+        return reported.stream().map(this::persistedReceipt).toList();
+    }
+
+    /** The current read projection is still S3-only; verify the durably scoped receipt first. */
+    public static void requirePersistedRevision(ArtifactStorageAuthority authority, GenerationOutput output) {
+        ArtifactStorageAuthorityContract.validate(authority);
+        if (authority.getExactRevisionScopeSha256().isEmpty()) {
+            if (output.exactRevision().isPresent()) {
+                throw invalid("Historical storage authority cannot adopt a new revision proof");
+            }
+            return;
+        }
+        if (output.exactRevision().isEmpty()
+                || output.exactRevision().orElseThrow().provider() != StorageType.S3
+                || !output.exactRevision().orElseThrow().scopeSha256().equals(
+                        HexFormat.of().formatHex(authority.getExactRevisionScopeSha256().toByteArray()))) {
+            throw invalid("Persisted artifact revision differs from its immutable authority");
+        }
+    }
+
+    private GenerationOutput persistedReceipt(GenerationOutput output) {
+        if (authority.getExactRevisionScopeSha256().isEmpty()) {
+            return output;
+        }
+        if (!authority.getRequireS3Version() || output.s3VersionId().isEmpty() || !ownsObject(output.opaqueUri())) {
+            throw invalid("Exact artifact receipt lacks its qualified storage write");
+        }
+        String key = absoluteStorageUri(output.opaqueUri()).getRawPath().substring(1);
+        return output.withExactRevision(new ExactObjectRevision(StorageType.S3,
+                HexFormat.of().formatHex(authority.getExactRevisionScopeSha256().toByteArray()), key,
+                output.s3VersionId(), output.sizeBytes()));
+    }
+
+    private List<GenerationOutput> verifiedReport(byte[] bytes, String reportSha256, ReportIdentity expected) {
         requireReportBytes(bytes.length);
         if (!Sha256Digests.matchesSha256(bytes, reportSha256)) {
             throw invalid("Ordered tabular durable report checksum differs");
@@ -239,14 +289,12 @@ public final class TabularOutputCohortContract {
         }
         requireReportSchema(work);
         var reported = work.getOutputsList().stream().map(TabularOutputCohortContract::output).toList();
-        if (!reported.equals(outputs)) {
-            throw invalid("Ordered tabular artifact cohort differs from its original durable report");
-        }
         requireOutputs(expected.pageId(), reported);
         long totalBytes = reported.stream().mapToLong(GenerationOutput::sizeBytes).reduce(0L, Math::addExact);
         if (work.getUsage().getSpillBytes() < totalBytes || work.getUsage().getObjectStoreWriteBytes() < totalBytes) {
             throw invalid("Ordered tabular durable receipt exceeds its reported transfer/spill evidence");
         }
+        return reported;
     }
 
     /** The Native receipt attests the exact projected schema, not just an Arrow format signature. */

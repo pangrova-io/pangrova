@@ -9,6 +9,7 @@ import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
+import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
 
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadStrategy;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSchemaIdentity;
@@ -28,8 +29,9 @@ final class TrainingDatasetSourceRetention {
     }
 
     Source observe(QualifiedTableName name, String snapshot, ConnectorSession session,
-            ReadStrategy strategy, ConnectorReadSelection selected) {
-        var metadata = metadata(name, session);
+            ReadStrategy strategy, ConnectorReadSelection selected, String catalogSha256) {
+        var deployment = deployment(name, session, catalogSha256);
+        var metadata = deployment.serving().getMetadata(session);
         if (!selected.declaration().metadata().table().equals(new SchemaTableName(name.schema(), name.table()))
                 || selected.snapshotId().isEmpty()
                 || !Long.toString(selected.snapshotId().getAsLong()).equals(snapshot)) {
@@ -45,6 +47,7 @@ final class TrainingDatasetSourceRetention {
             throw new IllegalStateException("Dataset source lacks accepted incarnation or manifest evidence");
         }
         provider(metadata, session);
+        deployment.verifyCurrent();
         return new Source(name.toString(), snapshot, identity.format(), identity.formatTableUuid(),
                 identity.location(), identity.schemaFingerprint());
     }
@@ -55,9 +58,10 @@ final class TrainingDatasetSourceRetention {
         }
     }
 
-    void pin(Source source, String ownerId, ConnectorSession session) {
+    void pin(Source source, String ownerId, ConnectorSession session, String catalogSha256) {
         QualifiedTableName name = name(source);
-        ConnectorMetadata metadata = metadata(name, session);
+        var deployment = deployment(name, session, catalogSha256);
+        var metadata = deployment.serving().getMetadata(session);
         requireIncarnation(source, identity(metadata, name, session));
         SnapshotPinProvider provider = provider(metadata, session);
         SnapshotPinOwner owner = SnapshotPinOwner.fromId(ownerId);
@@ -66,44 +70,60 @@ final class TrainingDatasetSourceRetention {
         provider.validateRetainedSnapshot(name.catalog(), name.schema(), name.table(), source.snapshot(), owner,
                 expected(source));
         requireIncarnation(source, identity(metadata, name, session));
+        deployment.verifyCurrent();
     }
 
-    void validate(Source source, String ownerId, ConnectorSession session) {
+    void validate(Source source, String ownerId, ConnectorSession session, String catalogSha256) {
         QualifiedTableName name = name(source);
-        ConnectorMetadata metadata = metadata(name, session);
+        var deployment = deployment(name, session, catalogSha256);
+        var metadata = deployment.serving().getMetadata(session);
         requireIncarnation(source, identity(metadata, name, session));
         provider(metadata, session).validateRetainedSnapshot(name.catalog(), name.schema(), name.table(),
                 source.snapshot(), SnapshotPinOwner.fromId(ownerId), expected(source));
         requireIncarnation(source, identity(metadata, name, session));
+        deployment.verifyCurrent();
     }
 
-    void unpin(Source source, String ownerId, ConnectorSession session) {
+    void unpin(Source source, String ownerId, ConnectorSession session, String catalogSha256) {
         QualifiedTableName name = name(source);
-        ConnectorMetadata metadata = metadata(name, session);
+        var deployment = deployment(name, session, catalogSha256);
+        var metadata = deployment.serving().getMetadata(session);
         // The provider owns the exact physical guard; a same-name replacement is not the owner of this hold.
         provider(metadata, session).unpinRetainedSnapshot(name.catalog(), name.schema(), name.table(),
                 source.snapshot(), SnapshotPinOwner.fromId(ownerId), expected(source));
+        deployment.verifyCurrent();
     }
 
     boolean revokeUnconfirmed(Version version) {
-        var source = version.definition().source();
+        return revokeUnconfirmed(version.definition().source(), version.definition().pinOwner(),
+                retainedSession(version), version.definition().sourceCatalogSha256());
+    }
+
+    boolean revokeUnconfirmed(Source source, String owner, ConnectorSession session, String catalogSha256) {
         var name = name(source);
-        var session = retainedSession(version);
-        return provider(metadata(name, session), session).revokeUnconfirmedRetainedSnapshot(
+        var deployment = deployment(name, session, catalogSha256);
+        var metadata = deployment.serving().getMetadata(session);
+        boolean revoked = provider(metadata, session).revokeUnconfirmedRetainedSnapshot(
                 name.catalog(), name.schema(), name.table(), source.snapshot(),
-                SnapshotPinOwner.fromId(version.definition().pinOwner()), expected(source));
+                SnapshotPinOwner.fromId(owner), expected(source));
+        deployment.verifyCurrent();
+        return revoked;
     }
 
     private static TableIdentity expected(Source source) {
         return new TableIdentity(source.format(), source.uuid(), source.location(), source.schemaFingerprint());
     }
 
-    private ConnectorMetadata metadata(QualifiedTableName name, ConnectorSession session) {
+    RetainedCatalogDeployment deployment(QualifiedTableName name, ConnectorSession session, String expected) {
         if (!name.catalog().equals(session.getCatalog().orElse(null))
                 || !name.schema().equals(session.getSchema().orElse(null))) {
             throw new IllegalStateException("Training Dataset connector scope differs from its source");
         }
-        return catalogs.getCatalog(name.catalog()).getMetadata(session);
+        return requireDeployment(name, session.getProperties().get("tenant_id"), expected);
+    }
+
+    RetainedCatalogDeployment requireDeployment(QualifiedTableName name, String tenant, String expected) {
+        return RetainedCatalogDeployment.open(catalogs, name.catalog(), tenant).requireExpected(expected);
     }
 
     private static SnapshotPinProvider provider(ConnectorMetadata metadata, ConnectorSession session) {
@@ -130,7 +150,10 @@ final class TrainingDatasetSourceRetention {
 
     /** Only the persisted exact version supplies the connector scope for maintenance. */
     static ConnectorSession retainedSession(Version version) {
-        Source source = version.definition().source();
+        return retainedSession(version, version.definition().source());
+    }
+
+    static ConnectorSession retainedSession(Version version, Source source) {
         var name = name(source);
         String tenant = version.definition().key().id().tenantId();
         String principal = version.intent().orElseThrow().principal();

@@ -7,11 +7,6 @@ ROOT = Path(__file__).resolve().parents[3]
 JAVA_SDK = re.compile(r'\b(?:software\.amazon\.awssdk\.services\.s3|com\.aliyun\.oss)\.')
 NATIVE_SDK = re.compile(r'^\s*#\s*include\s*[<"](?:aws/s3/|alibabacloud/oss/)', re.MULTILINE)
 
-# Existing transition boundaries, not permission for new callers. Remove entries
-# as each consumer moves to the filesystem contract; never add business logic here.
-TRANSITION_JAVA = frozenset({
-    'pangrova-shuffle/pangrova-shuffle-service/src/main/java/org/pangrova/shuffle/server/S3ShuffleObjectStorage.java',
-})
 JAVA_ADAPTERS = (
     'pangrova-filesystem/pangrova-filesystem-s3/src/main/java/',
     'pangrova-filesystem/pangrova-filesystem-oss/src/main/java/',
@@ -21,8 +16,7 @@ NATIVE_ADAPTERS = ('pangrova-worker-native/src/providers/oss/', 'pangrova-worker
 
 def direct_java_violation(path, source):
     return (JAVA_SDK.search(source) is not None
-            and not path.startswith(JAVA_ADAPTERS)
-            and path not in TRANSITION_JAVA)
+            and not path.startswith(JAVA_ADAPTERS))
 
 
 class FilesystemProviderBoundaryTest(unittest.TestCase):

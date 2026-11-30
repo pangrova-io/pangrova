@@ -1451,7 +1451,8 @@ artifacts:
         - pangrova-execution-api
         - pangrova-security-api
         - pangrova-shuffle-api
-      test: []
+      test:
+        - pangrova-common
     exportedPackages:
       - org.pangrova.generation.api.constants
       - org.pangrova.generation.api.dependency
@@ -2407,6 +2408,7 @@ artifacts:
         - pangrova-persistence-jdbc-api
         - pangrova-persistence-security-postgresql
         - pangrova-security-api
+        - pangrova-security-codec
         - pangrova-testing-kit
     exportedPackages:
       - org.pangrova.persistence.ai.postgresql.controlplane
@@ -2473,6 +2475,7 @@ artifacts:
       pangrova-persistence-query-postgresql: compile
       pangrova-persistence-security-postgresql: compile
       pangrova-persistence-workflow-api: compile
+      pangrova-protocol: compile
       pangrova-security-api: compile
       pangrova-security-codec: compile
       pangrova-testing-kit: test
@@ -2490,6 +2493,7 @@ artifacts:
         - pangrova-persistence-query-postgresql
         - pangrova-persistence-security-postgresql
         - pangrova-persistence-workflow-api
+        - pangrova-protocol
         - pangrova-security-api
         - pangrova-security-codec
       test:
@@ -3655,6 +3659,7 @@ artifacts:
         - pangrova-types
       test:
         - pangrova-common
+        - pangrova-connector-api
         - pangrova-execution-api
         - pangrova-types
     exportedPackages:
@@ -4684,6 +4689,8 @@ artifacts:
       - org.pangrova.shuffle.transport
     pomDependencies:
       pangrova-common: compile
+      pangrova-filesystem-api: compile
+      pangrova-filesystem-s3: runtime
       pangrova-persistence-jdbc-support: compile
       pangrova-protocol: compile
       pangrova-schema-migrations: runtime
@@ -4692,10 +4699,14 @@ artifacts:
     imports:
       main:
         - pangrova-common
+        - pangrova-filesystem-api
         - pangrova-persistence-jdbc-support
         - pangrova-protocol
         - pangrova-shuffle-api
       test:
+        - pangrova-common
+        - pangrova-filesystem-api
+        - pangrova-filesystem-s3
         - pangrova-protocol
         - pangrova-testing-kit
     exportedPackages:

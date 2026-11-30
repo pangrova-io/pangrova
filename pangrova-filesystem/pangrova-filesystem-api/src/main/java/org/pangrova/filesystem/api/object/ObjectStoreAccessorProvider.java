@@ -14,6 +14,15 @@ public interface ObjectStoreAccessorProvider extends AutoCloseable {
     ObjectStoreAccessor accessor(StorageProfile profile);
 
     /**
+     * Opens a separately owned immutable namespace with single-attempt conditional creation,
+     * verified checksums and fenced version enumeration. Unsupported providers fail closed.
+     */
+    default VersionedObjectNamespace openVersionedNamespace(ObjectLocation location,
+            VersionedObjectNamespace.Timeouts limits) {
+        throw new UnsupportedOperationException("Versioned namespace is unavailable for " + storageType());
+    }
+
+    /**
      * Rejects new allocations and closes owned resources, preserving failure on repeated calls.
      * The host retires active reads before closing their provider.
      */

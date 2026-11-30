@@ -2480,6 +2480,7 @@ dependencies = [
  "lance-io",
  "lance-table",
  "object_store 0.10.2",
+ "pangrova-lance-schema-fence",
  "percent-encoding",
  "prost",
  "prost-build",
@@ -3248,6 +3249,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3a059efb063b8f425b948e042e6b9bd85edfe60e913630ed727b23e2dfcc558"
 dependencies = [
  "stable_deref_trait",
+]
+
+[[package]]
+name = "pangrova-lance-schema-fence"
+version = "0.1.0"
+dependencies = [
+ "arrow-schema",
+ "flatbuffers",
+ "sha2 0.10.9",
 ]
 
 [[package]]

@@ -79,6 +79,47 @@ class OssObjectStoreAccessorHttpTest {
     }
 
     @Test
+    void reclaimRequiresExactAbsenceEvenAfterSuccessfulDeleteResponse() throws Exception {
+        var profile = profile("files");
+        var location = new ObjectLocation(profile, "files");
+        byte[] data = {};
+        try (var provider = provider()) {
+            var accessor = provider.accessor(profile);
+            http.putVersion = "first-version";
+            accessor.put(location, "part", new ByteArrayInputStream(data), data.length, null);
+            var receipt = accessor.headExactVersion(location, "part");
+            var other = new ExactObjectRevision(StorageType.S3, receipt.scopeSha256(), receipt.objectKey(),
+                    receipt.versionId(), receipt.sizeBytes());
+            assertThatThrownBy(() -> accessor.reclaimRevision(location, other, digest(data)))
+                    .isInstanceOf(PangrovaException.class);
+            assertThatThrownBy(() -> accessor.reclaimRevision(
+                    new ObjectLocation(profile, "files/other"), receipt, digest(data)))
+                    .isInstanceOf(PangrovaException.class);
+            assertThat(http.deletes).hasValue(0);
+            assertThat(http.gets).hasValue(0);
+
+            http.ignoreExactDelete = true;
+            assertThatThrownBy(() -> accessor.reclaimRevision(location, receipt, digest(data)))
+                    .hasMessageContaining("still present");
+            assertThat(http.deletes).hasValue(1);
+            http.ignoreExactDelete = false;
+            http.missingVersionCode = "NoSuchBucket";
+            assertThatThrownBy(() -> accessor.reclaimRevision(location, receipt, digest(data)))
+                    .isInstanceOf(PangrovaException.class);
+            assertThat(http.deletes).hasValue(2);
+            http.missingVersionCode = "NoSuchKey";
+            http.absentDeleteMarker = true;
+            assertThatThrownBy(() -> accessor.reclaimRevision(location, receipt, digest(data)))
+                    .isInstanceOf(PangrovaException.class);
+            http.absentDeleteMarker = false;
+            accessor.reclaimRevision(location, receipt, digest(data));
+            http.missingVersionCode = "NoSuchVersion";
+            accessor.reclaimRevision(location, receipt, digest(data));
+            assertThat(http.deletes).hasValue(2);
+        }
+    }
+
+    @Test
     void typedReceiptRemainsBoundToHistoricalVersionAndStorageRoute() throws Exception {
         var profile = profile("files");
         var location = new ObjectLocation(profile, "files");

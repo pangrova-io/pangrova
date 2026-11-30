@@ -263,6 +263,7 @@ public final class TabularExportManifestCodec {
                 update(digest, output.s3VersionId());
             });
         }
+        GenerationRevisionDigest.updateManifest(digest, outputs);
         return HexFormat.of().formatHex(digest.digest());
     }
 

@@ -19,7 +19,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use arrow::array::{Array, RecordBatch, RecordBatchReader};
 use arrow::error::ArrowError;
 use arrow::ffi::{FFI_ArrowArray, FFI_ArrowSchema};
-use arrow_schema::{DataType, Field, Schema, UnionFields};
+use arrow_schema::Schema;
+#[cfg(test)]
+use arrow_schema::{DataType, Field};
+use pangrova_lance_schema_fence::fingerprint as canonical_schema_fingerprint;
 use futures::StreamExt;
 use lance::dataset::transaction::{Operation, Transaction};
 use lance::dataset::{Dataset, InsertBuilder, WriteMode, WriteParams};
@@ -41,6 +44,7 @@ mod physical_schema;
 mod scan;
 mod scan_identity;
 mod storage;
+mod storage_sdk;
 mod write_drain;
 use storage::StorageContext;
 pub mod canonical {
@@ -459,79 +463,6 @@ impl RecordBatchReader for ChannelBatchReader {
     fn schema(&self) -> Arc<Schema> {
         self.schema.clone()
     }
-}
-
-// The schema fence covers SQL-visible structure, not transport-specific Arrow
-// metadata whose HashMap iteration order is not canonical. Nested field
-// metadata is removed recursively before producing an Arrow IPC schema message.
-fn normalize_schema_field(field: &Field) -> Field {
-    field
-        .clone()
-        .with_data_type(normalize_schema_type(field.data_type()))
-        .with_metadata(HashMap::new())
-}
-
-fn normalize_schema_type(data_type: &DataType) -> DataType {
-    match data_type {
-        DataType::List(field) => DataType::List(Arc::new(normalize_schema_field(field))),
-        DataType::ListView(field) => DataType::ListView(Arc::new(normalize_schema_field(field))),
-        DataType::FixedSizeList(field, size) => {
-            DataType::FixedSizeList(Arc::new(normalize_schema_field(field)), *size)
-        }
-        DataType::LargeList(field) => DataType::LargeList(Arc::new(normalize_schema_field(field))),
-        DataType::LargeListView(field) => {
-            DataType::LargeListView(Arc::new(normalize_schema_field(field)))
-        }
-        DataType::Struct(fields) => DataType::Struct(
-            fields
-                .iter()
-                .map(|field| Arc::new(normalize_schema_field(field)))
-                .collect(),
-        ),
-        DataType::Union(fields, mode) => {
-            let normalized: Vec<(i8, Arc<Field>)> = fields
-                .iter()
-                .map(|(id, field)| (id, Arc::new(normalize_schema_field(field))))
-                .collect();
-            let type_ids: Vec<i8> = normalized.iter().map(|(id, _)| *id).collect();
-            DataType::Union(
-                UnionFields::new(type_ids, normalized.into_iter().map(|(_, field)| field)),
-                *mode,
-            )
-        }
-        DataType::Dictionary(key, value) => DataType::Dictionary(
-            Box::new(normalize_schema_type(key)),
-            Box::new(normalize_schema_type(value)),
-        ),
-        DataType::Map(field, sorted) => {
-            DataType::Map(Arc::new(normalize_schema_field(field)), *sorted)
-        }
-        DataType::RunEndEncoded(run_ends, values) => DataType::RunEndEncoded(
-            Arc::new(normalize_schema_field(run_ends)),
-            Arc::new(normalize_schema_field(values)),
-        ),
-        primitive => primitive.clone(),
-    }
-}
-
-fn canonical_schema_fingerprint(schema: &Schema) -> [u8; SHA256_DIGEST_SIZE] {
-    let normalized = Schema::new(
-        schema
-            .fields()
-            .iter()
-            .map(|field| Arc::new(normalize_schema_field(field)))
-            .collect::<Vec<_>>(),
-    );
-    let mut dictionaries = arrow::ipc::writer::DictionaryTracker::new(false);
-    let encoded = arrow::ipc::writer::IpcDataGenerator::default()
-        .schema_to_bytes_with_dictionary_tracker(
-            &normalized,
-            &mut dictionaries,
-            &arrow::ipc::writer::IpcWriteOptions::default(),
-        );
-    sha256(&encoded.ipc_message)
-        .try_into()
-        .expect("SHA-256 always produces 32 bytes")
 }
 
 fn validate_relative_object_key(value: &str, field: &str) -> Result<(), String> {
@@ -1224,7 +1155,7 @@ pub extern "C" fn lance_ffi_schema_fingerprint(
             set_last_error("schema_ptr and 32-byte out_sha256 are required");
             return -1;
         }
-        let schema = match Schema::try_from(unsafe { &*schema_ptr }) {
+        let schema = match unsafe { pangrova_lance_schema_fence::import_c_schema(schema_ptr.cast()) } {
             Ok(schema) => schema,
             Err(error) => {
                 set_last_error(&format!("failed to import schema for fingerprint: {error}"));

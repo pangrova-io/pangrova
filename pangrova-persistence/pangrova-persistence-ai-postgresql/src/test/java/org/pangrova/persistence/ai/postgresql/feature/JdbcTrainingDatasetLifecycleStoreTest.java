@@ -126,7 +126,7 @@ class JdbcTrainingDatasetLifecycleStoreTest extends ContainerTestBase {
         assertThat(store.find(new Key(new TrainingDatasetId("tenant-b", "lake", "ml", "training"), 3))).isEmpty();
     }
 
-    private static Definition definition(Key key) {
+    static Definition definition(Key key) {
         byte[] schema = {1, 2, 3};
         return new Definition(key, new Source("lake.raw.source", "42", "ICEBERG", "source-uuid",
                 "file:/fixture/source", "schema-fingerprint"), List.of("label"),
@@ -134,7 +134,7 @@ class JdbcTrainingDatasetLifecycleStoreTest extends ContainerTestBase {
                 NOW.plusSeconds(60), "pin-" + key.version());
     }
 
-    private static TrainingDatasetVersion catalogVersion(TrainingDatasetId id, long version) {
+    static TrainingDatasetVersion catalogVersion(TrainingDatasetId id, long version) {
         return new TrainingDatasetVersion(id, version, "owner", Map.of("lake.raw.source", "42"),
                 Map.of(), "label", new byte[] {1}, SHA, FeatureSplitKind.ALL, 0,
                 "{\"kind\":\"ALL\"}", "{\"label\":\"BIGINT\"}", "[\"lake.raw.source\"]",

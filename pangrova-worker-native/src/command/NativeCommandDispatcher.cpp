@@ -44,7 +44,6 @@
 
 // Velox AsyncDataCache for cache operations.
 #include "capabilities/artifact/ImmutableArtifactCache.h"
-#include "engine/cache/SemanticResultCache.h"
 #include "capabilities/capability/NativeCapabilityCatalog.h"
 #include "capabilities/capability/FunctionCatalogAssembler.h"
 #include "capabilities/capability/NativeCapabilityInventory.h"
@@ -424,7 +423,6 @@ void handleEvictCache(const proto::RuntimeCommand& cmd,
   std::cerr << "level=INFO event=cache_evict_full_clear"
             << " pattern=" << payload.pattern() << std::endl;
 
-  cache::SemanticResultCache::instance().invalidateAll();
 #if PANGROVA_HAS_VELOX_ASYNC_CACHE
   if (auto* cache = globalAsyncDataCache()) {
     cache->clear();

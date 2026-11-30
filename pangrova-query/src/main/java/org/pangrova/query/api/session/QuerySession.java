@@ -58,7 +58,7 @@ public record QuerySession(
         }
         if (snapshotReadFence.isPresent()) {
             var fence = snapshotReadFence.orElseThrow();
-            if (queryAuthority.isEmpty() || !sourceSnapshots.equals(Map.of(fence.source(), fence.snapshot()))
+            if (queryAuthority.isEmpty() || !fence.matchesSelectors(sourceSnapshots)
                     || !sourceIncrementalRanges.isEmpty() || internalMaterializationExecution) {
                 throw new IllegalArgumentException("Snapshot read fence differs from its issued source selectors");
             }
@@ -73,16 +73,83 @@ public record QuerySession(
         });
     }
 
-    /** Exact immutable server-authored read guard, not a client property or a cursor. */
+    /** Connector evidence for one source selected by an immutable ordinary query, never a row cursor. */
+    public record RetainedReadSelection(long snapshot, String sourceIdentity, String catalogSha256) {
+        public RetainedReadSelection {
+            validate(snapshot, sourceIdentity, catalogSha256);
+        }
+
+        private static void validate(long snapshot, String sourceIdentity, String catalogSha256) {
+            if (snapshot <= 0 || sourceIdentity == null || sourceIdentity.isBlank()
+                    || catalogSha256 == null || !catalogSha256.matches("[0-9a-f]{64}")) {
+                throw new IllegalArgumentException("Invalid retained read selection");
+            }
+        }
+    }
+
+    /**
+     * One immutable plan and its exact source set. The five original fields are the canonical first source
+     * and plan digest; scalar wire bytes stay unchanged. Extra members cannot replace or duplicate that source.
+     */
     public record SnapshotReadFence(String source, long snapshot, String sourceIdentity,
-            String catalogSha256, String planSha256) {
+            String catalogSha256, String planSha256,
+            @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_EMPTY)
+            Map<String, RetainedReadSelection> additionalSources) {
+        private static final int MAX_SOURCES = 16;
+
         public SnapshotReadFence {
-            if (source == null || source.isBlank() || snapshot <= 0
-                    || sourceIdentity == null || sourceIdentity.isBlank()
-                    || catalogSha256 == null || !catalogSha256.matches("[0-9a-f]{64}")
-                    || planSha256 == null || !planSha256.matches("[0-9a-f]{64}")) {
+            if (source == null || source.isBlank() || planSha256 == null || !planSha256.matches("[0-9a-f]{64}")) {
                 throw new IllegalArgumentException("Invalid immutable snapshot read fence");
             }
+            RetainedReadSelection.validate(snapshot, sourceIdentity, catalogSha256);
+            var canonical = new java.util.TreeMap<String, RetainedReadSelection>(
+                    org.pangrova.common.text.Utf8Order::compareUnsigned);
+            if (additionalSources != null) {
+                if (additionalSources.size() >= MAX_SOURCES) {
+                    throw new IllegalArgumentException("Retained source set exceeds its bound");
+                }
+                canonical.putAll(Map.copyOf(additionalSources));
+            }
+            additionalSources = java.util.Collections.unmodifiableSortedMap(canonical);
+            if (additionalSources.keySet().stream().anyMatch(key ->
+                    key.isBlank() || org.pangrova.common.text.Utf8Order.compareUnsigned(source, key) >= 0)) {
+                throw new IllegalArgumentException("Retained source set is not canonical");
+            }
+        }
+
+        public SnapshotReadFence(String source, long snapshot, String sourceIdentity,
+                String catalogSha256, String planSha256) {
+            this(source, snapshot, sourceIdentity, catalogSha256, planSha256, Map.of());
+        }
+
+        /** Builds the same immutable fence regardless of encounter order. No source is implicitly admitted. */
+        public static SnapshotReadFence forSources(Map<String, RetainedReadSelection> sources, String planSha256) {
+            if (sources.isEmpty() || sources.size() > MAX_SOURCES) {
+                throw new IllegalArgumentException("Invalid retained source count");
+            }
+            var ordered = new java.util.TreeMap<String, RetainedReadSelection>(
+                    org.pangrova.common.text.Utf8Order::compareUnsigned);
+            ordered.putAll(Map.copyOf(sources));
+            var entry = ordered.pollFirstEntry();
+            var first = entry.getValue();
+            return new SnapshotReadFence(entry.getKey(), first.snapshot(), first.sourceIdentity(),
+                    first.catalogSha256(), planSha256, ordered);
+        }
+
+        public int sourceCount() { return 1 + additionalSources.size(); }
+
+        /** Selects only an explicitly enrolled source; there is no scalar fallback. */
+        public RetainedReadSelection requireSource(String name) {
+            if (source.equals(name)) return new RetainedReadSelection(snapshot, sourceIdentity, catalogSha256);
+            var selected = additionalSources.get(name);
+            if (selected == null) throw new IllegalStateException("Unexpected retained source in immutable read plan");
+            return selected;
+        }
+
+        private boolean matchesSelectors(Map<String, Long> selectors) {
+            return selectors.size() == sourceCount() && Objects.equals(selectors.get(source), snapshot)
+                    && additionalSources.entrySet().stream().allMatch(entry ->
+                            Objects.equals(selectors.get(entry.getKey()), entry.getValue().snapshot()));
         }
     }
 

@@ -536,7 +536,7 @@ TEST_F(ArtifactBuildExecutionTest, PublishesSchemaBearingZeroRowTabularExport) {
 }
 
 TEST_F(ArtifactBuildExecutionTest, OrderedTabularSchemaProofRequiresExactPhysicalRows) {
-  for (const auto& scenario : {"valid", "empty", "wrong-name", "required-null"}) {
+  for (const auto& scenario : {"valid", "empty", "wrong-name", "required-null", "bad-revision-scope"}) {
     SCOPED_TRACE(scenario);
     pangrova::test::TestTempDirectory directory;
     facebook::velox::test::VectorMaker maker(pool_.get());
@@ -570,6 +570,10 @@ TEST_F(ArtifactBuildExecutionTest, OrderedTabularSchemaProofRequiresExactPhysica
     auto* authority = config.output.mutable_storage_authority();
     authority->set_root_uri(config.output.staging_uri());
     authority->mutable_catalog()->set_catalog_name("lake");
+    if (kind == "bad-revision-scope") {
+      // A local export must not claim a qualified versioned provider receipt.
+      authority->set_exact_revision_scope_sha256(std::string(32, 'r'));
+    }
     protocol::v2::ObjectStoreExecutionBinding scoped;
     *scoped.mutable_catalog() = authority->catalog();
     scoped.set_tenant_id("tenant");
@@ -603,7 +607,7 @@ TEST_F(ArtifactBuildExecutionTest, OrderedTabularSchemaProofRequiresExactPhysica
     task->start(1);
     task->taskCompletionFuture().wait();
     auto report = config.task.report_state->snapshot();
-    if (kind == "wrong-name" || kind == "required-null") {
+    if (kind == "wrong-name" || kind == "required-null" || kind == "bad-revision-scope") {
       EXPECT_TRUE(task->error());
       EXPECT_FALSE(report.has_value());
       continue;

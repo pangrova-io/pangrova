@@ -368,6 +368,10 @@ void ArtifactBuildOperator::openExportWriter() {
   if (orderedCohort()) {
     VELOX_USER_CHECK(config_.output.has_storage_authority() && !config_.task.storage_binding.empty(),
         "Tabular cohort requires exact scoped Worker storage");
+    const auto& authority = config_.output.storage_authority();
+    VELOX_USER_CHECK(authority.exact_revision_scope_sha256().empty() ||
+        (authority.require_s3_version() && authority.exact_revision_scope_sha256().size() == 32),
+        "Tabular cohort revision scope requires qualified S3 write evidence");
     export_cohort_pool_ = std::make_shared<memory::ColumnarMemoryPool>(
         operatorCtx_->pool()->shared_from_this());
     VELOX_USER_CHECK(config_.output.has_tabular_output_schema(),

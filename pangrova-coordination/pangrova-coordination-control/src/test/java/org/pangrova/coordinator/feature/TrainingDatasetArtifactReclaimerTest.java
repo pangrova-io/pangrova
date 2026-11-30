@@ -1,0 +1,72 @@
+package org.pangrova.coordinator.feature;
+
+import org.junit.jupiter.api.Test;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ArtifactReclaim;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.api.profile.StorageProfile;
+import org.pangrova.protocol.v2.ArtifactStorageAuthority;
+
+import java.util.Map;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class TrainingDatasetArtifactReclaimerTest {
+    private static final String ROOT = "s3://bucket/warehouse/generation/";
+    private static final String OBJECT = ROOT + "part/one.bin";
+
+    @Test
+    void historicalReceiptIsReconstructedOnlyUnderTheAuthorizedS3RootAndJob() {
+        var authority = ArtifactStorageAuthority.newBuilder().setRootUri(ROOT).setRequireS3Version(true).build();
+        var location = location(StorageType.S3, "bucket", "warehouse/generation");
+        var receipt = receipt("job", OBJECT);
+        var actual = TrainingDatasetArtifactReclaimer.revisionFor(authority, "job", location, receipt);
+        assertThat(actual).isEqualTo(location.exactRevision("part/one.bin", "old-version", 7));
+        assertThat(actual.provider()).isEqualTo(StorageType.S3);
+        assertThatThrownBy(() -> TrainingDatasetArtifactReclaimer.revisionFor(authority, "other", location, receipt))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> TrainingDatasetArtifactReclaimer.revisionFor(authority, "job",
+                location(StorageType.OSS, "bucket", "warehouse/generation"), receipt))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> TrainingDatasetArtifactReclaimer.revisionFor(authority, "job",
+                location(StorageType.S3, "other", "warehouse/generation"), receipt))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> TrainingDatasetArtifactReclaimer.revisionFor(authority, "job",
+                location(StorageType.S3, "bucket", "warehouse/generation/part"), receipt))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> TrainingDatasetArtifactReclaimer.revisionFor(authority, "job", location,
+                receipt("job", "s3://bucket/warehouse/generation-other/part.bin")))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> TrainingDatasetArtifactReclaimer.revisionFor(
+                authority.toBuilder().setRequireS3Version(false).build(), "job", location, receipt))
+                .isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void newlyScopedAuthorityRequiresPersistedReceiptRatherThanSynthesizingOne() {
+        var location = location(StorageType.S3, "bucket", "warehouse/generation");
+        var scope = java.util.HexFormat.of().parseHex(location.revisionScopeSha256());
+        var authority = ArtifactStorageAuthority.newBuilder().setRootUri(ROOT).setRequireS3Version(true)
+                .setExactRevisionScopeSha256(com.google.protobuf.ByteString.copyFrom(scope)).build();
+        var original = receipt("job", OBJECT);
+        var exact = location.exactRevision("part/one.bin", original.s3VersionId(), original.sizeBytes());
+        assertThatThrownBy(() -> TrainingDatasetArtifactReclaimer.revisionFor(authority, "job", location, original))
+                .hasMessageContaining("Persisted artifact revision");
+        var complete = new ArtifactReclaim(original.jobId(), original.pageId(), original.objectId(), original.uri(),
+                original.sizeBytes(), original.checksumSha256(), original.s3VersionId(), java.util.Optional.of(exact));
+        assertThat(TrainingDatasetArtifactReclaimer.revisionFor(authority, "job", location, complete)).isEqualTo(exact);
+        var legacy = authority.toBuilder().clearExactRevisionScopeSha256().build();
+        assertThatThrownBy(() -> TrainingDatasetArtifactReclaimer.revisionFor(legacy, "job", location, complete))
+                .hasMessageContaining("Historical authority");
+    }
+
+    private static ArtifactReclaim receipt(String job, String uri) {
+        return new ArtifactReclaim(job, "page", "object", uri, 7, "a".repeat(64), "old-version");
+    }
+
+    private static ObjectLocation location(StorageType type, String bucket, String prefix) {
+        return new ObjectLocation(new StorageProfile("retention", type, bucket, prefix, "https://localhost:9000",
+                "region", Map.of(), Map.of("path-style-access", "true")), prefix);
+    }
+}

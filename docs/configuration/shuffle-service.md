@@ -59,6 +59,20 @@ security:
     - "coordinator.internal"
 ```
 
+Shuffle data access goes through the filesystem provider's versioned namespace.
+The deployed S3 cohort must support single-attempt conditional creation with a
+server-verified SHA-256, exact-version metadata, and paged version and
+delete-marker enumeration. A lost write acknowledgement is ambiguous: the
+reservation remains the recovery authority. Cleanup starts each bounded page
+at the beginning of the retired prefix and deletes the listed version IDs
+only after the existing writer-drain fence. An S3 suspended bucket's literal
+`null` slot is covered by that whole-prefix fence; it is not an immutable
+version for reclaiming individual live objects. Unsupported backends are
+not translated to S3 or to key-only deletes. Set a custom endpoint explicitly
+in the Shuffle configuration. If ambient AWS SDK settings select a different
+endpoint from the declared namespace, the service rejects that route before
+storage I/O.
+
 ## server
 
 | Key | Type | Default | Description |

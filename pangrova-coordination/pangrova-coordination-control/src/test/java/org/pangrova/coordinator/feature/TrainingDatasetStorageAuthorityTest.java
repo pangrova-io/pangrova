@@ -30,4 +30,29 @@ class TrainingDatasetStorageAuthorityTest {
         }
         assertThat(TrainingDatasetStorageAuthority.canonicalRoot("/fixture/warehouse").getScheme()).isEqualTo("file");
     }
+    @Test
+    void frozenScopeUsesExactCatalogRouteAndExcludesCredentialRotation() {
+        var properties = java.util.Map.of("warehouse", "s3://bucket/warehouse",
+                "native.storage.s3.endpoint", "https://localhost:9000",
+                "native.storage.s3.region", "us-east-1",
+                "native.storage.s3.path-style-access", "true",
+                "native.storage.s3.tls-enabled", "true");
+        var descriptor = new org.pangrova.metadata.api.catalog.CatalogDescriptor("lake",
+                org.pangrova.metadata.api.enums.CatalogType.CONNECTOR, "iceberg",
+                org.pangrova.metadata.api.enums.CatalogState.ACTIVE, properties, "", java.util.Set.of("tenant"),
+                "instance", 1);
+        var authority = ArtifactStorageAuthority.newBuilder()
+                .setCatalog(org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory.from(descriptor))
+                .setRootUri("s3://bucket/warehouse/generation/").setRequireS3Version(true).build();
+        var initial = TrainingDatasetStorageAuthority.exactLocation(authority, descriptor, java.util.Map.of());
+        var scoped = authority.toBuilder().setExactRevisionScopeSha256(com.google.protobuf.ByteString.copyFrom(
+                java.util.HexFormat.of().parseHex(initial.revisionScopeSha256()))).build();
+        var rotated = TrainingDatasetStorageAuthority.exactLocation(scoped, descriptor,
+                java.util.Map.of("access-key-id", "rotated", "secret-access-key", "fixture"));
+        assertThat(rotated.revisionScopeSha256()).isEqualTo(initial.revisionScopeSha256());
+        assertThatThrownBy(() -> TrainingDatasetStorageAuthority.exactLocation(scoped.toBuilder()
+                .setExactRevisionScopeSha256(com.google.protobuf.ByteString.copyFrom(new byte[32])).build(),
+                descriptor, java.util.Map.of())).hasMessageContaining("persisted scope");
+    }
+
 }

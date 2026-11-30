@@ -103,6 +103,9 @@ message ArtifactStorageAuthority {
   CatalogExecutionBinding catalog = 1;
   string root_uri = 2;
   bool require_s3_version = 3;
+  // Optional v2 control-plane receipt scope, derived from the exact authorized filesystem route.
+  // Legacy authorities omit it; Native still reports the actual immutable write version.
+  bytes exact_revision_scope_sha256 = 4;
 }
 
 // Explicit terminal TABULAR_EXPORT publication shape. Default stays the

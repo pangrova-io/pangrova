@@ -1,0 +1,41 @@
+[package]
+name = "pangrova-lance-modern-catalog-proof"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Independent exact modern Lance 14 catalog authority and Object Store 0.14 adapter qualification"
+
+[features]
+default = []
+catalog = ["dep:lance-table", "dep:lance-io", "dep:lance-core", "dep:lance-file", "dep:arrow-schema", "dep:pangrova-lance-schema-fence", "dep:sha2", "dep:async-trait"]
+
+[dependencies]
+object_store = { version = "=0.14.2", features = ["aws"] }
+bytes = "1"
+futures = "0.3"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }
+uuid = { version = "1", features = ["v4"] }
+lance-table = { version = "=14.0.2", optional = true }
+lance-io = { version = "=14.0.2", default-features = false, optional = true }
+lance-core = { version = "=14.0.2", optional = true }
+lance-file = { version = "=14.0.2", optional = true }
+arrow-schema = { version = "=58.4.0", features = ["ffi"], optional = true }
+pangrova-lance-schema-fence = { path = "../../schema-fence", optional = true }
+sha2 = { version = "=0.10.9", optional = true }
+async-trait = { version = "0.1", optional = true }
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false
+
+# The official bitpacking macro crate is exceptionally codegen-heavy. Bound
+# memory per codegen unit in this proof without patching or disabling the SDK.
+[profile.dev.package.lance-bitpacking]
+codegen-units = 256
+
+[profile.test.package.lance-bitpacking]
+codegen-units = 256

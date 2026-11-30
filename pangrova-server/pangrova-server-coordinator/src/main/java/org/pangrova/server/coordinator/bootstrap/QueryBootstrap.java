@@ -72,7 +72,7 @@ final class QueryBootstrap {
     private final HighAvailabilityCoordinationService coordinationService;
     private final QueryDurableRecovery durableRecovery;
     private final org.pangrova.security.api.secret.SecretResolver secretResolver;
-    private final org.pangrova.persistence.ai.postgresql.controlplane.AiInfrastructureStores aiInfrastructureStores;
+    private final org.pangrova.persistence.ai.postgresql.controlplane.DataCatalogStores dataCatalogStores;
     private final CurrentModelAuthority modelAuthority;
     private final PostgresGenerationStores artifactStores;
 
@@ -152,7 +152,7 @@ final class QueryBootstrap {
                    javax.sql.DataSource metadataDataSource, StreamingBootstrap streamingBootstrap,
                    HighAvailabilityCoordinationService coordinationService,
                    org.pangrova.security.api.secret.SecretResolver secretResolver,
-                   org.pangrova.persistence.ai.postgresql.controlplane.AiInfrastructureStores aiInfrastructureStores,
+                   org.pangrova.persistence.ai.postgresql.controlplane.DataCatalogStores dataCatalogStores,
                    CurrentModelAuthority modelAuthority) {
         this.config = config;
         this.tracingProvider = tracingProvider;
@@ -172,7 +172,7 @@ final class QueryBootstrap {
         durableRecovery = new QueryDurableRecovery(
                 config, metadataDataSource, coordinationService);
         this.secretResolver = secretResolver;
-        this.aiInfrastructureStores = aiInfrastructureStores;
+        this.dataCatalogStores = dataCatalogStores;
         this.modelAuthority = java.util.Objects.requireNonNull(modelAuthority, "modelAuthority");
         artifactStores = new PostgresGenerationStores(modelAuthority, CoordinatorTableWriteAuthority.create());
     }
@@ -292,7 +292,7 @@ final class QueryBootstrap {
                 new QueryMaterializationFactory.Dependencies(
                         config, moduleBootstrap, metadataDataSource, artifactBuildStore,
                         workerManager, taskScheduler, cacheAffinityAssigner,
-                        aiInfrastructureStores, accessControl, embeddingModelRegistry, modelAuthority, secretResolver));
+                        dataCatalogStores, accessControl, embeddingModelRegistry, modelAuthority, secretResolver));
         generatedValueMaterialization = materializationFactory.createGeneratedValue(catalog);
         var generatedValueReads = materializationFactory.createGeneratedValueReads();
         var publishedReads = artifactBuildStore == null ? null

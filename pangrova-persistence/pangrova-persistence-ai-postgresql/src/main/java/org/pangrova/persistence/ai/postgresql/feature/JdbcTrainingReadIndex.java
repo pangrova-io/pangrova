@@ -10,6 +10,7 @@ import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.State;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version;
 import org.pangrova.generation.api.enums.GenerationOutputScope;
 import org.pangrova.generation.api.output.GenerationOutput;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.generation.api.publication.GenerationManifest;
 import org.pangrova.generation.codec.format.TabularOutputCohortContract;
 import org.pangrova.generation.codec.format.TabularReadIndex;
@@ -307,6 +308,9 @@ final class JdbcTrainingReadIndex {
                 rows.getString("object_role"), rows.getString("source_object_id"), rows.getInt("object_ordinal"),
                 GenerationOutputScope.valueOf(rows.getString("object_scope")), rows.getLong("size_bytes"),
                 rows.getLong("row_count"), rows.getString("checksum_sha256"), rows.getString("encryption_key_ref"),
-                rows.getString("s3_version_id"));
+                java.util.Objects.toString(rows.getString("s3_version_id"), ""),
+                ExactObjectRevision.restore(rows.getString("exact_revision_provider"),
+                        rows.getString("exact_revision_scope_sha256"), rows.getString("exact_revision_key"),
+                        rows.getString("exact_revision_version"), rows.getLong("size_bytes")));
     }
 }

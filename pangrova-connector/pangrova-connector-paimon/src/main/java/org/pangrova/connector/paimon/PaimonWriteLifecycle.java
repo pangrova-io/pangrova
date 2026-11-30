@@ -171,7 +171,7 @@ final class PaimonWriteLifecycle {
      * The journaled output binding is the authoritative write identity for a first attempt and
      * crash recovery. Reconstructed handles may only restate the same target.
      */
-    private static PaimonOutputTableHandle boundHandle(WriteOutputBinding binding) {
+    static PaimonOutputTableHandle boundHandle(WriteOutputBinding binding) {
         var serialized = binding.hasPhysical()
                 ? binding.getPhysical().getOutputHandle()
                 : binding.hasConnector() ? binding.getConnector().getOutputHandle() : null;
@@ -228,7 +228,7 @@ final class PaimonWriteLifecycle {
         }
     }
 
-    private static WriteOutputBinding parseWriteBinding(byte[] binding) {
+    static WriteOutputBinding parseWriteBinding(byte[] binding) {
         try {
             return WriteOutputBinding.parseFrom(binding);
         } catch (com.google.protobuf.InvalidProtocolBufferException failure) {

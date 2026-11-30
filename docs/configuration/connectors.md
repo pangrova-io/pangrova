@@ -126,6 +126,18 @@ not a durable historical table-version proof; retained metadata object
 membership and full commit/recovery qualification remain required. Both public
 Paimon object-storage routes remain gated.
 
+The private Paimon 1.4.1 catalog commit adapter accepts only a previously
+sealed main-branch append on an exclusively catalog-managed table. The SDK
+callback does not supply its own parent, object closure, or execution owner.
+A PostgreSQL transaction recovers the sealed request, verifies current grants,
+and advances the accepted snapshot and write journal together. A competing
+parent returns `success: false`; denied, malformed or unprepared requests are
+errors, not permission to rebase. Replaying the exact accepted request with a
+current authorized execution succeeds while the authenticated redo is still
+retained. A compact receipt alone does not grant a new write or replay right.
+No public REST endpoint or filesystem-catalog takeover is enabled by this
+adapter; its PostgreSQL and loopback SDK tests do not attest remote objects.
+
 Do not enable Paimon object storage from SDK construction or a local wire test.
 Require the following complete chain on the same committed revision:
 

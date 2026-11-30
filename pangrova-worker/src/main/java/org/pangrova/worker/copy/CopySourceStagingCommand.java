@@ -6,18 +6,20 @@ import org.pangrova.file.api.copy.CopySourceEndpointPolicy;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.filesystem.api.blob.ManagedBlobStorage;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
-import org.pangrova.worker.file.ObjectStoreAccessorFactory;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
+import org.pangrova.filesystem.api.object.ObjectStoreProviders;
+import org.pangrova.common.enums.StorageType;
 
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.Objects;
-import java.util.function.Supplier;
+import java.util.function.Function;
 
 /** Worker-owned exact provider read and managed staging for one admitted COPY attempt. */
 public final class CopySourceStagingCommand {
     private final CopySourceReadClient admissions;
-    private final Supplier<ObjectStoreAccessorFactory> sourceProviders;
+    private final Function<StorageType, ObjectStoreAccessorProvider> sourceProviders;
     private final ManagedBlobStorage managedStorage;
     private final Path stagingRoot;
     private final long maxSourceBytes;
@@ -26,27 +28,28 @@ public final class CopySourceStagingCommand {
     /** Uses the Worker default credential chain and the admitted exact profile configuration. */
     public CopySourceStagingCommand(CopySourceReadClient admissions,
                                     ManagedBlobStorage managedStorage, Path stagingRoot, long maxSourceBytes) {
-        this(admissions, ObjectStoreAccessorFactory::discover, managedStorage,
+        this(admissions, type -> ObjectStoreProviders.open(type,
+                CopySourceStagingCommand.class.getClassLoader()), managedStorage,
                 stagingRoot, maxSourceBytes, false);
     }
 
     /** Uses a fresh Worker-local provider owner per cancellable transfer. */
     public CopySourceStagingCommand(CopySourceReadClient admissions,
-                                    Supplier<ObjectStoreAccessorFactory> sourceProviders,
+                                    Function<StorageType, ObjectStoreAccessorProvider> sourceProviders,
                                     ManagedBlobStorage managedStorage, Path stagingRoot, long maxSourceBytes) {
         this(admissions, sourceProviders, managedStorage, stagingRoot, maxSourceBytes, false);
     }
 
     /** Explicit local MinIO integration transport; cannot accept a remote HTTP source. */
     public static CopySourceStagingCommand forLoopbackTest(
-            CopySourceReadClient admissions, Supplier<ObjectStoreAccessorFactory> sourceProviders,
+            CopySourceReadClient admissions, Function<StorageType, ObjectStoreAccessorProvider> sourceProviders,
             ManagedBlobStorage managedStorage, Path stagingRoot, long maxSourceBytes) {
         return new CopySourceStagingCommand(admissions, sourceProviders,
                 managedStorage, stagingRoot, maxSourceBytes, true);
     }
 
     private CopySourceStagingCommand(CopySourceReadClient admissions,
-                                     Supplier<ObjectStoreAccessorFactory> sourceProviders,
+                                     Function<StorageType, ObjectStoreAccessorProvider> sourceProviders,
                                      ManagedBlobStorage managedStorage, Path stagingRoot,
                                      long maxSourceBytes, boolean allowLoopbackSourceTest) {
         this.admissions = Objects.requireNonNull(admissions, "admissions");
@@ -170,7 +173,7 @@ public final class CopySourceStagingCommand {
 
     /** Each cancellable preparation owns its provider resources, never another attempt's client. */
     ObjectStoreAccessor sourceAccessor(StorageProfile profile, CopyPreparation budget) {
-        var owner = sourceProviders.get();
+        var owner = sourceProviders.apply(profile.type());
         try {
             budget.ownSourceClient(owner);
         } catch (RuntimeException | Error failure) {

@@ -107,6 +107,49 @@ write-time acknowledgement, checksum, authorization and retention/GC
 proof are independent requirements. This does not activate Native OSS
 table execution, or equate versioned writes with atomic conditional create.
 
+Exact retirement uses the same typed filesystem boundary. S3 and OSS
+verify the historical version's size and SHA-256 with bounded streaming,
+delete only that version, then require explicit provider evidence of
+its absence. [S3 GetObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)
+and [OSS version-specific errors](https://www.alibabacloud.com/help/en/oss/user-guide/http-status-code-404)
+distinguish explicit absent-object or absent-version errors from generic
+failures. A successful DELETE response alone, generic 404, delete-marker
+response, unreachable provider or mismatched receipt cannot close retirement.
+Confirmation reads only exact-version response metadata; a returned
+body is aborted without draining it. Retrying after uncertainty is safe
+only through the durable retirement owner with the original receipt.
+Existing Training Dataset artifact retirement adapts its persisted
+S3-only write receipt only after the stored catalog deployment,
+generation root and job are revalidated. Its existing wire, manifest
+digest and database semantics are unchanged; that adaptation never
+admits an OSS or unversioned receipt. This operation does not authorize
+deletion of a still-referenced source object.
+
+### Durable artifact revision receipts (v2)
+
+New ordered Training Dataset export generations freeze the exact non-secret
+filesystem scope SHA-256 in their catalog storage authority before dispatch.
+The original Native artifact report still carries an acknowledged S3 version
+from the actual write. The fenced completion transaction validates the full
+original report and derives an exact typed revision from the already frozen
+authority, full object key, size and acknowledged version. It never observes
+current HEAD to invent write evidence. V179 stores provider, scope, key and
+version atomically with the output; the legacy S3 field must agree, and
+partial or cross-provider identities are invalid. Historical rows remain
+unchanged. Unsupported Native OSS write contracts are not activated.
+
+Published manifest digests retain their exact historical encoding when no
+typed receipts are present. A new domain-separated v2 receipt extension
+commits every output's exact identity; publication revalidates that identity
+against its original accepted report and frozen scope. The immutable row
+range proof also commits the same typed receipt. Native read projection
+continues to use the existing exact S3 version only after the typed proof
+is checked; it cannot silently project an OSS revision as an unversioned
+object. Retention acknowledgements match the stored typed receipt exactly.
+For historical generations only, the previously persisted original S3
+storage authority remains the legacy retirement contract. Never downgrade
+a newly scoped generation that is missing its typed proof.
+
 ## Resource and ownership invariants
 
 - Bound concurrent streams and provider operations before acquiring remote

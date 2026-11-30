@@ -18,8 +18,9 @@ uses the shared filesystem provider SPI; its official SDK FileIO retains logical
 key deletion, which is not the same contract as physical deletion of a selected
 object version. The scoped Iceberg format adapter uses provider-owned SDK client construction and
 shared listing. Worker COPY uses provider-neutral exact revision and transfer
-contracts. Shuffle's existing direct SDK references remain a tracked transition
-exception; the repository test prevents reintroducing downstream SDK clients. Native SDK headers remain
+contracts. Shuffle uses a separate lifecycle-scoped versioned object namespace contract;
+exact object-version reclaim and fenced whole-namespace retirement remain
+distinct. The repository test rejects downstream raw SDK clients. Native SDK headers remain
 confined to Native provider adapters.
 
 | Artifact | Owns | Boundary |

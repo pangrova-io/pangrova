@@ -126,6 +126,38 @@ class QuerySessionTest {
     }
 
     @Test
+    void retainedPlanRequiresEverySelectorAndScalarWireStaysCompatible() throws Exception {
+        String sha = "a".repeat(64);
+        var a = new QuerySession.RetainedReadSelection(17, "exact-a", sha);
+        var b = new QuerySession.RetainedReadSelection(42, "exact-b", "b".repeat(64));
+        var sources = new java.util.LinkedHashMap<String, QuerySession.RetainedReadSelection>();
+        sources.put("cat.db.b", b);
+        sources.put("cat.db.a", a);
+        var fence = QuerySession.SnapshotReadFence.forSources(sources, sha);
+        sources.clear();
+        assertThat(fence.source()).isEqualTo("cat.db.a");
+        assertThat(fence.sourceCount()).isEqualTo(2);
+        assertThat(fence.requireSource("cat.db.b")).isEqualTo(b);
+        assertThatThrownBy(() -> fence.requireSource("cat.db.extra")).hasMessageContaining("Unexpected");
+        var session = new QuerySession("query", Map.of(), null, "tenant",
+                Optional.of(new UnusedAuthority("query")), trace);
+        var guarded = session.withSourceSnapshots(Map.of("cat.db.b", 42L, "cat.db.a", 17L))
+                .withSnapshotReadFence(fence);
+        assertThatThrownBy(() -> guarded.withSourceSnapshots(Map.of("cat.db.a", 17L)))
+                .hasMessageContaining("issued source selectors");
+        assertThatThrownBy(() -> guarded.withSourceSnapshots(Map.of("cat.db.b", 17L, "cat.db.a", 42L)))
+                .hasMessageContaining("issued source selectors");
+        var scalar = new QuerySession.SnapshotReadFence("cat.db.a", 17, "exact-a", sha, sha);
+        String oldJson = org.pangrova.common.json.CanonicalJsonMapper.writeValueAsString(scalar);
+        assertThat(oldJson).doesNotContain("additionalSources");
+        assertThat(org.pangrova.common.json.CanonicalJsonMapper.readValue(oldJson.getBytes(
+                java.nio.charset.StandardCharsets.UTF_8), QuerySession.SnapshotReadFence.class)).isEqualTo(scalar);
+        assertThat(org.pangrova.common.json.CanonicalJsonMapper.readValue(
+                org.pangrova.common.json.CanonicalJsonMapper.writeValueAsBytes(fence),
+                QuerySession.SnapshotReadFence.class)).isEqualTo(fence);
+    }
+
+    @Test
     void exactStagePermitSurvivesAdmissionAndCannotBecomeAnotherTrustedMode() {
         var importId = java.util.UUID.randomUUID();
         var anchor = new org.pangrova.execution.api.ownership.ExecutionAnchor("stage-import:" + importId,

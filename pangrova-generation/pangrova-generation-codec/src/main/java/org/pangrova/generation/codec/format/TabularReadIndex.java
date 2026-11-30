@@ -142,10 +142,18 @@ public final class TabularReadIndex {
 
     private static String leaf(String binding, Segment segment) {
         var output = segment.output();
-        return digest("training-range-leaf-v1", binding, Integer.toString(segment.index()),
+        String legacy = digest("training-range-leaf-v1", binding, Integer.toString(segment.index()),
                 Long.toString(segment.start()), Long.toString(segment.stop()), output.objectId(),
                 output.opaqueUri(), output.objectRole(), output.sourceObjectId(), Integer.toString(output.ordinal()),
                 output.scope().name(), Long.toString(output.sizeBytes()), Long.toString(output.rowCount()),
                 output.checksumSha256(), output.encryptionKeyRef(), output.s3VersionId());
+        if (output.exactRevision().isEmpty()) {
+            return legacy;
+        }
+        var fields = new java.util.ArrayList<String>();
+        fields.add("training-range-leaf-v2");
+        fields.add(legacy);
+        fields.addAll(GenerationRevisionDigest.fields(output.exactRevision().orElseThrow()));
+        return digest(fields.toArray(String[]::new));
     }
 }

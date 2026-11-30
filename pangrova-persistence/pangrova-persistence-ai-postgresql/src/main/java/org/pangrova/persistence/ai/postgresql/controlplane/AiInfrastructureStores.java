@@ -22,16 +22,16 @@ import org.pangrova.ai.control.feature.FeatureCatalogStore;
 import org.pangrova.ai.control.feature.CatalogExportBuildStore;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.persistence.ai.postgresql.evaluation.JdbcEvaluationStore;
-import org.pangrova.persistence.ai.postgresql.feature.JdbcFeatureCatalogStore;
-import org.pangrova.persistence.ai.postgresql.feature.JdbcCatalogExportBuildStore;
-import org.pangrova.persistence.ai.postgresql.feature.JdbcTrainingDatasetLifecycleStore;
 import org.pangrova.persistence.jdbc.api.generation.GenerationJobSubmissionTransactions;
 import org.pangrova.persistence.jdbc.api.generation.GenerationTransactionAuthority;
 
 import javax.sql.DataSource;
 import java.util.Objects;
 
-/** Production entry point for governed AI control-plane infrastructure. */
+/**
+ * Legacy explicit persistence access, retained for historical callers and records.
+ * The storage server assembles only DataCatalogStores; no evaluation service is installed.
+ */
 public record AiInfrastructureStores(
         EvaluationStore evaluations,
         FeatureCatalogStore features,
@@ -43,20 +43,24 @@ public record AiInfrastructureStores(
         Objects.requireNonNull(catalogExports, "catalogExports must not be null");
     }
 
-    /** Creates the governed AI control stores against the supplied durable database. */
+    /** Retained legacy entry point; it is not part of the server's startup composition. */
     public static AiInfrastructureStores jdbc(
             DataSource dataSource, GenerationJobSubmissionTransactions jobSubmissions) {
-        Objects.requireNonNull(dataSource, "dataSource must not be null");
-        Objects.requireNonNull(jobSubmissions, "jobSubmissions must not be null");
-        return new AiInfrastructureStores(
-                new JdbcEvaluationStore(dataSource),
-                new JdbcFeatureCatalogStore(dataSource),
-                new JdbcCatalogExportBuildStore(dataSource, jobSubmissions));
+        return compatibilityView(dataSource, DataCatalogStores.jdbc(dataSource, jobSubmissions));
     }
+
+    /** Explicit legacy access reuses the already owned data stores instead of recreating them. */
+    public static AiInfrastructureStores compatibilityView(DataSource dataSource, DataCatalogStores stores) {
+        Objects.requireNonNull(dataSource, "dataSource must not be null");
+        Objects.requireNonNull(stores, "stores must not be null");
+        return new AiInfrastructureStores(new JdbcEvaluationStore(dataSource),
+                stores.features(), stores.catalogExports());
+    }
+
     /** Training publication/read operations require the same current transaction authority as artifact jobs. */
     public static TrainingDatasetLifecycleStore trainingDatasets(DataSource dataSource,
             GenerationJobSubmissionTransactions jobSubmissions, GenerationTransactionAuthority authority,
             org.pangrova.persistence.jdbc.api.query.ExecutionTransactionFence executionFence) {
-        return new JdbcTrainingDatasetLifecycleStore(dataSource, jobSubmissions, authority, executionFence);
+        return DataCatalogStores.trainingDatasets(dataSource, jobSubmissions, authority, executionFence);
     }
 }

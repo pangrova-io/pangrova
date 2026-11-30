@@ -28,7 +28,7 @@ class S3ExactVersionReclaimTest {
             fixture.accessor.reclaimExactVersion(fixture.location, "data", "old-version",
                     fixture.data.length, Sha256Digests.sha256Hex(fixture.data));
             assertThat(fixture.calls).containsExactly("GET versionId=old-version", "DELETE versionId=old-version",
-                    "HEAD versionId=old-version");
+                    "GET versionId=old-version");
             assertThat(fixture.oldExists).isFalse();
             assertThat(fixture.replacementExists).isTrue();
             fixture.accessor.reclaimExactVersion(fixture.location, "data", "old-version",
@@ -51,17 +51,91 @@ class S3ExactVersionReclaimTest {
         }
     }
 
+    @Test
+    void typedReclaimRequiresScopedProviderAndDoesNotAcknowledgeAmbiguousAbsence() throws Exception {
+        try (var fixture = new Fixture()) {
+            var accessor = fixture.scopedAccessor();
+            var receipt = fixture.location.exactRevision("data", "old-version", fixture.data.length);
+            String digest = Sha256Digests.sha256Hex(fixture.data);
+            assertThatThrownBy(() -> accessor.reclaimRevision(
+                    new ObjectLocation(fixture.location.profile(), "generation/other"), receipt, digest))
+                    .isInstanceOf(RuntimeException.class);
+            var wrongProvider = new org.pangrova.common.file.ExactObjectRevision(StorageType.OSS,
+                    receipt.scopeSha256(), receipt.objectKey(), receipt.versionId(), receipt.sizeBytes());
+            assertThatThrownBy(() -> accessor.reclaimRevision(fixture.location, wrongProvider, digest))
+                    .isInstanceOf(RuntimeException.class);
+            assertThat(fixture.calls).isEmpty();
+
+            fixture.ignoreDelete = true;
+            assertThatThrownBy(() -> accessor.reclaimRevision(fixture.location, receipt, digest))
+                    .hasMessageContaining("still present");
+            assertThat(fixture.oldExists).isTrue();
+            fixture.ignoreDelete = false;
+            fixture.missingCode = "NotFound";
+            assertThatThrownBy(() -> accessor.reclaimRevision(fixture.location, receipt, digest))
+                    .isInstanceOf(RuntimeException.class);
+            assertThat(fixture.oldExists).isFalse();
+            assertThat(fixture.replacementExists).isTrue();
+            fixture.missingCode = "NoSuchKey";
+            fixture.deleteMarker = true;
+            assertThatThrownBy(() -> accessor.reclaimRevision(fixture.location, receipt, digest))
+                    .isInstanceOf(RuntimeException.class);
+            fixture.deleteMarker = false;
+            accessor.reclaimRevision(fixture.location, receipt, digest);
+            fixture.missingCode = "NoSuchVersion";
+            accessor.reclaimRevision(fixture.location, receipt, digest);
+            assertThat(fixture.calls.stream().filter(call -> call.startsWith("DELETE")).count()).isEqualTo(2);
+        }
+    }
+
+    @Test
+    void typedReclaimDoesNotRetryAProviderFailure() throws Exception {
+        try (var fixture = new Fixture()) {
+            fixture.getFailure = true;
+            var receipt = fixture.location.exactRevision("data", "old-version", fixture.data.length);
+            assertThatThrownBy(() -> fixture.scopedAccessor().reclaimRevision(fixture.location, receipt,
+                    Sha256Digests.sha256Hex(fixture.data))).isInstanceOf(RuntimeException.class);
+            assertThat(fixture.calls).containsExactly("GET versionId=old-version");
+            assertThat(fixture.oldExists).isTrue();
+        }
+    }
+
+    @Test
+    void zeroByteRevisionStillRequiresItsChecksumAndExactAbsence() throws Exception {
+        try (var fixture = new Fixture(new byte[0])) {
+            var receipt = fixture.location.exactRevision("data", "old-version", 0);
+            var accessor = fixture.scopedAccessor();
+            assertThatThrownBy(() -> accessor.reclaimRevision(fixture.location, receipt, "0".repeat(64)))
+                    .hasMessageContaining("checksum differs");
+            assertThat(fixture.oldExists).isTrue();
+            accessor.reclaimRevision(fixture.location, receipt, Sha256Digests.sha256Hex(fixture.data));
+            assertThat(fixture.oldExists).isFalse();
+            assertThat(fixture.replacementExists).isTrue();
+            assertThat(fixture.calls).containsExactly("GET versionId=old-version", "GET versionId=old-version",
+                    "DELETE versionId=old-version", "GET versionId=old-version");
+        }
+    }
+
     private static final class Fixture implements AutoCloseable {
         final HttpServer server;
         final S3Client client;
         final S3ObjectStoreAccessor accessor;
         final ObjectLocation location;
-        final byte[] data = "immutable receipt bytes".getBytes(StandardCharsets.UTF_8);
+        final byte[] data;
         final List<String> calls = java.util.Collections.synchronizedList(new ArrayList<>());
         volatile boolean oldExists = true;
         volatile boolean replacementExists = true;
+        volatile boolean ignoreDelete;
+        volatile boolean getFailure;
+        volatile boolean deleteMarker;
+        volatile String missingCode = "NoSuchVersion";
 
         Fixture() throws Exception {
+            this("immutable receipt bytes".getBytes(StandardCharsets.UTF_8));
+        }
+
+        Fixture(byte[] bytes) throws Exception {
+            data = bytes.clone();
             server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
             server.createContext("/", exchange -> {
                 try (exchange) {
@@ -75,11 +149,19 @@ class S3ExactVersionReclaimTest {
                         exchange.sendResponseHeaders(400, -1);
                         return;
                     }
+                    if (getFailure && method.equals("GET")) {
+                        byte[] error = "<Error><Code>SlowDown</Code></Error>".getBytes(StandardCharsets.UTF_8);
+                        exchange.sendResponseHeaders(503, error.length);
+                        exchange.getResponseBody().write(error);
+                        return;
+                    }
                     if (method.equals("DELETE")) {
-                        oldExists = false;
+                        if (!ignoreDelete) oldExists = false;
                         exchange.sendResponseHeaders(204, -1);
                     } else if (!oldExists) {
-                        byte[] error = "<Error><Code>NoSuchVersion</Code></Error>".getBytes(StandardCharsets.UTF_8);
+                        if (deleteMarker) exchange.getResponseHeaders().set("x-amz-delete-marker", "true");
+                        byte[] error = ("<Error><Code>" + missingCode + "</Code></Error>")
+                                .getBytes(StandardCharsets.UTF_8);
                         if (method.equals("HEAD")) {
                             exchange.sendResponseHeaders(404, -1);
                         } else {
@@ -92,7 +174,7 @@ class S3ExactVersionReclaimTest {
                         if (method.equals("HEAD")) {
                             exchange.sendResponseHeaders(200, -1);
                         } else {
-                            exchange.sendResponseHeaders(200, data.length);
+                            exchange.sendResponseHeaders(200, data.length == 0 ? -1 : data.length);
                             exchange.getResponseBody().write(data);
                         }
                     }
@@ -106,6 +188,10 @@ class S3ExactVersionReclaimTest {
             accessor = new S3ObjectStoreAccessor(client);
             location = new ObjectLocation(new StorageProfile("fixture", StorageType.S3, "bucket",
                     "generation", endpoint, "us-east-1", Map.of(), Map.of("path-style-access", "true")), "generation");
+        }
+
+        S3ObjectStoreAccessor scopedAccessor() {
+            return S3ObjectStoreAccessor.forScopedClient(client, location.profile());
         }
 
         @Override

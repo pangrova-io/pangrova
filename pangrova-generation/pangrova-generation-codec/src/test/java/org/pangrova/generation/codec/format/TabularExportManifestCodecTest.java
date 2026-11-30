@@ -1,6 +1,8 @@
 package org.pangrova.generation.codec.format;
 
 import org.junit.jupiter.api.Test;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
 import org.pangrova.generation.api.dependency.GenerationDependencySet;
 import org.pangrova.generation.api.enums.GenerationEmptyPartitionPolicy;
@@ -81,6 +83,32 @@ class TabularExportManifestCodecTest {
         assertThat(TabularExportManifestCodec.verifyAndOrder(first, List.of(versioned))).containsExactly(versioned);
         assertThatThrownBy(() -> TabularExportManifestCodec.verifyAndOrder(first, List.of(A)))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("manifest differs");
+    }
+
+    @Test
+    void typedReceiptScopeIsCommittedByManifestAndRangeProof() {
+        var versioned = new GenerationOutput(A.objectId(), A.opaqueUri(), A.objectRole(), A.sourceObjectId(),
+                A.ordinal(), A.scope(), A.sizeBytes(), A.rowCount(), A.checksumSha256(),
+                A.encryptionKeyRef(), "version-one");
+        var typed = versioned.withExactRevision(new ExactObjectRevision(StorageType.S3, "8".repeat(64),
+                "a", "version-one", A.sizeBytes()));
+        var substituted = versioned.withExactRevision(new ExactObjectRevision(StorageType.S3, "9".repeat(64),
+                "a", "version-one", A.sizeBytes()));
+        var oldManifest = manifest(TabularExportManifestCodec.summarize(IDENTITY, List.of(versioned)));
+        var newManifest = manifest(TabularExportManifestCodec.summarize(IDENTITY, List.of(typed)));
+        assertThat(newManifest.manifestSha256()).isNotEqualTo(oldManifest.manifestSha256());
+        assertThat(TabularExportManifestCodec.verifyAndOrder(oldManifest, List.of(versioned)))
+                .containsExactly(versioned);
+        assertThatThrownBy(() -> TabularExportManifestCodec.verifyAndOrder(newManifest, List.of(versioned)))
+                .hasMessageContaining("manifest differs");
+        assertThatThrownBy(() -> TabularExportManifestCodec.verifyAndOrder(newManifest, List.of(substituted)))
+                .hasMessageContaining("manifest differs");
+        var index = TabularReadIndex.build(newManifest.manifestSha256(), newManifest, List.of(typed));
+        var proof = index.segments().get(0);
+        var changed = new TabularReadIndex.ProvenSegment(new TabularReadIndex.Segment(0, 0, 3, substituted),
+                proof.proof());
+        assertThatThrownBy(() -> TabularReadIndex.verify(newManifest.manifestSha256(), index.root(), 1, changed))
+                .hasMessageContaining("differs");
     }
 
     @Test

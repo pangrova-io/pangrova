@@ -66,6 +66,68 @@ class S3SdkClientsTest {
         assertThatThrownBy(() -> S3SdkClients.explicit(missing)).hasMessageContaining("Incomplete explicit");
     }
 
+    @Test
+    void actualBorrowedClientMustMatchDeclaredBucketAddressing() {
+        var profile = profile("https://storage.example.test");
+        try (var mismatched = S3SdkClients.syncBuilder(profile.region(), URI.create(profile.endpoint()),
+                false, AnonymousCredentialsProvider.create()).build()) {
+            assertThatThrownBy(() -> S3SdkClients.requireRoute(mismatched, profile))
+                    .hasMessageContaining("bucket addressing differs");
+        }
+        try (var matched = S3SdkClients.openSync(S3SdkClients.syncBuilder(profile.region(),
+                URI.create(profile.endpoint()), true, AnonymousCredentialsProvider.create()), profile)) {
+            S3SdkClients.requireRoute(matched, profile);
+        }
+    }
+
+    @Test
+    void ambientEndpointCannotMasqueradeAsDefaultRouteInAnActualFreshJvm() throws Exception {
+        var executable = java.nio.file.Path.of(System.getProperty("java.home"), "bin", "java");
+        var launch = new ProcessBuilder(executable.toString(), "-cp", System.getProperty("java.class.path"),
+                AmbientProbe.class.getName()).redirectErrorStream(true);
+        var env = launch.environment();
+        env.put("AWS_ENDPOINT_URL_S3", "http://ambient.invalid");
+        env.remove("AWS_ENDPOINT_URL");
+        env.remove("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS");
+        env.put("AWS_USE_DUALSTACK_ENDPOINT", "false");
+        env.put("AWS_USE_FIPS_ENDPOINT", "false");
+        Process process = launch.start();
+        try {
+            assertThat(process.waitFor(20, TimeUnit.SECONDS)).isTrue();
+            String output = new String(process.getInputStream().readAllBytes(),
+                    java.nio.charset.StandardCharsets.UTF_8);
+            assertThat(process.exitValue()).withFailMessage(output).isZero();
+            assertThat(output).contains("undeclared-override-rejected", "explicit-route-preserved");
+        } finally {
+            if (process.isAlive()) process.destroyForcibly();
+        }
+    }
+
+    /** Runs in a real fresh SDK process without making any HTTP request or loading ambient credentials. */
+    public static final class AmbientProbe {
+        public static void main(String[] ignored) {
+            var implicit = profile("");
+            try (var client = S3SdkClients.syncBuilder(implicit.region(), null, true,
+                    AnonymousCredentialsProvider.create()).build()) {
+                assertThat(client.serviceClientConfiguration().endpointOverride())
+                        .contains(URI.create("http://ambient.invalid"));
+                assertThatThrownBy(() -> S3SdkClients.requireRoute(client, implicit))
+                        .hasMessageContaining("endpoint or region differs");
+            }
+            assertThatThrownBy(() -> S3SdkClients.openSync(S3SdkClients.syncBuilder(
+                    implicit.region(), null, true, AnonymousCredentialsProvider.create()), implicit))
+                    .hasMessageContaining("endpoint or region differs");
+            System.out.println("undeclared-override-rejected");
+            var explicit = profile("https://storage.example.test");
+            try (var client = S3SdkClients.openSync(S3SdkClients.syncBuilder(
+                    explicit.region(), URI.create(explicit.endpoint()), true, AnonymousCredentialsProvider.create()),
+                    explicit)) {
+                S3SdkClients.requireRoute(client, explicit);
+            }
+            System.out.println("explicit-route-preserved");
+        }
+    }
+
     private static StorageProfile profile(String endpoint) {
         return new StorageProfile("test", StorageType.S3, "bucket", "warehouse", endpoint, "us-east-1",
                 Map.of("access-key-id", "access", "secret-access-key", "secret-value",

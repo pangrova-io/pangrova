@@ -1,5 +1,8 @@
 package org.pangrova.worker.catalog;
 
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.protocol.v2.ObjectStoreExecutionBinding;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.ArtifactStorageAuthority;
 import org.pangrova.protocol.v2.RelationDetailEnvelope;
@@ -9,6 +12,8 @@ import org.pangrova.protocol.v2.WriteOutputBinding;
 import org.pangrova.protocol.source.DataSplitProtoCodec;
 import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
 import java.util.LinkedHashMap;
+import java.util.HexFormat;
+import java.util.Map;
 import java.util.Optional;
 
 /** Copies locally resolved catalog credentials only into the immediate Worker -> JNI payload. */
@@ -73,6 +78,7 @@ public final class WorkerNativeStorageTasks {
             if (artifact.hasStorageAuthority() && artifact.getStorageAuthority().getCatalog().equals(catalog)) {
                 var authority = artifact.getStorageAuthority();
                 lease.requireDatasetLocation(authority.getRootUri());
+                requireRevisionScope(authority, lease.storageBinding());
                 lease.requireDatasetLocation(artifact.getStagingUri());
                 requireArtifactChild(authority, artifact.getStagingUri(), true);
             }
@@ -81,6 +87,7 @@ public final class WorkerNativeStorageTasks {
                 && read.getStorageAuthority().getCatalog().equals(catalog)).ifPresent(read -> {
                     var authority = read.getStorageAuthority();
                     lease.requireDatasetLocation(authority.getRootUri());
+                    requireRevisionScope(authority, lease.storageBinding());
                     read.getObjectRangesList().forEach(range -> {
                         lease.requireDatasetLocation(range.getObject().getOpaqueUri());
                         requireArtifactChild(authority, range.getObject().getOpaqueUri(), false);
@@ -91,6 +98,24 @@ public final class WorkerNativeStorageTasks {
                 lease.requireDatasetLocation(split.getOpaqueLocation());
                 requirePhysicalFiles(split, lease);
             }
+        }
+    }
+
+    /** Compare the frozen non-secret route with the actual admitted Worker-local deployment. */
+    static void requireRevisionScope(ArtifactStorageAuthority authority, ObjectStoreExecutionBinding storage) {
+        ArtifactStorageAuthorityContract.validate(authority);
+        if (authority.getExactRevisionScopeSha256().isEmpty()) return;
+        if (!storage.hasS3() || storage.hasOss() || !authority.getRequireS3Version()
+                || !authority.getCatalog().equals(storage.getCatalog())) {
+            throw new SecurityException("Artifact revision scope differs from its admitted storage provider");
+        }
+        var settings = storage.getS3();
+        var location = ObjectLocation.forRoot(ArtifactStorageAuthorityContract.REVISION_PROFILE, StorageType.S3,
+                authority.getRootUri(), settings.getEndpoint(), settings.getRegion(), Map.of(),
+                Map.of("path-style-access", Boolean.toString(settings.getPathStyleAccess())));
+        if (!location.revisionScopeSha256().equals(
+                HexFormat.of().formatHex(authority.getExactRevisionScopeSha256().toByteArray()))) {
+            throw new SecurityException("Artifact revision scope differs from the actual admitted storage route");
         }
     }
 

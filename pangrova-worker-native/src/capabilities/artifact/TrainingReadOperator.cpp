@@ -68,7 +68,10 @@ void validate(const protocol::v2::TrainingReadDetail& read,
   require(!read.has_storage_authority() ||
       (read.storage_authority().has_catalog() && !context.storage_binding.empty() &&
        read.storage_authority().require_s3_version() ==
-           read.storage_authority().root_uri().starts_with("s3://")));
+           read.storage_authority().root_uri().starts_with("s3://") &&
+       (read.storage_authority().exact_revision_scope_sha256().empty() ||
+        (read.storage_authority().require_s3_version() &&
+         read.storage_authority().exact_revision_scope_sha256().size() == 32))));
   const auto expected = read.range_stop() - read.range_start();
   uint64_t bytes = 0, rows = 0;
   std::unordered_set<std::string> object_ids, source_ids;

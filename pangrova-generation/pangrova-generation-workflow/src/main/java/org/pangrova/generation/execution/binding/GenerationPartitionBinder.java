@@ -288,7 +288,7 @@ public final class GenerationPartitionBinder {
                 .setSizeBytes(output.sizeBytes())
                 .setChecksum(checksumFromHex(output.checksumSha256()))
                 .setEncryptionKeyRef(output.encryptionKeyRef())
-                .setS3VersionId(output.s3VersionId())
+                .setS3VersionId(output.wireS3VersionId())
                 .setObjectRole(output.objectRole())
                 .setSourceObjectId(output.sourceObjectId())
                 .setRowCount(output.rowCount())

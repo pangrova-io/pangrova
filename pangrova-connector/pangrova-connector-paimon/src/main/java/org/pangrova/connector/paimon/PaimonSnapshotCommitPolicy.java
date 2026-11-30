@@ -6,6 +6,12 @@ import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.Serializa
 import org.apache.paimon.utils.JsonSerdeUtil;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.PaimonCatalogProposal;
+import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
+import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
+import org.pangrova.protocol.checksum.ProtocolChecksums;
+import org.pangrova.connector.paimon.handle.PaimonOutputTableHandle;
+import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 
 import java.io.IOException;
 import java.io.OutputStream;
@@ -25,9 +31,10 @@ import java.util.UUID;
  * Private conformance contract for a catalog-managed Paimon object table.
  * A binding is NOT a physical commit, retention pin, or authorization. Only the catalog
  * that owns the snapshot pointer may call the decision under its own publication transaction.
- * No public SDK, catalog or file-system route installs this candidate.
+ * No public SDK or storage route installs this internal authority.
  */
-final class PaimonSnapshotCommitPolicy {
+@org.pangrova.common.api.annotation.Internal
+public final class PaimonSnapshotCommitPolicy {
     private static final String PREFIX = "pangrova.snapshot-cas.v1.";
     private static final String PARENT = PREFIX + "parent";
     private static final String MEMBERS = PREFIX + "members";
@@ -36,8 +43,9 @@ final class PaimonSnapshotCommitPolicy {
     private PaimonSnapshotCommitPolicy() {}
 
     /** Trusted catalog values, not re-resolved from the request. Revision must rotate even on rollback. */
-    record Head(UUID tableId, String branch, String tableRoot, String namespaceId, UUID revision, long snapshotId) {
-        Head {
+    public record Head(UUID tableId, String branch, String tableRoot, String namespaceId, UUID revision,
+            long snapshotId) {
+        public Head {
             Objects.requireNonNull(tableId);
             Objects.requireNonNull(revision);
             checkedBytes(branch);
@@ -61,7 +69,7 @@ final class PaimonSnapshotCommitPolicy {
     }
 
     /** Only the closure/receipt merge below can produce this attestation. */
-    static final class Membership {
+    public static final class Membership {
         private final CatalogObjectMembership objects;
         private final Map<String, Long> immediate;
 
@@ -75,7 +83,7 @@ final class PaimonSnapshotCommitPolicy {
      * Merge independently enumerated format closure and trusted receipts. Require direct SDK
      * roots even for an empty data table; retain only the constant-sized root map.
      */
-    static Membership membership(Head head, Snapshot snapshot, Iterator<String> requiredObjects,
+    public static Membership membership(Head head, Snapshot snapshot, Iterator<String> requiredObjects,
             Iterator<CatalogObjectMembership.Receipt> receipts) {
         var immediate = roots(head, snapshot);
         var outstanding = new HashMap<>(immediate);
@@ -93,8 +101,8 @@ final class PaimonSnapshotCommitPolicy {
     }
 
     /** Sealed once by the authorized prepare path; read from immutable redo, never inferred at commit. */
-    record Claim(String journalFingerprint, String requestSha256) {
-        Claim {
+    public record Claim(String journalFingerprint, String requestSha256) {
+        public Claim {
             if (!Sha256Digests.isSha256Hex(journalFingerprint) || !Sha256Digests.isSha256Hex(requestSha256)) {
                 throw new IllegalArgumentException("Unsealed Paimon catalog write claim");
             }
@@ -102,7 +110,7 @@ final class PaimonSnapshotCommitPolicy {
     }
 
     /** Binds every typed wire field including snapshot counters and partition statistics, not just the roots. */
-    static String requestDigest(CommitTableRequest request) {
+    public static String requestDigest(CommitTableRequest request) {
         var digest = Sha256Digests.sha256();
         field(digest, checkedBytes("paimon-1.4.1-catalog-request-v1"));
         try (var output = new DigestOutputStream(OutputStream.nullOutputStream(), digest)) {
@@ -114,8 +122,98 @@ final class PaimonSnapshotCommitPolicy {
         return HexFormat.of().formatHex(digest.digest());
     }
 
+    /** Only the format can construct the canonical request after checking the durable write seal and exact closure. */
+    public static PaimonCatalogProposal proposal(Head parent, Claim seal, Membership closure,
+            CommitTableRequest request) {
+        requireApplicable(parent, seal, closure, request);
+        var out = new BoundedRequest();
+        try {
+            JsonSerdeUtil.OBJECT_MAPPER_INSTANCE.writer().with(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS)
+                    .writeValue(out, request);
+        } catch (IOException failure) {
+            throw new UncheckedIOException("Cannot encode bounded Paimon catalog request", failure);
+        }
+        return new PaimonCatalogProposal(parent.tableId(), parent.branch(), parent.scope(), parent.revision(),
+                parent.snapshotId(), seal.journalFingerprint(), seal.requestSha256(), out.toByteArray(),
+                closure.objects.digest(parent.scope()));
+    }
+
+    /** Revalidates authoritative journal bytes and catalog-held schema, not a caller's reconstructed handle. */
+    public static void verifyJournalTarget(WriteCommitEntry intent, PaimonCatalogProposal proposal,
+            SourceCatalogDeclaration expected, long schemaId, String schemaFingerprint) {
+        var handle = journalHandle(intent, expected);
+        var request = JsonSerdeUtil.fromJson(new String(proposal.requestWire(), StandardCharsets.UTF_8),
+                CommitTableRequest.class);
+        var target = new Head(proposal.tableUuid(), proposal.branch(), proposal.scope().tableRoot(),
+                proposal.scope().namespaceId(), proposal.parentRevision(), proposal.parentSnapshot());
+        var snapshot = Objects.requireNonNull(request.getSnapshot());
+        if (!supportsIntent(intent, target, snapshot) || !matchesHandle(handle, intent, target, schemaFingerprint)
+                || schemaId != snapshot.schemaId() || !target.tableId().toString().equals(request.getTableId())
+                || !proposal.requestDigest().equals(requestDigest(request))
+                || !matchesSnapshot(intent, target, proposal, snapshot)) {
+            throw new IllegalArgumentException("Prepared Paimon request differs from its authoritative write target");
+        }
+    }
+
+    private static PaimonOutputTableHandle journalHandle(WriteCommitEntry intent, SourceCatalogDeclaration expected) {
+        var wire = PaimonWriteLifecycle.parseWriteBinding(intent.writeOutputBinding());
+        var bound = wire.getConnector();
+        var catalog = bound.getCatalog();
+        var output = bound.getOutputHandle();
+        if (!wire.hasConnector() || !"paimon".equals(catalog.getConnectorProvider())
+                || !expected.deployment().catalog().equals(catalog.getCatalogName())
+                || expected.deployment().revision() != catalog.getCatalogRevision()
+                || !expected.deployment().incarnation().equals(catalog.getCatalogIncarnationId())
+                || !"paimon".equals(expected.provider())
+                || !CatalogDeploymentFingerprint.matches(catalog.getConfigurationFingerprint(), expected)
+                || !ProtocolChecksums.sha256(output.getPayload()).equals(output.getPayloadChecksum())) {
+            throw new IllegalArgumentException("Unsupported or stale Paimon catalog journal deployment");
+        }
+        return PaimonWriteLifecycle.boundHandle(wire);
+    }
+
+    private static boolean supportsIntent(WriteCommitEntry intent, Head target, Snapshot snapshot) {
+        return "main".equals(target.branch()) && "INSERT".equals(intent.writeMode()) && intent.copyFile() == null
+                && intent.cdcSource() == null && snapshot.commitKind() == Snapshot.CommitKind.APPEND;
+    }
+
+    private static boolean matchesHandle(PaimonOutputTableHandle handle, WriteCommitEntry intent,
+            Head target, String schemaFingerprint) {
+        return handle.tableUuid().equals(target.tableId().toString())
+                && handle.tableLocation().equals(target.tableRoot())
+                && handle.targetTable().orElseThrow().toString().equals(intent.tableName())
+                && handle.schemaFingerprint().equals(schemaFingerprint) && handle.writeMode().equals(intent.writeMode())
+                && handle.baseSnapshotId() == intent.baseSnapshotId();
+    }
+
+    private static boolean matchesSnapshot(WriteCommitEntry intent, Head target, PaimonCatalogProposal proposal,
+            Snapshot snapshot) {
+        return snapshot.version() == 3 && snapshot.id() == target.snapshotId() + 1
+                && intent.commitFingerprint().equals(snapshot.commitUser()) && snapshot.properties() != null
+                && target.commitment().equals(snapshot.properties().get(PARENT))
+                && proposal.membershipDigest().equals(snapshot.properties().get(MEMBERS));
+    }
+
+    private static final class BoundedRequest extends java.io.ByteArrayOutputStream {
+        @Override public synchronized void write(int value) {
+            limit(1);
+            super.write(value);
+        }
+
+        @Override public synchronized void write(byte[] bytes, int start, int length) {
+            limit(length);
+            super.write(bytes, start, length);
+        }
+
+        private void limit(int amount) {
+            if (amount < 0 || amount > PaimonCatalogProposal.MAX_WIRE_BYTES - count) {
+                throw new IllegalArgumentException("Paimon catalog request exceeds the retained wire limit");
+            }
+        }
+    }
+
     /** These properties travel inside the Paimon 1.4.1 snapshot without adding a second pointer. */
-    static Map<String, String> properties(Head planned, Membership members) {
+    public static Map<String, String> properties(Head planned, Membership members) {
         return Map.of(PARENT, planned.commitment(), MEMBERS, members.objects.digest(planned.scope()));
     }
 

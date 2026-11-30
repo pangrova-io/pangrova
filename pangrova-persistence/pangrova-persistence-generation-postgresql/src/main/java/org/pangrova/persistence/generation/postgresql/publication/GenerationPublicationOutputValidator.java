@@ -8,6 +8,7 @@ import org.pangrova.generation.api.enums.GenerationGraphPurpose;
 import org.pangrova.generation.api.graph.GenerationStageGraph;
 import org.pangrova.generation.api.graph.GenerationStageGraph.StagePlan;
 import org.pangrova.generation.api.output.GenerationOutput;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.generation.api.enums.GenerationOutputScope;
 import org.pangrova.generation.api.enums.GenerationPageKind;
 import org.pangrova.generation.codec.format.BuiltInGenerationOutputFormats;
@@ -109,8 +110,9 @@ final class GenerationPublicationOutputValidator {
         try (PreparedStatement statement = connection.prepareStatement("""
                 SELECT p.page_id,p.page_kind,o.object_id,o.opaque_uri,o.object_role,
                        o.source_object_id,o.object_ordinal,o.object_scope,o.size_bytes,
-                       o.row_count,o.checksum_sha256,o.encryption_key_ref,o.s3_version_id,p.state,
-                       p.stage_id,p.partition_id
+                       o.row_count,o.checksum_sha256,o.encryption_key_ref,o.s3_version_id,
+                       o.exact_revision_provider,o.exact_revision_scope_sha256,o.exact_revision_key,
+                       o.exact_revision_version,p.state,p.stage_id,p.partition_id
                 FROM artifact_build_pages p LEFT JOIN artifact_build_outputs o
                   ON p.tenant_id=o.tenant_id AND p.job_id=o.job_id AND p.page_id=o.page_id
                 WHERE p.tenant_id=? AND p.job_id=?
@@ -168,7 +170,10 @@ final class GenerationPublicationOutputValidator {
                 result.getInt(column++), GenerationOutputScope.valueOf(result.getString(column++)),
                 result.getLong(column++), result.getLong(column++),
                 result.getString(column++), result.getString(column++),
-                java.util.Objects.toString(result.getString(column), ""));
+                java.util.Objects.toString(result.getString(column), ""),
+                ExactObjectRevision.restore(result.getString("exact_revision_provider"),
+                        result.getString("exact_revision_scope_sha256"), result.getString("exact_revision_key"),
+                        result.getString("exact_revision_version"), result.getLong("size_bytes")));
         return new PageOutput(pageId, kind, output, result.getInt("stage_id"));
     }
 
@@ -178,6 +183,10 @@ final class GenerationPublicationOutputValidator {
             Map<Integer, TabularOutputCohortContract> ordered) throws SQLException {
         GenerationOutputFormat contract = BuiltInGenerationOutputFormats.require(
                 job.formatId(), job.artifactType());
+        if (outputs.stream().anyMatch(page ->
+                !ordered.containsKey(page.stageId()) && page.output().exactRevision().isPresent())) {
+            throw new IllegalStateException("Artifact revision lacks its authorized durable write cohort");
+        }
         Map<String, List<PageOutput>> pages = outputs.stream().collect(
                 Collectors.groupingBy(PageOutput::pageId, LinkedHashMap::new, Collectors.toList()));
         if (relational) {

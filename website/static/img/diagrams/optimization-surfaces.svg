@@ -26,7 +26,7 @@
 <text x="644" y="172" font-size="19" font-weight="700" fill="#94A3B8">TARGET DESIGN</text>
 <rect x="650" y="195" width="460" height="90" rx="13" fill="#FFFFFF" stroke="#E2E8F0" filter="url(#shadow)"/>
 <rect x="650" y="195" width="5" height="90" rx="2.5" fill="#94A3B8"/>
-<text x="670" y="223" font-size="16.5" font-weight="700" fill="#111827">Result cache and semantic cache</text>
+<text x="670" y="223" font-size="16.5" font-weight="700" fill="#111827">Query result cache</text>
 <text x="670" y="247" font-size="13.5" fill="#64748B">Evidence and invalidation design only</text>
 <rect x="650" y="305" width="460" height="90" rx="13" fill="#FFFFFF" stroke="#E2E8F0" filter="url(#shadow)"/>
 <rect x="650" y="305" width="5" height="90" rx="2.5" fill="#94A3B8"/>

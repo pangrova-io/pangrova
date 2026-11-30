@@ -3,6 +3,7 @@ package org.pangrova.filesystem.s3.object;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.exception.PangrovaException;
+import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
@@ -14,14 +15,19 @@ import software.amazon.awssdk.services.s3.S3AsyncClientBuilder;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.S3ClientBuilder;
 import software.amazon.awssdk.services.s3.S3Configuration;
+import software.amazon.awssdk.services.s3.S3ServiceClientConfiguration;
+import software.amazon.awssdk.services.s3.S3Utilities;
 
 import java.io.Serializable;
 import java.net.URI;
 import java.util.Set;
+import java.util.Optional;
 
 /** S3 transport configuration only; callers retain their operation-specific retry and client ownership. */
 public final class S3SdkClients {
     private static final int MAX_PORT = 65535;
+    private static final String DEFAULT_REGION = "us-east-1";
+    private static final String ROUTE_PROBE_KEY = "__pangrova_route_probe__";
     private static final Set<String> EXPLICIT_KEYS = Set.of("access-key-id", "secret-access-key", "session-token");
 
     private S3SdkClients() {}
@@ -33,6 +39,57 @@ public final class S3SdkClients {
                 .serviceConfiguration(configuration(pathStyle));
         if (endpoint != null) builder.endpointOverride(endpoint);
         return builder;
+    }
+
+    /** Opens an owned SDK client only when the SDK's effective routing matches the declared profile. */
+    public static S3Client openSync(S3ClientBuilder builder, StorageProfile profile) {
+        if (profile.type() != StorageType.S3) throw unavailable("Expected an S3 storage profile");
+        return openSync(builder, profile.bucket(), region(profile), endpoint(profile), profile.isPathStyleAccess());
+    }
+
+    /** Opens an owned SDK client for an explicitly configured backend, preserving caller retry policy. */
+    public static S3Client openSync(S3ClientBuilder builder, String bucket, String region, URI endpoint,
+            boolean pathStyle) {
+        S3Client client = builder.build();
+        try {
+            requireRoute(client.serviceClientConfiguration(), client.utilities(), bucket, region, endpoint, pathStyle);
+            return client;
+        } catch (RuntimeException | Error failure) {
+            ResourceCloser.closeOnFailure(failure, client);
+            throw failure;
+        }
+    }
+
+    /** Checks a borrowed client without closing it or issuing any storage request. */
+    public static void requireRoute(S3Client client, StorageProfile profile) {
+        if (profile.type() != StorageType.S3) throw unavailable("Expected an S3 storage profile");
+        requireRoute(client.serviceClientConfiguration(), client.utilities(), profile.bucket(),
+                region(profile), endpoint(profile), profile.isPathStyleAccess());
+    }
+
+    private static String region(StorageProfile profile) {
+        return profile.region().isEmpty() ? DEFAULT_REGION : profile.region();
+    }
+
+    private static URI endpoint(StorageProfile profile) {
+        return profile.endpoint().isEmpty() ? null : URI.create(profile.endpoint());
+    }
+
+    private static void requireRoute(S3ServiceClientConfiguration actual, S3Utilities actualUtilities,
+            String bucket, String region, URI endpoint, boolean pathStyle) {
+        // SDK endpoint overrides can be inherited from environment or shared AWS profiles.
+        // An implicit override must never masquerade as the configured default AWS route.
+        if (!region.equals(actual.region().id()) || !Optional.ofNullable(endpoint).equals(actual.endpointOverride())) {
+            throw unavailable("Effective S3 client endpoint or region differs from the declared storage route");
+        }
+        var declared = S3Utilities.builder().region(Region.of(region)).s3Configuration(configuration(pathStyle))
+                .dualstackEnabled(false).fipsEnabled(false);
+        if (endpoint != null) declared.endpoint(endpoint);
+        var expectedUrl = declared.build().getUrl(request -> request.bucket(bucket).key(ROUTE_PROBE_KEY));
+        var actualUrl = actualUtilities.getUrl(request -> request.bucket(bucket).key(ROUTE_PROBE_KEY));
+        if (!URI.create(expectedUrl.toExternalForm()).equals(URI.create(actualUrl.toExternalForm()))) {
+            throw unavailable("Effective S3 bucket addressing differs from the declared storage route");
+        }
     }
 
     private static S3AsyncClientBuilder asyncBuilder(String region, URI endpoint, boolean pathStyle,
@@ -81,13 +138,14 @@ public final class S3SdkClients {
                 || !Set.of("", "/").contains(endpoint.getRawPath())) {
             throw unavailable("Explicit S3 client endpoint must be an origin");
         }
-        return new Explicit(profile.endpoint(), profile.region(), profile.isPathStyleAccess(),
+        return new Explicit(profile.bucket(), profile.endpoint(), profile.region(), profile.isPathStyleAccess(),
                 profile.accessKeyId(), profile.secretAccessKey(), profile.sessionToken());
     }
 
     /** Serializable supplier state for one explicitly authorized official SDK client. */
     public static final class Explicit implements Serializable {
         private static final long serialVersionUID = 1L;
+        private final String bucket;
         private final String endpoint;
         private final String region;
         private final boolean pathStyle;
@@ -95,8 +153,9 @@ public final class S3SdkClients {
         private final String secretKey;
         private final String token;
 
-        private Explicit(String endpoint, String region, boolean pathStyle,
+        private Explicit(String bucket, String endpoint, String region, boolean pathStyle,
                 String accessKey, String secretKey, String token) {
+            this.bucket = bucket;
             this.endpoint = endpoint;
             this.region = region;
             this.pathStyle = pathStyle;
@@ -109,13 +168,21 @@ public final class S3SdkClients {
         public S3Client sync() {
             var builder = syncBuilder(region, URI.create(endpoint), pathStyle,
                     credentials(accessKey, secretKey, token));
-            return builder.build();
+            return openSync(builder, bucket, region, URI.create(endpoint), pathStyle);
         }
 
         /** Fresh async client owned by the streaming format implementation. */
         public S3AsyncClient async() {
-            return asyncBuilder(region, URI.create(endpoint), pathStyle, credentials(accessKey, secretKey, token))
-                    .build();
+            URI origin = URI.create(endpoint);
+            var client = asyncBuilder(region, origin, pathStyle, credentials(accessKey, secretKey, token)).build();
+            try {
+                requireRoute(client.serviceClientConfiguration(), client.utilities(),
+                        bucket, region, origin, pathStyle);
+                return client;
+            } catch (RuntimeException | Error failure) {
+                ResourceCloser.closeOnFailure(failure, client);
+                throw failure;
+            }
         }
 
         @Override public String toString() { return "ExplicitS3Client[REDACTED]"; }

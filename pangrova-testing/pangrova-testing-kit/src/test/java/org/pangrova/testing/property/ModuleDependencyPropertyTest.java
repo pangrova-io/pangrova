@@ -48,6 +48,15 @@ class ModuleDependencyPropertyTest {
     private static final Model MODEL = Model.load(ROOT);
 
     @Test
+    void catalogPersistenceConsumesOnlyCanonicalCatalogContractsFromProtocol() {
+        String storage = "pangrova-persistence-catalog-postgresql";
+        String protocol = "pangrova-protocol";
+        var policy = MODEL.policies().get(storage);
+        assertThat(policy.friendExports().get(protocol)).containsExactly("org.pangrova.protocol.catalog");
+        assertFriendExport(MODEL, policy, protocol); // Includes fully qualified source references, not just imports.
+    }
+
+    @Test
     void coordinatorProductionClosureExcludesWorkerRuntime() {
         Set<String> forbidden = Set.of("pangrova-worker", "pangrova-server-worker", "pangrova-native-bundle");
         for (String root : List.of("pangrova-coordination-control", "pangrova-server-coordinator")) {

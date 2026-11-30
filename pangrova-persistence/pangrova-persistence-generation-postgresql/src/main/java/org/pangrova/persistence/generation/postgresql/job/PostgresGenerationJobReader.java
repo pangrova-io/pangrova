@@ -85,7 +85,9 @@ final class PostgresGenerationJobReader extends PostgresGenerationJobStoreTransi
             List<GenerationOutput> outputs = new ArrayList<>();
             try (PreparedStatement statement = connection.prepareStatement(
                     "SELECT object_id,opaque_uri,object_role,source_object_id,object_ordinal,object_scope,"
-                            + "size_bytes,row_count,checksum_sha256,encryption_key_ref,s3_version_id "
+                            + "size_bytes,row_count,checksum_sha256,encryption_key_ref,s3_version_id,"
+                            + "exact_revision_provider,exact_revision_scope_sha256,"
+                            + "exact_revision_key,exact_revision_version "
                             + "FROM artifact_build_outputs WHERE tenant_id=? AND job_id=? "
                             + "ORDER BY page_id,object_ordinal")) {
                 statement.setString(1, tenantId);

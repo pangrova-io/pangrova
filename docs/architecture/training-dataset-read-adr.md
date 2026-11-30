@@ -19,6 +19,28 @@ must agree. A same-name replacement cannot satisfy the original read. Retiring t
 original Dataset can release only that incarnation’s hold, after its retention and
 reader-drain barriers. Session/clock-dependent SQL does not qualify for replay.
 
+## What a retained source receipt proves
+
+The logical catalog records the version selectors. A separate physical receipt binds each
+source's qualified name, format, table incarnation, schema, deployment, selected read
+identity and connector owner. The two source sets must match exactly. They are not a
+promise of ordered output or permission to bypass current source policies.
+
+| Enrollment | Lifecycle in this revision | Public read contract |
+|---|---|---|
+| Existing scalar version | Preserve its previous proof; never synthesize historical manifest evidence. | Unchanged. |
+| One qualified source | Record and reconfirm the exact selection; retirement releases only its own hold. | Existing single-source strategies only. |
+| Two to sixteen sources | Atomically reserve all authorized intents; confirm and retire individual owners. A lost acknowledgement stays unresolved unless the connector can terminally fence that owner. | No publication, export or read. Independent split/replay and multi-source SQL still require separate qualification. |
+
+The ordinary query compiler can verify an exact, bounded source set. It rejects omitted,
+extra, repeated or substituted scans; each stage independently validates its subset against
+the same plan and the current tenant-visible catalog deployment. This is a read-safety
+primitive, not public multi-source SQL admission or a proof of deterministic row order.
+
+A failed connector operation never certifies the other sources. Cleanup waits for retention
+and read drain; an unavailable catalog does not prevent independent eligible owners from
+being released. The version cannot complete retirement until every owner is proved clear.
+
 ## Decision
 
 A dataset version is an immutable **logical** definition: authenticated source

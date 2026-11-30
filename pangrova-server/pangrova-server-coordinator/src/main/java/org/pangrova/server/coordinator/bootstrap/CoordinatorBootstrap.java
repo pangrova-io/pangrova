@@ -22,6 +22,7 @@ import org.pangrova.metadata.catalog.federation.PluginFederationHandleFactory;
 import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.coordinator.worker.WorkerManager;
 import org.pangrova.persistence.ai.postgresql.controlplane.AiInfrastructureStores;
+import org.pangrova.persistence.ai.postgresql.controlplane.DataCatalogStores;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.persistence.jdbc.datasource.PooledDataSourceFactory;
 import org.pangrova.persistence.streaming.postgresql.JdbcRunningStreamFeed;
@@ -69,7 +70,8 @@ public final class CoordinatorBootstrap {
     private NativeDatasetControlBootstrap nativeDatasetControl;
     private DataSource metadataDataSource;
     private org.pangrova.persistence.coordination.api.membership.CoordinatorRegistry coordinatorRegistry;
-    private AiInfrastructureStores aiInfrastructureStores;
+    private DataCatalogStores dataCatalogStores;
+    private AiInfrastructureStores legacyInfrastructureStores;
     private org.pangrova.persistence.coordination.api.lease.DistributedLease distributedLease;
     private org.pangrova.persistence.coordination.api.provider.CoordinationProvider coordinationProvider;
     private SecurityBootstrap security;
@@ -213,7 +215,7 @@ public final class CoordinatorBootstrap {
                 security.accessControl(),
                 metadataBootstrap, moduleBootstrap, metadataDataSource, streamingBootstrap,
                 ha.haService(),
-                secretResolver, aiInfrastructureStores, modelAuthority);
+                secretResolver, dataCatalogStores, modelAuthority);
     }
 
     private HttpBootstrap buildHttpBootstrap() {
@@ -347,8 +349,9 @@ public final class CoordinatorBootstrap {
             SchemaMigrationRunner.migrate(metadataDataSource);
             coordinatorRegistry = java.util.Objects.requireNonNull(coordinationProvider.registry(),
                     "coordinator registry");
-            aiInfrastructureStores = AiInfrastructureStores.jdbc(
+            dataCatalogStores = DataCatalogStores.jdbc(
                     metadataDataSource, artifactStores.builds(metadataDataSource));
+            legacyInfrastructureStores = null;
             var deployments = new PostgresCatalogDeploymentRepository(metadataDataSource);
             var tables = new PostgresTableProjectionRepository(metadataDataSource);
             var projections = new PostgresMetadataProjectionTransactions(metadataDataSource);
@@ -578,7 +581,16 @@ public final class CoordinatorBootstrap {
         return observability != null ? observability.tracingProvider() : null;
     }
     public MetadataBootstrap getMetadataBootstrap() { return metadataBootstrap; }
-    public AiInfrastructureStores getAiInfrastructureStores() { return aiInfrastructureStores; }
+    /** Explicit backward-compatible Java access; not assembled or exposed by the storage server runtime. */
+    @Deprecated(forRemoval = false)
+    public synchronized AiInfrastructureStores getAiInfrastructureStores() {
+        if (dataCatalogStores == null) return null;
+        if (legacyInfrastructureStores == null) {
+            legacyInfrastructureStores = AiInfrastructureStores.compatibilityView(
+                    metadataDataSource, dataCatalogStores);
+        }
+        return legacyInfrastructureStores;
+    }
     DataSource metadataDataSource() { return metadataDataSource; }
     TransportServerLifecycle getCoordinatorTransportServer() {
         return query != null ? query.coordinatorTransportServer() : null;

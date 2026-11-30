@@ -42,6 +42,9 @@ final class OssHttpFixture implements AutoCloseable {
     volatile boolean versionedMode;
     volatile boolean filePlaneMode;
     volatile boolean forgedRangeStatus;
+    volatile boolean ignoreExactDelete;
+    volatile boolean absentDeleteMarker;
+    volatile String missingVersionCode = "NoSuchVersion";
     final Map<String, Map<Integer, byte[]>> multipart = new ConcurrentHashMap<>();
     final AtomicInteger abortedUploads = new AtomicInteger();
     volatile String deleteVersion;
@@ -75,7 +78,9 @@ final class OssHttpFixture implements AutoCloseable {
             server.start();
             endpoint = URI.create("https://localhost:" + server.getAddress().getPort());
         } catch (Exception | Error failure) {
-            try { close(); } catch (Exception | Error cleanup) {
+            try {
+                close();
+            } catch (Exception | Error cleanup) {
                 if (cleanup != failure) failure.addSuppressed(cleanup);
             }
             throw failure;
@@ -91,6 +96,9 @@ final class OssHttpFixture implements AutoCloseable {
         versionedMode = false;
         filePlaneMode = false;
         forgedRangeStatus = false;
+        ignoreExactDelete = false;
+        absentDeleteMarker = false;
+        missingVersionCode = "NoSuchVersion";
         multipart.clear();
         abortedUploads.set(0);
         deleteVersion = null;
@@ -142,16 +150,13 @@ final class OssHttpFixture implements AutoCloseable {
             String version = query != null && query.startsWith("versionId=")
                     ? query.substring("versionId=".length()) : null;
             if (versionedMode && version != null && "DELETE".equals(exchange.getRequestMethod())) {
-                deletes.incrementAndGet();
-                immutableVersions.remove(key + "#" + version);
-                exchange.getResponseHeaders().set("x-oss-version-id", deleteVersion == null ? version : deleteVersion);
-                exchange.sendResponseHeaders(204, -1);
+                exactDelete(exchange, key, version);
                 return;
             }
             Stored object = versionedMode && version != null
                     ? immutableVersions.get(key + "#" + version) : objects.get(key);
             if (object == null) {
-                error(exchange, 404, version == null ? "NoSuchKey" : "NoSuchVersion");
+                missingObject(exchange, version);
                 return;
             }
             object.metadata().forEach((name, value) -> exchange.getResponseHeaders().set("x-oss-meta-" + name, value));
@@ -193,6 +198,18 @@ final class OssHttpFixture implements AutoCloseable {
                 exchange.getResponseBody().write(object.bytes());
             }
         }
+    }
+
+    private void exactDelete(HttpExchange exchange, String key, String version) throws IOException {
+        deletes.incrementAndGet();
+        if (!ignoreExactDelete) immutableVersions.remove(key + "#" + version);
+        exchange.getResponseHeaders().set("x-oss-version-id", deleteVersion == null ? version : deleteVersion);
+        exchange.sendResponseHeaders(204, -1);
+    }
+
+    private void missingObject(HttpExchange exchange, String version) throws IOException {
+        if (absentDeleteMarker) exchange.getResponseHeaders().set("x-oss-delete-marker", "true");
+        error(exchange, 404, version == null ? "NoSuchKey" : missingVersionCode);
     }
 
     private void put(HttpExchange exchange, String key) throws IOException {
@@ -377,9 +394,14 @@ final class OssHttpFixture implements AutoCloseable {
                     }
                 }, authority}) {
             if (owner == null) continue;
-            try { owner.close(); } catch (Exception | Error cleanup) {
-                if (failure == null) failure = cleanup;
-                else if (failure != cleanup) failure.addSuppressed(cleanup);
+            try {
+                owner.close();
+            } catch (Exception | Error cleanup) {
+                if (failure == null) {
+                    failure = cleanup;
+                } else if (failure != cleanup) {
+                    failure.addSuppressed(cleanup);
+                }
             }
         }
         if (failure instanceof Exception checked) throw checked;
@@ -388,6 +410,7 @@ final class OssHttpFixture implements AutoCloseable {
 
     record Stored(byte[] bytes, long length, Map<String, String> metadata,
                   String encryption, String kmsKey, String version) {}
+
     record PutEvidence(String key, String authorization, String forbidOverwrite, String md5, String length) {}
 
     static final class BodyBlock implements AutoCloseable {

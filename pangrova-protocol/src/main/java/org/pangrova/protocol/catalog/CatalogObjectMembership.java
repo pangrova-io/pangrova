@@ -68,6 +68,16 @@ public final class CatalogObjectMembership {
      * object its length-prefixed URI and version, u64 byte size, and 32 raw SHA-256 bytes.
      */
     public static CatalogObjectMembership verify(Scope scope, Iterator<Required> selected, Iterator<Receipt> trusted) {
+        return consume(scope, Objects.requireNonNull(selected), trusted);
+    }
+
+    /** Recompute the digest of rows retained by the catalog, not a substitute for format closure discovery. */
+    public static CatalogObjectMembership retained(Scope scope, Iterator<Receipt> trusted) {
+        return consume(scope, null, trusted);
+    }
+
+    private static CatalogObjectMembership consume(Scope scope, Iterator<Required> selected,
+            Iterator<Receipt> trusted) {
         Objects.requireNonNull(scope);
         String scheme = URI.create(scope.tableRoot()).getScheme();
         var hash = Sha256Digests.sha256();
@@ -75,17 +85,19 @@ public final class CatalogObjectMembership {
         field(hash, bytes(scope.namespaceId()));
         field(hash, bytes(scope.tableRoot()));
         byte[] previous = null;
-        while (selected.hasNext()) {
-            Required item = selected.next();
-            byte[] path = bytes(CatalogObjectScope.object(scheme, scope.tableRoot(), item.uri()));
+        while (trusted.hasNext()) {
+            if (selected != null && !selected.hasNext()) {
+                throw new IllegalArgumentException("Unselected immutable object receipts");
+            }
+            var member = trusted.next();
+            var required = selected == null ? new Required(member.uri(), member.bytes()) : selected.next();
+            if (!scope.namespaceId().equals(member.namespaceId()) || !required.uri().equals(member.uri())
+                    || (required.expectedBytes() >= 0 && required.expectedBytes() != member.bytes())) {
+                throw new IllegalArgumentException("Object receipt does not match closure or namespace");
+            }
+            byte[] path = bytes(CatalogObjectScope.object(scheme, scope.tableRoot(), required.uri()));
             if (previous != null && Arrays.compareUnsigned(previous, path) >= 0) {
                 throw new IllegalArgumentException("Closure must contain unique ordered object identities");
-            }
-            if (!trusted.hasNext()) throw new IllegalArgumentException("Missing immutable object receipt");
-            var member = trusted.next();
-            if (!scope.namespaceId().equals(member.namespaceId()) || !item.uri().equals(member.uri())
-                    || (item.expectedBytes() >= 0 && item.expectedBytes() != member.bytes())) {
-                throw new IllegalArgumentException("Object receipt does not match closure or namespace");
             }
             field(hash, path);
             field(hash, bytes(member.version()));
@@ -93,7 +105,9 @@ public final class CatalogObjectMembership {
             hash.update(HexFormat.of().parseHex(member.sha256()));
             previous = path;
         }
-        if (trusted.hasNext()) throw new IllegalArgumentException("Unselected immutable object receipts");
+        if (selected != null && selected.hasNext()) {
+            throw new IllegalArgumentException("Missing immutable object receipt");
+        }
         return new CatalogObjectMembership(scope, HexFormat.of().formatHex(hash.digest()));
     }
 

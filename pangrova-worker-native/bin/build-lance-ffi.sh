@@ -175,6 +175,18 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# Fast independent compatibility gate for the persisted V1 schema digest.
+# This does not change the production SDK or build a second Native runtime.
+if [[ "${CI:-}" == "true" || "${CI:-}" == "1" ]]; then
+  (
+    cd "${LANCE_FFI_DIR}"
+    export CARGO_TARGET_DIR="${LANCE_FFI_DIR}/target/schema-fence-proof"
+    host_target="$(detect_host_target)"
+    cargo test --locked --target "$host_target" --manifest-path schema-fence/Cargo.toml
+    cargo test --locked --target "$host_target" --manifest-path sdk-tests/schema-fence-modern/Cargo.toml
+  )
+fi
+
 # Execute builds
 if [ "${BUILD_ALL}" = true ]; then
   for t in "${ALL_TARGETS[@]}"; do

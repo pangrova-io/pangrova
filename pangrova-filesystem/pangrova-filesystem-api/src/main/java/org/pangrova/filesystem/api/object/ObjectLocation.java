@@ -1,9 +1,11 @@
 package org.pangrova.filesystem.api.object;
 
+import java.net.URI;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 import org.pangrova.common.crypto.Sha256Digests;
@@ -29,6 +31,26 @@ public record ObjectLocation(StorageProfile profile, String baseKey) {
     public ObjectLocation {
         Objects.requireNonNull(profile, "profile must not be null");
         baseKey = normalizeBase(baseKey, profile);
+    }
+
+    /** One canonical object-root route for independently resolved control and execution scopes. */
+    public static ObjectLocation forRoot(String scopeName, StorageType provider, String rootUri,
+            String endpoint, String region, Map<String, String> credentials, Map<String, String> options) {
+        URI root = URI.create(rootUri);
+        String path = root.getRawPath();
+        if ((provider != StorageType.S3 && provider != StorageType.OSS)
+                || root.getHost() == null || root.getRawUserInfo() != null || root.getPort() != -1
+                || root.getRawQuery() != null || root.getRawFragment() != null || path == null
+                || !path.startsWith("/") || !root.normalize().equals(root) || path.contains("//")) {
+            throw invalid("Exact object root requires a canonical remote URI");
+        }
+        String prefix = path.substring(1).replaceAll("/+$", "");
+        var profile = new StorageProfile(scopeName, provider, root.getRawAuthority(), prefix,
+                endpoint, region, credentials, options);
+        if (prefix.isEmpty() || !profile.matchesScheme(root.getScheme()) || !profile.isKeyWithinPrefix(prefix)) {
+            throw invalid("Exact object root differs from its provider and canonical key");
+        }
+        return new ObjectLocation(profile, prefix);
     }
 
     /** Resolves a user path to a bucket key, rejecting unsafe segments. */
@@ -99,9 +121,10 @@ public record ObjectLocation(StorageProfile profile, String baseKey) {
 
     /**
      * Versioned deterministic fingerprint of literal routing and scope. No credentials are included:
-     * a credential rotation does not change the object identity. This is not an authorization grant.
+     * a credential rotation does not change the object identity. Shared by exact revisions,
+     * scoped version listings and independently resolved artifact roots; not an authorization grant.
      */
-    private String revisionScopeSha256() {
+    public String revisionScopeSha256() {
         var digest = Sha256Digests.sha256();
         for (String field : List.of("pangrova-object-route-v1", profile.name(), profile.type().name(), profile.bucket(),
                 profile.prefix(), profile.endpoint(), profile.region(), baseKey,

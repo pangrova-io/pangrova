@@ -4,6 +4,7 @@
 #include "capabilities/capability/FunctionContractEncoding.h"
 #include "engine/resource/TaskObjectReadBudget.h"
 #include "engine/velox/plan/TrainingReadTaskContext.h"
+#include "pangrova/protocol/v2/task.pb.h"
 #include "velox/expression/FunctionRegistrySnapshot.h"
 
 namespace pangrova::velox::test {
@@ -89,5 +90,35 @@ TEST_F(VeloxPlanConverterTest, TrainingReadRequiresExactDirectTaskAndProjection)
   emitted.mutable_extension_leaf()->mutable_common()->mutable_emit()->add_output_mapping(0);
   EXPECT_THROW(converter.convert(serializePlan(emitted, {"text"}), {}, {}, nullptr, {}, 0, admission()),
       std::exception);
+}
+TEST_F(VeloxPlanConverterTest, TrainingReadRevisionScopeRequiresQualifiedExactProvider) {
+  VeloxPlanConverter converter(facebook::velox::exec::FunctionRegistrySnapshot::capture());
+  auto envelope = trainingReadEnvelope();
+  auto* read = envelope.mutable_training_read();
+  auto* authority = read->mutable_storage_authority();
+  authority->mutable_catalog()->set_catalog_name("lake");
+  authority->set_root_uri("s3://internal-artifacts/export");
+  authority->set_require_s3_version(true);
+  authority->set_exact_revision_scope_sha256(std::string(32, 'r'));
+  auto* object = read->mutable_object_ranges(0)->mutable_object();
+  object->set_opaque_uri("s3://internal-artifacts/export/object-1");
+  object->set_s3_version_id("immutable-version");
+  auto context = admission();
+  protocol::v2::ObjectStoreExecutionBinding scoped;
+  *scoped.mutable_catalog() = authority->catalog();
+  scoped.set_tenant_id("tenant");
+  scoped.set_warehouse_uri("s3://internal-artifacts");
+  auto* settings = scoped.mutable_s3();
+  settings->set_endpoint("https://localhost:9000");
+  settings->set_region("us-east-1");
+  settings->set_path_style_access(true);
+  settings->set_tls_enabled(true);
+  context->storage_binding = scoped.SerializeAsString();
+  EXPECT_NO_THROW(converter.convert(serializePlan(relation(envelope), {"text"}), {}, {}, nullptr, {}, 0, context));
+  authority->set_exact_revision_scope_sha256("partial");
+  EXPECT_THROW(converter.convert(serializePlan(relation(envelope), {"text"}), {}, {}, nullptr, {}, 0, context),
+      std::invalid_argument);
+  authority->clear_exact_revision_scope_sha256();
+  EXPECT_NO_THROW(converter.convert(serializePlan(relation(envelope), {"text"}), {}, {}, nullptr, {}, 0, context));
 }
 }  // namespace pangrova::velox::test

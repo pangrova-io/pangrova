@@ -142,23 +142,8 @@ public final class CompilationPhase implements QueryExecutionPhase {
     }
 
     private static void verifySnapshotReadFence(QuerySession session, PlannedQuery plan, SqlCompiler compiler) {
-        session.snapshotReadFence().ifPresent(fence -> {
-            var sources = plan.splitSources();
-            if (sources.size() != 1) {
-                throw new IllegalStateException("Immutable snapshot read requires its exact source");
-            }
-            var source = sources.get(0);
-            var sourceKey = org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors.tableKey(
-                    source.catalogName(), source.schemaName(), source.tableName());
-            var binding = source.readBinding().orElseThrow(
-                    () -> new IllegalStateException("Immutable snapshot read lost its connector binding"));
-            if (!fence.source().equals(sourceKey) || !fence.sourceIdentity().equals(binding.sourceIdentity())
-                    || binding.snapshotId().isEmpty() || binding.snapshotId().orElseThrow() != fence.snapshot()
-                    || !fence.planSha256().equals(org.pangrova.common.crypto.Sha256Digests.sha256Hex(
-                            plan.serializeValidated(compiler)))) {
-                throw new IllegalStateException("Immutable snapshot read plan or selected source changed");
-            }
-        });
+        session.snapshotReadFence().ifPresent(fence ->
+                org.pangrova.coordinator.query.execution.split.RetainedScanEvidence.requirePlan(fence, plan, compiler));
     }
 
     @Override

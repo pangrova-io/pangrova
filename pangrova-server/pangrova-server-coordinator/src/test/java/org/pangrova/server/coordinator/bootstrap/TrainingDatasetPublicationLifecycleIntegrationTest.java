@@ -14,6 +14,8 @@ import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.PinState;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.State;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.coordinator.testinfra.CoordinatorGenerationExecutionFixtures;
 import org.pangrova.coordinator.testinfra.ModelAuthorityFixtures;
@@ -85,6 +87,11 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
     }
 
     @Test
+    void providerNeutralWriteReceiptIsPersistedInOwnerAndPublicationFlow() throws Exception {
+        verifyExactRevisionLifecycle(MigratedPostgres.create());
+    }
+
+    @Test
     void legacyFeatureViewStillRejectsMultiObjectWorkUnit() throws Exception {
         verifyLegacySingleton(MigratedPostgres.create());
     }
@@ -120,7 +127,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                     0, GenerationOutputScope.WORK_UNIT, 7, 3, SHA, "");
             var second = new GenerationOutput("legacy-two", job.stagingUri() + "/two", "TABULAR_DATA", "terminal-0",
                     1, GenerationOutputScope.WORK_UNIT, 9, 4, SHA, "");
-            byte[] report = {1,2};
+            byte[] report = {1, 2};
             assertThatThrownBy(() -> jobs.completePage(new GenerationPageCompletion(tenant, job.jobId(),
                     lease.pageId(), lease.fencingToken(), lease.ownerEpoch(), report, Sha256Digests.sha256Hex(report),
                     List.of(first, second), Instant.now(), owner))).hasMessageContaining("role contract");
@@ -130,6 +137,21 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
             var publisher = executions.takeOwnership(tenant, job.jobId(), "legacy-publisher", 2);
             var claim = jobs.claimReadyForPublication(tenant, job.jobId(), publisher, 2,
                     Duration.ofSeconds(30), Instant.now()).orElseThrow();
+            try (var connection = ds.getConnection(); var update = connection.createStatement()) {
+                update.executeUpdate("""
+                        UPDATE artifact_build_outputs SET s3_version_id='foreign-version',
+                            exact_revision_provider='S3',exact_revision_scope_sha256=repeat('a',64),
+                            exact_revision_key='legacy-generation/one',exact_revision_version='foreign-version'
+                        WHERE tenant_id='legacy-export-tenant'
+                        """);
+                assertThatThrownBy(() -> artifacts.tabularPublications(ds).publishClaimed(
+                        claim, "legacy-publisher", 2, Instant.now())).hasMessageContaining("authorized durable");
+                update.executeUpdate("""
+                        UPDATE artifact_build_outputs SET s3_version_id=NULL,exact_revision_provider=NULL,
+                            exact_revision_scope_sha256=NULL,exact_revision_key=NULL,exact_revision_version=NULL
+                        WHERE tenant_id='legacy-export-tenant'
+                        """);
+            }
             artifacts.tabularPublications(ds).publishClaimed(claim, "legacy-publisher", 2, Instant.now());
             var manifest = jobs.findPublishedGeneration(tenant, job.artifactId(), job.stagingGeneration(),
                     job.sourceSnapshot()).orElseThrow();
@@ -140,6 +162,14 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
     }
 
     static void verifyPublicationLifecycle(DataSource ds) throws Exception {
+        verifyPublicationLifecycle(ds, false);
+    }
+
+    static void verifyExactRevisionLifecycle(DataSource ds) throws Exception {
+        verifyPublicationLifecycle(ds, true);
+    }
+
+    private static void verifyPublicationLifecycle(DataSource ds, boolean typed) throws Exception {
         Instant now = Instant.ofEpochMilli(System.currentTimeMillis());
         var id = new TrainingDatasetId("training-tenant", "lake", "ml", "dataset");
         var key = new Key(id, 1);
@@ -168,7 +198,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
         lifecycle.reservePublication(key, intent, now);
         lifecycle.markPinned(key, intent, ignored -> {}, now);
         var job = job(id, now);
-        var binding = binding(job);
+        var binding = binding(job, typed);
         var bindings = OperatorBindingSet.newBuilder().addBindings(OperatorBinding.newBuilder()
                 .setOutputArtifact(binding).setResources(OperatorResourceRequirement.newBuilder()
                         .setObjectStoreWriteBytes(4096))).build();
@@ -216,6 +246,10 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
             assertThat(jobs.completePage(new GenerationPageCompletion(job.tenantId(), job.jobId(), lease.pageId(),
                     lease.fencingToken(), lease.ownerEpoch(), report, Sha256Digests.sha256Hex(report),
                     outputs, Instant.now(), owner))).isTrue();
+            var expected = typed ? outputs.stream().map(output -> output.withExactRevision(
+                    new ExactObjectRevision(StorageType.S3, SHA, java.net.URI.create(output.opaqueUri())
+                            .getRawPath().substring(1), output.s3VersionId(), output.sizeBytes()))).toList() : outputs;
+            assertThat(jobs.loadCompleteOutputs(job.tenantId(), job.jobId())).containsExactlyElementsOf(expected);
             var publisher = executions.takeOwnership(id.tenantId(), job.jobId(), "publisher", 2);
             var claim = jobs.claimReadyForPublication(id.tenantId(), job.jobId(), publisher, 2,
                     Duration.ofSeconds(30), Instant.now()).orElseThrow();
@@ -224,16 +258,23 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
             assertThatThrownBy(() -> artifacts.tabularPublications(ds).publishClaimed(claim, "publisher", 2, Instant.now()))
                     .hasMessageContaining("cohort differs");
             changeSecondRows(ds, 4);
+            if (typed) {
+                requireTypedConstraints(ds);
+                changeRevisionScope(ds, "b".repeat(64));
+                assertThatThrownBy(() -> artifacts.tabularPublications(ds).publishClaimed(
+                        claim, "publisher", 2, Instant.now())).hasMessageContaining("cohort differs");
+                changeRevisionScope(ds, SHA);
+            }
             artifacts.tabularPublications(ds).publishClaimed(claim, "publisher", 2, Instant.now());
             var manifest = jobs.findPublishedGeneration(job.tenantId(), job.artifactId(), job.stagingGeneration(),
                     job.sourceSnapshot()).orElseThrow();
             assertThat(TabularExportManifestCodec.verifyAndOrder(manifest,
-                    jobs.loadCompleteOutputs(job.tenantId(), job.jobId()))).containsExactly(first, second);
+                    jobs.loadCompleteOutputs(job.tenantId(), job.jobId()))).containsExactlyElementsOf(expected);
             assertThat(manifest.rowCount()).isEqualTo(7);
             assertThat(manifest.objectCount()).isEqualTo(2);
-            assertThat(TabularExportManifestCodec.planRange(manifest, outputs, 2, 5))
-                    .containsExactly(new TabularExportManifestCodec.ObjectRange(first, 2, 3),
-                            new TabularExportManifestCodec.ObjectRange(second, 0, 2));
+            assertThat(TabularExportManifestCodec.planRange(manifest, expected, 2, 5))
+                    .containsExactly(new TabularExportManifestCodec.ObjectRange(expected.get(0), 2, 3),
+                            new TabularExportManifestCodec.ObjectRange(expected.get(1), 0, 2));
             assertThat(lifecycle.publicationCandidates(10, now)).contains(key);
             var published = lifecycle.markPublished(key, manifest, intent, Instant.now());
             assertThat(published.state()).isEqualTo(State.PUBLISHED);
@@ -243,14 +284,20 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
             assertThat(indexed.stop()).isEqualTo(7);
             assertThat(indexed.fullObjectBytes()).isEqualTo(16);
             assertThat(indexed.ranges()).containsExactly(new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore
-                    .IndexedRange(first, 2, 3), new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore
-                    .IndexedRange(second, 0, 4));
+                    .IndexedRange(expected.get(0), 2, 3), new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore
+                    .IndexedRange(expected.get(1), 0, 4));
             var pageOne = lifecycle.indexedPage(key, manifest, intent, 2, 7, 8, 2, Instant.now());
             assertThat(pageOne.stop()).isEqualTo(3);
             assertThat(lifecycle.indexedPage(key, manifest, intent, pageOne.stop(), 7, 9, 2, Instant.now())
                     .ranges()).containsExactly(new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore
-                    .IndexedRange(second, 0, 4));
+                    .IndexedRange(expected.get(1), 0, 4));
             // An indexed read revalidates the selected receipt and rejects mutated metadata.
+            if (typed) {
+                changeRevisionScope(ds, "b".repeat(64));
+                assertThatThrownBy(() -> lifecycle.indexedPage(key, manifest, intent, 3, 7, 16, 2, Instant.now()))
+                        .isInstanceOf(RuntimeException.class);
+                changeRevisionScope(ds, SHA);
+            }
             changeSecondRows(ds, 5);
             assertThatThrownBy(() -> lifecycle.indexedPage(key, manifest, intent, 3, 7, 16, 2, Instant.now()))
                     .isInstanceOf(RuntimeException.class);
@@ -286,6 +333,12 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
             assertThat(reclaims).hasSize(2);
             var output = reclaims.get(0);
             assertThat(output.s3VersionId()).isEqualTo("version-one");
+            assertThat(output.exactRevision()).isEqualTo(expected.get(0).exactRevision());
+            if (typed) {
+                assertThat(lifecycle.recordArtifactReclaimed(key, new ArtifactReclaim(output.jobId(),
+                        output.pageId(), output.objectId(), output.uri(), output.sizeBytes(), output.checksumSha256(),
+                        output.s3VersionId()), now.plusSeconds(61))).isFalse();
+            }
             assertThat(lifecycle.recordArtifactReclaimed(key, new ArtifactReclaim(output.jobId(), output.pageId(),
                     output.objectId(), output.uri(), output.sizeBytes(), output.checksumSha256(), "wrong-version"),
                     now.plusSeconds(61))).isFalse();
@@ -307,7 +360,27 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
         }
     }
 
-    private static ArtifactWriteBinding binding(GenerationJob job) {
+    private static void requireTypedConstraints(DataSource ds) throws Exception {
+        try (var connection = ds.getConnection(); var mutation = connection.createStatement()) {
+            assertThatThrownBy(() -> mutation.executeUpdate("UPDATE artifact_build_outputs"
+                    + " SET exact_revision_version=NULL WHERE tenant_id='training-tenant'"))
+                    .isInstanceOf(java.sql.SQLException.class);
+            assertThatThrownBy(() -> mutation.executeUpdate("UPDATE artifact_build_outputs"
+                    + " SET exact_revision_version='different' WHERE tenant_id='training-tenant'"))
+                    .isInstanceOf(java.sql.SQLException.class);
+        }
+    }
+
+    private static void changeRevisionScope(DataSource source, String scope) throws Exception {
+        try (var connection = source.getConnection(); var update = connection.prepareStatement(
+                "UPDATE artifact_build_outputs SET exact_revision_scope_sha256=?"
+                        + " WHERE tenant_id='training-tenant' AND object_ordinal=1")) {
+            update.setString(1, scope);
+            assertThat(update.executeUpdate()).isEqualTo(1);
+        }
+    }
+
+    private static ArtifactWriteBinding binding(GenerationJob job, boolean typed) {
         var catalog = CatalogExecutionBinding.newBuilder().setCatalogName("lake").setConnectorProvider("iceberg")
                 .setCatalogIncarnationId("source-catalog").setCatalogRevision(1)
                 .setConfigurationFingerprint(checksum(java.util.HexFormat.of().parseHex(SHA))).build();
@@ -323,6 +396,10 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                         .setMinorVersion(job.formatMinor()).setSchemaSha256(ByteString.copyFrom(
                                 java.util.HexFormat.of().parseHex(job.schemaSha256()))).setWriterBuildId(job.writerBuildId()))
                 .setDependencySetChecksum(checksum(java.util.HexFormat.of().parseHex(job.dependencySet().sha256())));
+        if (typed) {
+            output.getStorageAuthorityBuilder().setExactRevisionScopeSha256(
+                    ByteString.copyFrom(java.util.HexFormat.of().parseHex(SHA)));
+        }
         job.dependencySet().dependencies().forEach(dependency -> output.addDependencies(
                 org.pangrova.protocol.v2.ArtifactDependency.newBuilder().setKind(dependency.kind())
                         .setId(dependency.id()).setVersion(dependency.version())));

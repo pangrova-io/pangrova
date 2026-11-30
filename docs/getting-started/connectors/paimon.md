@@ -178,7 +178,7 @@ write seals the whole typed SDK request, including statistics, against its
 journal fingerprint. Snapshot properties can carry the parent and membership
 commitments; properties are not conditions unless the authoritative server
 enforces them. Reject unsealed writes and alternate writers that bypass this
-condition. No new public API, database catalog or storage route is installed.
+condition. No public API or storage route is installed.
 
 Exact object membership is shared with other formats at the level where the
 semantics really match: ordered object identity, acknowledged immutable backend
@@ -189,15 +189,32 @@ base/delta manifests and any changelog, index, statistics and selected data
 objects. Verify the sorted closure against trusted receipts in bounded memory
 and retain those rows. A digest alone is not enough to open a historical version.
 
-A PostgreSQL conformance test models **one** authoritative transaction over
-the head, accepted SDK request and immutable member rows. It checks competing
-writers, rollback before commit and lost-response recovery for separate S3 and
-OSS identities. It does not send cloud requests or qualify an external REST
-server. Production still requires a real catalog to enforce that same decision
-with the existing fenced write intent, complete SDK traversal, all writer paths
-and historical Native readers using the retained versions. Never run a shadow
-catalog beside a separately writable Paimon head. Both public object routes
-remain disabled until the independent deployment and recovery tests pass.
+The internal PostgreSQL backend (migration V178) implements this decision for
+ordinary append on the main branch of a **catalog-owned** table. Its database
+head is the only pointer. Prepare retains the exact bounded SDK request and
+ordered version rows, rechecks the membership digest, then seals the inventory
+against future inserts as well as updates. Publish checks the live execution
+owner, current catalog descriptor and its fingerprint, tenant membership,
+table authorization, durable write handle, schema, parent and SDK request.
+It advances the head and finalizes the existing write journal in one database
+transaction. Abort uses the same lock and cannot reverse a publication.
+A failed transaction exposes neither a new head nor a successful receipt.
+Maximums are 4 MiB per canonical request and 1,048,576 objects per prepared
+snapshot; rows are inserted in batches of 256. Larger scopes fail closed.
+
+The integration test uses real PostgreSQL, Paimon 1.4.1 request/handle codecs,
+current grants and the execution journal for both storage namespaces. It tests
+concurrent writers, denied access, an injected rollback, ambiguous-response
+replay and sealed membership. Object-version rows are fixtures, **not** cloud
+receipts. No provider SDK is used by the authority; storage adapters must
+supply exact receipts through the filesystem SPI.
+
+This backend is not a public REST service. Do not attach it to an independently
+writable filesystem or external catalog, or treat it as a mirror. Production
+activation still needs exclusive catalog provisioning, complete independently
+derived SDK closure over real S3 and OSS, historical reads with retained
+versions, external-client compatibility and crash/upgrade testing. Branch
+writes, physical/CDC writes and retention/GC are not enabled by this increment.
 
 ### File metadata snapshot evidence
 
