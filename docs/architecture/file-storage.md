@@ -12,7 +12,7 @@ The filesystem API is the shared provider SPI boundary. Storage operations, exac
 object identity, streaming and resource lifetime belong to its contracts; S3 and
 OSS are distinct providers, not interchangeable URI aliases. SQL planning, catalog
 control, FILE/Blob, Dataset and index code must not instantiate provider SDK clients.
-An official table-format `FileIO` is an adapter boundary, not a reason to duplicate
+An official table-format FileIO is an adapter boundary, not a reason to duplicate
 provider routing or transfer logic in format operations. The existing direct SDK
 references in scoped Iceberg FileIO, Worker COPY and Shuffle are tracked transition
 exceptions; the repository test prevents introducing new downstream SDK clients
