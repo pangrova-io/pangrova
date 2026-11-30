@@ -1,0 +1,92 @@
+"""Forward-only, caller-owned Arrow Flight batch streams."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+from collections.abc import Callable
+
+from .errors import PangrovaError
+from .models import ResultEndpoint
+
+if TYPE_CHECKING:
+    from pyarrow import RecordBatch, Schema
+
+
+class FlightBatchStream:
+    """A context-managed Flight reader; no automatic materialization or ticket retry."""
+
+    def __init__(self, endpoint: ResultEndpoint, *, timeout: float,
+                 allow_insecure: bool, root_certificates: bytes | None,
+                 certificate_chain: bytes | None, private_key: bytes | None,
+                 on_close: Callable[[FlightBatchStream], None]):
+        if endpoint.protocol == "grpc" and not allow_insecure:
+            raise ValueError("Plain Flight transport requires allow_insecure=True")
+        if endpoint.protocol == "grpc" and any(x is not None for x in (
+                root_certificates, certificate_chain, private_key)):
+            raise ValueError("Flight TLS material requires grpc+tls")
+        # The base SDK can be installed without loading Arrow. A stream requires
+        # the explicitly installed Flight-capable PyArrow distribution.
+        try:
+            import pyarrow.flight as flight
+        except ImportError as exc:
+            raise PangrovaError("Arrow streaming requires Flight-capable PyArrow") from exc
+        self._on_close = on_close
+        self._closed = False
+        self._eof = False
+        self._reader = None
+        self._client = flight.FlightClient(
+            endpoint.uri, tls_root_certs=root_certificates,
+            cert_chain=certificate_chain, private_key=private_key)
+        try:
+            ticket = flight.Ticket(endpoint.ticket.encode("utf-8"))
+            self._reader = self._client.do_get(ticket, flight.FlightCallOptions(timeout=timeout))
+            self.schema: Schema = self._reader.schema
+        except BaseException:
+            self._client.close()
+            raise
+
+    @property
+    def eof(self) -> bool:
+        return self._eof
+
+    def __enter__(self) -> FlightBatchStream:
+        if self._closed:
+            raise PangrovaError("Flight reader is closed")
+        return self
+
+    def __exit__(self, exc_type, exc, traceback) -> None:
+        self.close()
+
+    def __iter__(self) -> FlightBatchStream:
+        return self
+
+    def __next__(self) -> RecordBatch:
+        if self._eof:
+            raise StopIteration
+        if self._closed:
+            raise PangrovaError("Flight reader is closed")
+        try:
+            while True:
+                chunk = self._reader.read_chunk()
+                if chunk.data is not None:
+                    return chunk.data
+        except StopIteration:
+            self._eof = True
+            self.close()
+            raise
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self._reader is not None and not self._eof:
+                self._reader.cancel()
+        finally:
+            try:
+                self._client.close()
+            finally:
+                self._on_close(self)

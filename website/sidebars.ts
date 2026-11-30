@@ -33,6 +33,7 @@ const sidebars: SidebarsConfig = {
           label: 'Clients',
           items: [
             {type: 'doc', id: 'getting-started/clients/jdbc', label: 'JDBC'},
+            {type: 'doc', id: 'getting-started/clients/python', label: 'Python SDK'},
             {type: 'doc', id: 'getting-started/clients/rest-api', label: 'REST API'},
             {type: 'doc', id: 'getting-started/clients/rest-catalog-api', label: 'REST Catalog API'},
             {type: 'doc', id: 'getting-started/clients/cli', label: 'CLI'},
