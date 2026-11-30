@@ -12,6 +12,7 @@ import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
 import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
 import org.pangrova.connector.api.metadata.NativeWriteAllocation;
 import org.pangrova.connector.api.commit.NativeWriteFinalization;
+import org.pangrova.connector.api.index.CommitListener;
 import org.pangrova.connector.api.metadata.table.ColumnHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
@@ -37,19 +38,21 @@ public final class LanceMetadata implements ConnectorMetadata {
     private final Supplier<LanceCatalogStore> store;
     private final Optional<NativeDatasetControlPlane> controlPlane;
     private final LanceSnapshotResolver snapshots;
-    private volatile org.pangrova.connector.api.index.CommitListener commitListener;
-
-    /** Registers only the durable event append callback, not a source-row processor. */
-    void registerCommitListener(org.pangrova.connector.api.index.CommitListener listener) {
-        commitListener = java.util.Objects.requireNonNull(listener, "listener");
-    }
+    private final Supplier<Optional<CommitListener>> commitListener;
 
     LanceMetadata(String catalog, String warehouse, Supplier<LanceCatalogStore> store,
             Optional<NativeDatasetControlPlane> controlPlane) {
+        this(catalog, warehouse, store, controlPlane, Optional::empty);
+    }
+
+    LanceMetadata(String catalog, String warehouse, Supplier<LanceCatalogStore> store,
+            Optional<NativeDatasetControlPlane> controlPlane,
+            Supplier<Optional<CommitListener>> commitListener) {
         this.catalog = catalog;
         this.warehouse = warehouse;
         this.store = store;
         this.controlPlane = controlPlane;
+        this.commitListener = java.util.Objects.requireNonNull(commitListener, "commitListener");
         this.snapshots = new LanceSnapshotResolver(store, controlPlane, catalog, warehouse);
     }
     @Override public List<String> listSchemaNames(ConnectorSession session) {
@@ -346,15 +349,15 @@ public final class LanceMetadata implements ConnectorMetadata {
 
     private void notifyCommitted(LanceOutputHandle output, DistributedWriteCommitContext context,
                                  NativeWriteFinalization publication) {
-        var listener = commitListener;
-        if (listener == null) {
+        var listener = commitListener.get();
+        if (listener.isEmpty()) {
             return;
         }
         var type = output.allocation().operation() == NativeWriteOperation.OVERWRITE
                 ? org.pangrova.connector.api.enums.CommitEventType.OVERWRITE
                 : org.pangrova.connector.api.enums.CommitEventType.APPEND;
         // Dataset partitions are not file paths. Preserve their exact version without inventing FileSplits.
-        listener.onCommit(new org.pangrova.connector.api.index.CommitEvent(context.tenantId(), catalog,
+        listener.orElseThrow().onCommit(new org.pangrova.connector.api.index.CommitEvent(context.tenantId(), catalog,
                 output.table().table().schema(), output.table().table().table(), List.of(), List.of(),
                 java.time.Instant.now(), Long.toString(publication.publishedVersion()), type,
                 context.commitFingerprint()));
@@ -374,6 +377,7 @@ public final class LanceMetadata implements ConnectorMetadata {
     }
     private LanceOutputHandle allocate(LanceTableHandle table,
             NativeWriteOperation operation, String mode) {
+        table.columns().forEach(LanceColumn::requireManagedWriteSupported);
         if (table.version() == 0) {
             var current = store.get().load(table.catalog(), table.tenantId(), table.table());
             if (current == null || !current.tableId().equals(table.tableId())
@@ -382,7 +386,6 @@ public final class LanceMetadata implements ConnectorMetadata {
                 throw new IllegalStateException("Unpublished Lance write definition is stale");
             }
         }
-        table.columns().forEach(LanceColumn::requireManagedWriteSupported);
         String writeId = UUID.randomUUID().toString();
         return new LanceOutputHandle(table, new NativeWriteAllocation(table.datasetUri(), operation, table.version(),
                 table.schemaFence(), writeId, "_pangrova/write-staging/" + writeId, UUID.randomUUID().toString(),

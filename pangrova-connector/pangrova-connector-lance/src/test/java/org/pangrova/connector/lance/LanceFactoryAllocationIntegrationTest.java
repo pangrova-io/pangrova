@@ -41,6 +41,9 @@ class LanceFactoryAllocationIntegrationTest extends ContainerTestBase {
         var metadata = connector.getMetadata(session);
         var actual = metadata.getTableHandle(session, table.table());
         assertThat(actual).isNotNull();
+        var anotherView = connector.getMetadata(session);
+        assertThat(anotherView).isNotSameAs(metadata);
+        assertThat(anotherView.getTableHandle(session, table.table())).isEqualTo(actual);
         assertThat(((LanceTableHandle) actual).tableId()).isEqualTo(table.tableId());
         var insert = (LanceOutputHandle) metadata.beginInsert(session, actual);
         var overwrite = (LanceOutputHandle) metadata.beginOverwrite(session, actual);

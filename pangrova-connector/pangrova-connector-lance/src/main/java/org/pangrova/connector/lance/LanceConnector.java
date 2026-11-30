@@ -10,6 +10,7 @@ import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorOutputHandleCodec;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
 import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
+import org.pangrova.connector.api.index.CommitListener;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
@@ -22,17 +23,22 @@ import org.pangrova.common.concurrency.ThreadSafe;
 public final class LanceConnector implements Connector {
     private final Optional<org.pangrova.connector.api.metadata.ManagedSourceCatalog> authority;
     private final Optional<org.pangrova.connector.api.materialization.SourceProvider> materializationSourceProvider;
-    private final LanceMetadata metadata;
+    private final String catalog;
+    private final String warehouse;
+    private final Optional<NativeDatasetControlPlane> controlPlane;
+    private final LanceCommitNotifications commitNotifications = new LanceCommitNotifications();
     private final LanceSplitManager splits;
     private final AtomicReference<CompletableFuture<LanceCatalogStore>> catalogStore = new AtomicReference<>();
 
     LanceConnector(String catalog, String warehouse, Map<String, String> config,
             Optional<NativeDatasetControlPlane> controlPlane,
             Optional<org.pangrova.connector.api.metadata.ManagedSourceCatalog> authority) {
+        this.catalog = catalog;
+        this.warehouse = warehouse;
+        this.controlPlane = controlPlane;
         this.authority = java.util.Objects.requireNonNull(authority);
         this.materializationSourceProvider = authority.map(sourceAuthority ->
                 new LanceMaterializationSourceProvider(catalog, sourceAuthority));
-        metadata = new LanceMetadata(catalog, warehouse, this::store, controlPlane);
         splits = new LanceSplitManager(controlPlane, this::store, catalog, warehouse);
     }
 
@@ -64,13 +70,16 @@ public final class LanceConnector implements Connector {
             throw failure;
         }
     }
-    @Override public ConnectorMetadata getMetadata(ConnectorSession session) { return metadata; }
+    @Override public ConnectorMetadata getMetadata(ConnectorSession session) {
+        // A stateless view borrows the same process-owned catalog and commit listener.
+        return new LanceMetadata(catalog, warehouse, this::store, controlPlane, commitNotifications::current);
+    }
     @Override public ConnectorSplitManager getSplitManager() { return splits; }
     @Override public ConnectorOutputHandleCodec getOutputHandleCodec() {
         return new LanceOutputHandleCodec();
     }
-    @Override public void registerCommitListener(org.pangrova.connector.api.index.CommitListener listener) {
-        metadata.registerCommitListener(listener);
+    @Override public void registerCommitListener(CommitListener listener) {
+        commitNotifications.register(listener);
     }
     @Override public ConnectorPageSourceProvider getPageSourceProvider() {
         return (transaction, session, split, table, columns, filter) -> {

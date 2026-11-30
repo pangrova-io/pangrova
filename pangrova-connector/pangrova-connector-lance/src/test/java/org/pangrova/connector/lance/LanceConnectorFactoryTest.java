@@ -28,6 +28,18 @@ class LanceConnectorFactoryTest {
     }
 
     @Test
+    void distinctMetadataViewsDoNotOpenTheCatalogOrRegisterSeparateListeners() {
+        var connector = new LanceConnectorFactory().create("lance_catalog", CONFIG, Optional::empty);
+        var metadata = connector.getMetadata(LanceSplitManagerTest.session("tenant-a"));
+        var received = new java.util.ArrayList<org.pangrova.connector.api.index.CommitEvent>();
+        connector.registerCommitListener(received::add);
+        assertThat(connector.getMetadata(LanceSplitManagerTest.session("tenant-b"))).isNotSameAs(metadata);
+        assertThat(received).isEmpty();
+        assertThatThrownBy(() -> connector.registerCommitListener(null))
+                .isInstanceOf(NullPointerException.class).hasMessageContaining("listener");
+    }
+
+    @Test
     void createWithoutRealNativeSchemaControlFailsBeforeOpeningCatalog() {
         var connector = new LanceConnectorFactory().create("lance_catalog", CONFIG, Optional::empty);
         var metadata = new ConnectorTableMetadata(new SchemaTableName("db", "new_table"), List.of("id"),
