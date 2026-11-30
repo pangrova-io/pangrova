@@ -9,6 +9,23 @@ sdk="$root/pangrova-client/pangrova-client-python"
 work="$(mktemp -d)"
 trap 'rm -rf -- "$work"' EXIT
 python="${PYTHON:-python3}"
+# The Python 3.10 ensurepip bundle can be much older than setup-python's pip.
+# Pin the installer exercised by the matrix on both fresh virtual environments.
+pip_version=26.3
+pypi=https://pypi.org/simple
+cpu_index=https://download.pytorch.org/whl/cpu
+
+# CI must not inherit mixed dependency indexes from developer/global settings.
+# Keep the vendor index restricted to one binary wheel; all other packages
+# (including build requirements) are resolved on the standard package index.
+run_pip() {
+    PIP_CONFIG_FILE=/dev/null "$1" -m pip --isolated "${@:2}"
+}
+
+create_venv() {
+    "$python" -m venv "$1"
+    run_pip "$1/bin/python" install --index-url "$pypi" --only-binary=:all: "pip==$pip_version"
+}
 
 run_contract_tests() {
     # Discovery with zero tests, optional-dependency skips or missing suites
@@ -32,16 +49,16 @@ if not result.wasSuccessful() or result.skipped:
 ' "$sdk/tests"
 }
 
-"$python" -m venv "$work/base"
+create_venv "$work/base"
 base="$work/base/bin/python"
 # Build from the exact checkout; no prior source wheel or package is reused.
-"$base" -m pip wheel --no-deps --wheel-dir "$work/wheel" "$sdk"
+run_pip "$base" wheel --index-url "$pypi" --no-deps --wheel-dir "$work/wheel" "$sdk"
 wheels=("$work"/wheel/*.whl)
 [[ "${#wheels[@]}" == 1 && -f "${wheels[0]}" ]]
 wheel="${wheels[0]}"
 
-"$base" -m pip install --no-deps "$wheel"
-"$base" -m pip check
+run_pip "$base" install --index-url "$pypi" --no-deps "$wheel"
+run_pip "$base" check
 "$base" -I - <<'PY'
 import importlib.util
 import sys
@@ -55,18 +72,21 @@ assert "torch" not in sys.modules and "pyarrow" not in sys.modules
 print("Standard-library installed SDK verified without optional packages")
 PY
 
-"$python" -m venv "$work/flight"
+create_venv "$work/flight"
 flight="$work/flight/bin/python"
 # Use the official pinned CPU build, not the default GPU dependency chain.
 # Separate the index selection from all other SDK dependency resolution.
-"$flight" -m pip install --index-url https://download.pytorch.org/whl/cpu 'torch==2.5.1+cpu'
-"$flight" -m pip install 'pyarrow==20.0.0'
+run_pip "$flight" download --index-url "$cpu_index" --no-deps --only-binary=:all: \
+    --dest "$work/torch" 'torch==2.5.1+cpu'
+torch_wheels=("$work"/torch/torch-*.whl)
+[[ "${#torch_wheels[@]}" == 1 && -f "${torch_wheels[0]}" ]]
+run_pip "$flight" install --index-url "$pypi" "${torch_wheels[0]}" 'pyarrow==20.0.0'
 # No SDK is installed yet: test the exact source (including spawned torch workers).
 PYTHONPATH="$sdk/src" run_contract_tests "$flight"
 
 # Exercise dependency metadata and run the same suite from the installed wheel.
-"$flight" -m pip install "$wheel[pytorch]"
-"$flight" -m pip check
+run_pip "$flight" install --index-url "$pypi" "$wheel[pytorch]"
+run_pip "$flight" check
 "$flight" -I - <<'PY'
 import importlib.metadata as metadata
 from pathlib import Path
