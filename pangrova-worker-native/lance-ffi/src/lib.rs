@@ -45,6 +45,8 @@ pub mod canonical {
     include!(concat!(env!("OUT_DIR"), "/canonical.rs"));
 }
 #[cfg(test)]
+mod compatibility_tests;
+#[cfg(test)]
 mod sdk_read_test_support;
 use canonical::pangrova::protocol::v2::{
     checksum::Algorithm as ChecksumAlgorithm, file_split_detail::ReadUnit,

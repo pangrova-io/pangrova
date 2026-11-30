@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use lance::dataset::{CommitBuilder, transaction::{Operation, Transaction}};
 use lance_io::object_store::{ObjectStore, ObjectStoreRegistry};
+use lance_table::format::Manifest;
 use object_store::path::Path;
 use prost::Message;
 use sha2::{Digest, Sha256};
@@ -135,7 +136,7 @@ fn validate(request: &wire::PrepareDistributedWriteRequest) -> Result<Inputs, St
     Ok(Inputs { binding, reservation, operation, tenant: security.tenant_id.clone(), references })
 }
 
-fn data_objects(fragments: &[lance_table::format::Fragment]) -> Result<HashSet<String>, String> {
+pub(crate) fn data_objects(fragments: &[lance_table::format::Fragment]) -> Result<HashSet<String>, String> {
     let mut objects = HashSet::new();
     for fragment in fragments {
         // SQL CREATE/APPEND/OVERWRITE emits only immutable data files. Other SDK
@@ -150,6 +151,13 @@ fn data_objects(fragments: &[lance_table::format::Fragment]) -> Result<HashSet<S
         }
     }
     Ok(objects)
+}
+
+pub(crate) fn managed_data_objects(manifest: &Manifest) -> Result<HashSet<String>, String> {
+    if manifest.index_section.is_some() || manifest.blob_dataset_version.is_some() {
+        return Err("Managed SQL source contains unsupported SDK index/blob objects".into());
+    }
+    data_objects(&manifest.fragments)
 }
 
 async fn aggregate(storage: &StorageContext, inputs: &Inputs, fingerprint: &str)
@@ -250,19 +258,14 @@ pub(crate) async fn prepare(storage: &StorageContext, request: wire::PrepareDist
     if lance_table::format::pb::Transaction::from(&actual) != lance_table::format::pb::Transaction::from(&transaction) {
         return Err("Reserved candidate contains a different canonical winning transaction".into());
     }
-    if candidate.manifest().index_section.is_some() || candidate.manifest().blob_dataset_version.is_some() {
-        return Err("SQL candidate unexpectedly references SDK index/blob objects".into());
-    }
-    let actual_data = data_objects(&candidate.manifest().fragments)?;
+    let actual_data = managed_data_objects(candidate.manifest())?;
     let new_data = data_objects(operation_fragments(&transaction.operation)?)?;
     let mut expected_data = new_data;
     if inputs.operation == LanceWriteOperation::Append {
         let accepted = inputs.reservation.base_snapshot.as_ref().ok_or("APPEND has no accepted base")?;
         let base_dataset = managed::open(storage, accepted).await?;
-        if base_dataset.manifest().index_section.is_some() || base_dataset.manifest().blob_dataset_version.is_some() {
-            return Err("SQL accepted base contains unsupported SDK index/blob objects".into());
-        }
-        for path in data_objects(&base_dataset.manifest().fragments)? {
+        let actual_base = managed_data_objects(base_dataset.manifest())?;
+        for path in actual_base {
             if !expected_data.insert(path) { return Err("APPEND winner aliases an accepted data object".into()); }
         }
     }

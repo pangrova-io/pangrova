@@ -220,7 +220,9 @@ The warehouse path must be normalized and unencoded. `file:/`, relative paths, `
 query strings, fragments, and user-info are rejected. Reads require the Native Lance FFI;
 `CREATE TABLE`, `INSERT`, `INSERT OVERWRITE`, abort, and time travel are supported, while
 `UPDATE`/`DELETE`/`MERGE`, column DDL, views, system tables, and maintenance are not.
-See [Lance](../getting-started/connectors/lance.md) for the full capability matrix.
+See [Lance](../getting-started/connectors/lance.md) for connector configuration and the
+[Lance compatibility matrix](../getting-started/connectors/lance-compatibility.md) for pinned
+format and SDK boundaries.
 
 ```yaml
 connector: lance

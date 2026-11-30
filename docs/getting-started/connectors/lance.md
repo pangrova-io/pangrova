@@ -13,7 +13,8 @@ authority. The connector never opens its own JDBC connection.
 > **Status.** The adapter supports catalog/schema/table creation, snapshot-pinned reads,
 > `INSERT`, `INSERT OVERWRITE`, distributed writes with abort, and time travel to a published
 > version. Row-level `UPDATE`/`DELETE`/`MERGE`, column DDL, views, system tables, and table
-> maintenance are not supported by this adapter.
+> maintenance are not supported by this adapter. See the
+> [Lance compatibility matrix](lance-compatibility.md) for pinned SDK and file-format boundaries.
 
 ### Physical cleanup after commit or abort
 

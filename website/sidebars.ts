@@ -47,6 +47,7 @@ const sidebars: SidebarsConfig = {
             {type: 'doc', id: 'getting-started/connectors/iceberg', label: 'Iceberg'},
             {type: 'doc', id: 'getting-started/connectors/paimon', label: 'Paimon'},
             {type: 'doc', id: 'getting-started/connectors/lance', label: 'Lance'},
+            {type: 'doc', id: 'getting-started/connectors/lance-compatibility', label: 'Lance Compatibility'},
           ],
         },
         {
