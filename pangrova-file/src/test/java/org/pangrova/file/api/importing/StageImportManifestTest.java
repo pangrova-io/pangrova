@@ -5,6 +5,8 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.filesystem.api.blob.BlobObjectId;
 
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
 
@@ -28,6 +30,21 @@ class StageImportManifestTest {
         assertThatThrownBy(() -> new StageImportManifest.Source("a.png", "null", "etag", 5))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new StageImportManifest.Source("../a.png", "v1", "", 5))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void manifestFreezesAndBoundsTheSourceSequence() {
+        var source = new StageImportManifest.Source("asset", "v1", "", 10);
+        var input = new ArrayList<>(List.of(source));
+        var manifest = manifest(input);
+        input.clear();
+        assertThat(manifest.sources()).containsExactly(source);
+        assertThatThrownBy(() -> manifest.sources().clear()).isInstanceOf(UnsupportedOperationException.class);
+        assertThat(manifest.requireSource(source.sha256())).isEqualTo(source);
+        assertThatThrownBy(() -> manifest.requireSource("invalid")).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> manifest(List.of())).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> manifest(Collections.nCopies(StageImportManifest.MAX_SOURCES + 1, source)))
                 .isInstanceOf(IllegalArgumentException.class);
     }
 

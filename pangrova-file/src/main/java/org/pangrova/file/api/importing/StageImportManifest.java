@@ -8,6 +8,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.Comparator;
 import java.util.List;
@@ -69,9 +70,10 @@ public record StageImportManifest(UUID importId, String tenantId, String princip
 
         /** Ensures an exact Worker copy belongs to the sealed source and managed backend. */
         public void requireReceipt(CopyReceipt receipt) {
-            if (!source.sha256().equals(receipt.sourceSha256()) || !backendSha256.equals(receipt.backendSha256())
+            if (!equalHash(source.sha256(), receipt.sourceSha256())
+                    || !equalHash(backendSha256, receipt.backendSha256())
                     || source.sizeBytes() != receipt.object().size()
-                    || !Sha256Digests.sha256Hex(tenantId).equals(receipt.object().tenantScope())) {
+                    || !equalHash(Sha256Digests.sha256Hex(tenantId), receipt.object().tenantScope())) {
                 throw new IllegalArgumentException("Stage copy receipt differs from exact source or destination");
             }
         }
@@ -114,12 +116,18 @@ public record StageImportManifest(UUID importId, String tenantId, String princip
         requireText(destinationTableId);
         requireHash(backendSha256);
         if (profileRevision <= 0) throw new IllegalArgumentException("Stage profile revision must be positive");
+        if (sources == null || sources.isEmpty() || sources.size() > MAX_SOURCES) {
+            throw new IllegalArgumentException("Stage import requires distinct bounded explicit sources");
+        }
         sources = List.copyOf(sources).stream().sorted(Comparator.comparing(Source::relativePath)).toList();
-        if (sources.isEmpty() || sources.size() > MAX_SOURCES
-                || sources.stream().map(Source::relativePath).distinct().count() != sources.size()) {
+        if (sources.stream().map(Source::relativePath).distinct().count() != sources.size()) {
             throw new IllegalArgumentException("Stage import requires distinct bounded explicit sources");
         }
     }
+
+    /** Returns the immutable, canonically ordered source sequence. */
+    @Override
+    public List<Source> sources() { return List.copyOf(sources); }
 
     /** Canonical identity of the complete immutable discovery manifest. */
     public String sha256() {
@@ -144,7 +152,8 @@ public record StageImportManifest(UUID importId, String tenantId, String princip
 
     /** Resolves only a source in this sealed manifest. */
     public Source requireSource(String sourceSha256) {
-        return sources.stream().filter(source -> source.sha256().equals(sourceSha256)).findFirst()
+        requireHash(sourceSha256);
+        return sources.stream().filter(source -> equalHash(source.sha256(), sourceSha256)).findFirst()
                 .orElseThrow(() -> new IllegalArgumentException("Source is outside exact Stage manifest"));
     }
 
@@ -174,6 +183,12 @@ public record StageImportManifest(UUID importId, String tenantId, String princip
                 || value.codePoints().anyMatch(Character::isISOControl)) {
             throw new IllegalArgumentException("Invalid bounded Stage import identity");
         }
+    }
+
+    private static boolean equalHash(String left, String right) {
+        return Sha256Digests.isSha256Hex(left) && Sha256Digests.isSha256Hex(right)
+                && MessageDigest.isEqual(left.getBytes(StandardCharsets.US_ASCII),
+                        right.getBytes(StandardCharsets.US_ASCII));
     }
 
     private static void requireHash(String value) {

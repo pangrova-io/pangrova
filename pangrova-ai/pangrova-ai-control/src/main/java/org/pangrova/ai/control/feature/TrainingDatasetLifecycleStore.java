@@ -3,6 +3,7 @@ package org.pangrova.ai.control.feature;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersion;
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.generation.api.job.GenerationDispatchSpec;
 import org.pangrova.generation.api.job.GenerationJob;
 import org.pangrova.generation.api.output.GenerationOutput;
@@ -68,8 +69,7 @@ public interface TrainingDatasetLifecycleStore {
             requireText(outputSchemaBase64, "output schema");
             requireDigest(outputSchemaSha256);
             byte[] schema = java.util.Base64.getDecoder().decode(outputSchemaBase64);
-            if (schema.length == 0 || !org.pangrova.common.crypto.Sha256Digests.sha256Hex(schema)
-                    .equals(outputSchemaSha256)) {
+            if (schema.length == 0 || !Sha256Digests.matchesSha256(schema, outputSchemaSha256)) {
                 throw new IllegalArgumentException("Training Dataset output schema checksum differs");
             }
             Objects.requireNonNull(retentionUntil);

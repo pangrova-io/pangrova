@@ -15,12 +15,20 @@ public record ManagedSourceReadSet(String attemptSha256, List<Membership> member
     private static final int MAX_MEMBERSHIPS = 4096;
 
     public ManagedSourceReadSet {
-        memberships = List.copyOf(memberships).stream().sorted(Comparator.comparing(Membership::fingerprint)).toList();
-        if (!Sha256Digests.isSha256Hex(attemptSha256) || memberships.isEmpty()
-                || memberships.size() > MAX_MEMBERSHIPS
-                || memberships.stream().map(Membership::fingerprint).distinct().count() != memberships.size()) {
+        if (!Sha256Digests.isSha256Hex(attemptSha256) || memberships == null || memberships.isEmpty()
+                || memberships.size() > MAX_MEMBERSHIPS) {
             throw new IllegalArgumentException("Invalid managed source read membership set");
         }
+        memberships = List.copyOf(memberships).stream().sorted(Comparator.comparing(Membership::fingerprint)).toList();
+        if (memberships.stream().map(Membership::fingerprint).distinct().count() != memberships.size()) {
+            throw new IllegalArgumentException("Invalid managed source read membership set");
+        }
+    }
+
+    /** An immutable snapshot of the canonical membership sequence. */
+    @Override
+    public List<Membership> memberships() {
+        return List.copyOf(memberships);
     }
 
     public record Membership(String catalog, String incarnation, long revision, String tenant, String tableId,
