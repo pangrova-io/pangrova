@@ -386,6 +386,19 @@ class DatasetClientTest(unittest.TestCase):
             self.assertIsNone(stream.terminal_status)
             self.assertEqual(self.rest.events[-1][0], "DELETE")
 
+    def test_dataset_identifiers_are_single_route_components(self):
+        with self.rest.client() as client:
+            for name in ("..", ".", "one/two", "one\\two", "one\nname"):
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    get_materialized_dataset_manifest(client, "lake", "training", name, 7)
+            self.assertEqual(self.rest.events, [])
+
+    def test_snapshot_has_no_materialized_range_request(self):
+        with self.rest.client() as client:
+            snapshot = self._snapshot(client)
+            with self.assertRaisesRegex(ValueError, "ordered materialized"):
+                DatasetRangeRequest(snapshot, 0, 1, ("id",))
+
     def test_pending_or_changed_manifest_is_not_admitted(self):
         self.rest.manifest["state"] = "RETIRED"
         with self.assertRaisesRegex(ProtocolError, "not published"):

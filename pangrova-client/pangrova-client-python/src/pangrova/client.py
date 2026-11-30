@@ -290,6 +290,8 @@ class Query:
                     sleep(min(1.0, max(0.0, deadline - monotonic())))
                     continue
                 raise
+            if monotonic() >= deadline:
+                raise TimeoutError(f"Query {self.query_id} status deadline exceeded")
             if target == "DRAINED":
                 if status.drained:
                     if not status.terminal:

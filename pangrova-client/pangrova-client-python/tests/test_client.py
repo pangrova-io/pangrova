@@ -219,6 +219,15 @@ class ClientTest(unittest.TestCase):
             with self.assertRaisesRegex(ProtocolError, "Nonterminal"):
                 query.status()
 
+    def test_receipt_route_ticket_requires_header_representation(self):
+        fixture = CoordinatorFixture()
+        with Client("https://localhost:1") as client:
+            for ticket in ("not one token", "\tinvalid", "测试"):
+                receipt = fixture.receipt(None)
+                receipt["owner_endpoint"]["route_ticket"] = ticket
+                with self.subTest(ticket=ticket), self.assertRaisesRegex(ProtocolError, "route ticket"):
+                    client.resume_query(receipt)
+
     def test_invalid_auth_types_and_plaintext_opt_in(self):
         for kwargs in ({"allow_insecure": 1}, {"allow_insecure": "yes"}, {"token": 123},
                        {"username": "user", "password": 123}):

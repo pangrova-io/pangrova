@@ -5,13 +5,14 @@ description: "Stream immutable versioned Dataset ranges with Arrow"
 
 # Python Dataset reader
 
-Install the Python SDK's `arrow` extra. The SDK provides authenticated,
-manifest-bound ordinal ranges, column projection and bounded page planning.
+Install the Python SDK's `arrow` extra. The SDK exposes authenticated
+logical snapshot streams and explicit materialized range reads.
 External frameworks own distributed worker assignment, shuffle, batching,
 prefetch, training checkpoints and model state.
 
-The current server exposes the Dataset lifecycle through its Training Dataset
-SQL and REST names. It supports distinct read strategies:
+The Dataset lifecycle uses the existing Training Dataset SQL and REST names.
+These development-cohort APIs require a same-revision server with the relevant
+authorities and connector configuration. They have distinct read strategies:
 
 - `SNAPSHOT`: reference a retained source and stream the defined SQL projection
   without duplicating data. The query must confirm terminal success after
@@ -101,7 +102,8 @@ python examples/python/pytorch_arrow.py --queries /approved/queries.json \
 
 The example opens one process-local Client per DataLoader iterator, pulls one
 Arrow RecordBatch, validates nonnull numeric projection and converts only
-that batch to tensors. PyTorch's DataLoader uses `batch_size=None` because a
+that batch to float32 tensors; a real application chooses its own numeric
+dtypes, especially for categorical labels. PyTorch's DataLoader uses `batch_size=None` because a
 RecordBatch is already a batch, with external-worker prefetch limited in the
 example. Increasing worker count requires explicitly disjoint caller queries
 and appropriate cluster memory/concurrency allocation; the SDK does not

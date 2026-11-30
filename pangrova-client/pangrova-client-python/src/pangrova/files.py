@@ -14,7 +14,7 @@ from urllib.request import HTTPSHandler, ProxyHandler, Request, build_opener
 from http.client import HTTPException
 import ssl
 
-from ._http import _NoRedirect, RestTransport
+from ._http import _NoRedirect, _read_bounded, RestTransport
 from .client import Client, _positive
 from .errors import ConnectionError, PangrovaError, ProtocolError, RequestError, _close_preserving
 from .models import integer, text
@@ -193,10 +193,7 @@ class FileClient:
         with self._request(grant, "head", "POST", headers={"Accept": "application/json"}) as response:
             if response.status != 200:
                 raise ProtocolError("Unexpected FILE metadata status")
-            raw = self._read(response, 64 * 1024 + 1)
-            if len(raw) > 64 * 1024:
-                raise ProtocolError("FILE metadata exceeds its byte bound")
-            body = RestTransport._decode(raw)
+            body = self._json_response(response, limit=64 * 1024)
         if body.get("path") != location.path:
             raise ProtocolError("FILE metadata path differs from authorized path")
         try:
@@ -260,21 +257,26 @@ class FileClient:
             finally:
                 stream.close()
 
-    def _control(self, grant: _Grant, resource: str, body: dict) -> dict:
+    @staticmethod
+    def _control_payload(grant: _Grant, body: dict) -> bytes:
         payload = {"descriptor": grant.descriptor, "signature": grant.signature} | body
         data = json.dumps(payload, allow_nan=False, separators=(",", ":")).encode("utf-8")
         if len(data) > _MAX_CONTROL_BYTES:
             raise ValueError("Multipart control request exceeds its byte bound")
+        return data
+
+    def _control(self, grant: _Grant, resource: str, data: bytes) -> dict:
         with self._request(grant, resource, "POST", data=data, query_grant=False,
                            headers={"Content-Type": "application/json", "Accept": "application/json"}) as response:
             return self._json_response(response)
 
-    def _json_response(self, response) -> dict:
+    def _json_response(self, response, *, limit: int = _MAX_CONTROL_BYTES) -> dict:
         if response.status != 200:
             raise ProtocolError("Unexpected FILE Worker control status")
-        raw = self._read(response, _MAX_CONTROL_BYTES + 1)
-        if len(raw) > _MAX_CONTROL_BYTES:
-            raise ProtocolError("FILE Worker control response exceeds its byte bound")
+        try:
+            raw = _read_bounded(response, limit, "FILE Worker")
+        except (HTTPException, OSError):
+            raise ConnectionError("FILE Worker control response could not complete") from None
         return RestTransport._decode(raw)
 
     def begin_upload(self, location: FileLocation, *, total_bytes: int, content_type: str) -> MultipartReceipt:
@@ -289,7 +291,8 @@ class FileClient:
         if type(content_type) is not str or not content_type.strip() or len(content_type) > 255:
             raise ValueError("An explicit content type is required")
         grant = self._grant(location, "write")
-        result = self._control(grant, "multipart/begin", {"contentType": content_type})
+        result = self._control(grant, "multipart/begin",
+                               self._control_payload(grant, {"contentType": content_type}))
         upload_id = text(result.get("uploadId"), "multipart upload ID")
         try:
             if result.get("descriptor") != grant.descriptor or result.get("signature") != grant.signature:
@@ -358,12 +361,15 @@ class FileClient:
         receipt.require_active()
         if receipt.accepted_bytes != receipt.total_bytes:
             raise ValueError("Cannot complete an incomplete multipart upload")
+        # Authorization and local serialization may fail definitively before
+        # a completion request. Only persist intent once both have succeeded.
+        grant = self._grant(receipt.location, "write")
+        body = self._control_payload(grant, {
+            "uploadId": receipt.upload_id, "parts": [part.to_wire() for part in receipt.parts]})
         attempted = replace(receipt, completion_attempted=True)
         persist(attempted)
         try:
-            grant = self._grant(receipt.location, "write")
-            result = self._control(grant, "multipart/complete", {
-                "uploadId": receipt.upload_id, "parts": [part.to_wire() for part in receipt.parts]})
+            result = self._control(grant, "multipart/complete", body)
             version = _version_from_stat(receipt.location, result)
             if version.size != receipt.total_bytes:
                 raise ProtocolError("Completed FILE size differs from the known upload length")

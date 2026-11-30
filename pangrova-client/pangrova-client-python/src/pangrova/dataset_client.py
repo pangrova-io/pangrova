@@ -24,8 +24,9 @@ _MAX_BATCH_BYTES = 64 * 1024 * 1024
 
 
 def _component(value: str) -> str:
-    if not isinstance(value, str) or not value.strip() or "\x1f" in value:
-        raise ValueError("dataset identifier components must be nonempty text")
+    if (type(value) is not str or not value.strip() or value in (".", "..")
+            or any(c in "/\\?#" or ord(c) < 32 or ord(c) == 127 for c in value)):
+        raise ValueError("dataset identifier must be one nonempty path component")
     return quote(value, safe="")
 
 

@@ -36,7 +36,7 @@ class FileFixture:
                 data = json.dumps({"path": "images/item.png", "size": owner.size, "providerVersion": owner.version,
                                    "etag": owner.etag, "contentType": "image/png"}).encode()
                 self.send_response(200)
-                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Content-Length", str(len(data) + (5 if owner.response_mode == "truncated-stat" else 0)))
                 self.end_headers()
                 self.wfile.write(data)
 
@@ -125,6 +125,15 @@ class FileClientTest(unittest.TestCase):
                 self.assertTrue(all("Authorization" not in headers for _, _, headers in fixture.requests))
                 self.assertEqual([r[3]["operation"] for r in coord.requests], ["head", "read"])
                 self.assertEqual(fixture.requests[-1][2]["If-Match"], fixture.etag)
+
+    def test_structurally_valid_truncated_metadata_is_rejected(self):
+        fixture = FileFixture(1024)
+        fixture.response_mode = "truncated-stat"
+        with fixture.worker() as origin, coordinator(fixture.coord(origin)) as url:
+            with Client(url, allow_insecure=True) as client:
+                files = FileClient(client, worker_origins=[origin], allow_insecure=True)
+                with self.assertRaisesRegex(ProtocolError, "Truncated FILE Worker"):
+                    files.stat(self.location)
 
     def test_changed_current_version_fails_instead_of_returning_replacement(self):
         fixture = FileFixture(1024)
@@ -329,6 +338,24 @@ class MultipartClientTest(unittest.TestCase):
                 files.abort_upload(uncertain)
                 self.assertEqual(fixture.abort_calls, 1)
                 self.assertEqual(len(fixture.part_sizes), 1)
+
+    def test_denied_completion_grant_does_not_record_attempt(self):
+        import io
+        fixture = MultipartFixture()
+        with fixture.worker() as origin:
+            coord = fixture.coord(origin)
+            with coordinator(coord) as url, Client(url, allow_insecure=True) as client:
+                files = FileClient(client, worker_origins=[origin], allow_insecure=True)
+                receipt = files.begin_upload(self.location, total_bytes=3, content_type="image/png")
+                saved = []
+                receipt = files.upload_next_part(receipt, io.BytesIO(b"abc"), saved.append)
+                count = len(saved)
+                coord.override = lambda *_: (403, {"code": "ACCESS_DENIED"})
+                with self.assertRaises(RequestError):
+                    files.complete_upload(receipt, saved.append)
+                self.assertEqual(len(saved), count)
+                self.assertFalse(receipt.completion_attempted)
+                self.assertEqual(fixture.completion_calls, 0)
 
     def test_uncertain_completion_is_not_retried_or_aborted(self):
         import io

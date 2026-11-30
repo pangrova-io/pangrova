@@ -121,7 +121,8 @@ required.
 
 Configure `query_timeout` (seconds) for a bounded status-and-Flight observation
 horizon, including application pauses between batches, and `timeout` (seconds)
-for each Coordinator request. The REST response size is limited by
+for blocking Coordinator HTTP socket operations. A socket timeout is not a
+guaranteed process-wide wall-clock deadline for a slow response. The REST response size is limited by
 `max_response_bytes` (16 MiB by default). The SDK retains no global pool of
 Flight readers. A failed stream is closed; neither the query nor its ticket
 is transparently retried. The caller may submit an explicitly new query or

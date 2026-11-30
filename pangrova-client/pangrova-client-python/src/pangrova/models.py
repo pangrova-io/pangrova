@@ -86,6 +86,8 @@ class QueryOwner:
         ticket = obj.get("route_ticket")
         if ticket is not None:
             text(ticket, "query route ticket")
+            if not ticket.isascii() or not ticket.isprintable() or any(c.isspace() for c in ticket):
+                raise ProtocolError("Invalid query route ticket")
         return cls(text(obj.get("coordinator_id"), "coordinator ID"),
                    text(obj.get("incarnation"), "owner incarnation"), host, port, ticket)
 

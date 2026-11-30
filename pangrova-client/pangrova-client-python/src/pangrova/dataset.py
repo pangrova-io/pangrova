@@ -130,6 +130,8 @@ class DatasetRangeRequest:
     columns: tuple[str, ...]
 
     def __post_init__(self) -> None:
+        if not isinstance(self.manifest, MaterializedDatasetManifest):
+            raise ValueError("An ordered materialized Dataset manifest is required")
         _integer(self.start, "range start")
         _integer(self.stop, "range stop")
         if not self.start < self.stop <= self.manifest.row_count:

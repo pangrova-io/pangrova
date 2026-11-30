@@ -68,7 +68,7 @@ def tuples(rows, columns):
     return [tuple(row[column] for column in columns) for row in rows]
 
 
-def dataset_rows(client, manifest, columns):
+def dataset_rows(manifest, columns):
     request = DatasetRangeRequest(manifest, 0, manifest.row_count, columns)
     with iter_dataset_range(connect, request) as stream:
         values = [row for _, _, batch in stream for row in batch.to_pylist()]
@@ -197,9 +197,9 @@ def main():
         create_version(client, fqn, 1, source, args.snapshot_token, source_query, retention)
         v1 = get_materialized_dataset_manifest(client, *namespace, name, 1)
         require(v1.columns == ("id", "label") and v1.row_count == 9, "Version 1 metadata mismatch")
-        ordered = dataset_rows(client, v1, ("id", "label"))
+        ordered = dataset_rows(v1, ("id", "label"))
         require(Counter(ordered) == Counter(tuples(before, ("id", "label"))), "Version 1 rows mismatch")
-        projected = dataset_rows(client, v1, ("label",))
+        projected = dataset_rows(v1, ("label",))
         require(projected == [(label,) for _, label in ordered], "Column projection changed row order")
         print("PASS published manifest and exact projected Flight range", flush=True)
 
@@ -207,10 +207,10 @@ def main():
         v2 = get_materialized_dataset_manifest(client, *namespace, name, 2)
         require(v2.row_count == 4 and v2.manifest_sha256 != v1.manifest_sha256,
                 "Version 2 was not independently published")
-        require(Counter(dataset_rows(client, v2, ("id", "label"))) ==
+        require(Counter(dataset_rows(v2, ("id", "label"))) ==
                 Counter((index, f"label-{index}") for index in range(1, 5)), "Version 2 rows mismatch")
         require(get_materialized_dataset_manifest(client, *namespace, name, 1) == v1, "Version 1 identity changed")
-        require(dataset_rows(client, v1, ("id", "label")) == ordered, "Version 1 read changed")
+        require(dataset_rows(v1, ("id", "label")) == ordered, "Version 1 read changed")
         print("PASS independently published immutable versions", flush=True)
 
         request = DatasetRangeRequest(v1, 0, v1.row_count, ("id",))
@@ -240,7 +240,12 @@ def main():
         run_sql(client, f"ALTER TRAINING DATASET {fqn} RETIRE VERSION 3")
         require(version_state(client, fqn, 3) in {"RETIRING", "RETIRED"},
                 "Snapshot retirement did not close admission")
-        print("PASS direct retained snapshot SQL stream without ordinal promises", flush=True)
+        try:
+            with open_snapshot_dataset(client, reference):
+                raise AssertionError("Retired snapshot still available for new reads")
+        except RequestError as exc:
+            require(exc.status in (404, 409, 410), "Unexpected retired snapshot response")
+        print("PASS direct retained snapshot SQL stream and retired read denial", flush=True)
 
         for manifest in (v1, v2):
             version = manifest.version

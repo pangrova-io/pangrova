@@ -40,6 +40,25 @@ def _finite_float(value: str) -> float:
     return number
 
 
+def _read_bounded(response, limit: int, label: str) -> bytes:
+    """Reject oversized and truncated bounded HTTP JSON representations."""
+    length = response.headers.get("Content-Length")
+    expected = None
+    if length is not None:
+        try:
+            expected = int(length)
+        except ValueError as exc:
+            raise ProtocolError(f"Invalid {label} response length") from exc
+        if expected < 0 or expected > limit:
+            raise ProtocolError(f"{label} JSON response exceeded configured byte limit")
+    raw = response.read(limit + 1)
+    if expected is not None and len(raw) != expected:
+        raise ProtocolError(f"Truncated {label} response")
+    if len(raw) > limit:
+        raise ProtocolError(f"{label} JSON response exceeded configured byte limit")
+    return raw
+
+
 class RestTransport:
     def __init__(self, origin: str, token: str | None, username: str | None,
                  password: str | None, ca_file: str | None, allow_insecure: bool,
@@ -129,20 +148,7 @@ class RestTransport:
         return status, self._decode(raw)
 
     def _read(self, response) -> bytes:
-        length = response.headers.get("Content-Length")
-        if length is not None:
-            try:
-                expected = int(length)
-            except ValueError as exc:
-                raise ProtocolError("Invalid Coordinator response length") from exc
-            if expected < 0 or expected > self._max_bytes:
-                raise ProtocolError("Coordinator JSON response exceeded configured byte limit")
-        raw = response.read(self._max_bytes + 1)
-        if length is not None and len(raw) != expected:
-            raise ProtocolError("Truncated Coordinator response")
-        if len(raw) > self._max_bytes:
-            raise ProtocolError("Coordinator JSON response exceeded configured byte limit")
-        return raw
+        return _read_bounded(response, self._max_bytes, "Coordinator")
 
     @staticmethod
     def _decode(raw: bytes) -> dict:

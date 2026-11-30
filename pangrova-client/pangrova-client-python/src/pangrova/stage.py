@@ -34,10 +34,12 @@ class StageImportRequest:
         if isinstance(self.paths, (str, bytes)):
             raise ValueError("Stage paths must be an explicit sequence")
         paths = tuple(self.paths)
-        if not 1 <= len(paths) <= 4096 or len(set(paths)) != len(paths):
-            raise ValueError("Stage paths must be nonempty, distinct and bounded to 4096 entries")
+        if not 1 <= len(paths) <= 4096:
+            raise ValueError("Stage paths must be nonempty and bounded to 4096 entries")
         for path in paths:
             FileLocation("stages", "catalog", "schema", "stage", path)
+        if len(set(paths)) != len(paths):
+            raise ValueError("Stage paths must be distinct")
         object.__setattr__(self, "paths", paths)
 
     def to_wire(self) -> dict:
@@ -59,7 +61,8 @@ class StageImportStatus:
 
     @classmethod
     def from_wire(cls, body: dict, import_id: str) -> StageImportStatus:
-        if body.get("importId") != import_id or body.get("state") not in _STATES:
+        if (body.get("importId") != import_id or type(body.get("state")) is not str
+                or body["state"] not in _STATES):
             raise ProtocolError("Stage import status identity or state differs from the requested job")
         state = body["state"]
         requested = integer(body.get("requestedSources"), "Stage requested sources")
@@ -105,6 +108,8 @@ class StageClient:
             if remaining <= 0:
                 raise TimeoutError("Stage import did not converge before deadline")
             status = self.status(import_id, timeout=remaining)
+            if monotonic() >= deadline:
+                raise TimeoutError("Stage import did not converge before deadline")
             if status.terminal:
                 return status
             sleep(min(0.5, max(0.0, deadline - monotonic())))

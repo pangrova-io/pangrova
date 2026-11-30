@@ -38,19 +38,25 @@ required = {"test_client.py", "test_flight.py", "test_sql.py",
             "test_dataset_client.py", "test_files.py", "test_stage.py"}
 if not required <= {path.name for path in root.glob("test_*.py")}:
     raise SystemExit("Required SDK contract suites are missing")
-suite = unittest.defaultTestLoader.discover(str(root))
+acceptance = Path(sys.argv[2])
+if not (acceptance / "test_multimodal_contract.py").is_file():
+    raise SystemExit("Required multimodal fixture contract suite is missing")
+suite = unittest.TestLoader().discover(str(root))
+suite.addTests(unittest.TestLoader().discover(str(acceptance), pattern="test_multimodal_contract.py"))
 if not suite.countTestCases():
     raise SystemExit("No SDK tests discovered")
 result = unittest.TextTestRunner(verbosity=2).run(suite)
 if not result.wasSuccessful() or result.skipped:
     raise SystemExit("SDK contract tests failed or skipped")
-' "$sdk/tests"
+' "$sdk/tests" "$sdk/acceptance"
 }
 
 create_venv "$work/base"
 base="$work/base/bin/python"
-# Build from the exact checkout; no prior source wheel or package is reused.
-run_pip "$base" wheel --index-url "$pypi" --no-deps --wheel-dir "$work/wheel" "$sdk"
+# Do not let ignored setuptools build/egg-info artifacts from an earlier
+# local checkout contaminate the new wheel (including removed modules).
+"$base" -c 'import shutil,sys; shutil.copytree(sys.argv[1],sys.argv[2],ignore=shutil.ignore_patterns("build","dist","*.egg-info","__pycache__","*.pyc"))' "$sdk" "$work/source"
+run_pip "$base" wheel --index-url "$pypi" --no-deps --wheel-dir "$work/wheel" "$work/source"
 wheels=("$work"/wheel/*.whl)
 [[ "${#wheels[@]}" == 1 && -f "${wheels[0]}" ]]
 wheel="${wheels[0]}"

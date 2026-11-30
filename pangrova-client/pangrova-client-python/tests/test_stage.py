@@ -44,9 +44,17 @@ class StageClientTest(unittest.TestCase):
             with self.assertRaisesRegex(ProtocolError, "complete source evidence"):
                 StageClient(client).submit_import(request)
 
+    def test_malformed_structured_state_is_protocol_error(self):
+        request = StageImportRequest(str(uuid4()), str(uuid4()), str(uuid4()), ("a.png",))
+        fixture = CoordinatorFixture()
+        fixture.override = lambda *_: (202, {"importId": request.import_id, "state": []})
+        with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
+            with self.assertRaises(ProtocolError):
+                StageClient(client).submit_import(request)
+
     def test_invalid_paths_or_ids_rejected_locally(self):
         ids = [str(uuid4()) for _ in range(3)]
-        for paths in ((), ("a", "a"), ("../file",), ("/absolute",), "string"):
+        for paths in ((), ("a", "a"), ("../file",), ("/absolute",), (["nested"],), "string"):
             with self.subTest(paths=paths), self.assertRaises(ValueError):
                 StageImportRequest(*ids, paths)
         with self.assertRaises(ValueError):

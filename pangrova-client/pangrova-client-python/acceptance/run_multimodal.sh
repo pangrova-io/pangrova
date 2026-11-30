@@ -22,7 +22,9 @@ work="$(mktemp -d)"
 trap 'rm -rf -- "$work"' EXIT
 "${PYTHON:-python3}" -m venv "$work/venv"
 python="$work/venv/bin/python"
-"$python" -m pip wheel --no-deps --wheel-dir "$work/wheel" "$package"
+# Ignore artifacts left by an earlier local wheel build.
+"$python" -c 'import shutil,sys; shutil.copytree(sys.argv[1],sys.argv[2],ignore=shutil.ignore_patterns("build","dist","*.egg-info","__pycache__","*.pyc"))' "$package" "$work/source"
+"$python" -m pip wheel --no-deps --wheel-dir "$work/wheel" "$work/source"
 wheels=("$work"/wheel/*.whl)
 [[ "${#wheels[@]}" == 1 && -f "${wheels[0]}" ]]
 "$python" -m pip install "${wheels[0]}[arrow]"

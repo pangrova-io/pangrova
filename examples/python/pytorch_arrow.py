@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 
+import pyarrow as pa
 import torch
 from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 
@@ -36,8 +37,10 @@ class NumericArrowBatches(IterableDataset):
                     # Deliberately small numeric example. One bounded batch
                     # converts at a time; arbitrary media uses the FILE reader.
                     arrays = [batch.column(column) for column in self.columns]
-                    if any(array.null_count for array in arrays):
-                        raise ValueError("Example requires non-null numeric projection")
+                    if any(array.null_count or not (
+                            pa.types.is_integer(array.type) or pa.types.is_floating(array.type))
+                            for array in arrays):
+                        raise ValueError("Example requires non-null integer or floating-point projection")
                     yield tuple(torch.tensor(array.to_numpy(zero_copy_only=False),
                                              dtype=torch.float32) for array in arrays)
                 if batches.terminal_status.state != "FINISHED":
@@ -51,6 +54,8 @@ def main():
     parser.add_argument("--column", action="append", required=True)
     parser.add_argument("--workers", type=int, default=0)
     args = parser.parse_args()
+    if args.workers < 0:
+        raise ValueError("Worker count must be nonnegative")
     queries = json.loads(args.queries.read_text(encoding="utf-8"))
     if not isinstance(queries, list) or len(queries) != max(1, args.workers):
         raise ValueError("One explicit SELECT per worker (one when workers=0) is required")

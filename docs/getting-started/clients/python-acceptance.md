@@ -107,8 +107,8 @@ The driver uses the actual authenticated SQL and Flight entry points to verify:
   changing or losing the first version.
 - Caller-owned ordinal resume across independently authenticated bounded ranges,
   with exact duplicate-free coverage.
-- A third logical retained snapshot read, ordinary query terminal success and
-  retirement; no ordinal guarantee.
+- A third logical retained snapshot read, ordinary query terminal success,
+  retirement and rejection of further snapshot reads; no ordinal guarantee.
 - Retirement of the two materialized versions and rejection of further range reads.
 
 Only `LIVE P1 ACCEPTANCE PASSED` with a successful process exit constitutes
