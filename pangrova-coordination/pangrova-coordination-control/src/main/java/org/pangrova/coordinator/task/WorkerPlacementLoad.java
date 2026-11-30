@@ -10,7 +10,9 @@ record WorkerPlacementLoad(int prepared, int entered, long preparedBytes, long e
             throw new IllegalStateException("Issued Worker placement load underflow");
         }
         // The admitted total must also fit signed byte accounting.
-        Math.addExact(preparedBytes, enteredBytes);
+        if (preparedBytes > Long.MAX_VALUE - enteredBytes) {
+            throw new ArithmeticException("Issued Worker placement grant exceeds signed byte accounting");
+        }
     }
 
     WorkerPlacementLoad prepare(long bytes) {
