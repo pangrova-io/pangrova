@@ -79,6 +79,13 @@ public final class LanceMetadata implements ConnectorMetadata {
     }
 
     @Override
+    public Optional<org.pangrova.connector.api.index.SnapshotPinProvider> getRetainedSnapshotPinProvider(
+            ConnectorSession session) {
+        return controlPlane.map(control ->
+                new LanceRetainedSnapshotPinProvider(catalog, warehouse, session, store, control));
+    }
+
+    @Override
     public Optional<TableVersionToken> observeVersion(
             ConnectorSession session, ConnectorTableHandle table) {
         return Optional.of(version(requireTable(session, table)));

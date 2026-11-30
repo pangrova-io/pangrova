@@ -21,6 +21,51 @@ public interface ManagedSourceCatalog {
     void drop(SourceTableState expected);
     SourceSnapshot snapshot(SourceTableState selector);
 
+    /** Metadata only; the connector must supply actual exact-version Native observation before calling. */
+    default void registerExternal(ExternalSourceRegistration registration) {
+        throw new UnsupportedOperationException("External source registration is unsupported");
+    }
+
+    default Optional<ExternalSourceRegistration> loadExternal(SourceTableKey key) {
+        throw new UnsupportedOperationException("External source registration is unsupported");
+    }
+
+    /** Unregisters the exact external descriptor, never deleting source objects. */
+    default void unregisterExternal(ExternalSourceRegistration expected) {
+        throw new UnsupportedOperationException("External source registration is unsupported");
+    }
+
+    /** Holds a positive accepted publication, independently of the lifetime of its SQL head. */
+    default SourceSnapshot pinRetainedSnapshot(SourceTableKey key, long version,
+            org.pangrova.connector.api.metadata.table.TableIdentity identity,
+            org.pangrova.connector.api.index.SnapshotPinOwner owner) {
+        throw new UnsupportedOperationException("Managed source durable holds are unsupported");
+    }
+
+    default SourceSnapshot validateRetainedSnapshot(SourceTableKey key, long version,
+            org.pangrova.connector.api.metadata.table.TableIdentity identity,
+            org.pangrova.connector.api.index.SnapshotPinOwner owner) {
+        throw new UnsupportedOperationException("Managed source durable holds are unsupported");
+    }
+
+    default void unpinRetainedSnapshot(SourceTableKey key, long version,
+            org.pangrova.connector.api.metadata.table.TableIdentity identity,
+            org.pangrova.connector.api.index.SnapshotPinOwner owner) {
+        throw new UnsupportedOperationException("Managed source durable holds are unsupported");
+    }
+
+    /** Returns the exact current accepted identity only for a qualified, already activated epoch. */
+    default Optional<org.pangrova.connector.api.metadata.table.RetainedLogicalRowIdentity>
+            retainedLogicalRowIdentity(SourceTableState base) {
+        return Optional.empty();
+    }
+
+    /** Reserve IDs before dispatch; only an exact current execution owner may allocate them. */
+    default LogicalRowIdRange reserveLogicalRowIds(SourceTableState base, String executionId,
+            String logicalWriterId, int rangeSequence, LogicalRowIdRange.Operation operation, long count) {
+        throw new UnsupportedOperationException("Managed logical row identity is unsupported");
+    }
+
     /** Durably allocates the sole candidate address before a Worker prepares any manifest. */
     SourcePublicationReservation reserve(SourceTableState base, List<byte[]> fragments,
             DistributedWriteCommitContext intent);

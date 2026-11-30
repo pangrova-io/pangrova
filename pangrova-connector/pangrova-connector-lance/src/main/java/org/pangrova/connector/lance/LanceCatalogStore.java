@@ -55,6 +55,8 @@ final class LanceCatalogStore {
         authority.drop(state(table));
     }
 
+    ManagedSourceCatalog retentionAuthority() { return authority; }
+
     Snapshot loadSnapshot(LanceTableHandle selector) {
         requireCatalog(selector.catalog());
         var snapshot = authority.snapshot(state(selector));

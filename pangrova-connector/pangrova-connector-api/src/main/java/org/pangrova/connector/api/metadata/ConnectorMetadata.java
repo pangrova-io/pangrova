@@ -368,6 +368,12 @@ public interface ConnectorMetadata
         return java.util.Optional.empty();
     }
 
+    /** Non-index snapshot retention is bound to the current connector session. */
+    default java.util.Optional<org.pangrova.connector.api.index.SnapshotPinProvider> getRetainedSnapshotPinProvider(
+            ConnectorSession session) {
+        return getIndexSupport().flatMap(support -> support.getSnapshotPinProvider());
+    }
+
     /**
      * Returns the clustering capability for this connector.
      *

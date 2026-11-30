@@ -3,6 +3,8 @@ package org.pangrova.worker.copy;
 import org.pangrova.common.crypto.Sha256Digests;
 
 import org.pangrova.filesystem.api.blob.BlobObjectId;
+import org.pangrova.filesystem.api.blob.ManagedFileCapabilitySigner;
+import org.pangrova.file.api.importing.StageImportManifest;
 
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.filesystem.api.profile.StorageProfile;
@@ -40,6 +42,7 @@ import java.util.Objects;
 final class S3VersionedCopyStager {
 
     private static final int BUFFER_BYTES = 64 * 1024;
+    private static final long MANAGED_RANGE_BYTES = 8L * 1024 * 1024;
     private static final Duration MAX_STAGE_WALL_TIME = Duration.ofMinutes(10);
 
     private final S3Client source;
@@ -123,6 +126,97 @@ final class S3VersionedCopyStager {
         } catch (SdkException failure) {
             throw new IOException("Failed to stage exact S3 COPY source version", failure);
         }
+    }
+
+    /** Stage copies share bounded physical I/O, but never COPY's relational staging namespace or claim. */
+    StageImportManifest.VerifiedCopy stageManagedFile(StorageProfile profile, String sourceUrl,
+            StageImportManifest.CopyScope scope,
+            StageImportManifest.CopyReceipt prepared, String mimeType,
+            ManagedFileCapabilitySigner signer, StageReceiptSink sink, CopyPreparation budget) throws IOException {
+        var entry = scope.source();
+        requireRetrySource(profile, sourceUrl, scope.tenantId());
+        if (!profile.name().equals(scope.profileName())
+                || !scope.backendSha256().equals(managedStorage.backendIdentitySha256())
+                || entry.sizeBytes() > maxSourceBytes) {
+            throw new AccessDeniedException("Managed Stage source differs from its exact manifest");
+        }
+        long deadline = System.nanoTime() + maxStageNanos;
+        budget.requireStageCapacity(entry.sizeBytes());
+        budget.requireHeap(StageImportManifest.preparationHeapBytes(entry.sizeBytes(), false));
+        if (prepared != null) {
+            scope.requireReceipt(prepared);
+            if (!prepared.sourceSha256().equals(entry.sha256()) || !prepared.mimeType().equals(mimeType)) {
+                throw new AccessDeniedException("Prepared Stage content differs from retry identity");
+            }
+            // Only explicit provider absence permits source replay. A denied/unknown HEAD holds the receipt.
+            if (managedStorage.probePublication(prepared.object()) == ManagedBlobStorage.PublicationPresence.PRESENT) {
+                return verifyAndMint(prepared, signer, sink, deadline, budget);
+            }
+        }
+        URI uri = URI.create(sourceUrl);
+        String key = uri.getRawPath().substring(1);
+        if (!(key.equals(entry.relativePath()) || key.endsWith("/" + entry.relativePath()))) {
+            throw new AccessDeniedException("Managed Stage source path differs from sealed relative path");
+        }
+        Files.createDirectories(stagingRoot);
+        if (Files.isSymbolicLink(stagingRoot)) throw new AccessDeniedException("Stage draft root is symbolic");
+        Path draft = Files.createTempFile(stagingRoot, "stage-file-", ".part");
+        budget.ownDraft(draft);
+        try {
+            String checksum = downloadStageVersion(uri.getRawAuthority(), key, entry.immutableVersion(),
+                    entry.etag(), entry.sizeBytes(), draft, deadline, budget);
+            var object = new BlobObjectId(Sha256Digests.sha256Hex(scope.tenantId()), checksum, entry.sizeBytes());
+            var receipt = new StageImportManifest.CopyReceipt(entry.sha256(), object,
+                    scope.backendSha256(), mimeType);
+            if (prepared != null && !prepared.equals(receipt)) {
+                throw new IOException("Exact Stage source bytes differ from durable prepared content");
+            }
+            budget.checkpoint();
+            sink.prepared(receipt);
+            if (object.size() >= MANAGED_RANGE_BYTES) {
+                managedStorage.publishMultipart(object, draft, budget::reserveWrite,
+                        new ManagedBlobStorage.MultipartObserver() {
+                            @Override
+                            public void opened(ManagedBlobStorage.MultipartHandle handle) throws IOException {
+                                sink.multipartOpened(handle);
+                            }
+
+                            @Override
+                            public void resolved(ManagedBlobStorage.MultipartResolution resolution) throws IOException {
+                                sink.multipartResolved(resolution);
+                            }
+                        });
+            } else {
+                managedStorage.publish(object, draft, budget::reserveWrite);
+            }
+            return verifyAndMint(receipt, signer, sink, deadline, budget);
+        } catch (SdkException failure) {
+            throw new IOException("Failed to stage exact managed FILE source version", failure);
+        } finally {
+            budget.cleanupDraft();
+        }
+    }
+
+    interface StageReceiptSink {
+        void prepared(StageImportManifest.CopyReceipt receipt) throws IOException;
+        void verified(StageImportManifest.VerifiedCopy receipt) throws IOException;
+        default void multipartOpened(ManagedBlobStorage.MultipartHandle handle) throws IOException {
+            throw new IOException("Managed multipart publication requires a durable owner");
+        }
+        default void multipartResolved(ManagedBlobStorage.MultipartResolution resolution) throws IOException {
+            throw new IOException("Managed multipart publication requires a durable resolution");
+        }
+    }
+
+    private StageImportManifest.VerifiedCopy verifyAndMint(StageImportManifest.CopyReceipt receipt,
+            ManagedFileCapabilitySigner signer, StageReceiptSink sink, long deadline,
+            CopyPreparation budget) throws IOException {
+        verifyManagedStageObject(receipt.object(), deadline, budget);
+        budget.checkpoint();
+        var proof = new StageImportManifest.VerifiedCopy(receipt,
+                signer.governedUri(receipt.object(), receipt.mimeType()));
+        sink.verified(proof);
+        return proof;
     }
 
     /** A durable proof retries from managed storage without reading the original S3 source. */
@@ -220,16 +314,23 @@ final class S3VersionedCopyStager {
     private String downloadExactVersion(String bucket, String key, String version,
                                         long expectedSize, Path draft, long deadlineNanos,
                                         CopyPreparation budget) throws IOException {
+        return downloadExactVersion(bucket, key, version, "", expectedSize, draft, deadlineNanos, budget);
+    }
+
+    private String downloadExactVersion(String bucket, String key, String version, String expectedEtag,
+            long expectedSize, Path draft, long deadlineNanos, CopyPreparation budget) throws IOException {
         var requestBuilder = GetObjectRequest.builder().bucket(bucket).key(key).versionId(version)
                 .overrideConfiguration(config -> config.addPlugin(client -> client.overrideConfiguration(
                         client.overrideConfiguration().toBuilder()
                                 .retryPolicy(software.amazon.awssdk.core.retry.RetryPolicy.none()).build())));
+        if (!expectedEtag.isEmpty()) requestBuilder.ifMatch(expectedEtag);
         if (expectedSize > 0) requestBuilder.range("bytes=0-" + (expectedSize - 1));
         GetObjectRequest request = requestBuilder.build();
         budget.reserveRead(expectedSize);
         try (ResponseInputStream<GetObjectResponse> input = source.getObject(request)) {
             try {
                 if (!version.equals(input.response().versionId())
+                        || !expectedEtag.isEmpty() && !expectedEtag.equals(input.response().eTag())
                         || input.response().contentLength() == null
                         || input.response().contentLength() != expectedSize
                         || expectedSize > 0 && !("bytes 0-" + (expectedSize - 1) + "/" + expectedSize)
@@ -253,6 +354,80 @@ final class S3VersionedCopyStager {
                 abortOnFailure(input, failure);
                 throw failure;
             }
+        }
+    }
+
+    /** Large Stage sources use bounded successive ranges, all pinned to the identical provider version. */
+    private String downloadStageVersion(String bucket, String key, String version, String etag, long size,
+            Path draft, long deadline, CopyPreparation budget) throws IOException {
+        if (size <= MANAGED_RANGE_BYTES) {
+            return downloadExactVersion(bucket, key, version, etag, size, draft, deadline, budget);
+        }
+        MessageDigest digest = Sha256Digests.sha256();
+        try (FileChannel channel = FileChannel.open(draft, StandardOpenOption.WRITE,
+                StandardOpenOption.TRUNCATE_EXISTING);
+                OutputStream output = Channels.newOutputStream(channel)) {
+            for (long offset = 0; offset < size;) {
+                budget.checkpoint();
+                long length = Math.min(MANAGED_RANGE_BYTES, size - offset);
+                long end = offset + length - 1;
+                var request = GetObjectRequest.builder().bucket(bucket).key(key).versionId(version)
+                        .range("bytes=" + offset + "-" + end)
+                        .overrideConfiguration(config -> config.addPlugin(client -> client.overrideConfiguration(
+                                client.overrideConfiguration().toBuilder()
+                                        .retryPolicy(software.amazon.awssdk.core.retry.RetryPolicy.none()).build())));
+                if (!etag.isEmpty()) request.ifMatch(etag);
+                budget.reserveRead(length);
+                try (ResponseInputStream<GetObjectResponse> input = source.getObject(request.build())) {
+                    try {
+                        if (!version.equals(input.response().versionId())
+                                || !etag.isEmpty() && !etag.equals(input.response().eTag())
+                                || input.response().contentLength() == null
+                                || input.response().contentLength() != length
+                                || !("bytes " + offset + "-" + end + "/" + size)
+                                        .equals(input.response().contentRange())) {
+                            throw new IOException("Stage range differs from the exact immutable source version");
+                        }
+                        if (transfer(input, output, digest, length, deadline, budget::checkpoint,
+                                budget::reserveDraft) != length) throw new IOException("Stage source range truncated");
+                    } catch (IOException | RuntimeException | Error failure) {
+                        abortOnFailure(input, failure);
+                        throw failure;
+                    }
+                }
+                offset += length;
+            }
+            output.flush();
+            channel.force(true);
+        }
+        return HexFormat.of().formatHex(digest.digest());
+    }
+
+    private void verifyManagedStageObject(BlobObjectId object, long deadline, CopyPreparation budget)
+            throws IOException {
+        if (object.size() <= MANAGED_RANGE_BYTES) {
+            verifyManagedObject(object.tenantScope(), object.checksum(), object.size(), deadline, budget);
+            return;
+        }
+        MessageDigest digest = Sha256Digests.sha256();
+        for (long offset = 0; offset < object.size();) {
+            budget.checkpoint();
+            long length = Math.min(MANAGED_RANGE_BYTES, object.size() - offset);
+            try (var input = managedStorage.openRange(object, offset, length, budget::reserveRead)) {
+                try {
+                    if (transfer(input, OutputStream.nullOutputStream(), digest, length, deadline,
+                            budget::checkpoint, ignored -> {}) != length) {
+                        throw new IOException("Managed Stage verification range truncated");
+                    }
+                } catch (IOException | RuntimeException | Error failure) {
+                    abortOnFailure(input, failure);
+                    throw failure;
+                }
+            }
+            offset += length;
+        }
+        if (!object.checksum().equals(HexFormat.of().formatHex(digest.digest()))) {
+            throw new IOException("Managed Stage ranges failed whole-object SHA-256 verification");
         }
     }
 

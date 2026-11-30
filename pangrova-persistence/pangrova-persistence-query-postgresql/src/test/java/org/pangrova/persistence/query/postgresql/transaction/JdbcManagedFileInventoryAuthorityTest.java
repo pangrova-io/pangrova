@@ -1,0 +1,292 @@
+package org.pangrova.persistence.query.postgresql.transaction;
+
+import org.junit.jupiter.api.Test;
+import org.flywaydb.core.Flyway;
+import org.pangrova.testing.testkit.postgres.SharedPostgres;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.commit.NativeWriteFinalization;
+import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
+import org.pangrova.connector.api.enums.NativeWriteCommitOutcome;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
+import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
+import org.pangrova.persistence.query.api.enums.WriteCommitState;
+import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
+import org.pangrova.security.api.enums.AuthorizedReadMode;
+import org.pangrova.security.api.enums.Privilege;
+import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec;
+import org.pangrova.testing.testkit.postgres.MigratedPostgres;
+
+import javax.sql.DataSource;
+import java.sql.SQLException;
+import java.time.Duration;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/** Real PG durability; observations are synthetic fixture evidence, not a qualified Native producer. */
+class JdbcManagedFileInventoryAuthorityTest {
+    private static final String TENANT = "tenant";
+    private static final String SCOPE = Sha256Digests.sha256Hex(TENANT);
+    private static final String A = "a".repeat(64);
+    private static final String B = "b".repeat(64);
+    private static final String C = "c".repeat(64);
+    private static final byte[] MANIFEST = HexFormat.of().parseHex("dd".repeat(32));
+
+    @Test
+    void exactWinnerEvidenceAndAppendInheritanceRemainConservativeForUnknownWrites() throws Exception {
+        var source = MigratedPostgres.create();
+        String incarnation = UUID.randomUUID().toString();
+        var first = intent(source, "create", 0, "INSERT", new byte[]{1}, new byte[]{2});
+        assertThat(coverage(source, "write", first.entry().commitFingerprint())).isEqualTo("UNKNOWN");
+        var firstInventory = new JdbcManagedFileInventoryAuthority.VerifiedInventory(List.of(
+                attempt(first, 0, A, 1, List.of(object(A, 5))),
+                attempt(first, 1, B, 1, List.of(object(A, 5), object(B, 7)))));
+        var wrong = new JdbcManagedFileInventoryAuthority.VerifiedInventory(List.of(
+                attempt(first, 1, A, 1, List.of(object(A, 5))),
+                attempt(first, 0, B, 1, List.of(object(B, 7)))));
+        assertThatThrownBy(() -> verify(source, first, wrong)).isInstanceOf(IllegalArgumentException.class);
+        var wrongTenant = new JdbcManagedFileInventoryAuthority.VerifiedInventory(List.of(
+                attempt(first, 0, A, 1, List.of(new JdbcManagedFileInventoryAuthority.ContentIdentity(
+                        "f".repeat(64), A, 5))), attempt(first, 1, B, 1, List.of(object(B, 7)))));
+        assertThatThrownBy(() -> verify(source, first, wrongTenant)).isInstanceOf(IllegalArgumentException.class);
+        assertThat(coverage(source, "write", first.entry().commitFingerprint())).isEqualTo("UNKNOWN");
+        var stale = new ExecutionAnchor(first.owner().executionId(), "other-owner", first.owner().ownerIncarnation(),
+                first.owner().fencingToken(), first.owner().acquiredAt(), first.owner().expiresAt());
+        try (var connection = source.getConnection()) {
+            connection.setAutoCommit(false);
+            assertThatThrownBy(() -> JdbcManagedFileInventoryAuthority.recordVerified(
+                    connection, stale, first.entry().commitFingerprint(), firstInventory))
+                    .isInstanceOf(RuntimeException.class);
+            connection.rollback();
+        }
+        verify(source, first, firstInventory);
+        verify(source, first, firstInventory);
+        var conflicting = new JdbcManagedFileInventoryAuthority.VerifiedInventory(List.of(
+                attempt(first, 0, A, 1, List.of(object(A, 6))),
+                attempt(first, 1, B, 1, List.of(object(B, 7)))));
+        assertThatThrownBy(() -> verify(source, first, conflicting)).isInstanceOf(IllegalStateException.class);
+        assertThat(coverage(source, "write", first.entry().commitFingerprint())).isEqualTo("COMPLETE");
+        publish(source, incarnation, first, "table-a", 2, null);
+        String firstFingerprint = first.entry().commitFingerprint();
+        assertThat(coverage(source, "snapshot", firstFingerprint)).isEqualTo("COMPLETE");
+        assertThat(roots(source, firstFingerprint)).containsExactly(A, B);
+        assertThatThrownBy(() -> verify(source, first, firstInventory)).isInstanceOf(IllegalStateException.class);
+
+        var append = intent(source, "append", 1, "INSERT", new byte[]{3});
+        verify(source, append, inventory(append, C, 1, List.of(object(C, 11))));
+        publish(source, incarnation, append, "table-a", 3, firstFingerprint);
+        String appendFingerprint = append.entry().commitFingerprint();
+        assertThat(coverage(source, "snapshot", appendFingerprint)).isEqualTo("COMPLETE");
+        assertThat(roots(source, appendFingerprint)).containsExactly(A, B, C);
+
+        // A write without a real observation is UNKNOWN even when the parent is complete.
+        var unknown = intent(source, "unknown", 2, "INSERT", new byte[]{4});
+        publish(source, incarnation, unknown, "table-a", 4, appendFingerprint);
+        String unknownFingerprint = unknown.entry().commitFingerprint();
+        assertThat(coverage(source, "snapshot", unknownFingerprint)).isEqualTo("UNKNOWN");
+        assertThat(roots(source, unknownFingerprint)).containsExactly(A, B, C);
+
+        var afterUnknown = intent(source, "after-unknown", 3, "INSERT", new byte[]{5});
+        verify(source, afterUnknown, inventory(afterUnknown, A, 1, List.of(object("e".repeat(64), 13))));
+        publish(source, incarnation, afterUnknown, "table-a", 5, unknownFingerprint);
+        assertThat(coverage(source, "snapshot", afterUnknown.entry().commitFingerprint())).isEqualTo("UNKNOWN");
+        assertThat(roots(source, afterUnknown.entry().commitFingerprint())).containsExactly(A, B, C, "e".repeat(64));
+
+        var overwrite = intent(source, "overwrite", 4, "OVERWRITE", new byte[]{6});
+        verify(source, overwrite, inventory(overwrite, B, 1, List.of(object(A, 5))));
+        publish(source, incarnation, overwrite, "table-a", 1, null);
+        assertThat(coverage(source, "snapshot", overwrite.entry().commitFingerprint())).isEqualTo("UNKNOWN");
+        assertThat(roots(source, overwrite.entry().commitFingerprint())).containsExactly(A);
+
+        // A durable header without every elected attempt and exact roots is never complete.
+        var partial = intent(source, "partial", 0, "INSERT", new byte[]{7});
+        try (var connection = source.getConnection(); var statement = connection.prepareStatement(
+                "INSERT INTO managed_file_verified_write_inventories "
+                        + "(fingerprint,inventory_sha256,inspected_rows,object_count) VALUES (?,?,?,?)")) {
+            statement.setString(1, partial.entry().commitFingerprint());
+            statement.setString(2, A);
+            statement.setLong(3, 1);
+            statement.setInt(4, 1);
+            statement.executeUpdate();
+        }
+        assertThat(coverage(source, "write", partial.entry().commitFingerprint())).isEqualTo("UNKNOWN");
+        publish(source, incarnation, partial, "table-partial", 1, null);
+        assertThat(coverage(source, "snapshot", partial.entry().commitFingerprint())).isEqualTo("UNKNOWN");
+
+        try (var connection = source.getConnection(); var statement = connection.createStatement()) {
+            assertThatThrownBy(() -> statement.execute("UPDATE managed_file_reachability_policy "
+                    + "SET legacy_unknown=FALSE")).isInstanceOf(SQLException.class);
+            assertThatThrownBy(() -> statement.execute("DELETE FROM managed_file_write_blob_roots"))
+                    .isInstanceOf(SQLException.class);
+            assertThatThrownBy(() -> statement.execute("TRUNCATE managed_file_snapshot_blob_roots"))
+                    .isInstanceOf(SQLException.class);
+            try (var result = statement.executeQuery(
+                    "SELECT legacy_unknown,physical_gc_enabled FROM managed_file_reachability_policy")) {
+                assertThat(result.next()).isTrue();
+                assertThat(result.getBoolean(1)).isTrue();
+                assertThat(result.getBoolean(2)).isFalse();
+            }
+            try (var result = statement.executeQuery("SELECT count(*) FROM managed_file_reference_roots")) {
+                assertThat(result.next()).isTrue();
+                assertThat(result.getLong(1)).isGreaterThan(0);
+            }
+        }
+    }
+
+    @Test
+    void upgradeBackfillsUnobservedRedoAndPurgedHistoricalSnapshotAsUnknown() throws Exception {
+        var source = SharedPostgres.isolatedDataSource();
+        Flyway.configure().dataSource(source).locations("classpath:db/migration").target("170").load().migrate();
+        String incarnation = UUID.randomUUID().toString();
+        var legacy = intent(source, "legacy", 0, "INSERT", new byte[]{8});
+        publish(source, incarnation, legacy, "legacy-table", 1, null);
+        var pending = intent(source, "old-pending", 0, "INSERT", new byte[]{9});
+        var purged = intent(source, "old-purged", 0, "INSERT", new byte[]{10});
+        publish(source, incarnation, purged, "purged-table", 1, null);
+        try (var connection = source.getConnection(); var statement = connection.prepareStatement(
+                "DELETE FROM write_commit_journal WHERE query_id=?")) {
+            statement.setString(1, purged.entry().queryId());
+            assertThat(statement.executeUpdate()).isEqualTo(1);
+        }
+        var migration = Flyway.configure().dataSource(source).locations("classpath:db/migration").load().migrate();
+        assertThat(migration.migrationsExecuted).isEqualTo(1);
+        assertThat(coverage(source, "write", legacy.entry().commitFingerprint())).isEqualTo("UNKNOWN");
+        assertThat(coverage(source, "write", pending.entry().commitFingerprint())).isEqualTo("UNKNOWN");
+        assertThat(coverage(source, "snapshot", legacy.entry().commitFingerprint())).isEqualTo("UNKNOWN");
+        assertThat(coverage(source, "snapshot", purged.entry().commitFingerprint())).isEqualTo("UNKNOWN");
+        assertThat(roots(source, purged.entry().commitFingerprint())).isEmpty();
+        try (var connection = source.getConnection(); var statement = connection.createStatement();
+             var result = statement.executeQuery("SELECT legacy_unknown,physical_gc_enabled "
+                     + "FROM managed_file_reachability_policy")) {
+            assertThat(result.next()).isTrue();
+            assertThat(result.getBoolean(1)).isTrue();
+            assertThat(result.getBoolean(2)).isFalse();
+        }
+        assertThat(Flyway.configure().dataSource(source).locations("classpath:db/migration")
+                .load().migrate().migrationsExecuted).isZero();
+    }
+
+    private static JdbcManagedFileInventoryAuthority.ContentIdentity object(String hash, long size) {
+        return new JdbcManagedFileInventoryAuthority.ContentIdentity(SCOPE, hash, size);
+    }
+
+    private static JdbcManagedFileInventoryAuthority.VerifiedInventory inventory(Intent intent, String attempt,
+            long rows, List<JdbcManagedFileInventoryAuthority.ContentIdentity> objects) {
+        return new JdbcManagedFileInventoryAuthority.VerifiedInventory(List.of(attempt(intent, 0, attempt, rows, objects)));
+    }
+
+    private static JdbcManagedFileInventoryAuthority.VerifiedAttempt attempt(Intent intent, int index, String attempt,
+            long rows, List<JdbcManagedFileInventoryAuthority.ContentIdentity> objects) {
+        return new JdbcManagedFileInventoryAuthority.VerifiedAttempt(index,
+                Sha256Digests.sha256Hex(intent.entry().fragments().get(index)), attempt,
+                Sha256Digests.sha256Hex("fixture-receipt-" + attempt), rows, objects);
+    }
+
+    private static void verify(DataSource source, Intent intent,
+            JdbcManagedFileInventoryAuthority.VerifiedInventory inventory) throws SQLException {
+        try (var connection = source.getConnection()) {
+            connection.setAutoCommit(false);
+            try {
+                JdbcManagedFileInventoryAuthority.recordVerified(
+                        connection, intent.owner(), intent.entry().commitFingerprint(), inventory);
+                connection.commit();
+            } catch (RuntimeException | SQLException failure) {
+                connection.rollback();
+                throw failure;
+            }
+        }
+    }
+
+    private static Intent intent(DataSource source, String id, long base, String mode, byte[]... fragments) {
+        var anchor = new JdbcExecutionAnchorStore(source).tryAcquire(id, "coordinator", "process",
+                Duration.ofMinutes(10)).orElseThrow();
+        var name = new QualifiedTableName("files", "db", "records");
+        var declaration = new WriteDeclarationSnapshot(name, A, B, false);
+        var receipt = DeferredAuthorizationScopeCodec.encodeWriteReceipt(new DeferredAuthorizationScope(
+                List.of(new DeferredAuthorizationScope.TablePermission(name, Set.of(), Privilege.INSERT,
+                        AuthorizedReadMode.NONE, DeferredAuthorizationScope.PolicySnapshot.empty())),
+                Optional.of(new DeferredAuthorizationScope.DefinitionSnapshot(declaration, List.of()))));
+        var winners = List.of(fragments);
+        byte[] binding = {1, 2, 3};
+        String fingerprint = WriteCommitFingerprint.compute(new WriteCommitFingerprint.Intent(
+                id, TENANT, "files", "db.records", mode, base, binding, "principal", receipt, null), winners);
+        var entry = new WriteCommitEntry(id, "files", "db.records", WriteCommitState.PENDING,
+                System.currentTimeMillis(), winners, mode, fingerprint, TENANT, "principal", receipt, base,
+                binding, fingerprint, anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken(), null, null, null);
+        new JdbcWriteCommitJournal(source).recordIntent(entry);
+        return new Intent(anchor, entry);
+    }
+
+    private static void publish(DataSource source, String incarnation, Intent intent, String tableId,
+            long rows, String inherited) throws SQLException {
+        var entry = intent.entry();
+        long version = entry.baseSnapshotId() + 1;
+        String fingerprint = entry.commitFingerprint();
+        try (var connection = source.getConnection()) {
+            connection.setAutoCommit(false);
+            try (var statement = connection.prepareStatement("""
+                    INSERT INTO managed_source_publications(fingerprint,execution_id,catalog_name,catalog_incarnation,
+                        catalog_revision,tenant_id,schema_name,table_name,table_id,dataset_uri,generation,base_revision,
+                        base_version,state,manifest_relative_path,published_version,schema_sha256,manifest_sha256,
+                        manifest_size,naming_scheme,row_count,payload,intent_owner_id,intent_owner_incarnation,
+                        intent_owner_token,inherited_membership)
+                    VALUES (?,?,'files',?,1,'tenant','db','records',?,'/tmp/files/table.lance',1,?,?,'ACCEPTED',?,?,
+                        decode(repeat('ab',32),'hex'),?,1024,'V2',?,decode('01','hex'),?,?,?,?)
+                    """)) {
+                int parameter = 1;
+                statement.setString(parameter++, fingerprint);
+                statement.setString(parameter++, entry.queryId());
+                statement.setString(parameter++, incarnation);
+                statement.setString(parameter++, tableId);
+                statement.setLong(parameter++, version);
+                statement.setLong(parameter++, entry.baseSnapshotId());
+                statement.setString(parameter++, "_pangrova/prepared/" + fingerprint + ".manifest");
+                statement.setLong(parameter++, version);
+                statement.setBytes(parameter++, MANIFEST);
+                statement.setLong(parameter++, rows);
+                statement.setString(parameter++, entry.ownerId());
+                statement.setString(parameter++, entry.ownerIncarnation());
+                statement.setLong(parameter++, entry.executionFencingToken());
+                statement.setString(parameter, inherited);
+                statement.executeUpdate();
+            }
+            JdbcWriteCommitJournal.commitPublication(connection, entry,
+                    new NativeWriteFinalization(NativeWriteCommitOutcome.COMMITTED, version, MANIFEST));
+            connection.commit();
+        }
+    }
+
+    private static String coverage(DataSource source, String kind, String fingerprint) throws SQLException {
+        String view = kind.equals("write") ? "managed_file_write_coverage" : "managed_file_snapshot_coverage";
+        try (var connection = source.getConnection();
+             var statement = connection.prepareStatement("SELECT coverage FROM " + view + " WHERE fingerprint=?")) {
+            statement.setString(1, fingerprint);
+            try (var result = statement.executeQuery()) {
+                assertThat(result.next()).isTrue();
+                return result.getString(1);
+            }
+        }
+    }
+
+    private static List<String> roots(DataSource source, String fingerprint) throws SQLException {
+        try (var connection = source.getConnection(); var statement = connection.prepareStatement(
+                "SELECT content_sha256 FROM managed_file_snapshot_blob_roots WHERE fingerprint=? ORDER BY content_sha256")) {
+            statement.setString(1, fingerprint);
+            try (var result = statement.executeQuery()) {
+                var values = new java.util.ArrayList<String>();
+                while (result.next()) values.add(result.getString(1));
+                return List.copyOf(values);
+            }
+        }
+    }
+
+    private record Intent(ExecutionAnchor owner, WriteCommitEntry entry) {}
+}

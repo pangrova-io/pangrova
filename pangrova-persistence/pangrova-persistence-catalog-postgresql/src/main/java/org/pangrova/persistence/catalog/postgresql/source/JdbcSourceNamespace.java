@@ -34,6 +34,34 @@ final class JdbcSourceNamespace {
         }
     }
 
+    /** External reads require a distinct explicitly configured root, not the managed warehouse. */
+    static void requireCurrentExternal(Connection connection, SourceCatalogDeployment deployment, String datasetUri)
+        throws SQLException {
+        try (var statement = connection.prepareStatement("SELECT properties->>'warehouse', "
+            + "properties->>'external_read_root' FROM catalog_definitions "
+            + "WHERE name=? AND incarnation_id=? AND revision=? AND state='ACTIVE' FOR SHARE")) {
+            statement.setString(1, deployment.catalog());
+            statement.setString(2, deployment.incarnation());
+            statement.setLong(3, deployment.revision());
+            try (var result = statement.executeQuery()) {
+                if (!result.next()) throw new SecurityException("Current external source deployment is unavailable");
+                var managed = location(result.getString(1));
+                var external = location(result.getString(2));
+                var dataset = location(datasetUri);
+                if ((sameStorage(managed, external)
+                        && (managed.path().startsWith(external.path()) || external.path().startsWith(managed.path())))
+                        || !sameStorage(external, dataset) || dataset.path().equals(external.path())
+                        || !dataset.path().startsWith(external.path())) {
+                    throw new SecurityException("External dataset must be in a distinct configured read-only root");
+                }
+            }
+        }
+    }
+
+    private static boolean sameStorage(Location left, Location right) {
+        return left.kind().equals(right.kind()) && Objects.equals(left.authority(), right.authority());
+    }
+
     private static Location location(String value) {
         if (value == null || value.isBlank() || value.length() > MAX_NAMESPACE_LENGTH || value.contains("%")
             || value.contains("\\") || value.contains("?") || value.contains("#")) {

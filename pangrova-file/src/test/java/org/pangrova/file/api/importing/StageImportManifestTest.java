@@ -1,0 +1,52 @@
+package org.pangrova.file.api.importing;
+
+import org.junit.jupiter.api.Test;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.filesystem.api.blob.BlobObjectId;
+
+import java.time.Instant;
+import java.util.List;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class StageImportManifestTest {
+    private static final UUID ID = UUID.randomUUID();
+    private static final UUID STAGE = UUID.randomUUID();
+    private static final UUID PROFILE = UUID.randomUUID();
+    private static final String BACKEND = "b".repeat(64);
+
+    @Test
+    void canonicalManifestBindsEveryExactVersionIndependentlyFromEtag() {
+        var a = new StageImportManifest.Source("a.png", "v1", "multipart-etag-2", 5);
+        var b = new StageImportManifest.Source("b.png", "v2", "multipart-etag-2", 7);
+        assertThat(manifest(List.of(a, b)).sha256()).isEqualTo(manifest(List.of(b, a)).sha256());
+        assertThat(manifest(List.of(a, b)).sha256()).isNotEqualTo(manifest(List.of(a,
+                new StageImportManifest.Source("b.png", "v3", "multipart-etag-2", 7))).sha256());
+        assertThatThrownBy(() -> manifest(List.of(a, a))).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new StageImportManifest.Source("a.png", "null", "etag", 5))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new StageImportManifest.Source("../a.png", "v1", "", 5))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void receiptCannotSubstituteTenantBackendOrLength() {
+        var source = new StageImportManifest.Source("a.png", "v1", "etag", 5);
+        var manifest = manifest(List.of(source));
+        var object = new BlobObjectId(Sha256Digests.sha256Hex("tenant"), "c".repeat(64), 5);
+        var receipt = new StageImportManifest.CopyReceipt(source.sha256(), object, BACKEND, "image/png");
+        manifest.requireReceipt(receipt);
+        assertThatThrownBy(() -> manifest.requireReceipt(new StageImportManifest.CopyReceipt(
+                source.sha256(), new BlobObjectId(object.tenantScope(), object.checksum(), 6), BACKEND, "image/png")))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> manifest.requireReceipt(new StageImportManifest.CopyReceipt(
+                source.sha256(), object, "d".repeat(64), "image/png"))).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    private static StageImportManifest manifest(List<StageImportManifest.Source> sources) {
+        return new StageImportManifest(ID, "tenant", "alice", "execution", STAGE, Instant.EPOCH, "profile",
+                PROFILE, 1, "table", BACKEND, Instant.EPOCH, sources);
+    }
+}

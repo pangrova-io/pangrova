@@ -228,7 +228,8 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
             request.contentType(contentType);
         }
         try {
-            String uploadId = client.createMultipartUpload(request.build()).uploadId();
+            String uploadId = org.pangrova.filesystem.s3.transfer.S3MultipartOperations
+                    .begin(client, request.build()).uploadId();
             return new MultipartUpload(uploadId, location, path);
         } catch (SdkException failure) {
             throw storageFailure("Cannot start multipart upload for '" + path + "'", failure);
@@ -250,7 +251,8 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
                 .contentLength(size)
                 .build();
         try {
-            String etag = client.uploadPart(request, RequestBody.fromInputStream(data, size))
+            String etag = org.pangrova.filesystem.s3.transfer.S3MultipartOperations.part(
+                    client, request, RequestBody.fromInputStream(data, size))
                     .eTag();
             if (etag == null || etag.isEmpty()) {
                 throw new PangrovaException(PangrovaErrorCode.FILE_STORAGE_UNAVAILABLE,
@@ -284,7 +286,8 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
         }
         CompleteMultipartUploadResponse response;
         try {
-            response = client.completeMultipartUpload(CompleteMultipartUploadRequest.builder()
+            response = org.pangrova.filesystem.s3.transfer.S3MultipartOperations.complete(
+                    client, CompleteMultipartUploadRequest.builder()
                     .bucket(upload.location().profile().bucket())
                     .key(upload.location().key(upload.path()))
                     .uploadId(upload.uploadId())
@@ -303,7 +306,8 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
     @Override
     public void abortMultipart(MultipartUpload upload) {
         try {
-            client.abortMultipartUpload(AbortMultipartUploadRequest.builder()
+            org.pangrova.filesystem.s3.transfer.S3MultipartOperations.abort(
+                    client, AbortMultipartUploadRequest.builder()
                     .bucket(upload.location().profile().bucket())
                     .key(upload.location().key(upload.path()))
                     .uploadId(upload.uploadId())

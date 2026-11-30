@@ -73,9 +73,16 @@ public interface QueryStateJournal extends QueryStateJournalReader, AutoCloseabl
      */
     void appendTaskIssuancesSync(List<TaskStateEvent> events);
 
+    /** Retains a validated actual joined task drain, not a logical task terminal event. */
+    default void retainManagedSourceTaskDrain(String executionId, String taskId, String ownerIncarnation,
+            long fencingToken, String attemptSha256, String receiptSha256) {
+        // Process-local journals do not authorize durable physical source retirement.
+    }
+
     /** Physical allocation authority may only be written through pre-dispatch cohort admission. */
     static void requireOrdinaryTaskEvent(TaskStateEvent event) {
-        if (event.issuance() != null && event.issuance().physicalWrite() != null) {
+        if (event.issuance() != null && (event.issuance().physicalWrite() != null
+                || event.issuance().managedSourceReads() != null)) {
             throw new IllegalArgumentException("Physical write allocation requires fenced task issuance");
         }
     }

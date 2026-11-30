@@ -183,6 +183,7 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
                             WHERE e.commit_fingerprint = w.commit_fingerprint AND NOT e.processed)
             """;
     public static final String RETIRABLE_WRITE = ACKNOWLEDGED_WRITE + """
+              AND NOT EXISTS (SELECT 1 FROM query_evidence_retention h WHERE h.execution_id = w.query_id)
               AND NOT EXISTS (
                   SELECT 1 FROM execution_anchor a WHERE a.execution_id = w.query_id
                   AND EXISTS (SELECT 1 FROM query_state_journal q WHERE q.query_id = w.query_id)

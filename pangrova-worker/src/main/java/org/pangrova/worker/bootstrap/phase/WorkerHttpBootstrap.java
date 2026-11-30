@@ -144,12 +144,40 @@ public final class WorkerHttpBootstrap {
         var storage = copyStorage(file, ServiceLoader.load(BlobStorageFactory.class,
                 WorkerHttpBootstrap.class.getClassLoader()));
         try {
-            var command = new org.pangrova.worker.copy.CopySourceStagingCommand(
-                    new org.pangrova.worker.copy.CopySourceReadClient(
-                            config.coordinatorUrl(), config.internalAuthSecret()),
-                    storage, Path.of(stagingRoot).resolve("copy-source"),
-                    1024L * 1024 * 1024);
-            return new CopyStageLeases(command, storage);
+            var admissions = new org.pangrova.worker.copy.CopySourceReadClient(
+                    config.coordinatorUrl(), config.internalAuthSecret());
+            var command = new org.pangrova.worker.copy.CopySourceStagingCommand(admissions,
+                    storage, Path.of(stagingRoot).resolve("copy-source"), 1024L * 1024 * 1024);
+            String capabilityReference = file.get("file.capability-secret-reference");
+            if (capabilityReference == null || capabilityReference.isBlank()) {
+                return new CopyStageLeases(command, storage);
+            }
+            var secrets = org.pangrova.security.secret.resolution.SecretResolverRegistry.discover(
+                    WorkerHttpBootstrap.class.getClassLoader());
+            byte[] key = org.pangrova.filesystem.api.blob.ManagedFileCapabilitySigner.decodeBase64Secret(
+                    secrets.resolve(capabilityReference));
+            org.pangrova.filesystem.api.blob.ManagedFileCapabilitySigner signer;
+            try {
+                signer = new org.pangrova.filesystem.api.blob.ManagedFileCapabilitySigner(key);
+            } finally {
+                java.util.Arrays.fill(key, (byte) 0);
+            }
+            try {
+                var mimeTypes = java.util.Arrays.stream(file.getOrDefault("file.stage-import.allowed-mime-types",
+                        "application/octet-stream,image/jpeg,image/png,image/webp,application/pdf,text/plain,"
+                                + "text/csv,application/json,audio/mpeg,audio/wav,video/mp4")
+                        .split(",")).map(String::trim).collect(java.util.stream.Collectors.toUnmodifiableSet());
+                long maxFileBytes = Long.parseLong(file.getOrDefault("file.stage-import.max-bytes", "5368709120"));
+                var stage = new org.pangrova.worker.copy.StageImportSourceCommand(admissions, command, storage,
+                        signer, Path.of(stagingRoot).resolve("stage-import"), maxFileBytes, mimeTypes);
+                return new CopyStageLeases(command, stage, () -> {
+                    stage.close();
+                    storage.close();
+                });
+            } catch (RuntimeException | Error failure) {
+                closeAfterFailure(failure, signer);
+                throw failure;
+            }
         } catch (RuntimeException | Error failure) {
             closeAfterFailure(failure, storage);
             throw failure;

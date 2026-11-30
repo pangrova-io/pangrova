@@ -43,6 +43,14 @@ public final class AiFileOptions {
     public static final ConfigOption<Long> MAX_BYTES = longOption(
             "worker.ai.file.max-bytes", 64L * 1024 * 1024,
             "Maximum decoded bytes accepted for one governed FILE");
+    public static final ConfigOption<Long> STAGE_IMPORT_MAX_BYTES = longOption(
+            "worker.ai.file.stage-import.max-bytes", 5L * 1024 * 1024 * 1024,
+            "Independent managed Stage storage transfer size ceiling");
+    public static final ConfigOption<String> STAGE_IMPORT_ALLOWED_MIME_TYPES = stringOption(
+            "worker.ai.file.stage-import.allowed-mime-types",
+            "application/octet-stream,image/jpeg,image/png,image/webp,application/pdf,text/plain,"
+                    + "text/csv,application/json,audio/mpeg,audio/wav,video/mp4",
+            "Storage MIME allowlist independent of media-function input policy");
     public static final ConfigOption<String> OSS_BUCKET = stringOption(
             "worker.ai.file.storage.oss.bucket", null, "Governed FILE OSS never-versioned bucket");
     public static final ConfigOption<String> OSS_REGION = stringOption(

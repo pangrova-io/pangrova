@@ -33,6 +33,11 @@ public final class JdbcExecutionRetirement {
                         OR (j.staging_drain_token=0 AND
                             (NOT owner.local_drain OR j.execution_fencing_token<>owner.fencing_token)),
                         FALSE) AS recover_write,
+                    EXISTS (
+                        SELECT 1 FROM managed_source_task_read_roots pending
+                        WHERE pending.execution_id=owner.execution_id AND
+                            (pending.drained_at IS NULL OR pending.owner_fencing_token>owner.fencing_token)
+                    ) AS recover_read,
                     CASE WHEN owner.local_drain AND j.staging_drain_token=0
                         THEN j.commit_fingerprint END AS staging_fingerprint
                 FROM owner LEFT JOIN write_commit_journal j ON j.query_id=owner.execution_id
@@ -46,7 +51,7 @@ public final class JdbcExecutionRetirement {
                 FROM retirement r
                 WHERE a.execution_id=r.execution_id AND a.owner_id=r.owner_id
                   AND a.owner_incarnation=r.owner_incarnation AND a.fencing_token=r.fencing_token
-                  AND ((a.expires_at>r.retired_at AND r.recover_write)
+                  AND ((a.expires_at>r.retired_at AND (r.recover_write OR r.recover_read))
                       OR (a.expires_at<=r.retired_at AND r.local_drain AND NOT a.coordinator_work_exited
                           AND (a.coordinator_work_token IS NULL OR a.coordinator_work_token=a.fencing_token)))
                 RETURNING 1
@@ -55,10 +60,21 @@ public final class JdbcExecutionRetirement {
                 DELETE FROM execution_anchor a USING retirement r
                 WHERE a.execution_id=r.execution_id AND a.owner_id=r.owner_id
                   AND a.owner_incarnation=r.owner_incarnation AND a.fencing_token=r.fencing_token
-                  AND a.expires_at>r.retired_at AND NOT r.recover_write
+                  AND a.expires_at>r.retired_at AND NOT r.recover_write AND NOT r.recover_read
                   AND (a.coordinator_work_token IS NULL OR a.coordinator_work_exited
                       OR (r.local_drain AND a.coordinator_work_token=a.fencing_token))
                 RETURNING a.execution_id, a.fencing_token, r.staging_fingerprint
+            ),
+            source_read_roots AS (
+                -- Anchor removal closes future issuance. Retain every membership if even one
+                -- issued participant has no actual drain, regardless of a logical terminal state.
+                UPDATE managed_source_task_read_roots roots SET execution_drained_at=clock_timestamp()
+                FROM removed r WHERE roots.execution_id=r.execution_id AND roots.execution_drained_at IS NULL
+                  AND roots.drained_at IS NOT NULL AND NOT EXISTS (
+                    SELECT 1 FROM managed_source_task_read_roots pending
+                    WHERE pending.execution_id=r.execution_id AND
+                        (pending.drained_at IS NULL OR pending.owner_fencing_token>r.fencing_token)
+                  )
             ),
             staging_handoff AS (
                 UPDATE write_commit_journal w SET staging_drain_token = r.fencing_token,
@@ -87,6 +103,7 @@ public final class JdbcExecutionRetirement {
             ), queries AS (
                 DELETE FROM query_state_journal q USING removed r, retirement retired
                 WHERE q.query_id = r.execution_id
+                  AND NOT EXISTS (SELECT 1 FROM query_evidence_retention h WHERE h.execution_id=q.query_id)
                   AND NOT EXISTS (
                     SELECT 1 FROM query_state_journal a
                     WHERE a.query_id = q.query_id AND a.idempotency_key_digest IS NOT NULL

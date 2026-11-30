@@ -794,6 +794,7 @@ artifacts:
       - org.pangrova.coordinator.enums
       - org.pangrova.coordinator.exception
       - org.pangrova.coordinator.feature
+      - org.pangrova.coordinator.file.importing
       - org.pangrova.coordinator.generation
       - org.pangrova.coordinator.generation.read
       - org.pangrova.coordinator.generation.runtime
@@ -1101,6 +1102,7 @@ artifacts:
       - org.pangrova.coordinator.exception
       - org.pangrova.coordinator.feature
       - org.pangrova.coordinator.file
+      - org.pangrova.coordinator.file.importing
       - org.pangrova.coordinator.generation
       - org.pangrova.coordinator.generation.read
       - org.pangrova.coordinator.indexing
@@ -1261,6 +1263,7 @@ artifacts:
       - org.pangrova.file.api.directory
       - org.pangrova.file.api.enums
       - org.pangrova.file.api.exception
+      - org.pangrova.file.api.importing
       - org.pangrova.file.api.profile
       - org.pangrova.file.api.space
       - org.pangrova.file.directory
@@ -1286,6 +1289,7 @@ artifacts:
       - org.pangrova.file.api.directory
       - org.pangrova.file.api.enums
       - org.pangrova.file.api.exception
+      - org.pangrova.file.api.importing
       - org.pangrova.file.api.profile
       - org.pangrova.file.api.space
       - org.pangrova.file.directory
@@ -1361,6 +1365,7 @@ artifacts:
     mainPackages:
       - org.pangrova.filesystem.s3.blob
       - org.pangrova.filesystem.s3.object
+      - org.pangrova.filesystem.s3.transfer
     pomDependencies:
       pangrova-common: compile
       pangrova-filesystem-api: compile
@@ -2090,6 +2095,7 @@ artifacts:
         - pangrova-connector-api
         - pangrova-execution-api
         - pangrova-file
+        - pangrova-filesystem-api
         - pangrova-generation-api
         - pangrova-generation-codec
         - pangrova-generation-workflow
@@ -2472,8 +2478,13 @@ artifacts:
         - pangrova-persistence-workflow-api
         - pangrova-security-codec
       test:
+        - pangrova-connector-api
+        - pangrova-execution-api
         - pangrova-metadata-api
         - pangrova-persistence-catalog-api
+        - pangrova-persistence-jdbc-api
+        - pangrova-persistence-query-postgresql
+        - pangrova-security-api
         - pangrova-testing-kit
     exportedPackages:
       - org.pangrova.persistence.catalog.postgresql.catalog
@@ -2571,6 +2582,7 @@ artifacts:
       - org.pangrova.persistence.file.api.copy
       - org.pangrova.persistence.file.api.directory
       - org.pangrova.persistence.file.api.enums
+      - org.pangrova.persistence.file.api.importing
       - org.pangrova.persistence.file.api.profile
       - org.pangrova.persistence.file.api.space
     pomDependencies:
@@ -2597,6 +2609,7 @@ artifacts:
       - org.pangrova.persistence.file.api.copy
       - org.pangrova.persistence.file.api.directory
       - org.pangrova.persistence.file.api.enums
+      - org.pangrova.persistence.file.api.importing
       - org.pangrova.persistence.file.api.profile
       - org.pangrova.persistence.file.api.space
     providers:
@@ -2607,6 +2620,7 @@ artifacts:
       - org.pangrova.persistence.file.postgresql.claim
       - org.pangrova.persistence.file.postgresql.copy
       - org.pangrova.persistence.file.postgresql.directory
+      - org.pangrova.persistence.file.postgresql.importing
       - org.pangrova.persistence.file.postgresql.profile
       - org.pangrova.persistence.file.postgresql.space
     pomDependencies:
@@ -2645,6 +2659,7 @@ artifacts:
       - org.pangrova.persistence.file.postgresql.claim
       - org.pangrova.persistence.file.postgresql.copy
       - org.pangrova.persistence.file.postgresql.directory
+      - org.pangrova.persistence.file.postgresql.importing
       - org.pangrova.persistence.file.postgresql.profile
       - org.pangrova.persistence.file.postgresql.space
     providers:
@@ -3068,10 +3083,13 @@ artifacts:
         - pangrova-security-codec
       test:
         - pangrova-common
+        - pangrova-connector-api
         - pangrova-execution-api
         - pangrova-governance-api
         - pangrova-persistence-query-api
         - pangrova-query
+        - pangrova-security-api
+        - pangrova-security-codec
         - pangrova-testing-kit
     exportedPackages:
       - org.pangrova.persistence.query.postgresql.audit
@@ -3585,6 +3603,7 @@ artifacts:
       - org.pangrova.protocol.rest.copy
       - org.pangrova.protocol.rest.copy.preparation
       - org.pangrova.protocol.rest.data
+      - org.pangrova.protocol.rest.file
       - org.pangrova.protocol.rest.maintenance
       - org.pangrova.protocol.rest.task
       - org.pangrova.protocol.rest.task.exchange
@@ -3642,6 +3661,7 @@ artifacts:
       - org.pangrova.protocol.rest.copy
       - org.pangrova.protocol.rest.copy.preparation
       - org.pangrova.protocol.rest.data
+      - org.pangrova.protocol.rest.file
       - org.pangrova.protocol.rest.maintenance
       - org.pangrova.protocol.rest.task
       - org.pangrova.protocol.rest.task.exchange
@@ -4296,6 +4316,7 @@ artifacts:
         - pangrova-coordination-control
         - pangrova-execution-api
         - pangrova-file
+        - pangrova-filesystem-api
         - pangrova-generation-api
         - pangrova-generation-workflow
         - pangrova-governance-api
@@ -5427,6 +5448,7 @@ artifacts:
         - pangrova-config
         - pangrova-connector-api
         - pangrova-execution-api
+        - pangrova-file
         - pangrova-filesystem-api
         - pangrova-filesystem-local
         - pangrova-filesystem-s3

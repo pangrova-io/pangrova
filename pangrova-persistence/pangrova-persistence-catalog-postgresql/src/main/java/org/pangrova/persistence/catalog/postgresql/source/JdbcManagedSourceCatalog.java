@@ -6,6 +6,11 @@ import org.pangrova.connector.api.enums.NativeWriteCommitOutcome;
 import org.pangrova.connector.api.exception.SourcePublicationRetryableException;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.connector.api.metadata.SourceTableState;
+import org.pangrova.connector.api.metadata.ExternalSourceRegistration;
+import org.pangrova.connector.api.metadata.LogicalRowIdRange;
+import org.pangrova.connector.api.metadata.table.RetainedLogicalRowIdentity;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
+import org.pangrova.connector.api.index.SnapshotPinOwner;
 
 import org.pangrova.connector.api.metadata.SourceTableKey;
 
@@ -60,6 +65,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog {
     private static final int HEAD_PAYLOAD_PARAMETER = 13;
     private final DataSource dataSource;
     private final SourceCatalogDeployment deployment;
+    private final JdbcExternalSourceRegistrationAuthority externalSources;
     private final Function<String, ExecutionAnchor> currentOwner;
     private final ExecutionTransactionFence executionFence;
     private final CurrentModelAuthority modelAuthority;
@@ -71,6 +77,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog {
         CurrentModelAuthority modelAuthority, TableControlWriteAuthority writeAuthority) {
         this.dataSource = Objects.requireNonNull(dataSource);
         this.deployment = Objects.requireNonNull(deployment);
+        this.externalSources = new JdbcExternalSourceRegistrationAuthority(deployment);
         this.currentOwner = Objects.requireNonNull(currentOwner);
         this.executionFence = Objects.requireNonNull(executionFence, "executionFence");
         this.modelAuthority = Objects.requireNonNull(modelAuthority, "modelAuthority");
@@ -176,6 +183,116 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog {
             requireIncarnation(head(connection, selector.key(), false), selector);
             JdbcSourceNamespace.requireCurrent(connection, deployment, selector.datasetUri());
             return exactSnapshot(connection, selector);
+        });
+    }
+
+    @Override public void registerExternal(ExternalSourceRegistration registration) {
+        transaction(connection -> {
+            requireCatalog(connection, registration.key().tenant());
+            externalSources.register(connection, registration);
+            return null;
+        });
+    }
+
+    @Override public Optional<ExternalSourceRegistration> loadExternal(SourceTableKey key) {
+        return transaction(connection -> {
+            requireCatalog(connection, key.tenant());
+            return externalSources.load(connection, key);
+        });
+    }
+
+    @Override public void unregisterExternal(ExternalSourceRegistration expected) {
+        transaction(connection -> {
+            requireCatalog(connection, expected.key().tenant());
+            externalSources.unregister(connection, expected);
+            return null;
+        });
+    }
+
+    @Override public SourceSnapshot pinRetainedSnapshot(SourceTableKey key, long version,
+            TableIdentity identity,
+            SnapshotPinOwner owner) {
+        return retainedSnapshot(key, version, identity, owner, JdbcRetainedSourceSnapshotAuthority.Operation.PIN);
+    }
+
+    @Override public SourceSnapshot validateRetainedSnapshot(SourceTableKey key, long version,
+            TableIdentity identity,
+            SnapshotPinOwner owner) {
+        return retainedSnapshot(key, version, identity, owner, JdbcRetainedSourceSnapshotAuthority.Operation.VALIDATE);
+    }
+
+    @Override public void unpinRetainedSnapshot(SourceTableKey key, long version,
+            TableIdentity identity,
+            SnapshotPinOwner owner) {
+        retainedSnapshot(key, version, identity, owner, JdbcRetainedSourceSnapshotAuthority.Operation.RELEASE);
+    }
+
+    private SourceSnapshot retainedSnapshot(SourceTableKey key, long version,
+            TableIdentity identity,
+            SnapshotPinOwner owner, JdbcRetainedSourceSnapshotAuthority.Operation operation) {
+        if (version <= 0 || !identity.format().equals("LANCE") || !identity.hasFormatUuid()) {
+            throw new IllegalArgumentException("Retained Lance snapshot requires an exact positive version");
+        }
+        return transaction(connection -> {
+            requireCatalog(connection, key.tenant());
+            JdbcSourceNamespace.requireCurrent(connection, deployment, identity.location());
+            // A release is scoped to the persisted physical incarnation even after DROP/recreate.
+            if (operation != JdbcRetainedSourceSnapshotAuthority.Operation.RELEASE) {
+                var live = head(connection, key, false);
+                if (live == null || !live.tableId().equals(identity.formatTableUuid())
+                        || !live.datasetUri().equals(identity.location())) {
+                    throw new IllegalStateException("Retained source incarnation is no longer visible");
+                }
+            }
+            SourceSnapshot accepted;
+            try (var statement = connection.prepareStatement("SELECT * FROM managed_source_publications WHERE "
+                    + HEAD_KEY + " AND table_id=? AND dataset_uri=? AND published_version=? "
+                    + "AND state='ACCEPTED' FOR UPDATE")) {
+                bindKey(statement, key);
+                statement.setString(6, identity.formatTableUuid());
+                statement.setString(7, identity.location());
+                statement.setLong(8, version);
+                try (var result = statement.executeQuery()) {
+                    if (!result.next()) throw new IllegalStateException("Exact retained membership is absent");
+                    accepted = mapSnapshot(result);
+                }
+            }
+            if (!java.util.HexFormat.of().formatHex(accepted.table().schemaSha256())
+                    .equals(identity.schemaFingerprint())) {
+                throw new IllegalStateException("Retained source schema differs from accepted membership");
+            }
+            JdbcRetainedSourceSnapshotAuthority.apply(connection, accepted, owner, operation);
+            return accepted;
+        });
+    }
+
+    @Override public Optional<RetainedLogicalRowIdentity> retainedLogicalRowIdentity(SourceTableState base) {
+        return transaction(connection -> {
+            requireCatalog(connection, base.key().tenant());
+            requireBase(head(connection, base.key(), false), base);
+            JdbcSourceNamespace.requireCurrent(connection, deployment, base.datasetUri());
+            if (base.version() == 0) return Optional.empty();
+            return JdbcLogicalRowIdentityAuthority.identity(connection, deployment, exactSnapshot(connection, base));
+        });
+    }
+
+    @Override public LogicalRowIdRange reserveLogicalRowIds(SourceTableState base, String executionId,
+            String logicalWriterId, int rangeSequence, LogicalRowIdRange.Operation operation, long count) {
+        ExecutionAnchor expected = currentOwner.apply(executionId);
+        if (!expected.executionId().equals(executionId)) {
+            throw new SecurityException("Logical row identity execution owner differs");
+        }
+        return transaction(connection -> {
+            AuthorizationTransactionGate.lockPublication(connection);
+            requireExecutionOwner(connection, expected);
+            requireCatalog(connection, base.key().tenant());
+            requireBase(head(connection, base.key(), true), base);
+            JdbcSourceNamespace.requireCurrent(connection, deployment, base.datasetUri());
+            if (base.version() == 0) throw new IllegalStateException("Logical row identity requires an accepted base");
+            var range = JdbcLogicalRowIdentityAuthority.reserve(connection, deployment, exactSnapshot(connection, base),
+                    expected, logicalWriterId, rangeSequence, operation, count);
+            requireExecutionOwner(connection, expected);
+            return range;
         });
     }
 

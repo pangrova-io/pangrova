@@ -1,0 +1,54 @@
+package org.pangrova.query.api.journal;
+
+import org.pangrova.common.api.annotation.Experimental;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+
+import java.util.Comparator;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Objects;
+
+/** Exact source memberships carried by one canonical network task attempt. */
+@Experimental
+public record ManagedSourceReadSet(String attemptSha256, List<Membership> memberships) {
+    private static final int MAX_MEMBERSHIPS = 4096;
+
+    public ManagedSourceReadSet {
+        memberships = List.copyOf(memberships).stream().sorted(Comparator.comparing(Membership::fingerprint)).toList();
+        if (!Sha256Digests.isSha256Hex(attemptSha256) || memberships.isEmpty()
+                || memberships.size() > MAX_MEMBERSHIPS
+                || memberships.stream().map(Membership::fingerprint).distinct().count() != memberships.size()) {
+            throw new IllegalArgumentException("Invalid managed source read membership set");
+        }
+    }
+
+    public record Membership(String catalog, String incarnation, long revision, String tenant, String tableId,
+            long generation, String datasetUri, long version, String fingerprint, long originRevision,
+            String manifestPath, String manifestSha256, String schemaSha256, long manifestSize, String namingScheme) {
+        public Membership {
+            Objects.requireNonNull(catalog);
+            Objects.requireNonNull(incarnation);
+            Objects.requireNonNull(tenant);
+            Objects.requireNonNull(tableId);
+            Objects.requireNonNull(datasetUri);
+            Objects.requireNonNull(manifestPath);
+            Objects.requireNonNull(namingScheme);
+            if (!Sha256Digests.isSha256Hex(fingerprint) || !Sha256Digests.isSha256Hex(manifestSha256)
+                    || !Sha256Digests.isSha256Hex(schemaSha256) || revision <= 0 || originRevision <= 0
+                    || originRevision > revision || generation <= 0 || version <= 0 || manifestSize <= 0) {
+                throw new IllegalArgumentException("Invalid exact managed source read identity");
+            }
+        }
+
+        /** Copies exact immutable membership metadata from the connector-owned source proof. */
+        public static Membership from(AcceptedSourceSnapshot source) {
+            var hex = HexFormat.of();
+            return new Membership(source.deployment().catalog(), source.deployment().incarnation(),
+                    source.deployment().revision(), source.tenant(), source.tableId(), source.generation(),
+                    source.datasetUri(), source.version(), source.membershipId(), source.acceptedOriginRevision(),
+                    source.manifestRelativePath(), hex.formatHex(source.manifestSha256()),
+                    hex.formatHex(source.schemaSha256()), source.manifestSize(), source.namingScheme());
+        }
+    }
+}

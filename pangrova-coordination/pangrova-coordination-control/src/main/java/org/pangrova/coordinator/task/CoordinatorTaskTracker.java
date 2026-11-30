@@ -496,9 +496,47 @@ public class CoordinatorTaskTracker {
         var owner = seal.getAttempt().getExecutionOwner();
         var fact = taskIdentityStore.scheduledEvent(seal.getAttempt().getTaskId());
         var issuance = new TaskIssuance(worker.host(), worker.httpPort(), owner.getOwnerIncarnation(),
-                owner.getFencingToken(), seal.toByteArray(), physicalWrite(request.taskRequest()));
+                owner.getFencingToken(), seal.toByteArray(), physicalWrite(request.taskRequest()),
+                managedSourceReads(request.taskRequest()));
         return new TaskStateEvent(fact.context(), fact.queryId(), fact.taskId(), fact.workerId(),
                 fact.state(), fact.stageId(), fact.reportSequence(), issuance);
+    }
+
+    static org.pangrova.query.api.journal.ManagedSourceReadSet managedSourceReads(
+            org.pangrova.protocol.v2.TaskRequest request) {
+        var memberships =
+                new java.util.TreeMap<String, org.pangrova.query.api.journal.ManagedSourceReadSet.Membership>();
+        String tenant = request.getSecurity().getTenantId();
+        for (var split : request.getSplitsList()) {
+            if (!split.getFileDetail().hasScanPartition()
+                    || !split.getFileDetail().getScanPartition().hasAcceptedSnapshot()) continue;
+            addManagedSourceRead(memberships, org.pangrova.protocol.source.SourceSnapshotCodec.decode(
+                    split.getFileDetail().getScanPartition().getAcceptedSnapshot(), split.getCatalog()), tenant);
+        }
+        // A Native APPEND/OVERWRITE writer opens its accepted base before producing its transaction.
+        var write = request.getExecutionOptions().getWrite().getOutputBinding();
+        if (write.hasLance() && write.getLance().hasBaseSnapshot()) {
+            var lance = write.getLance();
+            addManagedSourceRead(memberships, org.pangrova.protocol.source.SourceSnapshotCodec.decode(
+                    lance.getBaseSnapshot(), lance.getCatalog()), tenant);
+        }
+        if (memberships.isEmpty()) return null;
+        return new org.pangrova.query.api.journal.ManagedSourceReadSet(
+                org.pangrova.common.crypto.Sha256Digests.sha256Hex(request.getAttempt().toByteArray()),
+                List.copyOf(memberships.values()));
+    }
+
+    private static void addManagedSourceRead(
+            java.util.Map<String, org.pangrova.query.api.journal.ManagedSourceReadSet.Membership> memberships,
+            org.pangrova.connector.api.metadata.AcceptedSourceSnapshot reference, String tenant) {
+        if (!tenant.equals(reference.tenant())) {
+            throw new IllegalArgumentException("Managed source read differs from task tenant");
+        }
+        var membership = org.pangrova.query.api.journal.ManagedSourceReadSet.Membership.from(reference);
+        var previous = memberships.putIfAbsent(membership.fingerprint(), membership);
+        if (previous != null && !previous.equals(membership)) {
+            throw new IllegalArgumentException("Task contains conflicting managed source read evidence");
+        }
     }
 
     private static PhysicalWriteIssuance physicalWrite(org.pangrova.protocol.v2.TaskRequest request) {

@@ -195,6 +195,8 @@ final class QuerySchedulingEngine {
                     tableControl.enforcing()
                             ? resolveTableIdentity(metadata, connectorSession, tableHandle)
                             : java.util.Optional.empty());
+            session.stageImportWrite().ifPresent(permit -> requireStageTarget(permit, dmlCtx, catalogHandle,
+                    metadata, connectorSession, tableHandle));
             requireWriteCapability(metadata, connectorSession, tableHandle, dmlCtx.writeMode(),
                     qualifiedName);
             var deferredAuthority = resolveGeneratedWriteAuthority(
@@ -202,12 +204,14 @@ final class QuerySchedulingEngine {
                     session.internalMaterializationExecution());
             var reservation = writeCommitTracker.reserveWriteContext(queryId);
             if (!reservation.owner()) {
-                requireSameAdmittedWrite(reservation.awaitResult(), connectorSession,
-                        deferredAuthority, allocationIntent);
+                var existing = reservation.awaitResult();
+                requireSameAdmittedWrite(existing, connectorSession, deferredAuthority, allocationIntent);
+                session.stageImportWrite().ifPresent(permit -> requireStageAllocation(permit, existing.outputHandle()));
                 return;
             }
             allocateReservedWrite(reservation, new WriteAdmission(queryId, catalog, connectorSession, metadata,
-                    tableHandle, dmlCtx, catalogHandle, deferredAuthority, allocationIntent));
+                    tableHandle, dmlCtx, catalogHandle, deferredAuthority, allocationIntent,
+                    session.stageImportWrite()));
             LOG.info("event=write_context_auto_registered queryId={} table={} writeMode={}",
                     queryId, targetTable, dmlCtx.writeMode());
         } catch (org.pangrova.security.api.exception.AccessDeniedException denied) {
@@ -223,7 +227,8 @@ final class QuerySchedulingEngine {
             ConnectorMetadata metadata, ConnectorTableHandle table, DmlWriteContext context,
             org.pangrova.metadata.api.catalog.CatalogHandle catalogHandle,
             org.pangrova.connector.api.commit.WriteAuthorizationReceipt authority,
-            WriteAllocationIntent intent) {}
+            WriteAllocationIntent intent,
+            java.util.Optional<org.pangrova.query.api.session.StageImportWritePermit> stagePermit) {}
 
     private void allocateReservedWrite(
             NativeWriteCommitTracker.WriteReservation reservation, WriteAdmission admission) {
@@ -233,6 +238,7 @@ final class QuerySchedulingEngine {
             outputHandle = beginWrite(admission.metadata(), admission.session(),
                     admission.table(), admission.context());
             var allocated = outputHandle;
+            admission.stagePermit().ifPresent(permit -> requireStageAllocation(permit, allocated));
             byte[] binding = ConnectorWriteBindingFactory.create(admission.catalogHandle(), allocated).toByteArray();
             reservation.publish(() -> writeCommitTracker.registerWriteContext(
                     admission.queryId(), admission.catalogName(),
@@ -241,6 +247,37 @@ final class QuerySchedulingEngine {
         } catch (RuntimeException | Error failure) {
             reservation.fail(failure, outputHandle);
             throw failure;
+        }
+    }
+
+    private static void requireStageTarget(org.pangrova.query.api.session.StageImportWritePermit permit,
+            DmlWriteContext context, org.pangrova.metadata.api.catalog.CatalogHandle catalog,
+            ConnectorMetadata metadata, ConnectorSession session, ConnectorTableHandle handle) {
+        var target = context.targetTable();
+        var descriptor = catalog.getDescriptor();
+        var identity = metadata.getTableIdentity(session, handle).orElseThrow(() ->
+                new org.pangrova.security.api.exception.AccessDeniedException(
+                        "Stage physical table identity unavailable"));
+        if (!"INSERT".equals(context.writeMode()) || !target.catalog().equals(permit.catalog())
+                || !target.schema().equals(permit.schema()) || !target.table().equals(permit.table())
+                || !descriptor.incarnationId().equals(permit.catalogIncarnation())
+                || descriptor.revision() != permit.catalogRevision()
+                || !identity.formatTableUuid().equals(permit.physicalTableId())) {
+            throw new org.pangrova.security.api.exception.AccessDeniedException(
+                    "Stage target changed before allocation");
+        }
+    }
+
+    private static void requireStageAllocation(org.pangrova.query.api.session.StageImportWritePermit permit,
+                                               ConnectorOutputTableHandle handle) {
+        if (handle.tableIdentity().filter(identity -> identity.formatTableUuid()
+                .equals(permit.physicalTableId())).isEmpty()) {
+            throw new org.pangrova.security.api.exception.AccessDeniedException("Stage physical allocation changed");
+        }
+        if (handle.writeBaseSnapshotId().orElse(-1) != permit.baseVersion()) {
+            throw new org.pangrova.common.exception.PangrovaException(
+                    org.pangrova.common.enums.PangrovaErrorCode.DML_CONFLICT_DETECTED,
+                    "Stage destination advanced after its immutable child write binding");
         }
     }
 

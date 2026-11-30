@@ -41,7 +41,7 @@ public final class WorkerExceptionMapper implements ExceptionMapper<Exception> {
         // A malformed private task envelope can be rejected during JSON decoding,
         // before TaskResource sees it. Do not log parser source text or echo it.
         boolean privateTaskRequest = requestUri != null
-                && requestUri.getPath().matches("/?v1/task(/copy-stage)?/?");
+                && requestUri.getPath().matches("/?v1/task(/copy-stage(/managed-file)?)?/?");
         String message = privateTaskRequest
                 ? "Task submission request rejected" : resolveMessage(exception);
 

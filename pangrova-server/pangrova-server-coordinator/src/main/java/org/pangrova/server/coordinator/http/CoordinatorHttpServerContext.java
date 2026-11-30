@@ -50,7 +50,9 @@ public record CoordinatorHttpServerContext(
         CopySourceReadResource copySourceReadResource,
         org.pangrova.server.coordinator.http.endpoint.file.FileSpaceFilesResource fileSpaceFilesResource,
         MetricsProvider metricsProvider,
-        org.pangrova.server.coordinator.http.endpoint.TrainingDatasetsResource trainingDatasetsResource) {
+        org.pangrova.server.coordinator.http.endpoint.TrainingDatasetsResource trainingDatasetsResource,
+        org.pangrova.server.coordinator.http.endpoint.file.StageImportsResource stageImportsResource,
+        org.pangrova.server.coordinator.http.endpoint.file.StageImportSourceResource stageImportSourceResource) {
 
     public CoordinatorHttpServerContext {
         checkNotNull(receiver, "receiver must not be null");
@@ -58,6 +60,24 @@ public record CoordinatorHttpServerContext(
                 ? () -> 1L
                 : coordinatorEpochSupplier;
     }
+
+    // CHECKSTYLE.OFF: ParameterNumber
+    /** Existing HTTP context without Stage import endpoints. */
+    public CoordinatorHttpServerContext(TaskStatusReceiver receiver, QueryManager queryManager,
+            TracingHttpFilter tracingHttpFilter, AuthenticationManager authenticationManager,
+            HealthCheckEndpoint healthCheckEndpoint, WorkerManager workerManager,
+            ProfilerEndpoint profilerEndpoint, CdcLifecycleManager cdcHandler,
+            QueryProfileService queryProfileService, MetadataService metadataService, String internalAuthSecret,
+            LongSupplier coordinatorEpochSupplier, CopySourceReadResource copySourceReadResource,
+            org.pangrova.server.coordinator.http.endpoint.file.FileSpaceFilesResource fileSpaceFilesResource,
+            MetricsProvider metricsProvider,
+            org.pangrova.server.coordinator.http.endpoint.TrainingDatasetsResource trainingDatasetsResource) {
+        this(receiver, queryManager, tracingHttpFilter, authenticationManager,
+                healthCheckEndpoint, workerManager, profilerEndpoint, cdcHandler, queryProfileService, metadataService,
+                internalAuthSecret, coordinatorEpochSupplier, copySourceReadResource, fileSpaceFilesResource,
+                metricsProvider, trainingDatasetsResource, null, null);
+    }
+    // CHECKSTYLE.ON: ParameterNumber
 
     // CHECKSTYLE.OFF: ParameterNumber
     /** Existing HTTP context without Training Dataset endpoints. */

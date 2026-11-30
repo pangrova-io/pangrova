@@ -82,12 +82,26 @@ public final class PrepareCopySourceResponse {
     public String encodedResult() { return Base64.getEncoder().encodeToString(result.toByteArray()); }
 
     /** Confirms exact issuance and grant before the Coordinator consumes proof or usage. */
-    public SourcePreparationResult resultFor(PrepareCopySourceRequest request) {
+    public SourcePreparationResult resultFor(SourcePreparationEnvelope request) {
         if (!result.getAttempt().equals(request.preparation().getAttempt())
                 || !result.getRequestSha256().equals(ProtocolChecksums.sha256(request.canonicalBytes()))
                 || !CanonicalTaskRequests.usageWithinGrant(result.getUsage(),
                         request.preparation().getResourceGrant())) {
             throw new IllegalArgumentException("Source preparation receipt differs from its exact issued request");
+        }
+        if (result.hasSource()) {
+            var source = result.getSource();
+            boolean managedFile = request instanceof PrepareStageImportRequest;
+            String prefix = "pangrova-blob://v2/" + source.getTenantScope() + "/";
+            String suffix = "/" + source.getContentSha256();
+            String uri = source.getGovernedFileUri();
+            if (managedFile && (!uri.startsWith(prefix) || !uri.endsWith(suffix)
+                    || uri.length() != prefix.length() + 64 + suffix.length()
+                    || !Sha256Digests.isSha256Hex(uri.substring(prefix.length(), prefix.length() + 64))
+                    || source.getMimeType().isBlank())
+                    || !managedFile && (!uri.isEmpty() || !source.getMimeType().isEmpty())) {
+                throw new IllegalArgumentException("Source preparation result differs from admitted operation");
+            }
         }
         return result;
     }

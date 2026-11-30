@@ -47,6 +47,15 @@ public final class CopyPreparation {
         consume(spillBytes, grant.getSpillBytes(), size);
     }
 
+    /** The preparation owns all bounded per-part control metadata before any managed multipart operation. */
+    public synchronized void requireHeap(long bytes) {
+        checkpoint();
+        if (bytes <= 0 || bytes > grant.getJvmHeapBytes()) {
+            throw new CopyPreparationHaltedException(ErrorClass.ERROR_CLASS_BUDGET_EXHAUSTED,
+                    "Managed Stage multipart control memory is not admitted");
+        }
+    }
+
     public synchronized void reserveRead(long bytes) {
         readBytes = consume(readBytes, grant.getObjectStoreReadBytes(), bytes);
     }

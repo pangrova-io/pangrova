@@ -133,6 +133,19 @@ public final class JdbcQueryStateJournal implements QueryStateJournal, Recovered
         }
     }
 
+    @Override public void retainManagedSourceTaskDrain(String executionId, String taskId, String ownerIncarnation,
+            long fencingToken, String attemptSha256, String receiptSha256) {
+        try {
+            pending.enterSql().perform(dataSource, connection -> {
+                JournalManagedSourceReadRoots.drain(connection, executionId, taskId, ownerIncarnation,
+                        fencingToken, attemptSha256, receiptSha256);
+                return null;
+            });
+        } catch (SQLException failure) {
+            throw JournalPendingWrites.failure("Failed to retain joined managed source task drain", failure);
+        }
+    }
+
     private void await(CompletableFuture<Void> attempt) {
         try {
             flushOwner.awaitCommit(attempt);
@@ -298,6 +311,8 @@ public final class JdbcQueryStateJournal implements QueryStateJournal, Recovered
                                  AND NOT EXISTS (
                                      SELECT 1 FROM execution_anchor a WHERE a.execution_id = accepted.query_id
                                  )
+                                 AND NOT EXISTS (SELECT 1 FROM query_evidence_retention h
+                                                 WHERE h.execution_id=accepted.query_id)
                            )
                          ORDER BY id LIMIT 1
                         """)) {
@@ -324,6 +339,8 @@ public final class JdbcQueryStateJournal implements QueryStateJournal, Recovered
                         WITH expired AS (
                           SELECT a.query_id FROM query_state_journal a
                           WHERE a.idempotency_key_digest IS NOT NULL
+                            AND NOT EXISTS (SELECT 1 FROM query_evidence_retention h
+                                            WHERE h.execution_id=a.query_id)
                             AND NOT EXISTS (
                               SELECT 1 FROM execution_anchor e WHERE e.execution_id = a.query_id
                             )
@@ -422,6 +439,7 @@ public final class JdbcQueryStateJournal implements QueryStateJournal, Recovered
     private static final String RETIRE_QUERY_FACTS = """
             DELETE FROM query_state_journal q USING target target_query
             WHERE q.query_id = target_query.query_id
+              AND NOT EXISTS (SELECT 1 FROM query_evidence_retention h WHERE h.execution_id=q.query_id)
               AND NOT EXISTS (
                 SELECT 1 FROM query_state_journal a
                 WHERE a.query_id = q.query_id AND a.idempotency_key_digest IS NOT NULL

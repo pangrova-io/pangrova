@@ -57,7 +57,7 @@ public final class AuthenticationFilter implements ContainerRequestFilter {
      */
     private static final String[] INTERNAL_ROUTE_PREFIXES = {
             "v1/worker", "v1/workers", "v1/task", "v1/internal/catalog-deployments",
-            "v1/internal/copy-source-read"
+            "v1/internal/copy-source-read", "v1/internal/stage-import-source"
     };
 
     private final AuthenticationManager authenticationManager;

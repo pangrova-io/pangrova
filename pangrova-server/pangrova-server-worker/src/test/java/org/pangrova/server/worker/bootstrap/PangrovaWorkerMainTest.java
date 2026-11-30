@@ -218,6 +218,20 @@ class PangrovaWorkerMainTest {
     }
 
     @Test
+    void stageStoragePolicyDoesNotChangeModelMediaAuthority() {
+        var source = PangrovaConfiguration.fromYaml(Map.of(
+                "worker.ai.file.stage-import.max-bytes", "21474836480",
+                "worker.ai.file.stage-import.allowed-mime-types", "application/octet-stream",
+                "worker.ai.file.max-bytes", "1024"));
+        var file = PangrovaWorkerMain.buildBootstrapConfig(source)
+                .nativeFunctionConfig().configForPlugin("ai-inference");
+        assertThat(file).containsEntry("authorization.mode", "deny")
+                .containsEntry("file.stage-import.max-bytes", "21474836480")
+                .containsEntry("file.stage-import.allowed-mime-types", "application/octet-stream")
+                .containsEntry("file.max-bytes", "1024");
+    }
+
+    @Test
     void buildBootstrapConfigForwardsExplicitLocalFileRoot(@TempDir Path directory) {
         var source = PangrovaConfiguration.fromYaml(Map.of(
                 "worker.ai.file.storage-backend", "local",

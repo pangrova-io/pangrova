@@ -62,12 +62,13 @@ public final class CoordinatorExceptionMapper implements ExceptionMapper<Excepti
         // JSON decoding fails before the resource method runs. Jackson can include
         // offending source text in an exception, which may contain the bearer nonce.
         boolean privateCopyRequest = requestUri != null
-                && requestUri.getPath().startsWith(COPY_SOURCE_READ_PATH);
+                && (requestUri.getPath().startsWith(COPY_SOURCE_READ_PATH)
+                        || requestUri.getPath().startsWith("v1/internal/stage-import-source/"));
         String message = privateCopyRequest
-                ? "COPY source-read request rejected" : resolveMessage(exception);
+                ? "Private source request rejected" : resolveMessage(exception);
 
         if (privateCopyRequest) {
-            LOG.warn("COPY source-read request rejected: status={} errorCode={}", status, errorCode);
+            LOG.warn("Private source request rejected: status={} errorCode={}", status, errorCode);
         } else {
             logException(status, errorCode, message, exception);
         }

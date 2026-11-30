@@ -48,4 +48,23 @@ public final class CopyStageResource {
         }
         return Response.ok(PrepareCopySourceResponse.from(tasks.prepareSource(request))).build();
     }
+    /** Managed FILE copies share the private admission/drain transport, not relational COPY semantics. */
+    @POST
+    @Path("/managed-file")
+    public Response stageManagedFile(
+            org.pangrova.protocol.rest.copy.preparation.PrepareStageImportRequest request,
+            @Context HttpServletRequest transport) throws IOException {
+        if (transport == null || !transport.isSecure()) {
+            return Response.status(Response.Status.FORBIDDEN)
+                    .entity(new ErrorDetail("STAGE_SECURE_TRANSPORT_REQUIRED", "SECURITY_ERROR",
+                            "Managed FILE preparation requires mutual-TLS transport")).build();
+        }
+        if (request == null) {
+            return Response.status(Response.Status.BAD_REQUEST)
+                    .entity(new ErrorDetail("STAGE_TICKET_REQUIRED", "USER_ERROR",
+                            "Managed FILE preparation requires a bound private ticket")).build();
+        }
+        return Response.ok(PrepareCopySourceResponse.from(tasks.prepareSource(request))).build();
+    }
+
 }

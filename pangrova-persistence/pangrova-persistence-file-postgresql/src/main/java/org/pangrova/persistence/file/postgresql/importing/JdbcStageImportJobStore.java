@@ -1,0 +1,354 @@
+package org.pangrova.persistence.file.postgresql.importing;
+
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.file.api.exception.FileStorageException;
+import org.pangrova.file.api.importing.StageImportManifest;
+import org.pangrova.persistence.file.api.importing.StageImportJobStore;
+import org.pangrova.persistence.jdbc.api.query.ExecutionTransactionFence;
+import org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate;
+import org.pangrova.security.api.exception.AccessDeniedException;
+import org.pangrova.security.api.identity.UserIdentity;
+
+import javax.sql.DataSource;
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.UUID;
+
+import static org.pangrova.persistence.jdbc.operation.JdbcOperations.rollbackAfterFailure;
+
+/** Public Stage intent backed by the same durable owner fence as V160. */
+public final class JdbcStageImportJobStore implements StageImportJobStore {
+    private static final ObjectMapper JSON = JsonMapperFactory.create();
+    private static final int MAX_RUNNABLE = 256;
+    private final DataSource source;
+    private final ExecutionTransactionFence executions;
+
+    /** Uses the actual repository connection and backend-issued execution fence. */
+    public JdbcStageImportJobStore(DataSource source, ExecutionTransactionFence executions) {
+        this.source = Objects.requireNonNull(source);
+        this.executions = Objects.requireNonNull(executions);
+    }
+
+    @Override
+    public Job submit(Submission submission, UserIdentity identity) {
+        if (!submission.principal().equals(identity.principal())) throw denied();
+        return transaction(null, connection -> {
+            try (var insert = connection.prepareStatement("""
+                    INSERT INTO stage_import_jobs(import_id,tenant_id,principal,execution_id,submission_json)
+                    VALUES(?,?,?,?,?::jsonb) ON CONFLICT(import_id) DO NOTHING
+                    """)) {
+                insert.setObject(1, submission.importId());
+                insert.setString(2, submission.tenantId());
+                insert.setString(3, submission.principal());
+                insert.setString(4, submission.executionId());
+                insert.setString(5, encode(submission));
+                insert.executeUpdate();
+            }
+            Job job = required(connection, submission.importId(), true);
+            if (!job.submission().equals(submission)) throw denied();
+            return job;
+        });
+    }
+
+    @Override
+    public Optional<Job> find(UUID id, String tenantId, String principal) {
+        return transaction(null, connection -> read(connection, id, false)
+                .filter(job -> matches(job, tenantId, principal)));
+    }
+
+    @Override
+    public Job cancel(UUID id, String tenantId, UserIdentity identity) {
+        return transaction(null, connection -> {
+            var job = required(connection, id, true);
+            if (!matches(job, tenantId, identity.principal())) throw denied();
+            if (job.terminal().isPresent()) return job;
+            try (var update = connection.prepareStatement("""
+                    UPDATE stage_import_jobs SET cancel_requested=TRUE,next_poll_at=clock_timestamp()
+                    WHERE import_id=? AND terminal IS NULL
+                    """)) {
+                update.setObject(1, id);
+                update.executeUpdate();
+            }
+            return required(connection, id, true);
+        });
+    }
+
+    @Override
+    public List<UUID> runnable(int limit) {
+        if (limit < 1 || limit > MAX_RUNNABLE) throw new IllegalArgumentException("Invalid Stage poll bound");
+        return transaction(null, connection -> {
+            try (var query = connection.prepareStatement("""
+                    SELECT import_id FROM stage_import_jobs
+                    WHERE terminal IS NULL AND next_poll_at<=clock_timestamp()
+                    ORDER BY next_poll_at,created_at,import_id LIMIT ?
+                    """)) {
+                query.setInt(1, limit);
+                try (var rows = query.executeQuery()) {
+                    var ids = new ArrayList<UUID>();
+                    while (rows.next()) ids.add(rows.getObject(1, UUID.class));
+                    return List.copyOf(ids);
+                }
+            }
+        });
+    }
+
+    @Override
+    public Job owned(UUID id, ExecutionAnchor anchor) {
+        return transaction(anchor, connection -> requireOwned(connection, id, anchor));
+    }
+
+    @Override
+    public Job discover(UUID id, StageImportManifest.Source discovered, ExecutionAnchor anchor) {
+        return transaction(anchor, connection -> {
+            Job job = requireOwned(connection, id, anchor);
+            requireOpen(job);
+            if (!job.submission().relativePaths().contains(discovered.relativePath())) throw denied();
+            var previous = job.discovered().stream()
+                    .filter(entry -> entry.relativePath().equals(discovered.relativePath())).findFirst();
+            if (previous.isPresent()) {
+                if (!previous.orElseThrow().equals(discovered)) throw denied();
+                return job;
+            }
+            if (job.manifest().isPresent()) throw denied();
+            try (var insert = connection.prepareStatement("""
+                    INSERT INTO stage_import_job_discovery(import_id,relative_path,source_json)
+                    VALUES(?,?,?::jsonb)
+                    """)) {
+                insert.setObject(1, id);
+                insert.setString(2, discovered.relativePath());
+                insert.setString(3, encode(discovered));
+                if (insert.executeUpdate() != 1) throw denied();
+            }
+            return required(connection, id, true);
+        });
+    }
+
+    @Override
+    public Job sealDiscovery(UUID id, ExecutionAnchor anchor) {
+        return transaction(anchor, connection -> {
+            var job = requireOwned(connection, id, anchor);
+            requireOpen(job);
+            if (job.manifest().isPresent()) return job;
+            Instant discoveredAt;
+            try (var query = connection.prepareStatement("SELECT clock_timestamp()");
+                    var rows = query.executeQuery()) {
+                if (!rows.next()) throw denied();
+                discoveredAt = rows.getTimestamp(1).toInstant();
+            }
+            var manifest = job.submission().manifest(discoveredAt, job.discovered());
+            try (var update = connection.prepareStatement("""
+                    UPDATE stage_import_jobs SET discovered_at=?,manifest_sha256=?
+                    WHERE import_id=? AND discovered_at IS NULL AND NOT cancel_requested AND terminal IS NULL
+                    """)) {
+                update.setTimestamp(1, java.sql.Timestamp.from(discoveredAt));
+                update.setString(2, manifest.sha256());
+                update.setObject(3, id);
+                if (update.executeUpdate() != 1) throw denied();
+            }
+            return required(connection, id, true);
+        });
+    }
+
+    @Override
+    public boolean allowChildSubmission(UUID id, ExecutionAnchor anchor) {
+        return transaction(anchor, connection -> {
+            var job = requireOwned(connection, id, anchor);
+            if (job.cancelRequested() || job.terminal().isPresent() || job.manifest().isEmpty()) return false;
+            try (var query = connection.prepareStatement("""
+                    SELECT 1 FROM stage_import_write_bindings b
+                    JOIN stage_import_manifests m ON m.import_id=b.import_id
+                    WHERE b.import_id=? AND m.manifest_sha256=? AND NOT m.aborted AND m.snapshot_version IS NULL
+                    """)) {
+                query.setObject(1, id);
+                query.setString(2, job.manifest().orElseThrow().sha256());
+                try (var rows = query.executeQuery()) {
+                    if (!rows.next()) throw denied();
+                }
+            }
+            try (var update = connection.prepareStatement("""
+                    UPDATE stage_import_jobs SET child_submission_started=TRUE
+                    WHERE import_id=? AND NOT cancel_requested AND terminal IS NULL
+                    """)) {
+                update.setObject(1, id);
+                return update.executeUpdate() == 1;
+            }
+        });
+    }
+
+    @Override
+    public Job finish(UUID id, Terminal terminal, ExecutionAnchor anchor) {
+        return transaction(anchor, connection -> {
+            Job job = requireOwned(connection, id, anchor);
+            if (job.terminal().isPresent()) {
+                if (job.terminal().orElseThrow() != terminal) throw denied();
+                return job;
+            }
+            requireTerminalEvidence(connection, job, terminal);
+            try (var update = connection.prepareStatement("""
+                    UPDATE stage_import_jobs SET terminal=? WHERE import_id=? AND terminal IS NULL
+                    """)) {
+                update.setString(1, terminal.name());
+                update.setObject(2, id);
+                if (update.executeUpdate() != 1) throw denied();
+            }
+            return required(connection, id, true);
+        });
+    }
+
+    private static void requireTerminalEvidence(Connection connection, Job job, Terminal terminal)
+            throws SQLException {
+        try (var query = connection.prepareStatement("""
+                SELECT manifest_sha256,snapshot_version,aborted
+                FROM stage_import_manifests WHERE import_id=? FOR SHARE
+                """)) {
+            query.setObject(1, job.submission().importId());
+            try (var rows = query.executeQuery()) {
+                if (!rows.next()) {
+                    if (terminal != Terminal.ABORTED || !job.cancelRequested() || job.manifest().isPresent()) {
+                        throw denied();
+                    }
+                    return;
+                }
+                if (job.manifest().isEmpty() || !rows.getString(1).equals(job.manifest().orElseThrow().sha256())) {
+                    throw denied();
+                }
+                boolean published = rows.getObject(2) != null && !rows.getBoolean(3);
+                boolean aborted = rows.getBoolean(3) && rows.getObject(2) == null;
+                if (terminal == Terminal.PUBLISHED ? !published : !aborted) throw denied();
+            }
+        }
+    }
+
+    @Override
+    public void defer(UUID id, ExecutionAnchor anchor) {
+        transaction(anchor, connection -> {
+            requireOwned(connection, id, anchor);
+            try (var update = connection.prepareStatement("""
+                    UPDATE stage_import_jobs SET next_poll_at=clock_timestamp()+INTERVAL '1 second'
+                    WHERE import_id=? AND terminal IS NULL
+                    """)) {
+                update.setObject(1, id);
+                update.executeUpdate();
+            }
+            return null;
+        });
+    }
+
+    private static Job requireOwned(Connection connection, UUID id, ExecutionAnchor anchor) throws SQLException {
+        Job job = required(connection, id, true);
+        if (!job.submission().executionId().equals(anchor.executionId())) throw denied();
+        return job;
+    }
+
+    private static void requireOpen(Job job) {
+        if (job.cancelRequested() || job.terminal().isPresent()) throw denied();
+    }
+
+    private static boolean matches(Job job, String tenant, String principal) {
+        return job.submission().tenantId().equals(tenant) && job.submission().principal().equals(principal);
+    }
+
+    private static Job required(Connection connection, UUID id, boolean lock) throws SQLException {
+        return read(connection, id, lock).orElseThrow(JdbcStageImportJobStore::denied);
+    }
+
+    private static Optional<Job> read(Connection connection, UUID id, boolean lock) throws SQLException {
+        String sql = """
+                SELECT submission_json::text,discovered_at,manifest_sha256,cancel_requested,terminal,
+                       child_submission_started,
+                       (SELECT abort_code FROM stage_import_manifests m WHERE m.import_id=j.import_id)
+                FROM stage_import_jobs j WHERE import_id=?
+                """ + (lock ? " FOR UPDATE" : "");
+        try (var query = connection.prepareStatement(sql)) {
+            query.setObject(1, id);
+            try (var rows = query.executeQuery()) {
+                if (!rows.next()) return Optional.empty();
+                var submission = decode(rows.getString(1), Submission.class);
+                var discovered = sources(connection, id);
+                var timestamp = rows.getTimestamp(2);
+                Optional<StageImportManifest> manifest = timestamp == null ? Optional.empty()
+                        : Optional.of(submission.manifest(timestamp.toInstant(), discovered));
+                if (manifest.isPresent() && !manifest.orElseThrow().sha256().equals(rows.getString(3))) throw denied();
+                String terminal = rows.getString(5);
+                return Optional.of(new Job(submission, discovered, manifest, rows.getBoolean(4), rows.getBoolean(6),
+                        terminal == null ? Optional.empty() : Optional.of(Terminal.valueOf(terminal)),
+                        rows.getString(7)));
+            }
+        }
+    }
+
+    private static List<StageImportManifest.Source> sources(Connection connection, UUID id) throws SQLException {
+        try (var query = connection.prepareStatement("""
+                SELECT relative_path,source_json::text FROM stage_import_job_discovery
+                WHERE import_id=? ORDER BY relative_path
+                """)) {
+            query.setObject(1, id);
+            try (var rows = query.executeQuery()) {
+                var discovered = new ArrayList<StageImportManifest.Source>();
+                while (rows.next()) {
+                    var entry = decode(rows.getString(2), StageImportManifest.Source.class);
+                    if (!entry.relativePath().equals(rows.getString(1))) throw denied();
+                    discovered.add(entry);
+                }
+                return List.copyOf(discovered);
+            }
+        }
+    }
+
+    private static String encode(Object value) {
+        try {
+            return JSON.writeValueAsString(value);
+        } catch (JsonProcessingException failure) {
+            throw new FileStorageException("Cannot encode Stage import job", failure);
+        }
+    }
+
+    private static <T> T decode(String value, Class<T> type) {
+        try {
+            return JSON.readValue(value, type);
+        } catch (JsonProcessingException failure) {
+            throw new FileStorageException("Cannot decode Stage import job", failure);
+        }
+    }
+
+    private static AccessDeniedException denied() {
+        return new AccessDeniedException("Exact Stage job intent or ownership is not established");
+    }
+
+    @FunctionalInterface
+    private interface Work<T> { T run(Connection connection) throws SQLException; }
+
+    private <T> T transaction(ExecutionAnchor anchor, Work<T> work) {
+        try (var connection = source.getConnection()) {
+            connection.setAutoCommit(false);
+            try {
+                AuthorizationTransactionGate.lockPublication(connection);
+                requireFence(connection, anchor);
+                T result = work.run(connection);
+                requireFence(connection, anchor);
+                connection.commit();
+                return result;
+            } catch (SQLException | RuntimeException | Error failure) {
+                rollbackAfterFailure(connection, failure);
+                throw failure;
+            }
+        } catch (SQLException failure) {
+            throw new FileStorageException("Stage import job transaction failed", failure);
+        }
+    }
+
+    private void requireFence(Connection connection, ExecutionAnchor anchor) throws SQLException {
+        if (anchor != null) {
+            executions.requireCurrent(connection, anchor.executionId(), anchor.ownerId(),
+                    anchor.ownerIncarnation(), anchor.fencingToken());
+        }
+    }
+}

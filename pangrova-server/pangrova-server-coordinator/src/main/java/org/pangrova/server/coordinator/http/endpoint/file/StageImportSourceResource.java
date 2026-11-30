@@ -1,0 +1,180 @@
+package org.pangrova.server.coordinator.http.endpoint.file;
+
+import jakarta.ws.rs.Consumes;
+import jakarta.ws.rs.POST;
+import jakarta.ws.rs.Path;
+import jakarta.ws.rs.Produces;
+import jakarta.ws.rs.container.ContainerRequestContext;
+import jakarta.ws.rs.core.Context;
+import jakarta.ws.rs.core.MediaType;
+import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
+import org.pangrova.file.api.importing.StageImportAccess;
+import org.pangrova.file.api.importing.StageImportManifest;
+import org.pangrova.filesystem.api.blob.BlobObjectId;
+import org.pangrova.filesystem.api.blob.ManagedBlobStorage;
+import org.pangrova.persistence.file.api.importing.StageImportStore;
+import org.pangrova.protocol.rest.file.StageImportSourceHttp;
+import org.pangrova.security.api.identity.UserIdentity;
+import org.pangrova.server.coordinator.http.endpoint.AuthenticationFilter;
+import org.pangrova.server.coordinator.http.endpoint.copy.CopySourceWireLoggingPolicy;
+
+import java.time.Instant;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+
+/** Worker-only nonce-bound Stage preparation; media never transits this resource. */
+@Path("/v1/internal/stage-import-source")
+@Consumes(MediaType.APPLICATION_JSON)
+@Produces(MediaType.APPLICATION_JSON)
+public final class StageImportSourceResource {
+    private final StageImportStore store;
+    private final StageImportCurrentAuthority authority;
+    private final HighAvailabilityCoordinationService coordination;
+
+    /** Binds the private control surface to the shared durable Stage authority. */
+    public StageImportSourceResource(StageImportStore store, StageImportCurrentAuthority authority,
+            HighAvailabilityCoordinationService coordination) {
+        CopySourceWireLoggingPolicy.requireSafeJettyLogging();
+        this.store = Objects.requireNonNull(store);
+        this.authority = Objects.requireNonNull(authority);
+        this.coordination = Objects.requireNonNull(coordination);
+    }
+
+    /** Redeems one exact private ticket for its admitted Worker. */
+    @POST
+    @Path("/redeem")
+    public StageImportSourceHttp.Redemption redeem(StageImportSourceHttp.Request source,
+            @Context ContainerRequestContext context) {
+        AuthenticationFilter.requireInternalServiceIdentity(context);
+        var request = request(source);
+        var identity = identity(source);
+        var anchor = coordination.requireExecutionAnchor(request.attempt().executionId());
+        store.redeem(request, identity, anchor);
+        return redemption(store.current(request, identity, anchor), source.scope().sourceSha256(), identity, anchor);
+    }
+
+    /** Rechecks the same redeemed Worker authority. */
+    @POST
+    @Path("/current")
+    public StageImportSourceHttp.Redemption current(StageImportSourceHttp.Request source,
+            @Context ContainerRequestContext context) {
+        AuthenticationFilter.requireInternalServiceIdentity(context);
+        var request = request(source);
+        var identity = identity(source);
+        var anchor = coordination.requireExecutionAnchor(request.attempt().executionId());
+        return redemption(store.current(request, identity, anchor), source.scope().sourceSha256(), identity, anchor);
+    }
+
+    /** Retains the exact content identity before publication. */
+    @POST
+    @Path("/prepare")
+    public StageImportSourceHttp.Receipt prepare(StageImportSourceHttp.Record command,
+            @Context ContainerRequestContext context) {
+        AuthenticationFilter.requireInternalServiceIdentity(context);
+        var request = request(command.request());
+        var receipt = store.prepare(request, receipt(command.receipt()), identity(command.request()),
+                coordination.requireExecutionAnchor(request.attempt().executionId()));
+        return wire(receipt, null);
+    }
+
+    /** Acknowledges actual managed readback evidence. */
+    @POST
+    @Path("/verify")
+    public StageImportSourceHttp.Receipt verify(StageImportSourceHttp.Record command,
+            @Context ContainerRequestContext context) {
+        AuthenticationFilter.requireInternalServiceIdentity(context);
+        var request = request(command.request());
+        var verified = store.verify(request, new StageImportManifest.VerifiedCopy(
+                receipt(command.receipt()), command.receipt().governedFileUri()), identity(command.request()),
+                coordination.requireExecutionAnchor(request.attempt().executionId()));
+        return wire(verified.receipt(), verified.governedFileUri());
+    }
+
+    /** Retains the exact provider upload handle before parts are sent. */
+    @POST
+    @Path("/multipart-opened")
+    public StageImportSourceHttp.Multipart multipartOpened(StageImportSourceHttp.MultipartOpen command,
+            @Context ContainerRequestContext context) {
+        AuthenticationFilter.requireInternalServiceIdentity(context);
+        var request = request(command.request());
+        var handle = multipart(command.transfer());
+        store.openMultipart(request, handle, identity(command.request()),
+                coordination.requireExecutionAnchor(request.attempt().executionId()));
+        return command.transfer();
+    }
+
+    /** Records only the exact provider transfer resolution. */
+    @POST
+    @Path("/multipart-resolved")
+    public StageImportSourceHttp.Multipart multipartResolved(StageImportSourceHttp.MultipartResult command,
+            @Context ContainerRequestContext context) {
+        AuthenticationFilter.requireInternalServiceIdentity(context);
+        var request = request(command.request());
+        var resolution = new ManagedBlobStorage.MultipartResolution(multipart(command.transfer()),
+                ManagedBlobStorage.MultipartDisposition.valueOf(command.disposition()), command.authoredVersion());
+        store.resolveMultipart(request, resolution, identity(command.request()),
+                coordination.requireExecutionAnchor(request.attempt().executionId()));
+        return command.transfer();
+    }
+
+    private static ManagedBlobStorage.MultipartHandle multipart(StageImportSourceHttp.Multipart value) {
+        return new ManagedBlobStorage.MultipartHandle(new BlobObjectId(value.tenantScope(),
+                value.contentSha256(), value.sizeBytes()), value.backendSha256(), value.uploadId());
+    }
+
+    private static StageImportSourceHttp.Multipart wire(ManagedBlobStorage.MultipartHandle handle) {
+        return new StageImportSourceHttp.Multipart(handle.object().tenantScope(), handle.object().checksum(),
+                handle.object().size(), handle.backendSha256(), handle.uploadId());
+    }
+
+    private StageImportSourceHttp.Redemption redemption(StageImportStore.State state, String sourceSha,
+            UserIdentity identity, org.pangrova.execution.api.ownership.ExecutionAnchor anchor) {
+        var manifest = state.manifest();
+        var entry = manifest.requireSource(sourceSha);
+        var resolved = authority.resolveStage(manifest, identity);
+        var revision = resolved.profile();
+        var profile = revision.profile();
+        var source = new StageImportSourceHttp.Source(entry.relativePath(), entry.immutableVersion(), entry.etag(),
+                entry.sizeBytes(), authority.sourceUrl(resolved, entry), StageImportCurrentAuthority.mimeType(
+                        entry.relativePath()));
+        var prepared = state.prepared().stream().filter(value -> value.sourceSha256().equals(sourceSha))
+                .findFirst().map(value -> wire(value, state.verified().stream()
+                        .filter(verified -> verified.receipt().equals(value)).findFirst()
+                        .map(StageImportManifest.VerifiedCopy::governedFileUri).orElse(null))).orElse(null);
+        return new StageImportSourceHttp.Redemption(new StageImportSourceHttp.Profile(profile.name(), profile.type(),
+                profile.bucket(), profile.prefix(), profile.endpoint(), profile.region(), profile.isPathStyleAccess(),
+                revision.incarnationId(), revision.revision()), source, manifest.backendSha256(), prepared,
+                store.pendingMultipart(manifest.importId(), manifest.sha256(), identity, anchor).stream()
+                        .filter(value -> value.sourceSha256().equals(sourceSha))
+                        .map(value -> wire(value.handle())).toList());
+    }
+
+    private static UserIdentity identity(StageImportSourceHttp.Request request) {
+        return new UserIdentity(request.scope().principal(), Set.of(),
+                Map.of("tenant_id", request.scope().tenantId()), Instant.EPOCH);
+    }
+
+    private static StageImportAccess.Request request(StageImportSourceHttp.Request value) {
+        Objects.requireNonNull(value);
+        var scope = value.scope();
+        return new StageImportAccess.Request(scope.importId(), scope.manifestSha256(), scope.sourceSha256(),
+                new StageImportAccess.Attempt(scope.executionId(), scope.taskId(), scope.workerId(),
+                        scope.workerAdmissionDomain(), scope.workerIncarnation(), scope.ownerId(),
+                        scope.ownerIncarnation(), scope.ownerFencingToken(), scope.controlEpoch(),
+                        scope.deadlineEpochMs(), value.admissionSha256(), scope.cleanupOnly()),
+                new StageImportAccess.Ticket(value.nonce()));
+    }
+
+    private static StageImportManifest.CopyReceipt receipt(StageImportSourceHttp.Receipt value) {
+        return new StageImportManifest.CopyReceipt(value.sourceSha256(), new BlobObjectId(
+                value.tenantScope(), value.contentSha256(), value.sizeBytes()),
+                value.backendSha256(), value.mimeType());
+    }
+
+    private static StageImportSourceHttp.Receipt wire(StageImportManifest.CopyReceipt value, String uri) {
+        var object = value.object();
+        return new StageImportSourceHttp.Receipt(value.sourceSha256(), object.tenantScope(), object.checksum(),
+                object.size(), value.backendSha256(), value.mimeType(), uri);
+    }
+}

@@ -126,6 +126,30 @@ class QuerySessionTest {
     }
 
     @Test
+    void exactStagePermitSurvivesAdmissionAndCannotBecomeAnotherTrustedMode() {
+        var importId = java.util.UUID.randomUUID();
+        var anchor = new org.pangrova.execution.api.ownership.ExecutionAnchor("stage-import:" + importId,
+                "coordinator", "owner", 1L, Instant.EPOCH, Instant.EPOCH.plusSeconds(30));
+        var permit = new StageImportWritePermit(importId, "child", "a".repeat(64), "b".repeat(64),
+                "c".repeat(64), anchor, "table-id", "lake", "raw", "table", "asset", "physical-id",
+                "catalog-incarnation", 1L, 0L);
+        var fresh = new QuerySession("child", Map.of(), null, "tenant", Optional.empty(), trace);
+        var child = fresh.withStageImportWrite(permit);
+        var admitted = child.withQueryAuthority(new UnusedAuthority("child"))
+                .withSessionProperties(Map.of("schema", "raw")).withTraceContext(trace)
+                .withPublicationRevision(OptionalLong.of(1));
+        assertThat(admitted.stageImportWrite()).contains(permit);
+        assertThat(admitted.snapshotReadFence()).isEmpty();
+        assertThatThrownBy(() -> child.withTenantId("other")).hasMessageContaining("admitted tenant");
+        assertThatThrownBy(() -> child.withQueryId("other")).hasMessageContaining("exact query identity");
+        assertThatThrownBy(child::withInternalMaterializationExecution).hasMessageContaining("exact query identity");
+        assertThatThrownBy(() -> admitted.withSnapshotReadFence(new QuerySession.SnapshotReadFence(
+                "lake.raw.table", 42, "exact", "a".repeat(64), "b".repeat(64))))
+                .hasMessageContaining("exact query identity");
+        assertThatThrownBy(() -> admitted.withStageImportWrite(permit)).hasMessageContaining("fresh internal child");
+    }
+
+    @Test
     void missingCorrelationCannotDiscoverAnImplicitProvider() {
         assertThatThrownBy(() -> new QuerySession("query", Map.of(), null, null, Optional.empty(), null))
                 .isInstanceOf(NullPointerException.class).hasMessageContaining("traceContext");

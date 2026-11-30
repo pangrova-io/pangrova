@@ -388,7 +388,7 @@ jobs:
                        NativeAiFailureProjectionRegistrationTest \
                        WorkerMembershipAdmissionE2ETest \
                        'CopySourceReadHttpE2ETest#privateTicketStagesExactVersionAndRestartsFromManagedBytes' \
-                       LocalGovernedFileSqlE2ETest; do
+                       LocalGovernedFileSqlE2ETest IndependentStageStoragePilotE2ETest; do
             file_backend=s3
             if [[ "$suite" == LocalGovernedFileSqlE2ETest ]]; then file_backend=local; fi
             mvn -B -Pnative-runtime,full-regression \

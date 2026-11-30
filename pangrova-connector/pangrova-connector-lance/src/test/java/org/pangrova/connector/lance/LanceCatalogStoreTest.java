@@ -110,6 +110,90 @@ class LanceCatalogStoreTest extends ContainerTestBase {
     }
 
     @Test
+    void durableRetentionFencesExactHistoricalOwnerAndCannotResurrectReleasedPin() throws Exception {
+        var prepared = prepare("retained", "retained-first",
+                LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE, 0, 1, 2);
+        var initial = prepared.allocation().output().table();
+        var first = prepared.accept();
+        var historical = store.load(initial.catalog(), initial.tenantId(), initial.table());
+        var key = LanceCatalogStore.state(historical).key();
+        var identity = new org.pangrova.connector.api.metadata.table.TableIdentity("LANCE",
+                historical.tableId(), historical.datasetUri(), LanceTableHandle.hex(historical.schemaFence()));
+        var owner = org.pangrova.connector.api.index.SnapshotPinOwner.forTrainingDataset("a".repeat(64));
+        var other = org.pangrova.connector.api.index.SnapshotPinOwner.forTrainingDataset("b".repeat(64));
+        var authority = fixture.authority();
+        assertThat(authority.pinRetainedSnapshot(key, 1, identity, owner).reference().membershipId())
+                .isEqualTo(first.getMembershipId());
+        assertThat(authority.pinRetainedSnapshot(key, 1, identity, owner).reference().membershipId())
+                .isEqualTo(first.getMembershipId());
+        prepare("retained", "retained-second", LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND, 1, 3).accept();
+        var restarted = new LanceManagedSourceFixture(catalog, warehouse);
+        assertThat(restarted.authority().validateRetainedSnapshot(key, 1, identity, owner).table().rows())
+                .isEqualTo(2);
+        assertThatThrownBy(() -> authority.validateRetainedSnapshot(key, 1, identity, other))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> authority.pinRetainedSnapshot(key, 9, identity, owner))
+                .isInstanceOf(IllegalStateException.class);
+        var wrongSchema = new org.pangrova.connector.api.metadata.table.TableIdentity("LANCE",
+                historical.tableId(), historical.datasetUri(), "ff".repeat(32));
+        assertThatThrownBy(() -> authority.pinRetainedSnapshot(key, 1, wrongSchema, owner))
+                .isInstanceOf(IllegalStateException.class);
+        store.drop(store.load(initial.catalog(), initial.tenantId(), initial.table()));
+        assertThatThrownBy(() -> authority.validateRetainedSnapshot(key, 1, identity, owner))
+                .isInstanceOf(IllegalStateException.class);
+        authority.unpinRetainedSnapshot(key, 1, identity, owner);
+        authority.unpinRetainedSnapshot(key, 1, identity, owner);
+        var replacement = new LanceTableHandle(historical.catalog(), historical.tenantId(), historical.table(),
+                UUID.randomUUID().toString(), historical.datasetUri(), historical.columns(), historical.properties(),
+                historical.schemaFence(), 0, 1, 0);
+        store.create(replacement);
+        assertThatThrownBy(() -> authority.pinRetainedSnapshot(key, 1, identity, owner))
+                .isInstanceOf(IllegalStateException.class);
+        try (var connection = fixture.dataSource().getConnection();
+             var statement = connection.prepareStatement(
+                     "SELECT count(*),count(released_at) FROM managed_source_retained_snapshot_pins "
+                             + "WHERE fingerprint=?")) {
+            statement.setString(1, first.getMembershipId());
+            try (var result = statement.executeQuery()) {
+                assertThat(result.next()).isTrue();
+                assertThat(result.getLong(1)).isEqualTo(1);
+                assertThat(result.getLong(2)).isEqualTo(1);
+            }
+        }
+    }
+
+    @Test
+    void acceptedInsertProofUsesImmutableRedoAndExactHistoricalRowDelta() throws Exception {
+        var first = prepare("stage-proof", "proof-create", LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE, 0, 1, 2);
+        var initial = first.allocation().output().table();
+        first.accept();
+        var append = prepare("stage-proof", "proof-append", LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND, 1, 3, 4, 5);
+        var accepted = append.accept();
+        prepare("stage-proof", "proof-later", LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND, 2, 6).accept();
+        var key = LanceCatalogStore.state(initial).key();
+        var deployment = fixture.authority().deployment();
+        var expected = new org.pangrova.persistence.catalog.postgresql.source.JdbcAcceptedSourceWriteProof.Expectation(
+                deployment, key, initial.tableId(), append.allocation().executionId(), accepted.getMembershipId(), 1);
+        try (var connection = fixture.dataSource().getConnection()) {
+            connection.setAutoCommit(false);
+            var current = org.pangrova.persistence.catalog.postgresql.source.JdbcAcceptedSourceWriteProof
+                    .captureCurrentBase(connection, deployment, key, initial.tableId());
+            assertThat(current.version()).isEqualTo(3);
+            var proof = org.pangrova.persistence.catalog.postgresql.source.JdbcAcceptedSourceWriteProof
+                    .requireCommitted(connection, expected);
+            assertThat(proof.rowsWritten()).isEqualTo(3);
+            assertThat(proof.publication().version()).isEqualTo(2);
+            assertThat(proof.publication().manifestSha256())
+                    .containsExactly(accepted.getManifestSha256().getDigest().toByteArray());
+            var wrongBase = new org.pangrova.persistence.catalog.postgresql.source.JdbcAcceptedSourceWriteProof.Expectation(
+                    deployment, key, initial.tableId(), append.allocation().executionId(), accepted.getMembershipId(), 0);
+            assertThatThrownBy(() -> org.pangrova.persistence.catalog.postgresql.source.JdbcAcceptedSourceWriteProof
+                    .requireCommitted(connection, wrongBase)).isInstanceOf(IllegalStateException.class);
+            connection.rollback();
+        }
+    }
+
+    @Test
     void concurrentPublicationsFromOneBaseHaveExactlyOneWinner() throws Exception {
         var left = prepare("concurrent", "left", LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE, 0, 1);
         var right = prepare("concurrent", "right", LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE, 0, 2);

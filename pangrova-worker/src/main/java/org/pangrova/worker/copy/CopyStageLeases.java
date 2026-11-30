@@ -6,6 +6,8 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.protocol.rest.copy.CopySourceReadHttp;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.rest.copy.preparation.PrepareCopySourceRequest;
+import org.pangrova.protocol.rest.copy.preparation.PrepareStageImportRequest;
+import org.pangrova.protocol.rest.copy.preparation.SourcePreparationEnvelope;
 import org.pangrova.protocol.v2.SourcePreparationResult;
 import org.pangrova.protocol.v2.PreparedFileSource;
 import org.pangrova.protocol.v2.ExecutionError;
@@ -40,6 +42,12 @@ public final class CopyStageLeases implements AutoCloseable {
                 CopySourceReadHttp.StagedSource proof);
     }
 
+    /** Managed FILE source uses the same admitted owner/budget/join, but a distinct authorization port. */
+    public interface ManagedStageStager {
+        PreparedFileSource stage(PrepareStageImportRequest request, CopyPreparation budget) throws IOException;
+        PreparedFileSource verify(PrepareStageImportRequest request);
+    }
+
     @FunctionalInterface
     private interface Materializer {
         VerifiedLocalCopySource materialize(String nonce, CopySourceReadHttp.Scope scope,
@@ -50,6 +58,7 @@ public final class CopyStageLeases implements AutoCloseable {
     private final Stager stager;
     private final ProofValidator validator;
     private final Materializer materializer;
+    private final ManagedStageStager managedStage;
     private final Clock clock;
     private final AutoCloseable resource;
     private final int maxAttempts;
@@ -61,24 +70,31 @@ public final class CopyStageLeases implements AutoCloseable {
 
     public CopyStageLeases(CopySourceStagingCommand command, AutoCloseable resource) {
         this(command::execute, command::verifyRecordedProof, command::executeForNative,
-                Clock.systemUTC(), resource, MAX_ATTEMPTS);
+                Clock.systemUTC(), resource, MAX_ATTEMPTS, null);
+    }
+
+    public CopyStageLeases(CopySourceStagingCommand command, ManagedStageStager managedStage,
+            AutoCloseable resource) {
+        this(command::execute, command::verifyRecordedProof, command::executeForNative,
+                Clock.systemUTC(), resource, MAX_ATTEMPTS, Objects.requireNonNull(managedStage));
     }
 
     public CopyStageLeases(Stager stager, ProofValidator validator,
                            Clock clock, AutoCloseable resource) {
-        this(stager, validator, null, clock, resource, MAX_ATTEMPTS);
+        this(stager, validator, null, clock, resource, MAX_ATTEMPTS, null);
     }
 
     CopyStageLeases(Stager stager, ProofValidator validator, Clock clock,
                     AutoCloseable resource, int maxAttempts) {
-        this(stager, validator, null, clock, resource, maxAttempts);
+        this(stager, validator, null, clock, resource, maxAttempts, null);
     }
 
     private CopyStageLeases(Stager stager, ProofValidator validator, Materializer materializer,
-                            Clock clock, AutoCloseable resource, int maxAttempts) {
+                            Clock clock, AutoCloseable resource, int maxAttempts, ManagedStageStager managedStage) {
         this.stager = Objects.requireNonNull(stager, "stager");
         this.validator = Objects.requireNonNull(validator, "validator");
         this.materializer = materializer;
+        this.managedStage = managedStage;
         this.clock = Objects.requireNonNull(clock, "clock");
         this.resource = resource;
         if (maxAttempts <= 0) throw new IllegalArgumentException("maxAttempts must be positive");
@@ -115,10 +131,9 @@ public final class CopyStageLeases implements AutoCloseable {
     }
 
     /** Pure identity publication; the TaskManager calls this inside exact admission publication. */
-    public Admission admit(PrepareCopySourceRequest request) {
-        var ticket = request.sourceRead();
-        var key = new AttemptKey(ticket.scope().tenantId(), ticket.scope().executionId(),
-                ticket.scope().stagingAttemptId());
+    public Admission admit(SourcePreparationEnvelope request) {
+        var key = attemptKey(request);
+        requireSupported(request);
         synchronized (lifecycle) {
             if (closed) throw new IllegalStateException("COPY staging is closed");
             var existing = leases.get(key);
@@ -151,12 +166,11 @@ public final class CopyStageLeases implements AutoCloseable {
         return admit(request).execute(request);
     }
 
-    private SourcePreparationResult execute(PrepareCopySourceRequest request, Lease candidate) throws IOException {
+    private SourcePreparationResult execute(SourcePreparationEnvelope request, Lease candidate) throws IOException {
         if (request.preparation().getDeadlineEpochMs() <= clock.millis()) {
             throw new IllegalArgumentException("COPY staging deadline expired");
         }
         if (!candidate.matches(request)) throw new IllegalArgumentException("COPY staging attempt identity conflict");
-        var ticket = request.sourceRead();
         boolean producer;
         synchronized (lifecycle) {
             if (closed) throw new IllegalStateException("COPY staging is closed");
@@ -186,7 +200,7 @@ public final class CopyStageLeases implements AutoCloseable {
                 var result = awaited.result();
                 if (!awaited.producerJoined()) return result;
                 if (!result.getIoJoined()) candidate.budget.cleanupResources();
-                validator.verify(ticket.nonce(), ticket.scope(), result.hasSource() ? proof(result.getSource()) : null);
+                verify(request, result.hasSource() ? result.getSource() : null);
                 return result.toBuilder().setIoJoined(
                         candidate.result.isDone() && candidate.budget.resourcesReleased()).build();
             } finally {
@@ -194,14 +208,10 @@ public final class CopyStageLeases implements AutoCloseable {
             }
         }
         try {
-            var source = Objects.requireNonNull(stager.stage(ticket.nonce(), ticket.scope(), candidate.budget),
-                    "COPY staged proof");
+            var source = Objects.requireNonNull(stage(request, candidate.budget), "Source staged proof");
             candidate.budget.checkpoint();
             if (!candidate.budget.cleanupResources()) throw new IOException("COPY preparation cleanup has not joined");
-            var result = candidate.receipt().setSource(PreparedFileSource.newBuilder()
-                    .setSourceVersionId(source.sourceVersionId()).setManagedObjectUri(source.managedObjectUri())
-                    .setContentSha256(source.contentSha256()).setContentSize(source.contentSize())
-                    .setTenantScope(source.tenantScope())).build();
+            var result = candidate.receipt().setSource(source).build();
             candidate.result.complete(result);
             return result;
         } catch (IOException | RuntimeException failure) {
@@ -224,6 +234,45 @@ public final class CopyStageLeases implements AutoCloseable {
         } finally {
             activityExited(candidate);
         }
+    }
+
+    private static AttemptKey attemptKey(SourcePreparationEnvelope request) {
+        return new AttemptKey(request.preparation().getSecurity().getTenantId(),
+                request.preparation().getAttempt().getQueryOrJobId(), request.preparation().getAttempt().getTaskId());
+    }
+
+    private void requireSupported(SourcePreparationEnvelope request) {
+        if (!(request instanceof PrepareCopySourceRequest)
+                && !(request instanceof PrepareStageImportRequest && managedStage != null)) {
+            throw new IllegalArgumentException("Source preparation operation is not configured");
+        }
+    }
+
+    private PreparedFileSource stage(SourcePreparationEnvelope request, CopyPreparation budget) throws IOException {
+        if (request instanceof PrepareCopySourceRequest copy) {
+            var ticket = copy.sourceRead();
+            return prepared(stager.stage(ticket.nonce(), ticket.scope(), budget));
+        }
+        return managedStage.stage((PrepareStageImportRequest) request, budget);
+    }
+
+    private PreparedFileSource verify(SourcePreparationEnvelope request, PreparedFileSource current) {
+        if (request instanceof PrepareCopySourceRequest copy) {
+            var ticket = copy.sourceRead();
+            return prepared(validator.verify(ticket.nonce(), ticket.scope(), current == null ? null : proof(current)));
+        }
+        var verified = managedStage.verify((PrepareStageImportRequest) request);
+        if (current != null && !current.equals(verified)) {
+            throw new IllegalStateException("Managed Stage preparation replay differs from durable proof");
+        }
+        return verified;
+    }
+
+    private static PreparedFileSource prepared(CopySourceReadHttp.StagedSource source) {
+        if (source == null) return null;
+        return PreparedFileSource.newBuilder().setSourceVersionId(source.sourceVersionId())
+                .setManagedObjectUri(source.managedObjectUri()).setContentSha256(source.contentSha256())
+                .setContentSize(source.contentSize()).setTenantScope(source.tenantScope()).build();
     }
 
     private static ErrorClass failureCategory(Exception failure) {
@@ -250,7 +299,7 @@ public final class CopyStageLeases implements AutoCloseable {
 
     private record Awaited(SourcePreparationResult result, boolean producerJoined) {}
 
-    private Awaited await(Lease lease, PrepareCopySourceRequest request) throws IOException {
+    private Awaited await(Lease lease, SourcePreparationEnvelope request) throws IOException {
         try {
             return new Awaited(lease.result.get(Math.max(1, lease.deadline - clock.millis()),
                     java.util.concurrent.TimeUnit.MILLISECONDS), true);
@@ -309,19 +358,17 @@ public final class CopyStageLeases implements AutoCloseable {
     }
 
     /** Replays an already sealed physical outcome; only the Coordinator authority is contacted. */
-    public SourcePreparationResult replay(PrepareCopySourceRequest request,
+    public SourcePreparationResult replay(SourcePreparationEnvelope request,
                                           org.pangrova.protocol.v2.ResourceUsage usage,
                                           ExecutionError error, boolean succeeded) {
-        var ticket = request.sourceRead();
-        var current = validator.verify(ticket.nonce(), ticket.scope(), null);
+        requireSupported(request);
+        var current = verify(request, null);
         var result = SourcePreparationResult.newBuilder().setAttempt(request.preparation().getAttempt())
                 .setRequestSha256(request.admissionSeal().getCanonicalRequestChecksum())
                 .setUsage(usage).setIoJoined(true);
         if (succeeded) {
             if (current == null) throw new IllegalStateException("Completed source preparation has no durable proof");
-            result.setSource(PreparedFileSource.newBuilder().setSourceVersionId(current.sourceVersionId())
-                    .setManagedObjectUri(current.managedObjectUri()).setContentSha256(current.contentSha256())
-                    .setContentSize(current.contentSize()).setTenantScope(current.tenantScope()));
+            result.setSource(current);
         } else {
             result.setError(error);
         }
@@ -334,7 +381,7 @@ public final class CopyStageLeases implements AutoCloseable {
 
         private Admission(Lease lease) { this.lease = lease; }
 
-        public SourcePreparationResult execute(PrepareCopySourceRequest request) throws IOException {
+        public SourcePreparationResult execute(SourcePreparationEnvelope request) throws IOException {
             return CopyStageLeases.this.execute(request, lease);
         }
 
@@ -368,8 +415,7 @@ public final class CopyStageLeases implements AutoCloseable {
                 if (!lease.result.isDone() || !lease.budget.resourcesReleased()) {
                     throw new IllegalStateException("Active COPY preparation owner cannot be retired");
                 }
-                leases.remove(new AttemptKey(lease.scope.tenantId(), lease.scope.executionId(),
-                        lease.scope.stagingAttemptId()), lease);
+                leases.remove(lease.key, lease);
             }
         }
     }
@@ -377,7 +423,8 @@ public final class CopyStageLeases implements AutoCloseable {
     private static final class Lease {
         private final byte[] canonicalSha256;
         private final byte[] nonceSha256;
-        private final CopySourceReadHttp.Scope scope;
+        private final Object scope;
+        private final AttemptKey key;
         private final long deadline;
         private final CopyPreparation budget;
         private final org.pangrova.protocol.v2.TaskAdmissionSealRequest authority;
@@ -385,11 +432,12 @@ public final class CopyStageLeases implements AutoCloseable {
         private int activeCalls;
         private final CompletableFuture<SourcePreparationResult> result = new CompletableFuture<>();
 
-        private Lease(PrepareCopySourceRequest request, Clock clock) {
+        private Lease(SourcePreparationEnvelope request, Clock clock) {
             this.canonicalSha256 = Sha256Digests.sha256().digest(request.canonicalBytes());
-            this.nonceSha256 = Sha256Digests.sha256().digest(request.sourceRead().nonce()
+            this.nonceSha256 = Sha256Digests.sha256().digest(request.nonce()
                     .getBytes(StandardCharsets.UTF_8));
-            this.scope = request.sourceRead().scope();
+            this.scope = request.authorityScope();
+            this.key = attemptKey(request);
             this.deadline = request.preparation().getDeadlineEpochMs();
             this.budget = new CopyPreparation(request.preparation().getResourceGrant(), deadline, clock);
             this.authority = request.admissionSeal();
@@ -401,12 +449,12 @@ public final class CopyStageLeases implements AutoCloseable {
                     .setUsage(budget.usage()).setIoJoined(budget.resourcesReleased());
         }
 
-        private boolean matches(PrepareCopySourceRequest request) {
+        private boolean matches(SourcePreparationEnvelope request) {
             return Arrays.equals(canonicalSha256, Sha256Digests.sha256().digest(request.canonicalBytes()))
                     && MessageDigest.isEqual(nonceSha256,
                             Sha256Digests.sha256()
-                                        .digest(request.sourceRead().nonce().getBytes(StandardCharsets.UTF_8)))
-                    && scope.equals(request.sourceRead().scope());
+                                        .digest(request.nonce().getBytes(StandardCharsets.UTF_8)))
+                    && scope.equals(request.authorityScope());
         }
     }
 

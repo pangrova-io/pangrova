@@ -81,6 +81,11 @@ final class QueryExecutionBootstrap {
     private final org.pangrova.security.audit.AuditEventEmitter auditEmitter;
 
     private RemoteTaskDispatcher remoteTaskDispatcher;
+    private org.pangrova.coordinator.file.importing.StageImportWriteAdmission stageImportWrites;
+
+    void setStageImportWrites(org.pangrova.coordinator.file.importing.StageImportWriteAdmission admission) {
+        stageImportWrites = java.util.Objects.requireNonNull(admission);
+    }
     private ShuffleCoordinatorSession shuffleSession;
     private WorkerManager workerManager;
     private org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory metadataFactory;
@@ -320,7 +325,7 @@ final class QueryExecutionBootstrap {
                                     + explained.rewrite().describe();
                         },
                         catalog,
-                        generatedValueMaterialization));
+                        generatedValueMaterialization, stageImportWrites));
 
         var factories = new ArrayList<
                 org.pangrova.query.dispatch.StatementExecutionFactory<?>>();

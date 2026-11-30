@@ -227,6 +227,15 @@ public final class CoordinatorHttpServer {
             }
             config.register(deps.trainingDatasetsResource());
         }
+        if (deps.stageImportsResource() != null || deps.stageImportSourceResource() != null) {
+            if (deps.authenticationManager() == null || deps.internalAuthSecret() == null
+                    || deps.internalAuthSecret().isBlank() || deps.stageImportsResource() == null
+                    || deps.stageImportSourceResource() == null) {
+                throw new IllegalArgumentException("Stage import requires both authenticated public and private ports");
+            }
+            config.register(deps.stageImportsResource());
+            config.register(deps.stageImportSourceResource());
+        }
         registerQueryResources(config, deps, statusWaits, ownerEndpoint, queryPeers);
     }
 

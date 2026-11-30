@@ -112,6 +112,8 @@ public final class WorkerConfiguration {
         copyAiOption(target, config, AiFileOptions.OSS_READ_TIMEOUT_MS);
         copyAiOption(target, config, AiFileOptions.MAX_BYTES);
         copyAiOption(target, config, AiFileOptions.ALLOWED_MIME_TYPES);
+        copyAiOption(target, config, AiFileOptions.STAGE_IMPORT_MAX_BYTES);
+        copyAiOption(target, config, AiFileOptions.STAGE_IMPORT_ALLOWED_MIME_TYPES);
         copyAiOption(target, config, AiFileOptions.URL_ALLOWED_HOSTS);
         copyAiOption(target, config, AiFileOptions.URL_CONNECT_TIMEOUT_MS);
         copyAiOption(target, config, AiFileOptions.URL_READ_TIMEOUT_MS);

@@ -10,13 +10,19 @@ import static org.pangrova.common.validation.Preconditions.requireText;
 /** Exact Worker control address, issuing fence and canonical binary admission seal for one attempt. */
 @Experimental
 public record TaskIssuance(String workerHost, int workerHttpPort, String ownerIncarnation,
-        long fencingToken, byte[] admissionSeal, PhysicalWriteIssuance physicalWrite) {
+        long fencingToken, byte[] admissionSeal, PhysicalWriteIssuance physicalWrite,
+        ManagedSourceReadSet managedSourceReads) {
     private static final int MAX_SEAL_BYTES = 65_536;
     private static final int MAX_TCP_PORT = 65_535;
 
     public TaskIssuance(String workerHost, int workerHttpPort, String ownerIncarnation,
             long fencingToken, byte[] admissionSeal) {
-        this(workerHost, workerHttpPort, ownerIncarnation, fencingToken, admissionSeal, null);
+        this(workerHost, workerHttpPort, ownerIncarnation, fencingToken, admissionSeal, null, null);
+    }
+
+    public TaskIssuance(String workerHost, int workerHttpPort, String ownerIncarnation,
+            long fencingToken, byte[] admissionSeal, PhysicalWriteIssuance physicalWrite) {
+        this(workerHost, workerHttpPort, ownerIncarnation, fencingToken, admissionSeal, physicalWrite, null);
     }
 
     public TaskIssuance {
@@ -38,12 +44,14 @@ public record TaskIssuance(String workerHost, int workerHttpPort, String ownerIn
                 && workerHttpPort == issuance.workerHttpPort && fencingToken == issuance.fencingToken
                 && workerHost.equals(issuance.workerHost) && ownerIncarnation.equals(issuance.ownerIncarnation)
                 && Arrays.equals(admissionSeal, issuance.admissionSeal)
-                && Objects.equals(physicalWrite, issuance.physicalWrite);
+                && Objects.equals(physicalWrite, issuance.physicalWrite)
+                && Objects.equals(managedSourceReads, issuance.managedSourceReads);
     }
 
     @Override
     public int hashCode() {
-        return 31 * Objects.hash(workerHost, workerHttpPort, ownerIncarnation, fencingToken, physicalWrite)
+        return 31 * Objects.hash(workerHost, workerHttpPort, ownerIncarnation, fencingToken,
+                physicalWrite, managedSourceReads)
                 + Arrays.hashCode(admissionSeal);
     }
 }

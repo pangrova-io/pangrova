@@ -613,6 +613,80 @@ public class RemoteTaskDispatcher implements TaskDispatcher, AutoCloseable {
         return taskControlClient.cancelTask(seal, address.host(), address.port());
     }
 
+    /** Sends an already journaled managed FILE preparation using the existing private mTLS transport. */
+    public org.pangrova.protocol.v2.SourcePreparationResult prepareManagedFile(
+            org.pangrova.protocol.rest.copy.preparation.PrepareStageImportRequest request, WorkerInfo worker) {
+        var attempt = request.preparation().getAttempt();
+        var transport = copyTaskTlsClient;
+        if (transport == null || worker.copyTaskTlsPort() == 0
+                || internalAuthSecret == null || internalAuthSecret.isBlank()
+                || !worker.workerExecutionIdentity().toProto().equals(attempt.getWorkerExecutionIdentity())
+                || controlEpochSupplier == null || controlEpochSupplier.getAsLong() != attempt.getControlEpoch()
+                || executionOwnerResolver == null
+                || !attempt.getExecutionOwner().equals(executionOwnerResolver.apply(attempt.getQueryOrJobId()))) {
+            throw new IllegalStateException("Managed FILE preparation requires current private Worker transport");
+        }
+        long remaining = request.preparation().getDeadlineEpochMs() - System.currentTimeMillis();
+        if (remaining <= 0) throw new IllegalStateException("Managed FILE preparation deadline elapsed");
+        try {
+            var endpoint = new URI("https", null, worker.host(), worker.copyTaskTlsPort(),
+                    "/v1/task/copy-stage/managed-file", null, null);
+            var mapper = org.pangrova.common.json.JsonMapperFactory.shared();
+            var builder = HttpRequest.newBuilder(endpoint).timeout(Duration.ofMillis(remaining))
+                    .header("Content-Type", "application/json").header("Accept", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofByteArray(mapper.writeValueAsBytes(request)));
+            injectTraceContext(builder);
+            injectInternalAuth(builder);
+            var operation = transport.sendAsync(builder.build(), ignored -> new BoundedSourceReceipt());
+            HttpResponse<byte[]> response;
+            try {
+                response = operation.get(remaining, TimeUnit.MILLISECONDS);
+            } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException failure) {
+                operation.cancel(true);
+                throw new IllegalStateException("Managed FILE preparation outcome unknown");
+            } catch (InterruptedException failure) {
+                operation.cancel(true);
+                throw failure;
+            }
+            if (response.statusCode() != HTTP_OK
+                    || !response.headers().firstValue("Content-Type").orElse("")
+                            .split(";", 2)[0].equalsIgnoreCase("application/json")) {
+                throw new IllegalStateException("Managed FILE preparation outcome not established");
+            }
+            return mapper.readValue(response.body(),
+                    org.pangrova.protocol.rest.copy.preparation.PrepareCopySourceResponse.class).resultFor(request);
+        } catch (IOException | java.net.URISyntaxException failure) {
+            throw new IllegalStateException("Managed FILE preparation outcome unknown");
+        } catch (InterruptedException failure) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Managed FILE preparation interrupted; outcome unknown");
+        }
+    }
+
+    private static final class BoundedSourceReceipt implements HttpResponse.BodySubscriber<byte[]> {
+        private static final long MAX_BYTES = 96 * 1024;
+        private final HttpResponse.BodySubscriber<byte[]> delegate = HttpResponse.BodySubscribers.ofByteArray();
+        private java.util.concurrent.Flow.Subscription subscription;
+        private long received;
+
+        @Override public java.util.concurrent.CompletionStage<byte[]> getBody() { return delegate.getBody(); }
+        @Override public void onSubscribe(java.util.concurrent.Flow.Subscription incoming) {
+            subscription = incoming;
+            delegate.onSubscribe(incoming);
+        }
+        @Override public void onNext(List<java.nio.ByteBuffer> buffers) {
+            for (var buffer : buffers) received += buffer.remaining();
+            if (received > MAX_BYTES) {
+                subscription.cancel();
+                delegate.onError(new IOException("Managed FILE receipt exceeds its control bound"));
+                return;
+            }
+            delegate.onNext(buffers);
+        }
+        @Override public void onError(Throwable failure) { delegate.onError(failure); }
+        @Override public void onComplete() { delegate.onComplete(); }
+    }
+
     /** Sends the original canonical seal and validates an exit-only response for that exact attempt. */
     public CompletableFuture<SchedulerCancelResult> recoverTaskDrain(TaskStateEvent issued) {
         var authority = java.util.Objects.requireNonNull(issued.issuance(), "durable issuance");

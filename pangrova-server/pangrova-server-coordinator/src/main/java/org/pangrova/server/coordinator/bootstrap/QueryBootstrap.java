@@ -117,6 +117,8 @@ final class QueryBootstrap {
     private QueryExecutionBootstrap executionWiring;
     private org.pangrova.coordinator.feature.TrainingDatasetReadService trainingDatasetReads;
     private java.util.concurrent.ScheduledFuture<?> trainingReadPoll;
+    private StageImportRuntime stageImports;
+    private java.util.concurrent.ScheduledFuture<?> stageImportPoll;
 
     QueryExecutionBootstrap executionWiring() {
         return executionWiring;
@@ -219,6 +221,9 @@ final class QueryBootstrap {
         }
         embeddingModelRegistry = runtimeFactory.createEmbeddingModelRegistry();
         auditEmitter = runtimeFactory.createAuditEmitter();
+        stageImports = StageImportRuntime.create(new StageImportRuntime.Dependencies(
+                metadataDataSource, catalog, accessControl, config, workerManager, auditEmitter,
+                moduleWiring == null ? null : moduleWiring.getTenantResolver(), coordinationService));
         wireExecutionContext(compiler, createIndexedReads(moduleWiring, catalog), catalog);
         var queryManagerResult = runtimeFactory.buildQueryManager(
                 queryDispatcher, stateJournal, auditEmitter,
@@ -229,6 +234,10 @@ final class QueryBootstrap {
         submitDeadlines = queryManagerResult.submitDeadlines();
         durableRecovery.installShuffleCleanup(queryManager, queryDispatcher);
         taskStatusReceiver = buildTaskStatusReceiver();
+        if (stageImports != null) {
+            stageImports.start(queryManager, stateJournal, writeCommitJournal,
+                    remoteTaskDispatcher);
+        }
         if (executionWiring.trainingDatasetService() != null && moduleWiring != null
                 && moduleWiring.getTenantResolver() != null) {
             trainingDatasetReads = new org.pangrova.coordinator.feature.TrainingDatasetReadService(
@@ -300,11 +309,24 @@ final class QueryBootstrap {
                 writeCommitTracker, generatedValueMaterialization, semanticViewStore,
                 featureViewService, materializationFactory.createTrainingDataset(catalog), embeddingModelRegistry,
                 durableRecovery::resolveShuffleOwner, metadataDataSource, auditEmitter, modelAuthority);
+        if (stageImports != null) executionWiring.setStageImportWrites(stageImports.writeAdmission());
         queryDispatcher = executionWiring.buildQueryDispatcher(workerManager, taskTracker,
                 compiler, taskScheduler, indexedReads, resolveCircuitBreaker(),
                         controlPlaneResultService,
                 cacheAffinityAssigner, speculativeStageHandler, stateJournal, publishedReads, generatedValueReads);
         this.remoteTaskDispatcher = executionWiring.remoteTaskDispatcher();
+        if (stateJournal != null) {
+            taskTracker.addExecutionDrainListener(actual -> {
+                var receipt = org.pangrova.protocol.task.CanonicalTaskAdmissionSeals
+                        .compactExecutionDrainReceipt(actual);
+                var attempt = receipt.getAttempt();
+                var owner = attempt.getExecutionOwner();
+                stateJournal.retainManagedSourceTaskDrain(attempt.getQueryOrJobId(), attempt.getTaskId(),
+                        owner.getOwnerIncarnation(), owner.getFencingToken(),
+                        org.pangrova.common.crypto.Sha256Digests.sha256Hex(attempt.toByteArray()),
+                        org.pangrova.common.crypto.Sha256Digests.sha256Hex(receipt.toByteArray()));
+            });
+        }
         if (speculativeTaskLauncher != null) {
             speculativeTaskLauncher.setDispatchDependencies(
                     new CoordinatorSpeculativeAttemptDispatcher(remoteTaskDispatcher, writeCommitTracker),
@@ -340,6 +362,8 @@ final class QueryBootstrap {
 
     private void drainSubmissions() {
         sealAdmission();
+        if (stageImportPoll != null) stageImportPoll.cancel(false);
+        if (stageImports != null) stageImports.close();
         if (trainingReadPoll != null) trainingReadPoll.cancel(false);
         if (artifactPoll != null) artifactPoll.cancel(false);
         if (trainingRetentionPoll != null) trainingRetentionPoll.cancel(false);
@@ -403,6 +427,15 @@ final class QueryBootstrap {
     void startCoordinationLoops() {
         var service = java.util.Objects.requireNonNull(coordinationService, "Query coordination authority");
         if (recoveredTaskDrains != null) recoveredTaskDrains.start(schedulerExecutor());
+        if (stageImports != null) {
+            stageImportPoll = schedulerExecutor().scheduleWithFixedDelay(() -> {
+                try {
+                    stageImports.poll();
+                } catch (RuntimeException failure) {
+                    LOG.warn("event=stage_import_poll_failed", failure);
+                }
+            }, 0, 1, java.util.concurrent.TimeUnit.SECONDS);
+        }
         if (trainingDatasetReads != null) {
             trainingReadPoll = schedulerExecutor().scheduleWithFixedDelay(() -> {
                 try {
@@ -689,6 +722,19 @@ final class QueryBootstrap {
         return new org.pangrova.server.coordinator.http.endpoint.TrainingDatasetsResource(
                 trainingDatasetReads, moduleWiring.getTenantResolver(), new OtelExecutionTraceContextFactory(),
                 java.time.Clock.systemUTC());
+    }
+
+    org.pangrova.server.coordinator.http.endpoint.file.StageImportsResource stageImportsResource() {
+        return stageImports == null ? null : stageImports.publicResource();
+    }
+
+    org.pangrova.server.coordinator.http.endpoint.file.StageImportSourceResource stageImportSourceResource() {
+        return stageImports == null ? null : stageImports.privateResource();
+    }
+
+    void recoverStageImport(org.pangrova.execution.api.ownership.ExecutionAnchor anchor) {
+        // Missing configuration must retain the exact old parent rather than retire it as an ordinary SQL orphan.
+        if (stageImports != null) stageImports.recover(anchor);
     }
 
     QueryManager queryManager() { return queryManager; }

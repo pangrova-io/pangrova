@@ -315,8 +315,10 @@ a refreshing official OSS `CredentialsProvider` directly to the provider.
 | `worker.ai.file.storage.oss.path-style-access` | bool | `false` | Select OSS path-style addressing when required by the configured deployment |
 | `worker.ai.file.storage.oss.connect-timeout-ms` | long | `5000` | Positive connect timeout, at most Integer.MAX_VALUE milliseconds |
 | `worker.ai.file.storage.oss.read-timeout-ms` | long | `20000` | Positive socket read timeout with the same limit; not a total operation deadline |
-| `worker.ai.file.max-bytes` | long | `67108864` | Worker hard ceiling for one persisted FILE; task/model media grants may lower it |
-| `worker.ai.file.allowed-mime-types` | CSV | images, PDF, text, audio, MP4 | MIME allowlist applied before persistence |
+| `worker.ai.file.max-bytes` | long | `67108864` | Worker media-function FILE ceiling; task/model media grants may lower it |
+| `worker.ai.file.stage-import.max-bytes` | long | `5368709120` | Independent Stage storage transfer ceiling, not a model input limit; actual Worker resource grants may lower the admitted size |
+| `worker.ai.file.allowed-mime-types` | CSV | images, PDF, text, audio, MP4 | Model-function media MIME allowlist |
+| `worker.ai.file.stage-import.allowed-mime-types` | CSV | binary, images, PDF, text, CSV, JSON, audio, MP4 | Storage import MIME policy; unknown extensions use `application/octet-stream` |
 | `worker.ai.file.url.allowed-hosts` | CSV | empty | Exact HTTPS import host allowlist; empty disables URL import |
 | `worker.ai.file.url.connect-timeout-ms` | long | `5000` | HTTPS import connect timeout |
 | `worker.ai.file.url.read-timeout-ms` | long | `30000` | HTTPS import read timeout |
@@ -326,6 +328,22 @@ a refreshing official OSS `CredentialsProvider` directly to the provider.
 | `worker.ai.file.url.max-connections-per-route` | int | `32` | Hard maximum concurrent connections to one allowlisted host |
 | `worker.ai.file.url.connection-ttl-ms` | long | `60000` | Maximum lifetime of a pooled connection before re-establishment |
 | `worker.ai.file.url.idle-eviction-ms` | long | `30000` | Idle time after which a pooled connection is evicted |
+
+Managed Stage imports do not invoke an inference provider. They pin each external
+S3 source version and stream through a private, fully granted local draft. For
+files at least 8 MiB, the shared S3 backend uses separately admitted multipart
+parts with SHA-256, conditional completion, and exact durable incomplete-upload
+receipts. Both source reads and whole-object verification are bounded ranges;
+the private draft uses disk proportional to the source size, not heap. The
+initial transfer deadline is ten minutes. Configure sufficient Worker spill
+capacity and network throughput for the declared maximum.
+
+Use a managed bucket policy that enforces conditional object creation and
+prevents out-of-band overwrite or expiration of live governed FILE content.
+An incomplete-multipart lifecycle rule may clean up unacknowledged provider
+initiation only; it is not an authority to delete completed objects or table
+snapshot dependencies. Exact acknowledged incomplete upload handles are
+reconciled by the execution owner before retry or terminal cancellation.
 
 SQL file spaces discover their own `ObjectStoreAccessorProvider` implementations.
 The standard Worker installs LOCAL and S3 file-space accessors. OSS currently

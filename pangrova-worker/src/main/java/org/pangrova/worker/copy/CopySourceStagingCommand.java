@@ -170,7 +170,7 @@ public final class CopySourceStagingCommand {
                         "path-style-access", Boolean.toString(publicProfile.pathStyleAccess())));
     }
 
-    private S3Client sourceClient(StorageProfile profile) {
+    S3Client sourceClient(StorageProfile profile) {
         if (profile.region().isBlank()) {
             throw new IllegalArgumentException("COPY S3 source region is required");
         }

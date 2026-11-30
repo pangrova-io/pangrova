@@ -111,6 +111,24 @@ the production assembly and HTTP/SQL paths. Filesystem API tests load every API 
 SPI and Persistence API have separate exhaustive contract-classpath tests; no provider
 URLs are filtered out of a larger runtime classpath.
 
+## Stage import retention foundation
+
+A copy-to-managed import freezes explicit source paths with their exact provider
+version IDs, independently of ETags and checksums. The durable manifest owns
+its tenant, Stage incarnation/revision, storage-profile incarnation/revision,
+approved managed backend and destination table identity. Worker preparation
+uses an exact owner and a single-use opaque ticket; the database retains only
+the ticket digest. Prepared content identities remain held until actual readback,
+Worker exit and the physical table commit can be reconciled.
+
+The child write's immutable row-emission and query identity are retained before
+dispatch. Ordinary query and redo cleanup cannot remove that evidence before
+the import associates an accepted snapshot or establishes an unpublished abort.
+An accepted append retains the parent snapshot's known content roots together
+with its new roots. This is internal retention groundwork, not a physical deletion
+permit or a public Stage import availability claim. Legacy and unknown writers
+must remain held until their complete references are proved.
+
 ## Current status and gaps
 
 The durable design keeps five layers separate: Volume/Stage naming and governance,

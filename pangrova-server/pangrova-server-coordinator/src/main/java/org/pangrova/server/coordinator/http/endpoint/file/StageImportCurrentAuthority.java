@@ -1,0 +1,567 @@
+package org.pangrova.server.coordinator.http.endpoint.file;
+
+import com.google.protobuf.InvalidProtocolBufferException;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.file.api.authority.FileSpaceAuthority;
+import org.pangrova.file.api.copy.CopySourceEndpointPolicy;
+import org.pangrova.file.api.enums.FileSpaceType;
+import org.pangrova.file.api.importing.StageImportAccess;
+import org.pangrova.file.api.importing.StageImportManifest;
+import org.pangrova.file.api.importing.StageImportRows;
+import org.pangrova.file.api.profile.StorageProfileRevision;
+import org.pangrova.file.api.space.FileSpace;
+import org.pangrova.file.api.space.FileSpaceLookup;
+import org.pangrova.persistence.catalog.postgresql.source.JdbcAcceptedSourceWriteProof;
+import org.pangrova.persistence.file.api.importing.StageImportStore;
+import org.pangrova.persistence.file.api.profile.StorageProfileRegistry;
+import org.pangrova.persistence.file.postgresql.importing.JdbcStageImportStore;
+import org.pangrova.persistence.query.api.enums.WriteCommitState;
+import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
+import org.pangrova.protocol.task.CanonicalExecutionDrainReports;
+import org.pangrova.protocol.v2.ExecutionDrainState;
+import org.pangrova.protocol.v2.SourcePreparationResult;
+import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
+import org.pangrova.security.api.authorization.FileSpaceAccessControl;
+import org.pangrova.security.api.authorization.StorageProfileAccessControl;
+import org.pangrova.security.api.authorization.TableAccessControl;
+import org.pangrova.security.api.exception.AccessDeniedException;
+import org.pangrova.security.api.identity.UserIdentity;
+import org.pangrova.table.api.ownership.TableControlRecord;
+import org.pangrova.table.ownership.TableControlService;
+
+import org.pangrova.coordinator.file.importing.StageImportJobService;
+import org.pangrova.persistence.file.api.importing.StageImportJobStore;
+import org.pangrova.metadata.catalog.registry.CatalogRegistry;
+import org.pangrova.metadata.api.session.MetadataSessionContext;
+import org.pangrova.metadata.connector.DefaultConnectorSession;
+import org.pangrova.types.mapping.PangrovaTypeConverter;
+import javax.sql.DataSource;
+
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.util.HexFormat;
+import java.util.Locale;
+import java.util.Objects;
+import java.util.UUID;
+
+/** Current durable subject, Stage/profile, exact Worker issuance and accepted connector publication authority. */
+public final class StageImportCurrentAuthority
+        implements JdbcStageImportStore.CurrentAuthority, StageImportJobService.Authority {
+    public record Dependencies(FileSpaceLookup spaces, StorageProfileRegistry profiles, FileSpaceAuthority subjects,
+            FileSpaceAccessControl fileAccess, StorageProfileAccessControl profileAccess,
+            TableControlService tables, TableAccessControl tableAccess) {}
+
+    public record Source(FileSpace stage, StorageProfileRevision profile, UserIdentity identity) {}
+
+    private final Dependencies deps;
+    private final DataSource dataSource;
+    private final CatalogRegistry catalogs;
+    private final String managedBackendSha256;
+
+    /** Uses current file, table, catalog and backend authorities; no caller-supplied provider credentials. */
+    public StageImportCurrentAuthority(Dependencies deps, DataSource dataSource, CatalogRegistry catalogs,
+            String managedBackendSha256) {
+        this.deps = Objects.requireNonNull(deps);
+        this.dataSource = Objects.requireNonNull(dataSource);
+        this.catalogs = Objects.requireNonNull(catalogs);
+        if (!Sha256Digests.isSha256Hex(managedBackendSha256)) throw denied();
+        this.managedBackendSha256 = managedBackendSha256;
+    }
+
+    @Override
+    public StageImportJobStore.Submission resolve(String tenantId, UserIdentity authenticated,
+            StageImportJobService.Request request) {
+        return deps.subjects().read(() -> {
+            var source = resolveSource(request.stageId(), tenantId, authenticated);
+            var target = resolveDestination(request.destinationTableId(), source.identity());
+            var destination = destination(target, source.identity(), true, -1);
+            request.relativePaths().forEach(StageImportCurrentAuthority::mimeType);
+            return new StageImportJobStore.Submission(request.importId(), tenantId,
+                    source.identity().principal(), source.stage().id(), source.stage().updatedAt(),
+                    source.profile().profile().name(), UUID.fromString(source.profile().incarnationId()),
+                    source.profile().revision(), destination, managedBackendSha256, request.relativePaths());
+        });
+    }
+
+    @Override
+    public UserIdentity current(StageImportJobStore.Submission submission) {
+        return deps.subjects().read(() -> {
+            var source = resolveSource(submission.stageId(), submission.tenantId(),
+                    new UserIdentity(submission.principal(), java.util.Set.of(),
+                            java.util.Map.of("tenant_id", submission.tenantId()), java.time.Instant.EPOCH));
+            if (!source.stage().updatedAt().equals(submission.stageRevision())
+                    || !source.profile().profile().name().equals(submission.profileName())
+                    || !source.profile().incarnationId().equals(submission.profileIncarnation().toString())
+                    || source.profile().revision() != submission.profileRevision()
+                    || !managedBackendSha256.equals(submission.backendSha256())) {
+                throw denied();
+            }
+            var target = resolveDestination(submission.destination().tableId(), source.identity());
+            if (!destination(target, source.identity(), false, submission.destination().baseVersion())
+                    .equals(submission.destination())) {
+                throw denied();
+            }
+            return source.identity();
+        });
+    }
+
+    @Override
+    public long currentBaseVersion(StageImportJobStore.Submission submission) {
+        var actor = current(submission);
+        var target = resolveDestination(submission.destination().tableId(), actor);
+        return destination(target, actor, true, -1).baseVersion();
+    }
+
+    private StageImportJobStore.Destination destination(TableControlRecord target, UserIdentity actor,
+            boolean captureBase, long baseVersion) {
+        String tenantId = actor.attributes().get("tenant_id");
+        var session = DefaultConnectorSession.fromSessionContext(new MetadataSessionContext(actor.principal(),
+                target.catalog(), target.schema(), null, null, java.util.Map.of(), tenantId, null, null));
+        var metadata = catalogs.getCatalog(target.catalog()).getMetadata(session);
+        var key = new SchemaTableName(target.schema(), target.table());
+        var handle = metadata.getTableHandle(session, key);
+        if (handle == null) throw denied();
+        var actual = metadata.getTableMetadata(session, handle);
+        var fileColumns = actual.typedColumns().stream()
+                .filter(column -> PangrovaTypeConverter.fromSqlTypeName("FILE").equals(column.parameterizedType())
+                        && "true".equalsIgnoreCase(actual.properties().get("pangrova.file.column." + column.name()))
+                        && "MANAGED".equalsIgnoreCase(
+                                actual.properties().get("pangrova.file.storage." + column.name())))
+                .map(column -> column.name()).toList();
+        // The public operation addresses one unambiguous managed FILE column.
+        if (fileColumns.size() != 1) throw denied();
+        long version = baseVersion;
+        if (captureBase) {
+            try (var connection = dataSource.getConnection()) {
+                connection.setAutoCommit(false);
+                version = JdbcAcceptedSourceWriteProof.captureCurrentBase(connection, deployment(target),
+                        key(target, tenantId), target.formatTableUuid()).version();
+                connection.commit();
+            } catch (SQLException failure) {
+                throw new IllegalStateException("Cannot capture exact Stage destination base", failure);
+            }
+        }
+        return new StageImportJobStore.Destination(target.tableId().toString(),
+                new StageImportRows.Target(target.catalog(), target.schema(), target.table(), fileColumns.get(0)),
+                target.formatTableUuid(), target.catalogIncarnationId(), target.catalogRevision(), version);
+    }
+
+    /** Rechecks the exact Stage incarnation and current profile under the caller's authority transaction. */
+    public Source resolveStage(StageImportManifest manifest, UserIdentity identity) {
+        if (identity == null || !manifest.principal().equals(identity.principal())) throw denied();
+        var source = resolveSource(manifest.stageId(), manifest.tenantId(), identity);
+        if (!source.stage().updatedAt().equals(manifest.stageRevision())
+                || !source.profile().profile().name().equals(manifest.profileName())
+                || !source.profile().incarnationId().equals(manifest.profileIncarnation().toString())
+                || source.profile().revision() != manifest.profileRevision()
+                || !managedBackendSha256.equals(manifest.backendSha256())) {
+            throw denied();
+        }
+        return source;
+    }
+
+    private Source resolveSource(UUID stageId, String tenantId, UserIdentity identity) {
+        var stage = deps.spaces().find(stageId).filter(value -> value.type() == FileSpaceType.STAGE
+                && value.external()).orElseThrow(StageImportCurrentAuthority::denied);
+        if (identity == null) throw denied();
+        var durable = new UserIdentity(identity.principal(), java.util.Set.of(),
+                java.util.Map.of("tenant_id", tenantId), identity.authenticatedAt());
+        var subject = deps.subjects().resolve(durable, stage);
+        if (!tenantId.equals(subject.attributes().get("tenant_id"))
+                || !identity.principal().equals(subject.principal())) {
+            throw denied();
+        }
+        deps.fileAccess().checkCanUseStage(subject, stage.catalog(), stage.schema(), stage.name());
+        deps.fileAccess().checkCanReadStage(subject, stage.catalog(), stage.schema(), stage.name());
+        var revision = deps.profiles().getCurrentRevision(stage.storageProfile())
+                .orElseThrow(StageImportCurrentAuthority::denied);
+        if (revision.profile().type() != org.pangrova.common.enums.StorageType.S3
+                || !revision.profile().credentials().isEmpty()) {
+            throw denied();
+        }
+        deps.profileAccess().checkCanReadStorageProfile(subject, revision.profile().name());
+        CopySourceEndpointPolicy.require(revision.profile().endpoint(), false);
+        return new Source(stage, revision, subject);
+    }
+
+    /** External sources remain read-only; the managed destination is the admitted stable table identity. */
+    public TableControlRecord resolveDestination(StageImportManifest manifest, UserIdentity subject) {
+        return resolveDestination(manifest.destinationTableId(), subject);
+    }
+
+    private TableControlRecord resolveDestination(String destinationTableId, UserIdentity subject) {
+        UUID id;
+        try {
+            id = UUID.fromString(destinationTableId);
+        } catch (IllegalArgumentException malformed) {
+            throw denied();
+        }
+        var target = deps.tables().findById(id).filter(table -> table.isUsable()
+                && "lance".equalsIgnoreCase(table.format()) && table.formatTableUuid() != null
+                && table.catalogIncarnationId() != null && table.catalogRevision() != null)
+                .orElseThrow(StageImportCurrentAuthority::denied);
+        deps.tableAccess().checkCanInsertIntoTable(subject, target.catalog(), target.schema(), target.table());
+        return target;
+    }
+
+    @Override
+    public void requireCurrent(Connection connection, StageImportManifest manifest, UserIdentity identity) {
+        var source = resolveStage(manifest, identity);
+        resolveDestination(manifest, source.identity());
+    }
+
+    /** Canonical S3 source address contains no credentials or arbitrary caller endpoint. */
+    public String sourceUrl(Source source, StageImportManifest.Source entry) {
+        String root = source.stage().location();
+        while (root.endsWith("/")) root = root.substring(0, root.length() - 1);
+        String url = root + "/" + entry.relativePath();
+        if (!source.profile().profile().matchesUrl(url)) throw denied();
+        return url;
+    }
+
+    /** Deterministic media declaration; Worker independently checks its configured FILE MIME policy. */
+    public static String mimeType(String relativePath) {
+        int index = relativePath.lastIndexOf('.');
+        if (index < 0) return "application/octet-stream";
+        return switch (relativePath.substring(index + 1).toLowerCase(Locale.ROOT)) {
+            case "jpg", "jpeg" -> "image/jpeg";
+            case "png" -> "image/png";
+            case "webp" -> "image/webp";
+            case "pdf" -> "application/pdf";
+            case "txt", "md" -> "text/plain";
+            case "csv" -> "text/csv";
+            case "json" -> "application/json";
+            case "mp3" -> "audio/mpeg";
+            case "wav" -> "audio/wav";
+            case "mp4" -> "video/mp4";
+            default -> "application/octet-stream";
+        };
+    }
+
+    @Override
+    public void requireAttempt(Connection connection, StageImportManifest manifest, StageImportAccess.Attempt attempt)
+            throws SQLException {
+        issued(connection, manifest, attempt);
+        // The same durable job row prevents admission after cancellation intent, including a race before nonce issue.
+        try (var query = connection.prepareStatement("""
+                SELECT cancel_requested FROM stage_import_jobs WHERE import_id=? AND tenant_id=? AND principal=?
+                    AND manifest_sha256=? FOR SHARE
+                """)) {
+            query.setObject(1, manifest.importId());
+            query.setString(2, manifest.tenantId());
+            query.setString(3, manifest.principal());
+            query.setString(4, manifest.sha256());
+            try (var rows = query.executeQuery()) {
+                if (!rows.next() || rows.getBoolean(1) && !attempt.cleanupOnly()) throw denied();
+            }
+        }
+    }
+
+    @Override
+    public void requireVerified(Connection connection, StageImportManifest manifest, StageImportAccess.Attempt attempt,
+            StageImportManifest.VerifiedCopy receipt) throws SQLException {
+        issued(connection, manifest, attempt);
+        manifest.requireReceipt(receipt.receipt());
+        // The private exact nonce-bound Worker owns actual managed readback and capability signing.
+        // The Coordinator never opens media or holds the shared FILE signing key.
+        if (!mimeType(manifest.requireSource(receipt.receipt().sourceSha256()).relativePath())
+                .equals(receipt.receipt().mimeType())) {
+            throw denied();
+        }
+    }
+
+    @Override
+    public void requireJoined(Connection connection, StageImportManifest manifest, StageImportAccess.Attempt attempt,
+            byte[] canonicalResult, boolean succeeded) throws SQLException {
+        var seal = issued(connection, manifest, attempt);
+        SourcePreparationResult result;
+        try {
+            result = SourcePreparationResult.parseFrom(canonicalResult);
+        } catch (InvalidProtocolBufferException malformed) {
+            throw new IllegalArgumentException("Malformed Stage preparation result", malformed);
+        }
+        if (!result.getUnknownFields().asMap().isEmpty() || !result.getAttempt().equals(seal.getAttempt())
+                || !result.getRequestSha256().equals(seal.getCanonicalRequestChecksum()) || !result.getIoJoined()
+                || succeeded != result.hasSource() || succeeded == result.hasError()) {
+            throw denied();
+        }
+        if (!succeeded) return;
+        var source = result.getSource();
+        try (var query = connection.prepareStatement("""
+                SELECT a.source_sha256,r.blob_tenant_scope,r.content_sha256,r.content_bytes,r.mime_type,
+                       r.governed_file_uri
+                FROM stage_import_copy_admissions a JOIN stage_import_copy_receipts r
+                    USING(import_id,source_sha256)
+                WHERE a.import_id=? AND a.task_id=? AND r.verified_nonce_sha256=a.nonce_sha256
+                """)) {
+            query.setObject(1, manifest.importId());
+            query.setString(2, attempt.taskId());
+            try (var rows = query.executeQuery()) {
+                if (!rows.next() || !source.getSourceVersionId().equals(
+                        manifest.requireSource(rows.getString(1)).immutableVersion())
+                        || !source.getTenantScope().equals(rows.getString(2))
+                        || !source.getContentSha256().equals(rows.getString(3))
+                        || source.getContentSize() != rows.getLong(4)
+                        || !source.getMimeType().equals(rows.getString(5))
+                        || !source.getGovernedFileUri().equals(rows.getString(6))) {
+                    throw denied();
+                }
+            }
+        }
+    }
+
+    @Override
+    public void requirePredecessorDrained(Connection connection, StageImportManifest manifest,
+            StageImportAccess.Attempt predecessor, byte[] canonicalDrain) throws SQLException {
+        var seal = issued(connection, manifest, predecessor);
+        var receipt = CanonicalExecutionDrainReports.decode(canonicalDrain, seal.getAttempt());
+        if (receipt.getExecutionDrainState()
+                != ExecutionDrainState.EXECUTION_DRAIN_STATE_ADMISSION_CLOSED_WITHOUT_NATIVE_OWNER
+                && receipt.getExecutionDrainState()
+                != ExecutionDrainState.EXECUTION_DRAIN_STATE_WORKER_INCARNATION_RETIRED) {
+            throw denied();
+        }
+    }
+
+    private static TaskAdmissionSealRequest issued(Connection connection, StageImportManifest manifest,
+            StageImportAccess.Attempt expected) throws SQLException {
+        try (var query = connection.prepareStatement("""
+                SELECT admission_seal FROM task_state_journal WHERE query_id=? AND task_id=? AND worker_id=?
+                    AND coordinator_id=? AND owner_incarnation=? AND owner_fencing_token=?
+                    AND state='SCHEDULED' AND admission_seal IS NOT NULL
+                """)) {
+            query.setString(1, manifest.executionId());
+            query.setString(2, expected.taskId());
+            query.setString(3, expected.workerId());
+            query.setString(4, expected.ownerId());
+            query.setString(5, expected.ownerIncarnation());
+            query.setLong(6, expected.fencingToken());
+            try (var rows = query.executeQuery()) {
+                if (!rows.next()) throw denied();
+                TaskAdmissionSealRequest seal;
+                try {
+                    seal = TaskAdmissionSealRequest.parseFrom(rows.getBytes(1));
+                } catch (InvalidProtocolBufferException malformed) {
+                    throw new IllegalStateException("Stored source preparation admission is malformed", malformed);
+                }
+                org.pangrova.protocol.task.CanonicalTaskAdmissionSeals.validate(seal, expected.taskId());
+                var attempt = seal.getAttempt();
+                var worker = attempt.getWorkerExecutionIdentity();
+                var owner = attempt.getExecutionOwner();
+                if (rows.next() || !attempt.getQueryOrJobId().equals(expected.executionId())
+                        || !attempt.getTaskId().equals(expected.taskId())
+                        || !owner.getOwnerId().equals(expected.ownerId())
+                        || !owner.getOwnerIncarnation().equals(expected.ownerIncarnation())
+                        || owner.getFencingToken() != expected.fencingToken()
+                        || !worker.getAdmissionDomainId().equals(expected.workerAdmissionDomain())
+                        || !worker.getIncarnationId().equals(expected.workerIncarnation())
+                        || attempt.getControlEpoch() != expected.controlEpoch()
+                        || seal.getDeadlineEpochMs() != expected.deadlineEpochMs()
+                        || !expected.admissionSha256().equals(HexFormat.of().formatHex(
+                                seal.getCanonicalRequestChecksum().getDigest().toByteArray()))) {
+                    throw denied();
+                }
+                return seal;
+            }
+        }
+    }
+
+    @Override
+    public void requireBinding(Connection connection, StageImportStore.State state,
+            StageImportStore.WriteBinding binding, UserIdentity identity) throws SQLException {
+        var source = resolveStage(state.manifest(), identity);
+        var target = resolveDestination(state.manifest(), source.identity());
+        requireTarget(target, binding);
+        var base = JdbcAcceptedSourceWriteProof.captureCurrentBase(connection, deployment(target),
+                key(target, state.manifest().tenantId()), target.formatTableUuid());
+        if (base.version() != binding.baseVersion()) throw denied();
+        requireRows(state, binding);
+    }
+
+    @Override
+    public void requireCommitted(Connection connection, StageImportStore.State state,
+            StageImportStore.SnapshotPublication publication, UserIdentity identity) throws SQLException {
+        var binding = state.writeBinding().orElseThrow();
+        var source = resolveStage(state.manifest(), identity);
+        var target = resolveDestination(state.manifest(), source.identity());
+        requireTarget(target, binding);
+        requireAcceptedSql(connection, state, binding);
+        var accepted = JdbcAcceptedSourceWriteProof.requireCommitted(connection,
+                new JdbcAcceptedSourceWriteProof.Expectation(deployment(target),
+                        key(target, state.manifest().tenantId()),
+                        binding.physicalTableId(), binding.childExecutionId(), publication.commitFingerprint(),
+                        binding.baseVersion()));
+        if (accepted.rowsWritten() != binding.expectedRows()
+                || accepted.publication().version() != publication.snapshotVersion()
+                || !HexFormat.of().formatHex(accepted.publication().manifestSha256())
+                        .equals(publication.snapshotManifestSha256())) {
+            throw denied();
+        }
+    }
+
+    @Override
+    public void requireAborted(Connection connection, StageImportStore.State state, UserIdentity identity)
+            throws SQLException {
+        if (state.writeBinding().isEmpty()) return;
+        var binding = state.writeBinding().orElseThrow();
+        // Cancellation and child-dispatch reservation share the durable V165 job row lock.
+        // Only a cancelled job whose submission barrier has never been crossed can prove absence.
+        try (var query = connection.prepareStatement("""
+                SELECT cancel_requested AND NOT child_submission_started
+                FROM stage_import_jobs WHERE import_id=? AND tenant_id=? AND principal=?
+                    AND manifest_sha256=? FOR UPDATE
+                """)) {
+            query.setObject(1, state.manifest().importId());
+            query.setString(2, state.manifest().tenantId());
+            query.setString(3, state.manifest().principal());
+            query.setString(4, state.manifest().sha256());
+            try (var rows = query.executeQuery()) {
+                if (rows.next() && rows.getBoolean(1)) {
+                    requireNoChildEvidence(connection, binding.childExecutionId());
+                    return;
+                }
+            }
+        }
+        try (var query = connection.prepareStatement("""
+                SELECT EXISTS(SELECT 1 FROM execution_anchor WHERE execution_id=?),
+                    COALESCE((SELECT state IN ('FAILED','CANCELLED') FROM query_state_journal
+                        WHERE query_id=? ORDER BY id DESC LIMIT 1),FALSE)
+                """)) {
+            query.setString(1, binding.childExecutionId());
+            query.setString(2, binding.childExecutionId());
+            try (var rows = query.executeQuery()) {
+                rows.next();
+                if (rows.getBoolean(1) || !rows.getBoolean(2)) throw denied();
+            }
+        }
+        requireAcceptedSql(connection, state, binding);
+        requireNoUnresolvedSourcePublication(connection, binding.childExecutionId());
+        if (!requireAbortReceipt(connection, state, binding)) return;
+        var redo = JdbcWriteCommitJournal.lockIntent(connection, binding.childExecutionId());
+        if (redo.state() != WriteCommitState.ABORTED || redo.publication() != null
+                || !redo.tenantId().equals(state.manifest().tenantId())
+                || !redo.catalogName().equals(binding.catalogName())
+                || !redo.tableName().equals(new SchemaTableName(binding.schemaName(), binding.tableName()).toString())
+                || redo.baseSnapshotId() != binding.baseVersion() || !"INSERT".equals(redo.writeMode())) {
+            throw denied();
+        }
+    }
+
+    private static void requireNoUnresolvedSourcePublication(Connection connection, String child) throws SQLException {
+        try (var query = connection.prepareStatement("""
+                SELECT 1 FROM managed_source_publications WHERE execution_id=? AND state<>'ABORTED' FOR SHARE
+                """)) {
+            query.setString(1, child);
+            try (var rows = query.executeQuery()) {
+                if (rows.next()) throw denied();
+            }
+        }
+    }
+
+    /** A retired child can fail before write intent exists. V143 reserves the compact receipt with redo admission. */
+    private static boolean requireAbortReceipt(Connection connection, StageImportStore.State state,
+            StageImportStore.WriteBinding binding) throws SQLException {
+        boolean receiptExists;
+        try (var query = connection.prepareStatement("""
+                SELECT state,tenant_id,catalog_name,table_name,base_snapshot_id,write_mode
+                FROM write_commit_receipts WHERE query_id=? FOR SHARE
+                """)) {
+            query.setString(1, binding.childExecutionId());
+            try (var rows = query.executeQuery()) {
+                receiptExists = rows.next();
+                if (receiptExists && (!"ABORTED".equals(rows.getString(1))
+                        || !state.manifest().tenantId().equals(rows.getString(2))
+                        || !binding.catalogName().equals(rows.getString(3))
+                        || !(binding.schemaName() + "." + binding.tableName()).equals(rows.getString(4))
+                        || binding.baseVersion() != rows.getLong(5) || !"INSERT".equals(rows.getString(6)))) {
+                    throw denied();
+                }
+            }
+        }
+        try (var query = connection.prepareStatement("""
+                SELECT 1 FROM write_commit_journal WHERE query_id=? FOR SHARE
+                """)) {
+            query.setString(1, binding.childExecutionId());
+            try (var rows = query.executeQuery()) {
+                boolean redoExists = rows.next();
+                if (redoExists && !receiptExists) throw denied();
+                return redoExists;
+            }
+        }
+    }
+
+    private static void requireNoChildEvidence(Connection connection, String child) throws SQLException {
+        try (var query = connection.prepareStatement("""
+                SELECT EXISTS(SELECT 1 FROM execution_anchor WHERE execution_id=?)
+                    OR EXISTS(SELECT 1 FROM query_state_journal WHERE query_id=?)
+                    OR EXISTS(SELECT 1 FROM write_commit_journal WHERE query_id=?)
+                    OR EXISTS(SELECT 1 FROM write_commit_receipts WHERE query_id=?)
+                    OR EXISTS(SELECT 1 FROM managed_source_publications WHERE execution_id=?)
+                """)) {
+            for (int i = 1; i <= 5; i++) query.setString(i, child);
+            try (var rows = query.executeQuery()) {
+                if (!rows.next() || rows.getBoolean(1)) throw denied();
+            }
+        }
+    }
+
+    private static void requireAcceptedSql(Connection connection, StageImportStore.State state,
+            StageImportStore.WriteBinding binding) throws SQLException {
+        var plan = requireRows(state, binding);
+        try (var query = connection.prepareStatement("""
+                SELECT sql_text,principal,idempotency_key_digest,request_fingerprint
+                FROM query_state_journal WHERE query_id=? AND state='QUEUED' FOR SHARE
+                """)) {
+            query.setString(1, binding.childExecutionId());
+            try (var rows = query.executeQuery()) {
+                if (!rows.next() || rows.getString(1) == null
+                        || !binding.sqlSha256().equals(Sha256Digests.sha256Hex(rows.getString(1)))
+                        || !state.manifest().principal().equals(rows.getString(2))
+                        || !StageImportRows.idempotencyKeyDigest(state.manifest().importId()).equals(rows.getString(3))
+                        || !StageImportRows.requestFingerprint(state.manifest(), plan).equals(rows.getString(4))
+                        || rows.next()) {
+                    throw denied();
+                }
+            }
+        }
+    }
+
+    private static StageImportRows.Plan requireRows(StageImportStore.State state,
+            StageImportStore.WriteBinding binding) {
+        var plan = StageImportRows.plan(state.manifest(), state.verified(), state.joinedSources(),
+                new StageImportRows.Target(binding.catalogName(), binding.schemaName(), binding.tableName(),
+                        binding.fileColumn()));
+        if (!binding.childExecutionId().equals(plan.childExecutionId())
+                || !binding.rowManifestSha256().equals(plan.rowManifestSha256())
+                || !binding.sqlSha256().equals(plan.sqlSha256()) || binding.expectedRows() != plan.expectedRows()) {
+            throw denied();
+        }
+        return plan;
+    }
+
+    private static void requireTarget(TableControlRecord target, StageImportStore.WriteBinding binding) {
+        if (!target.tableId().toString().equals(binding.destinationTableId())
+                || !target.catalog().equals(binding.catalogName()) || !target.schema().equals(binding.schemaName())
+                || !target.table().equals(binding.tableName())
+                || !Objects.equals(target.formatTableUuid(), binding.physicalTableId())
+                || !Objects.equals(target.catalogIncarnationId(), binding.catalogIncarnation())
+                || !Objects.equals(target.catalogRevision(), binding.catalogRevision())) {
+            throw denied();
+        }
+    }
+
+    private static SourceCatalogDeployment deployment(TableControlRecord target) {
+        return new SourceCatalogDeployment(target.catalog(), target.catalogIncarnationId(), target.catalogRevision());
+    }
+
+    private static SourceTableKey key(TableControlRecord target, String tenant) {
+        return new SourceTableKey(tenant, new SchemaTableName(target.schema(), target.table()));
+    }
+
+    private static AccessDeniedException denied() {
+        return new AccessDeniedException("Exact Stage source or accepted write authority is not established");
+    }
+}

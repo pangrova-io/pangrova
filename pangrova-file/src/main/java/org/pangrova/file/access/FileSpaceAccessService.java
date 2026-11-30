@@ -21,6 +21,7 @@ import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.file.api.enums.FileOperation;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.security.api.authorization.FileSpaceAccessControl;
+import org.pangrova.security.api.authorization.StorageProfileAccessControl;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.file.api.profile.CurrentStorageProfile;
@@ -131,6 +132,39 @@ public final class FileSpaceAccessService {
                 authorized.space(), authorized.path(), "stage", null, "");
     }
 
+    /** Actual Stage and storage-profile revisions frozen by the public import intent. */
+    public record StageHeadScope(UUID stageId, java.time.Instant stageRevision, String profileName,
+                                 String profileIncarnationId, long profileRevision) {}
+
+    /** Issues a metadata-only grant for the exact external Stage, never a same-name replacement. */
+    public FileAccessGrant stageImportHead(UserIdentity user, StageHeadScope expected, String path) {
+        return context.authority().read(() -> {
+            FileSpace space = spaces.find(expected.stageId()).filter(value ->
+                    value.type() == FileSpaceType.STAGE && value.external()
+                            && value.updatedAt().equals(expected.stageRevision())
+                            && value.storageProfile().equals(expected.profileName()))
+                    .orElseThrow(() -> new AccessDeniedException("Exact Stage source no longer exists"));
+            var principal = subject(requireUser(user), space);
+            authorize(principal, space, FileOperation.HEAD);
+            var revision = profileFor(space);
+            if (!revision.incarnationId().equals(expected.profileIncarnationId())
+                    || revision.revision() != expected.profileRevision()
+                    || revision.profile().type() != org.pangrova.common.enums.StorageType.S3
+                    || !revision.profile().credentials().isEmpty()) {
+                throw new AccessDeniedException("Exact Stage storage source changed");
+            }
+            if (!(access instanceof StorageProfileAccessControl profileAccess)) {
+                throw new AccessDeniedException("Storage profile authorization is unavailable");
+            }
+            profileAccess.checkCanReadStorageProfile(principal, revision.profile().name());
+            Resolved resolved = descriptor(principal, space, requireObjectPath(path), FileOperation.HEAD, revision);
+            var grant = resolved.grant();
+            context.audit().granted(principal.principal(), tenantId(principal), space, grant.path(),
+                    FileOperation.HEAD, grant.expiresAtEpochMillis(), grant.workerUrl());
+            return grant;
+        });
+    }
+
     /** Re-authorizes one immutable Stage ID before issuing its bounded transfer ticket. */
     public FileAccessGrant stageRead(UserIdentity user, UUID id, String path) {
         return context.authority().read(() -> stageReadAuthorized(user, id, path));
@@ -170,7 +204,11 @@ public final class FileSpaceAccessService {
 
     private Resolved descriptor(UserIdentity principal, FileSpace space, String path,
             FileOperation normalizedOperation) {
-        var revision = profileFor(space);
+        return descriptor(principal, space, path, normalizedOperation, profileFor(space));
+    }
+
+    private Resolved descriptor(UserIdentity principal, FileSpace space, String path,
+            FileOperation normalizedOperation, org.pangrova.file.api.profile.StorageProfileRevision revision) {
         StorageProfile profile = revision.profile();
         String baseKey = space.external()
                 ? FileSpaceLayout.externalBaseKey(space, profile)

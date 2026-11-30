@@ -115,6 +115,45 @@ class PrepareCopySourceRequestTest {
         }
     }
 
+    @Test
+    void managedFilePreparationHasDistinctCanonicalAuthorityAndResult() throws Exception {
+        var original = request();
+        String domain = java.util.UUID.randomUUID().toString();
+        String incarnation = java.util.UUID.randomUUID().toString();
+        var scope = new org.pangrova.protocol.rest.file.StageImportSourceHttp.Scope("tenant", "test-user",
+                java.util.UUID.randomUUID(), "a".repeat(64), "b".repeat(64), "query-7", "prepare-42",
+                "worker", domain, incarnation, "coordinator", "test", 1, 1, 4_102_444_800_000L);
+        var canonical = original.preparation().toBuilder().setAttempt(original.preparation().getAttempt().toBuilder()
+                .setWorkerExecutionIdentity(org.pangrova.protocol.v2.WorkerExecutionIdentity.newBuilder()
+                        .setAdmissionDomainId(domain).setIncarnationId(incarnation)))
+                .setSourceCommandSha256(Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                        .setDigest(ByteString.copyFrom(HexFormat.of().parseHex(scope.commandSha256())))).build();
+        var privateRequest = new org.pangrova.protocol.rest.file.StageImportSourceHttp.Request("n".repeat(43), scope,
+                HexFormat.of().formatHex(ProtocolChecksums.sha256(canonical.toByteArray())
+                        .getDigest().toByteArray()));
+        var stage = org.pangrova.protocol.rest.copy.preparation.PrepareStageImportRequest.from(canonical,
+                privateRequest);
+        var mapper = JsonMapperFactory.shared();
+        var decoded = mapper.readValue(mapper.writeValueAsBytes(stage),
+                org.pangrova.protocol.rest.copy.preparation.PrepareStageImportRequest.class);
+        assertThat(decoded.preparation()).isEqualTo(canonical);
+        assertThat(decoded.toString()).doesNotContain(privateRequest.nonce());
+        assertThatThrownBy(() -> org.pangrova.protocol.rest.copy.preparation.PrepareStageImportRequest.from(
+                original.preparation(), privateRequest)).isInstanceOf(IllegalArgumentException.class);
+        var content = org.pangrova.protocol.v2.PreparedFileSource.newBuilder().setSourceVersionId("version")
+                .setManagedObjectUri("s3://managed/file").setTenantScope("a".repeat(64))
+                .setContentSha256("b".repeat(64)).setContentSize(5).setMimeType("image/png")
+                .setGovernedFileUri("pangrova-blob://v2/" + "a".repeat(64) + "/" + "c".repeat(64)
+                        + "/" + "b".repeat(64)).build();
+        var result = SourcePreparationResult.newBuilder().setAttempt(canonical.getAttempt())
+                .setRequestSha256(stage.admissionSeal().getCanonicalRequestChecksum())
+                .setUsage(ResourceUsage.getDefaultInstance()).setIoJoined(true).setSource(content).build();
+        assertThat(PrepareCopySourceResponse.from(result).resultFor(stage)).isEqualTo(result);
+        assertThatThrownBy(() -> PrepareCopySourceResponse.from(result.toBuilder()
+                .setSource(content.toBuilder().clearGovernedFileUri()).build()).resultFor(stage))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
     private static PrepareCopySourceRequest request() {
         var scope = new CopySourceReadHttp.Scope("tenant", "test-user", "incoming",
                 "f92e704f-2443-4d3a-a496-cd6507dd97db", 1, "s3://incoming/file.parquet", "s3://managed/copy",

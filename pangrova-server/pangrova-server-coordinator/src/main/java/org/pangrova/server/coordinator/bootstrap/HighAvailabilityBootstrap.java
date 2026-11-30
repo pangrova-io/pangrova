@@ -204,7 +204,9 @@ final class HighAvailabilityBootstrap {
             if (claimed.isEmpty()) {
                 return;
             }
-            var ordinaryClaims = claimed.stream().filter(anchor -> !isArtifactExecution(anchor)).toList();
+            var ordinaryClaims = claimed.stream()
+                    .filter(anchor -> !isArtifactExecution(anchor) && !isStageImport(anchor))
+                    .toList();
             var deferredWrites = query.recoverWriteCommitIntents(ordinaryClaims);
             var queryIds = ordinaryClaims.stream()
                     .map(ExecutionAnchor::executionId)
@@ -233,6 +235,10 @@ final class HighAvailabilityBootstrap {
     private void settleRecoveryClaims(java.util.List<ExecutionAnchor> claimed, Set<String> eligible,
             Set<String> observed) {
         for (ExecutionAnchor anchor : claimed) {
+            if (isStageImport(anchor)) {
+                query.recoverStageImport(anchor);
+                continue;
+            }
             var artifact = artifactJob(anchor);
             if (artifact.isPresent()) {
                 var key = artifact.orElseThrow();
@@ -252,6 +258,10 @@ final class HighAvailabilityBootstrap {
                 haService.releaseRecoveryClaim(anchor);
             }
         }
+    }
+
+    private static boolean isStageImport(ExecutionAnchor anchor) {
+        return anchor.executionId().startsWith("stage-import:");
     }
 
     private static boolean isArtifactExecution(ExecutionAnchor anchor) {

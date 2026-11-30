@@ -1,0 +1,109 @@
+package org.pangrova.coordinator.file.importing;
+
+import org.junit.jupiter.api.Test;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.file.api.importing.StageImportManifest;
+import org.pangrova.file.api.importing.StageImportRows;
+import org.pangrova.filesystem.api.blob.BlobObjectId;
+import org.pangrova.persistence.file.api.importing.StageImportJobStore;
+import org.pangrova.persistence.file.api.importing.StageImportStore;
+import org.pangrova.security.api.identity.UserIdentity;
+
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+class StageImportBaseVersionTest {
+    @Test
+    void firstChildBindingUsesCurrentBaseAfterCopyAndNeverRebasesAnAdmittedChild() {
+        var user = new UserIdentity("alice", Set.of(), Map.of("tenant_id", "tenant"), Instant.EPOCH);
+        var target = new StageImportJobStore.Destination("table-id",
+                new StageImportRows.Target("catalog", "schema", "table", "file"),
+                "physical", "catalog-incarnation", 1, 3);
+        var submission = new StageImportJobStore.Submission(UUID.randomUUID(), "tenant", "alice", UUID.randomUUID(),
+                Instant.EPOCH, "profile", UUID.randomUUID(), 1, target, "b".repeat(64), List.of("source.bin"));
+        var source = new StageImportManifest.Source("source.bin", "version", "etag", 5);
+        var manifest = submission.manifest(Instant.EPOCH, List.of(source));
+        var receipt = new StageImportManifest.CopyReceipt(source.sha256(),
+                new BlobObjectId(Sha256Digests.sha256Hex("tenant"), "c".repeat(64), 5),
+                manifest.backendSha256(), "application/octet-stream");
+        var verified = new StageImportManifest.VerifiedCopy(receipt, "pangrova-blob://v2/"
+                + receipt.object().tenantScope() + "/" + "a".repeat(64) + "/" + receipt.object().checksum());
+        var job = new StageImportJobStore.Job(submission, List.of(source), Optional.of(manifest), false, false,
+                Optional.empty());
+        var anchor = new ExecutionAnchor(submission.executionId(), "coordinator", "incarnation", 1,
+                Instant.EPOCH, Instant.EPOCH.plusSeconds(600));
+        var binding = new AtomicReference<StageImportStore.WriteBinding>();
+        var baseCalls = new java.util.concurrent.atomic.AtomicInteger();
+        var failedJob = new AtomicReference<StageImportJobStore.Job>();
+        var jobs = port(StageImportJobStore.class, (proxy, method, args) -> switch (method.getName()) {
+            case "runnable" -> List.of(submission.importId());
+            case "owned" -> job;
+            case "allowChildSubmission" -> true;
+            case "find" -> Optional.ofNullable(failedJob.get());
+            default -> throw new AssertionError(method.getName());
+        });
+        var imports = port(StageImportStore.class, (proxy, method, args) -> switch (method.getName()) {
+            case "seal" -> state(manifest, receipt, verified, binding.get());
+            case "bindWrite" -> {
+                var next = (StageImportStore.WriteBinding) args[2];
+                var previous = binding.getAndSet(next);
+                if (previous != null) assertThat(next).isEqualTo(previous);
+                yield state(manifest, receipt, verified, next);
+            }
+            default -> throw new AssertionError(method.getName());
+        });
+        var ownership = port(StageImportJobService.Ownership.class, (proxy, method, args) ->
+                switch (method.getName()) {
+                    case "acquire" -> Optional.of(anchor);
+                    default -> throw new AssertionError(method.getName());
+                });
+        var authority = port(StageImportJobService.Authority.class, (proxy, method, args) ->
+                switch (method.getName()) {
+                    case "current" -> user;
+                    case "currentBaseVersion" -> baseCalls.incrementAndGet() == 1 ? 7L : 99L;
+                    default -> throw new AssertionError(method.getName());
+                });
+        var preparation = port(StageImportJobService.Preparation.class, (proxy, method, args) -> {
+            if (!"recoverPredecessors".equals(method.getName())) throw new AssertionError(method.getName());
+            return null;
+        });
+        var child = port(StageImportJobService.ChildWriter.class, (proxy, method, args) ->
+                switch (method.getName()) {
+                    case "advance" -> Optional.empty();
+                    case "terminalFailure" -> false;
+                    default -> throw new AssertionError(method.getName());
+                });
+        try (var service = new StageImportJobService(new StageImportJobService.Dependencies(
+                jobs, imports, ownership, authority, (s, path, actor) -> { throw new AssertionError(); },
+                preparation, child), 1)) {
+            assertThat(service.pollOnce()).isEqualTo(1);
+            assertThat(binding.get().baseVersion()).isEqualTo(7);
+            assertThat(service.pollOnce()).isEqualTo(1);
+            assertThat(binding.get().baseVersion()).isEqualTo(7);
+            assertThat(baseCalls).hasValue(1);
+            failedJob.set(new StageImportJobStore.Job(submission, List.of(source), Optional.of(manifest),
+                    false, true, Optional.of(StageImportJobStore.Terminal.ABORTED), "DML-0002"));
+            var failed = service.describe(submission.importId(), "tenant", user);
+            assertThat(failed.state()).isEqualTo("FAILED");
+            assertThat(failed.failureCode()).isEqualTo("DML-0002");
+        }
+    }
+
+    private static <T> T port(Class<T> type, java.lang.reflect.InvocationHandler handler) {
+        return type.cast(java.lang.reflect.Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[]{type}, handler));
+    }
+
+    private static StageImportStore.State state(StageImportManifest manifest, StageImportManifest.CopyReceipt receipt,
+            StageImportManifest.VerifiedCopy verified, StageImportStore.WriteBinding binding) {
+        return new StageImportStore.State(manifest, List.of(receipt), List.of(verified),
+                Set.of(receipt.sourceSha256()), Optional.ofNullable(binding), Optional.empty(), false);
+    }
+}

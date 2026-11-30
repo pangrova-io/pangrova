@@ -40,6 +40,9 @@ final class HttpBootstrap {
     private final CoordinatorBootstrap coordinatorBootstrap;
     private final MetadataService metadataService;
     private final org.pangrova.server.coordinator.http.endpoint.TrainingDatasetsResource trainingDatasetsResource;
+    private final org.pangrova.server.coordinator.http.endpoint.file.StageImportsResource stageImportsResource;
+    private final org.pangrova.server.coordinator.http.endpoint.file.StageImportSourceResource
+            stageImportSourceResource;
 
     private CoordinatorHttpServer httpServer;
     private QueryPeerRouting queryPeers;
@@ -65,6 +68,8 @@ final class HttpBootstrap {
         this.coordinatorBootstrap = coordinatorBootstrap;
         this.metadataService = metadataService;
         this.trainingDatasetsResource = queryBootstrap.trainingDatasetsResource();
+        this.stageImportsResource = queryBootstrap.stageImportsResource();
+        this.stageImportSourceResource = queryBootstrap.stageImportSourceResource();
     }
 
     int bind() {
@@ -79,7 +84,8 @@ final class HttpBootstrap {
                     config.internalAuthSecret(),
                     coordinatorBootstrap::currentCoordinatorEpoch,
                     coordinatorBootstrap.copySourceReadResource(),
-                    coordinatorBootstrap.fileSpaceFilesResource(), metricsProvider, trainingDatasetsResource);
+                    coordinatorBootstrap.fileSpaceFilesResource(), metricsProvider, trainingDatasetsResource,
+                    stageImportsResource, stageImportSourceResource);
             String peerKey = config.securityConfig() == null ? null : config.securityConfig().queryPeerKey();
             if (peerKey != null) {
                 queryPeers = new QueryPeerRouting(peerKey);

@@ -1,0 +1,107 @@
+package org.pangrova.connector.lance;
+
+import org.pangrova.connector.api.index.SnapshotPinOwner;
+import org.pangrova.connector.api.index.SnapshotPinProvider;
+import org.pangrova.connector.api.index.SnapshotPinReference;
+import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
+import org.pangrova.connector.api.metadata.SourceSnapshot;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
+import org.pangrova.connector.api.session.ConnectorSession;
+
+import java.security.MessageDigest;
+import java.util.List;
+import java.util.OptionalLong;
+import java.util.function.Supplier;
+
+/** Holds an accepted Pangrova-owned manifest, never an SDK latest version or external dataset. */
+final class LanceRetainedSnapshotPinProvider implements SnapshotPinProvider {
+    private final String catalog;
+    private final String warehouse;
+    private final String tenant;
+    private final ConnectorSession session;
+    private final Supplier<LanceCatalogStore> store;
+    private final NativeDatasetControlPlane control;
+
+    LanceRetainedSnapshotPinProvider(String catalog, String warehouse, ConnectorSession session,
+            Supplier<LanceCatalogStore> store, NativeDatasetControlPlane control) {
+        this.catalog = catalog;
+        this.warehouse = warehouse;
+        this.session = session;
+        this.tenant = LanceSessionIdentity.tenant(session);
+        this.store = store;
+        this.control = control;
+    }
+
+    @Override public void pinRetainedSnapshot(String catalogName, String schema, String table, String snapshot,
+            SnapshotPinOwner owner, TableIdentity expected) {
+        var key = key(catalogName, schema, table, expected);
+        // The hold precedes Native verification. On uncertain failure retain it for durable lifecycle recovery.
+        verify(store.get().retentionAuthority().pinRetainedSnapshot(key, version(snapshot), expected, owner));
+    }
+
+    @Override public void validateRetainedSnapshot(String catalogName, String schema, String table, String snapshot,
+            SnapshotPinOwner owner, TableIdentity expected) {
+        var key = key(catalogName, schema, table, expected);
+        verify(store.get().retentionAuthority().validateRetainedSnapshot(key, version(snapshot), expected, owner));
+    }
+
+    @Override public void unpinRetainedSnapshot(String catalogName, String schema, String table, String snapshot,
+            SnapshotPinOwner owner, TableIdentity expected) {
+        store.get().retentionAuthority().unpinRetainedSnapshot(
+                key(catalogName, schema, table, expected), version(snapshot), expected, owner);
+    }
+
+    private SourceTableKey key(String catalogName, String schema, String table, TableIdentity expected) {
+        LanceSessionIdentity.requireTenant(session, tenant);
+        if (!catalog.equals(catalogName) || !session.getCatalog().filter(catalogName::equals).isPresent()
+                || !session.getSchema().filter(schema::equals).isPresent()
+                || !"LANCE".equals(expected.format()) || !expected.hasFormatUuid()
+                || !expected.location().startsWith(warehouse + "/")) {
+            throw new IllegalArgumentException("Retained Lance snapshot differs from connector scope");
+        }
+        return new SourceTableKey(tenant, new SchemaTableName(schema, table));
+    }
+
+    private static long version(String token) {
+        try {
+            long version = Long.parseLong(token);
+            if (version <= 0 || !Long.toString(version).equals(token)) {
+                throw new NumberFormatException("Non-canonical version");
+            }
+            return version;
+        } catch (NumberFormatException invalid) {
+            throw new IllegalArgumentException("Retained Lance snapshot needs a positive version", invalid);
+        }
+    }
+
+    private void verify(SourceSnapshot accepted) {
+        var page = control.scanPartitions(session, accepted.reference(), OptionalLong.empty(), 1);
+        if (page.version() != accepted.table().version()
+                || !MessageDigest.isEqual(page.schemaFingerprint(), accepted.table().schemaSha256())
+                || !MessageDigest.isEqual(page.manifestSha256(), accepted.reference().manifestSha256())) {
+            throw new IllegalStateException("Retained Lance manifest differs from accepted publication");
+        }
+    }
+
+    // This is not index support. Index operations require their own incarnation-aware authority.
+    @Override public void pinSnapshot(String catalogName, String schema, String table, String token, SnapshotPinOwner owner) {
+        throw new UnsupportedOperationException("Use physical-incarnation-bound retention");
+    }
+    @Override public void validateSnapshotPin(String catalogName, String schema, String table, String token,
+            SnapshotPinOwner owner) {
+        throw new UnsupportedOperationException("Use physical-incarnation-bound retention");
+    }
+    @Override public void unpinSnapshot(String catalogName, String schema, String table, String token,
+            SnapshotPinOwner owner) {
+        throw new UnsupportedOperationException("Use physical-incarnation-bound retention");
+    }
+    @Override public List<String> getPinnedSnapshots(String catalogName, String schema, String table) {
+        throw new UnsupportedOperationException("Index pin enumeration is unsupported");
+    }
+    @Override public List<SnapshotPinReference> getSnapshotPinsForIndex(String catalogName, String schema, String table,
+            String indexId) {
+        throw new UnsupportedOperationException("Index pin enumeration is unsupported");
+    }
+}

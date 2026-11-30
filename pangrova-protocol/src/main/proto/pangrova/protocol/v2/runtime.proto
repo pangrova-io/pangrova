@@ -323,6 +323,9 @@ message PreparedFileSource {
   string content_sha256 = 3;
   uint64 content_size = 4;
   string tenant_scope = 5;
+  // Only managed FILE import qualifies these fields; relational COPY leaves them absent.
+  string governed_file_uri = 6;
+  string mime_type = 7;
 }
 
 // Both success and failure retain the usage of the exact issued preparation.

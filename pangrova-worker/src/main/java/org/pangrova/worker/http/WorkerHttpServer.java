@@ -188,6 +188,8 @@ public final class WorkerHttpServer {
         if (copyStageLeases != null) {
             handler.addFilter(new FilterHolder(new org.pangrova.worker.http.endpoint.CopyStageTlsFilter()),
                     "/v1/task/copy-stage", EnumSet.of(jakarta.servlet.DispatcherType.REQUEST));
+            handler.addFilter(new FilterHolder(new org.pangrova.worker.http.endpoint.CopyStageTlsFilter()),
+                    "/v1/task/copy-stage/managed-file", EnumSet.of(jakarta.servlet.DispatcherType.REQUEST));
         }
         ServletHolder servlet = new ServletHolder(servletContainer);
         // Complete routing and provider initialization before this node can be advertised.
