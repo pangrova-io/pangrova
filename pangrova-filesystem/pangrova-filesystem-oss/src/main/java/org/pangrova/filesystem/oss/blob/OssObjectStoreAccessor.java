@@ -366,7 +366,7 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
                 int count;
                 while ((count = input.read(buffer)) != -1) digest.update(buffer, 0, count);
             }
-            if (!HexFormat.of().formatHex(digest.digest()).equals(sha256)) {
+            if (!Sha256Digests.equalSha256(HexFormat.of().formatHex(digest.digest()), sha256)) {
                 throw precondition("OSS reclaim digest differs");
             }
         } catch (RuntimeException failure) {
