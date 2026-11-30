@@ -118,6 +118,13 @@ surviving Worker stages a new attempt under the same durable run ID. The
 Iceberg catalog shows one replacement snapshot with the surviving attempt's
 files and the original rows.
 
+The partition-scoped case runs `RECLUSTER TABLE ... WHERE payload = 'blue'`
+across independent processes. It injects the same journal-completion failure
+after the replacement snapshot is visible, restarts the Coordinator, and
+requires recovery of the original run and snapshot. The Iceberg SDK assertions
+verify that every added and removed file belongs to `blue`, the rewritten files
+contain exactly IDs 1 and 3, and the unselected `red` row remains queryable.
+
 ## Independent CDC and Cross-Encoder acceptance
 
 `IndependentCdcProcessesE2ETest` also exercises Iceberg mutations using one
