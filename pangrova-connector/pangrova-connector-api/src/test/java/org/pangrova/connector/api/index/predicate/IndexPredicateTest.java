@@ -9,6 +9,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -324,13 +325,16 @@ class IndexPredicateTest {
     }
 
 
-    // ── Sealed interface permits exactly 9 types ──
+    // ── Explicit closed predicate contract ──
 
     @Test
-    void sealedInterfacePermitsExactlyTenTypes() {
+    void sealedInterfacePermitsExactlySupportedPredicates() {
+        assertTrue(IndexPredicate.class.isSealed());
         Class<?>[] permitted = IndexPredicate.class.getPermittedSubclasses();
         assertNotNull(permitted);
-        assertEquals(10, permitted.length);
+        assertEquals(Set.of(EqualTo.class, RangeQuery.class, InList.class, TextMatch.class, LikePattern.class,
+                IsNull.class, IsNotNull.class, SpatialQuery.class, ContainsElement.class, OrPredicate.class,
+                CompositeEqual.class), Set.of(permitted));
     }
 
     // ── Enum coverage ──
