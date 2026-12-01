@@ -6,6 +6,7 @@ use arrow_array::{
 use arrow_schema::{DataType, Field};
 use futures::TryStreamExt;
 use object_store::{local::LocalFileSystem, memory::InMemory, ObjectStore, ObjectStoreExt};
+use sha2::Digest;
 
 use crate::control_metadata::observe;
 
@@ -100,8 +101,15 @@ fn verify_content(batches: &[RecordBatch]) {
 #[test]
 fn actual_modern_v2_0_writer_reader_preserve_old_wire_grammar_projection_and_c_data() {
     runtime().block_on(async {
-        let store = LanceStore::memory();
-        let path = Path::from("legacy/current.lance");
+        let stage = crate::physical_stage::FileStage::new(
+            &std::env::temp_dir(), FILE_BOUND as u64,
+        )
+        .unwrap();
+        let store = crate::storage_sdk::scoped_lance_store(Arc::new(
+            stage.bounded_store(Arc::new(LocalFileSystem::new())),
+        ));
+        assert!(!store.has_direct_local_paths());
+        let path = stage.object().clone();
         let expected = batch();
         let data = StructArray::from(expected.clone()).to_data();
         let (array, schema) = ffi::to_ffi(&data).unwrap();
@@ -116,6 +124,15 @@ fn actual_modern_v2_0_writer_reader_preserve_old_wire_grammar_projection_and_c_d
         )
         .await
         .unwrap();
+        assert_eq!(stage.size().unwrap(), summary.size_bytes);
+        assert_eq!(stage.version().unwrap(), (0, 3));
+        let mut staged = vec![0; usize::try_from(summary.size_bytes).unwrap()];
+        let staged_digest = stage.load(&mut staged).unwrap();
+        assert_eq!(
+            staged_digest,
+            <[u8; 32]>::from(sha2::Sha256::digest(&staged))
+        );
+        assert!(stage.load(&mut staged[..1]).is_err());
         #[cfg(feature = "physical-fixtures")]
         {
             let fixture = std::path::PathBuf::from(
@@ -123,8 +140,7 @@ fn actual_modern_v2_0_writer_reader_preserve_old_wire_grammar_projection_and_c_d
             );
             // This tiny official writer output is exported unchanged for the
             // independent old SDK reader, not rewritten or converted.
-            let payload = store.inner.get(&path).await.unwrap().bytes().await.unwrap();
-            std::fs::write(fixture.join("modern-legacy.lance"), payload).unwrap();
+            std::fs::write(fixture.join("modern-legacy.lance"), &staged).unwrap();
         }
         let object = receipt(store.inner.clone(), &path).await;
         assert_eq!(summary.num_rows, 3);
@@ -200,14 +216,23 @@ fn actual_modern_v2_0_writer_reader_preserve_old_wire_grammar_projection_and_c_d
         )
         .await
         .is_err());
+        drop(reader);
+        stage.close().unwrap();
+        assert!(stage.size().is_err());
     });
 }
 
 #[test]
 fn modern_writer_abort_does_not_publish_fixture_object() {
     runtime().block_on(async {
-        let store = LanceStore::memory();
-        let path = Path::from("unpublished/aborted.lance");
+        let stage = crate::physical_stage::FileStage::new(
+            &std::env::temp_dir(), FILE_BOUND as u64,
+        )
+        .unwrap();
+        let store = crate::storage_sdk::scoped_lance_store(Arc::new(
+            stage.bounded_store(Arc::new(LocalFileSystem::new())),
+        ));
+        let path = stage.object().clone();
         let input = batch();
         let schema = Schema::try_from(input.schema().as_ref()).unwrap();
         let mut writer = versions::create_writer(
@@ -223,6 +248,23 @@ fn modern_writer_abort_does_not_publish_fixture_object() {
         writer.write_batch(&input).await.unwrap();
         writer.abort().await;
         assert!(store.inner.head(&path).await.is_err());
+        stage.close().unwrap();
+    });
+}
+
+#[test]
+fn physical_stage_single_owner_and_byte_grant_applies_across_sdk_wrappers() {
+    runtime().block_on(async {
+        let stage = crate::physical_stage::FileStage::new(&std::env::temp_dir(), 64).unwrap();
+        let physical = Arc::new(LocalFileSystem::new());
+        let first = stage.bounded_store(physical.clone());
+        let second = stage.bounded_store(physical.clone());
+        let path = stage.object();
+        assert!(first.put(path, vec![0; 65].into()).await.is_err());
+        assert!(physical.head(path).await.is_err());
+        assert!(second.put(path, vec![0; 48].into()).await.is_err());
+        assert!(physical.head(path).await.is_err());
+        stage.close().unwrap();
     });
 }
 

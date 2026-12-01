@@ -1,4 +1,4 @@
-package org.pangrova.planner.generation;
+package org.pangrova.coordinator.feature;
 
 import com.google.protobuf.InvalidProtocolBufferException;
 import io.substrait.proto.Expression;
@@ -14,6 +14,7 @@ import io.substrait.proto.SimpleExtensionDeclaration;
 import io.substrait.proto.SimpleExtensionURN;
 import java.util.List;
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.planner.generation.PhysicalRowLocatorPlanAugmenter;
 import org.pangrova.planner.analysis.AuthorizedRelation;
 import org.pangrova.protocol.function.declaration.FunctionBindingDeclarations;
 import org.pangrova.protocol.substrait.SubstraitPlanCodec;

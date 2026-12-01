@@ -1,7 +1,9 @@
-package org.pangrova.file.api.importing;
+package org.pangrova.testing.testkit.file;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.file.api.importing.StageImportManifest;
+import org.pangrova.file.api.importing.StageImportRows;
 import org.pangrova.filesystem.api.blob.ExactManagedFileReference;
 import org.pangrova.filesystem.api.blob.ManagedFileCapabilityKeyring;
 

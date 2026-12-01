@@ -26,7 +26,6 @@ import org.pangrova.coordinator.query.execution.split.RetainedScanEvidence;
 import org.pangrova.coordinator.query.execution.split.SplitFetcher;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.planner.analysis.AuthorizedRelation;
-import org.pangrova.planner.generation.PhysicalLocatorPagePlan;
 import org.pangrova.protocol.source.CanonicalConnectorSplit;
 import org.pangrova.protocol.source.ExactSourceReadContract;
 import org.pangrova.connector.api.metadata.SplitPlanningBudget;

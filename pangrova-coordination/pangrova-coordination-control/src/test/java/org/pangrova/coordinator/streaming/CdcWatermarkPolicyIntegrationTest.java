@@ -1,6 +1,7 @@
 package org.pangrova.coordinator.streaming;
 
 import org.junit.jupiter.api.Test;
+import org.pangrova.coordinator.testinfra.CoordinatorWriteReceiptFixtures;
 import org.pangrova.common.cdc.CdcSourceInventory;
 import org.pangrova.common.cdc.CdcWatermarkPolicy;
 import org.pangrova.connector.api.commit.CdcCommitEventTimeEvidence;
@@ -153,7 +154,7 @@ class CdcWatermarkPolicyIntegrationTest extends ContainerTestBase {
         var worker = new Fixture(db);
         var original = new CdcSourceCommitIdentity(worker.stream.streamName(), worker.stream.checkpointId(),
                 List.of(new OffsetRange("orders", 0, 0, 1)), Optional.empty(), Optional.empty());
-        var receipt = CdcCommittedOffsetReceiptIntegrationTest.intent(worker.stream, original);
+        var receipt = CoordinatorWriteReceiptFixtures.cdcIntent(worker.stream, original);
         worker.journal.recordIntent(receipt);
         worker.journal.markCommitted(receipt.queryId());
         assertThat(worker.store.acknowledgeCommitted(worker.stream, receipt.commitFingerprint()))
@@ -218,7 +219,7 @@ class CdcWatermarkPolicyIntegrationTest extends ContainerTestBase {
         var source = new CdcSourceCommitIdentity(stream.streamName(), stream.checkpointId(),
                 evidence.stream().map(RangeEvidence::range).toList(),
                 Optional.of(new CdcCommitEventTimeEvidence(stream.sourceFormat(), evidence)), Optional.of(observed));
-        var intent = CdcCommittedOffsetReceiptIntegrationTest.intent(stream, source);
+        var intent = CoordinatorWriteReceiptFixtures.cdcIntent(stream, source);
         journal.recordIntent(intent);
         journal.markCommitted(intent.queryId());
         var offsets = store.acknowledgeCommitted(stream, intent.commitFingerprint());
@@ -299,7 +300,7 @@ class CdcWatermarkPolicyIntegrationTest extends ContainerTestBase {
             var source = new CdcSourceCommitIdentity(stream.streamName(), stream.checkpointId(),
                     observations.ranges().stream().map(RangeEvidence::range).toList(),
                     Optional.of(observations), Optional.of(observed));
-            var intent = CdcCommittedOffsetReceiptIntegrationTest.intent(stream, source);
+            var intent = CoordinatorWriteReceiptFixtures.cdcIntent(stream, source);
             journal.recordIntent(intent);
             journal.markCommitted(intent.queryId());
             assertThat(journal.getReceipt(intent.queryId()).orElseThrow().cdcSource()).isEqualTo(source);

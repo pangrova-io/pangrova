@@ -23,6 +23,9 @@ mod exact_object;
 mod joined_owner;
 #[cfg(feature = "catalog")]
 mod physical_file;
+#[cfg(feature = "catalog")]
+#[path = "../../../src/physical_stage.rs"]
+mod physical_stage;
 
 #[cfg(feature = "physical-fixtures")]
 mod accepted_objects;

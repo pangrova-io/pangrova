@@ -8,7 +8,6 @@ import org.apache.arrow.memory.RootAllocator;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.file.api.importing.StageExactRowInventory;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.file.api.importing.StageImportRows;
 import org.pangrova.filesystem.api.blob.BlobObjectId;
@@ -19,6 +18,7 @@ import org.pangrova.metadata.file.StageExactOssFixture;
 import org.pangrova.persistence.file.api.importing.StageImportStore;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
+import org.pangrova.testing.testkit.file.StageExactRowInventory;
 
 import java.io.ByteArrayInputStream;
 import java.nio.file.Path;

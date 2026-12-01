@@ -62,10 +62,13 @@ final class JdbcSourceExactClosures {
             SourcePrepareInvocation invocation, ExactReceipt manifest, long count, String dataSha256,
             Iterator<Required> selected, Iterator<ExactReceipt> receipts) throws SQLException {
         requireTransaction(connection);
-        requireReservation(connection, prepared.candidate().deployment(), reservation);
+        String inheritance = requireReservation(connection, prepared.candidate().deployment(), reservation);
         requireAcceptedBase(connection, reservation);
         if (!enrolled(connection, reservation)) throw new IllegalStateException("Exact closure was not enrolled");
         JdbcSourceObjectRegistrar.requireHeader(connection, reservation, prepared, true);
+        if (!sameMembership(inheritance, prepared.inheritedMembership())) {
+            throw new IllegalStateException("Exact source closure differs from its physical ancestry");
+        }
         byte[] ack = SourceExactClosureAck.digest(reservation, prepared, invocation, manifest, count, dataSha256);
         JdbcSourcePreparationInvocations.requireJoinedResponse(connection, invocation, ack);
         var save = connection.setSavepoint();
@@ -82,7 +85,7 @@ final class JdbcSourceExactClosures {
                     @Override public ExactReceipt next() {
                         var receipt = receipts.next();
                         try {
-                            registerMember(connection, reservation, receipt);
+                            registerMember(connection, reservation, inheritance, receipt);
                         } catch (SQLException failure) {
                             throw new IllegalStateException("Exact source receipt admission failed", failure);
                         }
@@ -129,7 +132,7 @@ final class JdbcSourceExactClosures {
                 && !uri.startsWith(root + "/_transactions/") && !uri.startsWith(root + "/_pangrova/prepared/");
     }
 
-    private static void requireReservation(Connection connection, SourceCatalogDeployment deployment,
+    private static String requireReservation(Connection connection, SourceCatalogDeployment deployment,
             SourcePublicationReservation reservation) throws SQLException {
         try (var query = connection.prepareStatement("SELECT * FROM managed_source_publications "
                 + "WHERE fingerprint=? FOR UPDATE")) {
@@ -142,11 +145,17 @@ final class JdbcSourceExactClosures {
                         || !reservation.executionId().equals(row.getString("execution_id"))
                         || !sameBase(base, row)
                         || !reservation.manifestRelativePath().equals(row.getString("manifest_relative_path"))
-                        || !reservation.exactRevisionScopeSha256().equals(row.getString("exact_revision_scope_sha256"))
-                        || !inherited(reservation).equals(java.util.Objects.toString(
-                                row.getString("inherited_membership"), ""))) {
+                        || !reservation.exactRevisionScopeSha256().equals(
+                                row.getString("exact_revision_scope_sha256"))) {
                     throw new IllegalArgumentException("Exact source closure differs from original reservation");
                 }
+                // The trusted write reservation records physical inheritance
+                // only for APPEND. OVERWRITE retains a read/CAS base, not data.
+                String inheritance = java.util.Objects.toString(row.getString("inherited_membership"), "");
+                if (!inheritance.isEmpty() && !sameMembership(inheritance, baseMembership(reservation))) {
+                    throw new IllegalArgumentException("Exact source closure differs from original physical ancestry");
+                }
+                return inheritance;
             }
         }
     }
@@ -172,8 +181,12 @@ final class JdbcSourceExactClosures {
         }
     }
 
-    private static String inherited(SourcePublicationReservation reservation) {
+    private static String baseMembership(SourcePublicationReservation reservation) {
         return reservation.baseSnapshot().map(AcceptedSourceSnapshot::membershipId).orElse("");
+    }
+
+    private static boolean sameMembership(String left, String right) {
+        return left.isEmpty() ? right.isEmpty() : Sha256Digests.equalSha256(left, right);
     }
 
     /** The existing SDK producer cannot attest a V191 complete exact closure. */
@@ -193,7 +206,7 @@ final class JdbcSourceExactClosures {
                 if (!row.next()) return false;
                 if (!reservation.exactRevisionScopeSha256().equals(row.getString("scope_sha256"))
                         || row.getInt("protocol") != SourceExactClosureAck.PROTOCOL
-                        || !inherited(reservation).equals(java.util.Objects.toString(
+                        || !sameMembership(baseMembership(reservation), java.util.Objects.toString(
                                 row.getString("base_membership"), ""))) {
                     throw new IllegalArgumentException("Exact closure enrollment replay differs");
                 }
@@ -218,13 +231,13 @@ final class JdbcSourceExactClosures {
     }
 
     private static void registerMember(Connection connection, SourcePublicationReservation reservation,
-            ExactReceipt receipt) throws SQLException {
+            String inheritance, ExactReceipt receipt) throws SQLException {
         receipt.toMembershipReceipt(scope(reservation));
         String path = relativePath(reservation.base().datasetUri(), receipt);
         if (!isDataPath(reservation.base().datasetUri(), receipt.uri())) {
             throw new IllegalArgumentException("Unexpected exact source control object");
         }
-        String owner = inheritedOwner(connection, reservation, path, receipt);
+        String owner = inheritedOwner(connection, reservation, inheritance, path, receipt);
         if (owner == null) {
             owner = reservation.fingerprint();
             insertOwnedReceipt(connection, owner, path, receipt);
@@ -238,14 +251,14 @@ final class JdbcSourceExactClosures {
         }
     }
 
-    private static String inheritedOwner(Connection connection, SourcePublicationReservation reservation, String path,
-            ExactReceipt expected) throws SQLException {
-        if (reservation.baseSnapshot().isEmpty()) return null;
+    private static String inheritedOwner(Connection connection, SourcePublicationReservation reservation,
+            String inheritance, String path, ExactReceipt expected) throws SQLException {
+        if (inheritance.isEmpty()) return null;
         try (var query = connection.prepareStatement("SELECT r.*,m.receipt_fingerprint "
                 + "FROM managed_source_exact_closure_members m JOIN managed_source_exact_closure_receipts r "
                 + "ON r.fingerprint=m.receipt_fingerprint AND r.relative_path=m.relative_path "
                 + "WHERE m.fingerprint=? AND m.relative_path=?")) {
-            query.setString(1, reservation.baseSnapshot().orElseThrow().membershipId());
+            query.setString(1, inheritance);
             query.setString(2, path);
             try (var row = query.executeQuery()) {
                 if (!row.next()) return null;

@@ -2730,8 +2730,9 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
             var features = aiStores.features();
             var service = new org.pangrova.coordinator.feature.FeatureViewStatementService(
                     features, exports, featureAccessControl,
-                    (sql, actor) -> java.util.Objects.requireNonNull(queryDispatcherRef.get(),
-                            "QueryDispatcher must be initialized").compileAuthorizedRelation(sql, actor));
+                    (sql, actor, selections, metadataOnlyDeployments) ->
+                            java.util.Objects.requireNonNull(queryDispatcherRef.get(), "QueryDispatcher must be initialized")
+                                    .compileAuthorizedRelation(sql, actor, selections, metadataOnlyDeployments));
             org.pangrova.coordinator.feature.FeatureViewMetadataTasks.register(metadataFactory, service);
         }
         if (embeddingRegistry != null) {

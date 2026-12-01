@@ -32,17 +32,14 @@ final class NativeSourceTransition {
                 || descriptor.lastIndexedSnapshotId() == null) {
             return Observation.UNAVAILABLE;
         }
-        var selected = selectedCurrent(descriptor, accessors, targetSnapshot).orElse(null);
+        var selected = currentSelection(descriptor, accessors, targetSnapshot).orElse(null);
         if (selected == null) return Observation.UNAVAILABLE;
         var result = qualify(descriptor, builds, active, accessors, selected,
                 descriptor.lastIndexedSnapshotId().equals(targetSnapshot));
         if (result == Observation.UNAVAILABLE) return result;
         // Only the same current source and immutable active descriptor may
         // yield a definitive decision; the reservation CAS is still required.
-        return selectedCurrent(descriptor, accessors, targetSnapshot)
-                .filter(current -> IndexSourceSelection.sameSelection(selected, current)).isPresent()
-                && indexes.findActiveIndexGeneration(descriptor.indexId()).equals(Optional.ofNullable(active))
-                && indexes.findIndex(descriptor.indexId()).filter(descriptor::equals).isPresent()
+        return observationCurrent(indexes, descriptor, active, accessors, targetSnapshot, selected)
                 ? result : Observation.UNAVAILABLE;
     }
 
@@ -63,7 +60,8 @@ final class NativeSourceTransition {
                 ? Observation.QUALIFIED : Observation.UNQUALIFIED;
     }
 
-    private static Optional<ConnectorReadSelection> selectedCurrent(IndexDescriptor descriptor,
+    /** Current source selected with the exact requested snapshot, independently of publication admission. */
+    static Optional<ConnectorReadSelection> currentSelection(IndexDescriptor descriptor,
             ConnectorAccessorResolver accessors, String targetSnapshot) {
         return accessors.selectCurrentRead(descriptor.catalogName(),
                         new SchemaTableName(descriptor.schemaName(), descriptor.tableName()))
@@ -72,5 +70,15 @@ final class NativeSourceTransition {
                         ? selected.state() == ReadSnapshotState.EMPTY
                         : selected.state() == ReadSnapshotState.SNAPSHOT
                             && Long.toString(selected.snapshotId().orElseThrow()).equals(targetSnapshot));
+    }
+
+    /** Observe again before returning a decision; callers still own their individual mutation/refresh fences. */
+    static boolean observationCurrent(IndexMetadataStore indexes, IndexDescriptor descriptor,
+            IndexGenerationManifest active, ConnectorAccessorResolver accessors, String targetSnapshot,
+            ConnectorReadSelection selected) {
+        return currentSelection(descriptor, accessors, targetSnapshot)
+                .filter(current -> IndexSourceSelection.sameSelection(selected, current)).isPresent()
+                && indexes.findActiveIndexGeneration(descriptor.indexId()).equals(Optional.ofNullable(active))
+                && indexes.findIndex(descriptor.indexId()).filter(descriptor::equals).isPresent();
     }
 }

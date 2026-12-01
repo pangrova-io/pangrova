@@ -2,6 +2,8 @@ package org.pangrova.server.coordinator.bootstrap;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.exception.StaleEpochException;
+import org.pangrova.connector.api.commit.CdcSourceCommitIdentity.OffsetRange;
+import org.pangrova.coordinator.testinfra.CoordinatorWriteReceiptFixtures;
 import org.pangrova.coordinator.testinfra.SharedPostgresContainer;
 import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.statement.stream.AlterStreamAction;
@@ -16,6 +18,7 @@ import org.postgresql.ds.PGSimpleDataSource;
 import javax.sql.DataSource;
 import java.sql.SQLException;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 import java.util.OptionalInt;
 
@@ -74,7 +77,11 @@ class StreamingBootstrapDdlIntegrationTest extends ContainerTestBase {
         ddl.create(createStatement(), TENANT, "creator");
         var original = owner.stateStore().loadState(STREAM).orElseThrow();
         var partition = new TopicPartitionOffset(STREAM, 0);
-        owner.offsetStore().acknowledge(original, Map.of(partition, 2L));
+        String first = CoordinatorWriteReceiptFixtures.committedCdc(source, original,
+                List.of(new OffsetRange(STREAM, 0, 0, 2)));
+        owner.offsetStore().acknowledgeCommitted(original, first);
+        String second = CoordinatorWriteReceiptFixtures.committedCdc(source, original,
+                List.of(new OffsetRange(STREAM, 0, 2, 3)));
         assertThat(owner.stateStore().createState(original.toBuilder()
                 .streamName("paused_orders").checkpointId("paused_orders_checkpoint")
                 .lifecycleState(StreamLifecycleState.SUSPENDED).build())).isTrue();
@@ -85,7 +92,7 @@ class StreamingBootstrapDdlIntegrationTest extends ContainerTestBase {
 
             ddl.alter(new AlterStreamStatement(Identifier.of(STREAM), new AlterStreamAction.Suspend()), TENANT);
             await().atMost(Duration.ofSeconds(10)).until(() -> feed.snapshot().isEmpty());
-            assertThatThrownBy(() -> owner.offsetStore().acknowledge(original, Map.of(partition, 3L)))
+            assertThatThrownBy(() -> owner.offsetStore().acknowledgeCommitted(original, second))
                     .isInstanceOf(StaleEpochException.class);
 
             ddl.alter(new AlterStreamStatement(Identifier.of(STREAM), new AlterStreamAction.Resume()), TENANT);
@@ -95,7 +102,7 @@ class StreamingBootstrapDdlIntegrationTest extends ContainerTestBase {
             assertThat(resumed.checkpointId()).isEqualTo(original.checkpointId());
             assertThat(resumed.epoch()).isEqualTo(original.epoch() + 2);
             assertThat(owner.offsetStore().loadOffsets(STREAM)).containsExactlyEntriesOf(Map.of(partition, 2L));
-            owner.offsetStore().acknowledge(resumed, Map.of(partition, 3L));
+            owner.offsetStore().acknowledgeCommitted(resumed, second);
             assertThat(owner.offsetStore().loadOffsets(STREAM)).containsExactlyEntriesOf(Map.of(partition, 3L));
 
             assertThat(ddlCoordinator.stateStore().delete(resumed)).isTrue();
@@ -116,14 +123,7 @@ class StreamingBootstrapDdlIntegrationTest extends ContainerTestBase {
                 connection.setAutoCommit(false);
                 sql.execute("LOCK TABLE ingestion_stream_state IN ACCESS EXCLUSIVE MODE");
                 assertThat(sql.executeUpdate("UPDATE ingestion_stream_state SET epoch = epoch + 1")).isOne();
-                try (var admin = source.getConnection();
-                     var terminate = admin.prepareStatement("SELECT pg_terminate_backend(?)")) {
-                    terminate.setInt(1, predecessor);
-                    try (var result = terminate.executeQuery()) {
-                        assertThat(result.next()).isTrue();
-                        assertThat(result.getBoolean(1)).isTrue();
-                    }
-                }
+                terminateListener(source, predecessor);
                 await().atMost(Duration.ofSeconds(10)).until(() ->
                         listenerPid(source, application).stream().noneMatch(pid -> pid == predecessor));
                 connection.commit();
@@ -133,6 +133,17 @@ class StreamingBootstrapDdlIntegrationTest extends ContainerTestBase {
             await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
                     assertThat(feed.snapshot()).hasEntrySatisfying(STREAM,
                             state -> assertThat(state.epoch()).isEqualTo(1)));
+        }
+    }
+
+    private static void terminateListener(DataSource source, int predecessor) throws SQLException {
+        try (var admin = source.getConnection();
+             var terminate = admin.prepareStatement("SELECT pg_terminate_backend(?)")) {
+            terminate.setInt(1, predecessor);
+            try (var result = terminate.executeQuery()) {
+                assertThat(result.next()).isTrue();
+                assertThat(result.getBoolean(1)).isTrue();
+            }
         }
     }
 

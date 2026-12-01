@@ -17,7 +17,6 @@ import org.pangrova.connector.api.index.SnapshotFileDelta;
 import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.connector.api.enums.SnapshotRelation;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
-import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner;
 import org.pangrova.indexing.api.evolution.IndexSchemaRebuildPolicy;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
@@ -327,7 +326,8 @@ public final class IndexConsistencyChecker implements AutoCloseable {
         if (selected == null) return;
         var incompatible = IndexGenerationAdmission.incompatibility(descriptor, active);
         if (incompatible.isPresent() && !config.autoRebuildEnabled()) {
-            if (nativeObservationCurrent(descriptor, snapshot, active, accessors, selected)) {
+            if (NativeSourceTransition.observationCurrent(
+                    deps.metadataStore(), descriptor, active, accessors, snapshot, selected)) {
                 markIndexStale(descriptor, incompatible.orElseThrow());
             }
             return;
@@ -336,7 +336,8 @@ public final class IndexConsistencyChecker implements AutoCloseable {
         var target = selected.state() == ReadSnapshotState.EMPTY ? List.<SnapshotDataFile>of()
                 : snapshotMetadata.listFilesAtSnapshot(snapshot);
         var indexed = resolveCoverage(descriptor, active, replace);
-        if (indexed.isEmpty() || !nativeObservationCurrent(descriptor, snapshot, active, accessors, selected)) {
+        if (indexed.isEmpty() || !NativeSourceTransition.observationCurrent(
+                    deps.metadataStore(), descriptor, active, accessors, snapshot, selected)) {
             return;
         }
         var coverage = new IndexSnapshotCoverage(target, indexed.orElseThrow());
@@ -346,11 +347,12 @@ public final class IndexConsistencyChecker implements AutoCloseable {
     private Optional<ConnectorReadSelection> qualifiedNativeSelection(IndexDescriptor descriptor,
             String snapshot, IndexGenerationManifest active, ConnectorAccessorResolver accessors) {
         if (active != null && active.generation() != descriptor.generation()) return Optional.empty();
-        var selected = currentNativeSelection(descriptor, snapshot, accessors).orElse(null);
+        var selected = NativeSourceTransition.currentSelection(descriptor, accessors, snapshot).orElse(null);
         if (selected == null) return Optional.empty();
         if (active == null) {
             if (descriptor.state() == IndexState.READY
-                    && nativeObservationCurrent(descriptor, snapshot, null, accessors, selected)) {
+                    && NativeSourceTransition.observationCurrent(
+                            deps.metadataStore(), descriptor, null, accessors, snapshot, selected)) {
                 markIndexStale(descriptor, "missing_active_generation_manifest");
             }
             return Optional.empty();
@@ -362,33 +364,13 @@ public final class IndexConsistencyChecker implements AutoCloseable {
                 || expected == null || !expected.selectedIdentity().equals(selected.sourceIdentity())
                 || !expected.ownerIdentity().equals(owner.orElseThrow().identity())
                 || !IndexSourceSelection.matchesDeclaration(descriptor, selected)) {
-            if (nativeObservationCurrent(descriptor, snapshot, active, accessors, selected)) {
+            if (NativeSourceTransition.observationCurrent(
+                    deps.metadataStore(), descriptor, active, accessors, snapshot, selected)) {
                 markIndexStale(descriptor, IndexSchemaRebuildPolicy.SOURCE_INCARNATION_UNVERIFIED);
             }
             return Optional.empty();
         }
         return Optional.of(selected);
-    }
-
-    private static Optional<ConnectorReadSelection> currentNativeSelection(IndexDescriptor descriptor,
-            String snapshot, ConnectorAccessorResolver accessors) {
-        return accessors.selectCurrentRead(descriptor.catalogName(),
-                        new SchemaTableName(descriptor.schemaName(), descriptor.tableName()))
-                .filter(selected -> selected.schemaIdentity().isPresent())
-                .filter(selected -> SnapshotGenerationSplitPlanner.EMPTY_SNAPSHOT.equals(snapshot)
-                        ? selected.state() == ReadSnapshotState.EMPTY
-                        : selected.state() == ReadSnapshotState.SNAPSHOT
-                            && snapshot.equals(Long.toString(selected.snapshotId().orElseThrow())));
-    }
-
-    private boolean nativeObservationCurrent(IndexDescriptor descriptor, String snapshot,
-            IndexGenerationManifest active, ConnectorAccessorResolver accessors, ConnectorReadSelection selected) {
-        return currentNativeSelection(descriptor, snapshot, accessors)
-                .filter(current -> IndexSourceSelection.sameSelection(selected, current))
-                .isPresent()
-                && deps.metadataStore().findActiveIndexGeneration(descriptor.indexId())
-                        .equals(Optional.ofNullable(active))
-                && deps.metadataStore().findIndex(descriptor.indexId()).filter(descriptor::equals).isPresent();
     }
 
     private Optional<Boolean> completeScalarCoverage(IndexDescriptor descriptor, ConsistencyConfig config,

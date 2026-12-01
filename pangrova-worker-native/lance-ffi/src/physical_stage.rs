@@ -7,22 +7,23 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use futures::stream::BoxStream;
-use futures::{FutureExt, StreamExt};
-use lance_io::object_store::ObjectStore as LanceStore;
+use futures::FutureExt;
 use object_store::path::Path;
 use object_store::{
-    GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMultipartOpts,
-    PutOptions, PutPayload, PutResult, Result, UploadPart,
+    GetOptions, GetResult, MultipartUpload, ObjectStore, PutOptions, PutPayload, PutResult, Result,
+    UploadPart,
 };
 use sha2::{Digest, Sha256};
+
+use crate::storage_sdk::StageMultipartOptions;
 
 /// A write-before byte ledger for this one private writer directory. This is
 /// not yet a shared task/global spill lease covering other operators.
 pub(crate) struct FileStage {
     directory: PathBuf,
     file: PathBuf,
-    store: LanceStore,
+    quota: Arc<Quota>,
+    opened: Arc<AtomicBool>,
     object: Path,
     limit: u64,
 }
@@ -46,33 +47,32 @@ impl FileStage {
             use std::os::unix::fs::DirBuilderExt;
             builder.mode(0o700);
         }
+        let file = directory.join("data.lance");
+        let object = Path::from_absolute_path(&file).map_err(|error| error.to_string())?;
         builder
             .create(&directory)
             .map_err(|error| error.to_string())?;
-        let file = directory.join("data.lance");
-        let object = Path::from_absolute_path(&file).map_err(|error| error.to_string())?;
-        let mut store = LanceStore::local();
-        store.inner = Arc::new(BoundedStore {
-            inner: store.inner.clone(),
-            object: object.clone(),
+        Ok(Self {
+            directory,
+            file,
             quota: Arc::new(Quota {
                 used: AtomicU64::new(0),
                 limit: spill_bytes,
             }),
-            opened: AtomicBool::new(false),
-        });
-        store.use_constant_size_upload_parts = true;
-        Ok(Self {
-            directory,
-            file,
-            store,
+            opened: Arc::new(AtomicBool::new(false)),
             object,
             limit: spill_bytes,
         })
     }
 
-    pub(crate) fn store(&self) -> &LanceStore {
-        &self.store
+    /// Both SDK representation adapters share this one allocation and write-before ledger.
+    pub(crate) fn bounded_store(&self, inner: Arc<dyn ObjectStore>) -> BoundedStore {
+        BoundedStore {
+            inner,
+            object: self.object.clone(),
+            quota: self.quota.clone(),
+            opened: self.opened.clone(),
+        }
     }
     pub(crate) fn object(&self) -> &Path {
         &self.object
@@ -160,7 +160,7 @@ impl Quota {
     }
 }
 
-fn error(message: &str) -> object_store::Error {
+pub(crate) fn error(message: &str) -> object_store::Error {
     object_store::Error::Generic {
         store: "task-bounded-physical-stage",
         source: std::io::Error::other(message).into(),
@@ -168,11 +168,11 @@ fn error(message: &str) -> object_store::Error {
 }
 
 #[derive(Debug)]
-struct BoundedStore {
-    inner: Arc<dyn ObjectStore>,
-    object: Path,
+pub(crate) struct BoundedStore {
+    pub(crate) inner: Arc<dyn ObjectStore>,
+    pub(crate) object: Path,
     quota: Arc<Quota>,
-    opened: AtomicBool,
+    opened: Arc<AtomicBool>,
 }
 impl BoundedStore {
     fn claim(&self, location: &Path) -> Result<()> {
@@ -182,12 +182,16 @@ impl BoundedStore {
         }
         Ok(())
     }
-    fn require(&self, location: &Path) -> Result<()> {
-        if location != &self.object {
-            return Err(error("Physical stage path escapes its task allocation"));
-        }
-        Ok(())
+    pub(crate) fn require(&self, location: &Path) -> Result<()> {
+        require_path(&self.object, location)
     }
+}
+
+pub(crate) fn require_path(object: &Path, location: &Path) -> Result<()> {
+    if location != object {
+        return Err(error("Physical stage path escapes its task allocation"));
+    }
+    Ok(())
 }
 impl Display for BoundedStore {
     fn fmt(&self, output: &mut Formatter<'_>) -> std::fmt::Result {
@@ -195,9 +199,8 @@ impl Display for BoundedStore {
     }
 }
 
-#[async_trait]
-impl ObjectStore for BoundedStore {
-    async fn put_opts(
+impl BoundedStore {
+    pub(crate) async fn put_bounded(
         &self,
         location: &Path,
         payload: PutPayload,
@@ -207,10 +210,10 @@ impl ObjectStore for BoundedStore {
         self.quota.reserve(payload.content_length())?;
         self.inner.put_opts(location, payload, opts).await
     }
-    async fn put_multipart_opts(
+    pub(crate) async fn put_multipart_bounded(
         &self,
         location: &Path,
-        opts: PutMultipartOpts,
+        opts: StageMultipartOptions,
     ) -> Result<Box<dyn MultipartUpload>> {
         self.claim(location)?;
         Ok(Box::new(BoundedUpload {
@@ -218,34 +221,9 @@ impl ObjectStore for BoundedStore {
             quota: self.quota.clone(),
         }))
     }
-    async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
+    pub(crate) async fn get_bounded(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
         self.require(location)?;
         self.inner.get_opts(location, options).await
-    }
-    async fn delete(&self, location: &Path) -> Result<()> {
-        self.require(location)?;
-        self.inner.delete(location).await
-    }
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'_, Result<ObjectMeta>> {
-        if prefix != Some(&self.object) {
-            return futures::stream::once(async {
-                Err(error("Physical stage listing escapes its file allocation"))
-            })
-            .boxed();
-        }
-        self.inner.list(prefix)
-    }
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
-        if prefix != Some(&self.object) {
-            return Err(error("Physical stage listing escapes its file allocation"));
-        }
-        self.inner.list_with_delimiter(prefix).await
-    }
-    async fn copy(&self, _: &Path, _: &Path) -> Result<()> {
-        Err(error("Physical staging does not support copy"))
-    }
-    async fn copy_if_not_exists(&self, _: &Path, _: &Path) -> Result<()> {
-        Err(error("Physical staging does not support copy"))
     }
 }
 

@@ -23,7 +23,12 @@ public final class SourceExactClosureAck {
 
     private SourceExactClosureAck() { }
 
-    /** Domain-separated original response commitment; the caller must match the durable joined invocation. */
+    /**
+     * Domain-separated original response commitment for the durable joined invocation.
+     * A read/CAS base is not
+     * necessarily inherited data (OVERWRITE). The catalog must separately
+     * verify the physical ancestry against the original durable reservation.
+     */
     public static byte[] digest(SourcePublicationReservation reservation, PreparedSourcePublication prepared,
             SourcePrepareInvocation invocation, ExactReceipt manifest, long count, String dataSha256) {
         Objects.requireNonNull(manifest);
@@ -68,8 +73,9 @@ public final class SourceExactClosureAck {
                 || candidate.version() != Math.addExact(base.version(), 1)
                 || candidate.acceptedOriginRevision() != candidate.deployment().revision()
                 || !candidate.manifestRelativePath().equals(reservation.manifestRelativePath())
-                || !prepared.inheritedMembership().equals(reservation.baseSnapshot()
-                        .map(reference -> reference.membershipId()).orElse(""))) {
+                || (!prepared.inheritedMembership().isEmpty()
+                    && !Sha256Digests.equalSha256(prepared.inheritedMembership(), reservation.baseSnapshot()
+                            .map(reference -> reference.membershipId()).orElse("")))) {
             throw new IllegalArgumentException("Incomplete exact source closure acknowledgment");
         }
     }

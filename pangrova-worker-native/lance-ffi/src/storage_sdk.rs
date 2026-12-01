@@ -5,6 +5,7 @@ use futures::stream::BoxStream;
 use object_store::{GetResult, GetResultPayload};
 
 pub(crate) type ObjectOffset = usize;
+pub(crate) type StageMultipartOptions = object_store::PutMultipartOpts;
 
 pub(crate) fn wrap_get_stream(
     original: GetResult,

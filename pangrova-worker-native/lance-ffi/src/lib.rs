@@ -85,6 +85,7 @@ mod physical_payload;
 mod artifact_storage_ffi;
 mod exact_version_range;
 mod physical_stage;
+mod physical_stage_legacy;
 mod physical_write;
 mod physical_write_ffi;
 mod dataset_write_ffi;

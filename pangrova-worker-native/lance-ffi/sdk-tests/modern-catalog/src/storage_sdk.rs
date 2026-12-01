@@ -5,6 +5,8 @@ use futures::stream::BoxStream;
 use object_store::{GetResult, GetResultPayload};
 
 pub(crate) type ObjectOffset = u64;
+#[cfg(feature = "catalog")]
+pub(crate) type StageMultipartOptions = object_store::PutMultipartOptions;
 
 /// Wrap an already-selected exact owner using the official SDK constructor.
 /// The constant URL only labels SDK IO; it never selects or opens a provider.
@@ -25,6 +27,78 @@ pub(crate) fn scoped_lance_store(
         0,
         None,
     )
+}
+
+// Object Store 0.14 representation only; the private stage allocation,
+// write-before byte ledger and single-writer policy are shared with 0.10.
+#[cfg(feature = "catalog")]
+mod stage {
+    use async_trait::async_trait;
+    use futures::{stream::BoxStream, StreamExt};
+    use object_store::{
+        path::Path, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+        ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result,
+    };
+
+    use crate::physical_stage::{error, require_path, BoundedStore};
+
+    #[async_trait]
+    impl ObjectStore for BoundedStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> Result<PutResult> {
+            self.put_bounded(location, payload, opts).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> Result<Box<dyn MultipartUpload>> {
+            self.put_multipart_bounded(location, opts).await
+        }
+        async fn get_opts(&self, location: &Path, opts: GetOptions) -> Result<GetResult> {
+            self.get_bounded(location, opts).await
+        }
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, Result<Path>>,
+        ) -> BoxStream<'static, Result<Path>> {
+            let object = self.object.clone();
+            self.inner.delete_stream(
+                locations
+                    .map(move |location| {
+                        let location = location?;
+                        require_path(&object, &location)?;
+                        Ok(location)
+                    })
+                    .boxed(),
+            )
+        }
+        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+            if prefix != Some(&self.object) {
+                return futures::stream::once(async {
+                    Err(error("Physical stage listing escapes its file allocation"))
+                })
+                .boxed();
+            }
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+            if prefix != Some(&self.object) {
+                return Err(error("Physical stage listing escapes its file allocation"));
+            }
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy_opts(&self, _: &Path, _: &Path, _: CopyOptions) -> Result<()> {
+            Err(error("Physical staging does not support copy"))
+        }
+        async fn rename_opts(&self, _: &Path, _: &Path, _: RenameOptions) -> Result<()> {
+            Err(error("Physical staging does not support rename"))
+        }
+    }
 }
 
 pub(crate) fn wrap_get_stream(

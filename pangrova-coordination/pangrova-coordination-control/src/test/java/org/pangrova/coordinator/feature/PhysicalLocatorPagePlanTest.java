@@ -1,4 +1,4 @@
-package org.pangrova.planner.generation;
+package org.pangrova.coordinator.feature;
 
 import io.substrait.proto.Plan;
 import io.substrait.proto.SortField;
@@ -8,6 +8,7 @@ import org.apache.calcite.rel.type.RelDataTypeFactory;
 import org.apache.calcite.schema.impl.AbstractTable;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.junit.jupiter.api.Test;
+import org.pangrova.planner.generation.PhysicalRowLocatorPlanAugmenter;
 import org.pangrova.planner.analysis.PangrovaPlanner;
 import org.pangrova.planner.substrait.SubstraitConverter;
 import org.pangrova.planner.substrait.SubstraitPlanSerializer;

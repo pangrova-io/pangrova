@@ -73,7 +73,10 @@ The PostgreSQL offset transaction locks the current stream checkpoint revision,
 reads the immutable terminal receipt, validates all original ranges against the
 current persisted offsets, and acknowledges them atomically. Recovery returns
 the complete current offset inventory; an older receipt replay cannot rewind
-progress or skip a missing earlier interval.
+progress or skip a missing earlier interval. The initial source observation and
+the committed receipt are the sole position mutation contracts; stream deletion
+removes its offsets through the state foreign key. There is no standalone offset
+setter or reset operation.
 
 Worker terminal receipts do not yet carry these observations; absent evidence remains
 unknown. An accepted range alone is not a partition-complete watermark. A private

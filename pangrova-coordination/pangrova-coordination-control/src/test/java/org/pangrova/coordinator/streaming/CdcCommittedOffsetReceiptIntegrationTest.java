@@ -5,20 +5,21 @@ import org.pangrova.common.exception.StaleEpochException;
 import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
 import org.pangrova.coordinator.testinfra.CoordinatorWriteReceiptFixtures;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
-import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
-import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
 import org.pangrova.persistence.streaming.postgresql.JdbcStreamOffsetStore;
 import org.pangrova.persistence.streaming.postgresql.JdbcStreamStateStore;
 import org.pangrova.streaming.api.checkpoint.StreamState;
 import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
 import org.pangrova.streaming.api.enums.StreamLifecycleState;
+import org.pangrova.streaming.api.exception.StreamingStoreException;
 import org.pangrova.streaming.api.source.CdcInitialPosition;
 import org.pangrova.streaming.api.source.CdcInitialPosition.Origin;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 
 import javax.sql.DataSource;
+import java.sql.SQLException;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
@@ -26,10 +27,13 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
 
 /** PostgreSQL journal/offset contract only; the separate publication test uses actual Iceberg catalog writes. */
 class CdcCommittedOffsetReceiptIntegrationTest extends ContainerTestBase {
@@ -44,11 +48,16 @@ class CdcCommittedOffsetReceiptIntegrationTest extends ContainerTestBase {
     }
 
     static void verify(DataSource db) throws Exception {
-        var stream = stream();
+        // Storage contract covers a multi-topic source identity, not the single-topic Kafka route.
+        var stream = stream().toBuilder().sourceProvider("local_multi_topic_fixture")
+                .sourceProperties(Map.of("topics", "orders,shipments")).build();
         var states = new JdbcStreamStateStore(db);
         var offsets = new JdbcStreamOffsetStore(db);
         var journal = new JdbcWriteCommitJournal(db);
         assertThat(states.createState(stream)).isTrue();
+        var predecessor = CoordinatorWriteReceiptFixtures.committedCdc(db, stream,
+                List.of(new CdcSourceCommitIdentity.OffsetRange("orders", 1, 0, 3),
+                        new CdcSourceCommitIdentity.OffsetRange("shipments", 0, 0, 9)));
         var intent = intent(stream, List.of(new CdcSourceCommitIdentity.OffsetRange("orders", 0, 0, 4),
                 new CdcSourceCommitIdentity.OffsetRange("orders", 1, 3, 6)));
         journal.recordIntent(intent);
@@ -62,9 +71,11 @@ class CdcCommittedOffsetReceiptIntegrationTest extends ContainerTestBase {
                 .hasMessageContaining("has a gap");
         assertThat(offsets.loadOffsets(stream.streamName())).isEmpty();
 
-        // Existing predecessor progress is fixture data, not a new journal acknowledgement path.
-        offsets.saveOffsets(stream.streamName(), Map.of(SECOND, 3L, OTHER, 9L));
-        var expected = Map.of(FIRST, 4L, SECOND, 6L, OTHER, 9L);
+        // Recover genuinely committed predecessor progress through the same authority.
+        var otherTopic = new TopicPartitionOffset("shipments", 0);
+        assertThat(offsets.acknowledgeCommitted(stream, predecessor))
+                .containsExactlyInAnyOrderEntriesOf(Map.of(SECOND, 3L, otherTopic, 9L));
+        var expected = Map.of(FIRST, 4L, SECOND, 6L, otherTopic, 9L);
         var ready = new CountDownLatch(2);
         var peers = Executors.newFixedThreadPool(2);
         try {
@@ -91,18 +102,25 @@ class CdcCommittedOffsetReceiptIntegrationTest extends ContainerTestBase {
         var newer = intent(replacement, List.of(new CdcSourceCommitIdentity.OffsetRange("orders", 0, 4, 8)));
         journal.recordIntent(newer);
         journal.markCommitted(newer.queryId());
-        var advanced = Map.of(FIRST, 8L, SECOND, 6L, OTHER, 9L);
+        var advanced = Map.of(FIRST, 8L, SECOND, 6L, otherTopic, 9L);
         assertThat(offsets.acknowledgeCommitted(replacement, newer.commitFingerprint()))
                 .containsExactlyInAnyOrderEntriesOf(advanced);
         assertThat(offsets.acknowledgeCommitted(replacement, intent.commitFingerprint()))
                 .containsExactlyInAnyOrderEntriesOf(advanced);
 
+        var mixed = intent(replacement, List.of(new CdcSourceCommitIdentity.OffsetRange("orders", 0, 0, 4),
+                new CdcSourceCommitIdentity.OffsetRange("shipments", 0, 9, 10)));
+        journal.recordIntent(mixed);
+        journal.markCommitted(mixed.queryId());
+        var mixedAdvance = Map.of(FIRST, 8L, SECOND, 6L, otherTopic, 10L);
+        assertThat(offsets.acknowledgeCommitted(replacement, mixed.commitFingerprint()))
+                .containsExactlyInAnyOrderEntriesOf(mixedAdvance);
         var aborted = intent(replacement, List.of(new CdcSourceCommitIdentity.OffsetRange("orders", 0, 8, 9)));
         journal.recordIntent(aborted);
         journal.markAborted(aborted.queryId(), aborted.commitFingerprint());
         assertThatThrownBy(() -> offsets.acknowledgeCommitted(replacement, aborted.commitFingerprint()))
                 .hasMessageContaining("No exact committed CDC receipt");
-        assertThat(offsets.loadOffsets(stream.streamName())).containsExactlyInAnyOrderEntriesOf(advanced);
+        assertThat(offsets.loadOffsets(stream.streamName())).containsExactlyInAnyOrderEntriesOf(mixedAdvance);
     }
 
     @Test
@@ -136,10 +154,6 @@ class CdcCommittedOffsetReceiptIntegrationTest extends ContainerTestBase {
                 .containsExactlyInAnyOrderEntriesOf(Map.of(FIRST, 15L, SECOND, 3L, OTHER, 4L));
         assertThat(initialEvidence(db, stream, FIRST)).isEqualTo(originalEvidence);
         assertThat(initialEvidence(db, stream, OTHER)).contains("\"origin\": \"GROUP_COMMITTED\"");
-        assertThatThrownBy(() -> offsets.saveOffsets(stream.streamName(), Map.of(FIRST, 8L)))
-                .hasStackTraceContaining("The original CDC initial position and its progress are immutable");
-        assertThatThrownBy(() -> offsets.deleteOffsets(stream.streamName()))
-                .hasStackTraceContaining("An initialized CDC checkpoint is retained until its stream is dropped");
         var replacement = stream.withReacquisition("replacement");
         states.saveStateIfEpoch(replacement, stream.epoch());
         assertThatThrownBy(() -> offsets.initializePositions(stream, initial)).isInstanceOf(StaleEpochException.class);
@@ -191,6 +205,70 @@ class CdcCommittedOffsetReceiptIntegrationTest extends ContainerTestBase {
                 .containsExactlyInAnyOrderEntriesOf(Map.of(FIRST, 20L, SECOND, 5L));
     }
 
+    @Test
+    void acknowledgementRechecksRevisionAfterWaitingForSuspension() throws Exception {
+        var db = MigratedPostgres.create();
+        var state = stream();
+        assertThat(new JdbcStreamStateStore(db).createState(state)).isTrue();
+        var offsets = new JdbcStreamOffsetStore(db);
+        String receipt = CoordinatorWriteReceiptFixtures.committedCdc(db, state,
+                List.of(new CdcSourceCommitIdentity.OffsetRange("orders", 0, 0, 25)));
+        var acknowledge = new FutureTask<>(() -> offsets.acknowledgeCommitted(state, receipt));
+        try (var connection = db.getConnection();
+                var statement = connection.createStatement()) {
+            connection.setAutoCommit(false);
+            int blocker;
+            try (var rows = statement.executeQuery("SELECT pg_backend_pid()")) {
+                assertThat(rows.next()).isTrue();
+                blocker = rows.getInt(1);
+            }
+            assertThat(statement.executeUpdate("UPDATE ingestion_stream_state SET lifecycle_state = 'SUSPENDED'"))
+                    .isOne();
+            new Thread(acknowledge, "stream-offset-acknowledgement").start();
+            awaitBlockingOn(db, blocker);
+            connection.commit();
+            assertThatThrownBy(() -> acknowledge.get(10, TimeUnit.SECONDS))
+                    .isInstanceOf(ExecutionException.class).hasCauseInstanceOf(StaleEpochException.class);
+        } finally {
+            acknowledge.cancel(true);
+        }
+        assertThat(offsets.loadOffsets(state.streamName())).isEmpty();
+    }
+
+    private static void awaitBlockingOn(DataSource db, int blocker) throws SQLException, InterruptedException {
+        try (var connection = db.getConnection();
+                var statement = connection.prepareStatement("SELECT EXISTS (SELECT 1 FROM pg_stat_activity "
+                        + "WHERE ? = ANY(pg_blocking_pids(pid)))")) {
+            statement.setInt(1, blocker);
+            await().pollInSameThread().atMost(Duration.ofSeconds(10)).pollInterval(Duration.ofMillis(20))
+                    .until(() -> {
+                        try (var rows = statement.executeQuery()) {
+                            return rows.next() && rows.getBoolean(1);
+                        }
+                    });
+        }
+    }
+
+    @Test
+    void rejectedOffsetRollsBackTheWholeCommittedAcknowledgement() throws SQLException {
+        var db = MigratedPostgres.create();
+        var state = stream();
+        assertThat(new JdbcStreamStateStore(db).createState(state)).isTrue();
+        var offsets = new JdbcStreamOffsetStore(db);
+        try (var connection = db.getConnection(); var statement = connection.createStatement()) {
+            statement.execute("ALTER TABLE ingestion_stream_offsets ADD CHECK (committed_offset < 500)");
+        }
+        String predecessor = CoordinatorWriteReceiptFixtures.committedCdc(db, state,
+                List.of(new CdcSourceCommitIdentity.OffsetRange("orders", 0, 0, 100)));
+        offsets.acknowledgeCommitted(state, predecessor);
+        String rejected = CoordinatorWriteReceiptFixtures.committedCdc(db, state,
+                List.of(new CdcSourceCommitIdentity.OffsetRange("orders", 0, 100, 300),
+                        new CdcSourceCommitIdentity.OffsetRange("orders", 1, 0, 500)));
+        assertThatThrownBy(() -> offsets.acknowledgeCommitted(state, rejected))
+                .isInstanceOf(StreamingStoreException.class).hasCauseInstanceOf(SQLException.class);
+        assertThat(offsets.loadOffsets(state.streamName())).containsExactlyEntriesOf(Map.of(FIRST, 100L));
+    }
+
     private static String initialEvidence(DataSource db, StreamState stream, TopicPartitionOffset partition)
             throws java.sql.SQLException {
         try (var connection = db.getConnection(); var statement = connection.prepareStatement("""
@@ -235,19 +313,7 @@ class CdcCommittedOffsetReceiptIntegrationTest extends ContainerTestBase {
     private static WriteCommitEntry intent(StreamState stream, List<CdcSourceCommitIdentity.OffsetRange> ranges) {
         var source = new CdcSourceCommitIdentity(stream.streamName(), stream.checkpointId(), ranges,
                 Optional.empty(), Optional.empty());
-        return intent(stream, source);
+        return CoordinatorWriteReceiptFixtures.cdcIntent(stream, source);
     }
 
-    static WriteCommitEntry intent(StreamState stream, CdcSourceCommitIdentity source) {
-        String id = "receipt-" + UUID.randomUUID();
-        var authority = CoordinatorWriteReceiptFixtures.receipt();
-        byte[] output = {42};
-        var fragments = List.of(new byte[]{1});
-        String fingerprint = WriteCommitFingerprint.compute(new WriteCommitFingerprint.Intent(id, stream.tenantId(),
-                "fixture", "schema.table", "INSERT", 1L, output, stream.creatorIdentity(), authority, null, source),
-                fragments);
-        return new WriteCommitEntry(id, "fixture", "schema.table", WriteCommitState.PENDING, System.currentTimeMillis(),
-                fragments, "INSERT", fingerprint, stream.tenantId(), stream.creatorIdentity(), authority,
-                1L, output, fingerprint, null, null, 0L, null, null, source);
-    }
 }

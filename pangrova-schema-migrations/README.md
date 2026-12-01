@@ -380,3 +380,14 @@ materialization only after the exact V230 original allocation-only drain,
 all original held roles and matching quarantined candidate are proven.
 Admitted or uncertain executions remain protected; no candidate settlement,
 garbage-collection eligibility or original evidence is changed.
+
+V233 separates the exact original read/CAS base from physical source
+inheritance. A positive-version overwrite still requires its original
+accepted exact base; only an append may retain receipts through the declared
+physical ancestry. Existing enrollment, accepted receipt and seal identities
+are not rewritten. No Native producer or physical reclamation is enabled.
+
+V234 resolves the existing private exact Stage child-admission binding in the
+owning metadata schema (public in production), independent of the Shuffle
+connection schema. The original lock, denial gate, all trigger coverage and
+immutable evidence remain unchanged.

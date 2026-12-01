@@ -376,6 +376,12 @@
             </exclusions>
         </dependency>
         <dependency>
+            <groupId>org.apache.arrow</groupId>
+            <artifactId>arrow-dataset</artifactId>
+            <version>${arrow.version}</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
             <groupId>org.pangrova</groupId>
             <artifactId>pangrova-indexing-lifecycle</artifactId>
             <scope>test</scope>

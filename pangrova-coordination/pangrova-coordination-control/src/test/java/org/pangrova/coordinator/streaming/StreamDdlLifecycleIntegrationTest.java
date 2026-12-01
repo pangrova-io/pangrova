@@ -3,6 +3,8 @@ package org.pangrova.coordinator.streaming;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.exception.StaleEpochException;
+import org.pangrova.connector.api.commit.CdcSourceCommitIdentity.OffsetRange;
+import org.pangrova.coordinator.testinfra.CoordinatorWriteReceiptFixtures;
 import org.pangrova.coordinator.testinfra.SharedPostgresContainer;
 import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.statement.stream.AlterStreamAction;
@@ -22,6 +24,7 @@ import org.pangrova.testing.testkit.ContainerTestBase;
 
 import javax.sql.DataSource;
 import java.time.Instant;
+import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -38,7 +41,7 @@ class StreamDdlLifecycleIntegrationTest extends ContainerTestBase {
         states = new JdbcStreamStateStore(dataSource);
         state = StreamState.builder().sourceProvider("kafka").streamName("orders-stream").tenantId("tenant")
                 .lifecycleState(StreamLifecycleState.RUNNING).targetTable("catalog.db.orders")
-                .sourceProperties(Map.of()).sourceFormat("debezium-json")
+                .sourceProperties(Map.of()).sourceFormat("debezium-json").creatorIdentity("creator")
                 .createdAt(Instant.EPOCH).updatedAt(Instant.EPOCH).build();
         assertThat(states.createState(state)).isTrue();
     }
@@ -65,12 +68,14 @@ class StreamDdlLifecycleIntegrationTest extends ContainerTestBase {
     @Test
     void suspendRejectsOffsetAcknowledgementFromTheSupersededRevision() {
         var offsets = new JdbcStreamOffsetStore(dataSource);
+        String receipt = CoordinatorWriteReceiptFixtures.committedCdc(dataSource, state,
+                List.of(new OffsetRange("orders", 0, 0, 1)));
         ddl().alter(new AlterStreamStatement(Identifier.of(state.streamName()),
                 new AlterStreamAction.Suspend()), state.tenantId());
         var suspended = states.loadState(state.streamName()).orElseThrow();
         assertThat(suspended.lifecycleState()).isEqualTo(StreamLifecycleState.SUSPENDED);
         assertThat(suspended.epoch()).isEqualTo(state.epoch() + 1);
-        assertThatThrownBy(() -> offsets.acknowledge(state, Map.of(new TopicPartitionOffset("orders", 0), 1L)))
+        assertThatThrownBy(() -> offsets.acknowledgeCommitted(state, receipt))
                 .isInstanceOf(StaleEpochException.class);
     }
 
@@ -78,7 +83,9 @@ class StreamDdlLifecycleIntegrationTest extends ContainerTestBase {
     void dropCascadesOffsetsAndRejectsAnAcknowledgementAfterRecreation() {
         var offsets = new JdbcStreamOffsetStore(dataSource);
         var partition = new TopicPartitionOffset("orders", 0);
-        offsets.acknowledge(state, Map.of(partition, 42L));
+        String original = CoordinatorWriteReceiptFixtures.committedCdc(dataSource, state,
+                List.of(new OffsetRange("orders", 0, 0, 42)));
+        offsets.acknowledgeCommitted(state, original);
 
         ddl().drop(new DropStreamStatement(Identifier.of(state.streamName()), false), state.tenantId());
         assertThat(states.loadState(state.streamName())).isEmpty();
@@ -86,9 +93,11 @@ class StreamDdlLifecycleIntegrationTest extends ContainerTestBase {
 
         var replacement = state.toBuilder().checkpointId("stream:replacement").build();
         assertThat(states.createState(replacement)).isTrue();
-        assertThatThrownBy(() -> offsets.acknowledge(state, Map.of(partition, 44L)))
+        assertThatThrownBy(() -> offsets.acknowledgeCommitted(state, original))
                 .isInstanceOf(StaleEpochException.class);
-        offsets.acknowledge(replacement, Map.of(partition, 1L));
+        String next = CoordinatorWriteReceiptFixtures.committedCdc(dataSource, replacement,
+                List.of(new OffsetRange("orders", 0, 0, 1)));
+        offsets.acknowledgeCommitted(replacement, next);
         assertThat(offsets.loadOffsets(state.streamName())).containsExactlyEntriesOf(Map.of(partition, 1L));
     }
 

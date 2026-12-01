@@ -18,9 +18,11 @@ import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAncho
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
+import org.postgresql.PGConnection;
 
 import java.io.ByteArrayInputStream;
 import java.nio.file.Path;
+import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -29,6 +31,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import javax.sql.DataSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -106,7 +109,7 @@ class StagePrivateOrchestrationIntegrationTest {
                     frozen = store.requireFrozenExactIntent(id, opened.manifest().sha256(), USER, reader);
                     assertThat(opened.jobs().owned(id, reader).terminal()).isEmpty();
                     assertThat(opened.jobs().allowChildSubmission(id, reader)).isFalse();
-                    StageExactIntentFixture.assertNoChild(db, id, frozen);
+                    assertPrivateChildAdmissionRejected(db, anchors, id, frozen);
                     assertThat(ownership.release(reader)).isTrue();
                 }
             }
@@ -186,6 +189,30 @@ class StagePrivateOrchestrationIntegrationTest {
                 }
             }
         }
+    }
+
+    private static void assertPrivateChildAdmissionRejected(DataSource db, JdbcExecutionAnchorStore anchors,
+            UUID id, StageImportStore.FrozenExactIntent frozen) throws Exception {
+        String child = frozen.write().childExecutionId();
+        assertThatThrownBy(() -> anchors.tryAcquire(child, "owner", "incarnation", Duration.ofMinutes(2)))
+                .isInstanceOf(IllegalStateException.class)
+                .hasRootCauseInstanceOf(SQLException.class)
+                .rootCause().hasMessageContaining("Private exact Stage intent has no qualified child admission");
+        try (var connection = db.getConnection(); var statement = connection.createStatement()) {
+            String metadata = connection.unwrap(PGConnection.class).escapeIdentifier(connection.getSchema());
+            statement.execute("CREATE SCHEMA IF NOT EXISTS shuffle");
+            connection.setSchema("shuffle");
+            assertThat(connection.getSchema()).isEqualTo("shuffle");
+            try (var insert = connection.prepareStatement("""
+                    INSERT INTO %s.execution_anchor(execution_id,owner_id,owner_incarnation,fencing_token,
+                            acquired_at,expires_at) VALUES(?,'owner','incarnation',1,now(),now()+INTERVAL '1 hour')
+                    """.formatted(metadata))) {
+                insert.setString(1, child);
+                assertThatThrownBy(insert::executeUpdate).isInstanceOf(SQLException.class)
+                        .hasMessageContaining("Private exact Stage intent has no qualified child admission");
+            }
+        }
+        StageExactIntentFixture.assertNoChild(db, id, frozen);
     }
 
     private static StageImportManifest.Source original(org.pangrova.filesystem.api.object.ObjectStoreAccessor accessor,

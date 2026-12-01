@@ -8,45 +8,30 @@ import org.pangrova.common.exception.StaleEpochException;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.streaming.api.checkpoint.StreamState;
 import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
-import org.pangrova.streaming.api.checkpoint.StreamOffsetStore;
 import org.pangrova.streaming.api.exception.StreamingStoreException;
 import org.pangrova.streaming.api.source.CdcInitialPosition;
 import org.pangrova.streaming.api.watermark.CdcWatermarkSnapshot;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import javax.sql.DataSource;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.sql.Timestamp;
-import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 
 /**
- * JDBC-backed implementation of {@link StreamOffsetStore}.
+ * Durable next-offset authority for journaled CDC.
  *
- * <p>Persists committed Kafka offsets to the {@code ingestion_stream_offsets}
- * table created by migration V6. Uses PostgreSQL ON CONFLICT upsert for
- * atomic batch persistence and single-connection transactions for atomicity.</p>
- *
- * <p>Concurrency strategy: relies on database-level row locking for
- * atomicity. No in-process mutable state.</p>
+ * <p>Freezes the initial source observation or advances positions from the exact committed
+ * receipt in the current checkpoint transaction. Stream deletion owns offset removal
+ * through the state foreign key. No caller-supplied progress or standalone reset.</p>
  */
 @ThreadSafe
-public final class JdbcStreamOffsetStore implements StreamOffsetStore {
+public final class JdbcStreamOffsetStore {
 
-    private static final Logger LOG = LoggerFactory.getLogger(JdbcStreamOffsetStore.class);
-
-    private static final String UPSERT_OFFSETS = """
-            INSERT INTO ingestion_stream_offsets (stream_name, topic, partition_id, committed_offset, updated_at)
-            VALUES (?,?,?,?,?) ON CONFLICT (stream_name, topic, partition_id) DO UPDATE SET
-            committed_offset=EXCLUDED.committed_offset, updated_at=EXCLUDED.updated_at
-            """;
     private static final String ACKNOWLEDGE_OFFSETS = """
             WITH current_revision AS MATERIALIZED (
                 SELECT stream_name FROM ingestion_stream_state
@@ -121,33 +106,6 @@ public final class JdbcStreamOffsetStore implements StreamOffsetStore {
 
     public JdbcStreamOffsetStore(DataSource dataSource) {
         this.dataSource = Objects.requireNonNull(dataSource, "dataSource must not be null");
-    }
-
-    @Override
-    public void saveOffsets(String streamName, Map<TopicPartitionOffset, Long> offsets) {
-        Objects.requireNonNull(streamName, "streamName must not be null");
-        Objects.requireNonNull(offsets, "offsets must not be null");
-        if (offsets.isEmpty()) {
-            return;
-        }
-        executeBatchSave(streamName, offsets);
-        LOG.info("action=stream_offsets_save streamName={} partitions={}",
-                streamName, offsets.size());
-    }
-
-    /** Acknowledges a journaled batch only for the current, running checkpoint revision. */
-    public void acknowledge(StreamState expected, Map<TopicPartitionOffset, Long> offsets) {
-        Objects.requireNonNull(expected, "expected must not be null");
-        Objects.requireNonNull(offsets, "offsets must not be null");
-        if (offsets.isEmpty()) {
-            return;
-        }
-        try (Connection connection = dataSource.getConnection()) {
-            acknowledgeOffsets(connection, expected, offsets);
-        } catch (SQLException failure) {
-            throw new StreamingStoreException("Failed to acknowledge offsets for stream=" + expected.streamName(),
-                    failure);
-        }
     }
 
     /**
@@ -413,38 +371,7 @@ public final class JdbcStreamOffsetStore implements StreamOffsetStore {
         statement.setArray(7, conn.createArrayOf("bigint", committed));
     }
 
-    private void executeBatchSave(String streamName, Map<TopicPartitionOffset, Long> offsets) {
-        try (Connection conn = dataSource.getConnection()) {
-            conn.setAutoCommit(false);
-            try (PreparedStatement ps = conn.prepareStatement(UPSERT_OFFSETS)) {
-                bindOffsetBatch(ps, streamName, offsets);
-                ps.executeBatch();
-                conn.commit();
-            } catch (SQLException | RuntimeException | Error failure) {
-                rollbackAfterFailure(conn, failure);
-                throw failure;
-            }
-        } catch (SQLException e) {
-            throw new StreamingStoreException(
-                    "Failed to save offsets for stream=" + streamName, e);
-        }
-    }
-
-    private static void bindOffsetBatch(PreparedStatement ps, String streamName,
-                                        Map<TopicPartitionOffset, Long> offsets) throws SQLException {
-        Timestamp now = Timestamp.from(Instant.now());
-        for (Map.Entry<TopicPartitionOffset, Long> entry : offsets.entrySet()) {
-            TopicPartitionOffset tp = entry.getKey();
-            ps.setString(1, streamName);
-            ps.setString(2, tp.topic());
-            ps.setInt(3, tp.partition());
-            ps.setLong(4, entry.getValue());
-            ps.setTimestamp(5, now);
-            ps.addBatch();
-        }
-    }
-
-    @Override
+    /** Load the last durable next offsets, without advancing the checkpoint. */
     public Map<TopicPartitionOffset, Long> loadOffsets(String streamName) {
         Objects.requireNonNull(streamName, "streamName must not be null");
         try (Connection connection = dataSource.getConnection()) {
@@ -474,22 +401,4 @@ public final class JdbcStreamOffsetStore implements StreamOffsetStore {
         }
     }
 
-    @Override
-    public void deleteOffsets(String streamName) {
-        Objects.requireNonNull(streamName, "streamName must not be null");
-        String sql = "DELETE FROM ingestion_stream_offsets WHERE stream_name = ?";
-
-        try (Connection conn = dataSource.getConnection();
-             PreparedStatement ps = conn.prepareStatement(sql)) {
-            ps.setString(1, streamName);
-            int affected = ps.executeUpdate();
-            if (affected > 0) {
-                LOG.info("action=stream_offsets_delete streamName={} deleted={}",
-                        streamName, affected);
-            }
-        } catch (SQLException e) {
-            throw new StreamingStoreException(
-                    "Failed to delete offsets for stream=" + streamName, e);
-        }
-    }
 }
