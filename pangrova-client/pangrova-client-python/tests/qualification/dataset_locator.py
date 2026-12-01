@@ -1,4 +1,4 @@
-"""Private ordered-physical-page contract; no public Dataset capability is enabled by this module."""
+"""Test-only ordered-physical-page qualification; not a public Dataset SDK capability."""
 
 from __future__ import annotations
 
@@ -6,11 +6,11 @@ from dataclasses import dataclass
 from re import fullmatch
 from typing import TYPE_CHECKING
 
-from .dataset import DatasetReadError
+from pangrova.dataset import DatasetReadError
 
 if TYPE_CHECKING:
     from pyarrow import RecordBatch, Schema
-    from .client import QueryBatchStream
+    from pangrova.client import QueryBatchStream
 
 POSITION = "$pangrova$row_position"
 MAX_PAGE_ROWS = 4096

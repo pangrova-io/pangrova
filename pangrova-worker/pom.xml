@@ -297,6 +297,7 @@
                                 <include>org/pangrova/testing/nativefixture/**</include>
                                 <include>org/pangrova/worker/task/WorkerIncarnationControlFixture.class</include>
                                 <include>org/pangrova/worker/catalog/PaimonRetainedWorkerReadFixture.class</include>
+                                <include>org/pangrova/worker/catalog/ExactSourceFileReader.class</include>
                             </includes>
                             <archive>
                                 <manifestEntries>

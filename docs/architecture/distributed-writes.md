@@ -163,9 +163,10 @@ its own authority.
 
 The private authoritative Paimon SDK append session owns the one original
 catalog transport outside the SDK's writer/commit lifetime. The SDK receives a
-borrowed snapshot callback: Paimon 1.4.1 quietly closes that callback during
-`FileStoreCommitImpl.close`, so the borrowed close must not close the actual
-catalog transport or swallow its failure. Entered prepare/commit and sealed-wire
+borrowed snapshot callback. The original Paimon 1.4.1 qualification observed
+the SDK closing that callback during `FileStoreCommitImpl.close`. The current
+Paimon 2.1.1 implementation retains this ownership separation: borrowed close
+does not close the actual catalog transport or swallow its failure. Entered prepare/commit and sealed-wire
 replay complete under the host owner; once host close starts, no new callback,
 commit or replay is admitted. Host close joins entered work once and preserves
 its failure for repeated close. Reconciliation uses a newly authorized owner and
@@ -206,9 +207,10 @@ digest before the SDK commits those same messages, not reconstructed row data.
 Every selected original slot must occur in the accepted manifest closure. The
 same parent CAS and sealed-wire replay rules apply; errors never authorize
 another PUT, an SDK rebase or physical deletion. The original row ingress
-cannot rewrite issued winners. Actual qualification uses the Java Worker
+cannot rewrite issued winners. The initial qualification used the Java Worker
 Arrow write adapter, Paimon 1.4.1, PostgreSQL and the OSS Java V2 SDK through
-an isolated TLS provider fixture. It is not general task admission, a Native
+an isolated TLS provider fixture. The current pin is Paimon 2.1.1; that
+historical result is not a qualification of every current write path. It is not general task admission, a Native
 C++ writer or production cloud qualification. Partitioned, MOR, multi-file,
 large single-file and maintenance paths require their own bounded qualification.
 

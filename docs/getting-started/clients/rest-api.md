@@ -59,6 +59,12 @@ try (var client = PangrovaRestClient.builder().coordinatorHost("localhost").buil
 }
 ```
 
+The same Java diagnostic facade also exposes the current live flame graph as
+raw `byte[]` using `client.queryDiagnostics().flameGraph(queryId)`. Like the
+Python `query_profile_svg` operation, it requires an available authorized SVG
+profile, uses a bounded 16 MiB GET, and does not render or interpret the bytes.
+It does not read durable history or acquire result authority.
+
 Use `CURRENT_COORDINATOR` for the local retained owner profile and
 `DURABLE_HISTORY` for the recorded audit history. Each call is a single bounded
 GET (16 MiB maximum response), with no implicit retry or owner receipt recovery.

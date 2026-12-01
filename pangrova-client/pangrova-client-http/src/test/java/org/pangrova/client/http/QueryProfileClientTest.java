@@ -7,6 +7,7 @@ import com.sun.net.httpserver.HttpsServer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.client.http.QueryDiagnosticsClient.ProfileSource;
+import org.pangrova.common.client.error.ErrorDetail;
 import org.pangrova.common.client.exception.PangrovaClientException;
 import org.pangrova.common.client.exception.PangrovaConnectionException;
 import org.pangrova.common.client.exception.PangrovaProtocolException;
@@ -39,6 +40,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class QueryProfileClientTest {
     private static final String ID = "query profile 样本";
     private static final String PATH = "/v1/query/profile/query%20profile%20%E6%A0%B7%E6%9C%AC/json";
+    private static final String SVG_PATH = PATH.substring(0, PATH.length() - "/json".length());
+    private static final byte[] SVG_BODY = "<svg xmlns=\"http://www.w3.org/2000/svg\"><title>Scan 样本</title></svg>"
+            .getBytes(StandardCharsets.UTF_8);
     private static final long LARGE = 9_007_199_254_740_993L;
     private static final String TOKEN = "fixture-profile-token";
 
@@ -49,6 +53,7 @@ class QueryProfileClientTest {
     void explicitCurrentAndHistoricalProfilesUseSameTlsOwnerAndRetainCompleteMetrics() throws Exception {
         var received = new CopyOnWriteArrayList<Request>();
         var payload = profile();
+        var svgAccept = new AtomicReference<String>();
         try (var authority = new TestTlsAuthority(directory)) {
             var identity = authority.issue("query-profile-rest", "localhost", false);
             var store = directory.resolve("query-profile.jks");
@@ -57,7 +62,12 @@ class QueryProfileClientTest {
             server.setHttpsConfigurator(new HttpsConfigurator(TestHttpsEndpoint.serverContext(authority.root(), identity)));
             server.createContext("/v1/query", exchange -> {
                 received.add(capture(exchange));
-                sendJson(exchange, 200, payload);
+                if (SVG_PATH.equals(exchange.getRequestURI().toASCIIString())) {
+                    svgAccept.set(exchange.getRequestHeaders().getFirst("Accept"));
+                    sendBytes(exchange, 200, "Image/SVG+XML; charset=utf-8", SVG_BODY);
+                } else {
+                    sendJson(exchange, 200, payload);
+                }
             });
             server.start();
             try (var rest = PangrovaRestClient.builder().coordinatorHost("localhost")
@@ -87,13 +97,16 @@ class QueryProfileClientTest {
                     assertThatThrownBy(((Map<?, ?>) operators.get(0))::clear)
                             .isInstanceOf(UnsupportedOperationException.class);
                 }
+                assertThat(diagnostics.flameGraph(ID)).containsExactly(SVG_BODY);
             } finally {
                 server.stop(0);
             }
         }
+        assertThat(svgAccept).hasValue("image/svg+xml");
         assertThat(received).containsExactly(
                 new Request("GET", PATH, "Bearer " + TOKEN, null, 0),
-                new Request("GET", PATH + "?history=true", "Bearer " + TOKEN, null, 0));
+                new Request("GET", PATH + "?history=true", "Bearer " + TOKEN, null, 0),
+                new Request("GET", SVG_PATH, "Bearer " + TOKEN, null, 0));
     }
 
     @Test
@@ -184,6 +197,46 @@ class QueryProfileClientTest {
     }
 
     @Test
+    void flameGraphRespectsActualStatusAndRepresentationWithoutReplay() throws Exception {
+        var calls = new AtomicInteger();
+        var status = new AtomicInteger(404);
+        var contentType = new AtomicReference<>("application/json");
+        var body = new AtomicReference<>(JsonMapperFactory.writer().writeValueAsBytes(
+                new ErrorDetail("NOT_FOUND", "NOT_FOUND", "Profile unavailable")));
+        var endpoint = server(exchange -> {
+            calls.incrementAndGet();
+            sendBytes(exchange, status.get(), contentType.get(), body.get());
+        });
+        try (var rest = rest(endpoint)) {
+            var diagnostics = rest.queryDiagnostics();
+            assertThatThrownBy(() -> diagnostics.flameGraph(ID))
+                    .isInstanceOf(PangrovaClientException.class).hasMessage("Profile unavailable");
+            status.set(501);
+            body.set(JsonMapperFactory.writer().writeValueAsBytes(
+                    new ErrorDetail("UNSUPPORTED_CAPABILITY", "UNSUPPORTED_CAPABILITY", "Profiler unavailable")));
+            assertThatThrownBy(() -> diagnostics.flameGraph(ID))
+                    .isInstanceOf(PangrovaServerException.class).hasMessage("Profiler unavailable");
+            status.set(200);
+            body.set(SVG_BODY);
+            assertThatThrownBy(() -> diagnostics.flameGraph(ID))
+                    .isInstanceOf(PangrovaProtocolException.class).hasNoCause();
+            contentType.set("image/svg+xml");
+            body.set(new byte[0]);
+            assertThatThrownBy(() -> diagnostics.flameGraph(ID))
+                    .isInstanceOf(PangrovaProtocolException.class).hasNoCause();
+            status.set(202);
+            body.set(SVG_BODY);
+            assertThatThrownBy(() -> diagnostics.flameGraph(ID))
+                    .isInstanceOf(PangrovaProtocolException.class).hasNoCause();
+            status.set(200);
+            assertThat(diagnostics.flameGraph(ID)).containsExactly(SVG_BODY);
+            assertThat(calls).hasValue(6);
+        } finally {
+            endpoint.stop(0);
+        }
+    }
+
+    @Test
     void oversizedAndDelayedProfilesRemainBounded() throws Exception {
         var calls = new AtomicInteger();
         var oversized = server(exchange -> {
@@ -204,6 +257,8 @@ class QueryProfileClientTest {
         });
         try (var rest = rest(oversized)) {
             assertThatThrownBy(() -> rest.queryDiagnostics().profile(ID, ProfileSource.DURABLE_HISTORY))
+                    .isInstanceOf(PangrovaProtocolException.class).hasMessageContaining("byte limit");
+            assertThatThrownBy(() -> rest.queryDiagnostics().flameGraph(ID))
                     .isInstanceOf(PangrovaProtocolException.class).hasMessageContaining("byte limit");
         } finally {
             oversized.stop(0);
@@ -230,7 +285,7 @@ class QueryProfileClientTest {
                     .satisfies(error -> assertThat(((PangrovaConnectionException) error).errorCode())
                             .isEqualTo("QUERY_DIAGNOSTICS_REQUEST_TIMEOUT"));
             assertThat(latch.await(1, TimeUnit.SECONDS)).isTrue();
-            assertThat(calls).hasValue(2);
+            assertThat(calls).hasValue(3);
         } finally {
             release.countDown();
             delayed.stop(0);
@@ -308,7 +363,12 @@ class QueryProfileClientTest {
     }
 
     private static void sendBytes(HttpExchange exchange, int status, byte[] payload) throws IOException {
-        exchange.getResponseHeaders().set("Content-Type", "application/json");
+        sendBytes(exchange, status, "application/json", payload);
+    }
+
+    private static void sendBytes(HttpExchange exchange, int status, String contentType, byte[] payload)
+            throws IOException {
+        exchange.getResponseHeaders().set("Content-Type", contentType);
         exchange.sendResponseHeaders(status, payload.length);
         try (exchange) {
             exchange.getResponseBody().write(payload);

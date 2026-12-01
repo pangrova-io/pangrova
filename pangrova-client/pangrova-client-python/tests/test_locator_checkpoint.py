@@ -1,8 +1,9 @@
 """Canonical private locator checkpoint value and local exhausted-member denial (no Arrow dependency)."""
+import importlib.util
 import unittest
 from time import monotonic
 
-from pangrova._dataset_locator import LocatorCheckpoint, verify_locator_page
+from qualification.dataset_locator import LocatorCheckpoint, verify_locator_page
 from pangrova.client import QueryBatchStream
 from pangrova.dataset import DatasetReadError
 from pangrova.errors import PangrovaError
@@ -12,6 +13,9 @@ class LocatorCheckpointTest(unittest.TestCase):
     PLAN = "a" * 64
     MEMBER = "b" * 64
     PREFIX = f"physical-locator-checkpoint-v1:{PLAN}:{MEMBER}:"
+
+    def test_unqualified_locator_is_not_part_of_the_sdk_package(self):
+        self.assertIsNone(importlib.util.find_spec("pangrova._dataset_locator"))
 
     def test_token_encodes_signed_64bit_exhausted_progress_without_credentials(self):
         for position, exhausted, suffix in (

@@ -1,8 +1,7 @@
-package org.pangrova.protocol.index;
+package org.pangrova.connector.iceberg;
 
 import com.google.protobuf.Descriptors;
 import com.google.protobuf.Message;
-import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.api.enums.FieldIdStability;
 import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.connector.api.enums.SnapshotRelation;
@@ -28,7 +27,7 @@ import java.util.Locale;
 import java.util.Objects;
 
 /**
- * Private equivalence proof for one complete Native index source input.
+ * Test-only equivalence oracle for one complete Native index source input.
  *
  * <p>Each input must be selected and retained by its existing source owner; a
  * match is not a retention acquisition, publication, reuse reservation or GC
@@ -36,8 +35,7 @@ import java.util.Objects;
  * without dependent deletes. Missing version evidence, changed visibility,
  * incompatible writer/input schema, or non-forward lineage never qualifies.</p>
  */
-@Internal
-public final class NativeIndexSourceReadEquivalence {
+final class NativeIndexSourceReadEquivalence {
     private NativeIndexSourceReadEquivalence() {}
 
     public record Input(IndexDescriptor index, ArtifactFormatRef format,

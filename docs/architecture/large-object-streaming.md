@@ -121,12 +121,14 @@ directly without another latest HEAD or fallback. The same SPI can stat an
 admitted historical revision with a version-specific HEAD, including a
 zero-byte object and its actual ETag. Reconstructing a persisted identity
 does not prove existence. Exact range/stat operations use bounded single
-attempts, so the caller's accounting controls any retry. The canonical standalone
-protobuf receipt has strict presence and version validation. It does not
-yet change the published task, source membership, artifact or commit
-envelopes: those still require a coordinated schema/digest/persistence
-migration before using this receipt in a distributed plan. Historical
-S3-only version fields remain S3-only. Do not turn an ambiguous write into a
+attempts, so the caller's accounting controls any retry. The canonical protobuf receipt has strict presence and version validation.
+It is now carried by `DataSplit.exact_source_revision` (preparation only)
+and by the exact source-cleanup and managed-publication receipts in the
+runtime protocol. Carrying these fields does not activate a distributed
+Native data read: admission still rejects the typed ordinary source until
+its version-aware Native reader is qualified. The artifact and commit
+contracts described below retain their own independent durable evidence.
+S3-only version fields do not denote generic provider identity. Do not turn an ambiguous write into a
 successful versioned publication by capturing the current HEAD. Durable
 write-time acknowledgement, checksum, authorization and retention/GC
 proof are independent requirements. This does not activate Native OSS

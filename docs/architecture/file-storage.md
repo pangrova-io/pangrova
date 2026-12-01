@@ -160,7 +160,7 @@ same private task entry; this does not install a Native DWIO adapter or qualify
 actual cloud throughput or public scan admission.
 
 The private catalog-owned Paimon append and retained scan have a combined
-protocol regression using the pinned Paimon 1.4.1 and OSS Java V2 SDKs, the
+protocol regression originally run with Paimon 1.4.1 and the OSS Java V2 SDK, the
 shared filesystem provider, actual PostgreSQL reservation and publication
 authority, and an isolated HTTPS object fixture. It verifies three partitioned
 Parquet publications, original version/readback receipts, same-key later
@@ -172,10 +172,10 @@ The coordinator metadata bootstrap discovers a bundled SDK-free format port,
 uses the existing fenced journal to derive the original plan, and calls the
 same prepared-publication CAS through the SDK's embedded snapshot callback.
 The format connector alone constructs the SDK schema object, canonical
-output handle and shared filesystem route. Paimon 1.4.1 retries both a
-negative snapshot CAS and callback exceptions by preparing another
-manifest. The private exact-parent writer uses the SDK's operational
-zero-retry setting without changing the durable schema declaration;
+output handle and shared filesystem route. The original SDK qualification
+observed retry both after a negative snapshot CAS and after callback
+exceptions. The current Paimon 2.1.1 exact-parent writer uses the SDK's
+operational zero-retry setting without changing the durable schema declaration;
 only the original host journal may replay its sealed request.
 The provider receipt for the
 initial schema must match the durable declaration in every accepted closure.
@@ -183,9 +183,12 @@ The private factory can reopen an enrolled, owner-pinned historical publication
 after the host is recreated, without reading a movable metadata pointer or
 recreating a revoked owner. The actual OSS TLS/PG regression covers creation,
 planning, replay, a competing parent, and retained reads after same-key later
-versions. This is internal post-admission coordinator execution, not a public
-DDL/query, external catalog adoption, distributed Worker write, Native OSS
-route or production cloud qualification.
+versions. Current Paimon 2.1.1 regression also exercises the private
+authoritative host and retained descriptors from three generations through
+each isolated S3 and OSS provider fixture with PostgreSQL. These are internal
+post-admission coordinator/SDK qualifications, not a public DDL/query,
+external catalog adoption, distributed Worker write, Native OSS route or
+production cloud qualification.
 Iceberg's private issued Worker receipt path uses the same isolated OSS protocol
 fixture, including an unacknowledged PUT held without publication or deletion.
 Its private append and retained-closure metadata parser also supports Iceberg's

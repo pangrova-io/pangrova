@@ -466,8 +466,9 @@ Policy evaluation uses the captured physical base for metadata authorization;
 the split descriptor requires the already-selected metadata declaration,
 and constraint replacement or deduplication retains the same authority.
 The existing canonical Native split wire still uses the qualified relation
-display and selected metadata object receipts. Local actual Paimon 1.4.1,
-Calcite, RBAC and Coordinator split enumeration verify this handoff. Literal
+display and selected metadata object receipts. The original local Paimon
+1.4.1, Calcite, RBAC and Coordinator split enumeration qualification verified
+this handoff; the current SDK pin is 2.1.1. Literal
 dollar-bearing SELECT relations and new catalog-owned/cloud metadata routes
 remain gated pending the distinct identity and Native execution qualification.
 The private catalog-owned metadata reader maps the exact accepted snapshot to

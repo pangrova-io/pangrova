@@ -18,6 +18,8 @@ that staged files are safe to delete.
 ## Paimon Connector
 
 Apache Paimon provides streaming lakehouse capabilities with real-time data ingestion.
+Pangrova uses the official Paimon 2.1.1 SDK. Results explicitly marked 1.4.1
+below describe earlier qualification fixtures, not the current dependency pin.
 
 ### Catalog Configuration
 
@@ -109,11 +111,11 @@ Native scan splits retain the Paimon SDK's exact snapshot ID, physical file
 location, format, byte size and file schema ID. Row counts are not byte ranges;
 unknown formats and missing physical metadata fail explicitly.
 
-Paimon 1.4.1 includes a `paimon-lance` plugin for single physical Lance files,
-using Lance SDK 0.39.0. Paimon continues to own the table namespace, manifests
-and snapshot commit. This is distinct from a Lance Dataset directory and its
-version manifests. See the [released plugin dependency contract](https://github.com/apache/paimon/blob/release-1.4.1/paimon-lance/pom.xml)
-and [physical file writer](https://github.com/apache/paimon/blob/release-1.4.1/paimon-lance/src/main/java/org/apache/paimon/format/lance/jni/LanceWriter.java).
+Paimon 2.1.1 includes a `paimon-lance` plugin for single physical Lance files,
+using Lance SDK 0.39.0, as declared in the [official release POM](https://repo.maven.apache.org/maven2/org/apache/paimon/paimon-lance/2.1.1/paimon-lance-2.1.1.pom).
+The release contains the `org.apache.paimon.format.lance.jni.LanceWriter`.
+Paimon continues to own the table namespace, manifests and snapshot commit.
+This is distinct from a Lance Dataset directory and its version manifests.
 
 The default role packages omit the optional Lance format plugin. The Native
 scan connects the generic `physical_file_scan` read unit
@@ -178,11 +180,14 @@ the original fingerprint and the same row remained readable.
 
 ### Qualifying catalog-managed snapshot writes on S3 and OSS
 
-The pinned [1.4.1 commit request](https://github.com/apache/paimon/blob/release-1.4.1/paimon-api/src/main/java/org/apache/paimon/rest/requests/CommitTableRequest.java)
-carries a table ID, snapshot and partition statistics. It does **not** carry a
-base snapshot UUID. A server returning success to that request, a numeric
-snapshot ID, a filesystem rename, or a client reading the current head before
-sending the request does not prove that the original parent is still current.
+The official Paimon 2.1.1 `CommitTableRequest` carries a table ID, nullable
+`baseSnapshotUuid`, snapshot and partition statistics. The connector now binds
+that UUID to the original accepted parent (null for the initial empty head),
+requires it in the sealed request, and rejects a differing base or reused
+snapshot identity. A server returning success, a numeric snapshot ID, a
+filesystem rename, or a client reading the current head before sending the
+request still does not prove that the original parent is current: the
+authoritative publication transaction must compare the exact accepted parent.
 
 The internal `PaimonSnapshotCommitPolicy` checks the catalog-issued table incarnation,
 branch, immutable storage namespace, table directory, expected snapshot number
@@ -216,14 +221,19 @@ A failed transaction exposes neither a new head nor a successful receipt.
 Maximums are 4 MiB per canonical request and 1,048,576 objects per prepared
 snapshot; rows are inserted in batches of 256. Larger scopes fail closed.
 
-The integration test uses real PostgreSQL, Paimon 1.4.1 request/handle codecs,
+The original integration test used real PostgreSQL, Paimon 1.4.1 request/handle codecs,
 current grants and the execution journal for both storage namespaces. It tests
 concurrent writers, denied access, an injected rollback, ambiguous-response
 replay and sealed membership. Object-version rows are fixtures, **not** cloud
 receipts. No provider SDK is used by the authority; storage adapters must
 supply exact receipts through the filesystem SPI.
 
-The private append path also covers two different Paimon 1.4.1 read paths:
+The current private Paimon 2.1.1 host regression also uses real PostgreSQL
+and isolated S3 and OSS SDK fixtures. `PaimonSdkSessionTests` verifies the
+accepted retained split descriptors from three generations for each provider;
+this is not public Native or cloud qualification.
+
+The private append path covers two different SDK read paths:
 
 - The SDK asks for the latest snapshot while planning an append. The writer
   receives its **original accepted parent**, not the latest filesystem key.

@@ -7,7 +7,7 @@ import unittest
 import pyarrow as pa
 import pyarrow.flight as flight
 
-from pangrova._dataset_locator import LocatorCheckpoint, POSITION, verify_locator_page
+from qualification.dataset_locator import LocatorCheckpoint, POSITION, verify_locator_page
 from pangrova._flight import FlightBatchStream
 from pangrova.client import QueryBatchStream
 from pangrova.dataset import DatasetReadError
