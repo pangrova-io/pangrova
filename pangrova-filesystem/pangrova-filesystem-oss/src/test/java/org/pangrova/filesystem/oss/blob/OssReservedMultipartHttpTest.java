@@ -22,6 +22,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ReservedMultipartUpload;
 import org.pangrova.filesystem.api.object.UploadedPart;
@@ -112,8 +113,16 @@ class OssReservedMultipartHttpTest {
                 transferDigest(first, expected, buffer, PART);
                 transferDigest(second, expected, buffer, TAIL);
             }
-            assertThat(actual.digest()).isEqualTo(expected.digest());
+            byte[] expectedDigest = expected.digest();
+            assertThat(actual.digest()).isEqualTo(expectedDigest);
             assertThat(http.gets).hasValue(9);
+            int heads = http.heads.get();
+            int gets = http.gets.get();
+            assertThat(ExactObjectRangeTransfer.digestReservedRevision(accessor, location, original, PATH,
+                    original.sizeBytes())).isEqualTo(java.util.HexFormat.of().formatHex(expectedDigest));
+            assertThat(http.heads).hasValue(heads + 1);
+            assertThat(http.lastHeadVersion).isEqualTo(original.versionId());
+            assertThat(http.gets).hasValue(gets + 2);
             assertThat(http.multipartInitiations).hasValue(1);
             assertThat(http.multipartCompletions).hasValue(1);
         }

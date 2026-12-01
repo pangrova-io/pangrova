@@ -1,11 +1,13 @@
 package org.pangrova.filesystem.api.object;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
 
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
+import java.util.HexFormat;
 import java.util.Objects;
 
 /** Shared synchronous exact range body transfer; callers own authorization, budget and provider lifetime. */
@@ -58,6 +60,44 @@ public final class ExactObjectRangeTransfer {
             copied += count;
         }
         return copied;
+    }
+
+    /**
+     * Reads back an already acknowledged reserved object, independently of latest. The caller owns
+     * the durable original acknowledgement, verification lease and expected checksum comparison.
+     * Verifies positive exact metadata even for an empty object, streams every bounded historical
+     * window through one scratch buffer, and returns a digest only after all responses close.
+     */
+    public static String digestReservedRevision(ObjectStoreAccessor accessor, ObjectLocation location,
+            ExactObjectRevision revision, String expectedPath, long expectedSize) throws IOException {
+        Objects.requireNonNull(expectedPath);
+        if (!expectedPath.equals(location.requireRevisionPath(accessor.storageType(), revision))
+                || expectedSize != revision.sizeBytes()) {
+            throw new IOException("Reserved object receipt differs from its admitted identity");
+        }
+        var stat = accessor.statReservedRevision(location, revision);
+        if (!expectedPath.equals(stat.path()) || stat.size() != expectedSize
+                || !revision.versionId().equals(stat.immutableVersionId())) {
+            throw new IOException("Provider did not verify exact submission identity");
+        }
+        var digest = Sha256Digests.sha256();
+        byte[] buffer = new byte[BUFFER_BYTES];
+        for (long offset = 0; offset < expectedSize;) {
+            long range = Math.min(MAX_RANGE_BYTES, expectedSize - offset);
+            try (var input = accessor.openRevisionRange(location, revision, offset, range)) {
+                long remaining = range;
+                while (remaining > 0) {
+                    int limit = (int) Math.min(remaining, buffer.length);
+                    int count = input.read(buffer, 0, limit);
+                    if (count <= 0 || count > limit) throw new IOException("Incomplete exact reserved object range");
+                    digest.update(buffer, 0, count);
+                    remaining -= count;
+                }
+                if (input.read() != -1) throw new IOException("Exact reserved object range exceeded its admitted size");
+            }
+            offset += range;
+        }
+        return HexFormat.of().formatHex(digest.digest());
     }
 
     /** Pure validation before a caller may reserve bytes or enter the provider. */

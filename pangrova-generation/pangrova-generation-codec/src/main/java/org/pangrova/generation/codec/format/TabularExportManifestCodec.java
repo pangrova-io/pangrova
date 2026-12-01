@@ -256,13 +256,6 @@ public final class TabularExportManifestCodec {
         });
         // Old manifests remain byte-identical, while receipt-bearing manifests additionally
         // commit to the authoritative backend version. Receipt removal or substitution changes identity.
-        if (outputs.stream().anyMatch(output -> !output.s3VersionId().isEmpty())) {
-            update(digest, "artifact-storage-receipts-v1");
-            outputs.stream().sorted(ORDER).forEach(output -> {
-                update(digest, output.objectId());
-                update(digest, output.s3VersionId());
-            });
-        }
         GenerationRevisionDigest.updateManifest(digest, outputs);
         return HexFormat.of().formatHex(digest.digest());
     }

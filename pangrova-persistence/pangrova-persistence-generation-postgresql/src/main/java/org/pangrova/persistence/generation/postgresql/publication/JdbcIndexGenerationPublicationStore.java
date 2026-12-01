@@ -16,6 +16,7 @@ import org.pangrova.persistence.generation.api.publication.GenerationPublication
 import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
 import org.pangrova.generation.api.exception.GenerationPublicationFenceException;
 import org.pangrova.persistence.catalog.api.exception.MetastoreException;
+import org.pangrova.indexing.api.codec.NativeIndexManifestDigest;
 import org.pangrova.indexing.api.enums.IndexPublicationMode;
 import org.pangrova.indexing.api.enums.IndexState;
 import org.pangrova.indexing.api.enums.IndexType;
@@ -214,7 +215,16 @@ public final class JdbcIndexGenerationPublicationStore
         }
         long rows = sourceRows.values().stream().mapToLong(Long::longValue)
                 .reduce(0L, Math::addExact);
-        String sha = GenerationPublicationManifestDigest.compute(job, outputs);
+        var identity = new NativeIndexManifestDigest.Identity(job.tenantId(), job.artifactId(),
+                job.artifactType(), job.generation(), job.sourceId(), job.sourceSnapshot(),
+                job.executionKind().name(), job.dependencySet().sha256(), job.emptyPartitionPolicy().name(),
+                job.formatId(), job.formatMajor(), job.formatMinor(), job.schemaSha256(), job.writerBuildId());
+        var members = outputs.stream().map(output -> new NativeIndexManifestDigest.Member(
+                output.objectId(), output.opaqueUri(), output.objectRole(), output.sourceObjectId(),
+                output.ordinal(), output.scope().name(), output.sizeBytes(), output.rowCount(),
+                output.checksumSha256(), output.encryptionKeyRef(), output.s3VersionId(),
+                output.exactRevision())).toList();
+        String sha = NativeIndexManifestDigest.compute(identity, members);
         return new Aggregate(outputs.size(), rows, bytes, sha);
     }
 

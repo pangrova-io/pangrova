@@ -23,6 +23,8 @@ import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 
 import javax.sql.DataSource;
 import java.sql.SQLException;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.HexFormat;
 import java.util.List;
@@ -152,10 +154,10 @@ class JdbcManagedFileInventoryAuthorityTest {
         var source = SharedPostgres.isolatedDataSource();
         Flyway.configure().dataSource(source).locations("classpath:db/migration").target("170").load().migrate();
         String incarnation = UUID.randomUUID().toString();
-        var legacy = intent(source, "legacy", 0, "INSERT", new byte[]{8});
+        var legacy = historicalIntent(source, "legacy", 0, "INSERT", new byte[]{8});
         publish(source, incarnation, legacy, "legacy-table", 1, null);
-        var pending = intent(source, "old-pending", 0, "INSERT", new byte[]{9});
-        var purged = intent(source, "old-purged", 0, "INSERT", new byte[]{10});
+        var pending = historicalIntent(source, "old-pending", 0, "INSERT", new byte[]{9});
+        var purged = historicalIntent(source, "old-purged", 0, "INSERT", new byte[]{10});
         publish(source, incarnation, purged, "purged-table", 1, null);
         try (var connection = source.getConnection(); var statement = connection.prepareStatement(
                 "DELETE FROM write_commit_journal WHERE query_id=?")) {
@@ -221,16 +223,16 @@ class JdbcManagedFileInventoryAuthorityTest {
         var flyway = Flyway.configure().dataSource(source).locations("classpath:db/migration");
         flyway.target("171").load().migrate();
         String incarnation = UUID.randomUUID().toString();
-        var stage = intent(source, "historical-stage", 0, "INSERT", new byte[]{16});
-        UUID id = stageCopy(source, stage, incarnation, "physical", true);
+        var stage = historicalIntent(source, "historical-stage", 0, "INSERT", new byte[]{16});
+        UUID id = historicalStageCopy(source, stage, incarnation, "physical", true);
         // Simulate a prior receipt under V171 claiming empty inventory despite a joined Stage reference.
-        verify(source, stage, inventory(stage, B, 1, List.of()));
+        historicalVerifiedEmptyInventory(source, stage, B);
         publish(source, incarnation, stage, "physical", 1, null);
         String fingerprint = stage.entry().commitFingerprint();
-        var append = intent(source, "historical-append", 1, "INSERT", new byte[]{17});
-        verify(source, append, inventory(append, C, 1, List.of()));
+        var append = historicalIntent(source, "historical-append", 1, "INSERT", new byte[]{17});
+        historicalVerifiedEmptyInventory(source, append, C);
         publish(source, incarnation, append, "physical", 2, fingerprint);
-        var overwrite = intent(source, "overwrite", 2, "OVERWRITE", new byte[]{18});
+        var overwrite = historicalIntent(source, "overwrite", 2, "OVERWRITE", new byte[]{18});
         publish(source, incarnation, overwrite, "physical", 1, null);
         execute(source, "UPDATE stage_import_manifests SET snapshot_version=1,commit_identity=?,"
                 + "snapshot_manifest_sha256=? WHERE import_id=?", fingerprint, HexFormat.of().formatHex(MANIFEST), id);
@@ -249,27 +251,44 @@ class JdbcManagedFileInventoryAuthorityTest {
     /** Durable control facts fixture; no claimed Native inventory, cloud object, or deletion authority. */
     private static UUID stageCopy(DataSource source, Intent intent, String incarnation, String physicalId,
             boolean exactSql) throws SQLException {
+        return stageCopy(source, intent, incarnation, physicalId, exactSql, false);
+    }
+
+    /** Historical V171 has no publication-mode field; its original fixture is deliberately pre-mode. */
+    private static UUID historicalStageCopy(DataSource source, Intent intent, String incarnation, String physicalId,
+            boolean exactSql) throws SQLException {
+        return stageCopy(source, intent, incarnation, physicalId, exactSql, true);
+    }
+
+    private static UUID stageCopy(DataSource source, Intent intent, String incarnation, String physicalId,
+            boolean exactSql, boolean historicalV171) throws SQLException {
         UUID id = UUID.randomUUID();
         String sql = "test child " + id;
         String child = intent.entry().queryId();
         String sqlHash = Sha256Digests.sha256Hex(sql);
         String nonce = Sha256Digests.sha256Hex("nonce:" + child);
+        String manifestJson = historicalV171 ? "{\"principal\":\"principal\"}"
+                : "{\"principal\":\"principal\",\"publicationMode\":\"GOVERNED_CONTENT\"}";
+        String attemptJson = historicalV171 ? "{}" : "{\"publicationMode\":\"GOVERNED_CONTENT\"}";
         execute(source, "INSERT INTO stage_import_manifests(import_id,tenant_id,execution_id,manifest_sha256,"
-                + "manifest_json,table_id) VALUES (?,'tenant',?,?,'{\"principal\":\"principal\"}','control-id')",
-                id, "parent-" + child, C);
+                + "manifest_json,table_id) VALUES (?,'tenant',?,?,?::jsonb,'control-id')",
+                id, "parent-" + child, C, manifestJson);
         execute(source, "INSERT INTO stage_import_manifest_sources VALUES (?,?,'source.png','version','etag',7)", id, A);
         execute(source, "INSERT INTO stage_import_copy_admissions(nonce_sha256,import_id,source_sha256,"
                 + "manifest_sha256,attempt_json,execution_id,task_id,owner_id,owner_incarnation,owner_fencing_token,"
                 + "deadline_epoch_ms,redeemed,closed_result_sha256,closed_succeeded,closed_result_bytes,closed_kind) "
-                + "VALUES (?,?,?,?,'{}',?,'task','owner','inc',1,1,true,?,true,decode('01','hex'),'RESULT')",
-                nonce, id, A, C, "parent-" + child, Sha256Digests.sha256Hex(new byte[]{1}));
+                + "VALUES (?,?,?,?,?::jsonb,?,'task','owner','inc',1,1,true,?,true,decode('01','hex'),'RESULT')",
+                nonce, id, A, C, attemptJson, "parent-" + child, Sha256Digests.sha256Hex(new byte[]{1}));
         execute(source, "INSERT INTO stage_import_copy_receipts VALUES (?,'tenant',?,?,?,7,'image/png',?,?,?,"
                 + "'fixture-uri',?,?)", id, A, SCOPE, A, B, nonce, nonce, Sha256Digests.sha256Hex(new byte[]{1}), nonce);
-        execute(source, "INSERT INTO stage_import_write_bindings VALUES (?,?,jsonb_build_object("
+        String modeColumn = historicalV171 ? "" : ",publication_mode";
+        String modeValue = historicalV171 ? "" : ",'GOVERNED_CONTENT'";
+        execute(source, "INSERT INTO stage_import_write_bindings(import_id,child_execution_id,binding_json"
+                + modeColumn + ") VALUES (?,?,jsonb_build_object("
                 + "'childExecutionId',?::text,'destinationTableId','control-id','physicalTableId',?::text,"
                 + "'catalogName','files','catalogIncarnation',?::text,'catalogRevision',1,'schemaName','db',"
-                + "'tableName','records','baseVersion',0,'sqlSha256',?::text,'rowManifestSha256',?::text))",
-                id, child, child, physicalId, incarnation, sqlHash, B);
+                + "'tableName','records','baseVersion',0,'sqlSha256',?::text,'rowManifestSha256',?::text)"
+                + modeValue + ")", id, child, child, physicalId, incarnation, sqlHash, B);
         execute(source, "INSERT INTO query_evidence_retention VALUES (?,'STAGE_IMPORT',?)", child, id.toString());
         execute(source, "INSERT INTO query_state_journal(query_id,sql_text,state,timestamp_ms,principal,event_id,"
                 + "idempotency_key_digest,request_fingerprint,acceptance_receipt_json,retention_ms) "
@@ -318,6 +337,58 @@ class JdbcManagedFileInventoryAuthorityTest {
     }
 
     private static Intent intent(DataSource source, String id, long base, String mode, byte[]... fragments) {
+        var intent = createIntent(source, id, base, mode, fragments);
+        new JdbcWriteCommitJournal(source).recordIntent(intent.entry());
+        return intent;
+    }
+
+    /** Seeds only the complete single-winner, no-object V171 receipt used by the historical regression. */
+    private static void historicalVerifiedEmptyInventory(DataSource source, Intent intent, String attemptSha)
+            throws SQLException {
+        var original = attempt(intent, 0, attemptSha, 1, List.of());
+        var digest = Sha256Digests.sha256();
+        digest.update("PANGROVA_MANAGED_FILE_INVENTORY_V1".getBytes(StandardCharsets.UTF_8));
+        digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(1).array());
+        for (String value : List.of(original.fragmentSha256(), original.attemptSha256(), original.receiptSha256())) {
+            digest.update(HexFormat.of().parseHex(value));
+        }
+        digest.update(ByteBuffer.allocate(Long.BYTES + Integer.BYTES).putLong(original.inspectedRows())
+                .putInt(0).array());
+        String fingerprint = intent.entry().commitFingerprint();
+        execute(source, """
+                WITH inventory AS (
+                    INSERT INTO managed_file_verified_write_inventories
+                        (fingerprint,inventory_sha256,inspected_rows,object_count)
+                    VALUES (?,?,?,0) RETURNING fingerprint)
+                INSERT INTO managed_file_verified_attempts
+                    (fingerprint,winner_ordinal,fragment_sha256,attempt_sha256,receipt_sha256,inspected_rows,object_count)
+                SELECT fingerprint,?,?,?,?,?,0 FROM inventory
+                """, fingerprint, HexFormat.of().formatHex(digest.digest()), original.inspectedRows(),
+                original.winnerOrdinal(), original.fragmentSha256(), original.attemptSha256(),
+                original.receiptSha256(), original.inspectedRows());
+        assertThat(coverage(source, "write", fingerprint)).isEqualTo("COMPLETE");
+    }
+
+    /** Seeds the original V170/V171 redo columns; the current journal requires later schema fields. */
+    private static Intent historicalIntent(DataSource source, String id, long base, String mode, byte[]... fragments)
+            throws SQLException {
+        var intent = createIntent(source, id, base, mode, fragments);
+        var entry = intent.entry();
+        execute(source, """
+                INSERT INTO write_commit_journal(query_id,catalog_name,table_name,state,timestamp_ms,fragments,
+                    write_mode,idempotency_key,owner_id,tenant_id,base_snapshot_id,commit_fingerprint,
+                    owner_incarnation,execution_fencing_token,write_output_binding,principal,
+                    deferred_authorization_scope)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """, entry.queryId(), entry.catalogName(), entry.tableName(), entry.state().name(),
+                entry.timestampMs(), entry.fragments().toArray(byte[][]::new), entry.writeMode(),
+                entry.idempotencyKey(), entry.ownerId(), entry.tenantId(), entry.baseSnapshotId(),
+                entry.commitFingerprint(), entry.ownerIncarnation(), entry.executionFencingToken(),
+                entry.writeOutputBinding(), entry.principal(), entry.authorizationReceipt().authorizationScope());
+        return intent;
+    }
+
+    private static Intent createIntent(DataSource source, String id, long base, String mode, byte[]... fragments) {
         var anchor = new JdbcExecutionAnchorStore(source).tryAcquire(id, "coordinator", "process",
                 Duration.ofMinutes(10)).orElseThrow();
         var name = new QualifiedTableName("files", "db", "records");
@@ -333,7 +404,6 @@ class JdbcManagedFileInventoryAuthorityTest {
         var entry = new WriteCommitEntry(id, "files", "db.records", WriteCommitState.PENDING,
                 System.currentTimeMillis(), winners, mode, fingerprint, TENANT, "principal", receipt, base,
                 binding, fingerprint, anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken(), null, null, null);
-        new JdbcWriteCommitJournal(source).recordIntent(entry);
         return new Intent(anchor, entry);
     }
 

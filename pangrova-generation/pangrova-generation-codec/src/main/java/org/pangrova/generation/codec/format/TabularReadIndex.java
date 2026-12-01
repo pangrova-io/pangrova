@@ -2,6 +2,7 @@ package org.pangrova.generation.codec.format;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.file.ArtifactStorageReceiptDigest;
 import org.pangrova.generation.api.output.GenerationOutput;
 import org.pangrova.generation.api.publication.GenerationManifest;
 
@@ -153,7 +154,7 @@ public final class TabularReadIndex {
         var fields = new java.util.ArrayList<String>();
         fields.add("training-range-leaf-v2");
         fields.add(legacy);
-        fields.addAll(GenerationRevisionDigest.fields(output.exactRevision().orElseThrow()));
+        fields.addAll(ArtifactStorageReceiptDigest.fields(output.exactRevision().orElseThrow()));
         return digest(fields.toArray(String[]::new));
     }
 }

@@ -2,7 +2,8 @@ package org.pangrova.persistence.indexing.postgresql.metadata;
 
 import static org.pangrova.persistence.jdbc.operation.JdbcOperations.rollbackAfterFailure;
 
-import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.indexing.api.codec.NativeIndexManifestDigest;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.indexing.api.enums.IndexType;
 import org.pangrova.persistence.catalog.api.exception.MetastoreException;
@@ -11,23 +12,18 @@ import org.pangrova.persistence.indexing.api.metadata.IndexGenerationManifest;
 import org.pangrova.persistence.indexing.api.metadata.NativeIndexCoverageInvalidException;
 
 import javax.sql.DataSource;
-import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 
 /** Reads and validates Native source coverage from one atomically published artifact job. */
@@ -276,17 +272,15 @@ final class JdbcIndexGenerationCoverageStore extends JdbcIndexMetadataStoreBase 
         try (PreparedStatement statement = connection.prepareStatement(
                 "SELECT o.page_id,o.object_id,o.opaque_uri,o.object_role,o.source_object_id,"
                         + "o.object_ordinal,o.object_scope,o.size_bytes,o.row_count,o.checksum_sha256,"
-                        + "o.encryption_key_ref FROM artifact_build_outputs o "
+                        + "o.encryption_key_ref,o.s3_version_id,o.exact_revision_provider,"
+                        + "o.exact_revision_scope_sha256,o.exact_revision_key,o.exact_revision_version "
+                        + "FROM artifact_build_outputs o "
                         + "WHERE o.tenant_id=? AND o.job_id=? ORDER BY o.page_id,o.object_ordinal,o.object_id")) {
             statement.setString(1, job.tenantId());
             statement.setString(2, job.jobId());
             try (ResultSet result = statement.executeQuery()) {
                 while (result.next()) {
-                    OutputRow output = new OutputRow(
-                            result.getString(1), result.getString(2), result.getString(3),
-                            result.getString(4), result.getString(5), result.getInt(6),
-                            result.getString(7), result.getLong(8), result.getLong(9),
-                            result.getString(10), result.getString("encryption_key_ref"));
+                    OutputRow output = mapOutput(result);
                     if (!pageIds.contains(output.pageId())) {
                         throw new NativeIndexCoverageInvalidException("Published Native output has no work page");
                     }
@@ -295,6 +289,22 @@ final class JdbcIndexGenerationCoverageStore extends JdbcIndexMetadataStoreBase 
             }
         }
         return List.copyOf(outputs);
+    }
+
+    private static OutputRow mapOutput(ResultSet result) throws SQLException {
+        long size = result.getLong("size_bytes");
+        final Optional<ExactObjectRevision> revision;
+        try {
+            revision = ExactObjectRevision.restore(result.getString("exact_revision_provider"),
+                    result.getString("exact_revision_scope_sha256"), result.getString("exact_revision_key"),
+                    result.getString("exact_revision_version"), size);
+        } catch (IllegalArgumentException invalid) {
+            throw new NativeIndexCoverageInvalidException("Published Native receipt metadata is invalid");
+        }
+        return new OutputRow(result.getString(1), result.getString(2), result.getString(3),
+                result.getString(4), result.getString(5), result.getInt(6), result.getString(7),
+                size, result.getLong(9), result.getString(10), result.getString("encryption_key_ref"),
+                Objects.toString(result.getString("s3_version_id"), ""), revision);
     }
 
     private static void validatePagesAndOutputs(
@@ -361,6 +371,9 @@ final class JdbcIndexGenerationCoverageStore extends JdbcIndexMetadataStoreBase 
     }
 
     private static void validateOutputContents(JobRow job, OutputRow output) {
+        if (!output.s3VersionId().isEmpty() || output.exactRevision().isPresent()) {
+            throw new NativeIndexCoverageInvalidException("Native artifact storage receipts are not yet qualified");
+        }
         if (!job.encryptionKeyRef().equals(output.encryptionKeyRef())
                 || output.sizeBytes() <= 0 || output.rowCount() < 0
                 || output.objectId() == null || output.objectId().isBlank()
@@ -436,44 +449,16 @@ final class JdbcIndexGenerationCoverageStore extends JdbcIndexMetadataStoreBase 
     }
 
     private static String manifestDigest(JobRow job, List<OutputRow> outputs) {
-        MessageDigest digest = Sha256Digests.sha256();
-        update(digest, job.tenantId());
-        update(digest, job.artifactId());
-        update(digest, job.artifactType());
-        update(digest, job.generation());
-        update(digest, job.sourceId());
-        update(digest, job.sourceSnapshot());
-        update(digest, job.executionKind());
-        update(digest, job.dependencySetSha256());
-        update(digest, job.emptyPartitionPolicy());
-        update(digest, job.formatId());
-        update(digest, Integer.toString(job.formatMajor()));
-        update(digest, Integer.toString(job.formatMinor()));
-        update(digest, job.schemaSha256().toLowerCase(Locale.ROOT));
-        update(digest, job.writerBuildId());
-        outputs.stream().sorted(Comparator.comparing(OutputRow::sourceObjectId)
-                        .thenComparingInt(OutputRow::ordinal).thenComparing(OutputRow::objectId))
-                .forEach(output -> updateOutput(digest, output));
-        return HexFormat.of().formatHex(digest.digest());
-    }
-
-    private static void updateOutput(MessageDigest digest, OutputRow output) {
-        update(digest, output.sourceObjectId());
-        update(digest, output.objectRole());
-        update(digest, output.objectId());
-        update(digest, output.opaqueUri());
-        update(digest, output.checksumSha256().toLowerCase(Locale.ROOT));
-        update(digest, Long.toString(output.sizeBytes()));
-        update(digest, Long.toString(output.rowCount()));
-        update(digest, Integer.toString(output.ordinal()));
-        update(digest, output.scope());
-        update(digest, output.encryptionKeyRef());
-    }
-
-    private static void update(MessageDigest digest, String value) {
-        byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
-        digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(bytes.length).array());
-        digest.update(bytes);
+        var identity = new NativeIndexManifestDigest.Identity(job.tenantId(), job.artifactId(),
+                job.artifactType(), job.generation(), job.sourceId(), job.sourceSnapshot(),
+                job.executionKind(), job.dependencySetSha256(), job.emptyPartitionPolicy(),
+                job.formatId(), job.formatMajor(), job.formatMinor(), job.schemaSha256(), job.writerBuildId());
+        var members = outputs.stream().map(output -> new NativeIndexManifestDigest.Member(
+                output.objectId(), output.opaqueUri(), output.objectRole(), output.sourceObjectId(),
+                output.ordinal(), output.scope(), output.sizeBytes(), output.rowCount(),
+                output.checksumSha256(), output.encryptionKeyRef(), output.s3VersionId(),
+                output.exactRevision())).toList();
+        return NativeIndexManifestDigest.compute(identity, members);
     }
 
     private record JobRow(
@@ -490,7 +475,8 @@ final class JdbcIndexGenerationCoverageStore extends JdbcIndexMetadataStoreBase 
     private record OutputRow(
             String pageId, String objectId, String opaqueUri, String objectRole,
             String sourceObjectId, int ordinal, String scope, long sizeBytes, long rowCount,
-            String checksumSha256, String encryptionKeyRef) {}
+            String checksumSha256, String encryptionKeyRef, String s3VersionId,
+            Optional<ExactObjectRevision> exactRevision) {}
 
     private record Role(int ordinal, String scope) {}
 

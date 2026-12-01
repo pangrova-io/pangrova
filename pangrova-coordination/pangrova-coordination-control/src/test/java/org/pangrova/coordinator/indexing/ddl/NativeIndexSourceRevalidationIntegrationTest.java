@@ -2,6 +2,7 @@ package org.pangrova.coordinator.indexing.ddl;
 
 import org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity;
 import com.google.protobuf.ByteString;
+import com.google.protobuf.InvalidProtocolBufferException;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.Schema;
@@ -24,6 +25,7 @@ import org.apache.paimon.types.DataTypes;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
+import org.pangrova.connector.api.index.SnapshotDataFile;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.plugin.Connector;
@@ -33,6 +35,7 @@ import org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner;
 import org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver;
 import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
+import org.pangrova.coordinator.task.ConnectorMetadataCompilation;
 import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
 import org.pangrova.generation.api.dependency.GenerationDependencySet;
 import org.pangrova.generation.api.exception.GenerationSourceUnqualifiedException;
@@ -40,6 +43,7 @@ import org.pangrova.generation.api.identity.GenerationJobKey;
 import org.pangrova.generation.api.job.GenerationDispatchSpec;
 import org.pangrova.generation.api.job.GenerationJob;
 import org.pangrova.generation.api.job.GenerationSubmissionAuthority;
+import org.pangrova.generation.api.page.GenerationSplit;
 import org.pangrova.generation.submission.GenerationDispatchSpecFactory;
 import org.pangrova.generation.submission.GenerationStageGraphFactory;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
@@ -63,6 +67,7 @@ import org.pangrova.persistence.indexing.postgresql.metadata.JdbcIndexMetadataSt
 import org.pangrova.planner.generation.Bm25GenerationPlanBuilder;
 import org.pangrova.protocol.v2.ArtifactDependency;
 import org.pangrova.protocol.v2.Checksum;
+import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.OperatorBindingSet;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
@@ -82,6 +87,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -131,8 +137,11 @@ class NativeIndexSourceRevalidationIntegrationTest {
                 assertThat(job.sourceSnapshot()).isEqualTo("2");
                 assertThat(intent.state()).isEqualTo(SnapshotPinState.PINNED);
                 service.validateSnapshotPin(job);
+                assertSelectedInventoryMatchesCanonicalObjects(fixture, "2", 2);
                 appendPaimon(catalog.getTable(name), "later");
                 service.validateSnapshotPin(job);
+                assertSelectedInventoryMatchesCanonicalObjects(fixture, "2", 2);
+                assertSelectedInventoryMatchesCanonicalObjects(fixture, "3", 3);
                 assertThat(jobs.findJob(TENANT, jobId)).contains(job);
                 assertThat(jobs.findSnapshotPinForJob(TENANT, jobId)).contains(intent);
                 var session = SessionContextConverter.toConnectorSession(actor(), "cat", "db");
@@ -186,10 +195,14 @@ class NativeIndexSourceRevalidationIntegrationTest {
                 String qualifiedId = createNativeRunnable(fixture, service);
                 var qualified = jobs.findJob(TENANT, qualifiedId).orElseThrow();
                 service.validateSnapshotPin(qualified);
+                assertSelectedInventoryMatchesCanonicalObjects(fixture, snapshot, expiredOnly ? 1 : 2);
                 // Current table advances while the exact admitted historical
                 // generation remains pinned and must still validate its own source.
                 appendIceberg(table, "later");
                 service.validateSnapshotPin(qualified);
+                assertSelectedInventoryMatchesCanonicalObjects(fixture, snapshot, expiredOnly ? 1 : 2);
+                assertSelectedInventoryMatchesCanonicalObjects(fixture,
+                        Long.toString(table.currentSnapshot().snapshotId()), expiredOnly ? 2 : 3);
                 assertThat(qualified.sourceSnapshot()).isEqualTo(snapshot);
                 assertThat(qualified.dependencySet().nativeSourceIdentity("cat.db.items", snapshot)).isPresent();
 
@@ -236,6 +249,36 @@ class NativeIndexSourceRevalidationIntegrationTest {
                 assertThat(jobs.claimNextPage(TENANT, qualifiedId, validOwner, 8,
                         Duration.ofSeconds(30), observedAt)).isPresent();
             }
+        }
+    }
+
+    private static void assertSelectedInventoryMatchesCanonicalObjects(
+            Fixture fixture, String snapshot, int expectedObjects) {
+        var session = SessionContextConverter.toConnectorSession(actor(), "cat", "db");
+        var deployment = RetainedCatalogDeployment.open(fixture.registry, "cat", TENANT);
+        try (var compilation = new ConnectorMetadataCompilation()) {
+            compilation.execute(session, scoped -> {
+                var metadata = deployment.queryCatalog(scoped).metadata();
+                var selected = NativeIndexBuildSource.select(TABLE, snapshot, scoped, metadata);
+                var inventory = metadata.getIndexSupport().orElseThrow().selectedScalarFiles(selected).orElseThrow();
+                var expected = inventory.stream().collect(Collectors.toUnmodifiableMap(
+                        SnapshotDataFile::path,
+                        SnapshotDataFile::sizeBytes));
+                var splits = new SnapshotGenerationSplitPlanner(fixture.registry)
+                        .enumerateSelected(TABLE, snapshot, scoped, selected, deployment);
+                var observed = splits.stream().collect(Collectors.toUnmodifiableMap(GenerationSplit::dataObjectId,
+                        split -> physicalBytes(split.canonicalSplitBytes())));
+                assertThat(observed).hasSize(expectedObjects).containsExactlyInAnyOrderEntriesOf(expected);
+                return true;
+            });
+        }
+    }
+
+    private static long physicalBytes(byte[] canonicalSplit) {
+        try {
+            return DataSplit.parseFrom(canonicalSplit).getLength();
+        } catch (InvalidProtocolBufferException invalid) {
+            throw new AssertionError("Canonical generation split did not decode", invalid);
         }
     }
 

@@ -164,7 +164,7 @@ public final class IndexConsistencyChecker implements AutoCloseable {
             return;
         }
         if (currentSnapshot == null || currentSnapshot.isBlank()) {
-            reconcileCurrentEmpty(descriptor, config, fullReplacement, active, accessors, snapshotMetadata);
+            reconcileCurrentEmpty(descriptor, config, fullReplacement, active, accessors);
             return;
         }
         if (!admitScalarSource(descriptor, active, accessors)) return;
@@ -179,7 +179,7 @@ public final class IndexConsistencyChecker implements AutoCloseable {
         }
         if (isCurrentNative(descriptor, active, currentSnapshot)) {
             reconcileCurrentNative(descriptor, config, fullReplacement,
-                    currentSnapshot, active, accessors, snapshotMetadata);
+                    currentSnapshot, active, accessors);
             return;
         }
         if (!admitForwardNativeSource(descriptor, active, currentSnapshot, accessors)) {
@@ -246,8 +246,7 @@ public final class IndexConsistencyChecker implements AutoCloseable {
     }
 
     private void reconcileCurrentEmpty(IndexDescriptor descriptor, ConsistencyConfig config,
-            boolean fullReplacement, IndexGenerationManifest active, ConnectorAccessorResolver accessors,
-            SnapshotAwareMetadata snapshotMetadata) {
+            boolean fullReplacement, IndexGenerationManifest active, ConnectorAccessorResolver accessors) {
         if (descriptor.indexType().requiresNativeArtifact()) {
             if (active != null && !NativeSourceTransition.isEmptyBase(descriptor, active)) {
                 if (admitNativeSourceTransition(
@@ -259,7 +258,7 @@ public final class IndexConsistencyChecker implements AutoCloseable {
                 return;
             }
             reconcileCurrentNative(descriptor, config, fullReplacement,
-                    SnapshotGenerationSplitPlanner.EMPTY_SNAPSHOT, active, accessors, snapshotMetadata);
+                    SnapshotGenerationSplitPlanner.EMPTY_SNAPSHOT, active, accessors);
         } else if (admitScalarSource(descriptor, active, accessors)) {
             reconcileEmpty(descriptor, config, active, accessors);
         }
@@ -321,7 +320,7 @@ public final class IndexConsistencyChecker implements AutoCloseable {
      */
     private void reconcileCurrentNative(IndexDescriptor descriptor, ConsistencyConfig config,
             boolean fullReplacement, String snapshot, IndexGenerationManifest active,
-            ConnectorAccessorResolver accessors, SnapshotAwareMetadata snapshotMetadata) {
+            ConnectorAccessorResolver accessors) {
         var selected = qualifiedNativeSelection(descriptor, snapshot, active, accessors).orElse(null);
         if (selected == null) return;
         var incompatible = IndexGenerationAdmission.incompatibility(descriptor, active);
@@ -333,14 +332,19 @@ public final class IndexConsistencyChecker implements AutoCloseable {
             return;
         }
         boolean replace = fullReplacement || incompatible.isPresent();
-        var target = selected.state() == ReadSnapshotState.EMPTY ? List.<SnapshotDataFile>of()
-                : snapshotMetadata.listFilesAtSnapshot(snapshot);
+        // Use the same exact selected physical inventory as SHOW INDEXES.
+        // Unsupported inventory is not proof of an empty source (including
+        // EMPTY selections), and a separate name/snapshot lookup cannot
+        // establish coverage of the source that was just qualified.
+        var target = accessors.findSelectedScalarFiles(descriptor.catalogName(), selected);
+        if (target.isEmpty()) return;
         var indexed = resolveCoverage(descriptor, active, replace);
         if (indexed.isEmpty() || !NativeSourceTransition.observationCurrent(
                     deps.metadataStore(), descriptor, active, accessors, snapshot, selected)) {
             return;
         }
-        var coverage = new IndexSnapshotCoverage(target, indexed.orElseThrow());
+        var coverage = new IndexSnapshotCoverage(target.orElseThrow().stream()
+                .map(IndexConsistencyChecker::toSnapshotDataFile).toList(), indexed.orElseThrow());
         completeCoverageReconciliation(descriptor, config, replace, snapshot, active, null, coverage);
     }
 

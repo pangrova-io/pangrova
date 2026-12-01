@@ -7,7 +7,9 @@ import java.util.Map;
 import com.aliyun.sdk.service.oss2.credentials.StaticCredentialsProvider;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 
@@ -48,6 +50,12 @@ class OssExactReadOwnershipHttpTest {
                 assertThat(input.readAllBytes()).containsExactly(content);
             }
             assertThat(http.gets).hasValue(3);
+            int heads = http.heads.get();
+            assertThat(ExactObjectRangeTransfer.digestReservedRevision(accessor, location, revision, "part",
+                    content.length)).isEqualTo(Sha256Digests.sha256Hex(content));
+            assertThat(http.heads).hasValue(heads + 1);
+            assertThat(http.lastHeadVersion).isEqualTo(revision.versionId());
+            assertThat(http.gets).hasValue(4);
         }
     }
 }

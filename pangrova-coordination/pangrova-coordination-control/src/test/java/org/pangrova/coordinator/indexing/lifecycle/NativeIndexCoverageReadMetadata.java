@@ -4,6 +4,7 @@ import org.pangrova.connector.api.enums.FieldIdStability;
 import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.connector.api.enums.TableDeclarationEvidence;
 import org.pangrova.connector.api.index.SnapshotAwareMetadata;
+import org.pangrova.connector.api.index.SnapshotDataFile;
 import org.pangrova.connector.api.index.ConnectorIndexCapabilities;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.table.ColumnHandle;
@@ -34,10 +35,17 @@ import static org.assertj.core.api.Assertions.assertThat;
 final class NativeIndexCoverageReadMetadata implements ConnectorMetadata {
     private final QualifiedTableName name;
     private final SnapshotAwareMetadata snapshots;
+    private final boolean selectedInventoryAvailable;
 
     NativeIndexCoverageReadMetadata(QualifiedTableName name, SnapshotAwareMetadata snapshots) {
+        this(name, snapshots, true);
+    }
+
+    NativeIndexCoverageReadMetadata(QualifiedTableName name, SnapshotAwareMetadata snapshots,
+            boolean selectedInventoryAvailable) {
         this.name = name;
         this.snapshots = snapshots;
+        this.selectedInventoryAvailable = selectedInventoryAvailable;
     }
 
     static String ownerIdentity() {
@@ -50,6 +58,13 @@ final class NativeIndexCoverageReadMetadata implements ConnectorMetadata {
             @Override
             public Optional<SnapshotAwareMetadata> getSnapshotAwareMetadata(String schema, String table) {
                 return Optional.of(snapshots);
+            }
+
+            @Override
+            public Optional<List<SnapshotDataFile>> selectedScalarFiles(ConnectorReadSelection source) {
+                if (!selectedInventoryAvailable) return Optional.empty();
+                validateSelectedSourceOwner(source);
+                return Optional.of(snapshots.listFilesAtSnapshot(((Handle) source.handle()).snapshot()));
             }
 
             @Override

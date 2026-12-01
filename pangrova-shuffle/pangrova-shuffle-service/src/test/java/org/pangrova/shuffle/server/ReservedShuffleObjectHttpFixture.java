@@ -6,13 +6,12 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.profile.StorageProfile;
-import org.pangrova.filesystem.s3.object.S3ObjectStoreAccessor;
-import org.pangrova.filesystem.s3.object.S3SdkClients;
+import org.pangrova.filesystem.s3.object.S3ObjectStoreAccessorProvider;
+import org.pangrova.testing.testkit.file.S3UploadWire;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
-import software.amazon.awssdk.core.checksums.RequestChecksumCalculation;
-import software.amazon.awssdk.services.s3.S3Client;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.URI;
@@ -23,7 +22,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 final class ReservedShuffleObjectHttpFixture implements AutoCloseable {
     private final HttpServer server;
-    private final S3Client client;
+    private final S3ObjectStoreAccessorProvider provider;
     private final Map<String, byte[]> revisions = new ConcurrentHashMap<>();
     final AtomicInteger puts = new AtomicInteger();
     final AtomicInteger deletes = new AtomicInteger();
@@ -45,13 +44,9 @@ final class ReservedShuffleObjectHttpFixture implements AutoCloseable {
         var profile = new StorageProfile("shuffle", StorageType.S3, "bucket", "warehouse",
                 endpoint.toString(), "us-east-1", Map.of(), Map.of("path-style-access", "true"));
         location = new ObjectLocation(profile, "warehouse");
-        var builder = S3SdkClients.syncBuilder("us-east-1", endpoint, true, StaticCredentialsProvider.create(
+        provider = new S3ObjectStoreAccessorProvider(StaticCredentialsProvider.create(
                 AwsBasicCredentials.create("local", "fixture")));
-        builder.serviceConfiguration(software.amazon.awssdk.services.s3.S3Configuration.builder()
-                .pathStyleAccessEnabled(true).chunkedEncodingEnabled(false).build());
-        client = S3SdkClients.openSync(builder.requestChecksumCalculation(RequestChecksumCalculation.WHEN_REQUIRED),
-                profile);
-        storage = S3ObjectStoreAccessor.forScopedClient(client, profile);
+        storage = provider.accessor(profile);
     }
 
     private void serve(HttpExchange exchange) throws IOException {
@@ -65,7 +60,9 @@ final class ReservedShuffleObjectHttpFixture implements AutoCloseable {
                 exchange.getResponseBody().write(xml);
             } else if ("PUT".equals(exchange.getRequestMethod())) {
                 String version = "v" + puts.incrementAndGet();
-                revisions.put(key + "?versionId=" + version, exchange.getRequestBody().readAllBytes());
+                var content = new ByteArrayOutputStream();
+                S3UploadWire.read(exchange, content);
+                revisions.put(key + "?versionId=" + version, content.toByteArray());
                 if (!loseReply) {
                     exchange.getResponseHeaders().set("x-amz-version-id", version);
                     exchange.sendResponseHeaders(200, -1);
@@ -127,7 +124,7 @@ final class ReservedShuffleObjectHttpFixture implements AutoCloseable {
     @Override
     public void close() {
         try {
-            client.close();
+            provider.close();
         } finally {
             server.stop(0);
         }

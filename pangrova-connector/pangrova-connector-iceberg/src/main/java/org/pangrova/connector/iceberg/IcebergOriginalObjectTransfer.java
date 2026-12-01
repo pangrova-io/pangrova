@@ -2,20 +2,17 @@ package org.pangrova.connector.iceberg;
 
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 
 import java.io.IOException;
 import java.io.InputStream;
-import java.util.HexFormat;
 import java.util.Objects;
 
 /** Shared provider-neutral single original PUT and bounded exact historical read-back. No owner acquisition. */
 final class IcebergOriginalObjectTransfer {
-    private static final int RANGE_BYTES = 8 * 1024 * 1024;
-    private static final int BUFFER_BYTES = 64 * 1024;
-
     @FunctionalInterface
     interface Upload {
         CatalogObjectMembership.Receipt upload(String uri, InputStream input, long size, String sha256)
@@ -69,7 +66,7 @@ final class IcebergOriginalObjectTransfer {
         if (original == null) throw new IOException("Iceberg original acknowledged object is unavailable");
         String relative = objects.require(uri, original);
         if (size != original.sizeBytes()) throw new IOException("Iceberg acknowledged object size differs");
-        var observed = digest(relative, original);
+        var observed = ExactObjectRangeTransfer.digestReservedRevision(storage, location, original, relative, size);
         if (!Sha256Digests.equalSha256(sha256, observed)) {
             throw new IOException("Iceberg retained object bytes differ from the authored draft");
         }
@@ -77,28 +74,4 @@ final class IcebergOriginalObjectTransfer {
                 original.sizeBytes(), observed);
     }
 
-    private String digest(String relative, ExactObjectRevision revision) throws IOException {
-        var stat = storage.statReservedRevision(location, revision);
-        if (!relative.equals(stat.path()) || !revision.versionId().equals(stat.immutableVersionId())
-                || revision.sizeBytes() != stat.size()) {
-            throw new IOException("Iceberg original PUT version is unavailable");
-        }
-        var digest = Sha256Digests.sha256();
-        byte[] buffer = new byte[BUFFER_BYTES];
-        for (long offset = 0; offset < revision.sizeBytes();) {
-            long range = Math.min(RANGE_BYTES, revision.sizeBytes() - offset);
-            try (var input = storage.openRevisionRange(location, revision, offset, range)) {
-                long remaining = range;
-                while (remaining > 0) {
-                    int bytes = input.read(buffer, 0, (int) Math.min(buffer.length, remaining));
-                    if (bytes <= 0) throw new IOException("Incomplete exact Iceberg object range");
-                    digest.update(buffer, 0, bytes);
-                    remaining -= bytes;
-                }
-                if (input.read() != -1) throw new IOException("Iceberg exact object range exceeded its size");
-            }
-            offset += range;
-        }
-        return HexFormat.of().formatHex(digest.digest());
-    }
 }

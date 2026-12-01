@@ -6,6 +6,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ReservedMultipartUpload;
 import org.pangrova.filesystem.api.object.UploadedPart;
@@ -16,6 +17,7 @@ import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.http.apache5.Apache5HttpClient;
 import software.amazon.awssdk.services.s3.S3Client;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
@@ -87,6 +89,33 @@ class S3ReservedMultipartTlsTest {
             assertThat(fixture.protocol.calls()).containsExactly("versioning", "initiate", "part-1", "part-2", "complete",
                     "head:" + VERSION, "range:" + VERSION, "range:" + VERSION);
             assertThat(fixture.protocol.negotiated()).containsExactly("CRC32/FULL_OBJECT", "CRC32", "CRC32", "FULL_OBJECT");
+            int before = fixture.protocol.calls().size();
+            try (var client = fixture.client()) {
+                assertThat(ExactObjectRangeTransfer.digestReservedRevision(fixture.store(client), fixture.location,
+                        acknowledgement, PATH, TOTAL)).isEqualTo(expectedSha256());
+            }
+            assertThat(fixture.protocol.calls().subList(before, fixture.protocol.calls().size()))
+                    .containsExactly("head:" + VERSION, "range:" + VERSION, "range:" + VERSION);
+            assertThat(fixture.protocol.requests().stream().filter(request -> "GET".equals(request.method())
+                    && request.rangeBytes() > 0).map(S3VersionedMultipartFixture.Request::rangeBytes).toList())
+                    .endsWith(FIRST, TAIL);
+            fixture.requireSignedOwner();
+        }
+    }
+
+    @Test
+    void reservedSingleAcknowledgementReadbackUsesOnlyItsOriginalVersion() throws Exception {
+        try (var fixture = new Fixture(directory); var client = fixture.client()) {
+            var store = fixture.store(client);
+            byte[] original = {1, 2, 3, 4};
+            var receipt = store.putReservedRevision(fixture.location, PATH, new ByteArrayInputStream(original),
+                    original.length, null);
+            assertThat(receipt.versionId()).isEqualTo(VERSION);
+            int before = fixture.protocol.calls().size();
+            assertThat(ExactObjectRangeTransfer.digestReservedRevision(store, fixture.location, receipt, PATH,
+                    original.length)).isEqualTo(Sha256Digests.sha256Hex(original));
+            assertThat(fixture.protocol.calls().subList(before, fixture.protocol.calls().size()))
+                    .containsExactly("head:" + VERSION, "range:" + VERSION);
             fixture.requireSignedOwner();
         }
     }

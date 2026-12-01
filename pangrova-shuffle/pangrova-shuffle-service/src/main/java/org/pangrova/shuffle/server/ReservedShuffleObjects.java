@@ -2,12 +2,12 @@ package org.pangrova.shuffle.server;
 
 import java.io.IOException;
 import java.io.InputStream;
-import java.util.HexFormat;
 import java.util.Objects;
 import java.util.UUID;
 
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.shuffle.server.ShuffleObjectPublications.Slot;
@@ -19,9 +19,6 @@ import org.pangrova.shuffle.server.ShuffleObjectPublications.Winner;
  * Not enabled as a storage mode until its terminal recovery and cloud gates are qualified.
  */
 final class ReservedShuffleObjects {
-    private static final int RANGE_BYTES = 8 * 1024 * 1024;
-    private static final int BUFFER_BYTES = 64 * 1024;
-
     private final ShuffleObjectPublications ledger;
     private final ObjectStoreAccessor storage;
     private final ObjectLocation location;
@@ -59,32 +56,9 @@ final class ReservedShuffleObjects {
     }
 
     private Winner verify(Slot slot, ExactObjectRevision receipt) throws IOException {
-        var stat = storage.statReservedRevision(location, receipt);
-        if (!slot.path().equals(stat.path()) || stat.size() != slot.size()
-                || !receipt.versionId().equals(stat.immutableVersionId())) {
-            throw new IOException("Provider did not verify exact submission identity");
-        }
-        var digest = Sha256Digests.sha256();
-        byte[] buffer = new byte[BUFFER_BYTES];
-        for (long offset = 0; offset < slot.size();) {
-            long range = Math.min(RANGE_BYTES, slot.size() - offset);
-            try (var input = storage.openRevisionRange(location, receipt, offset, range)) {
-                long remaining = range;
-                while (remaining > 0) {
-                    int n = input.read(buffer, 0, (int) Math.min(buffer.length, remaining));
-                    if (n <= 0) {
-                        throw new IOException("Incomplete historical shuffle object range");
-                    }
-                    digest.update(buffer, 0, n);
-                    remaining -= n;
-                }
-                if (input.read() != -1) {
-                    throw new IOException("Historical shuffle object exceeded its admitted range");
-                }
-            }
-            offset += range;
-        }
-        return ledger.publishVerified(slot, receipt, HexFormat.of().formatHex(digest.digest()));
+        String digest = ExactObjectRangeTransfer.digestReservedRevision(storage, location, receipt, slot.path(),
+                slot.size());
+        return ledger.publishVerified(slot, receipt, digest);
     }
 
     private ExactObjectRevision.Target requireWritableTarget(String path, long size) {

@@ -1,14 +1,22 @@
 package org.pangrova.filesystem.api.object;
 
 import org.junit.jupiter.api.Test;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.filesystem.api.profile.StorageProfile;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
+import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -155,6 +163,118 @@ class ExactObjectRangeTransferTest {
             release.countDown();
             pool.shutdownNow();
         }
+    }
+
+    @Test
+    void reservedReadbackHashesOnlyTheAcknowledgedVersionWithBoundedJoinedWindows() throws IOException {
+        int window = ExactObjectRangeTransfer.MAX_RANGE_BYTES;
+        byte[] bytes = new byte[window + 3];
+        Arrays.fill(bytes, (byte) 73);
+        assertReadback(new Readback(bytes), bytes.length, Sha256Digests.sha256Hex(bytes), List.of(0L, (long) window));
+        assertReadback(new Readback(new byte[0]), 0, Sha256Digests.sha256Hex(new byte[0]), List.of());
+    }
+
+    private static void assertReadback(Readback fixture, long size, String digest, List<Long> offsets) throws IOException {
+        assertThat(ExactObjectRangeTransfer.digestReservedRevision(fixture, fixture.location, fixture.receipt,
+                "file", size)).isEqualTo(digest);
+        assertThat(fixture.stats).isOne();
+        assertThat(fixture.offsets).isEqualTo(offsets);
+        assertThat(fixture.closes).isEqualTo(offsets.size());
+        assertThat(fixture.largestRead).isLessThanOrEqualTo(64 * 1024);
+    }
+
+    @Test
+    void reservedReadbackRejectsIdentityDriftBeforeAnyPayloadAndDoesNotReadLatest() {
+        var fixture = new Readback(new byte[] {1, 2, 3});
+        assertThatThrownBy(() -> ExactObjectRangeTransfer.digestReservedRevision(fixture, fixture.location,
+                fixture.receipt, "different", 3)).isInstanceOf(IOException.class);
+        assertThatThrownBy(() -> ExactObjectRangeTransfer.digestReservedRevision(fixture, fixture.location,
+                fixture.receipt, "file", 4)).isInstanceOf(IOException.class);
+        assertThat(fixture.stats).isZero();
+        fixture.observedVersion = "other";
+        assertThatThrownBy(() -> ExactObjectRangeTransfer.digestReservedRevision(fixture, fixture.location,
+                fixture.receipt, "file", 3)).isInstanceOf(IOException.class);
+        assertThat(fixture.stats).isOne();
+        assertThat(fixture.offsets).isEmpty();
+    }
+
+    @Test
+    void incompleteOrUnjoinedReservedResponseNeverStartsTheNextWindow() {
+        for (boolean closeFails : List.of(false, true)) {
+            var fixture = new Readback(new byte[ExactObjectRangeTransfer.MAX_RANGE_BYTES + 3]);
+            fixture.closeFails = closeFails;
+            fixture.shortBody = !closeFails;
+            assertThatThrownBy(() -> ExactObjectRangeTransfer.digestReservedRevision(fixture, fixture.location,
+                    fixture.receipt, "file", fixture.bytes.length)).isInstanceOf(IOException.class);
+            assertThat(fixture.stats).isOne();
+            assertThat(fixture.offsets).containsExactly(0L);
+            assertThat(fixture.closes).isOne();
+        }
+    }
+
+    /** Pure body/window oracle; actual provider SDK regressions exercise the same physical helper. */
+    private static final class Readback implements ObjectStoreAccessor {
+        private final ObjectLocation location = new ObjectLocation(new StorageProfile("fixture", StorageType.S3,
+                "bucket", "objects", "https://fixture.invalid", "us-east-1", Map.of(), Map.of()), "objects");
+        private final byte[] bytes;
+        private final ExactObjectRevision receipt;
+        private final List<Long> offsets = new ArrayList<>();
+        private String observedVersion = "original";
+        private int stats;
+        private int closes;
+        private int largestRead;
+        private boolean shortBody;
+        private boolean closeFails;
+
+        private Readback(byte[] bytes) {
+            this.bytes = bytes;
+            receipt = location.exactRevision("file", "original", bytes.length);
+        }
+
+        @Override public StorageType storageType() { return StorageType.S3; }
+        @Override public FileStat statReservedRevision(ObjectLocation selected, ExactObjectRevision original) {
+            assertThat(selected).isEqualTo(location);
+            assertThat(original).isEqualTo(receipt);
+            stats++;
+            return new FileStat("file", bytes.length, Instant.EPOCH, null, null, observedVersion, null,
+                    observedVersion);
+        }
+        @Override public InputStream openRevisionRange(ObjectLocation selected, ExactObjectRevision original,
+                long offset, long length) {
+            assertThat(selected).isEqualTo(location);
+            assertThat(original).isEqualTo(receipt);
+            assertThat(length).isBetween(1L, (long) ExactObjectRangeTransfer.MAX_RANGE_BYTES);
+            offsets.add(offset);
+            int count = Math.toIntExact(length) - (shortBody ? 1 : 0);
+            return new ByteArrayInputStream(bytes, Math.toIntExact(offset), count) {
+                @Override public synchronized int read(byte[] buffer, int start, int length) {
+                    largestRead = Math.max(largestRead, length);
+                    return super.read(buffer, start, length);
+                }
+                @Override public void close() throws IOException {
+                    closes++;
+                    if (closeFails) throw new IOException("Incomplete joined response close");
+                }
+            };
+        }
+        @Override public FileStat head(ObjectLocation selected, String path) { throw unwanted(); }
+        @Override public InputStream openRange(ObjectLocation selected, String path, long offset, long length,
+                String version) { throw unwanted(); }
+        @Override public FileStat put(ObjectLocation selected, String path, InputStream data, long size,
+                String contentType) { throw unwanted(); }
+        @Override public MultipartUpload beginMultipart(ObjectLocation selected, String path, String contentType) {
+            throw unwanted();
+        }
+        @Override public UploadedPart uploadPart(MultipartUpload upload, int part, InputStream data, long size) {
+            throw unwanted();
+        }
+        @Override public FileStat completeMultipart(MultipartUpload upload, List<UploadedPart> parts) { throw unwanted(); }
+        @Override public void abortMultipart(MultipartUpload upload) { throw unwanted(); }
+        @Override public FileListing list(ObjectLocation selected, String prefix, String token, int pageSize) {
+            throw unwanted();
+        }
+        @Override public void delete(ObjectLocation selected, String path, String version) { throw unwanted(); }
+        private static AssertionError unwanted() { return new AssertionError("Unexpected non-historical operation"); }
     }
 
     private static final class ObservedSink extends ByteArrayOutputStream {

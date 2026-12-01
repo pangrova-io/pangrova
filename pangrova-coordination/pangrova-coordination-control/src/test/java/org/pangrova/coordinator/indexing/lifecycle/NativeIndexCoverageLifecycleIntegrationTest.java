@@ -710,13 +710,17 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
     }
 
     static CatalogRegistry registry(SnapshotAwareMetadata snapshots) {
+        return registry(snapshots, true);
+    }
+
+    static CatalogRegistry registry(SnapshotAwareMetadata snapshots, boolean inventoryAvailable) {
         CatalogDescriptor descriptor = new CatalogDescriptor(
                 TABLE.catalog(), CatalogType.CONNECTOR, "fixture", CatalogState.ACTIVE,
                 Map.of(), "", Set.of());
         var connector = new Connector() {
             @Override
             public ConnectorMetadata getMetadata(ConnectorSession session) {
-                return new NativeIndexCoverageReadMetadata(TABLE, snapshots);
+                return new NativeIndexCoverageReadMetadata(TABLE, snapshots, inventoryAvailable);
             }
 
             @Override

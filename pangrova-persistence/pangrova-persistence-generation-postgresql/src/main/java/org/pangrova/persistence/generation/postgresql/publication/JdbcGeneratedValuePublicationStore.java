@@ -320,15 +320,6 @@ public final class JdbcGeneratedValuePublicationStore
                     update(digest, output.scope().name());
                     update(digest, output.encryptionKeyRef());
                 });
-        if (outputs.stream().anyMatch(output -> !output.s3VersionId().isEmpty())) {
-            update(digest, "artifact-storage-receipts-v1");
-            outputs.stream().sorted(Comparator.comparing(GenerationOutput::sourceObjectId)
-                            .thenComparingInt(GenerationOutput::ordinal).thenComparing(GenerationOutput::objectId))
-                    .forEach(output -> {
-                        update(digest, output.objectId());
-                        update(digest, output.s3VersionId());
-                    });
-        }
         GenerationRevisionDigest.updateManifest(digest, outputs);
         return HexFormat.of().formatHex(digest.digest());
     }
