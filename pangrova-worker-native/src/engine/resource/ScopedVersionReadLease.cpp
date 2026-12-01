@@ -54,26 +54,30 @@ RangeStatus ScopedVersionReadLease::readAt(uint64_t offset, std::span<uint8_t> d
   const auto taskUntil = deadline_->callDeadline();
   if (!taskUntil) return RangeStatus::DEADLINE;
   auto reservation = lease_->admit(destination.size(), std::min(until, *taskUntil));
-  auto status = reservation.status();
+  const auto currentStatus = [&] {
+    const auto status = reservation.status();
+    if (status != RangeStatus::OK) return status;
+    return deadline_->callDeadline() ? RangeStatus::OK : RangeStatus::DEADLINE;
+  };
+  auto status = currentStatus();
   if (status != RangeStatus::OK || destination.empty()) return status;
   ScopedRangeReadContext context;
   context.deadline = reservation.deadline();
-  context.stopped = [&] { return reservation.status() != RangeStatus::OK; };
+  context.stopped = [&] { return currentStatus() != RangeStatus::OK; };
   context.beforeCall = [&] {
-    if (!deadline_->callDeadline()) throw ScopedRangeReadError(RangeStatus::DEADLINE);
+    const auto current = currentStatus();
+    if (current != RangeStatus::OK) throw ScopedRangeReadError(current);
     reservation.startCall();
   };
   try {
     reader_->readRange(offset, destination.size(), reinterpret_cast<char*>(destination.data()), context);
     // Count the genuine completed backend bytes before releasing this drain owner.
     reservation.completeCall(destination.size());
-    status = reservation.status();
-    if (status == RangeStatus::OK && !deadline_->callDeadline()) status = RangeStatus::DEADLINE;
+    status = currentStatus();
     if (status != RangeStatus::OK) std::fill(destination.begin(), destination.end(), uint8_t{0});
     return status;
   } catch (const ScopedRangeReadError& failure) {
-    status = reservation.status();
-    if (status == RangeStatus::OK && !deadline_->callDeadline()) status = RangeStatus::DEADLINE;
+    status = currentStatus();
     return status == RangeStatus::OK ? failure.status() : status;
   }
 }

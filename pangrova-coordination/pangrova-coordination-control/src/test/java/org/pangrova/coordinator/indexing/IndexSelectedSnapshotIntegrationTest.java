@@ -118,7 +118,16 @@ class IndexSelectedSnapshotIntegrationTest {
         exercisePaimon(SharedPostgresContainer.migratedDataSource("index_selected_paimon"));
     }
 
+    @Test
+    void largeIcebergSelectedPlanKeepsExactHintsInSplitOrder() throws Exception {
+        exerciseIceberg(SharedPostgresContainer.migratedDataSource("index_large_selected_iceberg"), 128);
+    }
+
     void exerciseIceberg(DataSource source) throws Exception {
+        exerciseIceberg(source, 2);
+    }
+
+    private void exerciseIceberg(DataSource source, int totalFiles) throws Exception {
         try (var catalog = new HadoopCatalog(new org.apache.hadoop.conf.Configuration(),
                 directory.resolve("iceberg").toUri().toString())) {
             catalog.createNamespace(org.apache.iceberg.catalog.Namespace.of("db"));
@@ -128,29 +137,41 @@ class IndexSelectedSnapshotIntegrationTest {
                     new org.apache.iceberg.hadoop.HadoopFileIO(new org.apache.hadoop.conf.Configuration()), Set.of());
             appendIceberg(table, 10L);
             var old = selected(connector, "old-iceberg");
-            appendIceberg(table, 20L);
+            appendIcebergBatch(table, 20L, totalFiles - 1);
             var current = selected(connector, "new-iceberg");
-            exercise(source, connector, "iceberg", old, current);
+            exercise(source, connector, "iceberg", old, current, totalFiles);
         }
     }
 
+    @Test
+    void largePaimonSelectedPlanKeepsExactHintsInSplitOrder() throws Exception {
+        exercisePaimon(SharedPostgresContainer.migratedDataSource("index_large_selected_paimon"), 128);
+    }
+
     void exercisePaimon(DataSource source) throws Exception {
+        exercisePaimon(source, 2);
+    }
+
+    private void exercisePaimon(DataSource source, int totalFiles) throws Exception {
         var options = new Options();
         String warehouse = directory.resolve("paimon").toUri().toString();
         options.setString("warehouse", warehouse);
         var tableId = Identifier.create("db", "items");
         try (var catalog = CatalogFactory.createCatalog(CatalogContext.create(options))) {
             catalog.createDatabase("db", false);
-            catalog.createTable(tableId, org.apache.paimon.schema.Schema.newBuilder().column("id", DataTypes.BIGINT())
+            boolean partitioned = totalFiles > 2;
+            var schema = org.apache.paimon.schema.Schema.newBuilder().column("id", DataTypes.BIGINT())
                     .option("bucket", "-1").option("file.format", "parquet")
-                    .option("compaction.min.file-num", "50").build(), false);
+                    .option("compaction.min.file-num", "50");
+            if (partitioned) schema.column("part", DataTypes.BIGINT()).partitionKeys("part");
+            catalog.createTable(tableId, schema.build(), false);
             var connector = new PaimonConnectorFactory().create("cat", Map.of("warehouse", warehouse,
                     "temp-dir", directory.resolve("spill").toString()), Optional::empty);
-            appendPaimon(catalog.getTable(tableId), 10L);
+            appendPaimonBatch(catalog.getTable(tableId), 10L, 1, partitioned);
             var old = selected(connector, "old-paimon");
-            appendPaimon(catalog.getTable(tableId), 20L);
+            appendPaimonBatch(catalog.getTable(tableId), 20L, totalFiles - 1, partitioned);
             var current = selected(connector, "new-paimon");
-            exercise(source, connector, "paimon", old, current);
+            exercise(source, connector, "paimon", old, current, totalFiles);
         }
     }
 
@@ -371,9 +392,9 @@ class IndexSelectedSnapshotIntegrationTest {
     }
 
     private void exercise(DataSource dataSource, Connector connector, String type,
-                          Selected old, Selected current) throws Exception {
+                          Selected old, Selected current, int totalFiles) throws Exception {
         assertThat(old.splits()).hasSize(1);
-        assertThat(current.splits()).hasSize(2);
+        assertThat(current.splits()).hasSize(totalFiles);
         assertThat(current.splits().stream().flatMap(split -> split.dataFilePaths().stream()).toList())
                 .containsAll(old.splits().get(0).dataFilePaths());
         assertThat(old.snapshot()).isNotEqualTo(current.snapshot());
@@ -420,9 +441,14 @@ class IndexSelectedSnapshotIntegrationTest {
                             current.snapshot(), 1, 1, List.of(
                                     new org.pangrova.connector.api.index.statistics.FileColumnStatistics(
                                             "id", 999L, 999L, 0, 1, 1, 1)))));
-            try (var filter = new IndexSplitFilter(indexes, new IndexEvalConfig(null, 10000, 0))) {
+            try (var filter = new IndexSplitFilter(indexes, new IndexEvalConfig(null, 10000, 8));
+                    var serial = new IndexSplitFilter(indexes, new IndexEvalConfig(null, 10000, 0))) {
                 var fetcher = new IndexAwareSplitFetcher(registry, filter, indexes);
+                var serialFetcher = new IndexAwareSplitFetcher(registry, serial, indexes);
                 verifyExactSelection(fetcher, old, current, indexes.getIndexFileMappings(index.indexId()));
+                assertThat(canonicalHints(apply(fetcher, current, current.splits(), Map.of())))
+                        .containsExactlyElementsOf(canonicalHints(
+                                apply(serialFetcher, current, current.splits(), Map.of())));
                 // An unsupported binary envelope is not admitted even when
                 // writer, selected source and generation are unchanged.
                 try (var connection = dataSource.getConnection();
@@ -470,7 +496,7 @@ class IndexSelectedSnapshotIntegrationTest {
         assertThat(apply(fetcher, current, current.splits(), Map.of(TABLE.toString(),
                 Long.parseLong(old.snapshot())))).isSameAs(current.splits());
         var filtered = apply(fetcher, current, current.splits(), Map.of());
-        assertThat(filtered).hasSize(2).allSatisfy(split -> {
+        assertThat(filtered).hasSameSizeAs(current.splits()).allSatisfy(split -> {
             assertThat(split).isInstanceOf(IndexEvaluatedSplit.class);
             var evaluated = (IndexEvaluatedSplit) split;
             var wire = IndexEvalHintProtoCodec.withHints(CanonicalConnectorSplit.from(evaluated.unwrap()),
@@ -490,6 +516,14 @@ class IndexSelectedSnapshotIntegrationTest {
                 current.splits(), Map.of(), actor(), FileGranularity.WHOLE_OBJECT)).isSameAs(current.splits());
     }
 
+    private static List<com.google.protobuf.ByteString> canonicalHints(List<ConnectorSplit> splits) {
+        return splits.stream().map(split -> {
+            var evaluated = (IndexEvaluatedSplit) split;
+            return IndexEvalHintProtoCodec.withHints(CanonicalConnectorSplit.from(evaluated.unwrap()),
+                    evaluated.evalResult()).toByteString();
+        }).toList();
+    }
+
     private static List<ConnectorSplit> apply(IndexAwareSplitFetcher fetcher, Selected selected,
                                              List<ConnectorSplit> splits, Map<String, Long> overrides) {
         return fetcher.filterSelectedSplits(SCAN, List.of(selected.source()), splits, overrides,
@@ -502,23 +536,36 @@ class IndexSelectedSnapshotIntegrationTest {
                 new OtelExecutionTraceContextFactory().capture());
     }
 
-    private static void appendPaimon(org.apache.paimon.table.Table table, long value) throws Exception {
+    private static void appendPaimonBatch(org.apache.paimon.table.Table table, long start,
+            int count, boolean partitioned) throws Exception {
         var write = table.newBatchWriteBuilder();
         try (var writer = write.newWrite(); var commit = write.newCommit()) {
-            writer.write(GenericRow.of(value));
+            for (int n = 0; n < count; n++) {
+                long value = start + n;
+                writer.write(partitioned ? GenericRow.of(value, value) : GenericRow.of(value));
+            }
             commit.commit(writer.prepareCommit());
         }
     }
 
     private static void appendIceberg(Table table, long value) throws Exception {
-        String path = table.location() + "/data/" + value + ".parquet";
-        try (var out = Parquet.write(table.io().newOutputFile(path))
-                .schema(table.schema()).createWriterFunc(GenericParquetWriter::create).build()) {
-            var row = GenericRecord.create(table.schema());
-            row.setField("id", value);
-            out.add(row);
+        appendIcebergBatch(table, value, 1);
+    }
+
+    private static void appendIcebergBatch(Table table, long start, int count) throws Exception {
+        var append = table.newAppend();
+        for (int n = 0; n < count; n++) {
+            long value = start + n;
+            String path = table.location() + "/data/" + value + ".parquet";
+            try (var out = Parquet.write(table.io().newOutputFile(path))
+                    .schema(table.schema()).createWriterFunc(GenericParquetWriter::create).build()) {
+                var row = GenericRecord.create(table.schema());
+                row.setField("id", value);
+                out.add(row);
+            }
+            append.appendFile(DataFiles.builder(table.spec()).withPath(path).withFormat("parquet")
+                    .withRecordCount(1).withFileSizeInBytes(table.io().newInputFile(path).getLength()).build());
         }
-        table.newAppend().appendFile(DataFiles.builder(table.spec()).withPath(path).withFormat("parquet")
-                .withRecordCount(1).withFileSizeInBytes(table.io().newInputFile(path).getLength()).build()).commit();
+        append.commit();
     }
 }

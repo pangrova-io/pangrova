@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import tempfile
 import subprocess
+import selectors
 import sys
 import threading
 import urllib.parse
@@ -16,6 +17,7 @@ admitted, release = threading.Event(), threading.Event()
 seen = []
 seen_stat = []
 joined_owner = sys.argv[2] == "joined-owner"
+deadline_narrow = sys.argv[2] == "deadline-narrow"
 cname = sys.argv[2].startswith("cname-")
 
 
@@ -63,6 +65,14 @@ class Service(http.server.BaseHTTPRequestHandler):
             if key == "blocked":
                 admitted.set()
             release.wait(30)
+            if deadline_narrow:
+                # Resume the genuine original response after the task deadline
+                # was narrowed. A stopped client may already have joined.
+                try:
+                    self.wfile.write(b"\x02\x03\x04")
+                    self.wfile.flush()
+                except OSError:
+                    pass
 
     def do_HEAD(self):
         if not joined_owner:
@@ -115,6 +125,32 @@ if joined_owner:
                 release.set()
                 if proc.poll() is None:
                     proc.kill()
+    sys.exit(0)
+
+
+if deadline_narrow:
+    with (
+        server(Service) as (port, ca),
+        subprocess.Popen([sys.argv[1], port, ca, sys.argv[2]], stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, text=True) as proc,
+    ):
+        try:
+            assert admitted.wait(10), "exact range never reached the TLS server"
+            proc.stdin.write("narrow\n")
+            proc.stdin.flush()
+            with selectors.DefaultSelector() as ready:
+                ready.register(proc.stdout, selectors.EVENT_READ)
+                assert ready.select(10), "task deadline observation never completed"
+                assert proc.stdout.readline().strip() == "narrowed"
+            release.set()
+            output, _ = proc.communicate(timeout=12)
+            print(output, end="")
+            assert proc.returncode == 0, proc.returncode
+            assert seen == ["blocked"], seen
+        finally:
+            release.set()
+            if proc.poll() is None:
+                proc.kill()
     sys.exit(0)
 
 

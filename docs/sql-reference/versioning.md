@@ -264,6 +264,12 @@ are not admitted.
   through the shared Native export path. PUBLISH may return before export
   completion; wait for durable PUBLISHED state.
 
+The `DESCRIBE TRAINING DATASET` result appends `source_versions_json`, a
+VARCHAR containing the canonical nonempty JSON array of authorized logical
+source IDs, formats and exact snapshots, matching the Dataset status REST
+projection. This is metadata only; it contains no physical locations or
+read grants and does not imply that a version is readable.
+
 Read via the [Dataset REST routes](../getting-started/clients/rest-api.md#versioned-dataset-reads)
 or [Python Dataset reader](../getting-started/clients/python-training.md).
 A version is immutable; publish a new version to change its selection,

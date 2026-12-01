@@ -6,6 +6,7 @@
 #include "pangrova/protocol/v2/task.pb.h"
 
 #include <sys/resource.h>
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <future>
@@ -29,6 +30,23 @@ template <typename Call> bool rejected(Call&& call) {
   try { call(); return false; }
   catch (const std::invalid_argument&) { return true; }
 }
+
+class DeadlineContextProbe final : public ScopedObjectVersionReader {
+ public:
+  DeadlineContextProbe(std::promise<void>& entered, std::future<void>& released)
+      : entered_(entered), released_(released) {}
+  void readRange(uint64_t, uint64_t count, char* destination,
+      const ScopedRangeReadContext& context) const override {
+    context.beforeCall();
+    entered_.set_value();
+    released_.get();
+    if (context.stopped()) throw ScopedRangeReadError(RangeStatus::DEADLINE);
+    std::fill_n(destination, count, char{7});
+  }
+ private:
+  std::promise<void>& entered_;
+  std::future<void>& released_;
+};
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -81,6 +99,54 @@ int main(int argc, char** argv) {
   openingLease = std::make_shared<StorageReadLease>(openingBudget, Clock::now() + 10s, 1, 4);
   openingLease->revokeAndDrain();
   if (!checkOpen(RangeStatus::REVOKED)) return 42;
+  if (operation == "deadline-context" || operation == "deadline-narrow") {
+    const bool local = operation == "deadline-context";
+    auto task = fixture(endpoint, true, "blocked", "old", 4);
+    auto common = std::make_shared<TaskObjectReadBudget>(4);
+    auto owner = std::make_shared<StorageReadLease>(common, Clock::now() + 90s, 1, 4);
+    std::promise<void> entered, release;
+    auto observed = entered.get_future(), released = release.get_future();
+    auto object = [&] {
+      if (!local) return make(task, owner);
+      return ScopedVersionReadLease::open(task, 0, owner,
+          [&](const auto&, const auto&, const auto&) {
+            return std::make_unique<DeadlineContextProbe>(entered, released);
+          });
+    }();
+    auto anchored = common->requireExactReadDeadline(task.deadline_epoch_ms());
+    std::array<uint8_t, 4> dst{};
+    auto active = std::async(std::launch::async, [&] { return object.readAt(0, dst, Clock::now() + 30s); });
+    bool started;
+    if (local) {
+      started = observed.wait_for(2s) == std::future_status::ready;
+    } else {
+      std::string cmd;
+      // The TLS fixture sends this only after a real signed GET begins.
+      started = bool(std::getline(std::cin, cmd)) && cmd == "narrow";
+    }
+    const bool activeOwner = started && common->activeReads() == 1 && common->requestedBytes() == 4;
+    // A deterministic forward wall observation retires this same original
+    // task allowance while the provider owns its in-flight call.
+    const bool expired = anchored && !anchored->callDeadline(
+        static_cast<int64_t>(task.deadline_epoch_ms()), Clock::now());
+    if (local) release.set_value();
+    else std::cout << "narrowed" << std::endl;  // Allow the TLS response to finish normally.
+    const auto result = active.get();
+    const auto stats = common->snapshot();
+    if (!activeOwner || !expired || result != RangeStatus::DEADLINE || dst != std::array<uint8_t, 4>{}
+        || common->activeReads() != 0 || stats.requested_bytes != 4 || stats.returned_bytes != 0
+        || stats.payload_calls != 1 || stats.failed_calls != 1
+        || object.readAt(0, dst, deadline()) != RangeStatus::DEADLINE || common->requestedBytes() != 4) {
+      std::cerr << "Narrowed task read was not stopped within the active provider context: returned="
+                << stats.returned_bytes << " failed=" << stats.failed_calls << " calls=" << stats.payload_calls
+                << " active=" << common->activeReads() << '\n';
+      return 61;
+    }
+    owner->revokeAndDrain();
+    std::cout << "PASS " << (local ? "local callback" : "actual OSS TLS")
+              << " observes the original narrowed task deadline during joined read; one failed call, no returned bytes.\n";
+    return 0;
+  }
   if (operation == "lifecycle" || operation == "task-cancel"
       || operation == "cname-lifecycle" || operation == "cname-task-cancel") {
     const bool cancel_task = operation.ends_with("task-cancel");

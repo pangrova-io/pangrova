@@ -1,6 +1,7 @@
 // Copyright (c) Pangrova contributors. All rights reserved.
 // Licensed under the Apache License, Version 2.0.
 
+#include <folly/ScopeGuard.h>
 #include <gtest/gtest.h>
 #include "CanonicalTestPlan.h"
 #include "velox/expression/FunctionRegistrySnapshot.h"
@@ -268,8 +269,9 @@ TEST_F(GeneratedValuesOverlayExecutionTest,
     const auto converter_registry =
         facebook::velox::exec::FunctionRegistrySnapshot::capture();
     VeloxPlanConverter converter(converter_registry);
+    auto read_context = readContext(binding);
     auto converted = converter.convert(overlayPlan(), {split},
-                                       {{binding.plan_node_id(), binding}}, readContext(binding));
+                                       {{binding.plan_node_id(), binding}}, read_context);
     auto overlay =
         std::dynamic_pointer_cast<const GeneratedValuesOverlayNode>(converted);
     ASSERT_NE(overlay, nullptr);
@@ -293,6 +295,7 @@ TEST_F(GeneratedValuesOverlayExecutionTest,
     EXPECT_EQ(executable->config().get(), overlay->config().get());
 
     std::mutex output_mutex;
+    bool accepting_outputs = true;
     std::vector<facebook::velox::RowVectorPtr> outputs;
     auto query_context = facebook::velox::core::QueryCtx::create(
         pangrova::jni::globalExecutor().get(),
@@ -307,10 +310,27 @@ TEST_F(GeneratedValuesOverlayExecutionTest,
             facebook::velox::ContinueFuture*) {
           if (output) {
             std::lock_guard<std::mutex> lock(output_mutex);
-            outputs.push_back(std::move(output));
+            if (accepting_outputs) outputs.push_back(std::move(output));
           }
           return facebook::velox::exec::BlockingReason::kNotBlocked;
         });
+    // Terminal task state does not prove that all executor-owned drivers
+    // released their plan and its immutable artifact pins.
+    auto release = folly::makeGuard([&] {
+      read_context->read_budget->requestCancel();
+      task->requestCancel().wait();
+      read_context->read_budget->stopAndDrain();
+      // Release result vectors before the task's query pool, including on an
+      // assertion failure. Late callbacks cannot retain another output.
+      {
+        std::lock_guard<std::mutex> lock(output_mutex);
+        accepting_outputs = false;
+        outputs.clear();
+      }
+      auto deleted = task->taskDeletionFuture();
+      task.reset();
+      deleted.wait();
+    });
     // A parallelizable ValuesNode is replicated once per driver. Use one driver
     // so the fixture models one physical source scan rather than duplicate
     // input.
@@ -335,9 +355,6 @@ TEST_F(GeneratedValuesOverlayExecutionTest,
         EXPECT_FLOAT_EQ(elements.valueAt<float>(arrays->offsetAt(1) + 1), 2.0F);
       }
     }
-    // Output vectors use the task's query pool. Release all consumers before
-    // Task destroys that pool, matching the production output-drain ordering.
-    outputs.clear();
   }
 }
 
@@ -434,6 +451,12 @@ TEST_F(GeneratedValuesOverlayExecutionTest,
            facebook::velox::ContinueFuture*) {
           return facebook::velox::exec::BlockingReason::kNotBlocked;
         });
+    auto release = folly::makeGuard([&] {
+      task->requestCancel().wait();
+      auto deleted = task->taskDeletionFuture();
+      task.reset();
+      deleted.wait();
+    });
     task->start(1);
     task->taskCompletionFuture().wait();
     return task->errorMessage();

@@ -136,8 +136,7 @@ public final class IndexSplitFilter implements AutoCloseable {
                 indexFileMappings, querySnapshotToken,
                 fileStatistics, limitK, null);
 
-        boolean parallel = evalPool != null
-                && (long) splits.size() * effectiveHints.size() > PARALLEL_THRESHOLD;
+        boolean parallel = shouldParallelize(splits.size(), effectiveHints.size(), nativeEvaluator, fileStatistics);
 
         long evalStart = System.currentTimeMillis();
         List<ConnectorSplit> result = parallel
@@ -157,6 +156,17 @@ public final class IndexSplitFilter implements AutoCloseable {
         }
 
         return result;
+    }
+
+    private boolean shouldParallelize(int splitCount, int hintCount,
+            NativeIndexEvaluator evaluator, Map<String, List<FileColumnStatistics>> fileStatistics) {
+        // Ordinary dispatch with no qualified L0/L1 evidence only frames
+        // already-admitted L2 hints in memory. Do not enqueue one future per
+        // split for that work; actual L1 evaluation and explicit zero-wait
+        // timeout keep the existing pool path.
+        boolean hintsOnly = evaluator == null && evalConfig.evalTimeoutMs() > 0
+                && (fileStatistics == null || fileStatistics.isEmpty());
+        return evalPool != null && !hintsOnly && (long) splitCount * hintCount > PARALLEL_THRESHOLD;
     }
 
     private boolean qualifiesSource(List<ConnectorSplit> splits, List<IndexHint> hints,
@@ -219,6 +229,7 @@ public final class IndexSplitFilter implements AutoCloseable {
         List<ConnectorSplit> result = new ArrayList<>(splits.size());
         int l0PruneCount = 0;
         for (ConnectorSplit split : splits) {
+            IndexEvaluationFailures.checkInterrupted();
             List<String> filePaths = split.indexPruningFilePaths();
             if (filePaths.isEmpty() || shouldSkipL1Eval(l0PruneCount, splits.size())) {
                 result.add(split);

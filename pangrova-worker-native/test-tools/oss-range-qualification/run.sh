@@ -65,6 +65,8 @@ sdk_archive="$build/lib/libalibabacloud-oss-cpp-sdk.a"
     "$sdk_archive" "${pb_libs[@]}" \
     -Wl,-rpath,"$(pkg-config --variable=libdir protobuf)" -lcurl -lssl -lcrypto -lpthread -o "$cache/oss-range-probe"
 export PYTHONDONTWRITEBYTECODE=1
+"$cache/oss-range-probe" 1 /dev/null deadline-context
+python3 "$here/lifecycle_fixture.py" "$cache/oss-range-probe" deadline-narrow
 python3 "$here/stable_fixture.py" "$cache/oss-range-probe"
 python3 "$here/lifecycle_fixture.py" "$cache/oss-range-probe" lifecycle
 python3 "$here/lifecycle_fixture.py" "$cache/oss-range-probe" task-cancel

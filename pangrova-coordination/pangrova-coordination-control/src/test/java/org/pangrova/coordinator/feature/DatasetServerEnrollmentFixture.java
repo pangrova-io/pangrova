@@ -12,6 +12,7 @@ import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadState;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReleaseAction;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.State;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.common.resilience.CircuitBreakerPolicy;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
@@ -19,6 +20,7 @@ import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner;
 import org.pangrova.coordinator.query.execution.QueryDispatcher;
 import org.pangrova.coordinator.query.execution.QueryDispatcherContext;
+import org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory;
 import org.pangrova.coordinator.query.execution.dispatch.StatementDispatcher;
 import org.pangrova.coordinator.query.execution.dispatch.StatementDispatcherContext;
 import org.pangrova.coordinator.query.security.AccessControlEnforcer;
@@ -35,6 +37,7 @@ import org.pangrova.metadata.schema.SchemaEvolutionValidator;
 import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.statement.CreateTrainingDatasetStatement;
 import org.pangrova.parser.api.ast.statement.PublishTrainingDatasetStatement;
+import org.pangrova.parser.syntax.AntlrSqlParser;
 import org.pangrova.persistence.ai.postgresql.feature.JdbcFeatureCatalogStore;
 import org.pangrova.persistence.ai.postgresql.feature.JdbcTrainingDatasetLifecycleStore;
 import org.pangrova.persistence.coordination.memory.membership.InMemoryWorkerRegistry;
@@ -54,6 +57,11 @@ import org.pangrova.planner.security.ColumnMaskApplier;
 import org.pangrova.planner.security.RowFilterApplier;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.query.lifecycle.QueryStateMachine;
+import org.pangrova.query.api.enums.StatementCategory;
+import org.pangrova.query.dispatch.StatementExecutionContext;
+import org.pangrova.query.dispatch.StatementResult;
+import org.pangrova.types.enums.PangrovaType;
+import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.scheduler.placement.TaskScheduler;
 import org.pangrova.scheduler.strategies.placement.LoadBalancedStrategy;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
@@ -203,6 +211,7 @@ final class DatasetServerEnrollmentFixture {
         assertThat(created.state()).isEqualTo(State.DEFINED);
         assertThat(created.definition().strategy()).isEqualTo(ReadStrategy.SNAPSHOT);
         assertThat(created.definition().source()).isEqualTo(first.source());
+        verifySqlDescription(service, caller, created, List.of(first.source(), second.source()));
         assertThat(relation.observedPolicies().get(second.source().id()).rowFilter()).hasValueSatisfying(
                 filter -> assertThat(filter).contains("0"));
         var members = store.sourceHolds(key);
@@ -240,6 +249,7 @@ final class DatasetServerEnrollmentFixture {
         var published = service.publish(new PublishTrainingDatasetStatement(scalar, 1), caller);
         assertThat(published.state()).isEqualTo(State.PUBLISHED);
         assertThat(published.readManifestSha256()).isPresent();
+        verifySqlDescription(service, caller, published, List.of(first.source()));
         release(fixture, published, Instant.now());
 
         Identifier wrong = Identifier.of("lake", "ml", "wrong_vector");
@@ -250,6 +260,36 @@ final class DatasetServerEnrollmentFixture {
 
         verifyRetainedMetadata(fixture, caller, created, relation, tracker, sdk);
         verifyTerminalMemberFailure(fixture, caller, query, selectors, until);
+    }
+
+    private static StatementResult describeSql(TrainingDatasetStatementService service, QuerySession caller, Key key) {
+        var factory = new MetadataExecutionFactory(Map.of());
+        TrainingDatasetMetadataTasks.register(factory, service);
+        var statement = new AntlrSqlParser().parse("DESCRIBE TRAINING DATASET "
+                + key.id().catalogName() + "." + key.id().schemaName() + "." + key.id().datasetName()
+                + " VERSION " + key.version());
+        return factory.execute(statement, new StatementExecutionContext(null, caller.queryId(), caller));
+    }
+
+    private static void verifySqlDescription(TrainingDatasetStatementService service, QuerySession caller,
+            Version expected, List<Source> sources) throws Exception {
+        var key = expected.definition().key();
+        var result = describeSql(service, caller, key);
+        assertThat(result.category()).isEqualTo(StatementCategory.SHOW);
+        assertThat(result.columnNames()).containsExactly("catalog_name", "schema_name", "dataset_name", "version",
+                "state", "read_strategy", "job_id", "generation", "manifest_sha256", "schema_sha256", "row_count",
+                "retention_until_epoch_ms", "source_versions_json");
+        assertThat(result.columnTypes()).containsEntry("source_versions_json", PangrovaType.VARCHAR);
+        assertThat(result.rows()).hasSize(1);
+        var row = result.rows().get(0);
+        assertThat(row.getString("state")).isEqualTo(expected.state().name());
+        assertThat(row.getString("manifest_sha256")).isEqualTo(expected.readManifestSha256().orElse(null));
+        var sourceVersions = sources.stream().map(source -> new TrainingDatasetStatementService.SourceVersion(
+                source.id(), source.format(), source.snapshot())).toList();
+        assertThat(service.describeVersion(key, caller).sourceVersions()).containsExactlyElementsOf(sourceVersions);
+        var json = JsonMapperFactory.create();
+        com.fasterxml.jackson.databind.JsonNode expectedJson = json.valueToTree(sourceVersions);
+        assertThat(json.readTree(row.getString("source_versions_json"))).isEqualTo(expectedJson);
     }
 
     private static void verifyHistoricalReplay(TrainingDatasetStatementService service,
@@ -303,6 +343,7 @@ final class DatasetServerEnrollmentFixture {
         var originalMembers = store.sourceHolds(key);
         var secondary = TrainingDatasetSourceRetention.name(originalMembers.get(1).hold().source());
         revokeSource(fixture.grants(), secondary);
+        assertThatThrownBy(() -> describeSql(service, caller, key)).isInstanceOf(AuthorizationDeniedException.class);
         assertThatThrownBy(() -> service.qualifyPublication(key, caller)).isInstanceOf(AuthorizationDeniedException.class);
         assertThat(store.find(key)).contains(created);
         assertThat(store.sourceHolds(key)).isEqualTo(originalMembers);
