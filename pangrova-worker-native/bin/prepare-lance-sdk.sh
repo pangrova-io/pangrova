@@ -111,18 +111,80 @@ verify_source() {
   done
   apply_patch_file "$source_dir" --reverse --check
 }
+# Retry only classified transport failures. A successful transfer is verified by
+# obtain_archive exactly once; a checksum or local filesystem error never retries.
+download_archive() {
+  local url="$1" output="$2" attempt status http_status delay
+  # At most 3 transfers of 120 seconds and 2/4 second backoff: 366 seconds.
+  local max_attempts=3
+  for ((attempt=1; attempt<=max_attempts; attempt++)); do
+    if http_status="$(curl --fail --location --silent --show-error \
+        --connect-timeout 30 --max-time 120 --write-out '%{http_code}' \
+        "$url" --output "$output")"; then
+      return 0
+    else
+      status=$?
+    fi
+    # This is a private staging file; never reuse a partial failed transfer.
+    rm -f -- "$output" || return "$?"
+    if (( attempt == max_attempts )); then
+      return "$status"
+    fi
+    case "$status" in
+      # Proxy/host DNS, connection, partial transfer, timeout, empty reply,
+      # send/receive interruption, or HTTP/2 stream interruption.
+      5|6|7|18|28|52|55|56|92) ;;
+      22)
+        case "$http_status" in
+          408|429|500|502|503|504) ;;
+          *) return "$status" ;;
+        esac
+        ;;
+      *) return "$status" ;;
+    esac
+    delay=$((2 ** attempt))
+    printf 'WARN: SDK archive transport failed (curl %s, HTTP %s); retry %s/%s in %ss\n' \
+      "$status" "${http_status:-000}" "$((attempt + 1))" "$max_attempts" "$delay" >&2
+    sleep "$delay" || return "$?"
+  done
+}
+
+# Patched path dependencies bypass Cargo's registry downloader. Keep verified
+# original archives independently of the extracted, repository-patched SDK.
 obtain_archive() {
-  local crate="$1" expected="$2" output="$3" cached
+  local crate="$1" expected="$2" output="$3" cached temporary
   local cache_root="${CARGO_HOME:-$HOME/.cargo}/registry/cache"
+  local owned_root="${PANGROVA_HOME:-$HOME/.pangrova}/lance-sdk-archives"
+  local owned_archive="$owned_root/$expected.crate"
+  [[ ! -e "$output" ]] || die "SDK archive staging output already exists: $crate"
+  mkdir -p "$owned_root" || return "$?"
+  [[ ! -e "$owned_archive" || -f "$owned_archive" ]] || die "SDK cache entry is not a file: $crate"
+  if [[ -f "$owned_archive" && "$(digest "$owned_archive")" == "$expected" ]]; then
+    cp "$owned_archive" "$output" || return "$?"
+    [[ "$(digest "$output")" == "$expected" ]] || die "Pinned SDK cache copy differs: $crate"
+    return 0
+  fi
   for cached in "$cache_root"/*/"$crate-$version.crate"; do
     if [[ -f "$cached" && "$(digest "$cached")" == "$expected" ]]; then
-      cp "$cached" "$output"
-      return
+      cp "$cached" "$output" || return "$?"
+      break
     fi
   done
-  curl --fail --location --silent --show-error \
-    "https://static.crates.io/crates/$crate/$crate-$version.crate" --output "$output"
-  [[ "$(digest "$output")" == "$expected" ]] || die "Pinned SDK archive checksum differs: $crate"
+  if [[ ! -f "$output" ]]; then
+    download_archive "https://static.crates.io/crates/$crate/$crate-$version.crate" "$output" || return "$?"
+  fi
+  if [[ "$(digest "$output")" != "$expected" ]]; then
+    rm -f -- "$output" || return "$?"
+    die "Pinned SDK archive checksum differs: $crate"
+  fi
+  # Publish only verified bytes, with a same-directory atomic rename. Concurrent
+  # preparations may publish the same digest; either verified copy is identical.
+  temporary="$(mktemp "$owned_root/.archive.XXXXXX")" || return "$?"
+  if ! cp "$output" "$temporary" || [[ "$(digest "$temporary")" != "$expected" ]] ||
+      ! mv -f -- "$temporary" "$owned_archive"; then
+    rm -f -- "$temporary"
+    die "Could not publish verified SDK archive cache: $crate"
+  fi
 }
 
 verify_upgrade_base() {
@@ -150,6 +212,12 @@ verify_upgrade_base() {
       die "SDK upgrade refuses unreviewed prior source: ${crates[$index]}"
   done
 }
+
+# Allow the offline transport regression to source these exact helpers without
+# running the SDK materialization CLI.
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+  return 0
+fi
 
 if [[ $# == 3 && $3 == object-store ]]; then
   [[ $1 == prepare || $1 == verify || $1 == upgrade ]] || die "Unknown object-store SDK operation: $1"
