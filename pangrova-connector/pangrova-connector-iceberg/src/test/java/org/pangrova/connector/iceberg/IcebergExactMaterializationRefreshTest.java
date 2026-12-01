@@ -7,10 +7,12 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.FileScanTask;
+import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.PartitionKey;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
@@ -33,6 +35,7 @@ import org.pangrova.connector.api.materialization.PartitionChange;
 import org.pangrova.connector.api.materialization.PartitionValue;
 import org.pangrova.connector.api.materialization.PinnedSource;
 import org.pangrova.connector.api.materialization.SourceRef;
+import org.pangrova.connector.api.materialization.SourceSnapshotRef;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandleFactory;
 
 /** Real Parquet rows and official Iceberg snapshot scans, not Native execution qualification. */
@@ -125,6 +128,140 @@ class IcebergExactMaterializationRefreshTest {
         }
     }
 
+    @Test
+    void observesExactHistoricalSnapshotWithoutCreatingOrGrantingAnyHold() throws Exception {
+        HadoopTestGuard.assumeHadoopCompatible();
+        try (var catalog = catalog()) {
+            Table table = table(catalog, PartitionSpec.unpartitioned());
+            var provider = new IcebergMaterializationSourceProvider("lake", catalog);
+            table.newAppend().appendFile(write(table, List.of(new Row(1, "eu", 4)))).commit();
+            long before = table.currentSnapshot().snapshotId();
+            var originallySelected = select(table, before);
+            var expected = provider.describeExactSelected(SOURCE, "fixture", originallySelected, "same-policy");
+            table.newAppend().appendFile(write(table, List.of(new Row(2, "us", 8)))).commit();
+            table.refresh();
+            assertThat(table.currentSnapshot().snapshotId()).isNotEqualTo(before);
+            var refs = Map.copyOf(table.refs());
+            String metadata = ((HasTableOperations) table).operations().current().metadataFileLocation();
+
+            var read = provider.observeExactSnapshot(SOURCE, "fixture", expected);
+            assertThat(read.snapshotId().orElseThrow()).isEqualTo(before);
+            assertThat(read.sourceIdentity()).isEqualTo(originallySelected.sourceIdentity());
+            assertThat(read.schemaIdentity()).isEqualTo(originallySelected.schemaIdentity());
+            assertThat(read.physicalOwner()).isEqualTo(originallySelected.physicalOwner()).isPresent();
+            assertThat(provider.describeExactSelected(SOURCE, "fixture", read, expected.policyFingerprint())
+                    .snapshotToken()).isEqualTo(expected.snapshotToken());
+            table.refresh();
+            assertThat(table.refs()).isEqualTo(refs);
+            assertThat(((HasTableOperations) table).operations().current().metadataFileLocation()).isEqualTo(metadata);
+
+            // The actual read-only observation did not create an SDK tag. Even the exact original
+            // owner cannot resolve a held endpoint until the ordinary provider acquisition succeeds.
+            var owner = "original-retention-intent";
+            var notHeld = new PinnedSource("fixture", SOURCE, expected, owner);
+            assertThatThrownBy(() -> provider.resolveExactSnapshot(notHeld))
+                    .isInstanceOf(MaterializationSourceException.class);
+            var pinned = provider.pin(SOURCE, "fixture", expected, owner);
+            var retained = provider.resolveExactSnapshot(pinned);
+            assertThat(retained.sourceIdentity()).isEqualTo(read.sourceIdentity());
+            assertThat(retained.physicalOwner()).isEqualTo(read.physicalOwner());
+            assertThat(retained.schemaIdentity()).isEqualTo(read.schemaIdentity());
+            provider.unpin(pinned);
+            table.refresh();
+            assertThat(table.refs()).isEqualTo(refs);
+        }
+    }
+
+    @Test
+    void observationRejectsLegacyNumericAndExpiredHistoryWithoutLatestSubstitution() throws Exception {
+        HadoopTestGuard.assumeHadoopCompatible();
+        try (var catalog = catalog()) {
+            Table table = table(catalog, PartitionSpec.unpartitioned());
+            var provider = new IcebergMaterializationSourceProvider("lake", catalog);
+            table.newAppend().appendFile(write(table, List.of(new Row(1, "eu", 4)))).commit();
+            long before = table.currentSnapshot().snapshotId();
+            var expected = describeExact(provider, table, before);
+            var numeric = provider.describe(SOURCE, "fixture", Long.toString(before), expected.policyFingerprint());
+            assertThatThrownBy(() -> provider.observeExactSnapshot(SOURCE, "fixture", numeric))
+                    .isInstanceOf(MaterializationSourceException.class)
+                    .hasMessageContaining("original exact pinnable");
+            var notPinnable = new SourceSnapshotRef(expected.connectorId(), expected.snapshotToken(),
+                    expected.schemaFingerprint(), expected.policyFingerprint(), expected.observedAt(), false);
+            assertThatThrownBy(() -> provider.observeExactSnapshot(SOURCE, "fixture", notPinnable))
+                    .isInstanceOf(MaterializationSourceException.class).hasMessageContaining("original exact pinnable");
+            table.newAppend().appendFile(write(table, List.of(new Row(2, "us", 8)))).commit();
+            table.expireSnapshots().expireSnapshotId(before).cleanExpiredFiles(false).commit();
+            table.refresh();
+            assertThat(table.snapshot(before)).isNull();
+            assertThat(table.currentSnapshot()).isNotNull();
+            var refs = Map.copyOf(table.refs());
+            assertThatThrownBy(() -> provider.observeExactSnapshot(SOURCE, "fixture", expected))
+                    .isInstanceOf(MaterializationSourceException.class).hasMessageContaining("unavailable");
+            table.refresh();
+            assertThat(table.refs()).isEqualTo(refs);
+        }
+    }
+
+    @Test
+    void actualSchemaChangeBetweenTwoCatalogObservationsRejectsTheOriginalSelection() throws Exception {
+        HadoopTestGuard.assumeHadoopCompatible();
+        try (var catalog = catalog()) {
+            Table table = table(catalog, PartitionSpec.unpartitioned());
+            var provider = new IcebergMaterializationSourceProvider("lake", catalog);
+            table.newAppend().appendFile(write(table, List.of(new Row(1, "eu", 4)))).commit();
+            long before = table.currentSnapshot().snapshotId();
+            var expected = describeExact(provider, table, before);
+            var loads = new java.util.concurrent.atomic.AtomicInteger();
+            // Both observations load the real catalog. The second ordinary metadata read follows
+            // a legitimate same-table schema commit from an independent SDK handle.
+            try (var peer = new HadoopCatalog(new Configuration(), warehouse.toUri().toString()) {
+                @Override
+                public Table loadTable(TableIdentifier identifier) {
+                    if (loads.incrementAndGet() == 2) {
+                        table.updateSchema().addColumn("later", Types.StringType.get()).commit();
+                    }
+                    return super.loadTable(identifier);
+                }
+            }) {
+                var observing = new IcebergMaterializationSourceProvider("lake", peer);
+                assertThatThrownBy(() -> observing.observeExactSnapshot(SOURCE, "fixture", expected))
+                        .isInstanceOf(MaterializationSourceException.class).hasMessageContaining("schema");
+                assertThat(loads.get()).isEqualTo(2);
+            }
+            table.refresh();
+            assertThat(table.schema().findField("later")).isNotNull();
+            assertThat(table.snapshot(before)).isNotNull();
+            // A new shape observation alone cannot reinterpret an older immutable snapshot schema.
+            var currentShape = provider.describe(SOURCE, "fixture", expected.snapshotToken(), expected.policyFingerprint());
+            assertThatThrownBy(() -> provider.observeExactSnapshot(SOURCE, "fixture", currentShape))
+                    .isInstanceOf(MaterializationSourceException.class).hasMessageContaining("schema");
+        }
+    }
+
+    @Test
+    void observationRejectsSameLogicalNameOfDifferentPhysicalTable() throws Exception {
+        HadoopTestGuard.assumeHadoopCompatible();
+        SourceSnapshotRef original;
+        try (var catalog = catalog()) {
+            Table table = table(catalog, PartitionSpec.unpartitioned());
+            table.newAppend().appendFile(write(table, List.of(new Row(1, "eu", 4)))).commit();
+            var provider = new IcebergMaterializationSourceProvider("lake", catalog);
+            original = describeExact(provider, table, table.currentSnapshot().snapshotId());
+        }
+        try (var replacement = new HadoopCatalog(new Configuration(), warehouse.resolve("distinct-owner").toUri().toString())) {
+            replacement.createNamespace(Namespace.of("db"));
+            Table table = table(replacement, PartitionSpec.unpartitioned());
+            table.newAppend().appendFile(write(table, List.of(new Row(2, "us", 8)))).commit();
+            var provider = new IcebergMaterializationSourceProvider("lake", replacement);
+            var selected = describeExact(provider, table, table.currentSnapshot().snapshotId());
+            assertThat(selected.snapshotToken()).isNotEqualTo(original.snapshotToken());
+            assertThatThrownBy(() -> provider.observeExactSnapshot(SOURCE, "fixture", original))
+                    .isInstanceOf(MaterializationSourceException.class);
+            assertThat(provider.observeExactSnapshot(SOURCE, "fixture", selected).snapshotId().orElseThrow())
+                    .isEqualTo(table.currentSnapshot().snapshotId());
+        }
+    }
+
     private HadoopCatalog catalog() {
         var catalog = new HadoopCatalog(new Configuration(), warehouse.toUri().toString());
         catalog.createNamespace(Namespace.of("db"));
@@ -138,12 +275,20 @@ class IcebergExactMaterializationRefreshTest {
 
     private static PinnedSource pin(IcebergMaterializationSourceProvider provider, Table table,
             long snapshot, String owner) {
+        return provider.pin(SOURCE, "fixture", describeExact(provider, table, snapshot), owner);
+    }
+
+    private static SourceSnapshotRef describeExact(IcebergMaterializationSourceProvider provider, Table table,
+            long snapshot) {
+        var observed = provider.describeExactSelected(SOURCE, "fixture", select(table, snapshot), "same-policy");
+        assertThat(provider.recognizesExactReadToken(observed)).isTrue();
+        return observed;
+    }
+
+    private static org.pangrova.connector.api.metadata.table.ConnectorReadSelection select(Table table, long snapshot) {
         table.refresh();
         var handle = IcebergTableHandleFactory.fromTable("db", "items", table).withSnapshotId(snapshot);
-        var selected = IcebergReadBinder.bindData(table, handle, null);
-        var observed = provider.describeExactSelected(SOURCE, "fixture", selected, "same-policy");
-        assertThat(provider.recognizesExactReadToken(observed)).isTrue();
-        return provider.pin(SOURCE, "fixture", observed, owner);
+        return IcebergReadBinder.bindData(table, handle, null);
     }
 
     private static PartitionChange partition(String region) {

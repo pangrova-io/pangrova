@@ -393,3 +393,30 @@ even when the statement exits. Old unmarked allocations are likewise not
 retroactively classified. Positive allocation retirement allows the existing
 V205 role release intents and the exact connector receipts to run; it neither
 authorizes another dispatch nor physically deletes source data.
+
+The provider can also re-observe an original exact Iceberg snapshot token
+before a durable retained-role reservation is made. Both official catalog
+observations must agree on the immutable snapshot, physical owner and exact
+selected schema. A later append does not replace that snapshot; expired
+history, schema changes or another physical table under the same logical name
+reject the observation. This operation is read-only and does not acquire a
+tag or grant execution. The original role reservation, positive SDK hold and
+held-endpoint re-observation are still mandatory before any qualified
+dispatch. Other connectors explicitly reject the operation until their own
+exact historical observation is implemented and verified.
+
+The kernel's original retention selection also distinguishes ordinary
+attempt-owned source pins from an explicitly qualified single-source
+Iceberg FULL role allocation. The latter reserves no ordinary source-pin
+rows, marks the actual reserved attempt BUILDING, observes the original
+exact token and reserves one TARGET role before acquiring its SDK tag.
+Only the complete matching acquired connector receipt enters the existing
+execution request. Ordinary pin cleanup must never unpin this role.
+A failure before execution leaves the exact retained allocation to the
+positive execution-drain and release protocol; an ambiguous data-plane
+failure continues to quarantine the candidate. Even a positive zero-task
+allocation receipt does not authorize deleting a physical candidate.
+The exact original role remains protected while that candidate is
+quarantined under the current release contract. The public runtime does
+not select this private qualified allocation until actual Native execution
+qualification is complete.

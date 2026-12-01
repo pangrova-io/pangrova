@@ -6,6 +6,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import org.pangrova.materialization.api.domain.ScheduleClaim;
 import org.pangrova.materialization.api.domain.AttemptId;
@@ -18,6 +19,7 @@ import org.pangrova.materialization.api.domain.InternalNamespace;
 import org.pangrova.materialization.api.exception.MaterializationException;
 import org.pangrova.materialization.api.domain.MaterializationId;
 import org.pangrova.materialization.api.domain.MaterializationObject;
+import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds;
 import org.pangrova.materialization.api.domain.MaterializationWriteCapability;
 import org.pangrova.materialization.api.domain.PartitionAlignment;
 import org.pangrova.materialization.api.domain.PhysicalTableRef;
@@ -34,6 +36,7 @@ import org.pangrova.materialization.api.refresh.RefreshContext;
 import org.pangrova.materialization.api.refresh.StrategyCompatibility;
 import org.pangrova.materialization.api.port.ExecutionRequest;
 import org.pangrova.materialization.api.port.ExecutionResult;
+import org.pangrova.materialization.api.port.SourceSnapshotPinner.RetentionMode;
 import org.pangrova.materialization.api.enums.MaterializationEventType;
 import org.pangrova.materialization.api.port.PlannedDefinition;
 import org.pangrova.materialization.api.port.PublicationResult;
@@ -54,8 +57,9 @@ import org.pangrova.connector.api.materialization.SourceSnapshotRef;
  * <p>The executor owns the whole attempt lifecycle after the header and
  * definition are frozen: it pins exact source snapshots, plans and proves any
  * change set, reserves the candidate, executes it, records exact evidence, and
- * publishes under the header CAS. A pre-dispatch failure releases acquired holds;
- * an ambiguous execution outcome quarantines the candidate and preserves its holds.</p>
+ * publishes under the header CAS. A pre-dispatch failure releases ordinary acquired
+ * pins; original retained roles require positive retirement and exact release.
+ * An ambiguous execution outcome quarantines the candidate and preserves its holds.</p>
  */
 final class MaterializationAttemptExecutor {
 
@@ -100,37 +104,36 @@ final class MaterializationAttemptExecutor {
                 baseGeneration, candidate, kind, sourceVector, now);
         MaterializationWriteCapability capability =
                 ports.authorizer().issueWriteCapability(attempt, generationId);
-        List<SourcePin> pins = sourceVector.snapshots().entrySet().stream()
-                .map(entry -> SourcePin.acquired(attemptId, entry.getKey(), entry.getValue(),
-                        now.plus(sourcePinTtl)))
-                .toList();
+        RetentionMode retention = selectRetention(attempt);
+        List<SourcePin> pins = retention == RetentionMode.ORIGINAL_FULL_TARGET ? List.of()
+                : sourceVector.snapshots().entrySet().stream()
+                    .map(entry -> SourcePin.acquired(attemptId, entry.getKey(), entry.getValue(),
+                            now.plus(sourcePinTtl)))
+                    .toList();
         ports.repository().reserveAttempt(attempt, generation, pins, capability, intent,
                 scheduleClaim, MaterializationEvents.of(MaterializationEventType.ATTEMPT_RESERVED,
                         object, requester, definition.definer(), commandId, Optional.of(attemptId),
                         Optional.of(generationId), "trigger=" + trigger + ", kind=" + kind, now));
 
-        String pinOwner = attemptId.value().toString();
         List<PinnedSource> held = new ArrayList<>();
-        ReaderId baseReader = kind.isIncremental()
-                ? ReaderId.refreshAttempt(attemptId) : null;
+        Optional<MaterializationRetainedReadHolds> retained = Optional.empty();
+        ReaderId baseReader = kind.isIncremental() ? ReaderId.refreshAttempt(attemptId) : null;
         try {
-            for (var entry : sourceVector.snapshots().entrySet()) {
-                held.add(pinExact(object.tenant().value(), entry.getKey(), entry.getValue(),
-                        pinOwner));
-            }
-            if (resolution.base().isPresent()) {
-                Generation base = resolution.base().get();
-                for (var entry : base.sourceVector().snapshots().entrySet()) {
-                    held.add(pinExact(object.tenant().value(), entry.getKey(), entry.getValue(),
-                            pinOwner));
-                }
-                ports.repository().pinReader(new ReaderPin(base.id(), baseReader,
-                        "materialization-attempt:" + attemptId.value(),
-                        now.plus(sourcePinTtl), now));
+            if (retention == RetentionMode.ORIGINAL_FULL_TARGET) {
+                // V203 owns the role reservation only after the exact attempt is BUILDING.
+                // The existing V230 statement/owner fence closes pre-dispatch allocation.
+                attempt = markBuilding(attempt);
+                var acquired = ports.sourcePinning().acquireOriginalFull(attempt);
+                var originalHeld = acquired.heldSources();
+                acquired.reservation().requireExecutionInput(attempt, originalHeld);
+                retained = Optional.of(acquired.reservation());
+                held.addAll(originalHeld);
+            } else {
+                acquireOrdinary(attempt, resolution, held, baseReader, now);
             }
         } catch (RuntimeException failure) {
             failBeforeExecution(attempt, generation, failure);
-            releasePins(held, attemptId, baseReader, failure);
+            releaseOrdinaryPins(retention, held, attemptId, baseReader, failure);
             throw failure;
         }
 
@@ -140,18 +143,18 @@ final class MaterializationAttemptExecutor {
                     planned.partitionAlignment());
         } catch (RuntimeException failure) {
             failBeforeExecution(attempt, generation, failure);
-            releasePins(held, attemptId, baseReader, failure);
+            releaseOrdinaryPins(retention, held, attemptId, baseReader, failure);
             throw failure;
         }
 
-        Instant buildingAt = ports.clock().now();
-        attempt = attempt.markBuilding(buildingAt);
-        ports.repository().markAttemptBuilding(attemptId, buildingAt);
+        if (retention == RetentionMode.ATTEMPT_SOURCE_PINS) {
+            attempt = markBuilding(attempt);
+        }
 
         ExecutionResult result;
         try {
             result = ports.execution().execute(new ExecutionRequest(
-                    attempt, definition, capability, sessionProperties, Optional.of(plan), held, Optional.empty()));
+                    attempt, definition, capability, sessionProperties, Optional.of(plan), held, retained));
         } catch (RuntimeException failure) {
             quarantine(attempt, generation, failure);
             // A logical failure or lease expiry cannot establish that issued readers exited.
@@ -183,8 +186,51 @@ final class MaterializationAttemptExecutor {
             publicationFailure = failure;
             throw failure;
         } finally {
-            releasePins(held, attemptId, baseReader, publicationFailure);
+            releaseOrdinaryPins(retention, held, attemptId, baseReader, publicationFailure);
         }
+    }
+
+    private RetentionMode selectRetention(RefreshAttempt attempt) {
+        var retention = Objects.requireNonNull(ports.sourcePinning().selectRetention(attempt), "retention");
+        if (retention == RetentionMode.ORIGINAL_FULL_TARGET && (attempt.refreshKind() != RefreshKind.FULL
+                || attempt.baseGeneration().isPresent() || attempt.sourceVector().snapshots().size() != 1)) {
+            throw MaterializationException.capabilityUnavailable(
+                    "Original retained FULL requires one source without a base");
+        }
+        return retention;
+    }
+
+    private RefreshAttempt markBuilding(RefreshAttempt attempt) {
+        Instant buildingAt = ports.clock().now();
+        var building = attempt.markBuilding(buildingAt);
+        ports.repository().markAttemptBuilding(attempt.id(), buildingAt);
+        return building;
+    }
+
+    private void acquireOrdinary(RefreshAttempt attempt, RefreshResolution resolution,
+            List<PinnedSource> held, ReaderId baseReader, Instant now) {
+        String tenant = attempt.object().tenant().value();
+        String owner = attempt.id().value().toString();
+        for (var entry : attempt.sourceVector().snapshots().entrySet()) {
+            held.add(pinExact(tenant, entry.getKey(), entry.getValue(), owner));
+        }
+        if (resolution.base().isPresent()) {
+            Generation base = resolution.base().orElseThrow();
+            for (var entry : base.sourceVector().snapshots().entrySet()) {
+                held.add(pinExact(tenant, entry.getKey(), entry.getValue(), owner));
+            }
+            ports.repository().pinReader(new ReaderPin(base.id(), baseReader,
+                    "materialization-attempt:" + attempt.id().value(), now.plus(sourcePinTtl), now));
+        }
+    }
+
+    private void releaseOrdinaryPins(RetentionMode retention, List<PinnedSource> held, AttemptId attempt,
+            ReaderId baseReader, RuntimeException failure) {
+        if (retention == RetentionMode.ATTEMPT_SOURCE_PINS) {
+            releasePins(held, attempt, baseReader, failure);
+        }
+        // Original V203 roles are deliberately not unpinned by the kernel; only
+        // the independent positive execution retirement and exact release can do that.
     }
 
     private static String rowsMessage(ExecutionResult result) {

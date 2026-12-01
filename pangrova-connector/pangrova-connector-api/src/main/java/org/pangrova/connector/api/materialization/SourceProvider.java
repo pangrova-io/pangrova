@@ -163,6 +163,18 @@ public interface SourceProvider {
     /** Recognizes an exact retained read token without interpreting or reopening legacy numeric tokens. */
     default boolean recognizesExactReadToken(SourceSnapshotRef snapshot) { return false; }
 
+    /**
+     * Re-observes an exact, previously described immutable endpoint before its original
+     * retention intent is reserved. This read-only observation neither acquires a pin
+     * nor grants execution; callers still need a durable original hold and
+     * {@link #resolveExactSnapshot(PinnedSource)} before dispatch.
+     * A connector must not substitute a current or legacy numeric snapshot.
+     */
+    default ConnectorReadSelection observeExactSnapshot(SourceRef source, String tenant, SourceSnapshotRef expected) {
+        throw new MaterializationSourceException(MaterializationSourceFailureReason.CHANGESET_UNSUPPORTED,
+                "Connector cannot observe an exact materialization endpoint before its original hold");
+    }
+
     /** Reopens a held exact materialization endpoint as its connector read selection. */
     default ConnectorReadSelection resolveExactSnapshot(PinnedSource source) {
         throw new MaterializationSourceException(MaterializationSourceFailureReason.CHANGESET_UNSUPPORTED,

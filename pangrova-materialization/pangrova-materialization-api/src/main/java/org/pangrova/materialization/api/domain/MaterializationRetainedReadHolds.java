@@ -72,6 +72,26 @@ public record MaterializationRetainedReadHolds(Scope scope, List<Selection> sele
         }
     }
 
+    /** Membership describes the request, not a permit; the execution authority must verify the durable HELD receipt. */
+    public void requireExecutionInput(RefreshAttempt attempt, List<PinnedSource> held) {
+        var target = selection(Role.TARGET);
+        if ((attempt.refreshKind() != RefreshKind.FULL
+                    && attempt.refreshKind() != RefreshKind.INCREMENTAL_PARTITION_REPLACE
+                    && attempt.refreshKind() != RefreshKind.INCREMENTAL_APPEND_ONLY)
+                || scope.kind() != attempt.refreshKind()
+                || !scope.base().map(Base::generation).equals(attempt.baseGeneration())
+                || !scope.attempt().equals(attempt.id()) || !scope.tenant().equals(attempt.object().tenant().value())
+                || !scope.owner().executionId().equals(attempt.fence().executionAnchor())
+                || scope.controlEpoch() != attempt.fence().controlEpoch()
+                || attempt.sourceVector().snapshots().size() != 1
+                || attempt.sourceVector().snapshotOf(target.source()).filter(target.snapshot()::equals).isEmpty()
+                || held.size() != selections().size()
+                || !new java.util.HashSet<>(held).equals(selections().stream()
+                        .map(member -> member.expectedPin(scope)).collect(java.util.stream.Collectors.toSet()))) {
+            throw new IllegalArgumentException("Execution holds differ from their original retained read set");
+        }
+    }
+
     /** Returns the original selection for the exact typed role. */
     public Selection selection(Role role) {
         return selection(role, selections);
@@ -156,6 +176,24 @@ public record MaterializationRetainedReadHolds(Scope scope, List<Selection> sele
 
         public PinnedSource expectedPin(Scope scope) {
             return new PinnedSource(scope.tenant(), source, snapshot, scope.pinOwner(role));
+        }
+    }
+
+    /** The actual positive connector receipts for every member of a durable reservation. */
+    public record Acquired(MaterializationRetainedReadHolds reservation, List<Receipt> receipts) {
+        public Acquired {
+            Objects.requireNonNull(reservation, "reservation");
+            var originalReceipts = List.copyOf(receipts);
+            if (originalReceipts.size() != reservation.selections().size()
+                    || reservation.selections().stream().anyMatch(selection -> originalReceipts.stream()
+                        .filter(receipt -> receipt.matches(reservation.scope(), selection)).count() != 1)) {
+                throw new IllegalArgumentException("Acquired receipts differ from the original retained role set");
+            }
+            receipts = originalReceipts;
+        }
+
+        public List<PinnedSource> heldSources() {
+            return receipts.stream().map(Receipt::pin).toList();
         }
     }
 

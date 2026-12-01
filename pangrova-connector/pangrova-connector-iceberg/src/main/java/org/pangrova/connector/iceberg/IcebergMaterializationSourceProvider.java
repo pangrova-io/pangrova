@@ -378,24 +378,24 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
         requireText(tenant, "tenant");
         requireText(policyFingerprint, "policyFingerprint");
         Table table = load(source);
-        Snapshot snapshot = selected.snapshotId().isPresent()
-                ? table.snapshot(selected.snapshotId().getAsLong()) : null;
-        if (selected.state() != org.pangrova.connector.api.enums.ReadSnapshotState.SNAPSHOT
-                || !(selected.handle() instanceof org.pangrova.connector.iceberg.handle.IcebergTableHandle handle)
-                || !IcebergMaterializationSnapshotIdentity.matchesScope(source, handle)
-                || !IcebergMaterializationSnapshotIdentity.matchesIdentity(
-                        table, snapshot, selected, handle, physicalTableUuid(table))) {
-            throw new MaterializationSourceException(MaterializationSourceFailureReason.SNAPSHOT_UNAVAILABLE,
-                    "Selected materialization endpoint differs from the exact physical snapshot");
-        }
-        return new SourceSnapshotRef(CONNECTOR_ID, IcebergMaterializationSnapshotIdentity.token(table, snapshot),
-                schemaFingerprint(table), policyFingerprint, Instant.now(), true);
+        return IcebergMaterializationSnapshotIdentity.describeSelected(table, source, selected, policyFingerprint,
+                schemaFingerprint(table), physicalTableUuid(table));
     }
 
     @Override
     public boolean recognizesExactReadToken(SourceSnapshotRef snapshot) {
         return CONNECTOR_ID.equals(snapshot.connectorId())
                 && IcebergMaterializationSnapshotIdentity.exact(snapshot.snapshotToken());
+    }
+
+    @Override
+    public org.pangrova.connector.api.metadata.table.ConnectorReadSelection observeExactSnapshot(
+            SourceRef source, String tenant, SourceSnapshotRef expected) {
+        requireSource(source);
+        requireText(tenant, "tenant");
+        requireExpected(source, expected);
+        return IcebergMaterializationSnapshotIdentity.observeExact(source, expected, () -> load(source),
+                IcebergMaterializationSourceProvider::schemaFingerprint);
     }
 
     @Override

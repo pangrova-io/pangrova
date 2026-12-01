@@ -258,41 +258,22 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
 
     private static void runAdmissions(Fixture fixture, PhysicalTableRef base, PhysicalTableRef destination,
             boolean enrolled, MaterializationRuntimeQualification runtime) throws Exception {
-        var sourceTable = fixture.sdk().createTable(TableIdentifier.of("raw", "events"), RAW,
-                runtime.partitionRetained() ? PartitionSpec.builderFor(RAW).identity("group_key").build()
-                        : PartitionSpec.unpartitioned(), Map.of("format-version", "2"));
-        var resultSchema = runtime.appendRetained() ? RAW : AGG;
-        var baseTable = fixture.sdk().createTable(TableIdentifier.of(base.schema(), base.table()), resultSchema,
-                PartitionSpec.unpartitioned(), Map.of("format-version", "2"));
-        fixture.sdk().createTable(TableIdentifier.of(destination.schema(), destination.table()), resultSchema,
-                PartitionSpec.unpartitioned(), Map.of("format-version", "2"));
-        var initialFiles = runtime.partitionRetained() ? PartitionRetainedReadFixture.initialSource(sourceTable)
-                : List.of(rawFile(sourceTable, 1, "x", 4));
+        var setup = prepareAdmissionFixture(fixture, base, destination, runtime);
+        var sourceTable = setup.source();
+        var baseTable = setup.base();
+        var initialFiles = setup.initialFiles();
         var originalFile = initialFiles.get(0);
-        var append = sourceTable.newAppend();
-        initialFiles.forEach(append::appendFile);
-        append.commit();
-        fixture.adopt("raw", "events");
-        fixture.adopt(base.schema(), base.table());
-        fixture.adopt(destination.schema(), destination.table());
-        var tenants = new JdbcTenantStore(fixture.db());
-        tenants.createTenant(new Tenant(TENANT, TENANT, TenantStatus.ACTIVE, null,
-                List.of(), List.of(), null, Map.of(), Instant.EPOCH, USER));
-        tenants.addUserToTenant(TENANT, USER, TenantRole.MEMBER);
-        var access = fixture.authority(base);
-        var parser = new CoordinatorMaterializationPlanner(fixture.compiler(fixture.actor()), fixture.actor(),
-                fixture.registry(), new org.pangrova.persistence.materialization.postgresql.JdbcMaterializationCatalog(fixture.db()),
-                new TenantId(TENANT), access);
-        assertThat(parser.canonicalDefinitionSql("select id,  ' x ' from raw.events"))
-                .isEqualTo(parser.canonicalDefinitionSql("SELECT id,' x ' FROM raw.events"));
-        assertThat(parser.canonicalDefinitionSql("SELECT id,' x ' FROM raw.events"))
-                .isNotEqualTo(parser.canonicalDefinitionSql("SELECT id,'x' FROM raw.events"));
-        var provider = new IcebergMaterializationSourceProvider(LAKE, fixture.sdk());
-        var repository = new JdbcMaterializationRepository(fixture.db());
-        var store = new JdbcMaterializationPlanAdmissions(fixture.db());
-        var journal = new JdbcWriteCommitJournal(fixture.db());
-        var lease = new JdbcDistributedLease(fixture.db()).tryAcquire("coordinator_leader", "fixture-owner",
-                Duration.ofMinutes(20)).orElseThrow();
+        var access = setup.access();
+        var provider = setup.provider();
+        var repository = setup.repository();
+        var store = setup.admissions();
+        var journal = setup.journal();
+        long epoch = setup.epoch();
+        if (runtime.kernelRetained()) {
+            KernelRetainedFullAllocationFixture.exercise(fixture, provider, repository, store, access,
+                    sourceTable, baseTable.schema(), epoch, runtime);
+            return;
+        }
         var principal = new Principal(USER);
         var object = new MaterializationId(new TenantId(TENANT),
                 SuspendedPublicationFixture.objectName(runtime));
@@ -332,13 +313,13 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
         if (runtime.fullRetained()) {
             FullRetainedReadFixture.exercise(new FullRetainedReadFixture.Context(
                     fixture, repository, provider, store, header, definition, base),
-                    lease.epoch(), command, observed, sourceTable, originalFile, access, runtime);
+                    epoch, command, observed, sourceTable, originalFile, access, runtime);
             return;
         }
         var initial = provider.pin(SOURCE, TENANT, observed, initialId.value().toString());
         var full = reserve(repository, fixture, header, definition,
                 new ReservationInput(initialId, observed, RefreshKind.FULL, Optional.empty(), base),
-                new ReservationFence(lease.epoch(), UUID.randomUUID().toString(), Optional.empty(), command), List.of(initial));
+                new ReservationFence(epoch, UUID.randomUUID().toString(), Optional.empty(), command), List.of(initial));
         var strategy = new FullRefreshStrategyFactory().create().plan(new RefreshContext(definition, Optional.empty(),
                 full.attempt().sourceVector(), base, Map.of(), Optional.empty(),
                 new PartitionAlignment(PartitionAlignmentShape.AGGREGATE,
@@ -393,13 +374,13 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
         provider.unpin(initial);
         if (runtime.appendRetained()) {
             AppendRetainedReadFixture.exercise(new RetainedIncrementalReadFixture.Context(fixture, repository,
-                    provider, store, definition, published.generation(), destination, lease.epoch()),
+                    provider, store, definition, published.generation(), destination, epoch),
                     sourceTable, baseTable, initialFiles, observed, runtime);
             return;
         }
         if (runtime.partitionRetained()) {
             PartitionRetainedReadFixture.exercise(new RetainedIncrementalReadFixture.Context(fixture, repository,
-                    provider, store, definition, published.generation(), destination, lease.epoch()),
+                    provider, store, definition, published.generation(), destination, epoch),
                     sourceTable, baseTable, initialFiles, observed, runtime);
             return;
         }
@@ -409,17 +390,17 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
         }
         if (runtime.modeChange()) {
             ModeChangeCompletionFixture.verify(fixture, repository, provider, definition, published.generation(),
-                    destination, lease.epoch(), access);
+                    destination, epoch, access);
             return;
         }
         if (runtime.scheduledClaim()) {
             ScheduleClaimFixture.verify(fixture, repository, provider, definition, published.generation(),
-                    destination, lease.epoch(), access, runtime == MaterializationRuntimeQualification.SCHEDULE_CLAIM_RECOVERY);
+                    destination, epoch, access, runtime == MaterializationRuntimeQualification.SCHEDULE_CLAIM_RECOVERY);
             return;
         }
         if (runtime.pausedReplacement()) {
             PausedReplacementFixture.verify(runtime, fixture, repository, provider, definition,
-                    published.generation(), destination, lease.epoch(), access);
+                    published.generation(), destination, epoch, access);
             return;
         }
         if (SuspendedPublicationFixture.exerciseIfEnabled(runtime, fixture, repository, published.generation(), access)) {
@@ -429,7 +410,56 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
             sourceTable.newAppend().appendFile(rawFile(sourceTable, runtime.fullRuntime() ? 3 : 2, "y", 7)).commit();
         }
         verifyNextAdmission(fixture, provider, new AdmissionStores(repository, store, journal), definition,
-                published.generation(), destination, observed, lease.epoch(), enrolled, runtime);
+                published.generation(), destination, observed, epoch, enrolled, runtime);
+    }
+
+    private record AdmissionFixtureSetup(Table source, Table base, List<DataFile> initialFiles,
+            DynamicRbacAccessControl access, IcebergMaterializationSourceProvider provider,
+            JdbcMaterializationRepository repository, JdbcMaterializationPlanAdmissions admissions,
+            JdbcWriteCommitJournal journal, long epoch) {
+        private AdmissionFixtureSetup {
+            initialFiles = List.copyOf(initialFiles);
+        }
+    }
+
+    private static AdmissionFixtureSetup prepareAdmissionFixture(Fixture fixture, PhysicalTableRef base,
+            PhysicalTableRef destination, MaterializationRuntimeQualification runtime) throws Exception {
+        var sourceTable = fixture.sdk().createTable(TableIdentifier.of("raw", "events"), RAW,
+                runtime.partitionRetained() ? PartitionSpec.builderFor(RAW).identity("group_key").build()
+                        : PartitionSpec.unpartitioned(), Map.of("format-version", "2"));
+        var resultSchema = runtime.appendRetained() ? RAW : AGG;
+        var baseTable = fixture.sdk().createTable(TableIdentifier.of(base.schema(), base.table()), resultSchema,
+                PartitionSpec.unpartitioned(), Map.of("format-version", "2"));
+        fixture.sdk().createTable(TableIdentifier.of(destination.schema(), destination.table()), resultSchema,
+                PartitionSpec.unpartitioned(), Map.of("format-version", "2"));
+        var initialFiles = runtime.partitionRetained() ? PartitionRetainedReadFixture.initialSource(sourceTable)
+                : List.of(rawFile(sourceTable, 1, "x", 4));
+        var append = sourceTable.newAppend();
+        initialFiles.forEach(append::appendFile);
+        append.commit();
+        fixture.adopt("raw", "events");
+        fixture.adopt(base.schema(), base.table());
+        fixture.adopt(destination.schema(), destination.table());
+        var tenants = new JdbcTenantStore(fixture.db());
+        tenants.createTenant(new Tenant(TENANT, TENANT, TenantStatus.ACTIVE, null,
+                List.of(), List.of(), null, Map.of(), Instant.EPOCH, USER));
+        tenants.addUserToTenant(TENANT, USER, TenantRole.MEMBER);
+        var access = fixture.authority(base);
+        var parser = new CoordinatorMaterializationPlanner(fixture.compiler(fixture.actor()), fixture.actor(),
+                fixture.registry(), new org.pangrova.persistence.materialization.postgresql.JdbcMaterializationCatalog(fixture.db()),
+                new TenantId(TENANT), access);
+        assertThat(parser.canonicalDefinitionSql("select id,  ' x ' from raw.events"))
+                .isEqualTo(parser.canonicalDefinitionSql("SELECT id,' x ' FROM raw.events"));
+        assertThat(parser.canonicalDefinitionSql("SELECT id,' x ' FROM raw.events"))
+                .isNotEqualTo(parser.canonicalDefinitionSql("SELECT id,'x' FROM raw.events"));
+        var provider = new IcebergMaterializationSourceProvider(LAKE, fixture.sdk());
+        var repository = new JdbcMaterializationRepository(fixture.db());
+        var store = new JdbcMaterializationPlanAdmissions(fixture.db());
+        var journal = new JdbcWriteCommitJournal(fixture.db());
+        var lease = new JdbcDistributedLease(fixture.db()).tryAcquire("coordinator_leader", "fixture-owner",
+                Duration.ofMinutes(20)).orElseThrow();
+        return new AdmissionFixtureSetup(sourceTable, baseTable, initialFiles, access, provider,
+                repository, store, journal, lease.epoch());
     }
 
     private static void admitConcurrently(DataSource db, JdbcMaterializationPlanAdmissions store,

@@ -308,6 +308,11 @@ public final class MaterializationTestFixtures {
         }
 
         @Override
+        public RetentionMode selectRetention(RefreshAttempt attempt) {
+            return RetentionMode.ATTEMPT_SOURCE_PINS;
+        }
+
+        @Override
         public PinnedSource pin(String tenant, SourceRef source, SourceSnapshotRef expected,
                 String pinOwner) {
             pinCalls++;
@@ -356,6 +361,11 @@ public final class MaterializationTestFixtures {
     /** Fails every pin exactly like a connector without snapshot-retention support. */
     public static SourceSnapshotPinner unpinnableSources() {
         return new SourceSnapshotPinner() {
+            @Override
+            public RetentionMode selectRetention(RefreshAttempt attempt) {
+                return RetentionMode.ATTEMPT_SOURCE_PINS;
+            }
+
             @Override
             public PinnedSource pin(String tenant, SourceRef source, SourceSnapshotRef expected,
                     String pinOwner) {

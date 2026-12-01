@@ -8,6 +8,9 @@ import org.pangrova.connector.api.materialization.ChangeSetPlan;
 import org.pangrova.connector.api.materialization.PinnedSource;
 import org.pangrova.connector.api.materialization.SourceRef;
 import org.pangrova.connector.api.materialization.SourceSnapshotRef;
+import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds;
+import org.pangrova.materialization.api.domain.RefreshAttempt;
+import org.pangrova.materialization.api.exception.MaterializationException;
 
 /**
  * Physical holds on exact source snapshots for one attempt.
@@ -21,6 +24,24 @@ import org.pangrova.connector.api.materialization.SourceSnapshotRef;
  */
 @Experimental
 public interface SourceSnapshotPinner {
+
+    /** The selected original retention authority for one attempt, before it is reserved. */
+    enum RetentionMode { ATTEMPT_SOURCE_PINS, ORIGINAL_FULL_TARGET }
+
+    /**
+     * Selects the qualified original retention shape. An exact retained input must not
+     * silently become an ordinary attempt-owned source pin.
+     */
+    RetentionMode selectRetention(RefreshAttempt attempt);
+
+    /**
+     * Acquires the one original durable FULL role after the attempt enters BUILDING.
+     * Only the existing retained execution-drain/release authority can release it.
+     */
+    default MaterializationRetainedReadHolds.Acquired acquireOriginalFull(RefreshAttempt attempt) {
+        throw MaterializationException.capabilityUnavailable("Original retained FULL acquisition is not qualified");
+    }
+
 
     /**
      * Acquires an exact snapshot hold.

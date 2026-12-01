@@ -7,7 +7,6 @@ import java.util.Optional;
 import org.pangrova.materialization.api.domain.DefinitionRevision;
 import org.pangrova.materialization.api.domain.MaterializationWriteCapability;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds;
-import org.pangrova.materialization.api.enums.RefreshKind;
 import org.pangrova.materialization.api.domain.RefreshAttempt;
 import org.pangrova.materialization.api.domain.RefreshPlan;
 
@@ -55,7 +54,7 @@ public record ExecutionRequest(
         heldSources = List.copyOf(heldSources);
         retainedRead = java.util.Objects.requireNonNull(retainedRead, "retainedRead");
         if (retainedRead.isPresent()) {
-            requireOriginalRead(attempt, heldSources, retainedRead.orElseThrow());
+            retainedRead.orElseThrow().requireExecutionInput(attempt, heldSources);
         } else {
             for (var held : heldSources) {
                 if (!attempt.object().tenant().value().equals(held.tenant())
@@ -73,25 +72,4 @@ public record ExecutionRequest(
         });
     }
 
-    /** Membership describes the request, not a permit; the execution authority must verify the durable HELD receipt. */
-    private static void requireOriginalRead(RefreshAttempt attempt, List<PinnedSource> held,
-            MaterializationRetainedReadHolds original) {
-        var scope = original.scope();
-        var target = original.selection(MaterializationRetainedReadHolds.Role.TARGET);
-        if ((attempt.refreshKind() != RefreshKind.FULL
-                    && attempt.refreshKind() != RefreshKind.INCREMENTAL_PARTITION_REPLACE
-                    && attempt.refreshKind() != RefreshKind.INCREMENTAL_APPEND_ONLY)
-                || scope.kind() != attempt.refreshKind()
-                || !scope.base().map(MaterializationRetainedReadHolds.Base::generation).equals(attempt.baseGeneration())
-                || !scope.attempt().equals(attempt.id()) || !scope.tenant().equals(attempt.object().tenant().value())
-                || !scope.owner().executionId().equals(attempt.fence().executionAnchor())
-                || scope.controlEpoch() != attempt.fence().controlEpoch()
-                || attempt.sourceVector().snapshots().size() != 1
-                || attempt.sourceVector().snapshotOf(target.source()).filter(target.snapshot()::equals).isEmpty()
-                || held.size() != original.selections().size()
-                || !new java.util.HashSet<>(held).equals(original.selections().stream()
-                        .map(member -> member.expectedPin(scope)).collect(java.util.stream.Collectors.toSet()))) {
-            throw new IllegalArgumentException("Execution holds differ from their original retained read set");
-        }
-    }
 }

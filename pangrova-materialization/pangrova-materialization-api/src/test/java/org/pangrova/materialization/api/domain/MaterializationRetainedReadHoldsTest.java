@@ -102,6 +102,26 @@ class MaterializationRetainedReadHoldsTest {
                 "fixture", false)).hasMessageContaining("mode");
     }
 
+    @Test
+    void acquiredScopeRequiresEveryActualReceiptExactlyOnce() {
+        var scope = scope(RefreshKind.INCREMENTAL_PARTITION_REPLACE);
+        var original = new MaterializationRetainedReadHolds(scope, members(scope));
+        var receipts = new ArrayList<>(original.selections().stream().map(selection ->
+                new MaterializationRetainedReadHolds.Receipt(selection.expectedPin(scope), selection.selectedSnapshot(),
+                        selection.sourceIdentity(), selection.identity())).toList());
+        var acquired = new MaterializationRetainedReadHolds.Acquired(original, receipts);
+        var expected = List.copyOf(receipts);
+        receipts.clear();
+        assertThat(acquired.receipts()).containsExactlyElementsOf(expected);
+        assertThat(acquired.heldSources()).containsExactlyElementsOf(expected.stream()
+                .map(MaterializationRetainedReadHolds.Receipt::pin).toList());
+        assertThatThrownBy(() -> new MaterializationRetainedReadHolds.Acquired(original, expected.subList(0, 2)))
+                .hasMessageContaining("original retained role set");
+        assertThatThrownBy(() -> new MaterializationRetainedReadHolds.Acquired(original,
+                List.of(expected.get(0), expected.get(0), expected.get(2))))
+                .hasMessageContaining("original retained role set");
+    }
+
     private static Scope scope(RefreshKind kind) {
         return new Scope(AttemptId.random(), new Owner("fixture", "owner", "incarnation", 1), 1, kind,
                 Optional.of(new MaterializationRetainedReadHolds.Base(GenerationId.random(), AttemptId.random())),

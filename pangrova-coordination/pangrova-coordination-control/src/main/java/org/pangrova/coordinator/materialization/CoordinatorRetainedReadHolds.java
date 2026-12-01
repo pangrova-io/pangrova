@@ -6,6 +6,12 @@ import org.pangrova.connector.api.materialization.SourceRef;
 import org.pangrova.connector.api.materialization.SourceSnapshotRef;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.materialization.api.domain.MaterializationPlanAdmission.Owner;
+import org.pangrova.materialization.api.domain.RefreshAttempt;
+import org.pangrova.materialization.api.enums.AttemptState;
+import org.pangrova.materialization.api.enums.RefreshKind;
+import org.pangrova.materialization.api.exception.MaterializationException;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Receipt;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Role;
@@ -15,6 +21,7 @@ import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRetainedReadHoldStore;
 import org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors;
 
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -33,6 +40,33 @@ final class CoordinatorRetainedReadHolds {
             ConnectorReadSelection selected) {
         var deployment = RetainedCatalogDeployment.open(catalogs, source.catalog(), scope.tenant());
         var provider = provider(deployment, source);
+        return capture(scope, role, source, expected, selected, deployment, provider);
+    }
+
+    /** Reserve the original role before the actual provider acquires its immutable tag. */
+    MaterializationRetainedReadHolds.Acquired acquireOriginalFull(RefreshAttempt attempt, ExecutionAnchor anchor) {
+        if (attempt.state() != AttemptState.BUILDING || attempt.refreshKind() != RefreshKind.FULL
+                || attempt.baseGeneration().isPresent() || attempt.sourceVector().snapshots().size() != 1
+                || !attempt.requesting().equals(attempt.definer())
+                || !anchor.executionId().equals(attempt.fence().executionAnchor())) {
+            throw MaterializationException.fenceRejected(
+                    "Original retained FULL requires its building attempt and owner");
+        }
+        var member = attempt.sourceVector().snapshots().entrySet().iterator().next();
+        var scope = new Scope(attempt.id(), new Owner(anchor.executionId(), anchor.ownerId(),
+                anchor.ownerIncarnation(), anchor.fencingToken()), attempt.fence().controlEpoch(),
+                RefreshKind.FULL, Optional.empty(), attempt.object().tenant().value());
+        var deployment = RetainedCatalogDeployment.open(catalogs, member.getKey().catalog(), scope.tenant());
+        var provider = provider(deployment, member.getKey());
+        var selected = provider.observeExactSnapshot(member.getKey(), scope.tenant(), member.getValue());
+        var original = new MaterializationRetainedReadHolds(scope, List.of(
+                capture(scope, Role.TARGET, member.getKey(), member.getValue(), selected, deployment, provider)));
+        reserve(original);
+        return new MaterializationRetainedReadHolds.Acquired(original, List.of(acquire(scope, Role.TARGET)));
+    }
+
+    private static Selection capture(Scope scope, Role role, SourceRef source, SourceSnapshotRef expected,
+            ConnectorReadSelection selected, RetainedCatalogDeployment deployment, SourceProvider provider) {
         if (!provider.recognizesExactReadToken(expected)) {
             throw new IllegalArgumentException("Retained reads cannot reinterpret legacy snapshot tokens");
         }

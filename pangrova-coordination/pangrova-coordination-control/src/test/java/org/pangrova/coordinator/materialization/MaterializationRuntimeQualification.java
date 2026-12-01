@@ -7,6 +7,7 @@ enum MaterializationRuntimeQualification {
     DRAIN_JOURNAL_LOCAL, DRAIN_JOURNAL_RECOVERED, RELEASE_ZERO, RELEASE_JOURNAL_RECOVERED,
     FULL_RELEASE_ZERO, FULL_RELEASE_JOURNAL_RECOVERED,
     ALLOCATION_FULL_LOCAL, ALLOCATION_AFFECTED_RECOVERED, ALLOCATION_UNKNOWN,
+    KERNEL_RETAINED_PLAN_FAILURE, KERNEL_RETAINED_EXECUTION_FAILURE,
     PARTITION_RELEASE_CHANGED, PARTITION_RELEASE_BASE_ONLY, APPEND_RELEASE_ZERO, APPEND_RELEASE_RECOVERED, MAINTENANCE_RELEASE_ZERO, MAINTENANCE_RELEASE_RECOVERED, SUSPENDED_DYNAMIC_READ, SUSPENDED_MV_READ,
     PAUSED_REPLACEMENT_DIRECT, PAUSED_REPLACEMENT_RECOVERY, PAUSED_REPLACEMENT_STALE, SCHEDULE_CLAIM, SCHEDULE_CLAIM_RECOVERY, MODE_CHANGE_COMPLETION, SOURCE_FRESHNESS;
 
@@ -29,7 +30,7 @@ enum MaterializationRuntimeQualification {
 
     boolean zeroTasks() { return this == DRAIN_ZERO || this == DRAIN_REMOTE_ZERO || this == RELEASE_ZERO || this == FULL_RELEASE_ZERO || this == PARTITION_RELEASE_BASE_ONLY || this == APPEND_RELEASE_ZERO || this == MAINTENANCE_RELEASE_ZERO || allocationOnly(); }
 
-    boolean releaseRuntime() { return this == RELEASE_ZERO || this == RELEASE_JOURNAL_RECOVERED || fullRetained() || partitionRetained() || appendRetained() || this == ALLOCATION_AFFECTED_RECOVERED; }
+    boolean releaseRuntime() { return this == RELEASE_ZERO || this == RELEASE_JOURNAL_RECOVERED || fullRetained() || partitionRetained() || appendRetained() || this == ALLOCATION_AFFECTED_RECOVERED || kernelRetained(); }
 
     boolean partitionRetained() { return this == PARTITION_RELEASE_CHANGED || this == PARTITION_RELEASE_BASE_ONLY; }
 
@@ -40,6 +41,10 @@ enum MaterializationRuntimeQualification {
     boolean fullRetained() {
         return this == FULL_RELEASE_ZERO || this == FULL_RELEASE_JOURNAL_RECOVERED
                 || this == ALLOCATION_FULL_LOCAL || this == ALLOCATION_UNKNOWN;
+    }
+
+    boolean kernelRetained() {
+        return this == KERNEL_RETAINED_PLAN_FAILURE || this == KERNEL_RETAINED_EXECUTION_FAILURE;
     }
 
     boolean allocationOnly() {
