@@ -1,13 +1,17 @@
 package org.pangrova.coordinator.streaming;
 
 import org.junit.jupiter.api.Test;
+import org.pangrova.common.cdc.CdcSourceIncarnation;
+import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
 import org.pangrova.security.api.enums.Privilege;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.streaming.api.checkpoint.StreamState;
 import org.pangrova.streaming.api.enums.StreamLifecycleState;
 
 import java.time.Instant;
+import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -38,10 +42,10 @@ class CdcWriteAuthorityTest {
     @Test
     void registeredPlanCarriesTheExactCdcSourceCommitIdentity() {
         var tracker = new org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker();
-        var source = new org.pangrova.connector.api.commit.CdcSourceCommitIdentity(
-                "stream", "epoch", java.util.List.of(
-                        new org.pangrova.connector.api.commit.CdcSourceCommitIdentity.OffsetRange(
-                                "orders", 0, 10, 20)), java.util.Optional.empty(), java.util.Optional.empty());
+        var source = new CdcSourceCommitIdentity("stream", "epoch",
+                List.of(new CdcSourceCommitIdentity.OffsetRange("orders", 0, 10, 20)),
+                Optional.empty(), Optional.empty(),
+                Optional.of(new CdcSourceIncarnation("kafka", "cluster/topic-id")));
         var receipt = new org.pangrova.connector.api.commit.WriteAuthorizationReceipt(
                 new byte[]{1},
                 new org.pangrova.connector.api.commit.WriteDeclarationSnapshot(
