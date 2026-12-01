@@ -5,7 +5,7 @@ edition = "2021"
 publish = false
 
 [dev-dependencies]
-# The exact Arrow family from Lance 14.0.2's published Cargo.lock.
+# The exact Arrow family from Lance 14.0.3's published Cargo.lock.
 arrow-array = { version = "=58.4.0", features = ["ffi"] }
 arrow-schema = { version = "=58.4.0", features = ["ffi"] }
 arrow-ipc = "=58.4.0"

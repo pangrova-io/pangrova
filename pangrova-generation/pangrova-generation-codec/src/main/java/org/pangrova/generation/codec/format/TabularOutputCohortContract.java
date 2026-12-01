@@ -4,7 +4,6 @@ import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
 import org.pangrova.generation.api.dependency.GenerationDependencySet;
 import org.pangrova.generation.api.dependency.GenerationDependency;
-import org.pangrova.generation.api.execution.GenerationExecutionOwner;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
@@ -17,10 +16,7 @@ import org.pangrova.generation.api.enums.GenerationExecutionKind;
 import org.pangrova.protocol.constants.BuiltInCapabilityIdentifiers;
 import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
 import org.pangrova.protocol.v2.ArtifactExecutionKind;
-import org.pangrova.protocol.v2.ArtifactObject;
 import org.pangrova.protocol.v2.Checksum;
-import org.pangrova.protocol.v2.TaskReport;
-import org.pangrova.protocol.v2.TaskState;
 import org.pangrova.protocol.v2.ArtifactStorageAuthority;
 import org.pangrova.protocol.v2.ArtifactWriteBinding;
 import org.pangrova.protocol.v2.OperatorBinding;
@@ -28,7 +24,6 @@ import org.pangrova.protocol.v2.OperatorBindingSet;
 import org.pangrova.protocol.v2.TabularOutputCohort;
 
 import java.net.URI;
-import java.security.MessageDigest;
 import java.util.HexFormat;
 import java.util.HashSet;
 import java.util.List;
@@ -195,33 +190,12 @@ public final class TabularOutputCohortContract {
         }
     }
 
-    /** Converts the canonical wire receipt without losing its backend version. */
-    public static GenerationOutput output(ArtifactObject object) {
-        if (object.getChecksum().getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256
-                || object.getChecksum().getDigest().size() != 32) {
-            throw invalid("Ordered tabular artifact checksum is not SHA-256");
-        }
-        GenerationOutputScope scope = switch (object.getScope()) {
-            case ARTIFACT_OBJECT_SCOPE_SOURCE_OBJECT -> GenerationOutputScope.SOURCE_OBJECT;
-            case ARTIFACT_OBJECT_SCOPE_WORK_UNIT -> GenerationOutputScope.WORK_UNIT;
-            case ARTIFACT_OBJECT_SCOPE_GENERATION -> GenerationOutputScope.GENERATION;
-            default -> throw invalid("Ordered tabular artifact scope is not explicit");
-        };
-        return new GenerationOutput(object.getObjectId(), object.getOpaqueUri(), object.getObjectRole(),
-                object.getSourceObjectId(), object.getOrdinal(), scope, object.getSizeBytes(), object.getRowCount(),
-                HexFormat.of().formatHex(object.getChecksum().getDigest().toByteArray()),
-                object.getEncryptionKeyRef(), object.getS3VersionId());
-    }
-
-    public record ReportIdentity(String executionId, String pageId, String generation, String sourceId,
-                                 String sourceSnapshot, long fence, long ownerEpoch, GenerationExecutionOwner owner) {}
-
     /**
      * Both page acceptance and publication check the exact original report, not a reconstructed
      * output list. A missing/truncated/substituted chunk cannot be made into a new manifest.
      */
-    public void requireReportEvidence(byte[] bytes, String reportSha256, ReportIdentity expected,
-            List<GenerationOutput> outputs) {
+    public void requireReportEvidence(byte[] bytes, String reportSha256,
+            GenerationArtifactReportEvidence.Identity expected, List<GenerationOutput> outputs) {
         var admitted = verifiedReport(bytes, reportSha256, expected).stream()
                 .map(this::persistedReceipt).toList();
         if (!admitted.equals(outputs)) {
@@ -230,8 +204,8 @@ public final class TabularOutputCohortContract {
     }
 
     /** Admission derives a receipt once from original write evidence and the frozen deployment. */
-    public List<GenerationOutput> admitReportEvidence(byte[] bytes, String reportSha256, ReportIdentity expected,
-            List<GenerationOutput> outputs) {
+    public List<GenerationOutput> admitReportEvidence(byte[] bytes, String reportSha256,
+            GenerationArtifactReportEvidence.Identity expected, List<GenerationOutput> outputs) {
         var reported = verifiedReport(bytes, reportSha256, expected);
         if (!reported.equals(outputs)) {
             throw invalid("Ordered tabular artifact cohort differs from its original durable report");
@@ -269,29 +243,15 @@ public final class TabularOutputCohortContract {
                 output.s3VersionId(), output.sizeBytes()));
     }
 
-    private List<GenerationOutput> verifiedReport(byte[] bytes, String reportSha256, ReportIdentity expected) {
+    private List<GenerationOutput> verifiedReport(byte[] bytes, String reportSha256,
+            GenerationArtifactReportEvidence.Identity expected) {
         requireReportBytes(bytes.length);
-        if (!Sha256Digests.matchesSha256(bytes, reportSha256)) {
-            throw invalid("Ordered tabular durable report checksum differs");
-        }
-        TaskReport report;
-        try {
-            report = TaskReport.parseFrom(bytes);
-        } catch (InvalidProtocolBufferException invalid) {
-            throw invalid("Ordered tabular durable report is not canonical TaskReport evidence");
-        }
-        requireExactReportIdentity(report, expected);
-        var work = report.getArtifactWork();
-        if (work.getReportChecksum().getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256
-                || !MessageDigest.isEqual(work.getReportChecksum().getDigest().toByteArray(),
-                        Sha256Digests.sha256().digest(work.toBuilder().clearReportChecksum().build().toByteArray()))) {
-            throw invalid("Ordered tabular artifact work report checksum differs");
-        }
-        requireReportSchema(work);
-        var reported = work.getOutputsList().stream().map(TabularOutputCohortContract::output).toList();
+        var verified = GenerationArtifactReportEvidence.verify(bytes, reportSha256, expected);
+        requireReportSchema(verified.tabularOutputSchemaSha256());
+        var reported = verified.outputs();
         requireOutputs(expected.pageId(), reported);
         long totalBytes = reported.stream().mapToLong(GenerationOutput::sizeBytes).reduce(0L, Math::addExact);
-        if (work.getUsage().getSpillBytes() < totalBytes || work.getUsage().getObjectStoreWriteBytes() < totalBytes) {
+        if (verified.spillBytes() < totalBytes || verified.objectStoreWriteBytes() < totalBytes) {
             throw invalid("Ordered tabular durable receipt exceeds its reported transfer/spill evidence");
         }
         return reported;
@@ -299,37 +259,13 @@ public final class TabularOutputCohortContract {
 
     /** The Native receipt attests the exact projected schema, not just an Arrow format signature. */
     public void requireReportSchema(org.pangrova.protocol.v2.ArtifactWorkReport work) {
-        if (!MessageDigest.isEqual(work.getTabularOutputSchemaSha256().toByteArray(),
-                Sha256Digests.sha256().digest(target.getTabularOutputSchema().toByteArray()))) {
+        requireReportSchema(HexFormat.of().formatHex(work.getTabularOutputSchemaSha256().toByteArray()));
+    }
+
+    private void requireReportSchema(String actualSha256) {
+        if (!Sha256Digests.equalSha256(actualSha256,
+                Sha256Digests.sha256Hex(target.getTabularOutputSchema().toByteArray()))) {
             throw invalid("Ordered tabular report physical schema differs from its frozen output");
-        }
-    }
-
-    private static void requireExactReportIdentity(TaskReport report, ReportIdentity expected) {
-        if (!report.hasAttempt() || !report.getAttempt().hasExecutionOwner() || !report.hasArtifactWork()
-                || report.getState() != TaskState.TASK_STATE_FINISHED || report.getArtifactWork().hasError()) {
-            throw invalid("Ordered tabular page requires a finished exact owner report");
-        }
-        var attempt = report.getAttempt();
-        var owner = attempt.getExecutionOwner();
-        if (!attempt.getQueryOrJobId().equals(expected.executionId())
-                || attempt.getFencingToken() != expected.fence() || attempt.getControlEpoch() != expected.ownerEpoch()
-                || !owner.getOwnerId().equals(expected.owner().ownerId())
-                || !owner.getOwnerIncarnation().equals(expected.owner().ownerIncarnation())
-                || owner.getFencingToken() != expected.owner().fencingToken()) {
-            throw invalid("Ordered tabular page report differs from its durable attempt owner");
-        }
-        requireExactWorkIdentity(report.getArtifactWork(), expected);
-    }
-
-    private static void requireExactWorkIdentity(org.pangrova.protocol.v2.ArtifactWorkReport work,
-            ReportIdentity expected) {
-        if (!work.getJobId().equals(expected.executionId()) || !work.getPageId().equals(expected.pageId())
-                || work.getFencingToken() != expected.fence()
-                || !work.getStagingGeneration().equals(expected.generation())
-                || !work.getSourceId().equals(expected.sourceId())
-                || !work.getSourceSnapshot().equals(expected.sourceSnapshot())) {
-            throw invalid("Ordered tabular page report differs from its exact pinned source or generation");
         }
     }
 

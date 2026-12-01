@@ -10,7 +10,7 @@ default = []
 physical-fixtures = ["catalog", "dep:serde_json", "dep:arrow-ipc", "dep:roaring", "dep:arrow-select"]
 lineage-fixtures = ["physical-fixtures"]
 schema-fixtures = ["lineage-fixtures"]
-catalog = ["dep:lance-table", "dep:lance-io", "dep:lance-core", "dep:lance-file", "dep:arrow-schema", "dep:arrow-array", "dep:lance-encoding", "dep:pangrova-lance-schema-fence", "dep:sha2", "dep:async-trait"]
+catalog = ["dep:lance-table", "dep:lance-io", "dep:lance-core", "dep:lance-file", "dep:arrow-schema", "dep:arrow-array", "dep:lance-encoding", "dep:pangrova-lance-schema-fence", "dep:sha2", "dep:async-trait", "dep:url"]
 
 [dependencies]
 object_store = { version = "=0.14.2", features = ["aws"] }
@@ -18,11 +18,11 @@ bytes = "1"
 futures = "0.3"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync"] }
 uuid = { version = "1", features = ["v4"] }
-lance-table = { version = "=14.0.2", optional = true }
-lance-io = { version = "=14.0.2", default-features = false, optional = true }
-lance-core = { version = "=14.0.2", optional = true }
-lance-file = { version = "=14.0.2", optional = true }
-lance-encoding = { version = "=14.0.2", optional = true }
+lance-table = { version = "=14.0.3", optional = true }
+lance-io = { version = "=14.0.3", default-features = false, optional = true }
+lance-core = { version = "=14.0.3", optional = true }
+lance-file = { version = "=14.0.3", optional = true }
+lance-encoding = { version = "=14.0.3", optional = true }
 arrow-array = { version = "=58.4.0", features = ["ffi"], optional = true }
 arrow-schema = { version = "=58.4.0", features = ["ffi"], optional = true }
 arrow-ipc = { version = "=58.4.0", features = ["zstd"], optional = true }
@@ -31,6 +31,7 @@ roaring = { version = "=0.11.4", optional = true }
 pangrova-lance-schema-fence = { path = "../../schema-fence", optional = true }
 sha2 = { version = "=0.10.9", optional = true }
 async-trait = { version = "0.1", optional = true }
+url = { version = "=2.5.8", optional = true }
 serde_json = { version = "1", optional = true }
 
 [profile.dev]

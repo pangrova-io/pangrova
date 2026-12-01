@@ -1,6 +1,7 @@
 package org.pangrova.persistence.generation.postgresql.publication;
 
 import org.pangrova.generation.codec.format.TabularOutputCohortContract;
+import org.pangrova.generation.codec.format.GenerationArtifactReportEvidence;
 import org.pangrova.generation.api.identity.GenerationJobKey;
 import org.pangrova.generation.api.execution.GenerationExecutionOwner;
 
@@ -217,7 +218,55 @@ final class GenerationPublicationOutputValidator {
             throw new IllegalStateException(
                     "Artifact generation finalizer count differs from its format contract");
         }
+        requireOriginalReports(connection, job, pages);
         validatePublishedBundles(job, sourcePages, outputs, contract);
+    }
+
+    /** A single bounded cursor replays original reports without retaining a generation of report bytes. */
+    private static void requireOriginalReports(Connection connection, GenerationPublicationJob job,
+            Map<String, List<PageOutput>> pages) throws SQLException {
+        try (var statement = connection.prepareStatement("""
+                SELECT page_id,CASE WHEN octet_length(report_bytes)<=? THEN report_bytes END AS report_bytes,
+                    report_sha256,fencing_token,owner_epoch,execution_owner_id,execution_owner_incarnation,
+                    execution_owner_token,stage_id,partition_id,attempt_id
+                FROM artifact_build_pages WHERE tenant_id=? AND job_id=? AND state='SUCCEEDED'
+                ORDER BY page_id
+                """)) {
+            statement.setFetchSize(16);
+            statement.setInt(1, GenerationArtifactReportEvidence.MAX_REPORT_BYTES);
+            statement.setString(2, job.tenantId());
+            statement.setString(3, job.jobId());
+            int verified = 0;
+            try (var rows = statement.executeQuery()) {
+                while (rows.next()) {
+                    String pageId = rows.getString("page_id");
+                    var pageOutputs = pages.get(pageId);
+                    byte[] reportBytes = rows.getBytes("report_bytes");
+                    if (pageOutputs == null || reportBytes == null) {
+                        throw new IllegalStateException("Artifact page lacks its admitted durable report");
+                    }
+                    var evidence = GenerationArtifactReportEvidence.verify(reportBytes,
+                            rows.getString("report_sha256"), reportIdentity(job, rows, pageId));
+                    evidence.requirePageCoordinates(rows.getInt("stage_id"), rows.getInt("partition_id"),
+                            rows.getInt("attempt_id"));
+                    evidence.requireOutputProjection(pageOutputs.stream().map(PageOutput::output).toList());
+                    verified++;
+                }
+            }
+            if (verified != pages.size()) {
+                throw new IllegalStateException("Artifact page reports differ from the completion barrier");
+            }
+        }
+    }
+
+    private static GenerationArtifactReportEvidence.Identity reportIdentity(GenerationPublicationJob job,
+            ResultSet row, String pageId) throws SQLException {
+        var owner = new GenerationExecutionOwner(row.getString("execution_owner_id"),
+                row.getString("execution_owner_incarnation"), row.getLong("execution_owner_token"));
+        return new GenerationArtifactReportEvidence.Identity(
+                new GenerationJobKey(job.tenantId(), job.jobId()).executionId(), pageId,
+                job.generation(), job.sourceId(), job.sourceSnapshot(), row.getLong("fencing_token"),
+                row.getLong("owner_epoch"), owner);
     }
 
     private static void requireExactOrderedReport(Connection connection, GenerationPublicationJob job,
@@ -236,13 +285,7 @@ final class GenerationPublicationOutputValidator {
                 if (!rows.next() || rows.getBytes("report_bytes") == null) {
                     throw new IllegalStateException("Ordered tabular page lacks its admitted durable report");
                 }
-                var owner = new GenerationExecutionOwner(
-                        rows.getString("execution_owner_id"), rows.getString("execution_owner_incarnation"),
-                        rows.getLong("execution_owner_token"));
-                var identity = new TabularOutputCohortContract.ReportIdentity(
-                        new GenerationJobKey(job.tenantId(), job.jobId())
-                                .executionId(), pageId, job.generation(), job.sourceId(), job.sourceSnapshot(),
-                        rows.getLong("fencing_token"), rows.getLong("owner_epoch"), owner);
+                var identity = reportIdentity(job, rows, pageId);
                 cohort.requireReportEvidence(rows.getBytes("report_bytes"), rows.getString("report_sha256"),
                         identity, pageOutputs.stream().map(PageOutput::output).toList());
             }

@@ -879,6 +879,17 @@ Preparing an issued identity alone cannot commit the page. Exact retransmission
 is acknowledged after publication; a new terminal sequence after completion
 cannot commit the page again.
 
+For non-tabular artifact work pages, the same canonical report decoder verifies
+original durable bytes, the exact execution owner, page coordinates, selected
+source and generation before accepting the output projection. The publication
+transaction independently replays the accepted report of each complete page
+through a bounded database cursor before committing the manifest. Input and
+output role/coverage checks are independent of this report provenance. Ordered
+TABULAR_EXPORT additionally retains its physical-schema, chunk and scoped
+revision contracts. Report provenance alone does not establish an original
+object-store version acknowledgement, authorization to reclaim an object, or
+cross-generation artifact membership.
+
 Durable artifact graph and exchange evidence values are independent of JSON and
 JDBC. `GenerationStageGraphCodec` and `GenerationExchangeEvidenceCodec` own their
 canonical persistence bytes and SHA-256 identities. Both writing and replay

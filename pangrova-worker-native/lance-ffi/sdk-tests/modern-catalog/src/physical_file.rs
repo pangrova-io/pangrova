@@ -199,8 +199,7 @@ pub(crate) async fn open_scoped_file_with_budget(
     let scoped = Arc::new(ExactReadOnlyStore::with_budget(object, metadata_budget));
     // This intentionally uses SDK object readers, not a local direct path;
     // every range must pass through the receipt-backed storage SPI.
-    let mut sdk = LanceStore::memory();
-    sdk.inner = scoped.clone();
+    let sdk = crate::storage_sdk::scoped_lance_store(scoped.clone());
     let scheduler = ScanScheduler::new(Arc::new(sdk), SchedulerConfig::new(IO_BUDGET));
     let file = scheduler
         .open_file(&path, &CachedFileSize::new(size))

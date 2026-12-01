@@ -27,7 +27,7 @@ def table(start: int) -> pa.Table:
 
 
 def generate(root: Path) -> None:
-    assert version("pylance") == "14.0.2" and pa.__version__ == "20.0.0"
+    assert version("pylance") == "14.0.3" and pa.__version__ == "20.0.0"
     snapshots: list[dict] = []
 
     def snapshot(label: str, dataset, directory: Path, *, expected_deletion: bool = False) -> dict:

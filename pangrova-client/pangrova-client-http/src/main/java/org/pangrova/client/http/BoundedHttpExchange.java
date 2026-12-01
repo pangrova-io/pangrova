@@ -29,6 +29,7 @@ final class BoundedHttpExchange {
     enum Purpose {
         FILE("FILE", "INVALID_FILE_RESPONSE", "FILE"),
         DATASET_METADATA("DATASET_METADATA", "INVALID_DATASET_METADATA_RESPONSE", "Dataset metadata"),
+        DATASET_READ("DATASET_READ", "INVALID_DATASET_READ_RESPONSE", "Dataset read"),
         QUERY_DIAGNOSTICS("QUERY_DIAGNOSTICS", "INVALID_QUERY_DIAGNOSTICS_RESPONSE", "Query diagnostics");
 
         private final String prefix;

@@ -1,9 +1,8 @@
 package org.pangrova.coordinator.query.task.report;
 
-import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.generation.codec.format.TabularOutputCohortContract;
+import org.pangrova.generation.codec.format.GenerationArtifactReportEvidence;
 
-import java.security.MessageDigest;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -45,7 +44,7 @@ final class GenerationTaskReportValidator {
         ArtifactWorkReport work = status.getArtifactWork();
         validateTargetProvenance(output);
         validateReportIdentity(work, expected, output);
-        validateReportChecksum(work);
+        GenerationArtifactReportEvidence.requireWorkChecksum(work);
         var cohort = TabularOutputCohortContract.fromBinding(output);
         if (cohort.isPresent()) {
             TabularOutputCohortContract.requireReportBytes(status.getSerializedSize());
@@ -148,17 +147,6 @@ final class GenerationTaskReportValidator {
         };
     }
 
-    private static void validateReportChecksum(ArtifactWorkReport work) {
-        if (!isSha256(work.getReportChecksum())) {
-            throw invalid("artifact report checksum is not SHA-256");
-        }
-        byte[] claimed = work.getReportChecksum().getDigest().toByteArray();
-        byte[] unsigned = work.toBuilder().clearReportChecksum().build().toByteArray();
-        if (!MessageDigest.isEqual(claimed, Sha256Digests.sha256().digest(unsigned))) {
-            throw invalid("artifact report checksum mismatch");
-        }
-    }
-
     private static void validateOutputs(
             ArtifactWorkReport work, ArtifactWriteBinding target,
             java.util.Optional<TabularOutputCohortContract> cohort) {
@@ -180,7 +168,7 @@ final class GenerationTaskReportValidator {
             }
         }
         cohort.ifPresent(contract -> contract.requireOutputs(target.getWorkUnitId(),
-                work.getOutputsList().stream().map(TabularOutputCohortContract::output).toList()));
+                work.getOutputsList().stream().map(GenerationArtifactReportEvidence::output).toList()));
         if (!actualSources.equals(expectedSources)) {
             throw invalid("artifact report source coverage differs from its work page");
         }

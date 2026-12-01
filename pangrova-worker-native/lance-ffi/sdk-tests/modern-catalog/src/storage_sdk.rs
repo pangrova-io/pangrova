@@ -6,6 +6,27 @@ use object_store::{GetResult, GetResultPayload};
 
 pub(crate) type ObjectOffset = u64;
 
+/// Wrap an already-selected exact owner using the official SDK constructor.
+/// The constant URL only labels SDK IO; it never selects or opens a provider.
+/// Keep the generic remote-reader path and explicit small proof IO policy.
+/// Native authority must independently latch terminal failures before retries.
+#[cfg(feature = "catalog")]
+pub(crate) fn scoped_lance_store(
+    owner: std::sync::Arc<dyn object_store::ObjectStore>,
+) -> lance_io::object_store::ObjectStore {
+    lance_io::object_store::ObjectStore::new(
+        owner,
+        url::Url::parse("pangrova-exact://selected/").expect("constant exact SDK label"),
+        Some(4 * 1024),
+        None,
+        false,
+        false,
+        2,
+        0,
+        None,
+    )
+}
+
 pub(crate) fn wrap_get_stream(
     original: GetResult,
     wrap: impl FnOnce(
@@ -30,6 +51,42 @@ pub(crate) fn wrap_get_stream(
 mod tests {
     use super::*;
     use object_store::{local::LocalFileSystem, memory::InMemory, path::Path, ObjectStoreExt};
+
+    #[cfg(feature = "catalog")]
+    #[test]
+    fn direct_official_scoped_reader_preserves_selected_bytes_and_io_accounting() {
+        use crate::exact_object::{ExactObject, ExactReadOnlyStore, MetadataReadBudget};
+        use std::sync::Arc;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let source: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+            let path = Path::from("selected");
+            source.put(&path, "selected-bytes".into()).await.unwrap();
+            let observed = crate::control_metadata::observe(source.as_ref(), &path, None)
+                .await
+                .unwrap();
+            let exact = ExactObject::new(source, observed, 64).unwrap();
+            let budget = MetadataReadBudget::new(64);
+            let scope = Arc::new(ExactReadOnlyStore::with_budget(exact, budget.clone()));
+            let sdk = scoped_lance_store(scope);
+            assert_eq!(sdk.scheme(), "pangrova-exact");
+            assert!(!sdk.has_direct_local_paths());
+            let reader = sdk.open(&path).await.unwrap();
+            assert_eq!(reader.block_size(), 4 * 1024);
+            assert_eq!(reader.io_parallelism(), 2);
+            assert_eq!(reader.size().await.unwrap(), b"selected-bytes".len());
+            assert_eq!(reader.get_range(2..6).await.unwrap().as_ref(), b"lect");
+            assert_eq!(budget.remaining(), 60);
+            let stats = sdk.io_stats_snapshot();
+            assert_eq!(stats.read_iops, 2);
+            assert_eq!(stats.read_bytes, 4);
+            assert_eq!(stats.write_iops, 0);
+        });
+    }
 
     #[test]
     fn modern_get_result_preserves_transport_extensions_when_bounded() {

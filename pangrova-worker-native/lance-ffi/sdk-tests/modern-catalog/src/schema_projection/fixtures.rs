@@ -553,8 +553,10 @@ fn official_table_project_persists_id_preserving_reorder_without_rewriting_real_
             digest.update(chunk);
         }
         let size = exact.size();
-        let mut frozen = LanceStore::memory();
-        frozen.inner = Arc::new(ExactReadOnlyStore::new(exact, METADATA_BUDGET));
+        let frozen = crate::storage_sdk::scoped_lance_store(Arc::new(ExactReadOnlyStore::new(
+            exact,
+            METADATA_BUDGET,
+        )));
         let accepted = read_manifest(&frozen, &path, Some(size)).await.unwrap();
         assert_eq!(accepted.version, built.version);
         assert_eq!(accepted.schema.fields, schema.fields);

@@ -2111,6 +2111,7 @@ artifacts:
       pangrova-persistence-table-postgresql: test
       pangrova-persistence-workflow-api: compile
       pangrova-persistence-workflow-postgresql: test
+      pangrova-protocol: test
       pangrova-query: test
       pangrova-schema-migrations: runtime
       pangrova-security-access: test
@@ -2173,6 +2174,7 @@ artifacts:
         - pangrova-persistence-table-postgresql
         - pangrova-persistence-workflow-api
         - pangrova-persistence-workflow-postgresql
+        - pangrova-protocol
         - pangrova-query
         - pangrova-security-access
         - pangrova-security-api

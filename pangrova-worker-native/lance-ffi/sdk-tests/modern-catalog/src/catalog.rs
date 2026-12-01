@@ -415,11 +415,9 @@ async fn read_accepted_manifest(
             "Frozen bytes and catalog resolver identify different memberships",
         ));
     }
-    // In the proof, use the official SDK's in-memory object-store path. The
-    // physical provider SPI is injected into freeze; no provider client is
-    // constructed in this format layer.
-    let mut sdk = LanceStore::memory();
-    sdk.inner = Arc::new(frozen);
+    // The official reader wraps only the already-frozen accepted manifest.
+    // No provider client is constructed in this format layer.
+    let sdk = crate::storage_sdk::scoped_lance_store(Arc::new(frozen));
     let location = resolver
         .resolve_latest_location(&resolver.accepted.base, &sdk)
         .await?;

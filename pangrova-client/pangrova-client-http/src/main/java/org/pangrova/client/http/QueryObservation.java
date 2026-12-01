@@ -12,6 +12,12 @@ import java.util.concurrent.TimeUnit;
 /** One monotonic observation and result-consumption budget for an existing query. Never resubmits or cancels. */
 public final class QueryObservation {
     private static final long MIN_OBSERVATION_INTERVAL_NANOS = TimeUnit.MILLISECONDS.toNanos(20);
+
+    @FunctionalInterface
+    interface StatusReader {
+        QueryStatusResponse awaitStatus(QueryWaitTarget target, long deadlineEpochMillis);
+    }
+
     private final long budgetNanos;
     private final long startedNanos;
 
@@ -56,9 +62,14 @@ public final class QueryObservation {
     /** Waits for the specified real owner milestone without resubmitting or cancelling. */
     public QueryStatusResponse await(QueryExecution execution, QueryWaitTarget target) {
         Objects.requireNonNull(execution, "Query execution");
+        return awaitStatus(execution::awaitStatus, target);
+    }
+
+    QueryStatusResponse awaitStatus(StatusReader reader, QueryWaitTarget target) {
+        Objects.requireNonNull(reader, "Query status reader");
         Objects.requireNonNull(target, "Query wait target");
         while (true) {
-            var status = execution.awaitStatus(target, deadlineEpochMillis());
+            var status = reader.awaitStatus(target, deadlineEpochMillis());
             long remaining = remainingNanos();
             if (reached(status, target)) return status;
             try {

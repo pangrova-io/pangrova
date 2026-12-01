@@ -68,6 +68,7 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
     private final EndpointSelector routing;
     private final RestResponseHandler responseHandler;
     private final RetryableHttpExecutor executor;
+    private final LiveQueryStatusTransport liveStatus;
 
     /**
      * Creates a REST client with an optional shared HTTP transport.
@@ -95,6 +96,8 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
             throw failure;
         }
         this.executor = new RetryableHttpExecutor(httpOwner, retryPolicy, routing, config.requestTimeout());
+        this.liveStatus = new LiveQueryStatusTransport(routing, executor, responseHandler, config.requestTimeout(),
+                this::addRequestHeaders);
     }
 
     private List<String> resolveEndpoints() {
@@ -144,10 +147,11 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
         return new CatalogMetadataClient(this);
     }
 
-    /** Inspects one exact logical Dataset version through this REST owner. */
-    public DatasetMetadataClient trainingDatasets() {
-        return new DatasetMetadataClient(routing, executor, responseHandler, config.requestTimeout(),
-                this::addRequestHeaders, this::serializeBody);
+    /** Reads exact Dataset metadata and explicitly admitted result streams through this REST owner. */
+    public DatasetClient trainingDatasets() {
+        return new DatasetClient(new DatasetTransport(routing, executor, responseHandler, config.requestTimeout(),
+                this::addRequestHeaders, this::serializeBody),
+                new DatasetClient.ReadAccess(this::openResult, liveStatus::datasetReader));
     }
     /** Reads detached diagnostic history through this existing REST owner. */
     public QueryDiagnosticsClient queryDiagnostics() {
@@ -271,16 +275,10 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
                 .header("Content-Type", "application/json")
                 .header("Accept", "application/json");
         addRequestHeaders(builder);
-        addRouteTicket(builder, routeTicket);
+        LiveQueryStatusTransport.addRouteTicket(builder, routeTicket);
         var request = routing.bind(selection, builder.build());
         HttpResponse<String> response = ownerBound ? executor.execute(request) : executor.executeWithRetry(request);
         return parseCancelOutcome(response, queryId);
-    }
-
-    private static void addRouteTicket(HttpRequest.Builder builder, String routeTicket) {
-        if (routeTicket != null) {
-            builder.header(org.pangrova.common.client.query.QueryOwnerEndpoint.ROUTE_HEADER, routeTicket);
-        }
     }
 
     private CancelOutcome parseCancelOutcome(HttpResponse<String> response, String queryId) {
@@ -446,27 +444,14 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
 
         private QueryStatusResponse readLive(QueryControlRoute selected, QueryWaitTarget target,
                 long deadlineEpochMillis, boolean wait) {
-            long now = System.currentTimeMillis();
-            if (deadlineEpochMillis <= now) throw statusDeadline(null);
-            long remaining = deadlineEpochMillis == Long.MAX_VALUE ? Long.MAX_VALUE : deadlineEpochMillis - now;
-            long configuredMillis = config.requestTimeout().toMillis();
-            long requestMillis = Math.min(configuredMillis, remaining);
-            boolean followVersion = target == QueryWaitTarget.NEXT_VERSION;
-            long waitMillis = !wait || (followVersion && version == null) ? 0
-                    : Math.min(QueryStatusResponse.MAX_WAIT_MILLIS, requestMillis / 2);
-            String path = "/v1/query/" + receipt.queryId() + "/state?afterVersion="
-                    + (version == null ? 0 : version) + "&waitMs=" + waitMillis;
-            if (!followVersion) path += "&until=" + target.name();
-            var builder = HttpRequest.newBuilder(URI.create(selected.selection().baseUrl() + path))
-                    .timeout(Duration.ofMillis(Math.max(1, requestMillis))).GET()
-                    .header("Accept", "application/json")
-                    .header("X-Pangrova-Query-Observer", observer);
-            addRequestHeaders(builder);
-            addRouteTicket(builder, selected.ticket());
-            var response = executeObservation(selected.selection(), builder, remaining);
+            var request = liveStatus.request(selected.selection(), selected.ticket(),
+                    new LiveQueryStatusTransport.Identity(receipt.queryId(), observer, version),
+                    target, deadlineEpochMillis, wait);
+            var response = executeObservation(selected.selection(), request.request(), request.remaining());
             responseHandler.check(response);
-            var status = responseHandler.deserialize(response.body(), QueryStatusResponse.class, "GET " + path);
-            if (!hasCoherentLiveStatus(status)) {
+            var status = responseHandler.deserialize(response.body(), QueryStatusResponse.class,
+                    "GET " + request.path());
+            if (!LiveQueryStatusTransport.coherent(status, receipt.queryId(), version)) {
                 throw new PangrovaProtocolException("QUERY_STATUS_INVALID",
                         "Owner status identity, version, drain evidence or disposition mismatched",
                         response.statusCode());
@@ -505,8 +490,8 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
                     .timeout(Duration.ofMillis(Math.max(1, Math.min(config.requestTimeout().toMillis(), remaining))))
                     .GET().header("Accept", "application/json");
             addRequestHeaders(builder);
-            addRouteTicket(builder, signedReceipt());
-            var response = executeObservation(selected, builder, remaining);
+            LiveQueryStatusTransport.addRouteTicket(builder, signedReceipt());
+            var response = executeObservation(selected, builder.build(), remaining);
             responseHandler.check(response);
             var status = responseHandler.deserialize(response.body(), QueryStatusResponse.class, "GET " + path);
             if (!receipt.queryId().equals(status.queryId()) || !status.recovered()) {
@@ -531,9 +516,9 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
         }
 
         private HttpResponse<String> executeObservation(EndpointSelector.Selection selected,
-                HttpRequest.Builder builder, long remaining) {
+                HttpRequest request, long remaining) {
             try {
-                return executor.execute(routing.bind(selected, builder.build()));
+                return executor.execute(routing.bind(selected, request));
             } catch (PangrovaConnectionException failure) {
                 if (deadlineLimitedObservationTimeout(failure.errorCode(), remaining,
                         config.requestTimeout(), config.connectTimeout())) {
@@ -551,17 +536,8 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
             return receipt.ownerEndpoint() == null ? null : receipt.ownerEndpoint().routeTicket();
         }
 
-        private boolean hasCoherentLiveStatus(QueryStatusResponse status) {
-            return receipt.queryId().equals(status.queryId())
-                    && status.version() != null
-                    && status.version() >= 0
-                    && status.drained() != null
-                    && (version == null || status.version() >= version);
-        }
-
         private PangrovaConnectionException statusDeadline(Throwable cause) {
-            return new PangrovaConnectionException("QUERY_STATUS_DEADLINE_EXCEEDED",
-                    "Query deadline exceeded waiting for state queryId=" + receipt.queryId(), cause);
+            return LiveQueryStatusTransport.statusDeadline(receipt.queryId(), cause);
         }
 
         @Override

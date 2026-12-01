@@ -803,7 +803,32 @@ prefix, with up to 256 referenced objects and 64 MiB of full referenced object
 bytes, not the bytes of a projected Arrow batch. The SDK checks the exact
 range echo, retention timestamp and counters in one bounded request; it does
 not retry the observation, follow object paths or acquire a read lease.
-Actual data reads remain a separate operation.
+Actual data reads remain a separate operation. Use the returned exact page
+to open one bounded row cursor:
+
+```java
+try (var cursor = client.trainingDatasets().openRange(
+        page.request(), java.time.Duration.ofMinutes(5))) {
+    while (cursor.next()) {
+        System.out.println(cursor.value(0));
+    }
+    var completion = cursor.completion().orElseThrow();
+    System.out.println(completion.drained());
+}
+```
+
+For a published logical snapshot, use
+`client.trainingDatasets().openSnapshot(status, timeout)` instead. It streams
+the complete defined projection without promising a row count, ordinal
+range, or resume position. The Java SDK borrows its existing Flight result
+transport and retains a bounded current batch, plus the final detached
+materialized row until actual EOF and live FINISHED are confirmed. The read
+cursor must be closed before its REST client. Admission, live status and
+close stay on the original admitting Coordinator; an uncertain admission
+or close is not replayed. Successful completion includes the actual accepted
+close intent and the independently observed drain flag, not an inferred
+physical drain. Application consumption and checkpoint advancement remain
+the caller's responsibility.
 
 | Strategy | Capability | Published manifest | Physical fields |
 | --- | --- | --- | --- |

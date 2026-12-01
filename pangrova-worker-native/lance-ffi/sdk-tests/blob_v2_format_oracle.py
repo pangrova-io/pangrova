@@ -13,7 +13,7 @@ import lance
 import pyarrow as pa
 from lance.blob import Blob, blob_array, blob_field
 
-SDK_VERSION = "14.0.2"
+SDK_VERSION = "14.0.3"
 ARROW_VERSION = "20.0.0"
 RANGE_OFFSET = (5 << 30) + 10
 RANGE_BYTES = b"sparse-tail"

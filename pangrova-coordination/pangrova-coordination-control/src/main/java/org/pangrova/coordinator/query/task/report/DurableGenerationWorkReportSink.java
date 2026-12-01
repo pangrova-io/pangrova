@@ -1,20 +1,16 @@
 package org.pangrova.coordinator.query.task.report;
 
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.generation.api.output.GenerationOutput;
-import org.pangrova.generation.api.enums.GenerationOutputScope;
+import org.pangrova.generation.codec.format.GenerationArtifactReportEvidence;
 import org.pangrova.persistence.generation.api.job.GenerationJobStore;
 import org.pangrova.generation.api.page.GenerationPageCompletion;
 import org.pangrova.persistence.generation.api.execution.GenerationStageExecutionStore;
-import org.pangrova.protocol.v2.ArtifactObject;
 import org.pangrova.protocol.v2.ArtifactWorkReport;
-import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.rest.task.TaskReportEvidence;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
 import org.pangrova.protocol.v2.TaskReport;
 
 import java.time.Clock;
-import java.util.HexFormat;
 import java.util.Objects;
 
 /** Converts validated canonical reports into durable metadata-only page commits. */
@@ -63,7 +59,7 @@ public final class DurableGenerationWorkReportSink implements GenerationWorkRepo
                 job.jobId(), report.getPageId(), report.getFencingToken(),
                 status.getAttempt().getControlEpoch(), bytes, Sha256Digests.sha256Hex(bytes),
                 report.getOutputsList().stream()
-                        .map(DurableGenerationWorkReportSink::toOutput)
+                        .map(GenerationArtifactReportEvidence::output)
                         .toList(),
                 clock.instant(), new org.pangrova.generation.api.execution.GenerationExecutionOwner(
                         status.getAttempt().getExecutionOwner().getOwnerId(),
@@ -91,30 +87,4 @@ public final class DurableGenerationWorkReportSink implements GenerationWorkRepo
         }
     }
 
-    private static GenerationOutput toOutput(ArtifactObject object) {
-        return new GenerationOutput(
-                object.getObjectId(), object.getOpaqueUri(), object.getObjectRole(),
-                object.getSourceObjectId(), object.getOrdinal(), scope(object), object.getSizeBytes(),
-                object.getRowCount(), checksumHex(object.getChecksum()),
-                object.getEncryptionKeyRef(), object.getS3VersionId());
-    }
-
-    private static GenerationOutputScope scope(ArtifactObject object) {
-        return switch (object.getScope()) {
-            case ARTIFACT_OBJECT_SCOPE_SOURCE_OBJECT ->
-                GenerationOutputScope.SOURCE_OBJECT;
-            case ARTIFACT_OBJECT_SCOPE_WORK_UNIT -> GenerationOutputScope.WORK_UNIT;
-            case ARTIFACT_OBJECT_SCOPE_GENERATION -> GenerationOutputScope.GENERATION;
-            default -> throw new IllegalArgumentException(
-                    "artifact object scope must be explicit");
-        };
-    }
-
-    private static String checksumHex(Checksum checksum) {
-        if (checksum.getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256
-                || checksum.getDigest().size() != 32) {
-            throw new IllegalArgumentException("artifact object checksum must be SHA-256");
-        }
-        return HexFormat.of().formatHex(checksum.getDigest().toByteArray());
-    }
 }

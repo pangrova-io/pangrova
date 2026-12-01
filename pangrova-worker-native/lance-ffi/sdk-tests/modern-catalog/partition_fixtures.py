@@ -40,7 +40,7 @@ def selected_snapshot(root: Path, directory: Path, label: str, dataset, count: i
 
 
 def generate(root: Path) -> None:
-    assert version("pylance") == "14.0.2" and pa.__version__ == "20.0.0"
+    assert version("pylance") == "14.0.3" and pa.__version__ == "20.0.0"
     directory = root / "large-stable"
     small = 20_000
     large = 600_000

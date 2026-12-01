@@ -1,6 +1,6 @@
 package org.pangrova.client.cli;
 
-import org.pangrova.client.http.DatasetMetadataClient;
+import org.pangrova.client.http.DatasetClient;
 import org.pangrova.common.client.metadata.DatasetVersionId;
 import org.pangrova.common.client.metadata.DatasetVersionStatus;
 
@@ -21,7 +21,7 @@ record DatasetMetadataCommand(DatasetVersionId id) {
         Objects.requireNonNull(id, "Dataset version ID");
     }
 
-    DatasetVersionStatus execute(DatasetMetadataClient datasets) {
+    DatasetVersionStatus execute(DatasetClient datasets) {
         return datasets.versionStatus(id);
     }
 

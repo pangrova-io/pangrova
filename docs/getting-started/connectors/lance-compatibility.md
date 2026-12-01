@@ -60,7 +60,7 @@ The pinned fixture uses older blob-marked binary metadata and does not test this
 
 ### Independently qualified upstream Blob v2 and stable-row oracle
 
-The separate official **PyLance 14.0.2 / PyArrow 20.0.0** fixture tests file format 2.2.
+The separate official **PyLance 14.0.3 / PyArrow 20.0.0** fixture tests file format 2.2.
 It does not change the pinned Pangrova runtime or activate any connector capability.
 This is the reproduction target for the eventual full dependency cohort upgrade.
 
@@ -108,7 +108,7 @@ semantics. The pinned runtime remains authoritative for supported capabilities.
 
 The exact SDK source cohorts differ at the storage contract boundary:
 
-| Contract | Pinned 0.20.0 | Qualified upstream 14.0.2 candidate |
+| Contract | Pinned 0.20.0 | Qualified independent upstream 14.0.3 |
 |---|---|---|
 | Arrow Rust / Object Store | 53 / 0.10.2 | 58 / 0.14.2 |
 | File versions exposed by the SDK | Legacy, 2.0, 2.1 | Includes 2.2 and its Blob v2 encoder |
@@ -118,7 +118,7 @@ The exact SDK source cohorts differ at the storage contract boundary:
 See the exact published source:
 [0.20.0 field contract](https://docs.rs/crate/lance-core/0.20.0/source/src/datatypes.rs),
 [0.20.0 file versions](https://docs.rs/crate/lance-encoding/0.20.0/source/src/version.rs),
-and [14.0.2 feature flags](https://docs.rs/crate/lance-table/14.0.2/source/src/feature_flags.rs).
+and [14.0.3 feature flags](https://docs.rs/crate/lance-table/14.0.3/source/src/feature_flags.rs).
 The modern crate cohort requires Rust 1.94+; the repository's newer toolchain does not
 remove the Arrow, Object Store, Native ABI or persisted-format compatibility work.
 
@@ -219,7 +219,7 @@ Both commands also run in the existing Native CI build before compilation.
 The first checks exact IPC bytes against the official Arrow 53 encoder for every
 legacy-encodable type, nested schemas, vector dimensions, timezone and decimal
 precision, multiple dictionary IDs, and metadata removal. The second uses the official
-Arrow 58.4.0 array and IPC cohort from the Lance 14.0.2 release lock, proves that its
+Arrow 58.4.0 array and IPC cohort from the Lance 14.0.3 release lock, proves that its
 dictionary encoding is not the V1 digest, and checks borrowed C Schema and batch
 ownership without linking the incompatible legacy Arrow array engine.
 
@@ -235,7 +235,7 @@ The upgrade must replace the Rust Lance family coherently (including core, table
 file, encoding, IO and Arrow); the production C ABI, canonical Pangrova protocol, and
 filesystem SPI remain the cross-language and cross-provider boundaries.
 
-| SDK boundary | Exact 14.0.2 migration requirement |
+| SDK boundary | Exact 14.0.3 migration requirement |
 |---|---|
 | Managed manifest authority | `CommitHandler` now returns `ManifestLocation` with opaque ETag/identity, receives the transaction during commit, and exposes version-exists, detached/list-since and predecessor APIs. Override every authority-sensitive path; never fall back to SDK latest/list/delete discovery, and keep catalog CAS as the sole publication authority. |
 | Filesystem SPI | `object_store` 0.14.2 has u64 ranges/sizes, `ObjectStoreExt`, `delete_stream`, static listing streams and typed copy/rename options. Use one scoped provider-neutral implementation and its exact revision receipts, not another S3/OSS client in format logic. Preserve frozen accepted manifest and immutable transaction protections. |
@@ -246,7 +246,7 @@ filesystem SPI remain the cross-language and cross-provider boundaries.
 #### Native OSS adapter cutover
 
 Use the known independently tested SDK cohort, not an unpinned upgrade to the
-newest release. The upstream [Lance 14.0.2 workspace](https://github.com/lance-format/lance/blob/40f15ed1b71b66950961b175829fdf17a763f108/Cargo.toml)
+newest release. The upstream [Lance 14.0.3 workspace](https://github.com/lance-format/lance/blob/c7dc014f1e722ad7dcc9a731991e4f33bb8852bb/Cargo.toml)
 declares Rust 1.94+, Arrow 58, Object Store 0.14.2, and optional OpenDAL
 0.59.2 / object_store_opendal 0.60.2. Pangrova already pins Rust 1.98.1.
 The existing `sdk-tests/modern-catalog` lock has Arrow 58.4.0 array,
@@ -273,7 +273,7 @@ hatch. The default OpenDAL adapter is not the shared Pangrova transport.
 | 2. Exact read-only adapter | Replace the default registry calls in `storage.rs` consumers, `managed.rs`, `physical.rs`, `physical_write.rs`, `preparation.rs` and `lib.rs`; keep read and write capability selection separate. Carry catalog/tenant, route scope, accepted membership, physical relative key, opaque provider version and size into the same scoped Native filesystem SPI. Extend `ScopedObjectVersionReader`/`StorageReadLease` for the general accepted-object route; reuse the existing Rust S3 exact reader and private C++ OSS 1.10.1 V4 transport. Any required Rust-to-C++ call surface is joined, bounded and versioned, with host ownership through all callbacks; no nested Rust runtime re-entry for S3, second OSS transport, or detached task past drain. |
 | 3. Complete accepted membership | `FrozenManifestStore` presently freezes only manifest bytes; ordinary data requests and `list` still delegate to the physical store. Use the actual V191 `SourceExactClosureAuthority` and `CatalogObjectMembership` seal, plus authorized exact transaction and other format dependencies. Reuse the modern accepted-object and file fixtures. Every SDK stat, range, multi-range and authorized base lookup must select the receipt, including implicit metadata/dictionary/Blob/row-lineage carriers. Bound metadata/receipt pages and range coalescing, charge actual bytes once, preserve task deadline and cancellation, use cached keys only with original immutable route/version and snapshot authority. No `latest`, unqualified listing, copy or deletion fallback; a missing member fails the qualification. |
 | 4. Original write receipts | Current `AtomicCommitStore` and `CatalogCommitHandler` require provider conditional create; `preparation.rs::candidate_reference` observes current-key metadata. These paths are not OSS-compatible. Reserve unique never-reused physical keys within the existing fenced attempt/publication authority, capture the original provider response for every new data, transaction, manifest and other owned object, and independently verify exact version/size/SHA-256. Preserve the original joined producer ACK and V191 closure enrollment instead of filling the legacy `s3_version_id` from a HEAD; qualify the existing durable write reservation/receipt authority extension before adding any new persistence. The catalog remains the only head CAS; no SDK publication or rebase against provider latest. Prefer the same reservation-addressed write contract for new exact S3 and OSS cohorts, preserving the legacy S3 conditional cohort separately. Start with bounded single-object writes before qualifying durable multipart ownership. |
-| 5. Real runtime gates | The repository's private native OSS range target is not linked in the default Worker. Integrate the pinned SDK and common transport into the Native build with the same libcurl/OpenSSL, global owner and symbol visibility; update CMake, dependency cache keys and archive/runtime provenance. Verify Linux x86-64/arm64 and macOS supported targets, independent Worker/JNI/SQL harness, current catalog gates and capabilities on the same committed revision. No public OSS support—or physical cleanup—before actual cloud, ownership and recovery acceptance. |
+| 5. Real runtime gates | The repository's private native OSS range target is not linked in the default Worker. Integrate the pinned SDK and common transport into the Native build with the same libcurl/OpenSSL, global owner and symbol visibility; update CMake, dependency cache keys and archive/runtime provenance. Verify Linux x86-64/arm64 and macOS supported targets, independent Worker/JNI/SQL harness, current catalog gates and capabilities on the same committed revision. No public OSS support or physical cleanup before actual local packaged-runtime ownership and recovery acceptance; real cloud tests are separate. |
 
 The [Object Store API](https://docs.rs/object_store/0.14.2/object_store/trait.ObjectStore.html)
 can carry original versions on GET and PUT results. This alone does not prove
@@ -337,7 +337,7 @@ cargo test --locked --manifest-path sdk-tests/modern-catalog/Cargo.toml
 CARGO_BUILD_JOBS=1 cargo test --locked --manifest-path sdk-tests/modern-catalog/Cargo.toml --features catalog
 ```
 
-The catalog feature uses the official Lance 14.0.2 table/read/write SDK, without
+The catalog feature uses the official Lance 14.0.3 table/read/write SDK, without
 the full execution engine, to qualify a read-only accepted-membership resolver.
 It overrides latest/version/existence/list/detached/list-since/identity operations
 and refuses publication, predecessor commit, forget, deletion and raw store
@@ -453,8 +453,8 @@ transport, **not** an SDK-driven remote Lance table read/write or a managed
 publication. It does not connect the modern Lance Object Store interface to
 the Worker authority, establish accepted snapshot membership, enable stable
 row mutation or Blob 2.2 reads, qualify real cloud services, or measure
-large-object throughput. The official 14.0.3 replacement cohort still needs
-its own complete qualification.
+large-object throughput. Production 14.0.3 integration still requires
+its own same-revision qualification.
 
 ### Exact spilled stable-row lineage qualification
 
@@ -809,7 +809,7 @@ and retain strict coverage of both.
 
 ### Single managed writer SDK qualification
 
-The next qualification target is the official **14.0.3** release, not a
+The selected replacement target is the official **14.0.3** release, not a
 second production path. [14.0.0](https://github.com/lance-format/lance/releases/tag/v14.0.0)
 introduced non-reusable field IDs;
 [14.0.3](https://github.com/lance-format/lance/releases/tag/v14.0.3) includes
@@ -849,13 +849,13 @@ Qualify the following as one replacement cohort:
 
 | Area | Required implementation and evidence |
 | --- | --- |
-| Dependency and provenance | Align the production `lance-ffi/Cargo.toml`, lock, `rust-toolchain.toml`, the modern-catalog test graph (currently 14.0.2), and the schema-fence Arrow graph on a single exact release. The [14.0.3 Rust workspace](https://github.com/lance-format/lance/blob/v14.0.3/Cargo.toml) requires Rust 1.94 or newer, Arrow 58, Object Store 0.14.2 and Prost 0.14.1. Pin the complete verified dependency graph. Revise `prepare-lance-sdk.sh`, `.cargo/owned-lance-sdk.toml`, `build-lance-ffi.sh` and `lance-ffi-provenance.py`; the old 0.20 writer-drain patch must not be applied blindly to new source. Re-prove actual write drain and failure ownership before replacing it. |
+| Dependency and provenance | Align the production `lance-ffi/Cargo.toml`, lock, `rust-toolchain.toml`, the now-qualified modern-catalog 14.0.3 test graph, and the schema-fence Arrow graph on a single exact release. The [14.0.3 Rust workspace](https://github.com/lance-format/lance/blob/v14.0.3/Cargo.toml) requires Rust 1.94 or newer, Arrow 58, Object Store 0.14.2 and Prost 0.14.1. Pin the complete verified dependency graph. Revise `prepare-lance-sdk.sh`, `.cargo/owned-lance-sdk.toml`, `build-lance-ffi.sh` and `lance-ffi-provenance.py`; the old 0.20 writer-drain patch must not be applied blindly to new source. Re-prove actual write drain and failure ownership before replacing it. |
 | Java and native ABI | The [14.0.3 Java POM](https://github.com/lance-format/lance/blob/v14.0.3/java/pom.xml) changes the test SDK to `org.lance:lance-core:14.0.3`, package `org.lance`, and Arrow Java 18.3.0. Update the Lance connector and coordination-control test dependencies and all SDK fixture imports together. Qualify Java Arrow 20 mediation and Arrow C Data transfer/release on actual packages; do not mix Arrow Java versions in the product. If not compatible, keep only the official fixture process isolated. Build and verify the one archive/header through `FindLanceCFFI.cmake`, `lance_c_ffi.h`, `LanceBatchReader`, `LanceBatchWriter`, `LanceDatasetPublication`, `LancePhysicalBatchWriter` and `LanceStorageContext`; require the full Native library and JNI/Flight regression. |
 | Storage and publication | Reuse `modern_read.rs` and the exact Object Store adapter as the reader seam. Replace, rather than broaden, the old S3-specific `storage.rs`, `managed.rs`, `preparation.rs`, `cleanup.rs` and physical/dataset FFI paths with one qualified provider-neutral scope. The format SDK receives the existing filesystem authority, selected immutable versions and bounded readers; original reserved write acknowledgements and content checks flow to the existing write journal and V191 exact closure. No ambient credentials, parallel signer, current-key discovery, generic SDK cleanup, or independent SDK head publication. |
 | Stable identities and schema operations | The official commit must allocate row IDs from its selected manifest's high-water state; Worker preparation must not invent them. Admit only the exact manifest/transaction for the original current reservation, with complete object receipts, immutable field allocation, stable row lineage, deletion visibility and matching schema semantics. Qualify create/activation, append, update/delete/reinsert, compaction, schema-only add/drop/re-add without ID reuse, rename and retained reads after each operation. A conflicting attempt must prepare anew under a new authorized base, never accept an SDK-produced rebase as the old result. |
-| Release gate | Fetch the genuine same-version SDK artifacts, verify checksums and complete builds, repeat bounded local SDK tests, shared versioned S3 and OSS transport tests, PG ownership/replay tests, and packaged Native plus real cloud read/write/retention/large-object acceptance. Keep all stable-row mutation, schema addition and Blob 2.2 publication gates closed until these pass. Once the single modern path qualifies, remove the unshipped legacy implementation and dependency overrides; no new parallel compatibility route. |
+| Release gate | Fetch the genuine same-version SDK artifacts, verify checksums and complete builds, repeat bounded local SDK tests, shared versioned S3 and OSS transport tests, PG ownership/replay tests, and same-revision packaged Native with local SDK S3/OSS read/write/retention/large-object fixtures; real cloud testing is separate. Keep all stable-row mutation, schema addition and Blob 2.2 publication gates closed until these pass. Once the single modern path qualifies, remove the unshipped legacy implementation and dependency overrides; no new parallel compatibility route. |
 
-The public upstream release, Rust source and Java POM establish the candidate
-coordinates and semantics. The 14.0.3 packages and full Native build are not
-available in the current qualification environment, so no dependency
-replacement or positive modern allocator test is claimed yet.
+The independent Rust 1.98.1 proof resolves exactly twelve 14.0.3 family
+updates and passes all 41 tests, with the official SDK-authored local corpus
+and direct scoped Object Store construction. This is not a production
+archive, accepted allocation/publication or Native/SQL qualification.

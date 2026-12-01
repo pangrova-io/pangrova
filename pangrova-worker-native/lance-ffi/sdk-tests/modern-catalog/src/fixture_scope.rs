@@ -7,7 +7,6 @@ use crate::{
     physical_file::METADATA_BUDGET,
 };
 use futures::TryStreamExt;
-use lance_io::object_store::ObjectStore as LanceStore;
 use lance_table::{format::Manifest, io::manifest::read_manifest};
 use object_store::{path::Path, ObjectStore};
 use serde_json::Value;
@@ -68,8 +67,10 @@ pub(crate) async fn load_fixture_scope(
         Path::from_absolute_path(directories[&None].join(manifest_entry["path"].as_str().unwrap()))
             .unwrap();
     let exact = exact_fixture_object(store, &manifest_path, manifest_entry).await;
-    let mut sdk = LanceStore::memory();
-    sdk.inner = Arc::new(ExactReadOnlyStore::new(exact, METADATA_BUDGET));
+    let sdk = crate::storage_sdk::scoped_lance_store(Arc::new(ExactReadOnlyStore::new(
+        exact,
+        METADATA_BUDGET,
+    )));
     let manifest = read_manifest(&sdk, &manifest_path, Some(number(&manifest_entry["size"])))
         .await
         .unwrap();

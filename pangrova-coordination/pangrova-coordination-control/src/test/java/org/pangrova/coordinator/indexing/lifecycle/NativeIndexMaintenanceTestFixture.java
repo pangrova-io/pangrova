@@ -1,10 +1,11 @@
 package org.pangrova.coordinator.indexing.lifecycle;
 
+import org.pangrova.metadata.testinfra.GenerationArtifactReportFixture;
+
 import org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity;
 import org.pangrova.connector.api.enums.CommitEventType;
 import org.pangrova.connector.api.index.CommitEvent;
 import org.pangrova.indexing.storage.NativeIndexArtifactLayout;
-import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.plugin.Connector;
@@ -15,7 +16,6 @@ import org.pangrova.coordinator.indexing.ddl.IndexBuildServices;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.generation.api.enums.GenerationOutputScope;
 import org.pangrova.generation.api.output.GenerationOutput;
-import org.pangrova.generation.api.page.GenerationPageCompletion;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.indexing.api.descriptor.IndexSchemaFingerprint;
 import org.pangrova.indexing.api.enums.IndexState;
@@ -43,7 +43,6 @@ import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
 import org.pangrova.security.api.identity.UserIdentity;
 
 import javax.sql.DataSource;
-import java.nio.charset.StandardCharsets;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -310,13 +309,11 @@ final class NativeIndexMaintenanceTestFixture implements AutoCloseable {
             // and durable owner are real, test object reports do not claim Native IO.
             var canonical = lease.splits().get(0);
             String sourceId = canonical.dataObjectId();
-            byte[] report = "metadata-only-publication".getBytes(StandardCharsets.UTF_8);
-            assertThat(jobs.completePage(new GenerationPageCompletion(TENANT, jobId, lease.pageId(),
-                    lease.fencingToken(), lease.ownerEpoch(), report, Sha256Digests.sha256Hex(report), List.of(
+            assertThat(jobs.completePage(GenerationArtifactReportFixture.completion(job, lease, List.of(
                             fixtureOutput(job.stagingUri(), sourceId, "HNSW_GRAPH", 0),
                             fixtureOutput(job.stagingUri(), sourceId, "RAW_VECTORS", 1),
                             fixtureOutput(job.stagingUri(), sourceId, "ROW_LOCATORS", 2)),
-                    Instant.now(), executions.reportedOwner(TENANT, jobId, 7)))).isTrue();
+                    Instant.now()))).isTrue();
         }
         var claim = jobs.claimReadyForPublication(TENANT, jobId,
                 executions.takeOwnership(TENANT, jobId, "publisher", 9), 9,

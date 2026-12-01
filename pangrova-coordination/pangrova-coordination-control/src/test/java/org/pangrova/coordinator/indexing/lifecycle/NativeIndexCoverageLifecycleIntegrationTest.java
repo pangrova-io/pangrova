@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.indexing.lifecycle;
 
+import org.pangrova.metadata.testinfra.GenerationArtifactReportFixture;
+
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver;
 import org.pangrova.coordinator.indexing.ddl.DurableIndexBuildService;
@@ -16,7 +18,6 @@ import org.pangrova.generation.api.job.GenerationDispatchSpec;
 import org.pangrova.generation.api.job.GenerationJob;
 import org.pangrova.generation.api.output.GenerationOutput;
 import org.pangrova.generation.api.page.GenerationPage;
-import org.pangrova.generation.api.page.GenerationPageCompletion;
 import org.pangrova.generation.api.page.GenerationSplit;
 import org.pangrova.generation.submission.GenerationDispatchSpecFactory;
 import org.pangrova.protocol.capability.BuiltInCapabilityCatalog;
@@ -83,7 +84,6 @@ import org.junit.jupiter.api.io.TempDir;
 import javax.sql.DataSource;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
-import java.security.MessageDigest;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.HexFormat;
@@ -543,17 +543,15 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
                 TENANT, JOB, executions.takeOwnership(TENANT, JOB, "builder", 7),
                 7, Duration.ofSeconds(30), START.plusSeconds(1)).orElseThrow();
         assertThat(lease.pageId()).isEqualTo(page.pageId());
-        byte[] report = ("report-" + page.pageId()).getBytes(StandardCharsets.UTF_8);
-        assertThat(builds.completePage(new GenerationPageCompletion(
-                TENANT, JOB, page.pageId(), lease.fencingToken(), lease.ownerEpoch(),
-                report, sha256(report), List.of(
+        assertThat(builds.completePage(GenerationArtifactReportFixture.completion(
+                builds.findJob(TENANT, JOB).orElseThrow(), lease, List.of(
                         output("graph-" + page.pageId(), graphRole, page.pageId(), 0,
                                 GenerationOutputScope.SOURCE_OBJECT, rows),
                         output("vectors-" + page.pageId(), "RAW_VECTORS", page.pageId(), 1,
                                 GenerationOutputScope.SOURCE_OBJECT, rows),
                         output("locators-" + page.pageId(), "ROW_LOCATORS", page.pageId(), 2,
                                 GenerationOutputScope.SOURCE_OBJECT, rows)),
-                START.plusSeconds(2), executions.reportedOwner(TENANT, JOB, 7)))).isTrue();
+                START.plusSeconds(2)))).isTrue();
     }
 
     private static GenerationOutput output(
@@ -789,11 +787,5 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
                 new IndexSerializer(TypeSerializerRegistry.fromStrategies(List.of()))), null);
     }
 
-    private static String sha256(byte[] value) {
-        try {
-            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(value));
-        } catch (Exception failure) {
-            throw new AssertionError(failure);
-        }
-    }
+
 }

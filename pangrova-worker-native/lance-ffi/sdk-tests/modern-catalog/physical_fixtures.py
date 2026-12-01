@@ -43,7 +43,7 @@ def legacy(root: Path) -> None:
 
 
 def modern(root: Path) -> None:
-    assert version("pylance") == "14.0.2" and pa.__version__ == "20.0.0"
+    assert version("pylance") == "14.0.3" and pa.__version__ == "20.0.0"
     # Reuse the established official upstream oracle's semantic field and chunked payload reader.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from blob_v2_format_oracle import make_blob_table, selected_payloads

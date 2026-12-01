@@ -64,7 +64,6 @@ fn real_sdk_spilled_lineage_matches_historical_rows_across_layouts_updates_and_c
                 );
                 if let Some(deletion) = &fragment.deletion_file {
                     use crate::exact_object::ExactReadOnlyStore;
-                    use lance_io::object_store::ObjectStore as LanceStore;
                     use lance_table::io::deletion::read_deletion_file;
                     let expected_meta = &expected["deletion"];
                     assert_eq!(
@@ -103,8 +102,9 @@ fn real_sdk_spilled_lineage_matches_historical_rows_across_layouts_updates_and_c
                     // Compare to the actual official deletion reader, using
                     // the identical exact receipt and accepted base. The
                     // production-independent bounded guard uses the same codecs.
-                    let mut sdk = LanceStore::memory();
-                    sdk.inner = Arc::new(ExactReadOnlyStore::new(exact.clone(), METADATA_BUDGET));
+                    let sdk = crate::storage_sdk::scoped_lance_store(Arc::new(
+                        ExactReadOnlyStore::new(exact.clone(), METADATA_BUDGET),
+                    ));
                     let official = read_deletion_file(
                         fragment.id,
                         deletion,

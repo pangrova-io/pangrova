@@ -514,7 +514,7 @@ python pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog/physical_fixtur
 ```
 
 Use a sparse-file-capable local filesystem for the large logical fixture.
-The requirements pin PyLance 14.0.2 and PyArrow 20.0.0 for upstream evidence.
+The requirements pin PyLance 14.0.3 and PyArrow 20.0.0 for upstream evidence.
 The [Lance compatibility evidence](../connectors/lance-compatibility.md)
 describes the modern descriptor, row identity, schema and separate shared
 provider byte-transport qualification. These independent checks do not enable

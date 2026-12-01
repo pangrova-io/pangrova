@@ -3,6 +3,8 @@ package org.pangrova.persistence.indexing.postgresql.metadata;
 import org.pangrova.metadata.testinfra.TableWriteAuthorityFixture;
 
 import org.pangrova.metadata.testinfra.GenerationAuthorityFixtures;
+import org.pangrova.metadata.testinfra.GenerationArtifactReportFixture;
+import org.pangrova.generation.api.page.GenerationLease;
 
 import org.pangrova.generation.submission.GenerationDispatchSpecFactory;
 
@@ -31,10 +33,8 @@ import org.pangrova.persistence.indexing.api.metadata.IndexGenerationManifest;
 
 import javax.sql.DataSource;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 
@@ -163,10 +163,7 @@ class JdbcIndexGenerationPublicationStoreTest extends ContainerTestBase {
         var lease = buildStore.claimNextPage(
                 TENANT, "job-1", executions.takeOwnership(TENANT, "job-1", "maintenance-a", 7), 7, Duration.ofSeconds(30), START)
                 .orElseThrow();
-        byte[] report = "canonical-native-report".getBytes(StandardCharsets.UTF_8);
-        assertThatThrownBy(() -> completePage(buildStore,
-                lease.jobId(), lease.pageId(), lease.fencingToken(), lease.ownerEpoch(),
-                report, sha256(report), List.of(
+        assertThatThrownBy(() -> completePage(buildStore, lease, List.of(
                         output("graph", "DISKANN_GRAPH", 0),
                         output("vectors", "RAW_VECTORS", 1)),
                 START.plusSeconds(1)))
@@ -245,10 +242,7 @@ class JdbcIndexGenerationPublicationStoreTest extends ContainerTestBase {
         var map = buildStore.claimNextPage(
                 TENANT, "job-1", executions.takeOwnership(TENANT, "job-1", "maintenance-a", 7), 7, Duration.ofSeconds(30), START)
                 .orElseThrow();
-        byte[] report = "bm25-map-report".getBytes(StandardCharsets.UTF_8);
-        assertThat(completePage(buildStore,
-                map.jobId(), map.pageId(), map.fencingToken(), map.ownerEpoch(),
-                report, sha256(report), List.of(
+        assertThat(completePage(buildStore, map, List.of(
                         textOutput("postings", "BM25_POSTINGS", "data-object-1", 0,
                                 GenerationOutputScope.SOURCE_OBJECT, 300, 11),
                         textOutput("locators", "ROW_LOCATORS", "data-object-1", 1,
@@ -261,11 +255,7 @@ class JdbcIndexGenerationPublicationStoreTest extends ContainerTestBase {
                 TENANT, "job-1", executions.takeOwnership(TENANT, "job-1", "maintenance-a", 7), 7, Duration.ofSeconds(30),
                 START.plusSeconds(2)).orElseThrow();
         assertThat(finalizer.kind()).isEqualTo(GenerationPageKind.GENERATION_FINALIZE);
-        byte[] finalReport = "bm25-final-report".getBytes(StandardCharsets.UTF_8);
-        assertThat(completePage(buildStore,
-                finalizer.jobId(), finalizer.pageId(), finalizer.fencingToken(),
-                finalizer.ownerEpoch(), finalReport, sha256(finalReport),
-                List.of(textOutput(
+        assertThat(completePage(buildStore, finalizer, List.of(textOutput(
                         "corpus-stats", "BM25_CORPUS_STATS", "0", 0,
                         GenerationOutputScope.GENERATION, 150, 11)),
                 START.plusSeconds(3))).isTrue();
@@ -310,9 +300,7 @@ class JdbcIndexGenerationPublicationStoreTest extends ContainerTestBase {
         var lease = buildStore.claimNextPage(
                 TENANT, "job-1", executions.takeOwnership(TENANT, "job-1", "maintenance-a", 7),
                 7, Duration.ofSeconds(30), START).orElseThrow();
-        byte[] report = "empty-partition-report".getBytes(StandardCharsets.UTF_8);
-        assertThat(completePage(buildStore, lease.jobId(), lease.pageId(), lease.fencingToken(),
-                lease.ownerEpoch(), report, sha256(report), List.of(
+        assertThat(completePage(buildStore, lease, List.of(
                         new GenerationOutput("graph", "s3://bucket/graph", "DISKANN_GRAPH",
                                 "data-object-1", 0, GenerationOutputScope.SOURCE_OBJECT, 100, 0,
                                 "b".repeat(64), "kms/key-1"),
@@ -394,6 +382,81 @@ class JdbcIndexGenerationPublicationStoreTest extends ContainerTestBase {
                 .hasMessageContaining("manifest digest is corrupt");
     }
 
+    @Test
+    void originalReportProjectionIsRequiredAtCompletionAndPublication() throws Exception {
+        buildStore.createJob(job(1), dispatch(), List.of(page()));
+        var lease = buildStore.claimNextPage(TENANT, "job-1",
+                executions.takeOwnership(TENANT, "job-1", "maintenance-a", 7), 7,
+                Duration.ofSeconds(30), START).orElseThrow();
+        var original = GenerationArtifactReportFixture.completion(job(1), lease, completeBundle(), START.plusSeconds(1));
+        var different = new java.util.ArrayList<>(original.outputs());
+        var first = different.get(0);
+        different.set(0, new GenerationOutput(first.objectId(), first.opaqueUri(), first.objectRole(),
+                first.sourceObjectId(), first.ordinal(), first.scope(), first.sizeBytes(), first.rowCount() + 1,
+                first.checksumSha256(), first.encryptionKeyRef()));
+        var inconsistent = new GenerationPageCompletion(original.tenantId(), original.jobId(), original.pageId(),
+                original.fencingToken(), original.ownerEpoch(), original.reportBytes(), original.reportSha256(),
+                different, original.completedAt(), original.executionOwner());
+        assertThatThrownBy(() -> buildStore.completePage(inconsistent)).hasMessageContaining("output projection differs");
+        assertThat(buildStore.findJob(TENANT, "job-1").orElseThrow().completedPages()).isZero();
+        assertThat(buildStore.completePage(original)).isTrue();
+        assertThat(buildStore.completePage(original)).isTrue();
+        assertThatThrownBy(() -> buildStore.completePage(inconsistent)).hasMessageContaining("output projection differs");
+        assertThat(buildStore.loadCompleteOutputs(TENANT, "job-1")).containsExactlyElementsOf(original.outputs());
+        var claim = buildStore.claimReadyForPublication(TENANT, "job-1",
+                executions.takeOwnership(TENANT, "job-1", "maintenance-a", 7), 7,
+                Duration.ofSeconds(30), START.plusSeconds(2)).orElseThrow();
+        // Simulate an inconsistent persisted metadata projection in this isolated fixture.
+        try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement("""
+                UPDATE artifact_build_outputs SET row_count=? WHERE tenant_id=? AND job_id=? AND object_id=?
+                """)) {
+            statement.setLong(1, first.rowCount() + 1);
+            statement.setString(2, TENANT);
+            statement.setString(3, "job-1");
+            statement.setString(4, first.objectId());
+            assertThat(statement.executeUpdate()).isOne();
+            assertThatThrownBy(() -> publicationStore.publishClaimed(claim, "maintenance-a", 7, START.plusSeconds(3)))
+                    .hasMessageContaining("output projection differs");
+            assertThat(indexStore.findActiveIndexGeneration("index-1")).isEmpty();
+            statement.setLong(1, first.rowCount());
+            assertThat(statement.executeUpdate()).isOne();
+        }
+        assertThat(publicationStore.publishClaimed(claim, "maintenance-a", 7, START.plusSeconds(4)).objectCount())
+                .isEqualTo(3);
+    }
+
+    @Test
+    void allOriginalReportsReplayAcrossMultipleDatabaseCursorWindows() {
+        int count = 40;
+        var pages = java.util.stream.IntStream.range(0, count).mapToObj(ordinal -> new GenerationPage(
+                "job-1", "page-" + ordinal, 0, ordinal, ordinal, GenerationPageKind.SOURCE_MAP,
+                List.of(GenerationSplit.of("source-" + ordinal,
+                        ("canonical-source-" + ordinal).getBytes(StandardCharsets.UTF_8))), List.of(), 5)).toList();
+        var requested = job(count);
+        buildStore.createJob(requested, dispatch(pages), pages);
+        var owner = executions.takeOwnership(TENANT, "job-1", "maintenance-a", 7);
+        for (int ordinal = 0; ordinal < count; ordinal++) {
+            var lease = buildStore.claimNextPage(TENANT, "job-1", owner, 7,
+                    Duration.ofSeconds(30), START.plusSeconds(ordinal)).orElseThrow();
+            String source = lease.sourceObjectIds().get(0);
+            var outputs = List.of(
+                    textOutput(source + "-graph", "DISKANN_GRAPH", source, 0,
+                            GenerationOutputScope.SOURCE_OBJECT, 200, ordinal + 1),
+                    textOutput(source + "-vectors", "RAW_VECTORS", source, 1,
+                            GenerationOutputScope.SOURCE_OBJECT, 200, ordinal + 1),
+                    textOutput(source + "-locators", "ROW_LOCATORS", source, 2,
+                            GenerationOutputScope.SOURCE_OBJECT, 200, ordinal + 1));
+            assertThat(buildStore.completePage(GenerationArtifactReportFixture.completion(
+                    requested, lease, outputs, START.plusSeconds(ordinal + 1)))).isTrue();
+        }
+        var claim = buildStore.claimReadyForPublication(TENANT, "job-1", owner, 7,
+                Duration.ofSeconds(30), START.plusSeconds(count + 1)).orElseThrow();
+        var manifest = publicationStore.publishClaimed(claim, "maintenance-a", 7, START.plusSeconds(count + 2));
+        assertThat(manifest.objectCount()).isEqualTo(3L * count);
+        assertThat(manifest.totalBytes()).isEqualTo(600L * count);
+        assertThat(manifest.rowCount()).isEqualTo((long) count * (count + 1) / 2);
+    }
+
     private org.pangrova.generation.api.publication.GenerationManifest publishCompleteBundle() {
         GenerationJob claim = completedAndClaimedJob(completeBundle());
         return publicationStore.publishClaimed(claim, "maintenance-a", 7, START.plusSeconds(3));
@@ -404,10 +467,7 @@ class JdbcIndexGenerationPublicationStoreTest extends ContainerTestBase {
         var page = buildStore.claimNextPage(
                 TENANT, "job-1", executions.takeOwnership(TENANT, "job-1", "maintenance-a", 7), 7, Duration.ofSeconds(30), START)
                 .orElseThrow();
-        byte[] report = "canonical-native-report".getBytes(StandardCharsets.UTF_8);
-        assertThat(completePage(buildStore,
-                page.jobId(), page.pageId(), page.fencingToken(), page.ownerEpoch(),
-                report, sha256(report), outputs, START.plusSeconds(1))).isTrue();
+        assertThat(completePage(buildStore, page, outputs, START.plusSeconds(1))).isTrue();
         return buildStore.claimReadyForPublication(
                 TENANT, "job-1", executions.takeOwnership(TENANT, "job-1", "maintenance-a", 7), 7, Duration.ofSeconds(30),
                 START.plusSeconds(2)).orElseThrow();
@@ -526,22 +586,10 @@ class JdbcIndexGenerationPublicationStoreTest extends ContainerTestBase {
                 null, 0, "snapshot-1", null, START, START, "tenant-1");
     }
 
-    private boolean completePage(
-            PostgresGenerationJobStore store,
-            String jobId, String pageId, long fencingToken, long ownerEpoch,
-            byte[] reportBytes, String reportSha256,
+    private static boolean completePage(PostgresGenerationJobStore store, GenerationLease lease,
             List<GenerationOutput> outputs, Instant now) {
-        return store.completePage(new GenerationPageCompletion(
-                TENANT, jobId, pageId, fencingToken, ownerEpoch,
-                reportBytes, reportSha256, outputs, now, executions.reportedOwner(TENANT, jobId, ownerEpoch)));
+        return store.completePage(GenerationArtifactReportFixture.completion(
+                store.findJob(lease.tenantId(), lease.jobId()).orElseThrow(), lease, outputs, now));
     }
 
-    private static String sha256(byte[] value) {
-        try {
-            return HexFormat.of().formatHex(
-                    MessageDigest.getInstance("SHA-256").digest(value));
-        } catch (Exception failure) {
-            throw new AssertionError(failure);
-        }
-    }
 }

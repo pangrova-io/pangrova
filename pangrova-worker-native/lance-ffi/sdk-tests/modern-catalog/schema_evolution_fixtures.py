@@ -50,7 +50,7 @@ def explicit_field(field):
 
 
 def generate(root: Path) -> None:
-    assert version("pylance") == "14.0.2" and pa.__version__ == "20.0.0"
+    assert version("pylance") == "14.0.3" and pa.__version__ == "20.0.0"
     directory = root / "schema"
     dataset = lance.write_dataset(table(0), directory, data_storage_version="2.2",
                                   enable_stable_row_ids=True, max_rows_per_file=4)

@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.generation;
 
+import org.pangrova.metadata.testinfra.GenerationArtifactReportFixture;
+
 import org.pangrova.coordinator.testinfra.ModelAuthorityFixtures;
 
 import org.pangrova.generation.submission.GenerationDispatchSpecFactory;
@@ -15,14 +17,12 @@ import org.pangrova.generation.api.enums.GenerationOutputScope;
 import org.pangrova.generation.api.page.GenerationPage;
 import org.pangrova.generation.api.enums.GenerationPageKind;
 import org.pangrova.generation.api.page.GenerationSplit;
-import org.pangrova.generation.api.page.GenerationPageCompletion;
 import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
 import org.pangrova.generation.api.publication.GenerationManifest;
 import org.pangrova.persistence.generation.api.publication.GenerationPublicationStore;
 import org.pangrova.persistence.generation.postgresql.job.PostgresGenerationJobStore;
 
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -267,13 +267,10 @@ class DurableGenerationPublisherTest {
                 TENANT, "job-1", executions.takeOwnership(TENANT, "job-1", "maintenance-a", 1), 1,
                 Duration.ofSeconds(30), START)
                 .orElseThrow();
-        byte[] report = "report".getBytes(StandardCharsets.UTF_8);
-        assertThat(store.completePage(new GenerationPageCompletion(
-                TENANT, lease.jobId(), lease.pageId(),
-                lease.fencingToken(), lease.ownerEpoch(),
-                report, sha256(report), List.of(
+        assertThat(store.completePage(GenerationArtifactReportFixture.completion(
+                store.findJob(TENANT, lease.jobId()).orElseThrow(), lease, List.of(
                         output("DISKANN_GRAPH", 0), output("RAW_VECTORS", 1),
-                        output("ROW_LOCATORS", 2)), START, executions.reportedOwner(TENANT, lease.jobId(), lease.ownerEpoch())))).isTrue();
+                        output("ROW_LOCATORS", 2)), START))).isTrue();
     }
 
     private static GenerationOutput output(String role, int ordinal) {
@@ -284,14 +281,7 @@ class DurableGenerationPublisherTest {
                 128, 3, "c".repeat(64), "");
     }
 
-    private static String sha256(byte[] bytes) {
-        try {
-            return java.util.HexFormat.of().formatHex(
-                    MessageDigest.getInstance("SHA-256").digest(bytes));
-        } catch (Exception impossible) {
-            throw new AssertionError(impossible);
-        }
-    }
+
 
     private static GenerationManifest manifest(
             GenerationJob claim, Instant publishedAt) {

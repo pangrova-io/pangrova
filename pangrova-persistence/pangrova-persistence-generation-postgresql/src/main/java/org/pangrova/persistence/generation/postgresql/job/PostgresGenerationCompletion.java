@@ -8,7 +8,9 @@ import org.pangrova.persistence.jdbc.api.generation.GenerationTransactionAuthori
 import org.pangrova.persistence.jdbc.api.generation.GenerationExecutionTransactionFence;
 
 import org.pangrova.generation.api.job.GenerationJob;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.generation.codec.format.TabularOutputCohortContract;
+import org.pangrova.generation.codec.format.GenerationArtifactReportEvidence;
 import org.pangrova.generation.api.identity.GenerationJobKey;
 import org.pangrova.generation.api.enums.GenerationPageKind;
 import org.pangrova.generation.api.output.GenerationOutput;
@@ -20,6 +22,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.util.List;
+import java.util.HexFormat;
 
 import static org.pangrova.persistence.jdbc.operation.JdbcOperations.setInstant;
 
@@ -75,7 +78,11 @@ final class PostgresGenerationCompletion {
             return false;
         }
         if ("SUCCEEDED".equals(page.state())) {
-            return sameReport(page, completion);
+            boolean same = sameReport(page, completion);
+            if (same && isNonTabularArtifact(page.kind())) {
+                verifyOriginalReport(job, page, completion);
+            }
+            return same;
         }
         if (!hasLiveFence(page, completion)) {
             return false;
@@ -89,7 +96,9 @@ final class PostgresGenerationCompletion {
     private static boolean sameReport(
             PostgresGenerationJobStoreMappings.PageRow page,
             GenerationPageCompletion completion) {
-        return completion.reportSha256().equalsIgnoreCase(page.reportSha256())
+        return Sha256Digests.isSha256Hex(page.reportSha256())
+                && MessageDigest.isEqual(HexFormat.of().parseHex(completion.reportSha256()),
+                        HexFormat.of().parseHex(page.reportSha256()))
                 && MessageDigest.isEqual(completion.reportBytes(), page.reportBytes());
     }
 
@@ -113,10 +122,7 @@ final class PostgresGenerationCompletion {
         var cohort = orderedCohort(connection, job, page, completion.outputs());
         List<GenerationOutput> admitted;
         if (cohort.isPresent()) {
-            var report = new TabularOutputCohortContract.ReportIdentity(
-                    new GenerationJobKey(job.tenantId(), job.jobId()).executionId(),
-                    page.pageId(), job.stagingGeneration(), job.sourceId(), job.sourceSnapshot(),
-                    completion.fencingToken(), completion.ownerEpoch(), completion.executionOwner());
+            var report = reportIdentity(job, page, completion);
             admitted = cohort.orElseThrow().admitReportEvidence(completion.reportBytes(), completion.reportSha256(),
                     report, completion.outputs());
             requireManifestBudget(connection, job, completion.outputs().size());
@@ -126,6 +132,9 @@ final class PostgresGenerationCompletion {
             if (completion.outputs().stream().anyMatch(output -> output.exactRevision().isPresent())) {
                 throw new IllegalArgumentException("Artifact revision requires an authorized durable write cohort");
             }
+            if (isNonTabularArtifact(page.kind())) {
+                verifyOriginalReport(job, page, completion);
+            }
             admitted = completion.outputs();
         }
         for (GenerationOutput output : admitted) {
@@ -133,6 +142,27 @@ final class PostgresGenerationCompletion {
                     connection, completion.tenantId(),
                     completion.jobId(), completion.pageId(), output);
         }
+    }
+
+    private static boolean isNonTabularArtifact(GenerationPageKind kind) {
+        return kind == GenerationPageKind.SOURCE_MAP || kind == GenerationPageKind.DEPENDENCY_REDUCE
+                || kind == GenerationPageKind.GENERATION_FINALIZE;
+    }
+
+    private static GenerationArtifactReportEvidence.Identity reportIdentity(GenerationJob job,
+            PostgresGenerationJobStoreMappings.PageRow page, GenerationPageCompletion completion) {
+        return new GenerationArtifactReportEvidence.Identity(
+                new GenerationJobKey(job.tenantId(), job.jobId()).executionId(), page.pageId(),
+                job.stagingGeneration(), job.sourceId(), job.sourceSnapshot(), completion.fencingToken(),
+                completion.ownerEpoch(), completion.executionOwner());
+    }
+
+    private static void verifyOriginalReport(GenerationJob job, PostgresGenerationJobStoreMappings.PageRow page,
+            GenerationPageCompletion completion) {
+        var evidence = GenerationArtifactReportEvidence.verify(completion.reportBytes(), completion.reportSha256(),
+                reportIdentity(job, page, completion));
+        evidence.requirePageCoordinates(page.stageId(), page.partitionId(), page.attemptId());
+        evidence.requireOutputProjection(completion.outputs());
     }
 
     private static java.util.Optional<TabularOutputCohortContract> orderedCohort(

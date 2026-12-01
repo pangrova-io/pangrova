@@ -37,9 +37,13 @@ final class DatasetMetadataWire {
 
     private DatasetMetadataWire() {}
 
+    static JsonNode tree(byte[] body) throws IOException {
+        return READER.readTree(body);
+    }
+
     static DatasetVersionStatus version(byte[] body, DatasetVersionId expected) {
         try {
-            JsonNode node = READER.readTree(body);
+            JsonNode node = tree(body);
             requireFields(node, VERSION_FIELDS);
             var actual = new DatasetVersionId(text(node.get("catalog")), text(node.get("schema")),
                     text(node.get("name")), exactLong(node.get("version")));
@@ -68,7 +72,7 @@ final class DatasetMetadataWire {
 
     static DatasetPage page(byte[] body, DatasetRangeRequest requested) {
         try {
-            JsonNode node = READER.readTree(body);
+            JsonNode node = tree(body);
             requireFields(node, PAGE_FIELDS);
             requireRangeEcho(node.get("range"), requested);
             long stop = exactLong(node.get("pageStop"));
@@ -84,7 +88,7 @@ final class DatasetMetadataWire {
         }
     }
 
-    private static void requireRangeEcho(JsonNode node, DatasetRangeRequest requested) {
+    static void requireRangeEcho(JsonNode node, DatasetRangeRequest requested) {
         requireFields(node, RANGE_FIELDS);
         var status = requested.versionStatus();
         var id = new DatasetVersionId(text(node.get("catalog")), text(node.get("schema")),
@@ -148,24 +152,24 @@ final class DatasetMetadataWire {
         return value.isNull() ? null : text(value);
     }
 
-    private static String text(JsonNode value) {
+    static String text(JsonNode value) {
         if (!value.isTextual() || value.textValue().isBlank()) throw malformed();
         return value.textValue();
     }
 
-    private static long exactLong(JsonNode value) {
+    static long exactLong(JsonNode value) {
         if (!value.isIntegralNumber() || !value.canConvertToLong()) throw malformed();
         return value.longValue();
     }
 
-    private static void requireFields(JsonNode node, Set<String> expected) {
+    static void requireFields(JsonNode node, Set<String> expected) {
         if (node == null || !node.isObject()) throw malformed();
         var actual = new HashSet<String>();
         node.fieldNames().forEachRemaining(actual::add);
         if (!actual.equals(expected)) throw malformed();
     }
 
-    private static IllegalArgumentException malformed() {
+    static IllegalArgumentException malformed() {
         return new IllegalArgumentException("Invalid Dataset metadata");
     }
 
