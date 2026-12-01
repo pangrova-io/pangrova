@@ -43,15 +43,6 @@ public interface ObjectStoreAccessor {
             String expectedVersion) throws IOException;
 
     /**
-     * Opens bytes of an already admitted immutable provider generation. Never
-     * substitutes the current object or an ETag for the exact version.
-     */
-    default InputStream openExactVersionRange(ObjectLocation location, FileStat admitted,
-            long offset, long length) throws IOException {
-        throw new UnsupportedOperationException("Exact immutable range reads are unavailable");
-    }
-
-    /**
      * Adapter capability, independent of atomic creation or reclamation.
      * Each observation and read must still prove an immutable provider version.
      */
@@ -240,16 +231,6 @@ public interface ObjectStoreAccessor {
      *                        with {@code FILE-0002}
      */
     void delete(ObjectLocation location, String path, String expectedVersion);
-
-    /**
-     * Reclaims one exact previously acknowledged immutable storage generation. No latest-version
-     * HEAD, ETag substitution, or path-only deletion is permitted. Explicit provider evidence
-     * of exact absence is an idempotent success, but an unversioned backend must fail closed.
-     */
-    default void reclaimExactVersion(ObjectLocation location, String path, String versionId,
-            long sizeBytes, String sha256) throws IOException {
-        throw new UnsupportedOperationException("Exact storage-generation reclaim is unavailable");
-    }
 
     /**
      * Reclaims the exact immutable version named in a previously authorized retirement receipt.

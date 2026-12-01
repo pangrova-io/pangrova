@@ -212,7 +212,7 @@ Reproduce independent exact-wire and modern ABI checks with the pinned Rust tool
 ```sh
 cd pangrova-worker-native/lance-ffi
 cargo test --locked --manifest-path schema-fence/Cargo.toml
-cargo test --locked --manifest-path sdk-tests/schema-fence-modern/Cargo.toml
+cargo test --locked --manifest-path sdk-tests/modern-catalog/Cargo.toml --no-default-features --features arrow-fence
 ```
 
 Both commands also run in the existing Native CI build before compilation.

@@ -124,12 +124,6 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
                                  String expectedVersion) throws IOException {
         String expected = expectedVersion == null ? null : requireVersion(expectedVersion);
         FileStat pinned = stat(location, path, expected);
-        return openExactVersionRange(location, pinned, offset, length);
-    }
-
-    @Override
-    public InputStream openExactVersionRange(ObjectLocation location, FileStat pinned,
-            long offset, long length) throws IOException {
         return openPinnedRange(location, pinned.path(), pinned.immutableVersionId(), pinned.size(), offset, length);
     }
 
@@ -478,14 +472,6 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
             ExactObjectRevision receipt, String sha256, Runnable requireOwner) throws IOException {
         return reclaimExact(location, location.requireRevisionPath(storageType(), receipt), receipt, sha256,
                 requireOwner);
-    }
-
-    @Override
-    public void reclaimExactVersion(ObjectLocation location, String path, String versionId, long sizeBytes,
-                                    String sha256) throws IOException {
-        var receipt = location.exactRevision(path, versionId, sizeBytes);
-        location.requireRevisionPath(storageType(), receipt);
-        reclaimExact(location, path, receipt, sha256, () -> {});
     }
 
     private ExactObjectReclaimEvidence reclaimExact(ObjectLocation location, String path,

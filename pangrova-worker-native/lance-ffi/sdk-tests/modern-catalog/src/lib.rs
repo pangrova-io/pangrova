@@ -3,8 +3,10 @@
 //! Object Store representation/API differences at its adapter seam.
 #![cfg(test)]
 
+#[cfg(feature = "transport")]
 #[path = "../../../src/control_metadata.rs"]
 mod control_metadata;
+#[cfg(feature = "transport")]
 mod storage_sdk;
 
 #[cfg(feature = "catalog")]
@@ -35,7 +37,9 @@ mod row_visibility;
 #[cfg(feature = "schema-fixtures")]
 mod schema_projection;
 
-#[cfg(feature = "schema-fixtures")]
+#[cfg(feature = "arrow-fence")]
+mod arrow_fence_tests;
+#[cfg(feature = "arrow-fence")]
 #[path = "../../../src/reader_output.rs"]
 mod reader_output;
 #[cfg(feature = "schema-fixtures")]

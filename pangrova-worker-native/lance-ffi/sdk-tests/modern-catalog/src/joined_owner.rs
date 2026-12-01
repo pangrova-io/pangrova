@@ -43,7 +43,9 @@ pub(crate) struct JoinedObjectStat {
 #[async_trait]
 pub(crate) trait JoinedExactOwner: Debug + Send + Sync {
     async fn stat(&self) -> object_store::Result<JoinedObjectStat>;
-    async fn read_at(&self, offset: u64, destination: &mut [u8]) -> object_store::Result<()>;
+    // Owned bounded destination crosses a blocking host callback without a
+    // borrowed pointer escaping its lifetime. The host fills the same buffer.
+    async fn read_at(&self, offset: u64, destination: Vec<u8>) -> object_store::Result<Vec<u8>>;
 }
 
 /// One SDK-side terminal latch for all selected objects of a task. The proof
@@ -54,6 +56,8 @@ pub(crate) trait JoinedExactOwner: Debug + Send + Sync {
 pub(crate) struct JoinedReadTask {
     terminal: AtomicBool,
     serial: Mutex<()>,
+    #[cfg(feature = "native-owner-fixtures")]
+    pending: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 struct PendingCall<'a> {
@@ -89,11 +93,17 @@ impl JoinedReadTask {
         Ok(value)
     }
 
-    pub(crate) async fn close(&self) {
+    pub(crate) async fn close(&self) -> object_store::Result<()> {
         self.terminal.store(true, Ordering::Release);
         let _drained = self.serial.lock().await;
+        #[cfg(feature = "native-owner-fixtures")]
+        self.drain_blocking().await?;
+        Ok(())
     }
 }
+
+#[cfg(feature = "native-owner-fixtures")]
+mod native_callback;
 
 /// One original selected object under the shared task latch, not a producer
 /// or constructor for a catalog receipt. Only actual HEAD supplies ObjectMeta.
@@ -217,7 +227,10 @@ impl JoinedReadSource {
                 .try_reserve_exact(count)
                 .map_err(|_| denied("Joined exact range allocation failed"))?;
             destination.resize(count, 0);
-            self.owner.read_at(range.start, &mut destination).await?;
+            let destination = self.owner.read_at(range.start, destination).await?;
+            if destination.len() != count {
+                return Err(denied("Joined owner returned a different buffer length"));
+            }
             Ok(Bytes::from(destination))
         }).await?;
         Ok(GetResult {

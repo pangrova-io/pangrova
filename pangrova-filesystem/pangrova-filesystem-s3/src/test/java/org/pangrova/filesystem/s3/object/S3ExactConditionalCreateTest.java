@@ -52,7 +52,8 @@ class S3ExactConditionalCreateTest {
             assertThat(receipt.size()).isEqualTo(OLD.length);
             fixture.mode = Mode.CONFLICT;
             assertThat(fixture.create()).isEmpty();
-            try (var range = fixture.accessor.openExactVersionRange(fixture.location, receipt, 2, 5)) {
+            var revision = fixture.location.exactRevision(receipt.path(), receipt.immutableVersionId(), receipt.size());
+            try (var range = fixture.accessor.openRevisionRange(fixture.location, revision, 2, 5)) {
                 assertThat(range.readAllBytes()).isEqualTo(java.util.Arrays.copyOfRange(OLD, 2, 7));
             }
             assertThat(fixture.calls).containsExactly("GET versioning", "PUT *", "HEAD versionId=" + VERSION,

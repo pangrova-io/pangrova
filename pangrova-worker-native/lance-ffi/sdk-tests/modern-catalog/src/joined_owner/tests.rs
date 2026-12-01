@@ -34,7 +34,7 @@ impl JoinedExactOwner for SdkOwner {
         Ok(stat)
     }
 
-    async fn read_at(&self, offset: u64, destination: &mut [u8]) -> object_store::Result<()> {
+    async fn read_at(&self, offset: u64, mut destination: Vec<u8>) -> object_store::Result<Vec<u8>> {
         self.reads.fetch_add(1, Ordering::Relaxed);
         let actual = self.observed.lock().await.clone()
             .ok_or_else(|| denied("Fixture owner has no actual HEAD"))?;
@@ -53,7 +53,7 @@ impl JoinedExactOwner for SdkOwner {
         if read != destination.len() {
             return Err(denied("Fixture joined range ended before its exact length"));
         }
-        Ok(())
+        Ok(destination)
     }
 }
 
@@ -107,7 +107,7 @@ fn actual_joined_historical_metadata_and_range_feed_official_reader() {
             assert_eq!(sdk.io_stats_snapshot().read_bytes, 4);
             assert_eq!(owner.heads.load(Ordering::Relaxed), 3);
             assert_eq!(owner.reads.load(Ordering::Relaxed), 1);
-            task.close().await;
+            task.close().await.unwrap();
             assert!(object.verify().await.is_err());
             assert_eq!(owner.heads.load(Ordering::Relaxed), 3);
         });
@@ -125,7 +125,7 @@ fn actual_joined_empty_object_uses_only_positive_exact_head() {
             assert!(range.next().await.is_none());
             assert_eq!(owner.heads.load(Ordering::Relaxed), 2);
             assert_eq!(owner.reads.load(Ordering::Relaxed), 0);
-            task.close().await;
+            task.close().await.unwrap();
         });
     });
 }
@@ -148,7 +148,7 @@ fn actual_joined_provider_failure_is_terminal_across_sdk_retries_and_objects() {
             assert_eq!(owner.heads.load(Ordering::Relaxed), 2);
             assert!(reader.get_range(0..4).await.is_err());
             assert_eq!(owner.reads.load(Ordering::Relaxed), 1);
-            task.close().await;
+            task.close().await.unwrap();
         });
     });
 }
@@ -176,7 +176,7 @@ fn task_close_drains_entered_operation_and_dropped_call_latches_admission() {
         started.notified().await;
         let closing = tokio::spawn({
             let task = task.clone();
-            async move { task.close().await }
+            async move { task.close().await.unwrap() }
         });
         while !task.terminal.load(Ordering::Acquire) {
             tokio::task::yield_now().await;
@@ -199,6 +199,6 @@ fn task_close_drains_entered_operation_and_dropped_call_latches_admission() {
         }
         drop(entered);
         assert!(task.call(async { Ok(()) }).await.is_err());
-        task.close().await;
+        task.close().await.unwrap();
     });
 }

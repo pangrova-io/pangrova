@@ -280,7 +280,8 @@ class OssObjectStoreAccessorHttpTest {
             try (var input = accessor.openRange(location, "part", 1, 2, original.immutableVersionId())) {
                 assertThat(input.readAllBytes()).containsExactly(2, 3);
             }
-            try (var input = accessor.openExactVersionRange(location, original, 1, 2)) {
+            var revision = location.exactRevision(original.path(), original.immutableVersionId(), original.size());
+            try (var input = accessor.openRevisionRange(location, revision, 1, 2)) {
                 assertThat(input.readAllBytes()).containsExactly(2, 3);
             }
             int writes = http.puts.get();
@@ -289,10 +290,9 @@ class OssObjectStoreAccessorHttpTest {
                     first.length, null)).isInstanceOf(UnsupportedOperationException.class);
             assertThat(http.puts).hasValue(writes);
             assertThatThrownBy(() -> accessor.delete(location, "part", null)).isInstanceOf(PangrovaException.class);
-            assertThatThrownBy(() -> accessor.reclaimExactVersion(location, "part",
-                    original.immutableVersionId(), 4, digest(second))).isInstanceOf(PangrovaException.class);
+            assertThatThrownBy(() -> accessor.reclaimRevision(location, revision, digest(second)))
+                    .isInstanceOf(PangrovaException.class);
             assertThat(http.deletes).hasValue(0);
-            var revision = location.exactRevision("part", original.immutableVersionId(), 4);
             var deleted = accessor.reclaimRevisionWithEvidence(location, revision, digest(first));
             assertThat(deleted.revision()).isEqualTo(revision);
             assertThat(deleted.checksumSha256()).isEqualTo(digest(first));

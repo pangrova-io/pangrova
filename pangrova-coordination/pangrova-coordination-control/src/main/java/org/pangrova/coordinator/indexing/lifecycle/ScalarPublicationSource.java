@@ -9,6 +9,7 @@ import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver;
+import org.pangrova.coordinator.indexing.connector.IndexSourceSelection;
 import org.pangrova.coordinator.indexing.ScalarSelectedSource;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.persistence.indexing.api.metadata.IndexGenerationManifest;

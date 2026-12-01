@@ -3,6 +3,7 @@ package org.pangrova.coordinator.indexing.lifecycle;
 import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.pangrova.coordinator.indexing.ddl.IndexSourceAuthority;
 import org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver;
+import org.pangrova.coordinator.indexing.connector.IndexSourceSelection;
 import org.pangrova.indexing.build.DataFileInfo;
 import org.pangrova.indexing.config.ConsistencyConfig;
 import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;

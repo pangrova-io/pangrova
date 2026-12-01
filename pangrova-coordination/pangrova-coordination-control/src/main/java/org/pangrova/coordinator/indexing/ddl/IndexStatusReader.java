@@ -9,8 +9,8 @@ import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner;
 import org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver;
+import org.pangrova.coordinator.indexing.connector.IndexSourceSelection;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
-import org.pangrova.indexing.api.descriptor.IndexSchemaFingerprint;
 import org.pangrova.indexing.api.enums.IndexState;
 import org.pangrova.indexing.api.enums.IndexType;
 import org.pangrova.indexing.build.DataFileInfo;
@@ -53,7 +53,10 @@ final class IndexStatusReader {
         var current = new SourceObservation(selected, currentRows(table, selected), owner);
         var statuses = descriptors.stream().map(descriptor -> readOne(descriptor, current)).toList();
         var reselected = selectCurrent(table);
-        if (!sameSelection(selected, reselected)
+        boolean sameSelection = selected.isEmpty() ? reselected.isEmpty()
+                : reselected.filter(observed -> IndexSourceSelection.sameSelection(
+                        selected.orElseThrow(), observed)).isPresent();
+        if (!sameSelection
                 || !owner.equals(physicalOwner(table, reselected))) {
             // Neither file counts nor freshness from the first observation may
             // masquerade as the source that changed while the command ran.
@@ -100,18 +103,6 @@ final class IndexStatusReader {
         } catch (SnapshotExpiredException expired) {
             return Optional.empty();
         }
-    }
-
-    private static boolean sameSelection(Optional<ConnectorReadSelection> first,
-            Optional<ConnectorReadSelection> second) {
-        if (first.isEmpty() || second.isEmpty()) return first.isEmpty() && second.isEmpty();
-        var left = first.orElseThrow();
-        var right = second.orElseThrow();
-        return left.state() == right.state()
-                && left.snapshotId().equals(right.snapshotId())
-                && left.sourceIdentity().equals(right.sourceIdentity())
-                && left.schemaIdentity().equals(right.schemaIdentity())
-                && left.physicalOwner().equals(right.physicalOwner());
     }
 
     private Status readOne(IndexDescriptor descriptor, SourceObservation source) {
@@ -194,7 +185,8 @@ final class IndexStatusReader {
                 || !proof.selection().equals(selected.sourceIdentity())) {
             return Freshness.SOURCE_CHANGED;
         }
-        return matchesSchema(descriptor, selected) ? Freshness.CURRENT_SOURCE : Freshness.UNQUALIFIED;
+        return IndexSourceSelection.matchesDeclaration(descriptor, selected)
+                ? Freshness.CURRENT_SOURCE : Freshness.UNQUALIFIED;
     }
 
     private Optional<PublicationSource> publicationSource(IndexDescriptor descriptor,
@@ -212,17 +204,6 @@ final class IndexStatusReader {
     }
 
     private record PublicationSource(String selection, String owner) {}
-
-    private static boolean matchesSchema(IndexDescriptor descriptor, ConnectorReadSelection selected) {
-        return selected.schemaIdentity().map(schema -> {
-            try {
-                return IndexSchemaFingerprint.of(descriptor.columnNames(), schema.fields())
-                        .equals(descriptor.sourceSchemaFingerprint());
-            } catch (IllegalArgumentException missingColumn) {
-                return false;
-            }
-        }).orElse(false);
-    }
 
     private static String publicationSnapshot(IndexDescriptor descriptor, IndexGenerationManifest manifest) {
         if (SnapshotGenerationSplitPlanner.EMPTY_SNAPSHOT.equals(manifest.sourceSnapshot())

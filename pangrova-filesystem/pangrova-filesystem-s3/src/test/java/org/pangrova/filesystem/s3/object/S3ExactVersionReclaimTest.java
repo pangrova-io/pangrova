@@ -27,14 +27,16 @@ class S3ExactVersionReclaimTest {
     @Test
     void verifiesExactOldVersionAndNeverDeletesCurrentReplacement() throws Exception {
         try (var fixture = new Fixture()) {
-            fixture.accessor.reclaimExactVersion(fixture.location, "data", "old-version",
-                    fixture.data.length, Sha256Digests.sha256Hex(fixture.data));
+            fixture.scopedAccessor().reclaimRevision(fixture.location,
+                    fixture.location.exactRevision("data", "old-version", fixture.data.length),
+                    Sha256Digests.sha256Hex(fixture.data));
             assertThat(fixture.calls).containsExactly("GET versionId=old-version", "DELETE versionId=old-version",
                     "GET versionId=old-version");
             assertThat(fixture.oldExists).isFalse();
             assertThat(fixture.replacementExists).isTrue();
-            fixture.accessor.reclaimExactVersion(fixture.location, "data", "old-version",
-                    fixture.data.length, Sha256Digests.sha256Hex(fixture.data));
+            fixture.scopedAccessor().reclaimRevision(fixture.location,
+                    fixture.location.exactRevision("data", "old-version", fixture.data.length),
+                    Sha256Digests.sha256Hex(fixture.data));
             assertThat(fixture.calls).hasSize(4);
             assertThat(fixture.calls.get(3)).isEqualTo("GET versionId=old-version");
         }
@@ -64,10 +66,12 @@ class S3ExactVersionReclaimTest {
     @Test
     void checksumMismatchAndMissingReceiptNeverDelete() throws Exception {
         try (var fixture = new Fixture()) {
-            assertThatThrownBy(() -> fixture.accessor.reclaimExactVersion(fixture.location, "data",
-                    "old-version", fixture.data.length, "a".repeat(64))).hasMessageContaining("checksum differs");
-            assertThatThrownBy(() -> fixture.accessor.reclaimExactVersion(fixture.location, "data",
-                    "null", fixture.data.length, Sha256Digests.sha256Hex(fixture.data))).isInstanceOf(RuntimeException.class);
+            assertThatThrownBy(() -> fixture.scopedAccessor().reclaimRevision(fixture.location,
+                    fixture.location.exactRevision("data", "old-version", fixture.data.length), "a".repeat(64)))
+                    .hasMessageContaining("checksum differs");
+            assertThatThrownBy(() -> fixture.scopedAccessor().reclaimRevision(fixture.location,
+                    fixture.location.exactRevision("data", "null", fixture.data.length),
+                    Sha256Digests.sha256Hex(fixture.data))).isInstanceOf(RuntimeException.class);
             assertThat(fixture.calls).containsExactly("GET versionId=old-version");
             assertThat(fixture.oldExists).isTrue();
             assertThat(fixture.replacementExists).isTrue();
@@ -142,7 +146,6 @@ class S3ExactVersionReclaimTest {
     private static final class Fixture implements AutoCloseable {
         final HttpServer server;
         final S3Client client;
-        final S3ObjectStoreAccessor accessor;
         final ObjectLocation location;
         final byte[] data;
         final List<String> calls = java.util.Collections.synchronizedList(new ArrayList<>());
@@ -208,7 +211,6 @@ class S3ExactVersionReclaimTest {
             client = S3Client.builder().endpointOverride(URI.create(endpoint)).region(Region.US_EAST_1)
                     .forcePathStyle(true).credentialsProvider(StaticCredentialsProvider.create(
                             AwsBasicCredentials.create("fixture", "fixture-secret"))).build();
-            accessor = new S3ObjectStoreAccessor(client);
             location = new ObjectLocation(new StorageProfile("fixture", StorageType.S3, "bucket",
                     "generation", endpoint, "us-east-1", Map.of(), Map.of("path-style-access", "true")), "generation");
         }

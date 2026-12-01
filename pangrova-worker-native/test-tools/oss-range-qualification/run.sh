@@ -5,6 +5,7 @@ here=$(cd -- "$(dirname -- "$0")" && pwd)
 cache=${QUALIFY_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/pangrova-oss-range-qualification}
 case "$(uname -s)" in Linux) ;; *) echo "Linux is required (ru_maxrss units and compiler flags)" >&2; exit 2;; esac
 mkdir -p "$cache"
+cache=$(cd -- "$cache" && pwd)
 worker=$(cd -- "$here/../.." && pwd)
 # Exercise the production shared owner without SDK or protobuf dependencies.
 "${CXX:-c++}" -std=c++20 -O2 -Wall -Wextra -Werror -I"$worker/src" \
@@ -44,13 +45,24 @@ for file in "${generated_sources[@]}"; do
     "${CXX:-c++}" -std=c++20 -O0 -g0 -I"$generated" "${pb_flags[@]}" -c "$file" -o "$object"
     objs+=("$object")
 done
-"${CXX:-c++}" -std=c++20 -O1 -Wall -Wextra -Werror -I"$worker/src" -I"$generated" "${pb_flags[@]}" \
-    -I"$source/sdk/include" "$worker/src/engine/resource/oss/OssScopedVersionReader.cc" \
-    "$worker/src/engine/split/ExactSourceIdentity.cpp" "$here/stable_range.cc" \
-    "$worker/src/engine/resource/TaskObjectReadBudget.cpp" \
-    "$worker/src/engine/resource/ScopedVersionReadLease.cpp" \
-    "$worker/src/engine/resource/WorkerStorageAuthority.cpp" "${objs[@]}" \
-    "$build/lib/libalibabacloud-oss-cpp-sdk.a" "${pb_libs[@]}" \
+cxx_flags=(-std=c++20 -O1 -Wall -Wextra -Werror -I"$worker/src" -I"$generated"
+    "${pb_flags[@]}" -I"$source/sdk/include")
+common_sources=(
+    "$worker/src/engine/resource/oss/OssScopedVersionReader.cc"
+    "$worker/src/engine/split/ExactSourceIdentity.cpp"
+    "$worker/src/engine/resource/TaskObjectReadBudget.cpp"
+    "$worker/src/engine/resource/ScopedVersionReadLease.cpp"
+    "$worker/src/engine/resource/WorkerStorageAuthority.cpp"
+)
+common_objects=()
+for file in "${common_sources[@]}"; do
+    object="$generated/$(basename "$file").o"
+    "${CXX:-c++}" "${cxx_flags[@]}" -c "$file" -o "$object"
+    common_objects+=("$object")
+done
+sdk_archive="$build/lib/libalibabacloud-oss-cpp-sdk.a"
+"${CXX:-c++}" "${cxx_flags[@]}" "$here/stable_range.cc" "${common_objects[@]}" "${objs[@]}" \
+    "$sdk_archive" "${pb_libs[@]}" \
     -Wl,-rpath,"$(pkg-config --variable=libdir protobuf)" -lcurl -lssl -lcrypto -lpthread -o "$cache/oss-range-probe"
 export PYTHONDONTWRITEBYTECODE=1
 python3 "$here/stable_fixture.py" "$cache/oss-range-probe"
@@ -64,3 +76,25 @@ python3 "$here/bench_fixture.py" "$cache/oss-range-probe"
     "$here/lease_call_start.cc" "$worker/src/engine/resource/TaskObjectReadBudget.cpp" \
     -pthread -o "$cache/lease-call-start-probe"
 "$cache/lease-call-start-probe"
+
+# Optional standalone callback proof in the existing modern Rust SDK test
+# graph. The private fixture uses the exact same admitted ordinary Iceberg
+# object/owner and SDK/protobuf objects, never a fabricated Lance receipt or
+# a production C ABI. Publish link arguments only after original gates pass.
+if [[ -n "${PANGROVA_JOINED_OWNER_FIXTURE_LINK_ARGS:-}" ]]; then
+    link_args="$PANGROVA_JOINED_OWNER_FIXTURE_LINK_ARGS"
+    if [[ "$link_args" != /* ]]; then
+        echo "Joined-owner link arguments require an absolute output path" >&2
+        exit 2
+    fi
+    "${CXX:-c++}" "${cxx_flags[@]}" -I"$worker/lance-ffi/include" \
+        -c "$here/joined_owner.cc" -o "$generated/joined_owner.o"
+    archive="$cache/libpangrova_joined_owner_fixture.a"
+    "${AR:-ar}" rcs "$generated/libpangrova_joined_owner_fixture.a" \
+        "$generated/joined_owner.o" "${common_objects[@]}" "${objs[@]}"
+    mv "$generated/libpangrova_joined_owner_fixture.a" "$archive"
+    printf '%s\n' '-Wl,--start-group' "$archive" "$sdk_archive" "${pb_libs[@]}" \
+        '-Wl,--end-group' "-Wl,-rpath,$(pkg-config --variable=libdir protobuf)" \
+        -lstdc++ -lcurl -lssl -lcrypto -lpthread > "$link_args"
+    sha256sum "$archive" "$link_args"
+fi

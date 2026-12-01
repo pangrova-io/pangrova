@@ -193,7 +193,7 @@ if [[ "${CI:-}" == "true" || "${CI:-}" == "1" ]]; then
     host_target="$(detect_host_target)"
     cargo test --locked --target "$host_target" --manifest-path schema-fence/Cargo.toml
     cargo test --locked --target "$host_target" --manifest-path sdk-tests/reader-output-legacy/Cargo.toml
-    cargo test --locked --target "$host_target" --manifest-path sdk-tests/schema-fence-modern/Cargo.toml
+    cargo test --locked --target "$host_target" --manifest-path sdk-tests/modern-catalog/Cargo.toml --no-default-features --features arrow-fence
   )
 fi
 

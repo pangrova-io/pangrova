@@ -49,10 +49,6 @@ public final class ReadOnlyObjectStoreAccessor {
             @Override public FileStat statReservedRevision(ObjectLocation location, ExactObjectRevision receipt) {
                 return reader.statReservedRevision(location, receipt);
             }
-            @Override public InputStream openExactVersionRange(ObjectLocation location, FileStat admitted,
-                    long offset, long length) throws IOException {
-                return reader.openExactVersionRange(location, admitted, offset, length);
-            }
             @Override public InputStream openRevisionRange(ObjectLocation location, ExactObjectRevision receipt,
                     long offset, long length) throws IOException {
                 return reader.openRevisionRange(location, receipt, offset, length);

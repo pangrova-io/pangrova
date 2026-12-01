@@ -6,18 +6,22 @@ publish = false
 description = "Independent exact modern Lance 14 catalog authority and Object Store 0.14 adapter qualification"
 
 [features]
-default = []
-physical-fixtures = ["catalog", "dep:serde_json", "dep:arrow-ipc", "dep:roaring", "dep:arrow-select"]
+default = ["transport"]
+transport = ["dep:object_store", "dep:bytes", "dep:futures", "dep:tokio", "dep:uuid"]
+# Small standalone Arrow/C Data gate; no Lance engine or provider transport.
+arrow-fence = ["dep:arrow-array", "dep:arrow-schema", "dep:arrow-ipc", "dep:pangrova-lance-schema-fence", "dep:sha2"]
+physical-fixtures = ["catalog", "dep:serde_json", "dep:arrow-ipc", "arrow-ipc/zstd", "dep:roaring", "dep:arrow-select"]
 lineage-fixtures = ["physical-fixtures"]
-schema-fixtures = ["lineage-fixtures"]
-catalog = ["dep:lance-table", "dep:lance-io", "dep:lance-core", "dep:lance-file", "dep:arrow-schema", "dep:arrow-array", "dep:lance-encoding", "dep:pangrova-lance-schema-fence", "dep:sha2", "dep:async-trait", "dep:url", "dep:chrono"]
+schema-fixtures = ["lineage-fixtures", "arrow-fence"]
+native-owner-fixtures = ["catalog"]
+catalog = ["transport", "dep:lance-table", "dep:lance-io", "dep:lance-core", "dep:lance-file", "dep:arrow-schema", "dep:arrow-array", "dep:lance-encoding", "dep:pangrova-lance-schema-fence", "dep:sha2", "dep:async-trait", "dep:url", "dep:chrono"]
 
 [dependencies]
-object_store = { version = "=0.14.2", features = ["aws"] }
-bytes = "1"
-futures = "0.3"
-tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync"] }
-uuid = { version = "1", features = ["v4"] }
+object_store = { version = "=0.14.2", features = ["aws"], optional = true }
+bytes = { version = "1", optional = true }
+futures = { version = "0.3", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync"], optional = true }
+uuid = { version = "1", features = ["v4"], optional = true }
 lance-table = { version = "=14.0.3", optional = true }
 lance-io = { version = "=14.0.3", default-features = false, optional = true }
 lance-core = { version = "=14.0.3", optional = true }
@@ -25,7 +29,7 @@ lance-file = { version = "=14.0.3", optional = true }
 lance-encoding = { version = "=14.0.3", optional = true }
 arrow-array = { version = "=58.4.0", features = ["ffi"], optional = true }
 arrow-schema = { version = "=58.4.0", features = ["ffi"], optional = true }
-arrow-ipc = { version = "=58.4.0", features = ["zstd"], optional = true }
+arrow-ipc = { version = "=58.4.0", optional = true }
 arrow-select = { version = "=58.4.0", optional = true }
 roaring = { version = "=0.11.4", optional = true }
 pangrova-lance-schema-fence = { path = "../../schema-fence", optional = true }

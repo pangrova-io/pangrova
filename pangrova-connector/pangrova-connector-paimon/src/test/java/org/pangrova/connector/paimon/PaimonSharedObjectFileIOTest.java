@@ -672,10 +672,6 @@ class PaimonSharedObjectFileIOTest {
             if (!supportsReservedPut(location)) throw new UnsupportedOperationException();
             return location.exactTarget(path, size);
         }
-        @Override public InputStream openExactVersionRange(ObjectLocation location, FileStat admitted,
-                long offset, long length) {
-            throw new AssertionError("Untyped historical range must not be used");
-        }
         @Override public FileStat statRevision(ObjectLocation location, ExactObjectRevision admitted) {
             String requested = location.requireRevisionPath(storageType(), admitted);
             exactStats++;

@@ -156,3 +156,24 @@ a different run or copied archive is not equivalent qualification.
 Only Linux component qualification is covered. It does not qualify a shared
 Worker process SDK lifecycle, production Native linkage, macOS, or actual cloud
 operations, and does not change public OSS admission.
+
+## Joined native owner callback fixture
+
+The optional `PANGROVA_JOINED_OWNER_FIXTURE_LINK_ARGS=/absolute/link-args.txt`
+output on `run.sh` publishes a test-only static archive and its exact linker
+arguments after all existing qualification gates pass. It reuses the same
+pinned OSS SDK archive, canonical generated protobuf and scoped read owner;
+no production provider registration or new SDK graph is added. The existing
+modern SDK proof graph may use these link arguments for its explicit fixture
+feature. The test-only callback table returns actual historical metadata and
+bounded joined ranges through the ordinary Iceberg qualification owner, not
+a Lance-managed receipt or a Worker route.
+
+The same `stable_fixture.py` and `lifecycle_fixture.py` support an explicit
+`<test-executable> joined-owner <test arguments>` invocation. The first asserts
+exactly two signed historical HEADs and one GET. The latter writes a local
+readiness marker only after the real signed delayed GET reaches the server
+and its first body byte is sent, then asserts exactly one HEAD and one GET
+with no post-cancel provider calls. The caller owns and drains callback tasks
+before destroying its single C++ owner. Default fixture assertions and hosted
+gates are unchanged.

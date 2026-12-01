@@ -436,12 +436,14 @@ class S3ObjectStoreAccessorMinioTest extends ContainerTestBase {
             assertThat(original.etag()).isNotEqualTo(sha);
             accessor.put(location, "item", stream("new"), 3, null);
             accessor.put(location, "sibling", stream("keep"), 4, null);
-            assertThatThrownBy(() -> accessor.reclaimExactVersion(location, "item", version, 3, "0".repeat(64)))
+            var scoped = S3ObjectStoreAccessor.forScopedClient(writer, location.profile());
+            var revision = location.exactRevision(original.path(), original.immutableVersionId(), original.size());
+            assertThatThrownBy(() -> scoped.reclaimRevision(location, revision, "0".repeat(64)))
                     .isInstanceOf(PangrovaException.class);
             assertThat(writer.getObjectAsBytes(request -> request.bucket(bucket)
                     .key(location.key("item")).versionId(version)).asUtf8String()).isEqualTo("old");
-            accessor.reclaimExactVersion(location, "item", version, 3, sha);
-            accessor.reclaimExactVersion(location, "item", version, 3, sha);
+            scoped.reclaimRevision(location, revision, sha);
+            scoped.reclaimRevision(location, revision, sha);
             assertThat(writer.listObjectVersions(request -> request.bucket(bucket).prefix(location.key("item")))
                     .versions()).noneMatch(entry -> version.equals(entry.versionId()));
             assertThat(writer.getObjectAsBytes(request -> request.bucket(bucket).key(location.key("item")))

@@ -178,15 +178,6 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
         return openPinnedRange(location, current, offset, length);
     }
 
-    @Override
-    public InputStream openExactVersionRange(ObjectLocation location, FileStat admitted,
-            long offset, long length) throws IOException {
-        if (admitted.immutableVersionId() == null) {
-            throw precondition("Exact S3 range requires an immutable provider version");
-        }
-        return openPinnedRange(location, admitted, offset, length);
-    }
-
     private InputStream openPinnedRange(ObjectLocation location, FileStat current, long offset, long length)
             throws IOException {
         return openPinnedRange(location, new RangeIdentity(current.path(), current.size(),
@@ -644,15 +635,6 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
         requireExactProfile(location);
         location.requireRevisionPath(storageType(), receipt);
         return reclaimExact(location, receipt, sha256, requireOwner);
-    }
-
-    @Override
-    public void reclaimExactVersion(ObjectLocation location, String path, String versionId,
-            long sizeBytes, String sha256) throws IOException {
-        var receipt = location.exactRevision(path, versionId, sizeBytes);
-        location.requireRevisionPath(storageType(), receipt);
-        if (exactProfile != null) requireExactProfile(location);
-        reclaimExact(location, receipt, sha256, () -> {});
     }
 
     private ExactObjectReclaimEvidence reclaimExact(ObjectLocation location,

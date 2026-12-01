@@ -4,6 +4,7 @@ import org.pangrova.connector.api.enums.SnapshotRelation;
 import org.pangrova.connector.api.exception.SnapshotExpiredException;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver;
+import org.pangrova.coordinator.indexing.connector.IndexSourceSelection;
 import org.pangrova.coordinator.indexing.ScalarSelectedSource;
 import org.pangrova.generation.api.exception.GenerationSourceUnqualifiedException;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;

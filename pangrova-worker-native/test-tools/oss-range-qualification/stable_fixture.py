@@ -13,6 +13,7 @@ from signature_oracle import verify
 size = (1 << 37) + 5
 span = f"{size - 4}-{size - 1}"
 seen, seen_stat, bad = [], [], []
+joined_owner = len(sys.argv) > 2 and sys.argv[2] == "joined-owner"
 
 
 class Service(http.server.BaseHTTPRequestHandler):
@@ -170,9 +171,15 @@ with server(Service) as (port, ca):
         "OSS_ACCESS_KEY_SECRET": "unused",
         "OSS_SDK_LOG_LEVEL": "all",
     }
-    result = subprocess.run(
-        [sys.argv[1], port, ca], env=env, capture_output=True, timeout=75
-    )
+    command = [sys.argv[1], port, ca]
+    if joined_owner:
+        env.update({
+            "PANGROVA_JOINED_OWNER_FIXTURE_PORT": port,
+            "PANGROVA_JOINED_OWNER_FIXTURE_CA": ca,
+            "PANGROVA_JOINED_OWNER_FIXTURE_SCENARIO": "0",
+        })
+        command = [sys.argv[1], *sys.argv[3:]]
+    result = subprocess.run(command, env=env, capture_output=True, timeout=75)
     assert not any(
         value in result.stdout + result.stderr
         for value in (
@@ -184,6 +191,11 @@ with server(Service) as (port, ca):
     ), "unsafe SDK log"
     assert result.returncode == 0, (result.returncode, bad, seen)
     print(result.stdout.decode().rstrip())
+if joined_owner:
+    assert not bad and seen == [("historical", "old")], (bad, seen)
+    assert seen_stat == [("historical", "old")] * 2, seen_stat
+    print("PASS joined owner actual signed HEADs=2, GETs=1, selected old revision")
+    sys.exit(0)
 assert not bad and len(seen) == 27, (bad, seen, seen_stat)
 assert seen_stat == [
     ("valid", "version+/=7"),
