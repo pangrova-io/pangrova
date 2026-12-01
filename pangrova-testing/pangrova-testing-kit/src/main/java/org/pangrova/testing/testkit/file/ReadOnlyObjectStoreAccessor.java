@@ -66,19 +66,23 @@ public final class ReadOnlyObjectStoreAccessor {
     /** A read-only SPI view must reject every mandatory mutable operation. */
     private interface ReadOnlyPort extends ObjectStoreAccessor {
         @Override default FileStat put(ObjectLocation location, String path, InputStream input, long size,
-                String contentType) { throw new UnsupportedOperationException(); }
+                String contentType) {
+            throw new UnsupportedOperationException("Read-only object accessor cannot put an object");
+        }
         @Override default MultipartUpload beginMultipart(ObjectLocation location, String path, String contentType) {
-            throw new UnsupportedOperationException();
+            throw new UnsupportedOperationException("Read-only object accessor cannot begin a multipart upload");
         }
         @Override default UploadedPart uploadPart(MultipartUpload upload, int partNumber, InputStream input, long size) {
-            throw new UnsupportedOperationException();
+            throw new UnsupportedOperationException("Read-only object accessor cannot upload a multipart part");
         }
         @Override default FileStat completeMultipart(MultipartUpload upload, List<UploadedPart> parts) {
-            throw new UnsupportedOperationException();
+            throw new UnsupportedOperationException("Read-only object accessor cannot complete a multipart upload");
         }
-        @Override default void abortMultipart(MultipartUpload upload) { throw new UnsupportedOperationException(); }
+        @Override default void abortMultipart(MultipartUpload upload) {
+            throw new UnsupportedOperationException("Read-only object accessor cannot abort a multipart upload");
+        }
         @Override default void delete(ObjectLocation location, String path, String expectedVersion) {
-            throw new UnsupportedOperationException();
+            throw new UnsupportedOperationException("Read-only object accessor cannot delete an object");
         }
     }
 }

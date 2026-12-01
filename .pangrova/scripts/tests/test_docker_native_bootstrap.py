@@ -151,8 +151,24 @@ class DockerNativeBootstrapTest(unittest.TestCase):
         script = (ROOT / "deploy/docker/build-static-system-deps.sh").read_text()
         for package in ("libbz2-dev", "libzstd-dev", "libevent-dev", "libicu-dev", "libxml2-dev"):
             self.assertIn(f"download_source {package}", script)
-        self.assertIn("${source:Package}=${source:Version}", script)
-        self.assertIn('source --only-source "$reference"', script)
+        prepare = (ROOT / "deploy/docker/prepare-static-system-sources.sh").read_text()
+        self.assertIn("${source:Package}=${source:Version}", prepare)
+        self.assertIn('source --download-only --only-source "$reference"', prepare)
+        self.assertIn('sha256sum -c SHA256SUMS', prepare)
+        self.assertIn('dpkg-source -x', prepare)
+        self.assertNotIn("apt-get", script)
+        acquire_index = next(i for i, line in enumerate(self.instructions)
+                             if line.startswith("RUN ") and "apt-get install" in line)
+        acquisition = self.instructions[acquire_index]
+        self.assertLess(acquisition.index("deb-src"), acquisition.index("apt-get update"))
+        self.assertLess(acquisition.index("apt-get update"), acquisition.index("apt-get install"))
+        self.assertLess(acquisition.index("apt-get install"),
+                        acquisition.index("prepare-static-system-sources.sh"))
+        self.assertLess(acquisition.index("prepare-static-system-sources.sh"),
+                        acquisition.index("rm -rf /var/lib/apt/lists"))
+        self.assertIn("COPY deploy/docker/prepare-static-system-sources.sh "
+                      "/workspace/prepare-static-system-sources.sh",
+                      self.instructions[:acquire_index])
         self.assertIn('-Wl,-z,defs,-z,text -Wl,--version-script="$version_map"', script)
         preflight_index = next(i for i, line in enumerate(self.instructions)
                                if line.startswith("RUN bash /workspace/build-static-system-deps.sh"))

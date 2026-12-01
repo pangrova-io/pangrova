@@ -5,7 +5,12 @@ FROM ubuntu:22.04@sha256:0a9887931b0e38af2e3487ed39e29436b0535c4f3f52e57745baaf7
 ARG TARGETARCH
 ENV DEBIAN_FRONTEND=noninteractive TZ=UTC
 ENV CMAKE_VERSION=3.28.3
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# Freeze the source and binary package identities in the same cached layer.
+COPY deploy/docker/prepare-static-system-sources.sh /workspace/prepare-static-system-sources.sh
+RUN sed -n -E 's/^deb[[:space:]]+/deb-src /p' /etc/apt/sources.list \
+      > /etc/apt/sources.list.d/pangrova-static-sources.list \
+    && test -s /etc/apt/sources.list.d/pangrova-static-sources.list \
+    && apt-get update && apt-get install -y --no-install-recommends \
     build-essential gcc-11 g++-11 ninja-build ccache git curl wget pkg-config ripgrep \
     python3 python3-pip sudo autoconf automake libtool openjdk-17-jdk-headless \
     libssl-dev libcurl4-openssl-dev libxml2-dev liblz4-dev libzstd-dev \
@@ -15,6 +20,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libnghttp2-dev libidn2-dev librtmp-dev libssh2-1-dev libpsl-dev libkrb5-dev \
     libldap2-dev libbrotli-dev libunistring-dev libgmp-dev libgnutls28-dev \
     nettle-dev libp11-kit-dev libtasn1-6-dev \
+    && bash /workspace/prepare-static-system-sources.sh /opt/pangrova-system-sources \
     && rm -rf /var/lib/apt/lists/*
 RUN python3 -m pip install --no-cache-dir --only-binary=:all: "cmake==${CMAKE_VERSION}"
 ARG RUSTUP_VERSION=1.28.2
@@ -69,7 +75,7 @@ RUN --mount=type=cache,id=pangrova-native-deps-${TARGETARCH},target=/tmp/pangrov
     SKIP_VELOX=1 pangrova-worker-native/bin/setup-native-build-env.sh
 COPY deploy/docker/build-static-system-deps.sh /workspace/build-static-system-deps.sh
 COPY pangrova-worker-native/jni_exported_symbols.map /workspace/pangrova-worker-native/jni_exported_symbols.map
-RUN bash /workspace/build-static-system-deps.sh /workspace/pangrova-worker-native/jni_exported_symbols.map
+RUN bash /workspace/build-static-system-deps.sh /workspace/pangrova-worker-native/jni_exported_symbols.map /opt/pangrova-system-sources
 COPY pangrova-worker-native/patches/velox-codeload-archives.patch /workspace/pangrova-worker-native/patches/velox-codeload-archives.patch
 COPY pangrova-worker-native/patches/velox-linux-production-pic-boost.patch /workspace/pangrova-worker-native/patches/velox-linux-production-pic-boost.patch
 COPY pangrova-worker-native/patches/velox-darwin-atomic-link.patch /workspace/pangrova-worker-native/patches/velox-darwin-atomic-link.patch

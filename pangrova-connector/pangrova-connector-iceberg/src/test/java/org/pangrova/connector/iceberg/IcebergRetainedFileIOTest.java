@@ -36,15 +36,19 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.filesystem.api.object.MultipartUpload;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
+import org.pangrova.filesystem.api.object.UploadedPart;
 import org.pangrova.filesystem.oss.blob.OssObjectStoreAccessorProvider;
 import org.pangrova.testing.testkit.file.OssVersionedObjectFixture;
 import org.pangrova.testing.testkit.file.OssVersionedObjectFixture.Request;
+import org.pangrova.testing.testkit.file.ReadOnlyObjectStoreAccessor;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 
 import javax.net.ssl.SSLContext;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -153,6 +157,52 @@ class IcebergRetainedFileIOTest {
                 }
                 assertThat(wire.requests()).hasSize(before);
             }
+        }
+    }
+
+    @Test
+    @Timeout(90)
+    void readOnlyPortRejectsAllMutationsWithoutTouchingProviderAndRetainsExactReads() throws Exception {
+        try (var ca = new TestTlsAuthority(directory);
+                var wire = versionedWire(TestHttpsEndpoint.serverContext(
+                        ca.root(), ca.issue("read-only-port", "localhost", false)));
+                var writer = provider(TestHttpsEndpoint.trustContext(ca.root()));
+                var readerOwner = ReadOnlyObjectStoreAccessor.provider(provider(TestHttpsEndpoint.trustContext(ca.root())))) {
+            var location = location(wire);
+            byte[] data = {7, 8, 9};
+            var receipt = writer.accessor(location.profile()).putReservedRevision(location, DATA,
+                    new ByteArrayInputStream(data), data.length, "application/octet-stream");
+            var reader = readerOwner.accessor(location.profile());
+            var upload = new MultipartUpload("ordinary-test-upload", location, "data/draft.parquet");
+            var part = new UploadedPart(1, "test-etag", data.length);
+            int before = wire.requests().size();
+            assertThatThrownBy(() -> reader.put(location, "data/new.parquet", new ByteArrayInputStream(data),
+                    data.length, "application/octet-stream")).isInstanceOf(UnsupportedOperationException.class)
+                    .hasMessage("Read-only object accessor cannot put an object");
+            assertThatThrownBy(() -> reader.beginMultipart(location, upload.path(), "application/octet-stream"))
+                    .isInstanceOf(UnsupportedOperationException.class)
+                    .hasMessage("Read-only object accessor cannot begin a multipart upload");
+            assertThatThrownBy(() -> reader.uploadPart(upload, 1, new ByteArrayInputStream(data), data.length))
+                    .isInstanceOf(UnsupportedOperationException.class)
+                    .hasMessage("Read-only object accessor cannot upload a multipart part");
+            assertThatThrownBy(() -> reader.completeMultipart(upload, List.of(part)))
+                    .isInstanceOf(UnsupportedOperationException.class)
+                    .hasMessage("Read-only object accessor cannot complete a multipart upload");
+            assertThatThrownBy(() -> reader.abortMultipart(upload)).isInstanceOf(UnsupportedOperationException.class)
+                    .hasMessage("Read-only object accessor cannot abort a multipart upload");
+            assertThatThrownBy(() -> reader.delete(location, DATA, receipt.versionId()))
+                    .isInstanceOf(UnsupportedOperationException.class)
+                    .hasMessage("Read-only object accessor cannot delete an object");
+            assertThat(wire.requests()).hasSize(before);
+            assertThat(reader.supportsExactVersionReads()).isTrue();
+            assertThat(reader.statRevision(location, receipt).immutableVersionId()).isEqualTo(receipt.versionId());
+            try (var stream = reader.openRevisionRange(location, receipt, 0, data.length)) {
+                assertThat(stream.readAllBytes()).isEqualTo(data);
+            }
+            assertThat(wire.requests().subList(before, wire.requests().size())).isNotEmpty().allSatisfy(request -> {
+                assertThat(request.method()).isIn("HEAD", "GET");
+                assertThat(request.query()).isEqualTo("versionId=" + receipt.versionId());
+            });
         }
     }
 
