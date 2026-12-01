@@ -3123,6 +3123,24 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
         workerManager.registerWorker(workerInfo);
     }
 
+    /** Publishes the in-process Worker's actual resource snapshot through the membership authority. */
+    protected static void publishInProcessWorkerResourceHeartbeat() {
+        var manager = actualWorkerTaskManager();
+        var identity = manager.workerExecutionIdentity();
+        var arbitrator = java.util.Objects.requireNonNull(sharedWorkerMemoryArbitrator,
+                "E2E Worker arbitrator must exist before publishing resources");
+        var nodePool = java.util.Objects.requireNonNull(sharedWorkerNodePool,
+                "E2E Worker node pool must exist before publishing resources");
+        var registration = new org.pangrova.coordination.api.membership.WorkerRegistrationIdentity(
+                WORKER_ID, identity.admissionDomainId(), identity.incarnationId());
+        var snapshot = new WorkerManager.HeartbeatData(arbitrator.getPressure(), 0.0,
+                manager.getInFlightTaskCount(), Math.min(arbitrator.getAvailableMemory(), nodePool.getFreeBytes()));
+        if (workerManager.onHeartbeat(registration, snapshot)
+                != org.pangrova.coordination.api.enums.WorkerHeartbeatStatus.ACCEPTED) {
+            throw new IllegalStateException("Actual in-process Worker resource heartbeat was not accepted");
+        }
+    }
+
     protected static void configureStatusReporter() {
         if (coordinatorHttpServer == null || statusReporter == null) {
             return;

@@ -10,6 +10,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import org.pangrova.coordinator.worker.PreparedWorkerGrants;
 import org.pangrova.coordinator.worker.WorkerInfo;
 
 /** Atomically retains the sole issued attempt and its exact request for fencing and speculative cloning. */
@@ -295,7 +296,7 @@ final class TaskIdentityRegistry {
         java.util.Objects.requireNonNull(worker, "worker");
         long bytes = grantBytes(request);
         workerLoads.compute(worker.workerExecutionIdentity(), (key, load) ->
-                (load == null ? WorkerPlacementLoad.EMPTY : load).prepare(bytes));
+                (load == null ? WorkerPlacementLoad.EMPTY : load).prepare(bytes, preparedAttempt(request, worker)));
         identities.put(taskId, new Identity(existing.attempt(), existing.request(), existing.drainReceipt(),
                 worker, existing.entered()));
     }
@@ -322,6 +323,21 @@ final class TaskIdentityRegistry {
     CoordinatorTaskTracker.OutstandingMemoryGrants outstandingGrants(WorkerExecutionIdentity worker) {
         var load = workerLoads.getOrDefault(worker, WorkerPlacementLoad.EMPTY);
         return new CoordinatorTaskTracker.OutstandingMemoryGrants(load.preparedBytes(), load.enteredBytes());
+    }
+
+    PreparedWorkerGrants preparedGrants(WorkerExecutionIdentity worker) {
+        var load = workerLoads.getOrDefault(worker, WorkerPlacementLoad.EMPTY);
+        return load.prepared() == 0 ? PreparedWorkerGrants.EMPTY
+                : new PreparedWorkerGrants(load.preparedBytes(), load.preparedAttempts());
+    }
+
+    boolean retainsGrant(PreparedWorkerGrants.Attempt witness) {
+        // The observed identity was positively retained; absence here follows the existing
+        // unentered discard or actual drain retirement rules. A changed identity fails closed.
+        if (!witness.exact()) return true;
+        Identity current = identities.get(witness.taskId());
+        return current != null && (current.drainReceipt() == null
+                || !witness.matches(current.drainReceipt().getAttempt()));
     }
 
     Set<CoordinatorTaskTracker.UnavailableOutput> pendingOutputsOnSupersededWorkers(List<WorkerInfo> currentWorkers) {
@@ -367,7 +383,8 @@ final class TaskIdentityRegistry {
         var target = identity.worker().workerExecutionIdentity();
         workerLoads.compute(target, (key, load) -> {
             if (load == null) throw new IllegalStateException("Issued Worker has no placement load: " + key);
-            var remaining = load.release(identity.entered(), grantBytes(identity.request()));
+            var remaining = load.release(identity.entered(), grantBytes(identity.request()),
+                    preparedAttempt(identity.request(), identity.worker()));
             return remaining.prepared() == 0 && remaining.entered() == 0 ? null : remaining;
         });
     }
@@ -380,10 +397,15 @@ final class TaskIdentityRegistry {
         }
         workerLoads.compute(existing.worker().workerExecutionIdentity(), (key, load) -> {
             if (load == null) throw new IllegalStateException("Issued Worker has no placement load: " + key);
-            return load.enter(grantBytes(request));
+            return load.enter(grantBytes(request), preparedAttempt(request, existing.worker()));
         });
         identities.put(request.taskRequest().getAttempt().getTaskId(),
                 new Identity(existing.attempt(), existing.request(), existing.drainReceipt(), existing.worker(), true));
+    }
+
+    private static PreparedWorkerGrants.Attempt preparedAttempt(SubmitTaskRequest request, WorkerInfo worker) {
+        return PreparedWorkerGrants.Attempt.observe(request.taskRequest().getAttempt(),
+                worker.workerExecutionIdentity());
     }
 
     private static long grantBytes(SubmitTaskRequest request) {

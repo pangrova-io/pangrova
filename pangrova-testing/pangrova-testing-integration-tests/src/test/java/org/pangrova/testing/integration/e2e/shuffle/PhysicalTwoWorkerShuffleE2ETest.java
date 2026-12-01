@@ -38,6 +38,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.SQLException;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -85,7 +86,9 @@ class PhysicalTwoWorkerShuffleE2ETest extends SqlE2ETestBase {
         seedDecimalTable();
 
         workerConfig = Files.createTempFile("pangrova-physical-worker-", ".yml");
-        workerLog = Files.createTempFile("pangrova-physical-worker-", ".log");
+        // The same Surefire evidence artifact must retain the actual child Worker logs.
+        Path reportDirectory = Files.createDirectories(Path.of("target", "surefire-reports"));
+        workerLog = Files.createTempFile(reportDirectory, "pangrova-physical-worker-", ".log");
         workerSpillDirectory = Files.createTempDirectory("pangrova-physical-shuffle-spill-");
         String routableHost = workerAdvertisedHost();
         assertThat(InetAddress.getByName(routableHost).isLoopbackAddress())
@@ -98,6 +101,7 @@ class PhysicalTwoWorkerShuffleE2ETest extends SqlE2ETestBase {
                   advertised-host: "%s"
                   port: 0
                   coordinator-url: "http://127.0.0.1:%d"
+                  heartbeat-interval: "1s"
                   internal-auth-secret: "%s"
                   transport:
                     port: 0
@@ -171,9 +175,8 @@ class PhysicalTwoWorkerShuffleE2ETest extends SqlE2ETestBase {
         if (workerConfig != null) {
             Files.deleteIfExists(workerConfig);
         }
-        if (workerLog != null) {
-            Files.deleteIfExists(workerLog);
-        }
+        // Preserve the child log as diagnostic evidence, including actual terminal reports and
+        // memory admission reasons. Only the temporary configuration/spill directory is removed.
         if (workerSpillDirectory != null) {
             Files.deleteIfExists(workerSpillDirectory);
         }
@@ -951,7 +954,33 @@ class PhysicalTwoWorkerShuffleE2ETest extends SqlE2ETestBase {
                         }));
     }
 
+    /**
+     * Do not measure a two-Worker placement decision using a busy snapshot from a previous query.
+     * Both actual owners must publish idle resource observations before the measured query starts.
+     */
+    private static void awaitFreshPhysicalWorkers() {
+        Instant after = Instant.now();
+        Awaitility.await("fresh idle physical Worker resource heartbeats")
+                .atMost(Duration.ofSeconds(15))
+                .pollInterval(Duration.ofMillis(100))
+                .until(() -> {
+                    if (secondWorker == null || !secondWorker.isAlive()) {
+                        throw new IllegalStateException("Second Worker exited: " + workerLogTail());
+                    }
+                    publishInProcessWorkerResourceHeartbeat();
+                    WorkerInfo first = workerManager.getWorker(WORKER_ID);
+                    WorkerInfo second = workerManager.getWorker(SECOND_WORKER_ID);
+                    return readyAndIdle(first) && readyAndIdle(second) && second.lastHeartbeat().isAfter(after);
+                });
+    }
+
+    private static boolean readyAndIdle(WorkerInfo worker) {
+        return worker != null && worker.healthState() == HealthState.ACTIVE
+                && worker.inFlightTaskCount() == 0 && worker.availableMemoryBytes() >= MIN_TASK_MEMORY_BYTES;
+    }
+
     private static DrainedQuery executeWithDrainedReports(String sql) {
+        awaitFreshPhysicalWorkers();
         var capture = new AtomicReference<>(new ConcurrentHashMap<String, TaskReport>());
         taskTracker.addExecutionDrainListener(report -> {
             var reports = capture.get();
@@ -1027,6 +1056,7 @@ class PhysicalTwoWorkerShuffleE2ETest extends SqlE2ETestBase {
     }
 
     private static ScanAggregates executeWithScanAggregates(String sql, String reductionOperator) {
+        awaitFreshPhysicalWorkers();
         var capture = new AtomicReference<>(new ConcurrentHashMap<String, TaskReport>());
         taskTracker.addExecutionDrainListener(report -> {
             var reports = capture.get();

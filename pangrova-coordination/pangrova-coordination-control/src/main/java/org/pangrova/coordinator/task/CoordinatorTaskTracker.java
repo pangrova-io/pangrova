@@ -532,6 +532,16 @@ public class CoordinatorTaskTracker {
         return taskIdentityStore.outstandingGrants(worker.workerExecutionIdentity());
     }
 
+    /** The same immutable local grant observation supplies both bytes and the original prepared attempts. */
+    public org.pangrova.coordinator.worker.PreparedWorkerGrants preparedWorkerGrants(WorkerInfo worker) {
+        return taskIdentityStore.preparedGrants(worker.workerExecutionIdentity());
+    }
+
+    /** Original exact attempt still owns capacity, including after transport entry until actual drain. */
+    public boolean retainsWorkerGrant(org.pangrova.coordinator.worker.PreparedWorkerGrants.Attempt witness) {
+        return taskIdentityStore.retainsGrant(witness);
+    }
+
     public record OutstandingMemoryGrants(long preparedBytes, long enteredBytes) {}
 
     /** Finds only issued direct result streams whose Worker domain has an exclusive successor. */

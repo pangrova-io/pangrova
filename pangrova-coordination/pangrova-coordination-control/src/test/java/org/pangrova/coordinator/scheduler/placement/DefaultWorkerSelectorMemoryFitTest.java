@@ -151,24 +151,94 @@ class DefaultWorkerSelectorMemoryFitTest {
     }
 
     @Test
-    void zeroWorkCohortPreservesOrdinaryPlacementUntilCapacityIsExhausted() {
+    void onlyLocallyPreparedGrantContentionIsTransientAndCapacityIsNeverRelaxed() {
         var manager = buildWorkerManager();
-        manager.registerWorker(worker("first", MIN_TASK_MEMORY_BYTES, null, false, 0, 0.1));
-        manager.registerWorker(worker("second", MIN_TASK_MEMORY_BYTES, null, false, 0, 0.8));
+        manager.registerWorker(worker("fit", 2 * MIN_TASK_MEMORY_BYTES));
+        var prepared = new java.util.concurrent.atomic.AtomicLong(2 * MIN_TASK_MEMORY_BYTES);
+        var selector = new DefaultWorkerSelector(manager,
+                new TaskScheduler(new LoadBalancedStrategy(), tenant -> Optional.of("default")),
+                null, new SpillBudget(0L), null, ignored -> 0, ignored -> prepared.get())
+                .bindStagePlacement("tenant");
+        var worker = manager.getWorker("fit");
+        assertThatThrownBy(() -> selector.selectCohortWorker("tenant", List.of(), List.of(), 0, Map.of(), Map.of()))
+                .isInstanceOfSatisfying(CohortCapacityPendingException.class, pending -> {
+                    assertThat(pending.canDeferWholeCohort(2, "query")).isFalse();
+                    assertThat(pending.canDeferWholeCohort(3, "query")).isFalse();
+                });
+        assertThatThrownBy(() -> selector.computeCohortResourceLimit(1, 1, worker, 1))
+                .isExactlyInstanceOf(CohortCapacityPendingException.class);
+        assertThatThrownBy(() -> selector.selectCohortWorker("tenant", List.of(), List.of(), 0, Map.of(),
+                Map.of(worker.workerExecutionIdentity(), 2))).isExactlyInstanceOf(NoAvailableWorkerException.class);
+        assertThatThrownBy(() -> selector.computeCohortResourceLimit(3, 1, worker, 3))
+                .isExactlyInstanceOf(NoAvailableWorkerException.class);
+
+        prepared.set(0);
+        assertThat(selector.selectCohortWorker("tenant", List.of(), List.of(), 0, Map.of(), Map.of()))
+                .isEqualTo(worker);
+        var grant = selector.computeCohortResourceLimit(2, 1, worker, 2);
+        assertThat(grant.getNativeMemoryBytes() + grant.getShuffleBufferBytes()).isEqualTo(MIN_TASK_MEMORY_BYTES);
+    }
+
+    @Test
+    void zeroWorkCohortUsesExactLocalAndAssignedLoadBeforeOrdinaryTiePolicy() {
+        var manager = buildWorkerManager();
+        manager.registerWorker(worker("first", 3 * MIN_TASK_MEMORY_BYTES, null, false, 0, 0.1));
+        manager.registerWorker(worker("second", 3 * MIN_TASK_MEMORY_BYTES, null, false, 0, 0.8));
+        manager.registerWorker(worker("too-small", MIN_TASK_MEMORY_BYTES - 1, null, false, 0, 0.0));
         var locallyBusy = new java.util.concurrent.atomic.AtomicReference<String>();
         var selector = new DefaultWorkerSelector(manager,
                 new TaskScheduler(new LoadBalancedStrategy(), tenant -> Optional.of("default")),
                 null, new SpillBudget(0L), null,
                 target -> target.workerId().equals(locallyBusy.get()) ? 10 : 0);
         var ordinary = selector.selectForBindings("tenant", List.of(), List.of());
-        locallyBusy.set(ordinary.workerId());
         assertThat(ordinary.workerId()).isEqualTo("first");
+        assertThat(selector.selectCohortWorker("tenant", List.of(), List.of(), 0, Map.of(), Map.of()).workerId())
+                .isEqualTo("first");
+        locallyBusy.set(ordinary.workerId());
         assertThat(selector.selectScanWorker("tenant", List.of(), List.of(), 1, Map.of()).workerId())
                 .isEqualTo("second");
         assertThat(selector.selectCohortWorker("tenant", List.of(), List.of(), 0, Map.of(), Map.of()).workerId())
-                .isEqualTo("first");
+                .isEqualTo("second");
+        // The less-busy worker cannot be selected when its complete memory grant no longer fits.
+        var second = manager.getWorker("second");
+        assertThat(selector.selectCohortWorker("tenant", List.of(), List.of(), 0, Map.of(),
+                Map.of(second.workerExecutionIdentity(), 3)).workerId()).isEqualTo("first");
+        locallyBusy.set(null);
         assertThat(selector.selectCohortWorker("tenant", List.of(), List.of(), 0, Map.of(),
                 Map.of(ordinary.workerExecutionIdentity(), 1)).workerId()).isEqualTo("second");
+    }
+
+    @Test
+    void zeroWorkCohortDoesNotDoubleCountHeartbeatAndLocalTasks() {
+        var manager = buildWorkerManager();
+        manager.registerWorker(worker("first", 3 * MIN_TASK_MEMORY_BYTES, null, false, 2, 0.1));
+        manager.registerWorker(worker("second", 3 * MIN_TASK_MEMORY_BYTES, null, false, 3, 0.8));
+        var selector = new DefaultWorkerSelector(manager,
+                new TaskScheduler(new LoadBalancedStrategy(), tenant -> Optional.of("default")),
+                null, new SpillBudget(0L), null,
+                target -> target.workerId().equals("first") ? 2 : 0);
+        assertThat(selector.selectCohortWorker("tenant", List.of(), List.of(), 0, Map.of(), Map.of()).workerId())
+                .isEqualTo("first");
+    }
+
+    @Test
+    void zeroWorkCohortBalancesPendingAssignmentsAcrossEligibleTargets() {
+        var manager = buildWorkerManager();
+        manager.registerWorker(worker("first", 8 * MIN_TASK_MEMORY_BYTES, null, false, 0, 0.1));
+        manager.registerWorker(worker("second", 8 * MIN_TASK_MEMORY_BYTES, null, false, 0, 0.8));
+        var selector = newSelector(manager).bindStagePlacement("tenant");
+        Map<WorkerExecutionIdentity, Integer> assigned = new HashMap<>();
+        for (int i = 0; i < 8; i++) {
+            var worker = selector.selectCohortWorker("tenant", List.of(), List.of(), 0, Map.of(), assigned);
+            assigned.merge(worker.workerExecutionIdentity(), 1, Integer::sum);
+        }
+        assertThat(assigned.values()).containsExactlyInAnyOrder(4, 4);
+        for (var worker : manager.getActiveWorkers()) {
+            int count = assigned.get(worker.workerExecutionIdentity());
+            var grant = selector.computeCohortResourceLimit(8, 1, worker, count);
+            assertThat((grant.getNativeMemoryBytes() + grant.getShuffleBufferBytes()) * count)
+                    .isLessThanOrEqualTo(worker.availableMemoryBytes());
+        }
     }
 
     @Test

@@ -112,15 +112,26 @@ final class LeafStageDispatcher {
             boolean hasArtifacts,
             int taskCount) {}
 
-    List<DAGDispatchEngine.PartitionDispatch> dispatchLeafStage(
-            LeafDispatch input, DurablePartitionRequest.StageRequestPlan durablePlan) {
+    java.util.function.Supplier<List<DAGDispatchEngine.PartitionDispatch>> prepareLeafDispatch(
+            LeafDispatch input, DurablePartitionRequest.StageRequestPlan durablePlan, boolean allowCapacityDeferral) {
         if (input.planEpoch() <= 0) {
             throw new IllegalArgumentException("planEpoch must be positive");
         }
         if (input.durable() != null) {
-            return dispatchDurable(input, durablePlan);
+            return () -> {
+                try {
+                    return dispatchDurable(input, durablePlan);
+                } catch (org.pangrova.coordinator.scheduler.placement.CohortCapacityPendingException pending) {
+                    throw cannotDefer(pending);
+                }
+            };
         }
         PreparedDispatch prepared = prepareDispatch(input);
+        return () -> dispatchPrepared(input, prepared, allowCapacityDeferral);
+    }
+
+    private List<DAGDispatchEngine.PartitionDispatch> dispatchPrepared(
+            LeafDispatch input, PreparedDispatch prepared, boolean allowCapacityDeferral) {
         List<DAGDispatchEngine.PartitionDispatch> dispatches = new ArrayList<>();
         var templates = input.boundPlan().operatorBindings();
         if (prepared.hasArtifacts()) {
@@ -136,7 +147,7 @@ final class LeafStageDispatcher {
                     ? materializeArtifactBindings(input.session().tenantId(), templates,
                             prepared.partitionedSplits().subList(first, last))
                     : java.util.Collections.nCopies(last - first, templates);
-            dispatchPreparedWindow(input, prepared, dispatches, first, last, taskBindings);
+            dispatchPreparedWindow(input, prepared, dispatches, first, last, taskBindings, allowCapacityDeferral);
             first = last;
         }
         LOG.info("event=push_mode_dispatch queryId={} stageId={} splits={}"
@@ -150,17 +161,42 @@ final class LeafStageDispatcher {
 
     private void dispatchPreparedWindow(LeafDispatch input, PreparedDispatch prepared,
             List<DAGDispatchEngine.PartitionDispatch> dispatches, int first, int last,
-            List<List<OperatorBinding>> taskBindings) {
+            List<List<OperatorBinding>> taskBindings, boolean allowCapacityDeferral) {
         // Only a complete stage cohort has exact target counts before any task is issued.
         // A later issuance window may overlap earlier windows, so do not treat its partial
         // target count as the whole stage's resource budget.
-        var candidates = first == 0 && last == prepared.taskCount()
-                ? completeCohort(input, prepared, taskBindings)
-                : partialCohort(input, prepared, first, last, taskBindings);
-        var issued = partitions.dispatchCohort(candidates);
+        boolean complete = first == 0 && last == prepared.taskCount();
+        List<StagePartitionDispatcher.Candidate> candidates;
+        try {
+            candidates = complete ? completeCohort(input, prepared, taskBindings)
+                    : partialCohort(input, prepared, first, last, taskBindings);
+        } catch (org.pangrova.coordinator.scheduler.placement.CohortCapacityPendingException pending) {
+            // Only the original, pure ordinary read cohort is eligible to be retried before
+            // issuance. Artifact custody and partial/durable/WRITE cohorts use existing failure.
+            if (complete && !prepared.hasArtifacts() && allowCapacityDeferral
+                    && pending.canDeferWholeCohort(prepared.taskCount(), input.session().queryId())) {
+                throw pending;
+            }
+            throw cannotDefer(pending);
+        }
+        List<StagePartitionDispatcher.Issued> issued;
+        try {
+            issued = partitions.dispatchCohort(candidates);
+        } catch (org.pangrova.coordinator.scheduler.placement.CohortCapacityPendingException pending) {
+            // A failure after entering the issuance boundary has uncertain side effects; never reissue it.
+            throw cannotDefer(pending);
+        }
         for (int index = 0; index < issued.size(); index++) {
             dispatches.add(dispatchRecord(issued.get(index), candidates.get(index).worker()));
         }
+    }
+
+    private static org.pangrova.scheduler.api.exception.NoAvailableWorkerException cannotDefer(
+            org.pangrova.coordinator.scheduler.placement.CohortCapacityPendingException pending) {
+        var failure = new org.pangrova.scheduler.api.exception.NoAvailableWorkerException(
+                "Complete cohort cannot be safely deferred with current capacity");
+        failure.addSuppressed(pending);
+        return failure;
     }
 
     private List<StagePartitionDispatcher.Candidate> partialCohort(LeafDispatch input, PreparedDispatch prepared,

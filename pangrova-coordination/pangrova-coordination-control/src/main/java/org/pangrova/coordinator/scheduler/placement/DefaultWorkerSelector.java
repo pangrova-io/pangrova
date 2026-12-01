@@ -6,6 +6,9 @@ import java.util.Map;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import java.util.function.ToIntFunction;
 import java.util.function.ToLongFunction;
+import java.util.function.Function;
+import java.util.function.Predicate;
+import org.pangrova.coordinator.worker.PreparedWorkerGrants;
 import org.pangrova.protocol.v2.OperatorBinding;
 import org.pangrova.scheduler.api.exception.NoAvailableWorkerException;
 import org.pangrova.scheduler.placement.ExactModelResolver;
@@ -33,7 +36,8 @@ public final class DefaultWorkerSelector implements WorkerSelector {
     private final SpillBudget spillBudget;
     private final EmbeddingModelRegistry embeddingModelRegistry;
     private final ToIntFunction<WorkerInfo> localPlacementLoad;
-    private final ToLongFunction<WorkerInfo> preparedGrantBytes;
+    private final Function<WorkerInfo, PreparedWorkerGrants> preparedGrants;
+    private final Predicate<PreparedWorkerGrants.Attempt> retainedGrant;
     private final ClusterCapacity stageCapacity;
 
     /** Creates a selector without an embedding catalog; embedding execution is denied. */
@@ -66,13 +70,28 @@ public final class DefaultWorkerSelector implements WorkerSelector {
                 localPlacementLoad, worker -> 0L);
     }
 
-    /** Uses exact unentered grants, which cannot yet be reflected in the Worker heartbeat. */
+    /** Uses unentered bytes for sizing only; aggregate observations do not authorize capacity deferral. */
     public DefaultWorkerSelector(WorkerManager workerManager, TaskScheduler taskScheduler,
             CacheAffinityAssigner cacheAffinityAssigner, SpillBudget spillBudget,
             EmbeddingModelRegistry embeddingModelRegistry, ToIntFunction<WorkerInfo> localPlacementLoad,
             ToLongFunction<WorkerInfo> preparedGrantBytes) {
         this(workerManager, taskScheduler, cacheAffinityAssigner, spillBudget, embeddingModelRegistry,
-                localPlacementLoad, preparedGrantBytes, null);
+                localPlacementLoad, aggregateOnly(preparedGrantBytes), ignored -> true, null);
+    }
+
+    private static Function<WorkerInfo, PreparedWorkerGrants> aggregateOnly(ToLongFunction<WorkerInfo> bytes) {
+        java.util.Objects.requireNonNull(bytes, "preparedGrantBytes");
+        return worker -> new PreparedWorkerGrants(bytes.applyAsLong(worker), List.of());
+    }
+
+    /** Uses the original PREPARED attempt witness from the same locally owned grant observation. */
+    public DefaultWorkerSelector(WorkerManager workerManager, TaskScheduler taskScheduler,
+            CacheAffinityAssigner cacheAffinityAssigner, SpillBudget spillBudget,
+            EmbeddingModelRegistry embeddingModelRegistry, ToIntFunction<WorkerInfo> localPlacementLoad,
+            Function<WorkerInfo, PreparedWorkerGrants> preparedGrants,
+            Predicate<PreparedWorkerGrants.Attempt> retainedGrant) {
+        this(workerManager, taskScheduler, cacheAffinityAssigner, spillBudget, embeddingModelRegistry,
+                localPlacementLoad, preparedGrants, retainedGrant, null);
     }
 
     private DefaultWorkerSelector(
@@ -82,15 +101,16 @@ public final class DefaultWorkerSelector implements WorkerSelector {
             SpillBudget spillBudget,
             EmbeddingModelRegistry embeddingModelRegistry,
             ToIntFunction<WorkerInfo> localPlacementLoad,
-            ToLongFunction<WorkerInfo> preparedGrantBytes,
-            ClusterCapacity stageCapacity) {
+            Function<WorkerInfo, PreparedWorkerGrants> preparedGrants,
+            Predicate<PreparedWorkerGrants.Attempt> retainedGrant, ClusterCapacity stageCapacity) {
         this.workerManager = workerManager;
         this.taskScheduler = taskScheduler;
         this.cacheAffinityAssigner = cacheAffinityAssigner;
         this.spillBudget = spillBudget;
         this.embeddingModelRegistry = embeddingModelRegistry;
         this.localPlacementLoad = java.util.Objects.requireNonNull(localPlacementLoad, "localPlacementLoad");
-        this.preparedGrantBytes = java.util.Objects.requireNonNull(preparedGrantBytes, "preparedGrantBytes");
+        this.preparedGrants = java.util.Objects.requireNonNull(preparedGrants, "preparedGrants");
+        this.retainedGrant = java.util.Objects.requireNonNull(retainedGrant, "retainedGrant");
         this.stageCapacity = stageCapacity;
     }
 
@@ -105,7 +125,7 @@ public final class DefaultWorkerSelector implements WorkerSelector {
     public WorkerSelector bindStagePlacement(String tenantId) {
         return new DefaultWorkerSelector(workerManager, taskScheduler.bindTenant(tenantId),
                 cacheAffinityAssigner, spillBudget, embeddingModelRegistry, localPlacementLoad,
-                preparedGrantBytes, measureCapacity());
+                preparedGrants, retainedGrant, measureCapacity());
     }
 
     @Override
@@ -144,8 +164,12 @@ public final class DefaultWorkerSelector implements WorkerSelector {
             WorkerInfo selectedWorker, int tasksOnWorker) {
         if (tasksOnWorker <= 0) throw new IllegalArgumentException("A cohort target must have tasks");
         var target = requireCurrentTarget(selectedWorker);
-        long perTaskBudget = availableForCohort(target) / tasksOnWorker;
+        var observed = preparedGrants.apply(target);
+        long perTaskBudget = availableForCohort(target, observed) / tasksOnWorker;
         if (perTaskBudget < MIN_TASK_MEMORY_BYTES) {
+            if (target.availableMemoryBytes() / tasksOnWorker >= MIN_TASK_MEMORY_BYTES) {
+                throw CohortCapacityPendingException.revalidation(observed, retainedGrant);
+            }
             throw new NoAvailableWorkerException("Complete cohort no longer fits Worker " + target.workerId());
         }
         return resourceGrant(parallelism, concurrentStages, perTaskBudget);
@@ -305,28 +329,61 @@ public final class DefaultWorkerSelector implements WorkerSelector {
     public WorkerInfo selectCohortWorker(String tenantId, List<String> paths, List<OperatorBinding> bindings,
             long work, Map<WorkerExecutionIdentity, Double> windowWork,
             Map<WorkerExecutionIdentity, Integer> assignedTasks) {
-        var candidates = taskScheduler.eligibleWorkersForTenant(
-                MIN_TASK_MEMORY_BYTES, workerManager.getActiveWorkers(), tenantId).stream()
-                .filter(worker -> availableForCohort(worker) / MIN_TASK_MEMORY_BYTES
-                        > assignedTasks.getOrDefault(worker.workerExecutionIdentity(), 0))
+        var eligible = taskScheduler.eligibleWorkersForTenant(
+                MIN_TASK_MEMORY_BYTES, workerManager.getActiveWorkers(), tenantId);
+        var measured = eligible.stream().map(worker -> new CohortCapacity(worker, preparedGrants.apply(worker)))
                 .toList();
-        // A zero-work partition used the ordinary (not scan-load/cache-ranked)
-        // placement strategy before cohort sizing. Keep that policy while
-        // requiring the remaining minimum memory and exact operator bindings.
+        var candidates = measured.stream()
+                .filter(candidate -> hasCohortSlot(candidate.worker(), candidate.available(), assignedTasks))
+                .map(CohortCapacity::worker).toList();
+        // Only defer when the immutable tenant scope, exact capabilities and cohort assignment
+        // could fit the current authoritative heartbeat without known unentered local grants.
+        if (candidates.stream().noneMatch(worker -> supportsBindings(worker, bindings))) {
+            var blockers = measured.stream().filter(candidate -> supportsBindings(candidate.worker(), bindings)
+                    && hasCohortSlot(candidate.worker(), candidate.worker().availableMemoryBytes(), assignedTasks)
+                    && !hasCohortSlot(candidate.worker(), candidate.available(), assignedTasks))
+                    .map(CohortCapacity::prepared).toList();
+            if (!blockers.isEmpty()) {
+                long potentialSlots = eligible.stream().filter(worker -> supportsBindings(worker, bindings))
+                        .mapToLong(worker -> Math.min(Integer.MAX_VALUE,
+                                worker.availableMemoryBytes() / MIN_TASK_MEMORY_BYTES))
+                        .sum();
+                throw CohortCapacityPendingException.selection(potentialSlots, blockers, retainedGrant);
+            }
+        }
+        // Zero-source-work tasks (for example, exchange consumers) still occupy a
+        // real Worker slot. Rank only the already admitted cohort candidates by
+        // exact local/heartbeat load plus this cohort's unissued assignments.
+        // Do not let the rank bypass capacity, and retain ordinary tie policy.
         if (work <= 0) {
+            var leastLoaded = WorkerPlacementWork.leastLoadedCohort(
+                    candidates, bindings, assignedTasks, localPlacementLoad);
             if (bindings == null || bindings.isEmpty()) {
-                return taskScheduler.selectWorker(MIN_TASK_MEMORY_BYTES, candidates)
+                return taskScheduler.selectWorker(MIN_TASK_MEMORY_BYTES, leastLoaded)
                         .orElseThrow(NoAvailableWorkerException::new);
             }
-            return selectBoundWorker(candidates, List.of(), bindings);
+            return selectBoundWorker(leastLoaded, List.of(), bindings);
         }
         return selectScanWorker(candidates, paths, bindings, work, windowWork);
     }
 
-    private long availableForCohort(WorkerInfo worker) {
-        long prepared = preparedGrantBytes.applyAsLong(worker);
-        if (prepared < 0) throw new IllegalStateException("Negative prepared grant accounting");
-        return Math.max(0, worker.availableMemoryBytes() - Math.min(worker.availableMemoryBytes(), prepared));
+    private static boolean hasCohortSlot(WorkerInfo worker, long available,
+            Map<WorkerExecutionIdentity, Integer> assignedTasks) {
+        return available / MIN_TASK_MEMORY_BYTES
+                > assignedTasks.getOrDefault(worker.workerExecutionIdentity(), 0);
+    }
+
+    private static boolean supportsBindings(WorkerInfo worker, List<OperatorBinding> bindings) {
+        return bindings == null || bindings.isEmpty()
+                || WorkerCapabilityMatcher.supports(worker.capabilityInventory(), bindings);
+    }
+
+    private record CohortCapacity(WorkerInfo worker, PreparedWorkerGrants prepared) {
+        long available() { return availableForCohort(worker, prepared); }
+    }
+
+    private static long availableForCohort(WorkerInfo worker, PreparedWorkerGrants prepared) {
+        return Math.max(0, worker.availableMemoryBytes() - Math.min(worker.availableMemoryBytes(), prepared.bytes()));
     }
 
     private WorkerInfo selectScanWorker(List<WorkerInfo> candidates, List<String> paths,

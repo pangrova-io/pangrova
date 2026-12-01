@@ -11,17 +11,19 @@ import java.time.Duration;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
 import org.pangrova.common.concurrency.BackoffStrategy;
 import org.pangrova.common.concurrency.GuardedBy;
-import org.pangrova.common.concurrency.ThreadSleeper;
 import org.pangrova.protocol.constants.TerminalReportDeliveryPolicy;
 import org.pangrova.protocol.http.TaskStatusAck;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
@@ -70,6 +72,11 @@ public class RemoteTaskStatusReporter implements TaskStatusReporter, AutoCloseab
     private final LongCounter reportFailedCounter;
     private final String internalAuthSecret;
     private final TerminalAttempts terminalAttempts = new TerminalAttempts();
+    // Progress has an independent, bounded, no-wait transport budget. It cannot occupy the
+    // terminal queue or delay the Native completion monitor while awaiting an HTTP response.
+    private final Semaphore progressSlots = new Semaphore(TerminalAttempts.MAX_ACTIVE);
+    private final Set<CompletableFuture<HttpResponse<byte[]>>> progressRequests = ConcurrentHashMap.newKeySet();
+    private volatile boolean progressClosed;
 
     /**
      * Creates and owns the HTTP client and registers the terminal delivery failure counter.
@@ -128,11 +135,13 @@ public class RemoteTaskStatusReporter implements TaskStatusReporter, AutoCloseab
     }
 
     /**
-     * Shuts down the managed HTTP client thread pool if this reporter owns it. No-op if the
-     * HttpClient was externally provided.
+     * Stops best-effort progress requests and shuts down the HTTP client thread pool if owned.
+     * An externally provided HttpClient remains open.
      */
     @Override
     public void close() {
+        progressClosed = true;
+        progressRequests.forEach(request -> request.cancel(true));
         if (managedClient != null) {
             managedClient.close();
         }
@@ -145,19 +154,53 @@ public class RemoteTaskStatusReporter implements TaskStatusReporter, AutoCloseab
             awaitTerminalReport(report);
             return;
         }
-        byte[] body = serializeReport(report);
-        if (body == null) return;
-        if ("RUNNING".equals(report.state())) {
-            // P1-16: RUNNING is the most critical non-final state — coordinator
-            // uses it to confirm the task started. One retry prevents re-dispatch
-            // on transient network blip.
-            if (!sendPost(body, report)) {
-                sleep(INITIAL_BACKOFF_MS);
-                sendPost(body, report);
-            }
-        } else {
-            sendPost(body, report);
+        reportProgress(report);
+    }
+
+    @Override
+    public void reportProgress(TaskStatusReport report) {
+        checkNotNull(report, "report must not be null");
+        if (isFinalState(report.state())) {
+            throw new IllegalArgumentException("Terminal report must use terminal delivery: " + report.taskId());
         }
+        if (progressClosed || !progressSlots.tryAcquire()) {
+            LOG.debug("event=progress_report_skipped taskId={} reportSequence={}",
+                    report.taskId(), report.reportSequence());
+            return;
+        }
+        CompletableFuture<HttpResponse<byte[]>> response;
+        try {
+            byte[] body = serializeReport(report);
+            if (body == null || progressClosed) {
+                progressSlots.release();
+                return;
+            }
+            var builder = postRequest(HttpRequest.BodyPublishers.ofByteArray(body))
+                    .timeout(TerminalReportDeliveryPolicy.REQUEST_TIMEOUT);
+            injectTraceContext(builder);
+            response = httpClient.sendAsync(builder.build(), HttpResponse.BodyHandlers.ofByteArray());
+            progressRequests.add(response);
+        } catch (RuntimeException | Error failure) {
+            progressSlots.release();
+            LOG.warn("event=progress_report_failed taskId={} reportSequence={} error={}",
+                    report.taskId(), report.reportSequence(), failure.toString());
+            if (failure instanceof Error error) throw error;
+            return;
+        }
+        response.whenComplete((reply, failure) -> {
+            progressRequests.remove(response);
+            progressSlots.release();
+            if (failure != null && !progressClosed) {
+                LOG.debug("event=progress_report_failed taskId={} reportSequence={} error={}",
+                        report.taskId(), report.reportSequence(), failure.toString());
+            } else if (failure == null && !handleResponseStatus(reply, report)) {
+                LOG.debug("event=progress_report_not_acknowledged taskId={} reportSequence={}",
+                        report.taskId(), report.reportSequence());
+            }
+            // Do not retry ephemeral progress. FINISHED may already have been
+            // accepted with a later sequence, and remains the authoritative state.
+        });
+        if (progressClosed) response.cancel(true);
     }
 
     private void awaitTerminalReport(TaskStatusReport report) {
@@ -323,28 +366,6 @@ public class RemoteTaskStatusReporter implements TaskStatusReporter, AutoCloseab
         return builder;
     }
 
-    /** Sends a single progress POST. Returns true only when the Coordinator accepts it. */
-    private boolean sendPost(byte[] body, TaskStatusReport report) {
-        var builder = postRequest(HttpRequest.BodyPublishers.ofByteArray(body))
-                .timeout(TerminalReportDeliveryPolicy.REQUEST_TIMEOUT);
-        injectTraceContext(builder);
-        try {
-            HttpResponse<byte[]> response =
-                    httpClient.send(builder.build(), HttpResponse.BodyHandlers.ofByteArray());
-            return handleResponseStatus(response, report);
-        } catch (IOException e) {
-            LOG.warn("event=status_report_failed taskId={} url={} error={}",
-                    report.taskId(),
-                    baseUrl,
-                    e.getMessage());
-            return false;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            LOG.warn("event=status_report_interrupted taskId={} url={}", report.taskId(), baseUrl);
-            return false;
-        }
-    }
-
     /** HTTP status code indicating the report was accepted. */
     private static final int HTTP_OK = 200;
 
@@ -405,10 +426,6 @@ public class RemoteTaskStatusReporter implements TaskStatusReporter, AutoCloseab
                 || FINAL_STATE_CANCELLED.equals(state);
     }
 
-    /** Sleeps for the given duration. Extracted for testability. */
-    void sleep(long millis) {
-        ThreadSleeper.sleepQuietly(millis);
-    }
 
     private static LongCounter deliveryFailures(MetricsProvider metrics) {
         return checkNotNull(metrics, "metricsProvider must not be null").createCounter(

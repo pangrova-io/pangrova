@@ -189,6 +189,10 @@ final class PlanFragmenter {
         }
 
         FragmentedPlan fragment(RelNode root, boolean needsRetrievalReducer) {
+            // The canonical converter does not read the input of FETCH 0. Prune
+            // it before deciding distribution, exchanges or split ownership.
+            // Never modify the original validated/authorized relational plan.
+            root = PlanShapeChecks.pruneZeroFetchSorts(root);
             // A correlated subtree cannot be split before its outer-row
             // binding has been turned into an ordinary join condition.
             boolean correlatedExecution = containsCorrelatedExecution(root);

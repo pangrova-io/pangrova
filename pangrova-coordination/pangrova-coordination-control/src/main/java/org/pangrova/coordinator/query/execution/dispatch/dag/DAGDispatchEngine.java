@@ -422,11 +422,19 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
             fireHandlerEvent(stage, state, StageLifecycleHandler::onScheduling);
             int generation = stage.currentGeneration();
             PreparedStage prepared = prepareStage(stage, state, generation, observations);
-            List<PartitionDispatch> partitions = measureDispatchWork(
-                    observations, stage.stageId(), generation, DispatchPhase.SUBMIT_TASKS,
-                    () -> leafStageDispatcher.dispatchLeafStage(prepared.dispatch(), prepared.durablePlan()),
-                    List::size);
-            awaitStageDispatch(stage, prepared.plan(), partitions, state, observations);
+            boolean allowCapacityDeferral = state.durable() == null
+                    && isLiveRelationalRead(lifecycle.queryContext(state.queryId()));
+            long started = dispatchTimestamp(observations);
+            Supplier<List<PartitionDispatch>> issuance;
+            try {
+                issuance = leafStageDispatcher.prepareLeafDispatch(prepared.dispatch(), prepared.durablePlan(),
+                        allowCapacityDeferral);
+            } catch (RuntimeException | Error failure) {
+                recordDispatchWork(observations, stage.stageId(), generation, DispatchPhase.SUBMIT_TASKS,
+                        started, null, false);
+                throw failure;
+            }
+            issueStage(stage, state, observations, generation, prepared.plan(), issuance, started);
         } catch (LinkageError failure) {
             failStageDispatch(stage, failure, state);
             throw DispatchCanceller.wrapIfNeeded(failure, state.queryId());
@@ -435,6 +443,63 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
             lifecycle.failQuery(state.queryId(), state.dag());
             throw propagateSchedulingFailure(failure);
         }
+    }
+
+    private void issueStage(Stage stage, DAGExecutionState state, QueryStageObservations observations,
+            int generation, StageNode plan, Supplier<List<PartitionDispatch>> issuance, long started) {
+        List<PartitionDispatch> partitions;
+        try {
+            partitions = issuance.get();
+        } catch (org.pangrova.coordinator.scheduler.placement.CohortCapacityPendingException pending) {
+            try {
+                deferStage(stage, state, observations, generation, plan, issuance, started, pending);
+            } catch (RuntimeException | Error failure) {
+                recordDispatchWork(observations, stage.stageId(), generation, DispatchPhase.SUBMIT_TASKS,
+                        started, null, false);
+                throw failure;
+            }
+            return;
+        } catch (RuntimeException | Error failure) {
+            recordDispatchWork(observations, stage.stageId(), generation, DispatchPhase.SUBMIT_TASKS,
+                    started, null, false);
+            throw failure;
+        }
+        recordDispatchWork(observations, stage.stageId(), generation, DispatchPhase.SUBMIT_TASKS,
+                started, partitions.size(), true);
+        awaitStageDispatch(stage, plan, partitions, state, observations);
+    }
+
+    private void deferStage(Stage stage, DAGExecutionState state, QueryStageObservations observations,
+            int generation, StageNode plan, Supplier<List<PartitionDispatch>> issuance, long started,
+            org.pangrova.coordinator.scheduler.placement.CohortCapacityPendingException pending) {
+        if (!currentScheduling(stage, state, generation)) return;
+        downstreamStageScheduler.deferCapacity(state, deadlines,
+                () -> currentScheduling(stage, state, generation),
+                () -> !pending.awaitingDrain() && !deferredConcurrencyLimit(stage, state), () -> {
+                    if (!currentScheduling(stage, state, generation)) return;
+                    try {
+                        if (pending.awaitingDrain() || deferredConcurrencyLimit(stage, state)) {
+                            deferStage(stage, state, observations, generation, plan, issuance, started, pending);
+                        } else {
+                            issueStage(stage, state, observations, generation, plan, issuance, started);
+                        }
+                    } catch (RuntimeException | LinkageError failure) {
+                        failStageDispatch(stage, failure, state);
+                        lifecycle.failQuery(state.queryId(), state.dag());
+                        throw failure;
+                    }
+                });
+    }
+
+    private boolean deferredConcurrencyLimit(Stage stage, DAGExecutionState state) {
+        // A deferred downstream stage still obeys the configured stage concurrency bound.
+        return !state.dag().edges().getOrDefault(stage.stageId(), List.of()).isEmpty() && atConcurrencyLimit(state);
+    }
+
+    private boolean currentScheduling(Stage stage, DAGExecutionState state, int generation) {
+        return !state.cancelled().get() && !state.completion().isDone()
+                && lifecycle.owns(state.queryId(), state.dag()) && stage.currentGeneration() == generation
+                && stage.stateMachine().getState() == StageState.SCHEDULING;
     }
 
     private void freezePhysicalInputs(Stage stage, DAGExecutionState state) {
