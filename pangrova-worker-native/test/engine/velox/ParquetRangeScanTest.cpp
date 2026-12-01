@@ -1,5 +1,6 @@
 #include "engine/velox/connector/PangrovaVeloxConnector.h"
 #include "engine/velox/connector/ColumnAssignmentDataSource.h"
+#include "engine/velox/connector/PangrovaTableHandle.h"
 
 #include "TestMemoryHelper.h"
 #include "engine/resource/TaskObjectReadBudget.h"
