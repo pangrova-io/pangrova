@@ -192,18 +192,23 @@ final class TrainingDatasetSourceRetention {
         }
     }
 
-    ConnectorReadSelection inspectPaimon(Version version, SourceHoldStatus member, Consumer<DataSplit> visitor) {
+    ConnectorReadSelection inspectPaimon(Version version, SourceHoldStatus member, Runnable checkpoint,
+            Consumer<DataSplit> visitor) {
+        checkpoint.run();
         var authority = requirePaimonAuthority();
         var publication = PaimonDatasetRetainedSource.restore(version, member, catalogs, authority::restore);
         var owner = SnapshotPinOwner.fromId(member.hold().owner());
+        checkpoint.run();
         try {
-            var selection = authority.inspect(publication.reference(), owner, file -> {
+            var selection = authority.inspect(publication.reference(), owner, checkpoint, file -> {
                 if (!publication.equals(file.publication())) {
                     throw new IllegalStateException("Paimon file differs from the retained Dataset publication");
                 }
                 visitor.accept(file.candidate().descriptor());
             });
+            checkpoint.run();
             validate(version, member);
+            checkpoint.run();
             return selection;
         } catch (RuntimeException failure) {
             throw failure;

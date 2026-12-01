@@ -98,12 +98,15 @@ of aggregate encoded documents and 16 MiB of object-path/tag identity bytes.
 Excess history rejects the selection before emission, rather than returning a
 truncated view. Schema history enumerates SDK schema IDs without first decoding
 all historical JSON. `$options` selects the freshly loaded table schema and
-reports one physical metadata work unit, not one result row. The limit applies after resolving the SDK table and its current schema. The
-SDK's current `FileIO.listStatus` returns an unpaged directory inventory, so the
-initial table lookup and provider listing are not themselves bounded by this
-history allowance. Exact evidence and split wire are
-unchanged; authority-backed public history and real cloud qualification remain
-separate work.
+reports one physical metadata work unit, not one result row. The limit applies
+after resolving the SDK table and its current schema. For the official local
+`LocalFileIO`, history listing also examines at most 65,536 entries per
+directory pass, including hints and nonmatching names. The SDK retains its
+existing catalog and LATEST-hint selection rules; a missing or stale hint
+may require a second bounded pass. Excess entries reject the selection rather
+than truncate it. Initial catalog lookup and custom or remote SDK provider
+listing remain outside this history allowance; their unpaged listings are not
+qualified by the local bound. Exact evidence and split wire are unchanged.
 
 ### Physical file formats
 

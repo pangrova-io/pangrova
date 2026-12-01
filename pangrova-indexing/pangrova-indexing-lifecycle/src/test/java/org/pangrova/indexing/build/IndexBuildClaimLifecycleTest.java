@@ -9,7 +9,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -228,6 +227,7 @@ class IndexBuildClaimLifecycleTest {
     private static final class RecordingMetrics implements MetricsProvider {
         private final AtomicInteger durations = new AtomicInteger();
         private final AtomicLong failures = new AtomicLong();
+
         @Override public LongCounter createCounter(String name, String description, String unit) {
             return value -> { if (name.endsWith("failures_total")) failures.addAndGet(value); };
         }
@@ -276,9 +276,14 @@ class IndexBuildClaimLifecycleTest {
 
         private Rows() { this(1L); }
         private Rows(long firstValue) { this.firstValue = firstValue; }
-        @Override public Iterator<List<Comparable<?>>> readColumns(String file, List<String> columns) {
+        @Override public RowCursor readColumns(String file, List<String> columns) {
             reads++;
-            return List.<List<Comparable<?>>>of(List.of(firstValue), List.of(2L)).iterator();
+            var rows = List.<List<Comparable<?>>>of(List.of(firstValue), List.of(2L)).iterator();
+            return new RowCursor() {
+                @Override public boolean hasNext() { return rows.hasNext(); }
+                @Override public List<Comparable<?>> next() { return rows.next(); }
+                @Override public void close() {}
+            };
         }
         @Override public void close() { throw new AssertionError("Borrowed reader was closed"); }
     }
@@ -296,7 +301,9 @@ class IndexBuildClaimLifecycleTest {
         @Override public boolean exists(String path) { return Files.exists(Path.of(path)); }
         @Override public long fileSize(String path) throws IOException { return Files.size(Path.of(path)); }
         @Override public List<String> listFiles(String path) throws IOException {
-            try (var files = Files.list(Path.of(path))) { return files.map(Path::toString).toList(); }
+            try (var files = Files.list(Path.of(path))) {
+                return files.map(Path::toString).toList();
+            }
         }
         @Override public void close() { throw new AssertionError("Borrowed filesystem was closed"); }
     }

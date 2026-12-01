@@ -15,9 +15,12 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 
 import org.apache.paimon.catalog.Catalog;
+import org.apache.paimon.fs.FileIO;
+import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.fs.FileStatus;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.utils.FileUtils;
+import org.apache.paimon.utils.SnapshotManager;
 import org.apache.paimon.table.FileStoreTable;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -34,28 +37,34 @@ import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 final class PaimonSystemReadBinder {
     private static final long MAX_OBJECT_BYTES = 64L * 1024 * 1024;
     private static final long MAX_HISTORY_BYTES = 256L * 1024 * 1024;
+    private static final int MAX_LOCAL_DIRECTORY_ENTRIES = 65_536;
     private static final String SCHEMA_PREFIX = "schema-";
     private static final String TAG_PREFIX = "tag-";
 
     private PaimonSystemReadBinder() {}
 
-    /** Per-selection bounds on Coordinator-owned history; the SDK directory list itself is not paged. */
-    record Limits(int objects, long metadataBytes, long identityBytes) {
+    /** Selected document bounds and the examined-entry limit per official local directory pass. */
+    record Limits(int objects, long metadataBytes, long identityBytes, int examinedEntries) {
         static Limits maximum() {
             return new Limits(PaimonRetainedPublication.MAX_SDK_INVENTORY_OBJECTS,
-                    MAX_HISTORY_BYTES, PaimonRetainedPublication.MAX_SDK_IDENTITY_BYTES);
+                    MAX_HISTORY_BYTES, PaimonRetainedPublication.MAX_SDK_IDENTITY_BYTES, MAX_LOCAL_DIRECTORY_ENTRIES);
         }
 
         Limits {
             if (objects < 1 || objects > PaimonRetainedPublication.MAX_SDK_INVENTORY_OBJECTS
                     || metadataBytes < 1 || metadataBytes > MAX_HISTORY_BYTES
-                    || identityBytes < 1 || identityBytes > PaimonRetainedPublication.MAX_SDK_IDENTITY_BYTES) {
+                    || identityBytes < 1 || identityBytes > PaimonRetainedPublication.MAX_SDK_IDENTITY_BYTES
+                    || examinedEntries < 1 || examinedEntries > MAX_LOCAL_DIRECTORY_ENTRIES) {
                 throw new IllegalArgumentException("Unqualified Paimon system metadata bounds");
             }
         }
 
         void requireCount(long count) {
             if (count > objects) throw limit("object count");
+        }
+
+        void requireExaminedCount(long count) {
+            if (count > examinedEntries) throw limit("examined directory entry count");
         }
 
         void requireIdentityBytes(long count) {
@@ -116,6 +125,13 @@ final class PaimonSystemReadBinder {
     private static void captureSnapshots(FileStoreTable table,
             List<PaimonSystemTableHandle.MetadataObject> objects, PinBudget budget) throws IOException {
         var manager = table.snapshotManager();
+        var io = historyIo(table, manager.snapshotDirectory(), SnapshotManager.SNAPSHOT_PREFIX, budget.limits);
+        if (io != table.fileIO()) {
+            // Keep the SDK catalog loader and hint fallback, with the same exact table/branch.
+            // A missing or stale LATEST hint otherwise invokes an unbounded local listStatus.
+            manager = new SnapshotManager(io, manager.tablePath(), manager.branch(),
+                    table.catalogEnvironment().snapshotLoader(), null);
+        }
         Long latest = manager.latestSnapshotId();
         if (latest == null) return;
         try (var ids = manager.snapshotIdStream()) {
@@ -131,7 +147,8 @@ final class PaimonSystemReadBinder {
             List<PaimonSystemTableHandle.MetadataObject> objects, PinBudget budget) throws IOException {
         var manager = table.tagManager();
         // Same official SDK filtering as TagManager.tagPaths, without its eager unbounded result list.
-        try (var listed = FileUtils.listVersionedFileStatus(table.fileIO(), manager.tagDirectory(), TAG_PREFIX)) {
+        var io = historyIo(table, manager.tagDirectory(), TAG_PREFIX, budget.limits);
+        try (var listed = FileUtils.listVersionedFileStatus(io, manager.tagDirectory(), TAG_PREFIX)) {
             var selected = boundedSorted(listed.map(FileStatus::getPath), Comparator.comparing(Path::toString),
                     budget.limits);
             for (var path : selected) {
@@ -151,13 +168,20 @@ final class PaimonSystemReadBinder {
         long latest = table.schema().id();
         // The freshly loaded SDK table already owns its current schema. SchemaManager.listAll()
         // eagerly decodes every historical schema before any object-size check; only list their IDs.
-        try (var ids = FileUtils.listVersionedFiles(table.fileIO(), manager.schemaDirectory(), SCHEMA_PREFIX)) {
+        var io = historyIo(table, manager.schemaDirectory(), SCHEMA_PREFIX, budget.limits);
+        try (var ids = FileUtils.listVersionedFiles(io, manager.schemaDirectory(), SCHEMA_PREFIX)) {
             var selected = boundedSorted(ids.filter(id -> id <= latest), Comparator.naturalOrder(), budget.limits);
             requireLatest(selected, latest, "schema");
             for (long id : selected) {
                 objects.add(pin(table, 0, null, id, manager.toSchemaPath(id), budget));
             }
         }
+    }
+
+    private static FileIO historyIo(FileStoreTable table, Path directory, String prefix, Limits limits) {
+        // Custom/remote SDK providers retain their existing semantics and provider-listing limitations.
+        if (table.fileIO().getClass() != LocalFileIO.class) return table.fileIO();
+        return new PaimonLocalHistoryFileIO((LocalFileIO) table.fileIO(), directory, prefix, limits);
     }
 
     private static <T> List<T> boundedSorted(Stream<T> candidates, Comparator<T> order, Limits limits) {

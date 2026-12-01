@@ -139,6 +139,9 @@ message CdcIngestBinding {
   sint64 base_snapshot_id = 11;
   // The stream creator has been authorized for these exact source operations.
   repeated CdcWriteOperation allowed_operations = 12;
+  // Positive observed provider-owned physical identity, independently of stream owner epoch.
+  // The actual Worker data consumer must observe this incarnation before and after staging.
+  string source_incarnation = 13;
 }
 
 enum CdcWriteOperation {

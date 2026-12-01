@@ -3,6 +3,7 @@ package org.pangrova.coordinator.streaming;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.pangrova.common.cdc.CdcSourceInventory;
 import org.pangrova.connector.api.commit.WriteAuthorizationReceipt;
 import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
@@ -18,6 +19,9 @@ import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.rest.task.TaskAttemptDescriptor;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
 import org.pangrova.protocol.v2.ConnectorWriteBinding;
+import org.pangrova.protocol.v2.CdcEventTime;
+import org.pangrova.protocol.v2.CdcEventTimeReport;
+import org.pangrova.protocol.v2.CdcRangeEventTime;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
 import org.pangrova.protocol.v2.SecurityContext;
 import org.pangrova.protocol.v2.StageResourceGrant;
@@ -45,12 +49,10 @@ class CdcStreamExecutionTest {
         var tracker = new CoordinatorTaskTracker();
         var completions = new CdcTaskCompletionRegistry(tracker);
         var journal = new InMemoryWriteCommitJournal();
-        var source = new CdcSourceCommitIdentity("stream", "checkpoint-1", List.of(
-                new CdcSourceCommitIdentity.OffsetRange("orders", 0, 0, 10)), Optional.empty(), Optional.empty());
         var publisher = new java.util.ArrayList<WriteCommitEntry>();
         var acked = new java.util.ArrayList<CdcSourceCommitIdentity>();
         var acknowledgements = new java.util.ArrayList<String>();
-        var observed = new CdcTaskPlanner.SourceOffsets(Map.of(new TopicPartitionOffset("orders", 0), 10L), Optional.empty());
+        var observed = new CdcTaskPlanner.SourceOffsets(inventory());
         var plan = CdcTaskPlanner.plan(stream(), observed, writePlan(),
                 Map.of(new TopicPartitionOffset("orders", 0), 0L), 100L, 100L, 1, attempt(), security(), grant(),
                 4_102_444_800_000L, "uuid", 42L);
@@ -70,16 +72,21 @@ class CdcStreamExecutionTest {
                     acked.add(s);
                     acknowledgements.add(fingerprint);
                 },
-                Duration.ofSeconds(2));
+                Duration.ofSeconds(2), Optional.empty());
 
         WriteCommitEntry intent = execution.execute(plan, writePlan(), stream(),
-                new Session(), 42L, 1_000L, "coordinator", "process", 7L);
+                new Session(), 42L, 1_000L, "coordinator", "process", 7L, CdcStreamExecutionTest::inventory);
 
         assertThat(publisher).containsExactly(intent);
         assertThat(journal.isCommitted(intent.queryId())).isTrue();
-        assertThat(acked).containsExactly(source);
+        assertThat(acked).containsExactly(intent.cdcSource());
         assertThat(acknowledgements).containsExactly(intent.commitFingerprint());
-        assertThat(intent.cdcSource()).isEqualTo(source);
+        plan.requireCommittedSource(intent.cdcSource());
+        assertThat(intent.cdcSource().eventTimeEvidence().orElseThrow().ranges()).singleElement().satisfies(range -> {
+            assertThat(range.range()).isEqualTo(new CdcSourceCommitIdentity.OffsetRange("orders", 0, 0, 10));
+            assertThat(range.consumedRecords()).isEqualTo(10);
+            assertThat(range.earliest()).contains(Instant.ofEpochSecond(-1L, 12345));
+        });
     }
 
     @ParameterizedTest
@@ -88,8 +95,7 @@ class CdcStreamExecutionTest {
         var tracker = new CoordinatorTaskTracker();
         var completions = new CdcTaskCompletionRegistry(tracker);
         var journal = new InMemoryWriteCommitJournal();
-        var observed = new CdcTaskPlanner.SourceOffsets(
-                Map.of(new TopicPartitionOffset("orders", 0), 10L), Optional.empty());
+        var observed = new CdcTaskPlanner.SourceOffsets(inventory());
         var plan = CdcTaskPlanner.plan(stream(), observed, writePlan(),
                 Map.of(new TopicPartitionOffset("orders", 0), 0L), 5L, 10L, 1,
                 attempt(), security(), grant(), 4_102_444_800_000L, "uuid", 42L);
@@ -108,11 +114,16 @@ class CdcStreamExecutionTest {
         var execution = new CdcStreamExecution(dispatcher, completions, journal,
                 intent -> { throw new AssertionError("Missing range cannot publish"); },
                 (source, fingerprint) -> { throw new AssertionError("Missing range cannot acknowledge"); },
-                Duration.ofSeconds(2));
+                Duration.ofSeconds(2), Optional.empty());
         assertThatThrownBy(() -> execution.execute(plan, writePlan(), stream(), new Session(),
-                42L, 1_000L, "coordinator", "process", 7L))
+                42L, 1_000L, "coordinator", "process", 7L, CdcStreamExecutionTest::inventory))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("no typed connector commit fragment");
         assertThat(journal.getEntry("query")).isEmpty();
+    }
+
+    private static CdcSourceInventory inventory() {
+        return new CdcSourceInventory(stream().sourceProvider(), "fixture-physical-source",
+                List.of(new CdcSourceInventory.PartitionExtent("orders", 0, 0, 10)));
     }
 
     private static TaskStatusReport report(org.pangrova.protocol.v2.TaskRequest task) {
@@ -129,7 +140,16 @@ class CdcStreamExecutionTest {
     }
 
     private static TaskReport canonical(org.pangrova.protocol.v2.TaskRequest task) {
-        return TaskReport.newBuilder().setAttempt(task.getAttempt())
+        var binding = task.getCdcIngest();
+        var eventTime = CdcEventTime.newBuilder().setEpochSeconds(-1).setNano(12345).build();
+        var evidence = CdcEventTimeReport.newBuilder().setSourceProvider(binding.getSourceProvider())
+                .setSourceIncarnation(binding.getSourceIncarnation()).setFormatId(binding.getFormatId());
+        for (var range : binding.getRangesList()) {
+            long count = range.getEndOffset() - range.getStartOffset();
+            evidence.addRanges(CdcRangeEventTime.newBuilder().setRange(range)
+                    .setConsumedRecords(count).setDecodedEnvelopes(count).setEarliest(eventTime).setLatest(eventTime));
+        }
+        return TaskReport.newBuilder().setAttempt(task.getAttempt()).setCdcEventTime(evidence)
                 .setState(TaskState.TASK_STATE_FINISHED)
                 .setReportOrigin(org.pangrova.protocol.v2.TaskReportOrigin.TASK_REPORT_ORIGIN_WORKER_EXECUTED)
                 .setExecutionDrainState(org.pangrova.protocol.v2.ExecutionDrainState

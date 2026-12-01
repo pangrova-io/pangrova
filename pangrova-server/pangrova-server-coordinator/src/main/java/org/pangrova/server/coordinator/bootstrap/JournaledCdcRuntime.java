@@ -30,6 +30,7 @@ import org.pangrova.persistence.streaming.postgresql.JdbcStreamOffsetStore;
 import org.pangrova.streaming.api.checkpoint.StreamState;
 import org.pangrova.streaming.api.checkpoint.StreamStateStore;
 import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
+import org.pangrova.streaming.api.source.CdcInitialPosition;
 import org.pangrova.streaming.api.source.CdcSourceReader;
 import org.pangrova.streaming.coordinator.CdcSourceRegistry;
 import org.pangrova.coordinator.scheduler.TaskDispatcher;
@@ -260,14 +261,14 @@ final class JournaledCdcRuntime implements AutoCloseable {
             CdcTaskPlanner.SourceOffsets observed, Map<TopicPartitionOffset, Long> starts,
             JdbcStreamOffsetStore offsetStore, Runnable requireCurrent) {
         var uninitialized = observed.uninitialized(starts);
+        Map<TopicPartitionOffset, CdcInitialPosition> positions = Map.of();
         if (!uninitialized.isEmpty()) {
             requireCurrent.run();
-            var positions = reader.initialPositions(uninitialized);
+            positions = reader.initialPositions(uninitialized);
             if (!uninitialized.equals(positions.keySet())) {
                 throw new IllegalStateException("CDC initial positions differ from uninitialized partitions");
             }
-            // Initial observation can race writes, partition creation or a qualified physical source
-            // change. Reobserve before freezing, rather than plan against an older extent vector.
+            // Initial selection and the current bounds must describe the same observed source.
             var refreshed = CdcTaskPlanner.SourceOffsets.observe(reader);
             if (!observed.sameMembership(refreshed)) {
                 throw new IllegalStateException("CDC source changed during initial position observation");
@@ -275,10 +276,11 @@ final class JournaledCdcRuntime implements AutoCloseable {
             var candidate = new HashMap<>(starts);
             positions.forEach((partition, position) -> candidate.put(partition, position.nextOffset()));
             refreshed.requireCompleteCheckpoint(candidate);
-            requireCurrent.run();
-            starts = offsetStore.initializePositions(state, positions);
             observed = refreshed;
         }
+        requireCurrent.run();
+        starts = offsetStore.freezeObservedPositions(state, observed.inventory(), positions);
+        observed.requireCompleteCheckpoint(starts);
         return new FrozenSourceCheckpoint(observed, starts);
     }
 
@@ -402,9 +404,14 @@ final class JournaledCdcRuntime implements AutoCloseable {
                     }
                     workers.dispatcher().dispatch(request);
                 }, workers.completions(), journal, publisher, acknowledger,
-                TASK_TIMEOUT);
+                TASK_TIMEOUT, offsetStore.watermarkEnrollment(state));
         execution.execute(plan, writePlan, state, session, baseSnapshotId,
-                System.currentTimeMillis(), anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken());
+                System.currentTimeMillis(), anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken(),
+                () -> {
+                    requireCurrentOwner(state, owner);
+                    return reader.exactInventory().orElseThrow(() ->
+                            new IllegalStateException("CDC post-staging physical source is unavailable"));
+                });
         workers.purgeTaskJournal().accept(anchor.executionId());
         LOG.info("event=cdc_worker_stream_committed stream={} tasks={}", state.streamName(), plan.tasks().size());
     }

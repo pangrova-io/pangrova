@@ -6,7 +6,6 @@ import org.pangrova.connector.api.index.ColumnValueReader;
 import org.pangrova.connector.api.index.SnapshotDataFile;
 
 import java.io.IOException;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -25,7 +24,7 @@ public final class IcebergSnapshotColumnValueReader implements ColumnValueReader
     }
 
     @Override
-    public Iterator<List<Comparable<?>>> readColumns(String dataFilePath, List<String> columnNames)
+    public RowCursor readColumns(String dataFilePath, List<String> columnNames)
             throws IOException {
         var file = files.get(dataFilePath);
         if (file == null || !"parquet".equals(file.format())) {

@@ -171,14 +171,14 @@ class KafkaSourceInventoryObserverTest {
                 .containsEntry("sasl.login.callback.handler.class", "fixture-handler")
                 .containsEntry("custom.authentication.setting", "fixture-value");
         assertThat(admin).doesNotContainKeys(ConsumerConfig.GROUP_ID_CONFIG, ConsumerConfig.AUTO_OFFSET_RESET_CONFIG);
-        var consumer = KafkaSourceInventoryObserver.metadataConsumerProperties("actual:9092", "group", source);
+        var consumer = KafkaCdcSourceReader.consumerProperties("actual:9092", "group", source);
         assertThat(consumer.getProperty(ConsumerConfig.ALLOW_AUTO_CREATE_TOPICS_CONFIG)).isEqualTo("false");
         assertThat(consumer.getProperty(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG)).isEqualTo("false");
         assertThat(consumer.getProperty("ssl.truststore.location")).isEqualTo("test-truststore");
     }
 
     @Test
-    void ordinaryReaderDoesNotSilentlyEnrollTheStandaloneObservation() {
+    void injectedDeterministicConsumerHasNoPhysicalRpcAttestation() {
         var consumer = initialize(new MockConsumer<byte[], byte[]>(OffsetResetStrategy.NONE));
         try (var reader = new KafkaCdcSourceReader(TOPIC, KafkaCdcSourceReader.InitialOffsetPolicy.EARLIEST,
                 consumer)) {

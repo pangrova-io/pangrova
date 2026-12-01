@@ -21,7 +21,7 @@ class CdcWriteCommitCoordinatorTest {
 
     private static final CdcSourceCommitIdentity SOURCE = new CdcSourceCommitIdentity(
             "stream-1", "epoch-1",
-            List.of(new CdcSourceCommitIdentity.OffsetRange("orders", 0, 10, 20)), Optional.empty(), Optional.empty());
+            List.of(new CdcSourceCommitIdentity.OffsetRange("orders", 0, 10, 20)), Optional.empty(), Optional.empty(), Optional.empty());
 
     @Test
     void publishesThenMarksCommittedThenAcknowledgesTheSource() {
@@ -76,7 +76,7 @@ class CdcWriteCommitCoordinatorTest {
         var coordinator = new CdcWriteCommitCoordinator(journal, ignored -> {}, (source, fingerprint) -> acks[0]++);
         coordinator.commit(intent());
         var next = new CdcSourceCommitIdentity("stream-1", "epoch-1",
-                List.of(new CdcSourceCommitIdentity.OffsetRange("orders", 0, 20, 30)), Optional.empty(), Optional.empty());
+                List.of(new CdcSourceCommitIdentity.OffsetRange("orders", 0, 20, 30)), Optional.empty(), Optional.empty(), Optional.empty());
         assertThatThrownBy(() -> coordinator.commit(intent(next)))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("Conflicting write commit intent");
         assertThat(acks[0]).isOne();

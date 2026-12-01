@@ -47,7 +47,8 @@ public final class StageExactImportSourceCommand implements CopyStageLeases.Mana
 
     @Override
     public StagePreparationCapability capability() {
-        return new StagePreparationCapability(StagePublicationMode.EXACT_VERSIONED, destination.revisionScopeSha256());
+        return new StagePreparationCapability(StagePublicationMode.EXACT_VERSIONED,
+                destination.revisionScopeSha256(), maxBytes, allowedMimeTypes);
     }
 
     @Override

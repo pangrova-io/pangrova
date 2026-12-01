@@ -147,11 +147,12 @@ class IndexBuildSnapshotPinTest {
 
     @Test
     void successfulNonemptyBuildSealsSourceCursorAndPartialBuildCannotProveDrain() {
-        for (var scenario : List.of("complete", "partial-strategy", "short-source", "extra-source")) {
+        for (var scenario : List.of("complete", "partial-strategy", "short-source", "extra-source", "close-failure")) {
             boolean consume = !"partial-strategy".equals(scenario);
             boolean complete = "complete".equals(scenario);
             var provider = new DurableRecordingPinProvider();
             var captured = new AtomicReference<Iterator<List<Comparable<?>>>>();
+            var closed = new AtomicInteger();
             var delegate = new BloomFilterStrategyProvider();
             var strategy = new IndexStrategyProvider() {
                 @Override public IndexType supportedType() { return IndexType.BLOOM_FILTER; }
@@ -170,12 +171,20 @@ class IndexBuildSnapshotPinTest {
                             .register(IndexType.BLOOM_FILTER, new BloomFilterSerializer()).build()),
                     null, null, provider, null);
             var reader = new ColumnValueReader() {
-                @Override public Iterator<List<Comparable<?>>> readColumns(String path, List<String> columns) {
-                    return switch (scenario) {
+                @Override public RowCursor readColumns(String path, List<String> columns) {
+                    var values = switch (scenario) {
                         case "short-source" -> List.<List<Comparable<?>>>of(List.of(1L)).iterator();
                         case "extra-source" -> List.<List<Comparable<?>>>of(List.of(1L), List.of(2L), List.of(3L))
                                 .iterator();
                         default -> List.<List<Comparable<?>>>of(List.of(1L), List.of(2L)).iterator();
+                    };
+                    return new RowCursor() {
+                        @Override public boolean hasNext() { return values.hasNext(); }
+                        @Override public List<Comparable<?>> next() { return values.next(); }
+                        @Override public void close() throws java.io.IOException {
+                            assertThat(closed.incrementAndGet()).isOne();
+                            if ("close-failure".equals(scenario)) throw new java.io.IOException("cursor close failed");
+                        }
                     };
                 }
                 @Override public void close() { throw new AssertionError("Borrowed reader must not be closed"); }
@@ -186,6 +195,7 @@ class IndexBuildSnapshotPinTest {
                         new LocalFileSystemAccessor(), reader, TEST_PHYSICAL_OWNER, null).join();
                 assertThat(result.isFullySuccessful()).as(scenario).isEqualTo(complete);
                 assertThat(provider.drainedOwner != null).isEqualTo(complete);
+                assertThat(closed.get()).as(scenario).isOne();
                 assertThatThrownBy(() -> captured.get().hasNext()).hasMessageContaining("cursor has been sealed");
             }
         }

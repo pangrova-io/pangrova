@@ -9,6 +9,7 @@ import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.FileStatus;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.fs.PositionOutputStream;
 import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.options.Options;
@@ -17,6 +18,7 @@ import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.utils.SnapshotManager;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -29,6 +31,7 @@ import org.pangrova.connector.paimon.handle.PaimonSystemTableHandle;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -80,20 +83,20 @@ class PaimonSystemHistoryBudgetIntegrationTest {
             // Excess identities are detected before any selected schema object is opened.
             io.reset();
             assertThatThrownBy(() -> PaimonSystemReadBinder.capture(table, PaimonSystemTableKind.SCHEMAS,
-                    new PaimonSystemReadBinder.Limits(2, 1024 * 1024L, 1024 * 1024L)))
+                    new PaimonSystemReadBinder.Limits(2, 1024 * 1024L, 1024 * 1024L, 64)))
                     .isInstanceOf(ConnectorException.class).hasMessageContaining("object count budget");
             assertThat(io.openedSchemaNames()).isEmpty();
             // The private selection already read the first document; the next one must not be opened.
             io.reset();
             long firstTwo = objects.get(0).length() + objects.get(1).length();
             assertThatThrownBy(() -> PaimonSystemReadBinder.capture(table, PaimonSystemTableKind.SCHEMAS,
-                    new PaimonSystemReadBinder.Limits(3, firstTwo - 1, 1024 * 1024L)))
+                    new PaimonSystemReadBinder.Limits(3, firstTwo - 1, 1024 * 1024L, 64)))
                     .isInstanceOf(ConnectorException.class).hasMessageContaining("total encoded bytes budget");
             assertThat(io.openedSchemaNames()).containsExactly("schema-0");
             io.reset();
             int firstPath = objects.get(0).uri().getBytes(StandardCharsets.UTF_8).length;
             assertThatThrownBy(() -> PaimonSystemReadBinder.capture(table, PaimonSystemTableKind.SCHEMAS,
-                    new PaimonSystemReadBinder.Limits(3, 1024 * 1024L, firstPath - 1L)))
+                    new PaimonSystemReadBinder.Limits(3, 1024 * 1024L, firstPath - 1L, 64)))
                     .isInstanceOf(ConnectorException.class).hasMessageContaining("identity bytes budget");
             assertThat(io.openedSchemaNames()).isEmpty();
         }
@@ -131,9 +134,79 @@ class PaimonSystemHistoryBudgetIntegrationTest {
             var current = (FileStoreTable) catalog.getTable(TABLE);
             for (var kind : List.of(PaimonSystemTableKind.SNAPSHOTS, PaimonSystemTableKind.TAGS)) {
                 assertThatThrownBy(() -> PaimonSystemReadBinder.capture(current, kind,
-                        new PaimonSystemReadBinder.Limits(1, 1024 * 1024L, 1024 * 1024L)))
+                        new PaimonSystemReadBinder.Limits(1, 1024 * 1024L, 1024 * 1024L, 64)))
                         .isInstanceOf(ConnectorException.class).hasMessageContaining("object count budget");
             }
+        }
+    }
+
+    @Test
+    void officialLocalHistoryMatchesSdkThroughHintFallbackAndCountsNonmatchingEntries() throws Exception {
+        try (var catalog = catalog()) {
+            createHistory(catalog);
+            var actual = (FileStoreTable) catalog.getTable(TABLE);
+            assertThat(actual.fileIO()).isExactlyInstanceOf(LocalFileIO.class);
+            var io = (LocalFileIO) actual.fileIO();
+            var snapshots = actual.snapshotManager();
+            Files.writeString(io.toFile(new Path(snapshots.snapshotDirectory(), "snapshot-not-an-id")).toPath(), "ignore");
+            Files.writeString(io.toFile(new Path(snapshots.snapshotDirectory(), ".history-β")).toPath(), "ignore");
+            Files.writeString(io.toFile(new Path(actual.schemaManager().schemaDirectory(), "schema-not-an-id")).toPath(),
+                    "ignore");
+            Files.writeString(io.toFile(new Path(actual.schemaManager().schemaDirectory(), "unrelated-空间")).toPath(),
+                    "ignore");
+            Files.writeString(io.toFile(new Path(actual.tagManager().tagDirectory(), "unrelated-β")).toPath(), "ignore");
+            // A future schema filename stays outside the already loaded table's selected schema cutoff.
+            Files.writeString(io.toFile(new Path(actual.schemaManager().schemaDirectory(), "schema-999")).toPath(), "later");
+
+            // Force the unchanged SDK listing route while preserving the actual table and catalog environment.
+            var sdk = FileStoreTableFactory.create(new CountingFileIO(io), actual.location(), actual.schema(),
+                    actual.catalogEnvironment());
+            var limits = new PaimonSystemReadBinder.Limits(4, 1024 * 1024L, 1024 * 1024L, 64);
+            for (long hint : List.of(2L, 1L, 0L)) {
+                if (hint == 0L) snapshots.deleteLatestHint();
+                else snapshots.commitLatestHint(hint);
+                assertThat(snapshots.latestSnapshotId()).isEqualTo(2L);
+                // The official SDK's latest-ID fallback must itself be bounded, not only the later history scan.
+                var fallbackIo = new PaimonLocalHistoryFileIO(io, snapshots.snapshotDirectory(),
+                        SnapshotManager.SNAPSHOT_PREFIX,
+                        new PaimonSystemReadBinder.Limits(4, 1024 * 1024L, 1024 * 1024L, 2));
+                var boundedManager = new SnapshotManager(fallbackIo, snapshots.tablePath(), snapshots.branch(),
+                        actual.catalogEnvironment().snapshotLoader(), null);
+                if (hint == 2L) {
+                    assertThat(boundedManager.latestSnapshotId()).isEqualTo(2L);
+                } else {
+                    assertThatThrownBy(boundedManager::latestSnapshotId).isInstanceOf(ConnectorException.class)
+                            .hasMessageContaining("examined directory entry count budget");
+                }
+                for (var kind : List.of(PaimonSystemTableKind.SNAPSHOTS, PaimonSystemTableKind.SCHEMAS,
+                        PaimonSystemTableKind.TAGS)) {
+                    var expected = PaimonSystemReadBinder.capture(sdk, kind, limits);
+                    var selected = PaimonSystemReadBinder.capture(actual, kind, limits);
+                    assertThat(selected).containsExactlyElementsOf(expected);
+                    assertThat(legacyIdentity(actual, selected)).isEqualTo(legacyIdentity(actual, expected));
+                    assertThat(selected).hasSize(kind == PaimonSystemTableKind.SCHEMAS ? 3 : 2);
+                    // Not selected-object count: every examined entry, including skipped names and hints, is bounded.
+                    assertThatThrownBy(() -> PaimonSystemReadBinder.capture(actual, kind,
+                            new PaimonSystemReadBinder.Limits(4, 1024 * 1024L, 1024 * 1024L, 2)))
+                            .isInstanceOf(ConnectorException.class).hasMessageContaining("examined directory entry count budget");
+                }
+                assertThat(PaimonSystemReadBinder.capture(actual, PaimonSystemTableKind.TAGS, limits))
+                        .extracting(PaimonSystemTableHandle.MetadataObject::tagName).containsExactly("v-z", "v-β");
+            }
+        }
+    }
+
+    @Test
+    void emptyLocalHistoryPreservesSdkEmptySnapshotAndTagSelection() throws Exception {
+        try (var catalog = catalog()) {
+            catalog.createTable(TABLE, Schema.newBuilder().column("id", DataTypes.BIGINT()).build(), false);
+            var actual = (FileStoreTable) catalog.getTable(TABLE);
+            assertThat(actual.snapshotManager().latestSnapshotId()).isNull();
+            var limits = PaimonSystemReadBinder.Limits.maximum();
+            assertThat(PaimonSystemReadBinder.capture(actual, PaimonSystemTableKind.SNAPSHOTS, limits)).isEmpty();
+            assertThat(PaimonSystemReadBinder.capture(actual, PaimonSystemTableKind.TAGS, limits)).isEmpty();
+            assertThat(PaimonSystemReadBinder.capture(actual, PaimonSystemTableKind.SCHEMAS, limits))
+                    .extracting(PaimonSystemTableHandle.MetadataObject::schemaId).containsExactly(0L);
         }
     }
 

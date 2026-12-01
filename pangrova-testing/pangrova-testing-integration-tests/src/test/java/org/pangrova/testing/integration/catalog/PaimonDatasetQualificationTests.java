@@ -40,6 +40,7 @@ import java.time.Instant;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -56,6 +57,8 @@ final class PaimonDatasetQualificationTests {
         private final AtomicInteger observations;
         private final AtomicBoolean losePin = new AtomicBoolean();
         private final AtomicBoolean loseRevoke = new AtomicBoolean();
+        private final AtomicReference<Runnable> beforeInspection = new AtomicReference<>();
+        private final AtomicInteger inspected = new AtomicInteger();
 
         ObservedAuthority(PaimonSourceAuthority delegate, AtomicInteger observations) {
             this.delegate = delegate;
@@ -81,8 +84,14 @@ final class PaimonDatasetQualificationTests {
         }
 
         @Override public ConnectorReadSelection inspect(PaimonRetainedPublication.Reference reference,
-                SnapshotPinOwner owner, Consumer<PaimonRetainedFileRead> visitor) throws Exception {
-            return delegate.inspect(reference, owner, visitor);
+                SnapshotPinOwner owner, Runnable checkpoint, Consumer<PaimonRetainedFileRead> visitor)
+                throws Exception {
+            var before = beforeInspection.getAndSet(null);
+            if (before != null) before.run();
+            return delegate.inspect(reference, owner, checkpoint, file -> {
+                inspected.incrementAndGet();
+                visitor.accept(file);
+            });
         }
 
         @Override public void revoke(String tenant, DatasetSourceHold hold) {
@@ -387,7 +396,8 @@ final class PaimonDatasetQualificationTests {
             JdbcTrainingDatasetLifecycleStore store, TrainingDatasetStatementService service,
             org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version pinned,
             org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SnapshotQualificationReceipt receipt,
-            DatasetSourceHold paimon, Optional<DatasetSourceHold> ice, PaimonSourceAuthority authority) throws Exception {
+            DatasetSourceHold paimon, Optional<DatasetSourceHold> ice, ObservedAuthority authority) throws Exception {
+        verifyCancelledQualification(fixture, actor, store, service, pinned, receipt, authority);
         var key = pinned.definition().key();
         String queryId = actor.queryId() + "-paimon-qualification-read-" + key.id().datasetName();
         var anchors = new JdbcExecutionAnchorStore(fixture.db());
@@ -449,6 +459,46 @@ final class PaimonDatasetQualificationTests {
         assertThat(store.snapshotQualifications().reconcileQualification(request, expired)).isTrue();
         assertThat(store.snapshotQualifications().findQualification(caller.tenantId(), queryId).orElseThrow().state())
                 .isEqualTo(ReadState.DRAINED);
+    }
+
+    private static void verifyCancelledQualification(PaimonDatasetEnrollmentTests.Fixture fixture, QuerySession actor,
+            JdbcTrainingDatasetLifecycleStore store, TrainingDatasetStatementService service,
+            org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version pinned,
+            org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SnapshotQualificationReceipt receipt,
+            ObservedAuthority authority) throws Exception {
+        var key = pinned.definition().key();
+        String queryId = actor.queryId() + "-paimon-cancelled-read-" + key.id().datasetName();
+        var anchors = new JdbcExecutionAnchorStore(fixture.db());
+        var anchor = anchors.tryAcquireLimitedQuery(queryId, "coordinator", "paimon-qualification-fixture",
+                Duration.ofMinutes(2), actor.tenantId(), 4).orElseThrow().anchor();
+        var state = new QueryStateMachine();
+        var owner = state.bindConnectorAuthority(fixture.tracker().openQueryIssuance(queryId));
+        var caller = new QuerySession(queryId, actor.sessionProperties(), actor.userIdentity(), actor.tenantId(),
+                Optional.empty(), actor.traceContext()).withQueryAuthority(owner);
+        var request = ReadRequest.snapshot(key, receipt.manifestSha256(), pinned.intent().orElseThrow().principal(),
+                queryId, pinned.definition().columns(), anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken(),
+                Instant.now().plusSeconds(20));
+        int inspected = authority.inspected.get();
+        var original = store.sourceHolds(key);
+        authority.beforeInspection.set(() -> {
+            assertThat(state.tryTransition(QueryState.CANCELLED)).isTrue();
+            assertThat(owner.isClosed()).isTrue();
+        });
+        try {
+            assertThatThrownBy(() -> service.prepareQualificationRead(request, caller))
+                    .hasStackTraceContaining("Dataset candidate metadata query closed during planning");
+            assertThat(authority.beforeInspection.get()).isNull();
+            assertThat(authority.inspected.get()).isEqualTo(inspected);
+            assertThat(store.snapshotQualifications().findQualification(caller.tenantId(), queryId)).isEmpty();
+            assertThat(store.sourceHolds(key)).isEqualTo(original);
+            assertThat(store.find(key)).contains(pinned);
+        } finally {
+            state.tryTransition(QueryState.CANCELLED);
+            fixture.tracker().sealQueryIssuance(queryId);
+            owner.cleanupMetadata().requireSuccess();
+            fixture.tracker().retireQueryIssuance(queryId);
+            assertThat(anchors.releaseLocallyDrainedQuery(anchor)).isTrue();
+        }
     }
 
     private static JdbcTrainingDatasetLifecycleStore qualifiedStore(DataSource db) {

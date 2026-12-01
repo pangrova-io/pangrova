@@ -78,7 +78,7 @@ class StageExpectedSourceAdmissionPostgresTest {
     Path directory;
 
     @Test
-    void exactPublicRequestUsesCurrentLanceAuthorityAndOnlyPositiveHeadCanReject() throws Exception {
+    void publicRequestsUseCurrentLanceAuthorityAndOnlyPositiveHeadCanReject() throws Exception {
         var db = MigratedPostgres.create();
         try (var fixture = LanceHistoricalReadFixture.openFile(db, directory, catalog -> catalogWire(db, catalog))) {
             var tenants = new JdbcTenantStore(db);
@@ -182,16 +182,9 @@ class StageExpectedSourceAdmissionPostgresTest {
         assertThat(service.pollOnce()).isZero();
         assertThat(calls).hasValue(1);
         assertThat(service.describe(request.importId(), TENANT, ALICE).state()).isEqualTo("DISCOVERING");
-        // Even a successful HEAD with no immutable version does not establish a mismatch.
-        observation.set(new FileStat("a.png", 7, Instant.EPOCH, "tag", "image/png", "conditional", null));
-        org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(5)).until(() -> {
-            service.pollOnce();
-            return calls.get() == 2;
-        });
-        assertThat(service.describe(request.importId(), TENANT, ALICE).state()).isEqualTo("DISCOVERING");
         observation.set(new FileStat("a.png", 7, Instant.EPOCH, "tag", "image/png", "current", null, "current"));
         org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(5)).until(() -> service.pollOnce() == 1);
-        assertThat(calls).hasValue(3);
+        assertThat(calls).hasValue(2);
         var status = service.describe(request.importId(), TENANT, ALICE);
         assertThat(status.state()).isEqualTo("FAILED");
         assertThat(status.failureCode()).isEqualTo("STAGE_SOURCE_VERSION_CHANGED");
@@ -210,9 +203,56 @@ class StageExpectedSourceAdmissionPostgresTest {
         }
         assertThat(owned.get()).isNull();
         assertThat(service.pollOnce()).isZero();
-        assertThat(calls).hasValue(3);
+        assertThat(calls).hasValue(2);
         try (var replay = resource.submit(body, context)) {
             assertThat(replay.getStatus()).isEqualTo(202);
+        }
+
+        requireMissingImmutableVersion(service, resource, request, observation, calls, owned, context);
+    }
+
+    private static void requireMissingImmutableVersion(StageImportJobService service, StageImportsResource resource,
+            StageImportRequest original, AtomicReference<FileStat> observation, AtomicInteger calls,
+            AtomicReference<ExecutionAnchor> owned, ContainerRequestContext context) {
+        var mapper = JsonMapperFactory.create();
+        var current = StageSourceSelection.discoverCurrent(List.of("a.png", "b.png"));
+        var expected = StageSourceSelection.expectedExact(List.of(
+                new StageSourceSelection.Source("a.png", "first", 7L),
+                new StageSourceSelection.Source("b.png", "other", 1L)));
+        for (var selection : List.of(current, expected)) {
+            var request = new StageImportRequest(UUID.randomUUID(), original.stageId(),
+                    original.destinationTableId(), selection);
+            var body = mapper.valueToTree(request);
+            try (var response = resource.submit(body, context)) {
+                assertThat(response.getStatus()).isEqualTo(202);
+            }
+            int before = calls.get();
+            // Positive ordinary metadata without an immutable version is not a version mismatch.
+            observation.set(new FileStat("a.png", 7, Instant.EPOCH, "tag", "image/png", "conditional", null));
+            assertThat(service.pollOnce()).isOne();
+            assertThat(calls).hasValue(before + 1);
+            var status = service.describe(request.importId(), TENANT, ALICE);
+            assertThat(status.state()).isEqualTo("FAILED");
+            assertThat(status.failureCode()).isEqualTo("STAGE_SOURCE_IMMUTABLE_VERSION_UNAVAILABLE");
+            assertThat(status.discoveredSources()).isZero();
+            assertThat(status.manifestSha256()).isNull();
+            try (var response = resource.describeSources(request.importId().toString(), 0, 2, context)) {
+                var page = (StageImportJobService.SourcePage) response.getEntity();
+                assertThat(page.sources()).hasSize(2);
+                assertThat(page.sources().get(0).discoveryFailureCode())
+                        .isEqualTo(StageDiscoveryFailureCode.STAGE_SOURCE_IMMUTABLE_VERSION_UNAVAILABLE);
+                assertThat(page.sources().get(0).sourceSha256()).isNull();
+                assertThat(page.sources().get(0).sizeBytes()).isNull();
+                assertThat(page.sources().get(1).discoveryFailureCode()).isNull();
+                assertThat(mapper.valueToTree(page).toString()).doesNotContain("conditional", "storage.example");
+            }
+            assertThat(owned.get()).isNull();
+            assertThat(service.pollOnce()).isZero();
+            assertThat(calls).hasValue(before + 1);
+            try (var replay = resource.submit(body, context)) {
+                assertThat(replay.getStatus()).isEqualTo(202);
+            }
+            assertThat(service.cancel(request.importId(), TENANT, ALICE)).isEqualTo(status);
         }
     }
 

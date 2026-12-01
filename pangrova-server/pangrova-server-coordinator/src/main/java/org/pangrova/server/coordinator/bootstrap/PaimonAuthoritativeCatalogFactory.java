@@ -152,8 +152,10 @@ public final class PaimonAuthoritativeCatalogFactory {
             }
 
             @Override public ConnectorReadSelection inspect(PaimonRetainedPublication.Reference reference,
-                    SnapshotPinOwner owner, Consumer<PaimonRetainedFileRead> visitor) throws Exception {
-                return open(reference.deployment()).inspect(reference, owner, visitor);
+                    SnapshotPinOwner owner, Runnable checkpoint, Consumer<PaimonRetainedFileRead> visitor)
+                    throws Exception {
+                checkpoint.run();
+                return open(reference.deployment()).inspect(reference, owner, checkpoint, visitor);
             }
 
             @Override public void revoke(String tenant, DatasetSourceHold hold) {
@@ -463,13 +465,22 @@ public final class PaimonAuthoritativeCatalogFactory {
          */
         public ConnectorReadSelection inspect(PaimonRetainedPublication.Reference reference, SnapshotPinOwner owner,
                 Consumer<PaimonRetainedFileRead> visitor) throws Exception {
+            return inspect(reference, owner, () -> {}, visitor);
+        }
+
+        private ConnectorReadSelection inspect(PaimonRetainedPublication.Reference reference, SnapshotPinOwner owner,
+                Runnable checkpoint, Consumer<PaimonRetainedFileRead> visitor) throws Exception {
             Objects.requireNonNull(visitor);
-            var input = retainedInput(reference, owner);
+            var input = retainedInput(reference, owner, checkpoint);
             var publication = input.accepted().accepted();
             var selection = format.inspect(input.accepted(), input.members().iterator(), input.resolvedCatalog(),
-                    input.declaration(), proof -> retained.validate(proof, owner),
-                    candidate -> visitor.accept(retained.requireFile(publication, owner, candidate)));
+                    input.declaration(), proof -> retained.validate(proof, owner), checkpoint, candidate -> {
+                        checkpoint.run();
+                        visitor.accept(retained.requireFile(publication, owner, candidate));
+                    });
+            checkpoint.run();
             requireComplete(input, owner);
+            checkpoint.run();
             if (!selection.sourceIdentity().equals(reference.readIdentity())
                     || selection.snapshotId().isEmpty() || selection.snapshotId().getAsLong() != reference.snapshot()) {
                 throw new IllegalStateException("Paimon retained schema differs from the exact selected publication");
@@ -486,18 +497,28 @@ public final class PaimonAuthoritativeCatalogFactory {
         }
 
         private RetainedInput retainedInput(PaimonRetainedPublication.Reference reference, SnapshotPinOwner owner) {
+            return retainedInput(reference, owner, () -> {});
+        }
+
+        private RetainedInput retainedInput(PaimonRetainedPublication.Reference reference, SnapshotPinOwner owner,
+                Runnable checkpoint) {
+            checkpoint.run();
             var publication = restore(reference, owner);
             var declaration = requireEnrolled(publication.root());
             if (publication.memberCount() > PaimonRetainedPublication.MAX_SDK_INVENTORY_OBJECTS) {
                 throw new IllegalStateException("Paimon retained membership exceeds SDK limits");
             }
+            checkpoint.run();
             var accepted = retained.acceptedRequest(publication, owner);
             var members = new ArrayList<CatalogObjectMembership.Receipt>();
             long bytes = 0;
             while (members.size() < publication.memberCount()) {
+                checkpoint.run();
                 var page = retained.members(publication, owner, members.size(), 256);
+                checkpoint.run();
                 if (page.isEmpty()) throw new IllegalStateException("Paimon retained membership is incomplete");
                 for (var receipt : page) {
+                    checkpoint.run();
                     bytes += PaimonRetainedPublication.sdkIdentityBytes(receipt);
                     if (bytes > PaimonRetainedPublication.MAX_SDK_IDENTITY_BYTES) {
                         throw new IllegalStateException("Paimon retained membership exceeds its identity budget");
@@ -505,6 +526,7 @@ public final class PaimonAuthoritativeCatalogFactory {
                     members.add(receipt);
                 }
             }
+            checkpoint.run();
             return new RetainedInput(accepted, members, declaration,
                     resolved(current(deployment), publication.root().tenant()));
         }

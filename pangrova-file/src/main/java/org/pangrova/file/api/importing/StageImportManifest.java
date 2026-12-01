@@ -15,6 +15,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.UUID;
 
@@ -38,6 +39,25 @@ public record StageImportManifest(UUID importId, String tenantId, String princip
         if (cleanupOnly || sourceBytes < MULTIPART_TARGET_BYTES) return STREAM_HEAP_BYTES;
         long parts = Math.min(MULTIPART_MAX_PARTS, 1 + (sourceBytes - 1) / MULTIPART_TARGET_BYTES);
         return Math.addExact(STREAM_HEAP_BYTES, Math.multiplyExact(parts, PART_CONTROL_HEAP_BYTES));
+    }
+
+    /** Deterministic media declaration; Worker independently checks its configured FILE MIME policy. */
+    public static String mimeType(String relativePath) {
+        int index = relativePath.lastIndexOf('.');
+        if (index < 0) return "application/octet-stream";
+        return switch (relativePath.substring(index + 1).toLowerCase(Locale.ROOT)) {
+            case "jpg", "jpeg" -> "image/jpeg";
+            case "png" -> "image/png";
+            case "webp" -> "image/webp";
+            case "pdf" -> "application/pdf";
+            case "txt", "md" -> "text/plain";
+            case "csv" -> "text/csv";
+            case "json" -> "application/json";
+            case "mp3" -> "audio/mpeg";
+            case "wav" -> "audio/wav";
+            case "mp4" -> "video/mp4";
+            default -> "application/octet-stream";
+        };
     }
 
     /** ETag is independent provider metadata, not an immutable version nor a content checksum. */

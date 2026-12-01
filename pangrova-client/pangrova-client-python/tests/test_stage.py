@@ -247,6 +247,22 @@ class StageClientTest(unittest.TestCase):
             with self.subTest(body=body), self.assertRaises(ProtocolError):
                 StageImportSourcePage.from_wire(body, job, 0, 2)
 
+    def test_missing_immutable_version_is_a_distinct_positive_rejection(self):
+        job = str(uuid4())
+        code = StageDiscoveryFailureCode.STAGE_SOURCE_IMMUTABLE_VERSION_UNAVAILABLE
+        status = {"importId": job, "requestedSources": 2, "discoveredSources": 0, "state": "FAILED",
+                  "manifestSha256": None, "failureCode": code.value}
+        rejected = _observation(0, "a.png", "DISCOVERY_PENDING") | {"discoveryFailureCode": code.value}
+        pending = _observation(1, "b.png", "DISCOVERY_PENDING")
+        page = {"status": status, "offset": 0, "nextOffset": None, "sources": [rejected, pending]}
+        decoded = StageImportSourcePage.from_wire(page, job, 0, 2)
+        self.assertIs(decoded.sources[0].discovery_failure_code, code)
+        self.assertIsNone(decoded.sources[0].source_sha256)
+        self.assertIsNone(decoded.sources[0].size_bytes)
+        self.assertIsNone(decoded.sources[1].discovery_failure_code)
+        with self.assertRaises(ProtocolError):
+            StageImportSourcePage.from_wire(page | {"status": status | {"manifestSha256": "a" * 64}}, job, 0, 2)
+
     def test_terminal_rejection_enumeration_is_exact_across_all_4096_paths(self):
         job = str(uuid4())
         code = StageDiscoveryFailureCode.STAGE_SOURCE_SIZE_MISMATCH

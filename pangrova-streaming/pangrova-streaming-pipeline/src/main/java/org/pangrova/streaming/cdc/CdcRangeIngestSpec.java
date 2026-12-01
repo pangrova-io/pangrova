@@ -1,6 +1,7 @@
 package org.pangrova.streaming.cdc;
 
 import org.pangrova.common.api.annotation.Experimental;
+import org.pangrova.common.cdc.CdcSourceIncarnation;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -13,6 +14,7 @@ import java.util.Objects;
 public record CdcRangeIngestSpec(
         String streamId,
         String sourceEpoch,
+        CdcSourceIncarnation physicalSource,
         List<CdcTaskRange> ranges,
         int maxRecordsPerPoll,
         Duration pollTimeout,
@@ -22,6 +24,7 @@ public record CdcRangeIngestSpec(
         if (streamId == null || streamId.isBlank() || sourceEpoch == null || sourceEpoch.isBlank()) {
             throw new IllegalArgumentException("CDC range ingest requires an exact stream and source epoch");
         }
+        Objects.requireNonNull(physicalSource, "physicalSource");
         List<CdcTaskRange> canonical = new ArrayList<>(Objects.requireNonNull(ranges, "ranges"));
         if (canonical.isEmpty() || maxRecordsPerPoll <= 0
                 || pollTimeout == null || pollTimeout.isNegative() || pollTimeout.isZero()

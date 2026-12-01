@@ -1,5 +1,6 @@
 package org.pangrova.streaming.worker;
 
+import org.pangrova.common.cdc.CdcSourceInventory;
 import org.pangrova.streaming.api.cdc.CdcDecodedRecord;
 
 import org.junit.jupiter.api.Test;
@@ -26,6 +27,7 @@ import org.pangrova.streaming.cdc.CdcRangeBatchWriter;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Optional;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
@@ -72,6 +74,19 @@ class CdcWorkerTaskBackendTest {
         assertThat(report.getExecutionDrainState()).isEqualTo(
                 ExecutionDrainState.EXECUTION_DRAIN_STATE_WORKER_TASK_COMPLETED);
         assertThat(report.hasNativeTaskStats()).isFalse();
+        var evidence = report.getCdcEventTime();
+        assertThat(evidence.getSourceProvider()).isEqualTo(request().getCdcIngest().getSourceProvider());
+        assertThat(evidence.getSourceIncarnation()).isEqualTo(request().getCdcIngest().getSourceIncarnation());
+        assertThat(evidence.getFormatId()).isEqualTo(CONVERTER.formatId());
+        assertThat(evidence.getRangesList()).singleElement().satisfies(range -> {
+            assertThat(range.getRange()).isEqualTo(request().getCdcIngest().getRanges(0));
+            assertThat(range.getConsumedRecords()).isEqualTo(2);
+            assertThat(range.getDecodedEnvelopes()).isEqualTo(2);
+            assertThat(range.getMissingEventTimes()).isZero();
+            assertThat(range.hasEarliest()).isTrue();
+            assertThat(range.hasLatest()).isTrue();
+            assertThat(range.getEarliest().getEpochSeconds()).isZero();
+        });
         assertThat(backend.getCommitFragments(handle)).containsExactly(new byte[]{1});
         assertThat(written).hasSize(1);
         assertThat(written.get(0)).hasSize(2);
@@ -95,6 +110,7 @@ class CdcWorkerTaskBackendTest {
 
             TaskReport report = TaskReport.parseFrom(backend.getTaskStatus(handle));
             assertThat(report.getState()).isEqualTo(TaskState.TASK_STATE_FAILED);
+            assertThat(report.hasCdcEventTime()).isFalse();
             assertThat(report.getError().getMessage()).isEqualTo("CDC stream is not authorized for INSERT");
             assertThat(backend.getCommitFragments(handle)).isEmpty();
         }
@@ -117,6 +133,7 @@ class CdcWorkerTaskBackendTest {
             assertThat(report.getExecutionDrainState()).isEqualTo(
                     ExecutionDrainState.EXECUTION_DRAIN_STATE_ADMISSION_CLOSED_WITHOUT_NATIVE_OWNER);
             assertThat(report.hasError()).isTrue();
+            assertThat(report.hasCdcEventTime()).isFalse();
             assertThat(report.hasNativeTaskStats()).isFalse();
         } catch (com.google.protobuf.InvalidProtocolBufferException failure) {
             throw new AssertionError(failure);
@@ -203,6 +220,12 @@ class CdcWorkerTaskBackendTest {
 
     private static CdcSourceReader reader() {
         return new CdcSourceReader() {
+            @Override
+            public Optional<CdcSourceInventory> exactInventory() {
+                return Optional.of(new CdcSourceInventory("fixture", "fixture-physical-source",
+                        List.of(new CdcSourceInventory.PartitionExtent("orders", 0, 0, 12))));
+            }
+
             private boolean delivered;
 
             @Override
@@ -249,6 +272,7 @@ class CdcWorkerTaskBackendTest {
                 .setCdcIngest(CdcIngestBinding.newBuilder()
                         .setStreamId(STREAM).setTenantId(TENANT)
                         .setSourceOwnershipEpoch("epoch-1")
+                .setSourceIncarnation("fixture-physical-source")
                         .setSourceProvider("fixture").setFormatId("fixture")
                         .addAllowedOperations(org.pangrova.protocol.v2.CdcWriteOperation.CDC_WRITE_OPERATION_INSERT)
                         .addRanges(CdcSourceRange.newBuilder()

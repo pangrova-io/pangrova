@@ -4,7 +4,6 @@ import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.StreamAlreadyExistsException;
 import org.pangrova.common.exception.StreamNotFoundException;
-import org.pangrova.common.exception.StreamQuotaExceededException;
 import org.pangrova.streaming.api.enums.StreamLifecycleState;
 import org.pangrova.streaming.api.checkpoint.StreamState;
 import org.pangrova.streaming.api.checkpoint.StreamStateStore;
@@ -55,7 +54,7 @@ public final class StreamDdlExecutor {
      * Creates a new ingestion stream.
      *
      * <p>Validates settings through the selected source factory,
-     * checks per-tenant quota, and persists the complete running definition.</p>
+     * admits the complete running definition atomically with the durable tenant capacity check.</p>
      *
      * @param stmt            parsed CREATE STREAM statement
      * @param tenantId        owning tenant identifier
@@ -75,18 +74,6 @@ public final class StreamDdlExecutor {
             throw new StreamAlreadyExistsException(
                     PangrovaErrorCode.STREAM_ALREADY_EXISTS,
                     "Stream already exists: " + streamName);
-        }
-
-        // Per-tenant quota check
-        long activeCount = stateStore().listByTenant(tenantId).stream()
-                .filter(s -> s.lifecycleState() == StreamLifecycleState.RUNNING
-                        || s.lifecycleState() == StreamLifecycleState.CREATING)
-                .count();
-        if (activeCount >= deps.maxStreamsPerTenant()) {
-            throw new StreamQuotaExceededException(
-                    PangrovaErrorCode.STREAM_QUOTA_EXCEEDED,
-                    "Tenant " + tenantId + " exceeds max streams limit: "
-                            + deps.maxStreamsPerTenant());
         }
 
         // Validate source properties

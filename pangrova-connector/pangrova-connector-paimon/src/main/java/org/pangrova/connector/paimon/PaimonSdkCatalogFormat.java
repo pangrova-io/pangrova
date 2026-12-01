@@ -290,12 +290,15 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
     @Override public ConnectorReadSelection inspect(PaimonAcceptedRequest accepted,
             Iterator<CatalogObjectMembership.Receipt> members, Map<String, String> resolvedCatalog,
             SourceCatalogDeclaration declaration, Consumer<PaimonRetainedPublication> requireOwner,
-            Consumer<PaimonRetainedFileRead.Candidate> visitor) throws Exception {
-        try (var scan = retainedScan(accepted, members, resolvedCatalog, requireOwner)) {
+            Runnable checkpoint, Consumer<PaimonRetainedFileRead.Candidate> visitor) throws Exception {
+        try (var scan = retainedScan(accepted, members, resolvedCatalog, requireOwner, checkpoint)) {
+            checkpoint.run();
             var selection = scan.readSelection();
             for (var split : scan.splits()) {
+                checkpoint.run();
                 visitor.accept(scan.nativeCandidate(split, declaration));
             }
+            checkpoint.run();
             return selection;
         }
     }
@@ -303,10 +306,18 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
     private PaimonRetainedFileScan retainedScan(PaimonAcceptedRequest accepted,
             Iterator<CatalogObjectMembership.Receipt> members, Map<String, String> resolvedCatalog,
             Consumer<PaimonRetainedPublication> requireOwner) throws Exception {
+        return retainedScan(accepted, members, resolvedCatalog, requireOwner, () -> {});
+    }
+
+    private PaimonRetainedFileScan retainedScan(PaimonAcceptedRequest accepted,
+            Iterator<CatalogObjectMembership.Receipt> members, Map<String, String> resolvedCatalog,
+            Consumer<PaimonRetainedPublication> requireOwner, Runnable checkpoint) throws Exception {
+        checkpoint.run();
         var location = PaimonObjectStoreCatalog.retainedRoute(resolvedCatalog,
                 accepted.accepted().root().scope().tableRoot());
         return PaimonRetainedFileScan.open(accepted, members, location,
-                () -> ObjectStoreProviders.open(location.profile().type(), getClass().getClassLoader()), requireOwner);
+                () -> ObjectStoreProviders.open(location.profile().type(), getClass().getClassLoader()), requireOwner,
+                checkpoint);
     }
 
     /** Same official typed SDK request as the REST callback, direct to its local owning transaction. */

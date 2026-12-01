@@ -83,7 +83,6 @@ import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -428,9 +427,14 @@ class PaimonDecimalScalarIndexUpgradeIntegrationTest {
         // Reconstruct the historical null-only writer under the exact real pin,
         // row count and mapping lifecycle; its bytes must not be relabeled.
         ColumnValueReader legacy = new ColumnValueReader() {
-            @Override public Iterator<List<Comparable<?>>> readColumns(String path, List<String> columns) {
-                return Collections.nCopies(Math.toIntExact(file.rowCount()),
+            @Override public RowCursor readColumns(String path, List<String> columns) {
+                var rows = Collections.nCopies(Math.toIntExact(file.rowCount()),
                         Collections.<Comparable<?>>singletonList(null)).iterator();
+                return new RowCursor() {
+                    @Override public boolean hasNext() { return rows.hasNext(); }
+                    @Override public List<Comparable<?>> next() { return rows.next(); }
+                    @Override public void close() {}
+                };
             }
             @Override public void close() {}
         };

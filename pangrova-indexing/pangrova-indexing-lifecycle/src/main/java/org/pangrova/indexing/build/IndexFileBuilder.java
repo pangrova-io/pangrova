@@ -40,23 +40,25 @@ final class IndexFileBuilder {
             throws IOException {
         requireActive(cancelled);
         IndexStrategyProvider provider = context.engineRegistry().getProvider(descriptor.indexType());
-        CountingRows rows = new CountingRows(
-                reader.readColumns(file.filePath(), descriptor.columnNames()), cancelled);
-        requireActive(cancelled);
+        CountingRows rows;
         IndexData data;
-        try {
-            data = provider.build(rows, descriptor.properties());
-            if (context.snapshotPinProvider() instanceof ScalarSnapshotPinLifecycle) {
-                rows.requireExhausted();
-                if (rows.count() != file.rowCount()) {
-                    throw new IllegalStateException("Scalar source row count differs from its manifest: "
-                            + file.filePath());
+        try (var cursor = reader.readColumns(file.filePath(), descriptor.columnNames())) {
+            rows = new CountingRows(cursor, cancelled);
+            try {
+                requireActive(cancelled);
+                data = provider.build(rows, descriptor.properties());
+                if (context.snapshotPinProvider() instanceof ScalarSnapshotPinLifecycle) {
+                    rows.requireExhausted();
+                    if (rows.count() != file.rowCount()) {
+                        throw new IllegalStateException("Scalar source row count differs from its manifest: "
+                                + file.filePath());
+                    }
                 }
+            } finally {
+                // The provider may not keep reading after return. Synchronize
+                // before closing the file-owned cursor, not the borrowed reader.
+                rows.seal();
             }
-        } finally {
-            // A strategy must never keep reading this source after returning.
-            // Synchronization waits for any concurrent iterator access to finish.
-            rows.seal();
         }
         requireActive(cancelled);
         byte[] bytes = context.serializer().serialize(data);

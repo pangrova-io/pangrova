@@ -161,7 +161,7 @@ class JdbcWriteCommitJournalTest extends ContainerTestBase {
     void cdcSourceIdentityRoundTripsAndIsImmutable() throws SQLException {
         CdcSourceCommitIdentity source = new CdcSourceCommitIdentity("stream-orders", "epoch-7",
                 List.of(new CdcSourceCommitIdentity.OffsetRange("orders", 1, 40, 50),
-                        new CdcSourceCommitIdentity.OffsetRange("orders", 0, 10, 20)), Optional.empty(), Optional.empty());
+                        new CdcSourceCommitIdentity.OffsetRange("orders", 0, 10, 20)), Optional.empty(), Optional.empty(), Optional.empty());
         WriteCommitEntry entry = cdcEntry(source);
 
         journal.recordIntent(entry);
@@ -187,7 +187,7 @@ class JdbcWriteCommitJournalTest extends ContainerTestBase {
     @Test
     void cdcSourceIdentityRequiresACompleteRangeArray() {
         CdcSourceCommitIdentity source = new CdcSourceCommitIdentity("stream-orders", "epoch-7",
-                List.of(new CdcSourceCommitIdentity.OffsetRange("orders", 0, 10, 20)), Optional.empty(), Optional.empty());
+                List.of(new CdcSourceCommitIdentity.OffsetRange("orders", 0, 10, 20)), Optional.empty(), Optional.empty(), Optional.empty());
         WriteCommitEntry entry = cdcEntry(source);
         journal.recordIntent(entry);
 

@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.pangrova.common.cdc.CdcSourceIncarnation;
 import org.pangrova.common.cdc.CdcWatermarkPolicy;
 import org.pangrova.common.cdc.CdcWatermarkPolicyJson;
 import org.pangrova.connector.api.commit.CdcCommitEventTimeEvidence;
@@ -24,7 +25,7 @@ final class CdcSourceJson {
     private CdcSourceJson() {}
 
     static CdcSourceCommitIdentity decode(String streamId, String sourceEpoch, String rangesJson, String evidenceJson,
-            String policyJson)
+            String policyJson, String physicalProvider, String physicalIncarnation)
             throws SQLException {
         try {
             var root = JSON.readTree(rangesJson);
@@ -39,7 +40,12 @@ final class CdcSourceJson {
                     : Optional.of(readEvidence(JSON.readTree(evidenceJson)));
             var policy = policyJson == null ? Optional.<CdcWatermarkPolicy>empty()
                     : Optional.of(CdcWatermarkPolicyJson.decode(policyJson));
-            var source = new CdcSourceCommitIdentity(streamId, sourceEpoch, ranges, evidence, policy);
+            if ((physicalProvider == null) != (physicalIncarnation == null)) {
+                throw new SQLException("CDC source identity has incomplete physical evidence");
+            }
+            var physical = physicalProvider == null ? Optional.<CdcSourceIncarnation>empty()
+                    : Optional.of(new CdcSourceIncarnation(physicalProvider, physicalIncarnation));
+            var source = new CdcSourceCommitIdentity(streamId, sourceEpoch, ranges, evidence, policy, physical);
             if (evidence.isPresent() && !source.ranges().equals(ranges)) {
                 throw new SQLException("CDC event-time evidence has noncanonical original ranges");
             }

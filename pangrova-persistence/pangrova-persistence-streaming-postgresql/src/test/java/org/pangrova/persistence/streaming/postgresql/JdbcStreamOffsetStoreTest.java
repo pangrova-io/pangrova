@@ -1,5 +1,6 @@
 package org.pangrova.persistence.streaming.postgresql;
 
+import org.pangrova.common.cdc.CdcSourceInventory;
 import org.pangrova.testing.testkit.postgres.SharedPostgresContainer;
 
 import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
@@ -47,7 +48,7 @@ class JdbcStreamOffsetStoreTest extends ContainerTestBase {
 
         TopicPartitionOffset tp0 = new TopicPartitionOffset("orders", 0);
         TopicPartitionOffset tp1 = new TopicPartitionOffset("orders", 1);
-        offsetStore.initializePositions(state, Map.of(tp0, earliest(100), tp1, earliest(200)));
+        freeze(offsetStore, state, Map.of(tp0, earliest(100), tp1, earliest(200)));
 
         Map<TopicPartitionOffset, Long> loaded = offsetStore.loadOffsets("stream-1");
         assertThat(loaded).hasSize(2);
@@ -66,8 +67,10 @@ class JdbcStreamOffsetStoreTest extends ContainerTestBase {
         var state = insertParentStream("stream-u");
 
         TopicPartitionOffset tp = new TopicPartitionOffset("orders", 0);
-        offsetStore.initializePositions(state, Map.of(tp, earliest(50)));
-        offsetStore.initializePositions(state, Map.of(tp, earliest(150)));
+        var first = new CdcInitialPosition(Origin.GROUP_COMMITTED, 0, 200, 50);
+        var later = new CdcInitialPosition(Origin.GROUP_COMMITTED, 0, 200, 150);
+        freeze(offsetStore, state, Map.of(tp, first));
+        freeze(offsetStore, state, Map.of(tp, later));
 
         Map<TopicPartitionOffset, Long> loaded = offsetStore.loadOffsets("stream-u");
         assertThat(loaded.get(tp)).isEqualTo(50L);
@@ -81,7 +84,7 @@ class JdbcStreamOffsetStoreTest extends ContainerTestBase {
         TopicPartitionOffset tp1 = new TopicPartitionOffset("topic-a", 1);
         TopicPartitionOffset tp2 = new TopicPartitionOffset("topic-a", 2);
 
-        offsetStore.initializePositions(state,
+        freeze(offsetStore, state,
                 Map.of(tp0, earliest(10), tp1, earliest(20), tp2, earliest(30)));
 
         Map<TopicPartitionOffset, Long> loaded = offsetStore.loadOffsets("stream-batch");
@@ -97,7 +100,7 @@ class JdbcStreamOffsetStoreTest extends ContainerTestBase {
 
         TopicPartitionOffset tp0 = new TopicPartitionOffset("orders", 0);
         TopicPartitionOffset tp1 = new TopicPartitionOffset("orders", 1);
-        offsetStore.initializePositions(state, Map.of(tp0, earliest(100), tp1, earliest(200)));
+        freeze(offsetStore, state, Map.of(tp0, earliest(100), tp1, earliest(200)));
 
         assertThat(stateStore.delete(state)).isTrue();
 
@@ -106,12 +109,25 @@ class JdbcStreamOffsetStoreTest extends ContainerTestBase {
     }
 
     @Test
-    void emptyInitialPositionsIsNoOp() {
+    void incompleteFirstObservationDoesNotEnrollAndKnownIdleObservationIsNoOp() throws SQLException {
         var state = insertParentStream("stream-empty");
-        offsetStore.initializePositions(state, Map.of());
-
-        Map<TopicPartitionOffset, Long> loaded = offsetStore.loadOffsets("stream-empty");
-        assertThat(loaded).isEmpty();
+        var partition = new TopicPartitionOffset("orders", 0);
+        var first = Map.of(partition, earliest(10));
+        var observed = inventory(state, first);
+        assertThatThrownBy(() -> offsetStore.freezeObservedPositions(state, observed, Map.of()))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("complete observed source");
+        assertThat(offsetStore.loadOffsets(state.streamName())).isEmpty();
+        try (var connection = dataSource.getConnection(); var query = connection.prepareStatement(
+                "SELECT source_incarnation FROM ingestion_stream_state WHERE stream_name=?")) {
+            query.setString(1, state.streamName());
+            try (var row = query.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                assertThat(row.getString(1)).isNull();
+            }
+        }
+        assertThat(freeze(offsetStore, state, first)).containsExactlyEntriesOf(Map.of(partition, 10L));
+        assertThat(offsetStore.freezeObservedPositions(state, observed, Map.of()))
+                .containsExactlyEntriesOf(Map.of(partition, 10L));
     }
 
     @Test
@@ -120,8 +136,8 @@ class JdbcStreamOffsetStoreTest extends ContainerTestBase {
         var second = insertParentStream("stream-y");
 
         TopicPartitionOffset tp = new TopicPartitionOffset("shared-topic", 0);
-        offsetStore.initializePositions(first, Map.of(tp, earliest(100)));
-        offsetStore.initializePositions(second, Map.of(tp, earliest(999)));
+        freeze(offsetStore, first, Map.of(tp, earliest(100)));
+        freeze(offsetStore, second, Map.of(tp, earliest(999)));
 
         assertThat(offsetStore.loadOffsets("stream-x").get(tp)).isEqualTo(100L);
         assertThat(offsetStore.loadOffsets("stream-y").get(tp)).isEqualTo(999L);
@@ -131,7 +147,7 @@ class JdbcStreamOffsetStoreTest extends ContainerTestBase {
     void initializedPositionCannotRewindOrBeRemovedBeforeDroppingStream() throws SQLException {
         var state = insertParentStream("stream-immutable");
         var partition = new TopicPartitionOffset("orders", 0);
-        offsetStore.initializePositions(state, Map.of(partition, earliest(10)));
+        freeze(offsetStore, state, Map.of(partition, earliest(10)));
         try (var connection = dataSource.getConnection();
                 var rewind = connection.prepareStatement("UPDATE ingestion_stream_offsets SET committed_offset=9 "
                         + "WHERE stream_name=? AND topic=? AND partition_id=?");
@@ -159,7 +175,7 @@ class JdbcStreamOffsetStoreTest extends ContainerTestBase {
         var source = JdbcMutationFault.afterMutation(dataSource,
                 "INSERT INTO ingestion_stream_offsets", failure, rollbackFailure);
         var failingStore = new JdbcStreamOffsetStore(source);
-        Throwable caught = catchThrowable(() -> failingStore.initializePositions(state,
+        Throwable caught = catchThrowable(() -> freeze(failingStore, state,
                 Map.of(new TopicPartitionOffset("orders", 0), earliest(10),
                         new TopicPartitionOffset("orders", 1), earliest(20))));
 
@@ -178,6 +194,19 @@ class JdbcStreamOffsetStoreTest extends ContainerTestBase {
                 new SQLException("after batch"), new IllegalStateException("after batch"),
                 new AssertionError("after batch")).map(failure -> Arguments.of(failure,
                         failRollback ? new SQLException("rollback unavailable") : null)));
+    }
+
+    private static Map<TopicPartitionOffset, Long> freeze(JdbcStreamOffsetStore offsets, StreamState state,
+            Map<TopicPartitionOffset, CdcInitialPosition> positions) {
+        return offsets.freezeObservedPositions(state, inventory(state, positions), positions);
+    }
+
+    private static CdcSourceInventory inventory(StreamState state,
+            Map<TopicPartitionOffset, CdcInitialPosition> positions) {
+        return new CdcSourceInventory(state.sourceProvider(), "fixture-physical-source",
+                positions.entrySet().stream().map(entry -> new CdcSourceInventory.PartitionExtent(
+                        entry.getKey().topic(), entry.getKey().partition(), entry.getValue().beginOffset(),
+                        entry.getValue().endOffset())).toList());
     }
 
     private static CdcInitialPosition earliest(long observedStart) {

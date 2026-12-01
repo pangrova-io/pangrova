@@ -296,6 +296,7 @@ public final class CanonicalTaskRequests {
         var cdc = request.getCdcIngest();
         if (cdc.getStreamId().isBlank() || cdc.getTenantId().isBlank()
                 || cdc.getSourceOwnershipEpoch().isBlank() || cdc.getSourceProvider().isBlank()
+                || cdc.getSourceIncarnation().isBlank()
                 || cdc.getFormatId().isBlank() || cdc.getTargetTableUuid().isBlank()
                 || cdc.getCommitIntentId().isBlank() || cdc.getBaseSnapshotId() < -1) {
             throw new IllegalArgumentException("CDC ingest task is missing its durable source/write identity");

@@ -45,7 +45,8 @@ public final class StageImportSourceCommand implements CopyStageLeases.ManagedSt
 
     @Override
     public StagePreparationCapability capability() {
-        return new StagePreparationCapability(StagePublicationMode.GOVERNED_CONTENT, storage.backendIdentitySha256());
+        return new StagePreparationCapability(StagePublicationMode.GOVERNED_CONTENT,
+                storage.backendIdentitySha256(), maxBytes, allowedMimeTypes);
     }
 
     @Override

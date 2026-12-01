@@ -5,6 +5,10 @@ import org.apache.paimon.data.Decimal;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.catalog.FileSystemCatalog;
+import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.SeekableInputStream;
+import org.apache.paimon.fs.local.LocalFileIO;
 import java.math.BigDecimal;
 import org.pangrova.connector.api.enums.SnapshotRelation;
 import org.pangrova.connector.api.index.ColumnValueReader;
@@ -16,6 +20,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.LongStream;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -71,13 +77,14 @@ class PaimonIndexAccessorTest extends PaimonDeleteFixture {
         List<Long> ids = new ArrayList<>();
         try (var reader = support.getColumnValueReader(source, files).orElseThrow()) {
             for (SnapshotDataFile file : files) {
-                var rows = reader.readColumns(file.path(), List.of("id", "payload"));
-                List<List<Comparable<?>>> values = new ArrayList<>();
-                rows.forEachRemaining(values::add);
-                assertThat(values).hasSize((int) file.rowCount());
-                for (List<Comparable<?>> row : values) {
-                    ids.add((Long) row.get(0));
-                    assertThat(row.get(1)).isIn("one", "two", "three");
+                try (var rows = reader.readColumns(file.path(), List.of("id", "payload"))) {
+                    List<List<Comparable<?>>> values = new ArrayList<>();
+                    rows.forEachRemaining(values::add);
+                    assertThat(values).hasSize((int) file.rowCount());
+                    for (List<Comparable<?>> row : values) {
+                        ids.add((Long) row.get(0));
+                        assertThat(row.get(1)).isIn("one", "two", "three");
+                    }
                 }
             }
         }
@@ -237,37 +244,105 @@ class PaimonIndexAccessorTest extends PaimonDeleteFixture {
         var amounts = new java.util.HashMap<Long, BigDecimal>();
         try (var reader = support.getColumnValueReader(selected, files).orElseThrow()) {
             for (var file : files) {
-                var rows = reader.readColumns(file.path(), List.of("amount", "id"));
-                while (rows.hasNext()) {
-                    var row = rows.next();
-                    amounts.put((Long) row.get(1), (BigDecimal) row.get(0));
+                try (var rows = reader.readColumns(file.path(), List.of("amount", "id"))) {
+                    while (rows.hasNext()) {
+                        var row = rows.next();
+                        amounts.put((Long) row.get(1), (BigDecimal) row.get(0));
+                    }
                 }
             }
         }
         assertThat(amounts).containsEntry(1L, a).containsEntry(2L, b).containsEntry(3L, c).containsEntry(4L, null);
         try (var reader = support.getColumnValueReader(selected, files).orElseThrow()) {
             for (var file : files) {
-                var rows = reader.readColumns(file.path(), List.of("raw"));
-                assertThatThrownBy(() -> {
-                    while (rows.hasNext()) rows.next();
-                }).isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Unqualified non-null");
-                assertThat(rows.hasNext()).isFalse();
+                try (var rows = reader.readColumns(file.path(), List.of("raw"))) {
+                    assertThatThrownBy(() -> {
+                        while (rows.hasNext()) rows.next();
+                    }).isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Unqualified non-null");
+                    assertThat(rows.hasNext()).isFalse();
+                }
             }
+        }
+    }
+
+    @Test
+    void partialCursorCloseReleasesActualPaimonFileStreamsAndAllowsAnotherSelectedRead() throws Exception {
+        createTable(false, true, Map.of("file.format", "parquet"));
+        writeRows(LongStream.range(0, 128)
+                .mapToObj(i -> new StoredRow(i, "east", "day", "value")).toArray(StoredRow[]::new));
+        var io = new TrackingDataIo();
+        try (var tracked = new FileSystemCatalog(io, new Path(warehouse.toString()));
+                var registry = new PaimonSplitRegistry()) {
+            var metadata = new PaimonMetadata(tracked, "index_catalog", registry);
+            var selected = metadata.bindRead(SESSION,
+                    metadata.getPhysicalTableHandle(SESSION, new SchemaTableName(DATABASE, TABLE_NAME)));
+            var support = metadata.getIndexSupport().orElseThrow();
+            var files = support.selectedScalarFiles(selected).orElseThrow();
+            assertThat(files).hasSize(1).allSatisfy(file -> assertThat(file.rowCount()).isEqualTo(128));
+            String path = files.get(0).path();
+            try (var reader = support.getColumnValueReader(selected, files).orElseThrow()) {
+                try (var rows = reader.readColumns(path, List.of("id"))) {
+                    assertThat(rows.next()).hasSize(1);
+                    assertThat(io.open.get()).isGreaterThan(io.closed.get());
+                    rows.close();
+                    assertThat(io.closed.get()).isEqualTo(io.open.get());
+                    assertThat(rows.hasNext()).isFalse();
+                    assertThatThrownBy(rows::next).isInstanceOf(java.util.NoSuchElementException.class);
+                }
+                assertThat(io.closed.get()).isEqualTo(io.open.get());
+                int firstRead = io.open.get();
+                try (var rows = reader.readColumns(path, List.of("id"))) {
+                    var ids = new ArrayList<Long>();
+                    rows.forEachRemaining(row -> ids.add((Long) row.get(0)));
+                    assertThat(ids).containsExactlyInAnyOrderElementsOf(LongStream.range(0, 128).boxed().toList());
+                }
+                assertThat(io.open.get()).isGreaterThan(firstRead);
+                assertThat(io.closed.get()).isEqualTo(io.open.get());
+            }
+        }
+    }
+
+    /** Records ownership of genuine Parquet data streams, not metadata or fabricated rows. */
+    private static final class TrackingDataIo extends LocalFileIO {
+        private final AtomicInteger open = new AtomicInteger();
+        private final AtomicInteger closed = new AtomicInteger();
+
+        @Override
+        public SeekableInputStream newInputStream(Path path) throws IOException {
+            var stream = super.newInputStream(path);
+            if (!path.getName().endsWith(".parquet")) return stream;
+            open.incrementAndGet();
+            return new SeekableInputStream() {
+                private boolean released;
+                @Override public void seek(long position) throws IOException { stream.seek(position); }
+                @Override public long getPos() throws IOException { return stream.getPos(); }
+                @Override public int read() throws IOException { return stream.read(); }
+                @Override public int read(byte[] buffer, int offset, int length) throws IOException {
+                    return stream.read(buffer, offset, length);
+                }
+                @Override public void close() throws IOException {
+                    if (released) return;
+                    released = true;
+                    stream.close();
+                    closed.incrementAndGet();
+                }
+            };
         }
     }
 
     private static Set<Long> readIds(ColumnValueReader reader, List<SnapshotDataFile> files) throws IOException {
         var ids = new java.util.HashSet<Long>();
         for (var file : files) {
-            var rows = reader.readColumns(file.path(), List.of("id", "payload"));
-            long count = 0;
-            while (rows.hasNext()) {
-                var row = rows.next();
-                assertThat(ids.add((Long) row.get(0))).isTrue();
-                assertThat(row.get(1)).isIn("one", "two", "three");
-                count++;
+            try (var rows = reader.readColumns(file.path(), List.of("id", "payload"))) {
+                long count = 0;
+                while (rows.hasNext()) {
+                    var row = rows.next();
+                    assertThat(ids.add((Long) row.get(0))).isTrue();
+                    assertThat(row.get(1)).isIn("one", "two", "three");
+                    count++;
+                }
+                assertThat(count).isEqualTo(file.rowCount());
             }
-            assertThat(count).isEqualTo(file.rowCount());
         }
         return Set.copyOf(ids);
     }

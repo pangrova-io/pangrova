@@ -59,7 +59,7 @@ final class LocalCdcBatchExecutor {
             ExecutionAnchor anchor, BooleanSupplier stagingCancelled, Runnable fence,
             CdcWriteCommitCoordinator.Publisher publisher, CdcWriteCommitCoordinator.OffsetAcker acknowledge,
             Optional<CdcWatermarkPolicy> watermarkEnrollment) {
-        plan.sourceIdentity(stream); // Validate the admitted stream revision before staging any private files.
+        var admitted = plan.sourceIdentity(stream); // Validate original stream revision before staging.
         var converter = converters.get(stream.sourceFormat());
         var writer = new BoundCdcPageSinkWriter(catalog.getPageSinkProvider(), session, writePlan.outputHandle());
         var allowed = CdcWriteAuthority.privileges(stream);
@@ -68,7 +68,8 @@ final class LocalCdcBatchExecutor {
         for (var task : plan.tasks()) {
             var ranges = task.getCdcIngest().getRangesList().stream().map(range -> new CdcTaskRange(
                     range.getTopic(), range.getPartition(), range.getStartOffset(), range.getEndOffset())).toList();
-            var spec = new CdcRangeIngestSpec(stream.streamName(), stream.checkpointId(), ranges,
+            var spec = new CdcRangeIngestSpec(stream.streamName(), stream.checkpointId(),
+                    admitted.physicalSource().orElseThrow(), ranges,
                     MAX_RECORDS_PER_POLL, POLL_TIMEOUT, IDLE_TIMEOUT);
             // Only private files are staged here. Check durable ownership again before recording the intent.
             var ingested = new CdcRangeIngestor(spec, reader, converter, envelopes -> {
@@ -83,11 +84,11 @@ final class LocalCdcBatchExecutor {
                     || System.currentTimeMillis() >= task.getDeadlineEpochMs())
                     .ingest(writer.requiresSingleRange());
             fragments.addAll(ingested.commitFragments());
-            evidence.addAll(ingested.rangeEvidence());
+            evidence.addAll(ingested.eventTimeEvidence().ranges());
         }
         fence.run();
-        Optional<CdcSourceInventory> after = watermarkEnrollment.isPresent()
-                ? observePolicyInventory(reader) : Optional.empty();
+        CdcSourceInventory after = reader.exactInventory().orElseThrow(() ->
+                new IllegalStateException("CDC post-staging physical source observation is unavailable"));
         fence.run();
         CdcSourceCommitIdentity source = plan.sourceWithEventTime(stream, evidence, watermarkEnrollment, after);
         var intent = CdcWriteIntentFactory.create(anchor.executionId(), stream, session, writePlan, source,
@@ -99,15 +100,6 @@ final class LocalCdcBatchExecutor {
                     acknowledge.acknowledge(actual, fingerprint);
                 })
                 .commit(intent);
-    }
-
-    private static Optional<CdcSourceInventory> observePolicyInventory(CdcSourceReader reader) {
-        try {
-            return reader.exactInventory();
-        } catch (UnsupportedOperationException | org.pangrova.common.exception.SourceUnavailableException unavailable) {
-            // Attestation is absent: the accepted data remains valid but cannot advance a watermark.
-            return Optional.empty();
-        }
     }
 
     void recover(CdcWriteCheckpoint checkpoint, Runnable fence) {

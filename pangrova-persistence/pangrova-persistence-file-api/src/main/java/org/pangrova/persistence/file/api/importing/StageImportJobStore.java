@@ -9,6 +9,7 @@ import org.pangrova.common.file.StagePublicationMode;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.file.api.importing.StageImportRows;
+import org.pangrova.filesystem.api.object.FileStat;
 import org.pangrova.security.api.identity.UserIdentity;
 
 import java.time.Instant;
@@ -34,8 +35,8 @@ public interface StageImportJobStore {
     Job owned(UUID importId, ExecutionAnchor anchor);
     /** Persist a single exact HEAD result without replacing an earlier checkpoint. */
     Job discover(UUID importId, StageImportManifest.Source source, ExecutionAnchor anchor);
-    /** Retains an actual mismatching immutable HEAD before any physical work; not an absence or drain proof. */
-    Job rejectDiscovery(UUID importId, StageImportManifest.Source observed, ExecutionAnchor anchor);
+    /** Retains a successful HEAD that cannot satisfy immutable source discovery before any physical work. */
+    Job rejectDiscovery(UUID importId, FileStat observed, ExecutionAnchor anchor);
     /** Freeze discovery time and immutable manifest before V160 seal. */
     Job sealDiscovery(UUID importId, ExecutionAnchor anchor);
     /** Durably reserves exact bound child submission only while cancellation is absent. */
@@ -226,7 +227,10 @@ public interface StageImportJobStore {
             Objects.requireNonNull(terminal);
             if (failure instanceof DiscoveryFailure rejection) {
                 if (terminal.orElse(null) != Terminal.ABORTED || cancelRequested || childSubmissionStarted
-                        || manifest.isPresent() || submission.expectation(rejection.relativePath()).isEmpty()
+                        || manifest.isPresent() || !submission.relativePaths().contains(rejection.relativePath())
+                        || (rejection.failureCode()
+                                != StageDiscoveryFailureCode.STAGE_SOURCE_IMMUTABLE_VERSION_UNAVAILABLE
+                                && submission.expectation(rejection.relativePath()).isEmpty())
                         || discovered.stream().anyMatch(source ->
                                 source.relativePath().equals(rejection.relativePath()))) {
                     throw new IllegalArgumentException("Stage rejection differs from the original undiscovered source");

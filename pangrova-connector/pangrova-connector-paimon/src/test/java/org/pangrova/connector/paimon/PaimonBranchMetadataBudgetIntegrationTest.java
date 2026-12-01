@@ -204,7 +204,7 @@ class PaimonBranchMetadataBudgetIntegrationTest {
     }
 
     private static PaimonSystemReadBinder.Limits limits(int count, long identityBytes) {
-        return new PaimonSystemReadBinder.Limits(count, MIB, identityBytes);
+        return new PaimonSystemReadBinder.Limits(count, MIB, identityBytes, count);
     }
 
     private static java.nio.file.Path branchRoot(FileStoreTable table) {

@@ -146,22 +146,24 @@ class KafkaCdcSourceReaderIntegrationTest extends ContainerTestBase {
     }
 
     @Test
-    void standaloneObservationNeverCreatesAMissingFixtureTopic() throws Exception {
+    void actualDataReaderNeverCreatesAMissingFixtureTopic() throws Exception {
         String missing = "missing-inventory-" + UUID.randomUUID();
         var properties = Map.of("bootstrap.servers", KAFKA.getBootstrapServers(), "topic", missing,
                 "group.id", groupId, "allow.auto.create.topics", "true");
-        assertThatThrownBy(() -> new KafkaCdcSourceFactory().observeConfiguredInventory(
-                "fixture-checkpoint", properties, Duration.ofSeconds(5)))
-                .isInstanceOf(SourceUnavailableException.class);
+        try (var missingReader = new KafkaCdcSourceFactory().open("fixture-checkpoint", properties)) {
+            assertThatThrownBy(missingReader::exactInventory).isInstanceOf(SourceUnavailableException.class);
+        }
         try (var admin = AdminClient.create(Map.of("bootstrap.servers", KAFKA.getBootstrapServers()))) {
             assertThat(admin.listTopics().names().get(10, TimeUnit.SECONDS)).doesNotContain(missing);
         }
     }
 
     private CdcSourceInventory observeInventory() {
-        return new KafkaCdcSourceFactory().observeConfiguredInventory("fixture-checkpoint", Map.of(
+        try (var dataReader = new KafkaCdcSourceFactory().open("fixture-checkpoint", Map.of(
                 "bootstrap.servers", KAFKA.getBootstrapServers(), "topic", topic,
-                "group.id", groupId, "auto.offset.reset", "earliest"), Duration.ofSeconds(30));
+                "group.id", groupId, "auto.offset.reset", "earliest"))) {
+            return dataReader.exactInventory().orElseThrow();
+        }
     }
 
     @Test

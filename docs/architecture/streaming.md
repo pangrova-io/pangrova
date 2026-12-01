@@ -80,31 +80,66 @@ setter or reset operation.
 
 Worker terminal receipts do not yet carry these observations; absent evidence remains
 unknown. An accepted range alone is not a partition-complete watermark. A private
-qualified policy enrolls an empty stream checkpoint with an explicit finite
-lateness bound and a provider-attested physical source incarnation, complete
-partition membership and original offset extents. The original typed policy
+qualified policy enrolls a checkpoint with its complete original zero-position
+vector, no prior admitted receipt, and an explicit finite lateness bound. Its
+provider-attested physical source incarnation and complete partition membership
+must match the original checkpoint. The original typed policy
 observation is retained with the write receipt only after matching source
 re-observation around staging. Exact accepted offsets and per-partition
 event-time progress are applied in the same PostgreSQL transaction. The
 exclusive frontier is the minimum of every partition's observed maximum
 source time minus the configured bound. A partition without any known data
 time cannot be inferred idle for this purpose. Missing time, late data,
-unqualified Worker receipts, changed source membership/incarnation or
-unproved coverage block policy eligibility without discarding valid accepted
-data or rewinding offsets. A blocked policy preserves its historical frontier
+unqualified Worker receipts, changed same-source membership or unproved
+coverage block policy eligibility without discarding valid accepted data or
+rewinding offsets. A changed physical incarnation rejects a new data admission
+and cannot acknowledge that source through the original checkpoint. A blocked policy preserves its historical frontier
 but does not publish it as new eligible progress. This private path has local
-provider-fixture and real SDK/PostgreSQL qualification, not a public enrollment,
-Kafka broker, distributed Worker event-time receipt or watermark scheduling
-contract.
+provider-fixture and real SDK/PostgreSQL qualification; public enrollment
+and watermark scheduling remain unavailable.
 
-A standalone Kafka-provider qualification observer uses the configured Kafka
-clients to obtain the official cluster ID and nonzero topic UUID, verifies the
-consumer's own official cluster metadata callback agrees with Admin, and
-cross-checks complete partition membership and actual beginning/end offsets
-around the observation. Unknown or changed identity/extent is not a qualified
-inventory. This observer does not associate an existing checkpoint with a
-new source identity, enable public watermark enrollment, or issue a Worker
-source token; those durable contracts and real broker acceptance remain separate.
+The ordinary Kafka reader observes the configured cluster ID and nonzero
+topic UUID with the actual data consumer and Admin. The consumer's official
+cluster metadata callback must agree with Admin around the observation, and
+complete partition membership and beginning/end offsets must be observed.
+The current checkpoint freezes this identity and the original complete
+initial positions in the same PostgreSQL transaction. Historical unknown
+progress cannot be reassociated, even when numeric offsets coincide; it may
+settle an already-admitted original receipt without inferring physical identity.
+A changed or unavailable physical identity fails new admission. The Worker
+receives the original typed source identity and verifies it with its own actual
+data reader before and after staging; the Coordinator reobserves the original
+source and admitted bounds before journaling. Journal and compact receipt
+preserve the actual identity, and acknowledgement checks the exact original
+checkpoint. Same-source partition growth may leave the original bounded
+admission valid while withholding complete watermark evidence.
+
+A successful CDC Worker-JVM terminal report carries the actual fully staged
+source observations for every originally issued range: the observed provider
+and physical incarnation, actual converter format, consumed/control/decoded
+and missing-time counts, and exact source-time extrema if present. The
+Coordinator validates the complete canonical receipt against the original
+issued task (including its physical Worker attempt) before journaling the
+existing event-time evidence and reobserved source bounds. Inconsistent or
+missing evidence cannot publish a new batch. Actual missing event time is
+represented explicitly, not substituted by processing or broker time. Control-
+only ranges retain their positive typed empty connector fragments; the original
+compact execution-drain receipt retains exit evidence only. The existing
+private watermark policy can consume these observations in the same accepted
+offset transaction. This does not register a public policy or schedule
+materialization using its frontier. The local qualification covers two
+independently instantiated Worker-JVM backends, the canonical HTTP status
+codec and validation, official Kafka, Iceberg Parquet and PostgreSQL, including
+lost acknowledgement recovery, late/missing source time, and unenrolled
+ingestion. Native artifact and independent-process release qualification
+remain separate.
+
+The local qualification uses official Kafka 3.7.0, Iceberg 1.12.0 and PostgreSQL
+16.16 for actual source records, publication and lost-acknowledgement recovery.
+The observed identity brackets a bounded operation; it is not a per-record
+Kafka topic UUID, an atomic cross-system transaction, or an unconditional
+exactly-once guarantee. Public watermark enrollment, Native/cross-host
+acceptance and real cloud qualification remain separate.
 
 
 ## 0. Product Positioning
@@ -557,9 +592,9 @@ and [DML](../sql-reference/dml.md).
 ### 5.2 Table-Level Watermark (design only)
 
 The following remains illustrative. Private accepted-range policy progress
-does not establish public watermark scheduling: Kafka must prove the original
-source incarnation and complete extents, and Worker receipts need their own
-qualified evidence. The CDC pipeline does not advance table watermarks from a
+does not establish public watermark scheduling. Kafka source incarnation and
+complete extents are checked for admission, but Worker event-time receipts
+still require their own qualified evidence. The CDC pipeline does not advance table watermarks from a
 batch maximum. Existing persisted watermark state is restored but not guessed or advanced by that pipeline.
 
 ```sql

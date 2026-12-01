@@ -1125,6 +1125,7 @@ artifacts:
         - pangrova-shuffle-exchange
         - pangrova-streaming-api
         - pangrova-streaming-pipeline
+        - pangrova-streaming-source-kafka
         - pangrova-table
         - pangrova-testing-kit
         - pangrova-transport-flight
@@ -4848,6 +4849,7 @@ artifacts:
         - pangrova-common
         - pangrova-streaming-api
       test:
+        - pangrova-common
         - pangrova-streaming-api
         - pangrova-streaming-pipeline
     exportedPackages:
@@ -4923,7 +4925,8 @@ artifacts:
         - pangrova-common
         - pangrova-streaming-api
         - pangrova-testing-kit
-    exportedPackages: []
+    exportedPackages:
+      - org.pangrova.streaming.source.kafka
     providers:
       "org.pangrova.streaming.api.source.CdcSourceFactory":
         - org.pangrova.streaming.source.kafka.KafkaCdcSourceFactory
@@ -4948,6 +4951,7 @@ artifacts:
         - pangrova-streaming-pipeline
         - pangrova-worker
       test:
+        - pangrova-common
         - pangrova-protocol
         - pangrova-streaming-api
         - pangrova-streaming-pipeline

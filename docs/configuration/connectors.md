@@ -335,6 +335,14 @@ The public connector still rejects S3 and OSS object warehouses until scoped
 Native execution and the authoritative write/retention lifecycle are qualified.
 The private metadata discovery path is not a public connector mode.
 
+With the official local `LocalFileIO`, `table$snapshots`, `table$schemas`, and
+`table$tags` also bound each SDK directory pass to 65,536 examined entries,
+including hints and names excluded by the SDK membership rules. This bound is
+separate from the selected-document and byte budgets. The SDK's snapshot
+catalog authority and LATEST-hint fallback remain authoritative; a fallback may
+require another bounded pass. Initial catalog lookup and generic provider list
+calls remain outside the local enumeration allowance.
+
 The `table$branches` metadata SELECT is qualified only with the official Paimon
 local filesystem branch manager and `LocalFileIO`, using absolute local file
 paths. The Coordinator streams the branch directory instead of materializing

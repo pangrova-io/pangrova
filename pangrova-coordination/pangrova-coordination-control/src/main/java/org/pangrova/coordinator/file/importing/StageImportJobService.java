@@ -391,14 +391,16 @@ public final class StageImportJobService implements AutoCloseable {
         }
         String path = missing.orElseThrow();
         FileStat stat = discovery.head(job.submission(), path, identity);
-        if (!path.equals(stat.path()) || stat.immutableVersionId() == null) {
-            throw new IllegalArgumentException("Stage discovery requires provider-proven immutable source version");
+        if (!path.equals(stat.path())) {
+            throw new IllegalArgumentException("Stage discovery HEAD differs from the requested source");
         }
-        var observed = new StageImportManifest.Source(path, stat.immutableVersionId(), stat.etag(), stat.size());
-        if (!job.submission().matchesExpectedSource(observed)) {
-            // The actual scoped positive HEAD is not the requested immutable source.
-            // Rejection is durable, not cancellation or an inference about missing state.
-            jobs.rejectDiscovery(id, observed, owner);
+        var observed = stat.immutableVersionId() == null ? null
+                : new StageImportManifest.Source(path, stat.immutableVersionId(), stat.etag(), stat.size());
+        if (observed == null || !job.submission().matchesExpectedSource(observed)) {
+            // A successful scoped HEAD may lack immutable identity. Retain that
+            // observation separately from an exact version/size mismatch; neither
+            // denotes absence, cancellation or physical retirement.
+            jobs.rejectDiscovery(id, stat, owner);
             ownership.release(owner);
             return;
         }

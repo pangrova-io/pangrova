@@ -7,8 +7,6 @@ import org.pangrova.coordinator.testinfra.QueryManagerTestContexts;
 
 import org.pangrova.query.api.enums.QueryState;
 
-import org.pangrova.scheduler.api.speculation.TaskDuration;
-
 import org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker;
 import org.pangrova.coordinator.query.task.write.WriteCommitFencer;
 import org.pangrova.coordinator.query.task.report.GenerationWorkReportSink;
@@ -236,6 +234,11 @@ class TaskStatusReceiverWriteCommitTest {
         var submitted = org.pangrova.coordinator.CanonicalTaskRequestTestFixture.request(
                 "t-cdc", "q-cdc", 0, 0,
                 org.pangrova.protocol.v2.TaskKind.TASK_KIND_CDC_INGEST, new byte[]{1});
+        var sourceRange = org.pangrova.protocol.v2.CdcSourceRange.newBuilder().setTopic("orders")
+                .setStartOffset(0).setEndOffset(1).build();
+        submitted = org.pangrova.protocol.rest.task.SubmitTaskRequest.from(submitted.taskRequest().toBuilder()
+                .setCdcIngest(org.pangrova.protocol.v2.CdcIngestBinding.newBuilder().setSourceProvider("kafka")
+                        .setSourceIncarnation("original").setFormatId("debezium-json").addRanges(sourceRange)).build());
         var attempt = submitted.taskRequest().getAttempt();
         tracker.registerTask("q-cdc", "t-cdc");
         tracker.registerTaskRequest("t-cdc", submitted);
@@ -245,6 +248,9 @@ class TaskStatusReceiverWriteCommitTest {
         receiver.setCdcCompletions(completions);
         var canonical = org.pangrova.protocol.v2.TaskReport.newBuilder()
                 .setAttempt(attempt)
+                .setCdcEventTime(org.pangrova.protocol.v2.CdcEventTimeReport.newBuilder()
+                        .setSourceProvider("kafka").setSourceIncarnation("original").setFormatId("debezium-json")
+                        .addRanges(org.pangrova.protocol.v2.CdcRangeEventTime.newBuilder().setRange(sourceRange)))
                 .setState(org.pangrova.protocol.v2.TaskState.TASK_STATE_FINISHED)
                 .setReportOrigin(org.pangrova.protocol.v2.TaskReportOrigin.TASK_REPORT_ORIGIN_WORKER_EXECUTED)
                 .setExecutionDrainState(org.pangrova.protocol.v2.ExecutionDrainState
@@ -263,7 +269,7 @@ class TaskStatusReceiverWriteCommitTest {
                 TaskAttemptDescriptor.from(attempt), canonical.toByteArray());
 
         assertThat(receiver.onTaskStatus(report)).isTrue();
-        assertThat(completions.await("t-cdc").get(1, java.util.concurrent.TimeUnit.SECONDS))
+        assertThat(completions.await("t-cdc").get(1, java.util.concurrent.TimeUnit.SECONDS).report())
                 .isSameAs(report);
         assertThat(recordingMetadata.finishCalls).isEmpty();
     }
@@ -395,7 +401,7 @@ class TaskStatusReceiverWriteCommitTest {
     }
 
     @Test
-    void writeResultNonNull_collectsCommitMetadataAndCallsFinishDistributedWrite() {
+    void writeResultNonNullCollectsCommitMetadataAndCallsFinishDistributedWrite() {
         byte[] fragment1 = {1, 2, 3};
         byte[] fragment2 = {4, 5, 6};
 
@@ -513,7 +519,7 @@ class TaskStatusReceiverWriteCommitTest {
     }
 
     @Test
-    void writeResultNull_finishDistributedWriteNotCalled() {
+    void writeResultNullFinishDistributedWriteNotCalled() {
         // No write context registered — simulates a pure read/compute query
         registerTwoTasks();
 
@@ -524,7 +530,7 @@ class TaskStatusReceiverWriteCommitTest {
     }
 
     @Test
-    void allTasksComplete_noCommitMetadataCollected_callsFinishWithEmptyFragments() {
+    void allTasksCompleteNoCommitMetadataCollectedCallsFinishWithEmptyFragments() {
         writeCommitTracker.registerWriteContext(
                 QUERY_ID,
                 CATALOG_NAME,
@@ -548,7 +554,7 @@ class TaskStatusReceiverWriteCommitTest {
     }
 
     @Test
-    void queryFailure_cleansUpWriteState() {
+    void queryFailureCleansUpWriteState() {
         writeCommitTracker.registerWriteContext(
                 QUERY_ID,
                 CATALOG_NAME,

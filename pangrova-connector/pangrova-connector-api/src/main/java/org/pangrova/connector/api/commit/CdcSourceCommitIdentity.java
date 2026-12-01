@@ -1,5 +1,6 @@
 package org.pangrova.connector.api.commit;
 
+import org.pangrova.common.cdc.CdcSourceIncarnation;
 import org.pangrova.common.cdc.CdcWatermarkPolicy;
 
 import java.util.ArrayList;
@@ -14,7 +15,8 @@ public record CdcSourceCommitIdentity(
         String sourceEpoch,
         List<OffsetRange> ranges,
         Optional<CdcCommitEventTimeEvidence> eventTimeEvidence,
-        Optional<CdcWatermarkPolicy> watermarkPolicy) {
+        Optional<CdcWatermarkPolicy> watermarkPolicy,
+        Optional<CdcSourceIncarnation> physicalSource) {
 
     public CdcSourceCommitIdentity {
         if (streamId == null || streamId.isBlank()) {
@@ -45,6 +47,11 @@ public record CdcSourceCommitIdentity(
             throw new IllegalArgumentException("CDC event-time evidence differs from admitted range membership");
         }
         requirePolicyRanges(ranges, eventTimeEvidence, watermarkPolicy);
+        Objects.requireNonNull(physicalSource, "physicalSource");
+        if (physicalSource.isPresent() && watermarkPolicy.filter(policy ->
+                !policy.inventory().physicalSource().equals(physicalSource.orElseThrow())).isPresent()) {
+            throw new IllegalArgumentException("CDC watermark evidence belongs to a different physical source");
+        }
     }
 
     private static void requirePolicyRanges(List<OffsetRange> ranges,

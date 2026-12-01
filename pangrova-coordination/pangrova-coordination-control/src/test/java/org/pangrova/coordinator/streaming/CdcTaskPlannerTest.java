@@ -53,8 +53,9 @@ class CdcTaskPlannerTest {
         assertThat(plan.endOffsets()).containsEntry(
                 new TopicPartitionOffset("orders", 0), 10L)
                 .containsEntry(new TopicPartitionOffset("orders", 1), 12L);
-        assertThat(reader.partitionReads).isEqualTo(1);
-        assertThat(reader.endOffsetReads).isEqualTo(1);
+        assertThat(reader.partitionReads).isZero();
+        assertThat(reader.endOffsetReads).isZero();
+        assertThat(reader.inventoryReads).isEqualTo(1);
     }
 
     @Test
@@ -98,11 +99,12 @@ class CdcTaskPlannerTest {
                 range, 0, 0, 0, 0, Optional.empty(), Optional.empty())).toList();
         var reordered = new java.util.ArrayList<>(observed);
         java.util.Collections.reverse(reordered);
-        var observedSource = plan.sourceWithEventTime(stream(), reordered, Optional.empty(), Optional.empty());
+        var observedSource = plan.sourceWithEventTime(stream(), reordered, Optional.empty(), inventory());
         assertThat(observedSource.ranges()).isEqualTo(source.ranges());
         assertThat(observedSource.eventTimeEvidence().orElseThrow().ranges()).hasSize(observed.size());
         plan.requireCommittedSource(observedSource);
-        assertThatThrownBy(() -> plan.sourceWithEventTime(stream(), observed.subList(1, observed.size()), Optional.empty(), Optional.empty()))
+        assertThatThrownBy(() -> plan.sourceWithEventTime(stream(), observed.subList(1, observed.size()),
+                Optional.empty(), inventory()))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("range membership");
         var replacement = stream().withReacquisition("replacement");
         assertThat(replacement.checkpointId()).isEqualTo(source.sourceEpoch());
@@ -137,18 +139,27 @@ class CdcTaskPlannerTest {
         var after = new CdcSourceInventory(before.provider(), before.incarnation(), List.of(
                 new CdcSourceInventory.PartitionExtent("orders", 0, 0, 15),
                 new CdcSourceInventory.PartitionExtent("orders", 1, 0, 13)));
-        var qualified = plan.sourceWithEventTime(stream(), evidence, Optional.of(enrollment), Optional.of(after));
+        var qualified = plan.sourceWithEventTime(stream(), evidence, Optional.of(enrollment), after);
         assertThat(qualified.watermarkPolicy()).contains(enrollment);
         plan.requireCommittedSource(qualified);
         var replaced = new CdcSourceInventory(before.provider(), "different-source", after.partitions());
-        var uncertain = plan.sourceWithEventTime(stream(), evidence, Optional.of(enrollment), Optional.of(replaced));
-        assertThat(uncertain.eventTimeEvidence()).isPresent();
-        assertThat(uncertain.watermarkPolicy()).isEmpty();
+        assertThatThrownBy(() -> plan.sourceWithEventTime(stream(), evidence, Optional.of(enrollment),
+                replaced)).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("admitted physical source");
+        var expanded = new CdcSourceInventory(before.provider(), before.incarnation(), List.of(
+                new CdcSourceInventory.PartitionExtent("orders", 0, 0, 15),
+                new CdcSourceInventory.PartitionExtent("orders", 1, 0, 13),
+                new CdcSourceInventory.PartitionExtent("orders", 2, 0, 0)));
+        var expandedEvidence = plan.sourceWithEventTime(stream(), evidence, Optional.of(enrollment),
+                expanded);
+        assertThat(expandedEvidence.eventTimeEvidence()).isPresent();
+        assertThat(expandedEvidence.watermarkPolicy()).isEmpty();
         var expired = new CdcSourceInventory(before.provider(), before.incarnation(), List.of(
                 new CdcSourceInventory.PartitionExtent("orders", 0, 1, 15),
                 new CdcSourceInventory.PartitionExtent("orders", 1, 0, 13)));
-        assertThat(plan.sourceWithEventTime(stream(), evidence, Optional.of(enrollment),
-                Optional.of(expired)).watermarkPolicy()).isEmpty();
+        assertThatThrownBy(() -> plan.sourceWithEventTime(stream(), evidence, Optional.of(enrollment),
+                expired)).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("admitted physical source");
     }
 
     @Test
@@ -190,14 +201,13 @@ class CdcTaskPlannerTest {
 
     @Test
     void rejectsAnIncompleteSourceObservation() {
-        var reader = new Reader() {
-            @Override
-            public Map<TopicPartitionOffset, Long> endOffsets(Collection<TopicPartitionOffset> partitions) {
-                return Map.of(new TopicPartitionOffset("orders", 0), 10L);
-            }
-        };
-        assertThatThrownBy(() -> CdcTaskPlanner.SourceOffsets.observe(reader))
-                .isInstanceOf(IllegalStateException.class).hasMessageContaining("partition inventory");
+        var incomplete = new CdcSourceInventory(stream().sourceProvider(), inventory().incarnation(),
+                List.of(new CdcSourceInventory.PartitionExtent("orders", 0, 0, 10)));
+        var observed = new CdcTaskPlanner.SourceOffsets(incomplete);
+        assertThatThrownBy(() -> observed.isIdle(Map.of(
+                new TopicPartitionOffset("orders", 0), 10L,
+                new TopicPartitionOffset("orders", 1), 12L)))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("lost a durable checkpoint partition");
     }
 
     @Test
@@ -211,9 +221,34 @@ class CdcTaskPlannerTest {
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Invalid CDC source interval");
     }
 
+    private static CdcSourceInventory inventory() {
+        return new CdcSourceInventory(stream().sourceProvider(), "local-source-fixture", List.of(
+                new CdcSourceInventory.PartitionExtent("orders", 0, 0, 10),
+                new CdcSourceInventory.PartitionExtent("orders", 1, 0, 12)));
+    }
+
+    @Test
+    void unknownPhysicalSourceCannotPlanByNumericOffsets() {
+        Reader reader = new Reader() {
+            @Override public Optional<CdcSourceInventory> exactInventory() {
+                return Optional.empty();
+            }
+        };
+        assertThatThrownBy(() -> CdcTaskPlanner.SourceOffsets.observe(reader))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("physical source");
+        assertThat(reader.partitionReads).isZero();
+        assertThat(reader.endOffsetReads).isZero();
+    }
+
     private static class Reader implements CdcSourceReader {
         private int partitionReads;
         private int endOffsetReads;
+        private int inventoryReads;
+
+        @Override public Optional<CdcSourceInventory> exactInventory() {
+            inventoryReads++;
+            return Optional.of(inventory());
+        }
 
         @Override public List<SourceRecord> pollBatch(int maxRecords, Duration timeout) {
             throw new AssertionError("Planner must not poll");

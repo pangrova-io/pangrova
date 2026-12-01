@@ -17,6 +17,7 @@ import org.pangrova.common.file.StagePreparationCapability;
 import org.pangrova.common.file.StagePublicationMode;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.common.resilience.CircuitBreakerPolicy;
+import org.pangrova.config.file.FileStorageConfig;
 import org.pangrova.coordinator.file.importing.StageImportPreparationDispatcher;
 import org.pangrova.coordinator.scheduler.ManagedFilePreparationTransport;
 import org.pangrova.coordinator.scheduler.RemoteTaskDispatcher;
@@ -154,29 +155,102 @@ class StageRegisteredPreparationIntegrationTest {
                 assertThatThrownBy(() -> planner.prepareExact(opened.manifest(), source, USER, opened.owner()))
                         .isInstanceOf(IllegalStateException.class).hasMessageContaining("No matching private Stage");
                 assertThat(issuedCount(db, opened.manifest())).isZero();
-                StagePreparationCapability capability = server.stagePreparationCapability().orElseThrow();
-                assertThat(capability.matches(StagePublicationMode.EXACT_VERSIONED, opened.manifest().backendSha256()))
-                        .isTrue();
-                registered.register(newSnapshot(server, worker, capability));
-                // The current Coordinator obtains the exact Worker membership from durable state, as on failover.
-                workers.loadFromRegistry();
-                var selected = planner.prepareExact(opened.manifest(), source, USER, opened.owner());
-                assertThat(selected.object()).isEqualTo(content);
-                assertThat(selected.revision().scopeSha256()).isEqualTo(capability.backendSha256());
-                assertThat(issuedCount(db, opened.manifest())).isOne();
-                assertThat(control.wire.get().scope().workerId()).isEqualTo("worker");
-                worker.requireReleased();
+                int beforeIncompatible = http.requestCount();
+                // Both are actual running Stage Java hosts with the very same backend,
+                // but their installed source policies cannot accept this immutable source.
+                try (var small = policyHost(tls, client, providers, incoming, secret, "a-small", 2, MIME);
+                     var wrongMime = policyHost(tls, client, providers, incoming, secret, "b-mime",
+                             MEMORY, "image/png")) {
+                    var smallCapability = small.register(registered);
+                    var mimeCapability = wrongMime.register(registered);
+                    assertThat(smallCapability.maxSourceBytes()).isEqualTo(2);
+                    assertThat(mimeCapability.allowedMimeTypes()).containsExactly("image/png");
+                    assertThat(smallCapability.backendSha256()).isEqualTo(opened.manifest().backendSha256());
+                    assertThat(mimeCapability.backendSha256()).isEqualTo(opened.manifest().backendSha256());
+                    workers.loadFromRegistry();
+                    assertThatThrownBy(() -> planner.prepareExact(opened.manifest(), source, USER, opened.owner()))
+                            .isInstanceOf(IllegalStateException.class).hasMessageContaining("No matching private Stage");
+                    assertThat(issuedCount(db, opened.manifest())).isZero();
+                    assertThat(http.requestCount()).isEqualTo(beforeIncompatible);
+                    assertThat(control.wire.get()).isNull();
+
+                    StagePreparationCapability capability = server.stagePreparationCapability().orElseThrow();
+                    assertThat(capability.matches(StagePublicationMode.EXACT_VERSIONED,
+                            opened.manifest().backendSha256())).isTrue();
+                    assertThat(capability.maxSourceBytes()).isEqualTo(MEMORY);
+                    assertThat(capability.allowedMimeTypes()).containsExactly(MIME);
+                    registered.register(newSnapshot("worker", server, worker, capability));
+                    // Restore the actual durable membership, as on Coordinator failover.
+                    // Incompatible hosts sort earlier at equal load, but are not eligible.
+                    workers.loadFromRegistry();
+                    var selected = planner.prepareExact(opened.manifest(), source, USER, opened.owner());
+                    assertThat(selected.object()).isEqualTo(content);
+                    assertThat(selected.revision().scopeSha256()).isEqualTo(capability.backendSha256());
+                    assertThat(issuedCount(db, opened.manifest())).isOne();
+                    assertThat(control.wire.get().scope().workerId()).isEqualTo("worker");
+                    worker.requireReleased();
+                    small.owner().requireReleased();
+                    wrongMime.owner().requireReleased();
+                }
             } finally {
                 server.stop();
             }
         }
     }
 
-    private static org.pangrova.coordination.api.membership.WorkerSnapshot newSnapshot(WorkerHttpServer server,
-            StageExactWorkerAdmissionIntegrationTest.WorkerOwner worker, StagePreparationCapability stage) {
+    private InstalledPolicyHost policyHost(TestTlsAuthority tls, CopySourceReadClient client,
+            Function<StorageType, ObjectStoreAccessorProvider> providers, ObjectLocation incoming, String secret,
+            String workerId, long maxBytes, String mimeType) throws Exception {
+        var owner = new StageExactWorkerAdmissionIntegrationTest.WorkerOwner(directory.resolve(workerId), workerId);
+        try {
+            var identity = tls.issue(workerId, "localhost", false);
+            var base = StageExactJoinedTaskIntegrationTest.exactFile(incoming.profile().endpoint(),
+                    directory.resolve(workerId).resolve("drafts"), maxBytes);
+            var properties = new java.util.HashMap<>(base.properties());
+            properties.put("file.stage-import.allowed-mime-types", mimeType);
+            var leases = StagePreparationHost.openExact(new FileStorageConfig(properties), client,
+                    StageExactJoinedTaskIntegrationTest.exactFactories(),
+                    SourceObjectAccess.forLoopbackTest(providers), providers);
+            var server = new WorkerHttpServer(new WorkerHttpServer.WorkerHttpConfig(
+                    0, "localhost", 0, secret, "grpc", new WorkerHttpServer.CopyTaskTls(
+                    identity.certificateChain(), identity.privateKey(), tls.root())),
+                    owner.manager, TestExchangeTransport.INSTANCE, null, null, null, leases);
+            try {
+                server.start();
+                return new InstalledPolicyHost(workerId, owner, server);
+            } catch (Exception | Error failure) {
+                server.stop();
+                throw failure;
+            }
+        } catch (Exception | Error failure) {
+            owner.close();
+            throw failure;
+        }
+    }
+
+    private record InstalledPolicyHost(String workerId, StageExactWorkerAdmissionIntegrationTest.WorkerOwner owner,
+                                       WorkerHttpServer server) implements AutoCloseable {
+        StagePreparationCapability register(JdbcWorkerRegistry registry) {
+            var capability = server.stagePreparationCapability().orElseThrow();
+            registry.register(newSnapshot(workerId, server, owner, capability));
+            return capability;
+        }
+
+        @Override public void close() throws Exception {
+            try {
+                server.stop();
+            } finally {
+                owner.close();
+            }
+        }
+    }
+
+    private static org.pangrova.coordination.api.membership.WorkerSnapshot newSnapshot(String workerId,
+            WorkerHttpServer server, StageExactWorkerAdmissionIntegrationTest.WorkerOwner worker,
+            StagePreparationCapability stage) {
         long now = System.currentTimeMillis();
         var identity = worker.manager.workerExecutionIdentity();
-        return new org.pangrova.coordination.api.membership.WorkerSnapshot("worker", "localhost", server.getPort(),
+        return new org.pangrova.coordination.api.membership.WorkerSnapshot(workerId, "localhost", server.getPort(),
                 0, 2, null, List.of(), "NONE", 0, 0, MEMORY, now, now, 0, null,
                 org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.encode(
                         StageWorkerRegistrationIntegrationTest.actualNativeCatalogue()), server.getCopyTaskTlsPort(),

@@ -121,24 +121,25 @@ class StageImportSourcePageTest {
 
     @Test
     void observedDiscoveryRejectionDoesNotFabricatePositiveSourceEvidence() throws Exception {
-        var failure = status("FAILED", 2, 0, null);
-        failure.put("failureCode", "STAGE_SOURCE_VERSION_CHANGED");
-        var rejected = pending(0, "a.txt");
-        rejected.put("discoveryFailureCode", "STAGE_SOURCE_VERSION_CHANGED");
-        var unattempted = pending(1, "b.txt");
-        var server = server(exchange -> send(exchange, page(failure, 0, null, List.of(rejected, unattempted))));
-        try (var client = client(server)) {
-            var sources = client.stageImports().sourcePage(IMPORT, 0, 2);
-            assertThat(sources.status().discoveredSources()).isZero();
-            var first = sources.sources().get(0);
-            assertThat(first.phase()).isEqualTo(StageImportSource.Phase.DISCOVERY_PENDING);
-            assertThat(first.discoveryFailureCode())
-                    .isEqualTo(StageDiscoveryFailureCode.STAGE_SOURCE_VERSION_CHANGED);
-            assertThat(first.sourceSha256()).isNull();
-            assertThat(first.sizeBytes()).isNull();
-            assertThat(sources.sources().get(1).discoveryFailureCode()).isNull();
-        } finally {
-            server.stop(0);
+        for (var code : StageDiscoveryFailureCode.values()) {
+            var failure = status("FAILED", 2, 0, null);
+            failure.put("failureCode", code.name());
+            var rejected = pending(0, "a.txt");
+            rejected.put("discoveryFailureCode", code.name());
+            var unattempted = pending(1, "b.txt");
+            var server = server(exchange -> send(exchange, page(failure, 0, null, List.of(rejected, unattempted))));
+            try (var client = client(server)) {
+                var sources = client.stageImports().sourcePage(IMPORT, 0, 2);
+                assertThat(sources.status().discoveredSources()).isZero();
+                var first = sources.sources().get(0);
+                assertThat(first.phase()).isEqualTo(StageImportSource.Phase.DISCOVERY_PENDING);
+                assertThat(first.discoveryFailureCode()).isEqualTo(code);
+                assertThat(first.sourceSha256()).isNull();
+                assertThat(first.sizeBytes()).isNull();
+                assertThat(sources.sources().get(1).discoveryFailureCode()).isNull();
+            } finally {
+                server.stop(0);
+            }
         }
     }
 

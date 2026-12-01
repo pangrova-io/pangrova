@@ -23,6 +23,8 @@ import org.pangrova.connector.iceberg.IcebergConnector;
 import org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver;
 import org.pangrova.coordinator.indexing.ddl.DeferredSnapshotPinProvider;
 import org.pangrova.coordinator.indexing.ddl.IndexBuildServices;
+import org.pangrova.coordinator.indexing.ddl.IndexDdlContext;
+import org.pangrova.coordinator.indexing.ddl.IndexDdlExecutor;
 import org.pangrova.indexing.api.data.BTreeIndexData;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.indexing.api.enums.IndexState;
@@ -48,21 +50,32 @@ import org.pangrova.metadata.testinfra.TableWriteAuthorityFixture;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.persistence.coordination.memory.lease.InMemoryDistributedLease;
 import org.pangrova.persistence.indexing.api.metadata.IndexFileMapping;
+import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
 import org.pangrova.persistence.indexing.api.metadata.IndexGenerationFormat;
 import org.pangrova.persistence.indexing.api.metadata.IndexPublicationRequest;
 import org.pangrova.persistence.indexing.postgresql.build.JdbcIndexBuildClaimRepository;
 import org.pangrova.persistence.indexing.postgresql.metadata.JdbcIndexMetadataStore;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
+import org.pangrova.security.api.identity.UserIdentity;
+import org.pangrova.parser.api.ast.Identifier;
+import org.pangrova.parser.api.ast.statement.CreateIndexStatement;
+import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
 import org.pangrova.testing.testkit.postgres.SharedPostgresContainer;
 
 import javax.sql.DataSource;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -252,6 +265,215 @@ class IndexCommitHistoryReconciliationIntegrationTest {
         }
     }
 
+    @Test
+    void deferredIndexDoesNotStarveIndependentRefreshOrAcknowledgeCommitEarly() throws Exception {
+        var db = SharedPostgresContainer.migratedDataSource("index_commit_independent_refresh");
+        var indexes = new JdbcIndexMetadataStore(db, TableWriteAuthorityFixture.create()::requireCurrent);
+        var claims = new JdbcIndexBuildClaimRepository(db);
+        GenerationAuthorityFixtures.provision(db, TENANT, "builder",
+                DeferredAuthorizationScope.raw(TABLE, Set.of("id"), TABLE));
+        try (var catalog = new HadoopCatalog(new Configuration(), directory.resolve("warehouse").toUri().toString())) {
+            catalog.createNamespace(Namespace.of("db"));
+            var table = catalog.createTable(TableIdentifier.of("db", "items"), new Schema(
+                    Types.NestedField.required(1, "id", Types.IntegerType.get())));
+            var a = file(table, "a", 17);
+            table.newAppend().appendFile(a).commit();
+            String base = snapshot(table);
+            var connector = new IcebergConnector("cat", catalog, new HadoopFileIO(new Configuration()), Set.of());
+            var registry = new CatalogRegistry(memoryTableStores(), new PostgresCatalogDeploymentRepository(db),
+                    definition -> new ConnectorCatalogHandle(definition, connector), null, null);
+            registry.register(new CatalogDescriptor("cat", CatalogType.CONNECTOR, "iceberg", CatalogState.ACTIVE,
+                    Map.of(), "", Set.of(TENANT)));
+            var resolver = new ConnectorAccessorResolver(registry);
+            var config = new IndexingConfig(directory.resolve("indexes").toUri().toString(), false, null, null);
+            var providers = new IndexEngineRegistry(List.of(new BTreeStrategyProvider()));
+            var serializer = new IndexSerializer(TypeSerializerRegistry.fromStrategies(providers.providers()));
+            try (var builds = new IndexBuildCoordinator(new IndexBuildContext(config, providers,
+                    new IndexStorageManager(), serializer, claims, new MetadataBackedGenerationChecker(indexes),
+                    new DeferredSnapshotPinProvider(indexes, null, resolver), null), null)) {
+                var services = new IndexBuildServices(builds, null);
+                createIndependentIndexes(indexes, services, registry, resolver);
+                var observed = orderedIndexes(indexes.findIndexesByTable(TENANT, "cat", "db", "items"));
+                assertThat(observed).hasSize(2).allSatisfy(index -> {
+                    assertThat(index.state()).isEqualTo(IndexState.READY);
+                    assertThat(index.lastIndexedSnapshotId()).isEqualTo(base);
+                });
+                var first = observed.get(0);
+                var second = observed.get(1);
+                var b = file(table, "b", 23);
+                table.newAppend().appendFile(b).commit();
+                String target = snapshot(table);
+                verifyIndependentCommit(db, indexes, services, resolver, serializer,
+                        new IndependentCommit(first, second, base, target, a, b, table));
+            } finally {
+                registry.shutdown();
+            }
+        }
+    }
+
+    private record IndependentCommit(IndexDescriptor first, IndexDescriptor second, String base,
+            String target, DataFile a, DataFile b, Table table) {}
+
+    private static void createIndependentIndexes(JdbcIndexMetadataStore indexes, IndexBuildServices services,
+            CatalogRegistry registry, ConnectorAccessorResolver resolver) {
+        var actor = new QuerySession("independent-index-builds", Map.of(),
+                new UserIdentity("builder", Set.of(), Map.of(), Instant.EPOCH), TENANT, Optional.empty(),
+                new OtelExecutionTraceContextFactory().capture());
+        for (String name : List.of("deferred_first", "ready_second")) {
+            // Finish each genuine initial build and its snapshot-pin callback
+            // before starting the next. Contention belongs to the later
+            // deliberate online reservation, not fixture initialization.
+            try (var ddl = new IndexDdlExecutor(new IndexDdlContext(indexes, services, registry, resolver), null, null)) {
+                ddl.executeCreateIndex(new CreateIndexStatement(name, Identifier.of("cat", "db", "items"),
+                        List.of("id"), "BTREE", false, Map.of(), true), actor);
+            }
+        }
+    }
+
+    private static void verifyIndependentCommit(DataSource db, JdbcIndexMetadataStore indexes,
+            IndexBuildServices services, ConnectorAccessorResolver resolver, IndexSerializer serializer,
+            IndependentCommit commit) throws Exception {
+        var first = commit.first();
+        var second = commit.second();
+        var prior = indexes.findActiveIndexGeneration(first.indexId()).orElseThrow();
+        var priorPins = originalPinRows(db, first);
+        assertThat(priorPins).isNotEmpty();
+        var reservedAt = Instant.now().truncatedTo(ChronoUnit.MICROS);
+        // Actual concurrent online reservation, still owned by its original
+        // build. Event refresh must not replace/steal that reservation.
+        assertThat(indexes.beginIndexGeneration(first.indexId(), first.generation() + 1,
+                commit.target(), reservedAt, first.updatedAt(), first.state(), first.generation())).isTrue();
+        var ordered = orderedStore(indexes);
+        var context = new IndexCommitContext(ordered, services, resolver);
+        try (var handler = new IndexCommitHandler(context, null,
+                new MaintenanceLeaderElection(new InMemoryDistributedLease(), "independent-index-commit"), 16)) {
+            handler.stopPolling();
+            var replayed = new ArrayList<String>();
+            handler.registerDurableCommitProcessor(event -> replayed.add(event.snapshotId()));
+            var event = event("independent-append", commit.target(), CommitEventType.APPEND,
+                    List.of(commit.b()), List.of());
+            handler.onCommit(event);
+            handler.pollCommitLogOnce();
+            assertThat(replayed).isEmpty();
+            assertThat(commitProcessed(db, event)).isFalse();
+            verifyGeneration(indexes, serializer, first.indexId(), commit.base(), first.generation(),
+                    List.of(commit.a()), 17);
+            assertThat(indexes.findActiveIndexGeneration(first.indexId())).contains(prior);
+            assertThat(originalPinRows(db, first)).containsExactlyElementsOf(priorPins);
+            assertThat(indexes.findIndexGenerationSnapshotReservation(first.indexId(), first.generation() + 1,
+                    commit.target())).contains(reservedAt);
+            verifyGeneration(indexes, serializer, second.indexId(), commit.target(), second.generation() + 1,
+                    List.of(commit.a(), commit.b()), 17, 23);
+            var independent = indexes.findActiveIndexGeneration(second.indexId()).orElseThrow();
+
+            // A later real append must remain behind the pending head.
+            // Replaying the head cannot duplicate the independent generation.
+            var c = file(commit.table(), "c", 31);
+            commit.table().newAppend().appendFile(c).commit();
+            String next = snapshot(commit.table());
+            var later = event("independent-later", next, CommitEventType.APPEND, List.of(c), List.of());
+            handler.onCommit(later);
+            handler.pollCommitLogOnce();
+            assertThat(replayed).isEmpty();
+            assertThat(commitProcessed(db, event)).isFalse();
+            assertThat(commitProcessed(db, later)).isFalse();
+            assertThat(indexes.findActiveIndexGeneration(second.indexId())).contains(independent);
+
+            // The competing owner closes its exact reservation. Only then
+            // may the pending event rebuild that index and acknowledge.
+            assertThat(indexes.failIndexGeneration(first.indexId(), first.generation() + 1, reservedAt,
+                    Instant.now().truncatedTo(ChronoUnit.MICROS), "competing build stopped")).isTrue();
+            // A poll can legally drain both events in one batch once the
+            // head succeeds. Check each intermediate state at the actual
+            // downstream callback, immediately before its durable ACK.
+            handler.registerDurableCommitProcessor(replay -> observeCausalPublication(
+                    db, indexes, serializer, commit, event, later, independent, replay));
+            handler.pollCommitLogOnce();
+            assertThat(commitProcessed(db, event)).isTrue();
+            handler.pollCommitLogOnce();
+            for (var index : List.of(first, second)) {
+                verifyGeneration(indexes, serializer, index.indexId(), next, index.generation() + 2,
+                        List.of(commit.a(), commit.b(), c), 17, 23, 31);
+            }
+            assertThat(commitProcessed(db, later)).isTrue();
+            handler.pollCommitLogOnce();
+            assertThat(replayed).containsExactly(commit.target(), next);
+        }
+    }
+
+    private static void observeCausalPublication(DataSource db, JdbcIndexMetadataStore indexes,
+            IndexSerializer serializer, IndependentCommit commit, CommitEvent head, CommitEvent later,
+            org.pangrova.persistence.indexing.api.metadata.IndexGenerationManifest independent, CommitEvent replay) {
+        try {
+            if (replay.snapshotId().equals(head.snapshotId())) {
+                verifyGeneration(indexes, serializer, commit.first().indexId(), commit.target(),
+                        commit.first().generation() + 1, List.of(commit.a(), commit.b()), 17, 23);
+                assertThat(indexes.findActiveIndexGeneration(commit.second().indexId())).contains(independent);
+                assertThat(commitProcessed(db, head)).isFalse();
+            } else {
+                assertThat(replay.snapshotId()).isEqualTo(later.snapshotId());
+                assertThat(commitProcessed(db, head)).isTrue();
+            }
+            assertThat(commitProcessed(db, later)).isFalse();
+        } catch (Exception failure) {
+            throw new IllegalStateException("Cannot observe causal index publication", failure);
+        }
+    }
+
+    private record PinObservation(String attempt, String snapshot, String state, String owner) {}
+
+    private static List<PinObservation> originalPinRows(DataSource db, IndexDescriptor index) throws Exception {
+        try (var connection = db.getConnection(); var statement = connection.prepareStatement(
+                "SELECT attempt_owner,source_snapshot,state,physical_owner_identity "
+                        + "FROM index_scalar_snapshot_pins WHERE index_id=? AND generation=? ORDER BY attempt_owner")) {
+            statement.setString(1, index.indexId());
+            statement.setInt(2, index.generation());
+            try (var rows = statement.executeQuery()) {
+                var observations = new ArrayList<PinObservation>();
+                while (rows.next()) {
+                    observations.add(new PinObservation(rows.getString(1), rows.getString(2),
+                            rows.getString(3), rows.getString(4)));
+                }
+                return observations;
+            }
+        }
+    }
+
+    private static boolean commitProcessed(DataSource db, CommitEvent event) throws Exception {
+        try (var connection = db.getConnection(); var statement = connection.prepareStatement(
+                "SELECT processed FROM index_commit_log WHERE tenant_id=? AND commit_fingerprint=?")) {
+            statement.setString(1, event.tenantId());
+            statement.setString(2, event.commitFingerprint());
+            try (var rows = statement.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                boolean processed = rows.getBoolean(1);
+                assertThat(rows.next()).isFalse();
+                return processed;
+            }
+        }
+    }
+
+    private static List<IndexDescriptor> orderedIndexes(List<?> indexes) {
+        return indexes.stream().map(IndexDescriptor.class::cast)
+                .sorted(Comparator.comparing(IndexDescriptor::indexName)).toList();
+    }
+
+    /** Only stabilizes the unspecified DB result ordering; all state/IO calls are actual PG. */
+    private static IndexMetadataStore orderedStore(JdbcIndexMetadataStore store) {
+        return (IndexMetadataStore) Proxy.newProxyInstance(IndexMetadataStore.class.getClassLoader(),
+                new Class<?>[] {IndexMetadataStore.class}, (proxy, method, arguments) -> {
+                    try {
+                        var result = method.invoke(store, arguments);
+                        if (method.getName().equals("findIndexesByTable")) {
+                            return orderedIndexes((List<?>) result);
+                        }
+                        return result;
+                    } catch (InvocationTargetException failure) {
+                        throw failure.getCause();
+                    }
+                });
+    }
+
     private static void poll(IndexCommitHandler handler, List<String> replayed, List<String> expected) {
         for (int i = 0; i <= expected.size(); i++) handler.pollCommitLogOnce();
         assertThat(replayed).containsExactlyElementsOf(expected);
@@ -311,13 +533,18 @@ class IndexCommitHistoryReconciliationIntegrationTest {
 
     private static void verify(JdbcIndexMetadataStore indexes, IndexSerializer serializer, String snapshot,
                                int generation, List<DataFile> files, Integer... expected) throws Exception {
-        var descriptor = indexes.findIndex(INDEX).orElseThrow();
+        verifyGeneration(indexes, serializer, INDEX, snapshot, generation, files, expected);
+    }
+
+    private static void verifyGeneration(JdbcIndexMetadataStore indexes, IndexSerializer serializer, String indexId,
+            String snapshot, int generation, List<DataFile> files, Integer... expected) throws Exception {
+        var descriptor = indexes.findIndex(indexId).orElseThrow();
         assertThat(descriptor.state()).isEqualTo(IndexState.READY);
         assertThat(descriptor.generation()).isEqualTo(generation);
-        var active = indexes.findActiveIndexGeneration(INDEX).orElseThrow();
+        var active = indexes.findActiveIndexGeneration(indexId).orElseThrow();
         assertThat(active.sourceSnapshot()).isEqualTo(snapshot);
         assertThat(active.generation()).isEqualTo(generation);
-        var mappings = indexes.getIndexFileMappings(INDEX).stream()
+        var mappings = indexes.getIndexFileMappings(indexId).stream()
                 .filter(mapping -> mapping.generation() == generation).toList();
         assertThat(mappings).extracting(IndexFileMapping::dataFilePath)
                 .containsExactlyInAnyOrderElementsOf(files.stream().map(DataFile::location).toList());

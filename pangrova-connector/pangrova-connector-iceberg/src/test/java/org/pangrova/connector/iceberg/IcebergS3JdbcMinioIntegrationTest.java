@@ -181,8 +181,8 @@ class IcebergS3JdbcMinioIntegrationTest extends ContainerTestBase {
             var support = metadata.getIndexSupport().orElseThrow();
             var files = support.selectedScalarFiles(selection).orElseThrow();
             assertThat(files).hasSize(1).allSatisfy(file -> assertThat(file.path()).isEqualTo(parquetPath));
-            try (var reader = support.getColumnValueReader(selection, files).orElseThrow()) {
-                var rows = reader.readColumns(parquetPath, List.of("id"));
+            try (var reader = support.getColumnValueReader(selection, files).orElseThrow();
+                    var rows = reader.readColumns(parquetPath, List.of("id"))) {
                 assertThat(rows.next()).containsExactly(17L);
                 assertThat(rows.hasNext()).isFalse();
             }

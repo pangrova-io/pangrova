@@ -80,14 +80,25 @@ public final class PaimonRetainedFileScan implements AutoCloseable {
             Iterator<CatalogObjectMembership.Receipt> members, ObjectLocation location,
             Supplier<ObjectStoreAccessorProvider> stores,
             Consumer<PaimonRetainedPublication> requireOwner) throws IOException {
+        return open(accepted, members, location, stores, requireOwner, () -> {});
+    }
+
+    static PaimonRetainedFileScan open(PaimonAcceptedRequest accepted,
+            Iterator<CatalogObjectMembership.Receipt> members, ObjectLocation location,
+            Supplier<ObjectStoreAccessorProvider> stores,
+            Consumer<PaimonRetainedPublication> requireOwner, Runnable checkpoint) throws IOException {
+        checkpoint.run();
         var publication = Objects.requireNonNull(accepted, "accepted publication").accepted();
         var owner = Objects.requireNonNull(requireOwner, "retained owner validation");
         PaimonCatalogAppendSession.requireRetainedRoute(publication.root().scope(), location);
         owner.accept(publication);
-        var input = PaimonCatalogAppendSession.openAccepted(accepted, members, location, stores);
+        checkpoint.run();
+        var input = PaimonCatalogAppendSession.openAccepted(accepted, members, location, stores, checkpoint);
         try {
-            var prepared = prepare(accepted, input, location);
+            checkpoint.run();
+            var prepared = prepare(accepted, input, location, checkpoint);
             owner.accept(publication);
+            checkpoint.run();
             return new PaimonRetainedFileScan(input, prepared, publication, owner);
         } catch (IOException | RuntimeException | Error failure) {
             try {
@@ -238,25 +249,34 @@ public final class PaimonRetainedFileScan implements AutoCloseable {
     }
 
     private static Prepared prepare(PaimonAcceptedRequest accepted, PaimonCatalogAppendSession.AcceptedInput input,
-            ObjectLocation location) throws IOException {
+            ObjectLocation location, Runnable checkpoint) throws IOException {
+        checkpoint.run();
         Snapshot snapshot = input.loader().load().orElseThrow();
+        checkpoint.run();
         var bound = PaimonRetainedSchema.open(input.head(), accepted.accepted().root().schemaFingerprint(), snapshot,
                 input.io(), PaimonAppendManifestClosure.Budget.maximum());
-        var verified = PaimonCatalogAppendSession.requireAcceptedClosure(accepted, input, snapshot, bound);
+        checkpoint.run();
+        var verified = PaimonCatalogAppendSession.requireAcceptedClosure(accepted, input, snapshot, bound, checkpoint);
+        checkpoint.run();
         var table = FileStoreTableFactory.create(input.io(), new Path(input.head().tableRoot()), bound.schema(),
                 PaimonCatalogAppendSession.environment(input.loader(), null));
         var builder = table.newReadBuilder();
-        var splits = reconcile(accepted.accepted(), snapshot, verified, builder.newScan().plan().splits(), location);
+        checkpoint.run();
+        var splits = reconcile(accepted.accepted(), snapshot, verified, builder.newScan().plan().splits(), location,
+                checkpoint);
+        checkpoint.run();
         return Prepared.of(table, builder, splits);
     }
 
     private static List<File> reconcile(PaimonRetainedPublication accepted, Snapshot snapshot,
             PaimonSnapshotCommitPolicy.AppendSelection verified, List<org.apache.paimon.table.source.Split> sdk,
-            ObjectLocation location) throws IOException {
+            ObjectLocation location, Runnable checkpoint) throws IOException {
+        checkpoint.run();
         var primary = new HashMap<>(verified.dataFiles());
         var receipts = new HashMap<String, IndexedReceipt>();
         long ordinal = 0;
         for (var receipt : verified.receipts()) {
+            checkpoint.run();
             if (primary.containsKey(receipt.uri())) receipts.put(receipt.uri(), new IndexedReceipt(receipt, ordinal));
             ordinal++;
         }
@@ -264,6 +284,7 @@ public final class PaimonRetainedFileScan implements AutoCloseable {
                 a.getBytes(StandardCharsets.UTF_8), b.getBytes(StandardCharsets.UTF_8)));
         long rows = 0;
         for (var rawSplit : sdk) {
+            checkpoint.run();
             var data = requireOrdinarySplit(rawSplit, accepted.snapshot());
             var files = data.dataFiles();
             var rawFiles = data.convertToRawFiles().orElseThrow();
@@ -272,6 +293,7 @@ public final class PaimonRetainedFileScan implements AutoCloseable {
             }
             long splitRows = 0;
             for (int i = 0; i < files.size(); i++) {
+                checkpoint.run();
                 var metadata = files.get(i);
                 var raw = rawFiles.get(i);
                 var declared = primary.remove(raw.path());

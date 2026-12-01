@@ -54,6 +54,7 @@ public final class S3VersionedMultipartFixture implements AutoCloseable {
     private int versionSequence;
     private volatile boolean acknowledgeChecksum = true;
     private volatile boolean omitPutVersion;
+    private volatile boolean omitCurrentHeadVersion;
     private volatile boolean acknowledgeVersion = true;
     private volatile boolean encryptionAvailable = true;
     private volatile long largestRange;
@@ -126,6 +127,9 @@ public final class S3VersionedMultipartFixture implements AutoCloseable {
 
     /** Omit only the immediate ordinary PUT receipt, not the exact historical metadata. */
     public void omitPutVersion(boolean value) { omitPutVersion = value; }
+
+    /** Test-only positive current metadata response without an immutable version header. */
+    public void omitCurrentHeadVersion(boolean value) { omitCurrentHeadVersion = value; }
 
     public record Request(String method, String path, String query, String authorization, long rangeBytes) {}
 
@@ -299,6 +303,9 @@ public final class S3VersionedMultipartFixture implements AutoCloseable {
             return;
         }
         metadata(exchange, object);
+        if (omitCurrentHeadVersion && value(query, "versionId") == null) {
+            exchange.getResponseHeaders().remove("x-amz-version-id");
+        }
         exchange.getResponseHeaders().set("Content-Length", Long.toString(object.size()));
         exchange.sendResponseHeaders(200, -1);
     }

@@ -49,7 +49,7 @@ class TaskResourceSubmitErrorTest {
     }
 
     @Test
-    void submitTask_invalidChecksumReturnsBadRequestBeforeAdmission() throws Exception {
+    void submitTaskInvalidChecksumReturnsBadRequestBeforeAdmission() throws Exception {
         var canonical =
                 org.pangrova.testing.testkit.CanonicalTaskRequestTestFixture.builder(
                         "task-1", "query-1", 0, 1,
@@ -70,7 +70,7 @@ class TaskResourceSubmitErrorTest {
     }
 
     @Test
-    void submitTask_missingGrantReturnsBadRequestBeforeAdmission() throws Exception {
+    void submitTaskMissingGrantReturnsBadRequestBeforeAdmission() throws Exception {
         var canonical = org.pangrova.testing.testkit.CanonicalTaskRequestTestFixture.builder(
                 "task-1", "query-1", 0, 1, org.pangrova.protocol.v2.TaskKind.TASK_KIND_READ,
                 "plan-fragment".getBytes(java.nio.charset.StandardCharsets.UTF_8)).clearResourceGrant().build();
@@ -86,7 +86,7 @@ class TaskResourceSubmitErrorTest {
     }
 
     @Test
-    void submitTask_internalSigningFailureRemainsServerErrorBeforeAdmission() throws Exception {
+    void submitTaskInternalSigningFailureRemainsServerErrorBeforeAdmission() throws Exception {
         var canonical = org.pangrova.testing.testkit.CanonicalTaskRequestTestFixture.builder(
                 "task-1", "query-1", 0, 1, org.pangrova.protocol.v2.TaskKind.TASK_KIND_READ,
                 "plan-fragment".getBytes(java.nio.charset.StandardCharsets.UTF_8))
@@ -107,7 +107,7 @@ class TaskResourceSubmitErrorTest {
     }
 
     @Test
-    void submitTask_validCdcRequestRequiresInstalledBackend() throws Exception {
+    void submitTaskValidCdcRequestRequiresInstalledBackend() throws Exception {
         var request = CanonicalTaskRequestTestFixture.builder(
                 "cdc-task", "cdc-job", 0, 1, TaskKind.TASK_KIND_CDC_INGEST, new byte[0]);
         request.setAttempt(request.getAttempt().toBuilder()
@@ -117,6 +117,7 @@ class TaskResourceSubmitErrorTest {
                 .setStreamId("orders")
                 .setTenantId(request.getSecurity().getTenantId())
                 .setSourceOwnershipEpoch("epoch-1")
+                .setSourceIncarnation("fixture-physical-source")
                 .setSourceProvider("kafka")
                 .setFormatId("debezium-json")
                 .setTargetTableUuid("00000000-0000-0000-0000-000000000001")
@@ -136,7 +137,7 @@ class TaskResourceSubmitErrorTest {
     }
 
     @Test
-    void submitTask_nullRequest_returnsBadRequest() {
+    void submitTaskNullRequestReturnsBadRequest() {
         Response response = resource.submitTask(null, null).toCompletableFuture().join();
         assertThat(response.getStatus()).isEqualTo(400);
     }

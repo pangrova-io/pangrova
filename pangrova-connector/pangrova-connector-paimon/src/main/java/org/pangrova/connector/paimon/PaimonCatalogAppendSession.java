@@ -201,9 +201,18 @@ public final class PaimonCatalogAppendSession {
     /** Reuse the same admitted closure for ordinary rows and manifest-derived metadata. */
     static PaimonSnapshotCommitPolicy.AppendSelection requireAcceptedClosure(PaimonAcceptedRequest accepted,
             AcceptedInput selected, Snapshot snapshot, PaimonRetainedSchema.Bound bound) throws IOException {
-        var verified = PaimonSnapshotCommitPolicy.appendSelection(selected.head(), snapshot, bound, selected.io());
+        return requireAcceptedClosure(accepted, selected, snapshot, bound, () -> {});
+    }
+
+    static PaimonSnapshotCommitPolicy.AppendSelection requireAcceptedClosure(PaimonAcceptedRequest accepted,
+            AcceptedInput selected, Snapshot snapshot, PaimonRetainedSchema.Bound bound, Runnable checkpoint)
+            throws IOException {
+        var verified = PaimonSnapshotCommitPolicy.appendSelection(
+                selected.head(), snapshot, bound, selected.io(), checkpoint);
         var scope = accepted.accepted().root().scope();
-        String actual = CatalogObjectMembership.retained(scope, verified.receipts().iterator()).digest(scope);
+        String actual = CatalogObjectMembership.retained(scope,
+                checkpointed(verified.receipts().iterator(), checkpoint)).digest(scope);
+        checkpoint.run();
         if (!Sha256Digests.equalSha256(actual, accepted.accepted().membershipSha256())) {
             throw new IOException("Paimon read differs from the accepted manifest closure");
         }
@@ -242,15 +251,37 @@ public final class PaimonCatalogAppendSession {
 
     static AcceptedInput openAccepted(PaimonAcceptedRequest accepted, Iterator<CatalogObjectMembership.Receipt> members,
             ObjectLocation location, Supplier<ObjectStoreAccessorProvider> stores) throws IOException {
+        return openAccepted(accepted, members, location, stores, () -> {});
+    }
+
+    static AcceptedInput openAccepted(PaimonAcceptedRequest accepted, Iterator<CatalogObjectMembership.Receipt> members,
+            ObjectLocation location, Supplier<ObjectStoreAccessorProvider> stores, Runnable checkpoint)
+            throws IOException {
+        checkpoint.run();
         var proof = accepted.accepted();
         var root = proof.root();
         requireRetainedRoute(root.scope(), location);
         var head = head(root, proof.revision(), proof.snapshot());
         var loader = PaimonOriginalAppendParent.from(head, root, root.schemaFingerprint(), Optional.of(accepted));
-        var inventory = retained(root.scope(), location, members);
+        var inventory = retained(root.scope(), location, checkpointed(members, checkpoint));
+        checkpoint.run();
         var io = owned(stores, owner -> PaimonSharedObjectFileIO.published(root.scope().tableRoot(), location,
                 owner, inventory, loader));
         return new AcceptedInput(head, loader, io);
+    }
+
+    /** Borrow the qualification owner's checkpoint while consuming a private immutable receipt iterator. */
+    static <T> Iterator<T> checkpointed(Iterator<T> source, Runnable checkpoint) {
+        return new Iterator<>() {
+            @Override public boolean hasNext() {
+                checkpoint.run();
+                return source.hasNext();
+            }
+
+            @Override public T next() {
+                return source.next();
+            }
+        };
     }
 
     static CatalogEnvironment environment(SnapshotLoader parent, PaimonPreparedAppendCommit callback) {

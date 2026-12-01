@@ -1,9 +1,12 @@
 package org.pangrova.streaming.cdc;
 
+import org.pangrova.connector.api.commit.CdcCommitEventTimeEvidence;
 import org.pangrova.connector.api.commit.CdcCommitEventTimeEvidence.RangeEvidence;
+import org.pangrova.common.cdc.CdcSourceIncarnation;
 import org.pangrova.common.api.annotation.Experimental;
 
 import java.util.List;
+import java.util.Objects;
 
 /** Actual bounded-range ingestion result; it is not proof of catalog publication. */
 @Experimental
@@ -11,14 +14,16 @@ public record CdcRangeIngestResult(
         long consumedRecordCount,
         long decodedEnvelopeCount,
         List<byte[]> commitFragments,
-        List<RangeEvidence> rangeEvidence) {
+        CdcCommitEventTimeEvidence eventTimeEvidence,
+        CdcSourceIncarnation observedPhysicalSource) {
 
     public CdcRangeIngestResult {
         if (consumedRecordCount < 0 || decodedEnvelopeCount < 0) {
             throw new IllegalArgumentException("CDC ingest counts must be non-negative");
         }
-        rangeEvidence = List.copyOf(rangeEvidence);
-        requireEvidenceCounts(rangeEvidence, consumedRecordCount, decodedEnvelopeCount);
+        Objects.requireNonNull(observedPhysicalSource, "actual observed CDC physical source");
+        Objects.requireNonNull(eventTimeEvidence, "actual CDC event-time evidence");
+        requireEvidenceCounts(eventTimeEvidence.ranges(), consumedRecordCount, decodedEnvelopeCount);
         commitFragments = commitFragments == null
                 ? List.of()
                 : commitFragments.stream().map(byte[]::clone).toList();

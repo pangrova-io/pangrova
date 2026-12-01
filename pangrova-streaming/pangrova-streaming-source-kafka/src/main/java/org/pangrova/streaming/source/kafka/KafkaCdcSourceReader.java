@@ -1,5 +1,6 @@
 package org.pangrova.streaming.source.kafka;
 
+import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRebalanceListener;
@@ -13,8 +14,10 @@ import org.apache.kafka.common.KafkaException;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.errors.TimeoutException;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
+import org.pangrova.common.cdc.CdcSourceInventory;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.SourceUnavailableException;
+import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
 import org.pangrova.streaming.api.source.CdcSourceReader;
 import org.pangrova.streaming.api.source.CdcInitialPosition;
@@ -29,6 +32,7 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Objects;
 import java.util.Set;
@@ -43,8 +47,12 @@ import java.util.Properties;
 final class KafkaCdcSourceReader implements CdcSourceReader {
 
     private static final Logger LOG = LoggerFactory.getLogger(KafkaCdcSourceReader.class);
+    private static final Duration INVENTORY_TIMEOUT = Duration.ofSeconds(30);
+    private static final Duration CLOSE_TIMEOUT = Duration.ofSeconds(5);
 
     private final Consumer<byte[], byte[]> consumer;
+    private final Admin admin;
+    private final KafkaSourceInventoryObserver.ConsumerClusterWitness clusterWitness;
     private final String topic;
     private final InitialOffsetPolicy initialPolicy;
     // One pipeline thread owns the consumer, its explicit assignment and the next handed positions.
@@ -58,14 +66,20 @@ final class KafkaCdcSourceReader implements CdcSourceReader {
      * Kafka itself is never allowed to silently reset a known position.
      */
     KafkaCdcSourceReader(String bootstrapServers, String topic, String groupId, Map<String, String> extraConfig) {
-        this(topic, initialPolicy(extraConfig), openConsumer(bootstrapServers, topic, groupId, extraConfig));
+        this(topic, initialPolicy(extraConfig), openClients(bootstrapServers, topic, groupId, extraConfig));
     }
 
-    /** Same source contract with an explicitly supplied SDK consumer, used by local deterministic tests. */
+    /** Deterministic SDK consumer tests; deliberately no physical RPC attestation. */
     KafkaCdcSourceReader(String topic, InitialOffsetPolicy initialPolicy, Consumer<byte[], byte[]> consumer) {
+        this(topic, initialPolicy, new SourceClients(consumer, null, null));
+    }
+
+    private KafkaCdcSourceReader(String topic, InitialOffsetPolicy initialPolicy, SourceClients clients) {
         this.topic = Objects.requireNonNull(topic, "topic");
         this.initialPolicy = Objects.requireNonNull(initialPolicy, "initialPolicy");
-        this.consumer = Objects.requireNonNull(consumer, "consumer");
+        this.consumer = Objects.requireNonNull(clients.consumer(), "consumer");
+        this.admin = clients.admin();
+        this.clusterWitness = clients.clusterWitness();
         try {
             this.consumer.subscribe(List.of(topic), new ConsumerRebalanceListener() {
                 @Override
@@ -85,11 +99,9 @@ final class KafkaCdcSourceReader implements CdcSourceReader {
                 }
             });
         } catch (RuntimeException | Error failure) {
-            try {
-                consumer.close();
-            } catch (RuntimeException | Error cleanup) {
-                failure.addSuppressed(cleanup);
-            }
+            ResourceCloser.closeAll(failure,
+                    ResourceCloser.present(admin, resource -> resource.close(CLOSE_TIMEOUT)),
+                    () -> consumer.close(CLOSE_TIMEOUT));
             if (failure instanceof Error fatal) {
                 throw fatal;
             }
@@ -110,17 +122,47 @@ final class KafkaCdcSourceReader implements CdcSourceReader {
         props.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, "false");
         // The reader explicitly chooses positions. A later retention/truncation must surface as an error.
         props.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "none");
+        // A missing configured physical source must never be silently created.
+        props.put(ConsumerConfig.ALLOW_AUTO_CREATE_TOPICS_CONFIG, "false");
         return props;
     }
 
-    private static Consumer<byte[], byte[]> openConsumer(String servers, String topic, String groupId,
+    private static SourceClients openClients(String servers, String topic, String groupId,
             Map<String, String> extraConfig) {
+        Consumer<byte[], byte[]> consumer = null;
+        Admin admin = null;
+        var witness = new KafkaSourceInventoryObserver.ConsumerClusterWitness();
         try {
-            return new KafkaConsumer<>(consumerProperties(servers, groupId, extraConfig));
-        } catch (RuntimeException failure) {
+            // The actual data consumer supplies its own official cluster callback;
+            // a second metadata-only consumer cannot prove this reader's identity.
+            consumer = new KafkaConsumer<>(consumerProperties(servers, groupId, extraConfig),
+                    new ByteArrayDeserializer(), witness);
+            admin = Admin.create(KafkaSourceInventoryObserver.adminProperties(servers,
+                    extraConfig == null ? Map.of() : extraConfig));
+            return new SourceClients(consumer, admin, witness);
+        } catch (RuntimeException | Error failure) {
+            ResourceCloser.closeAll(failure,
+                    ResourceCloser.present(admin, resource -> resource.close(CLOSE_TIMEOUT)),
+                    ResourceCloser.present(consumer, resource -> resource.close(CLOSE_TIMEOUT)));
+            if (failure instanceof Error fatal) {
+                throw fatal;
+            }
             throw new SourceUnavailableException(PangrovaErrorCode.STREAM_SOURCE_UNAVAILABLE,
-                    "Failed to create Kafka consumer for topic=" + topic, failure);
+                    "Failed to create Kafka source clients for topic=" + topic, failure);
         }
+    }
+
+    private record SourceClients(Consumer<byte[], byte[]> consumer, Admin admin,
+            KafkaSourceInventoryObserver.ConsumerClusterWitness clusterWitness) {}
+
+    @Override
+    public Optional<CdcSourceInventory> exactInventory() {
+        if (admin == null) {
+            // Only the explicitly injected deterministic test consumer lacks RPC attestation.
+            return Optional.empty();
+        }
+        return Optional.of(KafkaSourceInventoryObserver.observe(admin, consumer,
+                clusterWitness::clusterId, topic, INVENTORY_TIMEOUT));
     }
 
     static InitialOffsetPolicy initialPolicy(Map<String, String> extraConfig) {
@@ -533,6 +575,8 @@ final class KafkaCdcSourceReader implements CdcSourceReader {
 
     @Override
     public void close() {
-        consumer.close();
+        ResourceCloser.closeAll(null,
+                ResourceCloser.present(admin, resource -> resource.close(CLOSE_TIMEOUT)),
+                () -> consumer.close(CLOSE_TIMEOUT));
     }
 }

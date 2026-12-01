@@ -1,6 +1,8 @@
 package org.pangrova.coordinator.streaming;
 
 import org.junit.jupiter.api.Test;
+import org.pangrova.common.cdc.CdcSourceInventory;
+import org.pangrova.common.cdc.CdcSourceInventory.PartitionExtent;
 import org.pangrova.common.exception.StaleEpochException;
 import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
 import org.pangrova.coordinator.testinfra.CoordinatorWriteReceiptFixtures;
@@ -55,6 +57,11 @@ class CdcCommittedOffsetReceiptIntegrationTest extends ContainerTestBase {
         var offsets = new JdbcStreamOffsetStore(db);
         var journal = new JdbcWriteCommitJournal(db);
         assertThat(states.createState(stream)).isTrue();
+        var otherTopic = new TopicPartitionOffset("shipments", 0);
+        var baseline = Map.of(FIRST, 0L, SECOND, 0L, otherTopic, 0L);
+        assertThat(CoordinatorWriteReceiptFixtures.initializeFixtureSource(db, stream,
+                new PartitionExtent("orders", 0, 0, 9), new PartitionExtent("orders", 1, 0, 6),
+                new PartitionExtent("shipments", 0, 0, 10))).isEqualTo(baseline);
         var predecessor = CoordinatorWriteReceiptFixtures.committedCdc(db, stream,
                 List.of(new CdcSourceCommitIdentity.OffsetRange("orders", 1, 0, 3),
                         new CdcSourceCommitIdentity.OffsetRange("shipments", 0, 0, 9)));
@@ -63,18 +70,17 @@ class CdcCommittedOffsetReceiptIntegrationTest extends ContainerTestBase {
         journal.recordIntent(intent);
         assertThatThrownBy(() -> offsets.acknowledgeCommitted(stream, intent.commitFingerprint()))
                 .hasMessageContaining("No exact committed CDC receipt");
-        assertThat(offsets.loadOffsets(stream.streamName())).isEmpty();
+        assertThat(offsets.loadOffsets(stream.streamName())).isEqualTo(baseline);
 
         journal.markCommitted(intent.queryId());
         // The first interval can advance but the second has a gap; neither is persisted.
         assertThatThrownBy(() -> offsets.acknowledgeCommitted(stream, intent.commitFingerprint()))
                 .hasMessageContaining("has a gap");
-        assertThat(offsets.loadOffsets(stream.streamName())).isEmpty();
+        assertThat(offsets.loadOffsets(stream.streamName())).isEqualTo(baseline);
 
         // Recover genuinely committed predecessor progress through the same authority.
-        var otherTopic = new TopicPartitionOffset("shipments", 0);
         assertThat(offsets.acknowledgeCommitted(stream, predecessor))
-                .containsExactlyInAnyOrderEntriesOf(Map.of(SECOND, 3L, otherTopic, 9L));
+                .containsExactlyInAnyOrderEntriesOf(Map.of(FIRST, 0L, SECOND, 3L, otherTopic, 9L));
         var expected = Map.of(FIRST, 4L, SECOND, 6L, otherTopic, 9L);
         var ready = new CountDownLatch(2);
         var peers = Executors.newFixedThreadPool(2);
@@ -137,7 +143,9 @@ class CdcCommittedOffsetReceiptIntegrationTest extends ContainerTestBase {
         var latest = new CdcInitialPosition(Origin.LATEST, 2, 10, 10);
         var earliest = new CdcInitialPosition(Origin.EARLIEST, 3, 7, 3);
         var initial = Map.of(FIRST, latest, SECOND, earliest);
-        assertThat(offsets.initializePositions(stream, initial))
+        var observedInitial = CoordinatorWriteReceiptFixtures.fixtureInventory(stream, List.of(
+                new PartitionExtent("orders", 0, 2, 10), new PartitionExtent("orders", 1, 3, 7)));
+        assertThat(offsets.freezeObservedPositions(stream, observedInitial, initial))
                 .containsExactlyInAnyOrderEntriesOf(Map.of(FIRST, 10L, SECOND, 3L));
         var originalEvidence = initialEvidence(db, stream, FIRST);
         assertThat(originalEvidence).contains("\"origin\": \"LATEST\"", "\"nextOffset\": 10");
@@ -148,7 +156,10 @@ class CdcCommittedOffsetReceiptIntegrationTest extends ContainerTestBase {
         journal.markCommitted(receipt.queryId());
         assertThat(offsets.acknowledgeCommitted(stream, receipt.commitFingerprint()))
                 .containsExactlyInAnyOrderEntriesOf(Map.of(FIRST, 15L, SECOND, 3L));
-        assertThat(offsets.initializePositions(stream, Map.of(
+        var expanded = CoordinatorWriteReceiptFixtures.fixtureInventory(stream, List.of(
+                new PartitionExtent("orders", 0, 2, 100), new PartitionExtent("orders", 1, 3, 7),
+                new PartitionExtent("orders", 2, 0, 9)));
+        assertThat(offsets.freezeObservedPositions(stream, expanded, Map.of(
                 FIRST, new CdcInitialPosition(Origin.LATEST, 2, 100, 100),
                 OTHER, new CdcInitialPosition(Origin.GROUP_COMMITTED, 0, 9, 4))))
                 .containsExactlyInAnyOrderEntriesOf(Map.of(FIRST, 15L, SECOND, 3L, OTHER, 4L));
@@ -156,37 +167,39 @@ class CdcCommittedOffsetReceiptIntegrationTest extends ContainerTestBase {
         assertThat(initialEvidence(db, stream, OTHER)).contains("\"origin\": \"GROUP_COMMITTED\"");
         var replacement = stream.withReacquisition("replacement");
         states.saveStateIfEpoch(replacement, stream.epoch());
-        assertThatThrownBy(() -> offsets.initializePositions(stream, initial)).isInstanceOf(StaleEpochException.class);
-        assertThat(offsets.initializePositions(replacement, initial))
+        assertThatThrownBy(() -> offsets.freezeObservedPositions(stream, expanded, initial)).isInstanceOf(StaleEpochException.class);
+        assertThat(offsets.freezeObservedPositions(replacement, expanded, initial))
                 .containsExactlyInAnyOrderEntriesOf(Map.of(FIRST, 15L, SECOND, 3L, OTHER, 4L));
 
-        // A known original publication must recover; an initial policy may not skip it.
+        // A new current unknown intent is not admitted. Historical originals are
+        // separately exercised through a data-bearing V234 -> V235 migration.
         var recovering = stream();
         assertThat(states.createState(recovering)).isTrue();
-        var pending = intent(recovering, List.of(new CdcSourceCommitIdentity.OffsetRange("orders", 0, 0, 4)));
-        journal.recordIntent(pending);
-        assertThatThrownBy(() -> offsets.initializePositions(recovering, initial))
-                .hasMessageContaining("original partition receipt must be reconciled");
+        var unknownSource = new CdcSourceCommitIdentity(recovering.streamName(), recovering.checkpointId(),
+                List.of(new CdcSourceCommitIdentity.OffsetRange("orders", 0, 0, 4)),
+                Optional.empty(), Optional.empty(), Optional.empty());
+        var unknown = CoordinatorWriteReceiptFixtures.cdcIntent(recovering, unknownSource);
+        assertThatThrownBy(() -> journal.recordIntent(unknown)).hasRootCauseInstanceOf(SQLException.class);
+        assertThat(journal.findCdcCheckpoint(recovering.tenantId(), recovering.streamName(),
+                recovering.checkpointId())).isEmpty();
         assertThat(offsets.loadOffsets(recovering.streamName())).isEmpty();
-        journal.markCommitted(pending.queryId());
-        assertThatThrownBy(() -> offsets.initializePositions(recovering, initial))
-                .hasMessageContaining("original partition receipt must be reconciled");
-        assertThat(offsets.acknowledgeCommitted(recovering, pending.commitFingerprint()))
-                .containsExactlyEntriesOf(Map.of(FIRST, 4L));
-        assertThat(offsets.initializePositions(recovering, initial))
-                .containsExactlyInAnyOrderEntriesOf(Map.of(FIRST, 4L, SECOND, 3L));
-        assertThat(initialEvidence(db, recovering, FIRST)).isNull();
+        assertThat(offsets.freezeObservedPositions(recovering, observedInitial, initial))
+                .containsExactlyInAnyOrderEntriesOf(Map.of(FIRST, 10L, SECOND, 3L));
 
         // Two independently connected owners of the same current revision race initial observations.
         var race = stream();
         assertThat(states.createState(race)).isTrue();
-        var other = Map.of(FIRST, new CdcInitialPosition(Origin.LATEST, 2, 20, 20),
-                SECOND, new CdcInitialPosition(Origin.EARLIEST, 5, 9, 5));
+        var raceInventory = CoordinatorWriteReceiptFixtures.fixtureInventory(race, List.of(
+                new PartitionExtent("orders", 0, 0, 100), new PartitionExtent("orders", 1, 0, 100)));
+        var firstChoice = Map.of(FIRST, new CdcInitialPosition(Origin.GROUP_COMMITTED, 0, 100, 10),
+                SECOND, new CdcInitialPosition(Origin.GROUP_COMMITTED, 0, 100, 3));
+        var other = Map.of(FIRST, new CdcInitialPosition(Origin.GROUP_COMMITTED, 0, 100, 20),
+                SECOND, new CdcInitialPosition(Origin.GROUP_COMMITTED, 0, 100, 5));
         var ready = new CountDownLatch(2);
         var peers = Executors.newFixedThreadPool(2);
         try {
-            var left = peers.submit(() -> initializeTogether(db, race, initial, ready));
-            var right = peers.submit(() -> initializeTogether(db, race, other, ready));
+            var left = peers.submit(() -> initializeTogether(db, race, raceInventory, firstChoice, ready));
+            var right = peers.submit(() -> initializeTogether(db, race, raceInventory, other, ready));
             var winner = left.get(10, TimeUnit.SECONDS);
             assertThat(right.get(10, TimeUnit.SECONDS)).isEqualTo(winner);
             assertThat(winner).isIn(Map.of(FIRST, 10L, SECOND, 3L), Map.of(FIRST, 20L, SECOND, 5L));
@@ -200,8 +213,8 @@ class CdcCommittedOffsetReceiptIntegrationTest extends ContainerTestBase {
         assertThat(offsets.loadOffsets(race.streamName())).isEmpty();
         var fresh = race.toBuilder().checkpointId("replacement-" + UUID.randomUUID()).build();
         assertThat(states.createState(fresh)).isTrue();
-        assertThatThrownBy(() -> offsets.initializePositions(race, initial)).isInstanceOf(StaleEpochException.class);
-        assertThat(offsets.initializePositions(fresh, other))
+        assertThatThrownBy(() -> offsets.freezeObservedPositions(race, raceInventory, firstChoice)).isInstanceOf(StaleEpochException.class);
+        assertThat(offsets.freezeObservedPositions(fresh, raceInventory, other))
                 .containsExactlyInAnyOrderEntriesOf(Map.of(FIRST, 20L, SECOND, 5L));
     }
 
@@ -211,6 +224,7 @@ class CdcCommittedOffsetReceiptIntegrationTest extends ContainerTestBase {
         var state = stream();
         assertThat(new JdbcStreamStateStore(db).createState(state)).isTrue();
         var offsets = new JdbcStreamOffsetStore(db);
+        CoordinatorWriteReceiptFixtures.initializeFixtureSource(db, state, new PartitionExtent("orders", 0, 0, 25));
         String receipt = CoordinatorWriteReceiptFixtures.committedCdc(db, state,
                 List.of(new CdcSourceCommitIdentity.OffsetRange("orders", 0, 0, 25)));
         var acknowledge = new FutureTask<>(() -> offsets.acknowledgeCommitted(state, receipt));
@@ -232,7 +246,7 @@ class CdcCommittedOffsetReceiptIntegrationTest extends ContainerTestBase {
         } finally {
             acknowledge.cancel(true);
         }
-        assertThat(offsets.loadOffsets(state.streamName())).isEmpty();
+        assertThat(offsets.loadOffsets(state.streamName())).containsExactlyEntriesOf(Map.of(FIRST, 0L));
     }
 
     private static void awaitBlockingOn(DataSource db, int blocker) throws SQLException, InterruptedException {
@@ -258,6 +272,8 @@ class CdcCommittedOffsetReceiptIntegrationTest extends ContainerTestBase {
         try (var connection = db.getConnection(); var statement = connection.createStatement()) {
             statement.execute("ALTER TABLE ingestion_stream_offsets ADD CHECK (committed_offset < 500)");
         }
+        CoordinatorWriteReceiptFixtures.initializeFixtureSource(db, state,
+                new PartitionExtent("orders", 0, 0, 300), new PartitionExtent("orders", 1, 0, 500));
         String predecessor = CoordinatorWriteReceiptFixtures.committedCdc(db, state,
                 List.of(new CdcSourceCommitIdentity.OffsetRange("orders", 0, 0, 100)));
         offsets.acknowledgeCommitted(state, predecessor);
@@ -266,7 +282,150 @@ class CdcCommittedOffsetReceiptIntegrationTest extends ContainerTestBase {
                         new CdcSourceCommitIdentity.OffsetRange("orders", 1, 0, 500)));
         assertThatThrownBy(() -> offsets.acknowledgeCommitted(state, rejected))
                 .isInstanceOf(StreamingStoreException.class).hasCauseInstanceOf(SQLException.class);
-        assertThat(offsets.loadOffsets(state.streamName())).containsExactlyEntriesOf(Map.of(FIRST, 100L));
+        assertThat(offsets.loadOffsets(state.streamName())).containsExactlyInAnyOrderEntriesOf(Map.of(FIRST, 100L, SECOND, 0L));
+    }
+
+    @Test
+    void historicalUnknownReceiptCanSettleButCannotReassociateItsCheckpoint() throws Exception {
+        verifyHistoricalSourceUpgrade(org.pangrova.testing.testkit.postgres.SharedPostgresContainer
+                .isolatedDataSource("cdc_physical_upgrade"), "classpath:db/migration");
+    }
+
+    static void verifyHistoricalSourceUpgrade(DataSource db, String location) throws Exception {
+        var oldFlyway = org.flywaydb.core.Flyway.configure().dataSource(db).locations(location).target("234").load();
+        assertThat(oldFlyway.migrate().migrationsExecuted).isEqualTo(220);
+        var states = new JdbcStreamStateStore(db);
+        var historical = stream();
+        var offsetOnly = stream();
+        var empty = stream();
+        assertThat(states.createState(historical)).isTrue();
+        assertThat(states.createState(offsetOnly)).isTrue();
+        assertThat(states.createState(empty)).isTrue();
+        var source = new CdcSourceCommitIdentity(historical.streamName(), historical.checkpointId(),
+                List.of(new CdcSourceCommitIdentity.OffsetRange("orders", 0, 0, 4)),
+                Optional.empty(), Optional.empty(), Optional.empty());
+        var original = CoordinatorWriteReceiptFixtures.cdcIntent(historical, source);
+        insertHistoricalPendingReceipt(db, original);
+        try (var connection = db.getConnection(); var statement = connection.prepareStatement("""
+                INSERT INTO ingestion_stream_offsets (stream_name,topic,partition_id,committed_offset,updated_at)
+                VALUES (?, 'orders', 0, 4, now())
+                """)) {
+            statement.setString(1, offsetOnly.streamName());
+            assertThat(statement.executeUpdate()).isEqualTo(1);
+        }
+        var flyway = org.flywaydb.core.Flyway.configure().dataSource(db).locations(location).target("235").load();
+        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(1);
+        assertThat(flyway.migrate().migrationsExecuted).isZero();
+        var offsets = new JdbcStreamOffsetStore(db);
+        var journal = new JdbcWriteCommitJournal(db);
+        var inventory = CoordinatorWriteReceiptFixtures.fixtureInventory(historical,
+                List.of(new PartitionExtent("orders", 0, 0, 4)));
+        var zero = Map.of(FIRST, new CdcInitialPosition(Origin.EARLIEST, 0, 4, 0));
+
+        assertThat(journal.getEntry(original.queryId()).orElseThrow().cdcSource()).isEqualTo(source);
+        assertThat(journal.getReceipt(original.queryId())).isEmpty();
+        assertThatThrownBy(() -> offsets.freezeObservedPositions(historical, inventory, zero))
+                .hasStackTraceContaining("cannot reassociate unknown or different physical source progress");
+        assertThat(journal.recordIntent(original))
+                .isEqualTo(org.pangrova.persistence.query.api.enums.WriteCommitState.PENDING);
+        journal.markCommitted(original.queryId());
+        assertThat(offsets.acknowledgeCommitted(historical, original.commitFingerprint()))
+                .containsExactlyEntriesOf(Map.of(FIRST, 4L));
+        assertThat(journal.getReceipt(original.queryId()).orElseThrow().cdcSource().physicalSource()).isEmpty();
+        assertThat(initialEvidence(db, historical, FIRST)).isNull();
+        assertThatThrowingUnknownProgress(offsets, historical, inventory);
+        assertThatThrowingUnknownProgress(offsets, offsetOnly, inventory);
+        assertThat(initialEvidence(db, offsetOnly, FIRST)).isNull();
+        assertThat(offsets.freezeObservedPositions(empty, inventory, zero)).containsExactlyEntriesOf(Map.of(FIRST, 0L));
+        assertThat(flyway.validateWithResult().validationSuccessful).isTrue();
+    }
+
+    private static void assertThatThrowingUnknownProgress(JdbcStreamOffsetStore offsets, StreamState state,
+            CdcSourceInventory inventory) {
+        assertThatThrownBy(() -> offsets.freezeObservedPositions(state, inventory, Map.of()))
+                .hasMessageContaining("historical checkpoint physical source is unknown");
+        assertThat(offsets.loadOffsets(state.streamName())).containsExactlyEntriesOf(Map.of(FIRST, 4L));
+    }
+
+    private static void insertHistoricalPendingReceipt(DataSource db, WriteCommitEntry intent) throws SQLException {
+        // Actual V234 columns and original v5 fingerprint, not a current DAO on an old schema.
+        try (var connection = db.getConnection(); var statement = connection.prepareStatement("""
+                INSERT INTO write_commit_journal (query_id,catalog_name,table_name,state,timestamp_ms,fragments,
+                    write_mode,idempotency_key,tenant_id,principal,deferred_authorization_scope,base_snapshot_id,
+                    write_output_binding,commit_fingerprint,owner_id,owner_incarnation,execution_fencing_token,
+                    deferred_work_acknowledged,cdc_stream_id,cdc_source_epoch,cdc_offset_ranges)
+                VALUES (?, ?, ?, 'PENDING', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, false, ?, ?, ?::jsonb)
+                """)) {
+            int index = 1;
+            statement.setString(index++, intent.queryId());
+            statement.setString(index++, intent.catalogName());
+            statement.setString(index++, intent.tableName());
+            statement.setLong(index++, intent.timestampMs());
+            statement.setObject(index++, intent.fragments().toArray(byte[][]::new));
+            statement.setString(index++, intent.writeMode());
+            statement.setString(index++, intent.idempotencyKey());
+            statement.setString(index++, intent.tenantId());
+            statement.setString(index++, intent.principal());
+            statement.setBytes(index++, intent.authorizationReceipt().authorizationScope());
+            statement.setLong(index++, intent.baseSnapshotId());
+            statement.setBytes(index++, intent.writeOutputBinding());
+            statement.setString(index++, intent.commitFingerprint());
+            statement.setString(index++, intent.ownerId());
+            statement.setString(index++, intent.ownerIncarnation());
+            statement.setLong(index++, intent.executionFencingToken());
+            statement.setString(index++, intent.cdcSource().streamId());
+            statement.setString(index++, intent.cdcSource().sourceEpoch());
+            statement.setString(index, """
+                    [{"topic":"orders","partition":0,"startOffset":0,"endOffset":4}]
+                    """);
+            assertThat(statement.executeUpdate()).isEqualTo(1);
+        }
+    }
+
+    @Test
+    void originalKnownHeaderAndInitialPositionAreAtomic() throws Exception {
+        verifyKnownInitialInvariant(MigratedPostgres.create());
+    }
+
+    static void verifyKnownInitialInvariant(DataSource db) throws Exception {
+        var states = new JdbcStreamStateStore(db);
+        var offsets = new JdbcStreamOffsetStore(db);
+        var current = stream();
+        assertThat(states.createState(current)).isTrue();
+        try (var connection = db.getConnection(); var statement = connection.prepareStatement(
+                "UPDATE ingestion_stream_state SET source_incarnation=? WHERE stream_name=?")) {
+            connection.setAutoCommit(false);
+            statement.setString(1, "fixture-physical-source");
+            statement.setString(2, current.streamName());
+            assertThat(statement.executeUpdate()).isOne();
+            assertThatThrownBy(connection::commit).isInstanceOf(SQLException.class)
+                    .hasMessageContaining("original typed initial position evidence");
+            connection.rollback();
+        }
+        CoordinatorWriteReceiptFixtures.initializeFixtureSource(db, current, new PartitionExtent("orders", 0, 0, 10));
+        try (var connection = db.getConnection(); var statement = connection.prepareStatement("""
+                INSERT INTO ingestion_stream_offsets (stream_name,topic,partition_id,committed_offset,updated_at)
+                VALUES (?, 'orders', 1, 0, now())
+                """)) {
+            connection.setAutoCommit(false);
+            statement.setString(1, current.streamName());
+            assertThat(statement.executeUpdate()).isOne();
+            assertThatThrownBy(connection::commit).isInstanceOf(SQLException.class)
+                    .hasMessageContaining("original typed initial position");
+            connection.rollback();
+        }
+        assertThat(offsets.loadOffsets(current.streamName())).containsExactlyEntriesOf(Map.of(FIRST, 0L));
+        var journal = new JdbcWriteCommitJournal(db);
+        var missingPartition = intent(current, List.of(new CdcSourceCommitIdentity.OffsetRange("orders", 1, 0, 1)));
+        assertThatThrownBy(() -> journal.recordIntent(missingPartition))
+                .hasStackTraceContaining("partition without its original initialized position");
+        assertThat(journal.getEntry(missingPartition.queryId())).isEmpty();
+        assertThat(journal.getReceipt(missingPartition.queryId())).isEmpty();
+        var receipt = intent(current, List.of(new CdcSourceCommitIdentity.OffsetRange("orders", 0, 0, 4)));
+        journal.recordIntent(receipt);
+        journal.markCommitted(receipt.queryId());
+        assertThat(offsets.acknowledgeCommitted(current, receipt.commitFingerprint()))
+                .containsExactlyEntriesOf(Map.of(FIRST, 4L));
     }
 
     private static String initialEvidence(DataSource db, StreamState stream, TopicPartitionOffset partition)
@@ -286,12 +445,13 @@ class CdcCommittedOffsetReceiptIntegrationTest extends ContainerTestBase {
     }
 
     private static Map<TopicPartitionOffset, Long> initializeTogether(DataSource db, StreamState stream,
-            Map<TopicPartitionOffset, CdcInitialPosition> positions, CountDownLatch ready) throws InterruptedException {
+            CdcSourceInventory inventory, Map<TopicPartitionOffset, CdcInitialPosition> positions,
+            CountDownLatch ready) throws InterruptedException {
         ready.countDown();
         if (!ready.await(5, TimeUnit.SECONDS)) {
             throw new IllegalStateException("Concurrent initial position fixture did not start");
         }
-        return new JdbcStreamOffsetStore(db).initializePositions(stream, positions);
+        return new JdbcStreamOffsetStore(db).freezeObservedPositions(stream, inventory, positions);
     }
 
     private static Map<TopicPartitionOffset, Long> acknowledgeTogether(DataSource db, StreamState stream,
@@ -312,7 +472,7 @@ class CdcCommittedOffsetReceiptIntegrationTest extends ContainerTestBase {
 
     private static WriteCommitEntry intent(StreamState stream, List<CdcSourceCommitIdentity.OffsetRange> ranges) {
         var source = new CdcSourceCommitIdentity(stream.streamName(), stream.checkpointId(), ranges,
-                Optional.empty(), Optional.empty());
+                Optional.empty(), Optional.empty(), Optional.of(CoordinatorWriteReceiptFixtures.fixtureSource(stream)));
         return CoordinatorWriteReceiptFixtures.cdcIntent(stream, source);
     }
 

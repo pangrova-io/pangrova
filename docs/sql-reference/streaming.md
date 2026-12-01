@@ -121,6 +121,13 @@ ALTER STREAM clickstream_ingest SUSPEND;
 ALTER STREAM clickstream_ingest RESUME;
 ```
 
+Each tenant has capacity for 10 active streams in the bundled Coordinator.
+A RUNNING or CREATING stream occupies one slot. Creating a new stream and
+resuming a suspended or failed stream share the same atomic capacity check,
+including commands accepted by different Coordinators. SUSPEND frees a slot;
+a rejected RESUME leaves the previous stream definition and checkpoint intact.
+An existing active stream can still be configured when capacity is full.
+
 **SET properties:**
 
 ```sql

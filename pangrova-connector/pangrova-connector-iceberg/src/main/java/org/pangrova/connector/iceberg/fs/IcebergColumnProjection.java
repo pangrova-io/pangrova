@@ -9,8 +9,10 @@ import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.parquet.Parquet;
 import org.apache.iceberg.types.Types;
 import org.pangrova.common.lifecycle.ResourceCloser;
+import org.pangrova.connector.api.index.ColumnValueReader.RowCursor;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
@@ -20,7 +22,7 @@ import java.util.NoSuchElementException;
 final class IcebergColumnProjection {
     private IcebergColumnProjection() {}
 
-    static Iterator<List<Comparable<?>>> read(
+    static RowCursor read(
             FileIO fileIO, Schema tableSchema, String dataFilePath, List<String> columnNames) throws IOException {
         Schema projectedSchema = tableSchema.select(columnNames);
         List<int[]> slots = columnNames.stream().map(name -> projectedSlots(projectedSchema, name)).toList();
@@ -35,39 +37,70 @@ final class IcebergColumnProjection {
         return createRecordIterator(records, slots);
     }
 
-    private static Iterator<List<Comparable<?>>> createRecordIterator(
+    static RowCursor createRecordIterator(
             CloseableIterable<Record> records, List<int[]> slots) {
-        Iterator<Record> recordIterator = records.iterator();
-        return new Iterator<>() {
-            private boolean closed;
+        final Iterator<Record> recordIterator;
+        try {
+            recordIterator = records.iterator();
+        } catch (RuntimeException | Error failure) {
+            ResourceCloser.closeOnFailure(failure, records);
+            throw failure;
+        }
+        return new IcebergRowCursor(records, recordIterator, slots);
+    }
 
-            @Override
-            public boolean hasNext() {
-                if (closed) return false;
-                boolean has = recordIterator.hasNext();
-                if (!has) {
-                    close();
-                }
-                return has;
+    private static final class IcebergRowCursor implements RowCursor {
+        private final CloseableIterable<Record> records;
+        private final Iterator<Record> recordIterator;
+        private final List<int[]> slots;
+        private boolean closed;
+
+        private IcebergRowCursor(CloseableIterable<Record> records,
+                Iterator<Record> recordIterator, List<int[]> slots) {
+            this.records = records;
+            this.recordIterator = recordIterator;
+            this.slots = slots;
+        }
+
+        @Override
+        public boolean hasNext() {
+            if (closed) return false;
+            final boolean has;
+            try {
+                has = recordIterator.hasNext();
+            } catch (RuntimeException | Error failure) {
+                ResourceCloser.closeOnFailure(failure, this);
+                throw failure;
             }
-
-            @Override
-            public List<Comparable<?>> next() {
-                if (!hasNext()) {
-                    throw new NoSuchElementException();
-                }
+            if (!has) {
                 try {
-                    return extractRow(recordIterator.next(), slots);
-                } catch (RuntimeException failure) {
                     close();
-                    throw failure;
+                } catch (IOException failure) {
+                    throw new UncheckedIOException("Failed to close Iceberg scalar cursor", failure);
                 }
             }
-            private void close() {
-                closed = true;
-                ResourceCloser.closeQuietly(records);
+            return has;
+        }
+
+        @Override
+        public List<Comparable<?>> next() {
+            if (!hasNext()) {
+                throw new NoSuchElementException();
             }
-        };
+            try {
+                return extractRow(recordIterator.next(), slots);
+            } catch (RuntimeException | Error failure) {
+                ResourceCloser.closeOnFailure(failure, this);
+                throw failure;
+            }
+        }
+
+        @Override
+        public void close() throws IOException {
+            if (closed) return;
+            closed = true;
+            records.close();
+        }
     }
 
     // Schema.select preserves table order, not the index declaration order. Resolve the

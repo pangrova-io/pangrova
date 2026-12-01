@@ -19,7 +19,6 @@ import org.apache.paimon.types.RowType;
 
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.Iterator;
 import java.util.List;
 import java.util.HashMap;
 import java.util.Map;
@@ -95,7 +94,7 @@ public final class PaimonColumnValueReader implements ColumnValueReader {
     }
 
     @Override
-    public Iterator<List<Comparable<?>>> readColumns(String dataFilePath, List<String> columnNames)
+    public RowCursor readColumns(String dataFilePath, List<String> columnNames)
             throws IOException {
         RowType rowType = table.rowType();
         int[] projectedIndices = resolveColumnIndices(rowType, columnNames);
@@ -108,7 +107,14 @@ public final class PaimonColumnValueReader implements ColumnValueReader {
             RecordReader<InternalRow> reader = readBuilder.newRead()
                     .createReader(resolveSourceSplit(dataFilePath));
 
-            return new PaimonRowIterator(reader, columnNames.size(), projectedTypes);
+            var cursor = new PaimonRowIterator(reader, columnNames.size(), projectedTypes);
+            try {
+                cursor.advanceBatch();
+                return cursor;
+            } catch (IOException | RuntimeException | Error failure) {
+                ResourceCloser.closeOnFailure(failure, cursor);
+                throw failure;
+            }
         } catch (Exception e) {
             throw new IOException("Failed to read columns from " + dataFilePath, e);
         }
@@ -172,33 +178,34 @@ public final class PaimonColumnValueReader implements ColumnValueReader {
         // Table lifecycle managed externally
     }
 
-    private static final class PaimonRowIterator implements Iterator<List<Comparable<?>>> {
+    private static final class PaimonRowIterator implements RowCursor {
 
         private final RecordReader<InternalRow> reader;
         private final int columnCount;
         private final DataType[] columnTypes;
         private RecordReader.RecordIterator<InternalRow> currentBatch;
         private InternalRow nextRow;
-        private boolean exhausted;
+        private boolean closed;
 
         PaimonRowIterator(RecordReader<InternalRow> reader, int columnCount,
-                          DataType[] columnTypes) throws IOException {
+                          DataType[] columnTypes) {
             this.reader = reader;
             this.columnCount = columnCount;
             this.columnTypes = columnTypes;
-            this.exhausted = false;
-            advanceBatch();
         }
 
         @Override
         public boolean hasNext() {
-            if (exhausted) return false;
+            if (closed) return false;
             if (nextRow != null) return true;
             try {
                 advance();
-            } catch (IOException e) {
-                ResourceCloser.closeQuietly(reader);
-                throw new RuntimeException("Failed to read next row", e);
+            } catch (IOException failure) {
+                ResourceCloser.closeOnFailure(failure, this);
+                throw new RuntimeException("Failed to read next row", failure);
+            } catch (RuntimeException | Error failure) {
+                ResourceCloser.closeOnFailure(failure, this);
+                throw failure;
             }
             return nextRow != null;
         }
@@ -212,19 +219,8 @@ public final class PaimonColumnValueReader implements ColumnValueReader {
                 List<Comparable<?>> row = extractRow(nextRow);
                 nextRow = null;
                 return row;
-            } catch (RuntimeException failure) {
-                exhausted = true;
-                nextRow = null;
-                try {
-                    if (currentBatch != null) {
-                        currentBatch.releaseBatch();
-                        currentBatch = null;
-                    }
-                } catch (RuntimeException releaseFailure) {
-                    failure.addSuppressed(releaseFailure);
-                } finally {
-                    ResourceCloser.closeQuietly(reader);
-                }
+            } catch (RuntimeException | Error failure) {
+                ResourceCloser.closeOnFailure(failure, this);
                 throw failure;
             }
         }
@@ -247,18 +243,34 @@ public final class PaimonColumnValueReader implements ColumnValueReader {
             while (currentBatch != null) {
                 nextRow = currentBatch.next();
                 if (nextRow != null) return;
-                currentBatch.releaseBatch();
+                releaseBatch();
                 advanceBatch();
             }
-            exhausted = true;
         }
 
         private void advanceBatch() throws IOException {
             currentBatch = reader.readBatch();
-            if (currentBatch == null) {
-                exhausted = true;
-                ResourceCloser.closeQuietly(reader);
+            if (currentBatch == null) close();
+        }
+
+        private void releaseBatch() {
+            var batch = currentBatch;
+            currentBatch = null;
+            if (batch != null) batch.releaseBatch();
+        }
+
+        @Override
+        public void close() throws IOException {
+            if (closed) return;
+            closed = true;
+            nextRow = null;
+            try {
+                releaseBatch();
+            } catch (RuntimeException | Error failure) {
+                ResourceCloser.closeOnFailure(failure, reader);
+                throw failure;
             }
+            reader.close();
         }
     }
 }

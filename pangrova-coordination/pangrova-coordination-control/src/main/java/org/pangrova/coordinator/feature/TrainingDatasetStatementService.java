@@ -93,7 +93,7 @@ public final class TrainingDatasetStatementService {
                 PaimonRetainedPublication.Reference reference, SnapshotPinOwner owner);
 
         ConnectorReadSelection inspect(PaimonRetainedPublication.Reference reference,
-                SnapshotPinOwner owner, Consumer<PaimonRetainedFileRead> visitor)
+                SnapshotPinOwner owner, Runnable checkpoint, Consumer<PaimonRetainedFileRead> visitor)
                 throws Exception;
 
         /** Terminally revoke the original accepted owner, including an uncertain pin, without current-name lookup. */

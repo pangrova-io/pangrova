@@ -3,7 +3,6 @@ package org.pangrova.coordinator.indexing.lifecycle.gc;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -64,8 +63,13 @@ class ScalarArtifactReclamationTest extends ContainerTestBase {
                 IndexType.HASH, Map.of(), IndexState.BUILDING, null, 0, null, null, start, start, "tenant");
         store.registerIndex(descriptor);
         ColumnValueReader reader = new ColumnValueReader() {
-            @Override public Iterator<List<Comparable<?>>> readColumns(String file, List<String> columns) {
-                return List.<List<Comparable<?>>>of(List.of(1L), List.of(2L)).iterator();
+            @Override public RowCursor readColumns(String file, List<String> columns) {
+                var rows = List.<List<Comparable<?>>>of(List.of(1L), List.of(2L)).iterator();
+                return new RowCursor() {
+                    @Override public boolean hasNext() { return rows.hasNext(); }
+                    @Override public List<Comparable<?>> next() { return rows.next(); }
+                    @Override public void close() {}
+                };
             }
             @Override public void close() {}
         };

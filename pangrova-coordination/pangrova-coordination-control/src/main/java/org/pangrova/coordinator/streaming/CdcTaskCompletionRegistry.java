@@ -5,6 +5,7 @@ import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
 import org.pangrova.protocol.v2.ExecutionDrainState;
 import org.pangrova.protocol.v2.TaskReport;
+import org.pangrova.protocol.v2.TaskRequest;
 
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
@@ -19,8 +20,8 @@ import java.util.concurrent.ConcurrentHashMap;
 public final class CdcTaskCompletionRegistry {
 
     private final CoordinatorTaskTracker tracker;
-    private final ConcurrentHashMap<String, TaskStatusReport> terminals = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, CompletableFuture<TaskStatusReport>> waiters =
+    private final ConcurrentHashMap<String, CompletedTask> terminals = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, CompletableFuture<CompletedTask>> waiters =
             new ConcurrentHashMap<>();
 
     public CdcTaskCompletionRegistry(CoordinatorTaskTracker tracker) {
@@ -42,7 +43,7 @@ public final class CdcTaskCompletionRegistry {
         if (!isTerminal(report.state())) {
             return tracker.updateTaskState(queryId, taskId, report.state());
         }
-        if (canonical.isEmpty()
+        if (canonical.isEmpty() || !canonical.get().equals(report.canonicalStatus())
                 || canonical.get().getExecutionDrainState() == ExecutionDrainState.EXECUTION_DRAIN_STATE_UNSPECIFIED) {
             return false;
         }
@@ -53,15 +54,16 @@ public final class CdcTaskCompletionRegistry {
                 publication.accepted();
             }
         }
-        TaskStatusReport existing = terminals.putIfAbsent(taskId, report);
+        var completed = new CompletedTask(expected, report);
+        CompletedTask existing = terminals.putIfAbsent(taskId, completed);
         waiters.computeIfAbsent(taskId, ignored -> new CompletableFuture<>())
-                .complete(existing == null ? report : existing);
+                .complete(existing == null ? completed : existing);
         return true;
     }
 
     /** Waits for the exact terminal report; a report that arrived earlier is returned immediately. */
-    public CompletableFuture<TaskStatusReport> await(String taskId) {
-        TaskStatusReport existing = terminals.get(taskId);
+    public CompletableFuture<CompletedTask> await(String taskId) {
+        CompletedTask existing = terminals.get(taskId);
         if (existing != null) {
             return CompletableFuture.completedFuture(existing);
         }
@@ -69,11 +71,33 @@ public final class CdcTaskCompletionRegistry {
     }
 
     /** Removes retained terminal state after the caller has consumed the result. */
-    public Optional<TaskStatusReport> remove(String taskId) {
+    public Optional<CompletedTask> remove(String taskId) {
         waiters.remove(taskId);
-        TaskStatusReport report = terminals.remove(taskId);
-        if (report != null) tracker.unregisterRecordedDrainedTask(taskId);
-        return Optional.ofNullable(report);
+        CompletedTask completed = terminals.remove(taskId);
+        if (completed != null) tracker.unregisterRecordedDrainedTask(taskId);
+        return Optional.ofNullable(completed);
+    }
+
+    /** The canonical issued request stays attached to its validated immutable terminal report. */
+    public record CompletedTask(SubmitTaskRequest issued, TaskStatusReport report) {
+        public CompletedTask {
+            java.util.Objects.requireNonNull(issued, "issuedRequest");
+            java.util.Objects.requireNonNull(report, "report");
+        }
+
+        void requirePlannedTask(TaskRequest planned) {
+            var issuedRequest = issued.taskRequest();
+            var actualAttempt = issuedRequest.getAttempt();
+            var plannedAttempt = planned.getAttempt();
+            if (!planned.getCdcIngest().equals(issuedRequest.getCdcIngest())
+                    || !planned.getSecurity().equals(issuedRequest.getSecurity())
+                    || !actualAttempt.toBuilder().clearWorkerExecutionIdentity().build()
+                            .equals(plannedAttempt.toBuilder().clearWorkerExecutionIdentity().build())
+                    || plannedAttempt.hasWorkerExecutionIdentity() && !plannedAttempt.equals(actualAttempt)) {
+                throw new IllegalStateException(
+                        "Completed CDC task differs from its original planned source and attempt");
+            }
+        }
     }
 
     void retireBatch(String executionId) {

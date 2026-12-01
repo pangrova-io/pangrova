@@ -391,3 +391,23 @@ V234 resolves the existing private exact Stage child-admission binding in the
 owning metadata schema (public in production), independent of the Shuffle
 connection schema. The original lock, denial gate, all trigger coverage and
 immutable evidence remain unchanged.
+
+V235 binds the current CDC checkpoint to one positively observed physical source
+before its complete original initial positions can be committed. The original
+journal and compact receipt preserve the same immutable source identity and
+admitted partition membership. Historical unknown progress remains unknown: it
+can settle an actual original admitted receipt, but cannot be reassociated with
+a new observed source. Private watermark enrollment requires the complete
+original zero-position vector of that same observed source; no historic
+receipt, offset or policy is inferred or rewritten.
+
+V236 retains a successful Stage discovery HEAD lacking immutable version
+metadata as a distinct terminal rejection in the existing V207 ledger. Both
+source selection modes preserve their original request and all prior mismatch
+evidence. No source manifest, copy, child publication or cleanup authority is
+established; other unavailable or ambiguous observations remain pending.
+
+V237 records installed Stage Worker maximum source bytes and canonical MIME
+set in the existing immutable incarnation capability; historical unknown
+policy remains unqualified, and no cleanup or publication authority is
+inferred.

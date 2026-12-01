@@ -2,6 +2,7 @@ package org.pangrova.persistence.streaming.postgresql;
 
 import static org.pangrova.persistence.jdbc.operation.JdbcOperations.rollbackAfterFailure;
 
+import org.pangrova.common.cdc.CdcSourceInventory;
 import org.pangrova.common.cdc.CdcWatermarkPolicy;
 import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.common.exception.StaleEpochException;
@@ -56,13 +57,14 @@ public final class JdbcStreamOffsetStore {
             + "FROM ingestion_stream_offsets WHERE stream_name = ? ORDER BY topic, partition_id";
     private static final String LOCK_OFFSETS = READ_OFFSETS + " FOR UPDATE";
     private static final String LOCK_CURRENT_CHECKPOINT = """
-            SELECT source_format, source_provider, source_properties FROM ingestion_stream_state
+            SELECT source_format, source_provider, source_properties, source_incarnation FROM ingestion_stream_state
             WHERE stream_name=? AND tenant_id=? AND checkpoint_id=? AND epoch=? AND lifecycle_state='RUNNING'
                 AND coordinator_id IS NOT DISTINCT FROM ?
             FOR UPDATE
             """;
     private static final String READ_COMMITTED_RANGES = """
             SELECT receipt.cdc_event_time_evidence->>'sourceFormat' AS observed_format,
+                receipt.cdc_source_provider, receipt.cdc_source_incarnation,
                 part.value->>'topic' AS topic, part.value->>'partition' AS partition_id,
                 part.value->>'startOffset' AS start_offset, part.value->>'endOffset' AS end_offset,
                 (jsonb_typeof(part.value) = 'object'
@@ -93,6 +95,11 @@ public final class JdbcStreamOffsetStore {
                 WHERE r.tenant_id=? AND r.cdc_stream_id=? AND r.cdc_source_epoch=? AND r.cdc_write
                     AND r.state IN ('PENDING','COMMITTED'))
             """;
+    private static final String BIND_SOURCE_INCARNATION = """
+            UPDATE ingestion_stream_state SET source_incarnation=?
+            WHERE stream_name=? AND tenant_id=? AND checkpoint_id=? AND epoch=? AND lifecycle_state='RUNNING'
+                AND coordinator_id IS NOT DISTINCT FROM ? AND source_incarnation IS NULL
+            """;
     private static final String INSERT_INITIAL_POSITION = """
             INSERT INTO ingestion_stream_offsets
                 (stream_name,topic,partition_id,committed_offset,updated_at,initial_position)
@@ -120,10 +127,11 @@ public final class JdbcStreamOffsetStore {
         try (Connection connection = dataSource.getConnection()) {
             connection.setAutoCommit(false);
             try {
-                lockCurrentCheckpoint(connection, expected);
+                String incarnation = lockCurrentCheckpoint(connection, expected);
                 var current = new LinkedHashMap<TopicPartitionOffset, Long>();
                 var before = new LinkedHashMap<TopicPartitionOffset, Long>();
-                var advances = observeCommittedRanges(connection, expected, commitFingerprint, current, before);
+                var advances = observeCommittedRanges(connection, expected, incarnation,
+                        commitFingerprint, current, before);
                 if (!advances.isEmpty()) {
                     JdbcCdcWatermarkProgress.apply(connection, expected, commitFingerprint, before);
                     acknowledgeOffsets(connection, expected, advances);
@@ -141,21 +149,35 @@ public final class JdbcStreamOffsetStore {
     }
 
     /**
-     * Freeze a positive initial source decision only for genuinely absent positions.
-     * A peer's first successful initialization or committed advancement always wins.
-     * Callers reconcile original publication receipts before requesting these observations.
+     * Freeze the exact observed physical source and the complete next-offset vector.
+     * An unknown historical checkpoint with progress cannot be reassociated.
+     * Subsequent observations, including idle cycles, verify the original immutable identity.
      */
-    public Map<TopicPartitionOffset, Long> initializePositions(StreamState expected,
-            Map<TopicPartitionOffset, CdcInitialPosition> observed) {
+    public Map<TopicPartitionOffset, Long> freezeObservedPositions(StreamState expected,
+            CdcSourceInventory inventory, Map<TopicPartitionOffset, CdcInitialPosition> observed) {
         Objects.requireNonNull(expected, "expected");
+        Objects.requireNonNull(inventory, "inventory");
+        if (!expected.sourceProvider().equals(inventory.provider())) {
+            throw new IllegalArgumentException("CDC observed physical source differs from its configured provider");
+        }
         var requested = Map.copyOf(observed);
         try (var connection = dataSource.getConnection()) {
             connection.setAutoCommit(false);
             try {
-                lockCurrentCheckpoint(connection, expected);
+                String incarnation = lockCurrentCheckpoint(connection, expected);
                 var current = readOffsets(connection, expected.streamName(), true);
+                if (incarnation == null) {
+                    if (!current.isEmpty()) {
+                        throw new IllegalStateException("CDC historical checkpoint physical source is unknown");
+                    }
+                    bindSourceIncarnation(connection, expected, inventory.incarnation());
+                } else if (!incarnation.equals(inventory.incarnation())) {
+                    throw new IllegalStateException(
+                            "CDC observed source differs from its original physical incarnation");
+                }
                 var missing = new LinkedHashMap<>(requested);
                 missing.keySet().removeAll(current.keySet());
+                requireInitialObservations(inventory, missing);
                 if (!missing.isEmpty()) {
                     requireNoOriginalPartitionReceipt(connection, expected, missing.keySet());
                     try (var insert = connection.prepareStatement(INSERT_INITIAL_POSITION)) {
@@ -167,6 +189,7 @@ public final class JdbcStreamOffsetStore {
                     }
                 }
                 var frozen = Map.copyOf(readOffsets(connection, expected.streamName(), true));
+                requireCompleteObservedPositions(inventory, frozen);
                 connection.commit();
                 return frozen;
             } catch (SQLException | RuntimeException | Error failure) {
@@ -174,8 +197,57 @@ public final class JdbcStreamOffsetStore {
                 throw failure;
             }
         } catch (SQLException failure) {
-            throw new StreamingStoreException("Failed to initialize exact CDC source positions for stream="
+            throw new StreamingStoreException("Failed to freeze exact CDC physical source and positions for stream="
                     + expected.streamName(), failure);
+        }
+    }
+
+    private static void bindSourceIncarnation(Connection connection, StreamState expected, String incarnation)
+            throws SQLException {
+        try (var statement = connection.prepareStatement(BIND_SOURCE_INCARNATION)) {
+            statement.setString(1, incarnation);
+            statement.setString(2, expected.streamName());
+            statement.setString(3, expected.tenantId());
+            statement.setString(4, expected.checkpointId());
+            statement.setLong(5, expected.epoch());
+            statement.setString(6, expected.coordinatorId());
+            if (statement.executeUpdate() != 1) {
+                throw new StaleEpochException(expected.streamName(), expected.epoch());
+            }
+        }
+    }
+
+    private static void requireInitialObservations(CdcSourceInventory inventory,
+            Map<TopicPartitionOffset, CdcInitialPosition> missing) {
+        var extents = new java.util.HashMap<TopicPartitionOffset, CdcSourceInventory.PartitionExtent>();
+        for (var extent : inventory.partitions()) {
+            extents.put(new TopicPartitionOffset(extent.topic(), extent.partition()), extent);
+        }
+        for (var entry : missing.entrySet()) {
+            var partition = entry.getKey();
+            var position = entry.getValue();
+            var extent = extents.get(partition);
+            if (extent == null) {
+                throw new IllegalStateException("CDC initial position has no observed physical partition");
+            }
+            if (extent.beginOffset() < position.beginOffset() || extent.endOffset() < position.endOffset()
+                    || !extent.contains(partition.topic(), partition.partition(), position.nextOffset(),
+                            position.nextOffset())) {
+                throw new IllegalStateException("CDC initial position differs from its observed source bounds");
+            }
+        }
+    }
+
+    private static void requireCompleteObservedPositions(CdcSourceInventory inventory,
+            Map<TopicPartitionOffset, Long> positions) {
+        if (positions.size() != inventory.partitions().size()) {
+            throw new IllegalStateException("CDC checkpoint differs from its complete observed source inventory");
+        }
+        for (var extent : inventory.partitions()) {
+            Long next = positions.get(new TopicPartitionOffset(extent.topic(), extent.partition()));
+            if (next == null || !extent.contains(extent.topic(), extent.partition(), next, next)) {
+                throw new IllegalStateException("CDC checkpoint position is outside its original observed source");
+            }
         }
     }
 
@@ -224,7 +296,11 @@ public final class JdbcStreamOffsetStore {
         try (var connection = dataSource.getConnection()) {
             connection.setAutoCommit(false);
             try {
-                lockCurrentCheckpoint(connection, expected);
+                String incarnation = lockCurrentCheckpoint(connection, expected);
+                if (!policy.inventory().provider().equals(expected.sourceProvider())
+                        || !policy.inventory().incarnation().equals(incarnation)) {
+                    throw new IllegalStateException("CDC watermark policy differs from its original physical source");
+                }
                 JdbcCdcWatermarkProgress.enroll(connection, expected, policy);
                 connection.commit();
             } catch (SQLException | RuntimeException | Error failure) {
@@ -254,7 +330,7 @@ public final class JdbcStreamOffsetStore {
         }
     }
 
-    private static void lockCurrentCheckpoint(Connection connection, StreamState expected) throws SQLException {
+    private static String lockCurrentCheckpoint(Connection connection, StreamState expected) throws SQLException {
         try (var statement = connection.prepareStatement(LOCK_CURRENT_CHECKPOINT)) {
             bindCurrentCheckpoint(statement, expected);
             statement.setString(5, expected.coordinatorId());
@@ -265,12 +341,14 @@ public final class JdbcStreamOffsetStore {
                                 row.getString("source_properties")))) {
                     throw new StaleEpochException(expected.streamName(), expected.epoch());
                 }
+                return row.getString("source_incarnation");
             }
         }
     }
 
     private static Map<TopicPartitionOffset, Long> observeCommittedRanges(Connection connection, StreamState expected,
-            String fingerprint, Map<TopicPartitionOffset, Long> current, Map<TopicPartitionOffset, Long> before)
+            String incarnation, String fingerprint, Map<TopicPartitionOffset, Long> current,
+            Map<TopicPartitionOffset, Long> before)
             throws SQLException {
         var advances = new LinkedHashMap<TopicPartitionOffset, Long>();
         try (var statement = connection.prepareStatement(READ_COMMITTED_RANGES)) {
@@ -289,8 +367,12 @@ public final class JdbcStreamOffsetStore {
                 long previousEnd = 0;
                 do {
                     var format = ranges.getString("observed_format");
+                    String provider = ranges.getString("cdc_source_provider");
+                    String physical = ranges.getString("cdc_source_incarnation");
                     if (!ranges.getBoolean("exact_range")
-                            || (format != null && !expected.sourceFormat().equals(format))) {
+                            || (format != null && !expected.sourceFormat().equals(format))
+                            || !Objects.equals(incarnation, physical)
+                            || !Objects.equals(incarnation == null ? null : expected.sourceProvider(), provider)) {
                         throw new IllegalStateException("CDC receipt differs from its admitted source");
                     }
                     var partition = new TopicPartitionOffset(ranges.getString("topic"),
@@ -300,6 +382,9 @@ public final class JdbcStreamOffsetStore {
                     if (end <= start || (previous != null && partitionOrder(previous, partition) > 0)
                             || (partition.equals(previous) && start < previousEnd)) {
                         throw new IllegalStateException("CDC committed receipt has noncanonical ranges");
+                    }
+                    if (incarnation != null && !current.containsKey(partition)) {
+                        throw new IllegalStateException("CDC observed source receipt has no original initial position");
                     }
                     long saved = current.getOrDefault(partition, 0L);
                     if (saved < start) {

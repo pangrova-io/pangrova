@@ -342,6 +342,32 @@ message NativeResultDeliveryStats {
   uint64 transport_complete_nanos = 4;
 }
 
+// Exact source event-time extrema observed by a successful bounded CDC Worker.
+// This is neither a catalog publication nor a watermark acknowledgement.
+message CdcEventTimeReport {
+  string source_provider = 1;
+  string source_incarnation = 2;
+  string format_id = 3;
+  // Canonical order of the complete originally admitted source ranges.
+  repeated CdcRangeEventTime ranges = 4;
+}
+
+message CdcRangeEventTime {
+  CdcSourceRange range = 1;
+  uint64 consumed_records = 2;
+  uint64 control_records = 3;
+  uint64 decoded_envelopes = 4;
+  uint64 missing_event_times = 5;
+  // Both absent when there is no decoded event with an actual source time.
+  CdcEventTime earliest = 6;
+  CdcEventTime latest = 7;
+}
+
+message CdcEventTime {
+  sint64 epoch_seconds = 1;
+  uint32 nano = 2;
+}
+
 message TaskReport {
   TaskAttemptId attempt = 1;
   TaskState state = 2;
@@ -362,6 +388,7 @@ message TaskReport {
   NativeObjectReadStats native_object_reads = 13;
   // A successful Native OUTPUT reader reports this once at committed Flight close.
   NativeResultDeliveryStats native_result_delivery = 14;
+  CdcEventTimeReport cdc_event_time = 15;
 }
 
 message ExecutionEnvelope {

@@ -1,6 +1,8 @@
 package org.pangrova.streaming.cdc;
 
+import org.pangrova.connector.api.commit.CdcCommitEventTimeEvidence;
 import org.pangrova.connector.api.commit.CdcCommitEventTimeEvidence.RangeEvidence;
+import org.pangrova.common.cdc.CdcSourceIncarnation;
 import org.pangrova.connector.api.commit.CdcSourceCommitIdentity.OffsetRange;
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.common.enums.PangrovaErrorCode;
@@ -71,6 +73,9 @@ public final class CdcRangeIngestor {
                         > MAX_ORDERED_RANGE_OFFSETS)) {
             throw new IllegalArgumentException("CDC ordered staging requires one range of at most 10000 offsets");
         }
+        requireNotCancelled();
+        requireObservedSource();
+        requireNotCancelled();
         var staging = new Staging(orderedRange);
         Map<TopicPartitionOffset, List<Cursor>> cursors = new HashMap<>();
         Map<TopicPartitionOffset, Long> starts = new HashMap<>();
@@ -125,7 +130,25 @@ public final class CdcRangeIngestor {
             // connector's real typed no-data fragment, not a synthetic success.
             stage(List.of(), staging.fragments);
         }
-        return new CdcRangeIngestResult(consumed, decoded, staging.fragments, evidence);
+        requireNotCancelled();
+        var observed = requireObservedSource();
+        requireNotCancelled();
+        return new CdcRangeIngestResult(consumed, decoded, staging.fragments,
+                new CdcCommitEventTimeEvidence(converter.formatId(), evidence), observed);
+    }
+
+    private CdcSourceIncarnation requireObservedSource() {
+        var actual = reader.exactInventory().orElseThrow(() ->
+                traversalFailure("CDC source physical incarnation is unavailable"));
+        if (!actual.physicalSource().equals(spec.physicalSource())) {
+            throw traversalFailure("CDC source physical incarnation differs from the admitted range");
+        }
+        for (var range : spec.ranges()) {
+            if (!actual.containsRange(range.topic(), range.partition(), range.startOffset(), range.endOffset())) {
+                throw traversalFailure("CDC original admitted range is outside its observed physical source");
+            }
+        }
+        return actual.physicalSource();
     }
 
     private boolean consumeBatch(List<SourceRecord> batch, Map<TopicPartitionOffset, List<Cursor>> cursors,

@@ -55,6 +55,7 @@ final class PaimonAppendManifestClosure {
     private final FileIO reader;
     private final FileStorePathFactory paths;
     private final Budget budget;
+    private final Runnable checkpoint;
     private final TreeMap<String, CatalogObjectMembership.Required> selected =
             new TreeMap<>(PaimonAppendManifestClosure::utf8Order);
     private final TreeMap<String, DataFile> dataFiles = new TreeMap<>(PaimonAppendManifestClosure::utf8Order);
@@ -63,10 +64,11 @@ final class PaimonAppendManifestClosure {
     private int opens;
     private int records;
 
-    private PaimonAppendManifestClosure(FileStoreTable table, FileIO reader, Budget budget) {
+    private PaimonAppendManifestClosure(FileStoreTable table, FileIO reader, Budget budget, Runnable checkpoint) {
         this.table = Objects.requireNonNull(table);
         this.reader = Objects.requireNonNull(reader);
         this.budget = Objects.requireNonNull(budget);
+        this.checkpoint = Objects.requireNonNull(checkpoint);
         this.paths = table.store().pathFactory();
         if (table.fileIO() != reader || !table.location().equals(paths.root())) throw unsupported();
     }
@@ -89,8 +91,15 @@ final class PaimonAppendManifestClosure {
 
     static Selection inspectSelection(FileStoreTable table, Snapshot s, FileIO reader, Budget budget)
             throws IOException {
-        var walk = new PaimonAppendManifestClosure(table, reader, budget);
+        return inspectSelection(table, s, reader, budget, () -> {});
+    }
+
+    static Selection inspectSelection(FileStoreTable table, Snapshot s, FileIO reader, Budget budget,
+            Runnable checkpoint) throws IOException {
+        checkpoint.run();
+        var walk = new PaimonAppendManifestClosure(table, reader, budget, checkpoint);
         walk.inspect(s);
+        checkpoint.run();
         return new Selection(List.copyOf(walk.selected.values()), walk.dataFiles);
     }
 
@@ -155,8 +164,11 @@ final class PaimonAppendManifestClosure {
 
     private long readRows(ObjectsFile<?> file, Path path, long bytes, RowVisitor callback) throws IOException {
         long count = 0;
+        checkpoint.run();
         try (var rows = file.createIterator(path, bytes)) {
-            while (rows.hasNext()) {
+            while (true) {
+                checkpoint.run();
+                if (!rows.hasNext()) break;
                 record();
                 callback.visit(rows.next());
                 count++;
@@ -206,15 +218,18 @@ final class PaimonAppendManifestClosure {
     private void schema(long id) { add(table.schemaManager().toSchemaPath(id), -1); }
 
     private void beforeOpen(ObjectsFile<?> file, Path path, long bytes) throws IOException {
+        checkpoint.run();
         if (file.fileIO() != reader || bytes < 0 || bytes > budget.metadataBytes() - encoded
                 || opens >= budget.metadataOpens()) throw unsupported();
         if (!add(path, bytes)) throw new IllegalArgumentException("Duplicate Paimon manifest identity");
         if (file.fileSize(path) != bytes) throw new IOException("Paimon manifest stored length differs");
+        checkpoint.run();
         encoded += bytes;
         opens++;
     }
 
     private boolean add(Path path, long bytes) {
+        checkpoint.run();
         String root = table.location().toString();
         String uri = path.toString();
         var parsed = path.toUri();

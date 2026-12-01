@@ -438,7 +438,14 @@ public final class DatasetRetainedSourceAuthority {
         var budget = new CoverageBudget(new SplitPlanningBudget(System.nanoTime()
                 + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(SplitPlanningBudget.DEFAULT_TIMEOUT_MS),
                 SplitPlanningBudget.DEFAULT_MAX_SPLITS));
+        Runnable checkpoint = () -> {
+            budget.requireCurrent();
+            if (caller.queryAuthority().orElseThrow().isClosed()) {
+                throw new IllegalStateException("Dataset candidate metadata query closed during planning");
+            }
+        };
         Consumer<DataSplit> visit = split -> {
+            checkpoint.run();
             budget.record();
             recordSplit(split, members, coverage);
         };
@@ -447,15 +454,15 @@ public final class DatasetRetainedSourceAuthority {
         SplitFetcher.visitRawConnectorSplits(ordinary, catalogs, selectors, relation.outputNames(), guarded,
                 FileGranularity.WHOLE_OBJECT,
                 split -> visit.accept(CanonicalConnectorSplit.from(split)));
-        budget.requireCurrent();
+        checkpoint.run();
         for (var member : receipt.members()) {
             var hold = member.hold();
             if (!"PAIMON".equals(hold.source().format())) {
                 continue;
             }
-            budget.requireCurrent();
-            var actual = retention.inspectPaimon(receipt.version(), member, visit);
-            budget.requireCurrent();
+            checkpoint.run();
+            var actual = retention.inspectPaimon(receipt.version(), member, checkpoint, visit);
+            checkpoint.run();
             for (var scan : relation.sources()) {
                 if (hold.source().id().equals(scan.qualifiedName())) {
                     var compiled = scan.readBinding().orElseThrow();
@@ -472,10 +479,7 @@ public final class DatasetRetainedSourceAuthority {
         }
         // A SQL PINNED receipt is never a live physical owner proof after connector I/O either.
         receipt.members().forEach(member -> validateOwner.accept(member.hold()));
-        budget.requireCurrent();
-        if (caller.queryAuthority().orElseThrow().isClosed()) {
-            throw new IllegalStateException("Dataset candidate metadata query closed during planning");
-        }
+        checkpoint.run();
         var summary = new HashMap<String, SplitCoverage>();
         coverage.forEach((id, descriptors) -> summary.put(id, coverage(id, descriptors)));
         return new CandidatePlan(receipt.manifestSha256(), summary,

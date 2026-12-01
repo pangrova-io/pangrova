@@ -149,6 +149,7 @@ public final class IndexCommitHandler implements CommitListener, AutoCloseable {
                     store, deps.buildServices(), deps.connectorAccessorResolver(), readyIndexes.get(0));
             collectFileStatistics(store, files, firstAccessors);
         }
+        boolean allRefreshed = true;
         for (IndexDescriptor descriptor : readyIndexes) {
             var accessors = IndexSourceAuthority.forDescriptor(
                     store, deps.buildServices(), deps.connectorAccessorResolver(), descriptor);
@@ -165,11 +166,13 @@ public final class IndexCommitHandler implements CommitListener, AutoCloseable {
             IndexDescriptor refreshBase = input.isolateUntrustedNativeBase()
                     ? isolateUntrustedNativeBase(store, descriptor) : descriptor;
             if (!generationRefresher.refresh(refreshBase, input)) {
-                logBuildDeferred(files);
-                return false;
+                // Independent indexes may still make progress. Retain the
+                // commit-log barrier until every deferred refresh succeeds.
+                allRefreshed = false;
             }
         }
-        return true;
+        if (!allRefreshed) logBuildDeferred(files);
+        return allRefreshed;
     }
 
     IndexRefreshInput resolveRefreshInput(

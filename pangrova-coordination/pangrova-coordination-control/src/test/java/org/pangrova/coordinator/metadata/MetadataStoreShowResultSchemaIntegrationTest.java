@@ -102,7 +102,7 @@ class MetadataStoreShowResultSchemaIntegrationTest extends ContainerTestBase {
         var states = new JdbcStreamStateStore(source);
         try (var results = new MetadataShowResultSchemaTest.ResultHarness()) {
             var executor = new StreamDdlExecutor(new StreamDdlContext(states,
-                    new CdcRecordConverterRegistry(List.of()), 10, new CdcSourceRegistry(List.of())));
+                    new CdcRecordConverterRegistry(List.of()), new CdcSourceRegistry(List.of())));
             var show = new ShowStreamsTask(executor);
             var describe = new DescribeStreamTask(executor);
             var showStatement = new ShowStreamsStatement();

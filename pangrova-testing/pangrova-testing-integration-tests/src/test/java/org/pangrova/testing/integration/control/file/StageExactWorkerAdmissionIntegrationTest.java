@@ -240,7 +240,8 @@ class StageExactWorkerAdmissionIntegrationTest {
                 assertThat(server.stagePreparationCapability()).isEmpty();
                 server.start();
                 assertThat(server.stagePreparationCapability()).contains(new StagePreparationCapability(
-                        StagePublicationMode.EXACT_VERSIONED, issued.attempt().manifest().backendSha256()));
+                        StagePublicationMode.EXACT_VERSIONED, issued.attempt().manifest().backendSha256(), NODE_BYTES,
+                        Set.of("application/octet-stream")));
                 var target = new ManagedFilePreparationTransport.Target("worker", "localhost",
                         server.getCopyTaskTlsPort(), worker.manager.workerExecutionIdentity());
                 runDispatched(db, http, worker, issued, request, content, cancel,
@@ -405,6 +406,10 @@ class StageExactWorkerAdmissionIntegrationTest {
         final TaskManager manager;
 
         WorkerOwner(Path directory) {
+            this(directory, "worker");
+        }
+
+        WorkerOwner(Path directory, String workerId) {
             incarnation = ProcessIncarnationStore.open(directory.resolve("worker-admission"));
             node = new RootMemoryPool("stage", NODE_BYTES).createNodePool("stage-worker", NODE_BYTES);
             var resources = new ResourceManager(new MemoryArbitrator(NODE_BYTES, 0, tracker),
@@ -414,7 +419,7 @@ class StageExactWorkerAdmissionIntegrationTest {
             manager = new TaskManager(new TaskManagerContext(nativeReports::add, new NativeTaskExecutor(),
                     new MemoryRefs(resources, node, null),
                     new TransportRefs(null, null, TestExchangeTransport.INSTANCE),
-                    Executors.newSingleThreadExecutor()), "worker", 0.0, incarnation);
+                    Executors.newSingleThreadExecutor()), workerId, 0.0, incarnation);
             manager.setQuotaEnforcer(quota);
             manager.requireControlEpochHandshake();
             manager.observeControlEpoch(1);

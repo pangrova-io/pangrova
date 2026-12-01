@@ -28,7 +28,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -39,11 +38,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 class IndexBuildFileCancellationTest {
     @TempDir Path root;
 
-    enum Point { NONE, READ, ROW_ITERATION, WRITE_COMPLETE, MAPPING_CALLBACK }
+    enum Point { NONE, READ, ROW_ITERATION, WRITE_COMPLETE, MAPPING_CALLBACK, ROW_FAILURE, CLOSE_FAILURE }
 
     @ParameterizedTest
     @EnumSource(Point.class)
-    void partialBuildNeverCompletesSuccessfullyOrContinuesAfterCancellation(Point point) throws Exception {
+    void partialBuildNeverPublishesAfterCancelledOrFailedSource(Point point) throws Exception {
         var serializer = new IndexSerializer(TypeSerializerRegistry.builder()
                 .register(IndexType.HASH, new HashSerializer()).build());
         var config = new IndexingConfig(root.toString(), true,
@@ -51,23 +50,33 @@ class IndexBuildFileCancellationTest {
         var fs = new RecordingFileSystem();
         var reads = new AtomicInteger();
         var rowsRead = new AtomicInteger();
+        var closedCursors = new AtomicInteger();
         List<BuildFileMapping> mappings = new ArrayList<>();
         try (var builder = new IndexBuildCoordinator(new IndexBuildContext(config,
                 new IndexEngineRegistry(List.of(new HashStrategyProvider())), new IndexStorageManager(),
                 serializer), null)) {
+            fs.beforeWrite = () -> assertThat(closedCursors.get()).isEqualTo(reads.get());
             fs.afterWrite = () -> { if (point == Point.WRITE_COMPLETE) builder.cancelBuild("index"); };
             ColumnValueReader reader = new ColumnValueReader() {
                 @Override
-                public Iterator<List<Comparable<?>>> readColumns(String file, List<String> columns) {
+                public RowCursor readColumns(String file, List<String> columns) {
                     reads.incrementAndGet();
                     if (point == Point.READ) builder.cancelBuild("index");
                     var rows = List.<List<Comparable<?>>>of(List.of(1L), List.of(2L)).iterator();
-                    return new Iterator<>() {
+                    return new RowCursor() {
+                        private boolean closed;
                         @Override public boolean hasNext() { return rows.hasNext(); }
                         @Override public List<Comparable<?>> next() {
                             rowsRead.incrementAndGet();
                             if (point == Point.ROW_ITERATION) builder.cancelBuild("index");
+                            if (point == Point.ROW_FAILURE) throw new IllegalStateException("cursor read failed");
                             return rows.next();
+                        }
+                        @Override public void close() throws IOException {
+                            assertThat(closed).isFalse();
+                            closed = true;
+                            closedCursors.incrementAndGet();
+                            if (point == Point.CLOSE_FAILURE) throw new IOException("cursor close failed");
                         }
                     };
                 }
@@ -82,13 +91,15 @@ class IndexBuildFileCancellationTest {
                         mappings.addAll(batch);
                         if (point == Point.MAPPING_CALLBACK) builder.cancelBuild("index");
                     }).get(5, TimeUnit.SECONDS);
-            assertThat(result.outcome()).isEqualTo(point == Point.NONE
-                    ? IndexBuildOutcome.COMPLETED : IndexBuildOutcome.CANCELLED);
+            boolean cancelled = point != Point.NONE && point != Point.ROW_FAILURE && point != Point.CLOSE_FAILURE;
+            assertThat(result.outcome()).isEqualTo(cancelled
+                    ? IndexBuildOutcome.CANCELLED : IndexBuildOutcome.COMPLETED);
             assertThat(result.isFullySuccessful()).isEqualTo(point == Point.NONE);
-            assertThat(reads.get()).isEqualTo(point == Point.NONE ? 2 : 1);
+            assertThat(reads.get()).isEqualTo(cancelled ? 1 : 2);
+            assertThat(closedCursors.get()).isEqualTo(reads.get());
             int expectedFiles = switch (point) {
                 case NONE -> 2;
-                case READ, ROW_ITERATION -> 0;
+                case READ, ROW_ITERATION, ROW_FAILURE, CLOSE_FAILURE -> 0;
                 default -> 1;
             };
             assertThat(fs.files).hasSize(expectedFiles);
@@ -101,11 +112,14 @@ class IndexBuildFileCancellationTest {
 
     private static final class RecordingFileSystem implements FileSystemAccessor {
         private final List<Path> files = new ArrayList<>();
+        private Runnable beforeWrite = () -> {};
         private Runnable afterWrite = () -> {};
+
         @Override public InputStream openInputStream(String path) throws IOException {
             return Files.newInputStream(Path.of(path));
         }
         @Override public OutputStream openOutputStream(String path) throws IOException {
+            beforeWrite.run();
             Path file = Path.of(path);
             Files.createDirectories(file.getParent());
             return new FilterOutputStream(Files.newOutputStream(file)) {
@@ -120,7 +134,9 @@ class IndexBuildFileCancellationTest {
         @Override public boolean exists(String path) { return Files.exists(Path.of(path)); }
         @Override public long fileSize(String path) throws IOException { return Files.size(Path.of(path)); }
         @Override public List<String> listFiles(String path) throws IOException {
-            try (var files = Files.list(Path.of(path))) { return files.map(Path::toString).toList(); }
+            try (var files = Files.list(Path.of(path))) {
+                return files.map(Path::toString).toList();
+            }
         }
         @Override public void close() { throw new AssertionError("Borrowed filesystem was closed"); }
     }

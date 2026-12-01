@@ -161,7 +161,7 @@ public final class StageImportSourceResource {
     static StageImportSourceHttp.Source wireSource(ObjectLocation location, StageImportManifest.Source entry) {
         location.key(entry.relativePath());
         return new StageImportSourceHttp.Source(location.baseKey(), entry.relativePath(), entry.immutableVersion(),
-                entry.etag(), entry.sizeBytes(), StageImportCurrentAuthority.mimeType(entry.relativePath()));
+                entry.etag(), entry.sizeBytes(), StageImportManifest.mimeType(entry.relativePath()));
     }
 
     static UserIdentity identity(StageImportSourceHttp.Request request) {

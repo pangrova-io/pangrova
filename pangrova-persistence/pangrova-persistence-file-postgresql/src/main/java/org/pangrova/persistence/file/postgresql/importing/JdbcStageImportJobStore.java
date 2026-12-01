@@ -4,11 +4,11 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.pangrova.common.json.JsonMapperFactory;
-import org.pangrova.common.file.StageSourceSelection;
 import org.pangrova.common.file.StagePublicationMode;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.file.api.exception.FileStorageException;
 import org.pangrova.file.api.importing.StageImportManifest;
+import org.pangrova.filesystem.api.object.FileStat;
 import org.pangrova.persistence.file.api.importing.StageImportJobStore;
 import org.pangrova.persistence.jdbc.api.JdbcConnectionSource;
 import org.pangrova.persistence.jdbc.api.query.ExecutionTransactionFence;
@@ -52,9 +52,7 @@ public final class JdbcStageImportJobStore implements StageImportJobStore {
     public Job submit(Submission submission, UserIdentity identity) {
         if (!submission.principal().equals(identity.principal())) throw denied();
         return transaction(null, connection -> {
-            if (submission.selection().mode() == StageSourceSelection.Mode.EXPECTED_EXACT) {
-                JdbcStageDiscoveryRejections.requireAuthority(connection);
-            }
+            JdbcStageDiscoveryRejections.requireAuthority(connection);
             try (var insert = connection.prepareStatement("""
                     INSERT INTO stage_import_jobs(import_id,tenant_id,principal,execution_id,submission_json)
                     VALUES(?,?,?,?,?::jsonb) ON CONFLICT(import_id) DO NOTHING
@@ -176,24 +174,22 @@ public final class JdbcStageImportJobStore implements StageImportJobStore {
     }
 
     @Override
-    public Job rejectDiscovery(UUID id, StageImportManifest.Source observed, ExecutionAnchor anchor) {
+    public Job rejectDiscovery(UUID id, FileStat observed, ExecutionAnchor anchor) {
         return transaction(anchor, connection -> {
             var job = requireOwned(connection, id, anchor);
-            var expected = job.submission().expectation(observed.relativePath()).orElseThrow(
-                    JdbcStageImportJobStore::denied);
-            if (job.submission().matchesExpectedSource(observed) || job.manifest().isPresent()
-                    || job.childSubmissionStarted() || job.cancelRequested() || job.discovered().stream()
-                            .anyMatch(source -> source.relativePath().equals(observed.relativePath()))) {
+            var rejection = JdbcStageDiscoveryRejections.rejection(job.submission(), observed);
+            if (job.manifest().isPresent() || job.childSubmissionStarted() || job.cancelRequested()
+                    || job.discovered().stream().anyMatch(source -> source.relativePath().equals(observed.path()))) {
                 throw denied();
             }
             if (job.terminal().isPresent()) {
                 var prior = JdbcStageDiscoveryRejections.require(connection, job.submission());
-                if (job.terminal().orElseThrow() != Terminal.ABORTED || !prior.observed().equals(observed)) {
+                if (job.terminal().orElseThrow() != Terminal.ABORTED || !prior.equals(rejection)) {
                     throw denied();
                 }
                 return job;
             }
-            JdbcStageDiscoveryRejections.retain(connection, id, expected, observed);
+            JdbcStageDiscoveryRejections.retain(connection, id, rejection);
             var rejected = required(connection, id, true);
             if (rejected.terminal().filter(value -> value == Terminal.ABORTED).isEmpty()) throw denied();
             return rejected;
@@ -346,8 +342,7 @@ public final class JdbcStageImportJobStore implements StageImportJobStore {
                 boolean cancelled = rows.getBoolean(4);
                 String abortCode = rows.getString(7);
                 Failure failure = abortCode == null ? null : new ChildFailure(abortCode);
-                if (submission.selection().mode() == StageSourceSelection.Mode.EXPECTED_EXACT
-                        && "ABORTED".equals(terminal) && !cancelled && manifest.isEmpty()) {
+                if ("ABORTED".equals(terminal) && !cancelled && manifest.isEmpty()) {
                     if (rows.getBoolean(6) || failure != null) throw denied();
                     var rejection = JdbcStageDiscoveryRejections.require(connection, submission);
                     failure = new DiscoveryFailure(rejection.observed().relativePath(), rejection.failureCode());

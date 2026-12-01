@@ -1,6 +1,7 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.junit.jupiter.api.Test;
+import org.pangrova.common.cdc.CdcSourceInventory.PartitionExtent;
 import org.pangrova.common.exception.StaleEpochException;
 import org.pangrova.connector.api.commit.CdcSourceCommitIdentity.OffsetRange;
 import org.pangrova.coordinator.testinfra.CoordinatorWriteReceiptFixtures;
@@ -77,6 +78,8 @@ class StreamingBootstrapDdlIntegrationTest extends ContainerTestBase {
         ddl.create(createStatement(), TENANT, "creator");
         var original = owner.stateStore().loadState(STREAM).orElseThrow();
         var partition = new TopicPartitionOffset(STREAM, 0);
+        CoordinatorWriteReceiptFixtures.initializeFixtureSource(source, original,
+                new PartitionExtent(STREAM, 0, 0, 3));
         String first = CoordinatorWriteReceiptFixtures.committedCdc(source, original,
                 List.of(new OffsetRange(STREAM, 0, 0, 2)));
         owner.offsetStore().acknowledgeCommitted(original, first);

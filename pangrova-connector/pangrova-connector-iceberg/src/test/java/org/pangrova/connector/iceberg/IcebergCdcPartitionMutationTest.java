@@ -376,7 +376,7 @@ class IcebergCdcPartitionMutationTest {
         byte[] binding = IcebergCommitHandleFixtures.binding(output);
         var receipt = IcebergWriteReceiptFixtures.receipt();
         var journalSource = new CdcSourceCommitIdentity("stream", "owner",
-                List.of(new CdcSourceCommitIdentity.OffsetRange("topic", 0, start, end)), Optional.empty(), Optional.empty());
+                List.of(new CdcSourceCommitIdentity.OffsetRange("topic", 0, start, end)), Optional.empty(), Optional.empty(), Optional.empty());
         String fingerprint = WriteCommitFingerprint.compute(new WriteCommitFingerprint.Intent(
                 execution, "cdc-tenant", CATALOG, NAME.toString(), output.writeMode(), output.baseSnapshotId(),
                 binding, SESSION.getUser(), receipt, null, journalSource), fragments);

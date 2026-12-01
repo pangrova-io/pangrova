@@ -37,21 +37,33 @@ class CdcTaskCompletionRegistryTest {
         assertThat(registry.await(taskId)).isNotDone();
         assertThat(registry.accept(expected, report, canonical(expected))).isTrue();
 
-        assertThat(registry.await(taskId).get(1, TimeUnit.SECONDS)).isSameAs(report);
+        assertThat(registry.await(taskId).get(1, TimeUnit.SECONDS))
+                .isEqualTo(new CdcTaskCompletionRegistry.CompletedTask(expected, report));
         assertThat(tracker.getTaskState(queryId, taskId).name()).isEqualTo("FINISHED");
-        assertThat(registry.remove(taskId)).contains(report);
+        assertThat(registry.remove(taskId)).contains(
+                new CdcTaskCompletionRegistry.CompletedTask(expected, report));
         assertThat(tracker.isRetiredDrainedAttempt(queryId, taskId, report.attempt())).isTrue();
         assertThat(tracker.acknowledgesExecutionDrain(report)).isTrue();
     }
 
     private static SubmitTaskRequest request() {
-        return org.pangrova.coordinator.CanonicalTaskRequestTestFixture.request(
+        var original = org.pangrova.coordinator.CanonicalTaskRequestTestFixture.request(
                 "task", "query", 0, 0,
                 org.pangrova.protocol.v2.TaskKind.TASK_KIND_CDC_INGEST, new byte[]{1});
+        return SubmitTaskRequest.from(original.taskRequest().toBuilder().setCdcIngest(
+                org.pangrova.protocol.v2.CdcIngestBinding.newBuilder().setSourceProvider("kafka")
+                        .setSourceIncarnation("original").setFormatId("debezium-json")
+                        .addRanges(org.pangrova.protocol.v2.CdcSourceRange.newBuilder().setTopic("orders")
+                                .setStartOffset(0).setEndOffset(1))).build());
     }
 
     private static TaskReport canonical(SubmitTaskRequest expected) {
-        return TaskReport.newBuilder().setAttempt(expected.taskRequest().getAttempt())
+        var binding = expected.taskRequest().getCdcIngest();
+        var observation = org.pangrova.protocol.v2.CdcEventTimeReport.newBuilder()
+                .setSourceProvider(binding.getSourceProvider()).setSourceIncarnation(binding.getSourceIncarnation())
+                .setFormatId(binding.getFormatId()).addRanges(
+                        org.pangrova.protocol.v2.CdcRangeEventTime.newBuilder().setRange(binding.getRanges(0)));
+        return TaskReport.newBuilder().setAttempt(expected.taskRequest().getAttempt()).setCdcEventTime(observation)
                 .setState(org.pangrova.protocol.v2.TaskState.TASK_STATE_FINISHED)
                 .setReportOrigin(org.pangrova.protocol.v2.TaskReportOrigin.TASK_REPORT_ORIGIN_WORKER_EXECUTED)
                 .setExecutionDrainState(org.pangrova.protocol.v2.ExecutionDrainState

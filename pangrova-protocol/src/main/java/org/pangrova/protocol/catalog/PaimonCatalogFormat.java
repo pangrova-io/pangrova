@@ -102,7 +102,7 @@ public interface PaimonCatalogFormat {
      */
     ConnectorReadSelection inspect(PaimonAcceptedRequest accepted, Iterator<CatalogObjectMembership.Receipt> members,
             Map<String, String> resolvedCatalog, SourceCatalogDeclaration declaration,
-            Consumer<PaimonRetainedPublication> requireOwner,
+            Consumer<PaimonRetainedPublication> requireOwner, Runnable checkpoint,
             Consumer<PaimonRetainedFileRead.Candidate> visitor) throws Exception;
 
     /** Complete immutable file scan; the caller's retained owner is checked by the actual SDK session. */

@@ -29,6 +29,7 @@ public final class WriteCommitFingerprint {
     private static final String CDC_CONTRACT_VERSION = "pangrova-distributed-write-v5-cdc";
     private static final String CDC_EVENT_TIME_VERSION = "pangrova-distributed-write-v6-cdc-event-time";
     private static final String CDC_WATERMARK_VERSION = "pangrova-distributed-write-v7-cdc-watermark";
+    private static final String CDC_PHYSICAL_SOURCE_VERSION = "pangrova-distributed-write-v8-cdc-physical-source";
 
     private WriteCommitFingerprint() {
     }
@@ -91,8 +92,19 @@ public final class WriteCommitFingerprint {
                         out.writeLong(range.startOffset());
                         out.writeLong(range.endOffset());
                     }
+                    boolean observed = cdcSource.physicalSource().isPresent();
+                    if (observed) {
+                        var physical = cdcSource.physicalSource().orElseThrow();
+                        writeString(out, physical.provider());
+                        writeString(out, physical.incarnation());
+                        // v8 frames optional sections; v5/v6/v7 keep their original transcript.
+                        out.writeBoolean(cdcSource.eventTimeEvidence().isPresent());
+                    }
                     if (cdcSource.eventTimeEvidence().isPresent()) {
                         writeCdcEventTime(out, cdcSource.eventTimeEvidence().orElseThrow());
+                    }
+                    if (observed) {
+                        out.writeBoolean(cdcSource.watermarkPolicy().isPresent());
                     }
                     if (cdcSource.watermarkPolicy().isPresent()) {
                         writeCdcWatermarkPolicy(out, cdcSource.watermarkPolicy().orElseThrow());
@@ -140,6 +152,9 @@ public final class WriteCommitFingerprint {
     private static String contractVersion(CdcSourceCommitIdentity source) {
         if (source == null) {
             return CONTRACT_VERSION;
+        }
+        if (source.physicalSource().isPresent()) {
+            return CDC_PHYSICAL_SOURCE_VERSION;
         }
         if (source.watermarkPolicy().isPresent()) {
             return CDC_WATERMARK_VERSION;

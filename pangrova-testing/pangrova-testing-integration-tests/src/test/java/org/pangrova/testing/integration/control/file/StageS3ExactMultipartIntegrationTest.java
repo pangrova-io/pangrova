@@ -4,15 +4,23 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.StageDiscoveryFailureCode;
+import org.pangrova.common.file.StagePublicationMode;
+import org.pangrova.common.file.StageSourceSelection;
 import org.pangrova.file.api.importing.StageExactMultipartPublication;
 import org.pangrova.file.api.importing.StageExactPublication;
 import org.pangrova.file.api.importing.StageImportManifest;
+import org.pangrova.file.api.importing.StageImportRows;
 import org.pangrova.filesystem.api.blob.BlobObjectId;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.filesystem.s3.object.ObjectStoreS3ClientPolicy;
 import org.pangrova.filesystem.s3.object.S3ObjectStoreAccessor;
 import org.pangrova.filesystem.s3.object.S3SdkClients;
+import org.pangrova.persistence.file.api.importing.StageImportJobStore;
+import org.pangrova.persistence.file.postgresql.importing.JdbcStageImportJobStore;
+import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
+import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
 import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.testing.testkit.file.S3VersionedMultipartFixture;
@@ -23,15 +31,19 @@ import software.amazon.awssdk.http.apache5.Apache5HttpClient;
 import software.amazon.awssdk.services.s3.S3Client;
 
 import javax.sql.DataSource;
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Arrays;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -105,6 +117,79 @@ class StageS3ExactMultipartIntegrationTest {
             assertThat(count(db, "stage_import_exact_joined_selections")).isZero();
             assertThat(count(db, "stage_import_write_bindings")).isZero();
         }
+    }
+
+    @Test
+    void actualS3PositiveHeadWithoutImmutableMetadataRetainsOnlyDiscoveryRejection() throws Exception {
+        var db = MigratedPostgres.create();
+        var jobs = new JdbcStageImportJobStore(db, new JdbcExecutionTransactionFence());
+        var anchors = new JdbcExecutionAnchorStore(db);
+        try (var fixture = new S3VersionedMultipartFixture(directory, "bucket", OWNER)) {
+            var incoming = location(fixture, "source-profile", "incoming");
+            try (var client = client(fixture, incoming)) {
+                var accessor = S3ObjectStoreAccessor.forScopedClient(client, incoming.profile());
+                byte[] bytes = {1, 2, 3};
+                var original = accessor.putReservedRevision(incoming, "a.png", new ByteArrayInputStream(bytes),
+                        bytes.length, null);
+                var exact = accessor.head(incoming, "a.png");
+                assertThat(exact.immutableVersionId()).isEqualTo(original.versionId());
+                fixture.omitCurrentHeadVersion(true);
+                var current = StageSourceSelection.discoverCurrent(List.of("a.png", "b.png"));
+                var expected = StageSourceSelection.expectedExact(List.of(
+                        new StageSourceSelection.Source("a.png", original.versionId(), exact.size()),
+                        new StageSourceSelection.Source("b.png", "requested-version", 1L)));
+                for (var selection : List.of(current, expected)) {
+                    var submission = discoverySubmission(selection);
+                    var id = submission.importId();
+                    jobs.submit(submission, USER);
+                    var owner = anchors.tryAcquire(submission.executionId(), "owner", "fixture",
+                            Duration.ofMinutes(2)).orElseThrow();
+                    var stat = accessor.head(incoming, "a.png");
+                    assertThat(stat.path()).isEqualTo("a.png");
+                    assertThat(stat.size()).isEqualTo(bytes.length);
+                    assertThat(stat.immutableVersionId()).isNull();
+                    assertThat(stat.providerVersion()).isEqualTo(stat.etag());
+                    var rejected = jobs.rejectDiscovery(id, stat, owner);
+                    assertThat(rejected.terminal()).contains(StageImportJobStore.Terminal.ABORTED);
+                    assertThat(rejected.failureCode()).isEqualTo("STAGE_SOURCE_IMMUTABLE_VERSION_UNAVAILABLE");
+                    assertThat(rejected.discovered()).isEmpty();
+                    assertThat(rejected.manifest()).isEmpty();
+                    assertThat(jobs.rejectDiscovery(id, stat, owner)).isEqualTo(rejected);
+                    assertThat(anchors.yield(owner)).isTrue();
+                    var page = jobs.sources(id, "tenant", USER.principal(), 0, 2).orElseThrow();
+                    assertThat(page.sources().get(0).discoveryFailureCode())
+                            .isEqualTo(StageDiscoveryFailureCode.STAGE_SOURCE_IMMUTABLE_VERSION_UNAVAILABLE);
+                    assertThat(page.sources().get(0).sourceSha256()).isNull();
+                    assertThat(page.sources().get(0).sizeBytes()).isNull();
+                    assertThat(page.sources().get(1).discoveryFailureCode()).isNull();
+                    assertThat(jobs.submit(submission, USER)).isEqualTo(rejected);
+                    assertThat(jobs.runnable(StagePublicationMode.GOVERNED_CONTENT, 10)).doesNotContain(id);
+                }
+                assertThatThrownBy(() -> accessor.head(incoming, "unavailable.png"))
+                        .isInstanceOf(org.pangrova.common.exception.PangrovaException.class);
+                // Historical exact metadata remains independent of the current HEAD response shape.
+                assertThat(accessor.statRevision(incoming, original).immutableVersionId())
+                        .isEqualTo(original.versionId());
+                fixture.omitCurrentHeadVersion(false);
+                assertThat(accessor.head(incoming, "a.png").immutableVersionId()).isEqualTo(original.versionId());
+            }
+            assertThat(fixture.observedSignedOwner()).isTrue();
+        }
+        assertThat(count(db, "stage_import_discovery_rejections")).isEqualTo(2);
+        assertThat(count(db, "stage_import_job_discovery")).isZero();
+        assertThat(count(db, "stage_import_manifests")).isZero();
+        assertThat(count(db, "stage_import_copy_admissions")).isZero();
+        assertThat(count(db, "stage_import_write_bindings")).isZero();
+        assertThat(count(db, "stage_import_exact_publication_reservations")).isZero();
+    }
+
+    private static StageImportJobStore.Submission discoverySubmission(StageSourceSelection selection) {
+        var target = new StageImportJobStore.Destination("table-id",
+                new StageImportRows.Target("lake", "data", "events", "file"), "physical",
+                "catalog-incarnation", 1, 0);
+        return new StageImportJobStore.Submission(UUID.randomUUID(), "tenant", USER.principal(),
+                UUID.randomUUID(), Instant.EPOCH, "source-profile", UUID.randomUUID(), 1, target,
+                "b".repeat(64), StagePublicationMode.GOVERNED_CONTENT, selection);
     }
 
     private static StageExactPublication.Selection publish(StageOriginalLateReceiptIntegrationTest.Attempt attempt,

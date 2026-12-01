@@ -36,6 +36,10 @@ public final class CdcWriteIntentFactory {
         if (!source.streamId().equals(stream.streamName()) || !source.sourceEpoch().equals(stream.checkpointId())) {
             throw new IllegalStateException("CDC intent source differs from its stream checkpoint");
         }
+        if (source.physicalSource().filter(physical -> physical.provider().equals(stream.sourceProvider()))
+                .isEmpty()) {
+            throw new IllegalStateException("CDC new intent requires its admitted observed physical source");
+        }
         if (source.eventTimeEvidence().isPresent()
                 && !source.eventTimeEvidence().orElseThrow().sourceFormat().equals(stream.sourceFormat())) {
             throw new IllegalStateException("CDC event-time evidence differs from its admitted source format");

@@ -1,7 +1,11 @@
 package org.pangrova.coordinator.streaming;
 
+import org.pangrova.common.cdc.CdcSourceInventory;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
+import org.pangrova.connector.api.commit.CdcCommitEventTimeEvidence.RangeEvidence;
+import org.pangrova.common.cdc.CdcWatermarkPolicy;
+import org.pangrova.coordinator.query.task.report.CdcEventTimeReceipts;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.persistence.query.api.commit.WriteCommitJournal;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
@@ -12,9 +16,11 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Supplier;
 
 /**
  * Executes one planned CDC batch through dispatch, terminal reports, journaled
@@ -28,6 +34,7 @@ public final class CdcStreamExecution {
     private final CdcWriteCommitCoordinator.Publisher publisher;
     private final CdcWriteCommitCoordinator.OffsetAcker offsetAcker;
     private final Duration taskTimeout;
+    private final Optional<CdcWatermarkPolicy> enrollment;
 
     /** Creates one bounded execution with explicit publish and offset-ack ports. */
     public CdcStreamExecution(
@@ -36,7 +43,7 @@ public final class CdcStreamExecution {
             WriteCommitJournal journal,
             CdcWriteCommitCoordinator.Publisher publisher,
             CdcWriteCommitCoordinator.OffsetAcker offsetAcker,
-            Duration taskTimeout) {
+            Duration taskTimeout, Optional<CdcWatermarkPolicy> enrollment) {
         this.dispatcher = Objects.requireNonNull(dispatcher, "dispatcher");
         this.completions = Objects.requireNonNull(completions, "completions");
         this.journal = Objects.requireNonNull(journal, "journal");
@@ -46,6 +53,7 @@ public final class CdcStreamExecution {
             throw new IllegalArgumentException("CDC task timeout must be positive");
         }
         this.taskTimeout = taskTimeout;
+        this.enrollment = Objects.requireNonNull(enrollment, "watermark enrollment");
     }
 
     /** Executes every planned task and commits exactly one durable CDC intent. */
@@ -58,15 +66,19 @@ public final class CdcStreamExecution {
             long timestampMs,
             String ownerId,
             String ownerIncarnation,
-            long executionFencingToken) {
+            long executionFencingToken,
+            Supplier<CdcSourceInventory> postStagingInventory) {
         if (plan.tasks().isEmpty()) {
             throw new IllegalArgumentException("CDC execution has no planned tasks");
         }
-        CdcSourceCommitIdentity source = plan.sourceIdentity(stream);
+        plan.sourceIdentity(stream); // Verify the exact original stream before dispatch.
         List<byte[]> fragments = new ArrayList<>();
+        var eventTimes = new ArrayList<RangeEvidence>();
         for (TaskRequest task : plan.tasks()) {
             dispatcher.dispatch(task);
-            TaskStatusReport report = await(task.getAttempt().getTaskId());
+            var completed = await(task.getAttempt().getTaskId());
+            completed.requirePlannedTask(task);
+            TaskStatusReport report = completed.report();
             completions.remove(task.getAttempt().getTaskId());
             if (!"FINISHED".equals(report.state())) {
                 throw new IllegalStateException(
@@ -79,10 +91,14 @@ public final class CdcStreamExecution {
                 throw new IllegalStateException("Completed CDC task has no typed connector commit fragment: task="
                         + task.getAttempt().getTaskId());
             }
+            eventTimes.addAll(CdcEventTimeReceipts.decode(
+                    completed.issued().taskRequest(), report.canonicalStatus()).ranges());
             fragments.addAll(staged);
         }
         String executionId = plan.tasks().get(0).getAttempt().getQueryOrJobId();
         completions.retireBatch(executionId);
+        CdcSourceCommitIdentity source = plan.sourceWithEventTime(stream, eventTimes, enrollment,
+                Objects.requireNonNull(postStagingInventory, "postStagingInventory").get());
         WriteCommitEntry intent = CdcWriteIntentFactory.create(
                 executionId, stream, session,
                 writePlan, source, fragments, baseSnapshotId, timestampMs,
@@ -96,7 +112,7 @@ public final class CdcStreamExecution {
         return intent;
     }
 
-    private TaskStatusReport await(String taskId) {
+    private CdcTaskCompletionRegistry.CompletedTask await(String taskId) {
         try {
             return completions.await(taskId).get(taskTimeout.toMillis(), TimeUnit.MILLISECONDS);
         } catch (InterruptedException interrupted) {

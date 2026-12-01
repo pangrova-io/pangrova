@@ -1,5 +1,6 @@
 package org.pangrova.persistence.streaming.postgresql;
 
+import org.pangrova.common.cdc.CdcSourceInventory;
 import org.pangrova.testing.testkit.postgres.SharedPostgresContainer;
 
 import org.pangrova.common.exception.StaleEpochException;
@@ -45,7 +46,9 @@ class JdbcStreamStateStoreTest extends ContainerTestBase {
         assertThat(store.createState(state)).isTrue();
         var partition = new TopicPartitionOffset("orders", 0);
         var offsets = new JdbcStreamOffsetStore(dataSource);
-        offsets.initializePositions(state, Map.of(partition, new CdcInitialPosition(Origin.EARLIEST, 11, 11, 11)));
+        offsets.freezeObservedPositions(state, new CdcSourceInventory(state.sourceProvider(), "fixture-physical-source",
+                java.util.List.of(new CdcSourceInventory.PartitionExtent("orders", 0, 11, 11))),
+                Map.of(partition, new CdcInitialPosition(Origin.EARLIEST, 11, 11, 11)));
         assertThat(offsets.loadOffsets(state.streamName())).containsEntry(partition, 11L);
         var journal = new JdbcCdcCommitStateStore(dataSource);
         var source = new SourceId(state.checkpointId());

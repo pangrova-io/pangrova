@@ -58,9 +58,10 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
                     + "execution_fencing_token, write_output_binding, principal, deferred_authorization_scope, "
                     + "published_version, manifest_sha256, copy_claim_key, copy_load_generation, "
                     + "copy_claim_digest, copy_table_uuid, cdc_stream_id, cdc_source_epoch, cdc_offset_ranges, "
-                    + "cdc_event_time_evidence, cdc_watermark_policy_evidence) "
+                    + "cdc_event_time_evidence, cdc_watermark_policy_evidence, cdc_source_provider, "
+                    + "cdc_source_incarnation) "
                     + "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-                    + "?::jsonb, ?::jsonb, ?::jsonb "
+                    + "?::jsonb, ?::jsonb, ?::jsonb, ?, ? "
                     + "WHERE NOT EXISTS (SELECT 1 FROM existing) "
                     + "ON CONFLICT (query_id) DO NOTHING RETURNING state, commit_fingerprint"
                     + ") SELECT state, commit_fingerprint FROM inserted UNION ALL "
@@ -153,7 +154,8 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
                     + "execution_fencing_token, write_output_binding, principal, deferred_authorization_scope, "
                     + "published_version, manifest_sha256, copy_claim_key, copy_load_generation, "
                     + "copy_claim_digest, copy_table_uuid, cdc_stream_id, cdc_source_epoch, "
-                    + "cdc_offset_ranges::text, cdc_event_time_evidence::text, cdc_watermark_policy_evidence::text "
+                    + "cdc_offset_ranges::text, cdc_event_time_evidence::text, cdc_watermark_policy_evidence::text, "
+                    + "cdc_source_provider, cdc_source_incarnation "
                     + "FROM write_commit_journal WHERE query_id = ?";
 
     private static final String SELECT_PENDING_PREFIX =
@@ -163,12 +165,14 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
                     + "execution_fencing_token, write_output_binding, principal, deferred_authorization_scope, "
                     + "published_version, manifest_sha256, copy_claim_key, copy_load_generation, "
                     + "copy_claim_digest, copy_table_uuid, cdc_stream_id, cdc_source_epoch, "
-                    + "cdc_offset_ranges::text, cdc_event_time_evidence::text, cdc_watermark_policy_evidence::text "
+                    + "cdc_offset_ranges::text, cdc_event_time_evidence::text, cdc_watermark_policy_evidence::text, "
+                    + "cdc_source_provider, cdc_source_incarnation "
                     + "FROM write_commit_journal WHERE state = 'PENDING' AND query_id IN (";
 
     private static final String SELECT_CDC_CHECKPOINT = """
             SELECT query_id, commit_fingerprint, state, cdc_stream_id, cdc_source_epoch, cdc_offset_ranges::text,
-                cdc_event_time_evidence::text, cdc_watermark_policy_evidence::text
+                cdc_event_time_evidence::text, cdc_watermark_policy_evidence::text,
+                cdc_source_provider, cdc_source_incarnation
             FROM write_commit_receipts
             WHERE tenant_id = ? AND cdc_stream_id = ? AND cdc_source_epoch = ? AND state IN ('PENDING', 'COMMITTED')
             ORDER BY (state = 'PENDING') DESC, cdc_checkpoint_timestamp_ms DESC, query_id DESC LIMIT 1
@@ -285,7 +289,9 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
                 ps.setNull(parameter++, java.sql.Types.VARCHAR);
                 ps.setNull(parameter++, java.sql.Types.OTHER);
                 ps.setNull(parameter++, java.sql.Types.OTHER);
-                ps.setNull(parameter, java.sql.Types.OTHER);
+                ps.setNull(parameter++, java.sql.Types.OTHER);
+                ps.setNull(parameter++, java.sql.Types.VARCHAR);
+                ps.setNull(parameter, java.sql.Types.VARCHAR);
             } else {
                 ps.setString(parameter++, cdcSource.streamId());
                 ps.setString(parameter++, cdcSource.sourceEpoch());
@@ -297,9 +303,17 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
                             CdcSourceJson.encodeEvidence(cdcSource.eventTimeEvidence().orElseThrow()));
                 }
                 if (cdcSource.watermarkPolicy().isEmpty()) {
-                    ps.setNull(parameter, java.sql.Types.OTHER);
+                    ps.setNull(parameter++, java.sql.Types.OTHER);
                 } else {
-                    ps.setString(parameter, CdcWatermarkPolicyJson.encode(cdcSource.watermarkPolicy().orElseThrow()));
+                    ps.setString(parameter++, CdcWatermarkPolicyJson.encode(cdcSource.watermarkPolicy().orElseThrow()));
+                }
+                if (cdcSource.physicalSource().isEmpty()) {
+                    ps.setNull(parameter++, java.sql.Types.VARCHAR);
+                    ps.setNull(parameter, java.sql.Types.VARCHAR);
+                } else {
+                    var physical = cdcSource.physicalSource().orElseThrow();
+                    ps.setString(parameter++, physical.provider());
+                    ps.setString(parameter, physical.incarnation());
                 }
             }
             WriteCommitState state = admitIntent(conn, ps, entry);
@@ -829,7 +843,8 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
         }
         return CdcSourceJson.decode(streamId, result.getString("cdc_source_epoch"),
                 result.getString("cdc_offset_ranges"), result.getString("cdc_event_time_evidence"),
-                result.getString("cdc_watermark_policy_evidence"));
+                result.getString("cdc_watermark_policy_evidence"), result.getString("cdc_source_provider"),
+                result.getString("cdc_source_incarnation"));
     }
 
     private static CopyFileCommitClaim readCopyFile(ResultSet result) throws SQLException {

@@ -26,6 +26,7 @@ public interface StreamStateStore {
     /**
      * Updates an existing stream only while its tenant, checkpoint identity and
      * epoch still match. A deleted stream must never be recreated by an update.
+     * Entering an active lifecycle state is admitted atomically against tenant capacity.
      *
      * @param state the stream state to persist
      */
@@ -58,7 +59,8 @@ public interface StreamStateStore {
     /**
      * Conditionally update the same tenant and checkpoint identity only if the stored epoch matches
      * {@code expectedEpoch}. This provides optimistic concurrency control
-     * for HA epoch fencing during coordinator failover.
+     * for HA epoch fencing during coordinator failover. Entering an active lifecycle
+     * state is admitted atomically against tenant capacity.
      *
      * @param state         the new state to persist
      * @param expectedEpoch the epoch value expected in the current stored row

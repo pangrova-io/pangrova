@@ -128,8 +128,10 @@ authorized FILE metadata HEAD. The Stage importer still performs its own
 authorized current HEAD. It does not use the submitted version as permission
 to read an arbitrary historical object. A definitive positive mismatch fails
 with `STAGE_SOURCE_VERSION_CHANGED` or `STAGE_SOURCE_SIZE_MISMATCH` before any
-source manifest, physical copy or child write is admitted. Unavailable or
-ambiguous observations remain pending rather than being reported as mismatches.
+source manifest, physical copy or child write is admitted. In either mode, a
+successful current HEAD without immutable metadata fails with
+`STAGE_SOURCE_IMMUTABLE_VERSION_UNAVAILABLE`, not a mismatch or source absence.
+Transport, permission and unavailable-object errors remain pending.
 
 The selection contains 1–4,096 distinct logical paths of the same mode.
 Names must survive signed HEAD normalization without alteration: leading or
@@ -166,15 +168,14 @@ job contract.
 | `phase` | Highest positively observed checkpoint: `DISCOVERY_PENDING`, `DISCOVERED`, `PREPARED`, `VERIFIED`, `JOINED`, `PUBLISHED` |
 | `sourceSha256`, `sizeBytes` | Exact opaque source identity digest and discovered byte size (absent before discovery); not a content checksum |
 | `contentSha256`, `mimeType` | Original verified content metadata, absent until governed FILE verification; private exact publication reservations/selections are not public verification |
-| `discoveryFailureCode` | Explicit null except for the single positively observed expected-source mismatch; only `STAGE_SOURCE_VERSION_CHANGED` or `STAGE_SOURCE_SIZE_MISMATCH`, and the source still has no admitted discovery metadata |
+| `discoveryFailureCode` | Explicit null except for the single positively observed rejection: `STAGE_SOURCE_VERSION_CHANGED`, `STAGE_SOURCE_SIZE_MISMATCH` or `STAGE_SOURCE_IMMUTABLE_VERSION_UNAVAILABLE`; no admitted discovery metadata |
 
 `JOINED` is the original successful Worker-result lineage, not child table
 publication. `PUBLISHED` requires the accepted Stage snapshot and public
 terminal evidence. On `ABORTED`/`FAILED`, the last positive source checkpoints
 remain visible; they are not claims that bytes were deleted or that an
-individual file failed. Only the exact source for which the immutable
-precondition was positively observed to differ receives a
-`discoveryFailureCode`. Unattempted paths retain `DISCOVERY_PENDING` and null
+individual file failed. Only the exact source whose observed HEAD could not
+meet the immutable discovery contract receives a `discoveryFailureCode`. Unattempted paths retain `DISCOVERY_PENDING` and null
 failure metadata; no expected or observed provider version is exposed.
 If the job changes to terminal failure during paging, a rejection can occur
 on a page already consumed. Start a new observation of the terminal job

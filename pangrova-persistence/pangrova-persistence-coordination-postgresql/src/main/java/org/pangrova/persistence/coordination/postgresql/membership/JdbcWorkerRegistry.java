@@ -21,12 +21,14 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Types;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * JDBC-backed worker registry using a {@code worker_registry} table.
@@ -55,8 +57,9 @@ public final class JdbcWorkerRegistry implements WorkerRegistry {
                     + "in_flight_task_count, available_memory_bytes, last_heartbeat_ms, registered_at_ms, "
                     + "result_server_port, capability_inventory_proto, copy_task_tls_port, "
                     + "admission_domain_id, incarnation_id, shuffle_mode, shuffle_provider, cdc_ingest_supported, "
-                    + "stage_preparation_mode, stage_preparation_backend_sha256) "
-                    + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+                    + "stage_preparation_mode, stage_preparation_backend_sha256, stage_preparation_max_source_bytes, "
+                    + "stage_preparation_allowed_mime_types) "
+                    + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb)";
 
     private static final String SQL_UPDATE_REGISTRATION =
             "UPDATE worker_registry SET host=?, http_port=?, transport_port=?, "
@@ -66,7 +69,8 @@ public final class JdbcWorkerRegistry implements WorkerRegistry {
                     + "capability_inventory_proto=?, copy_task_tls_port=?, "
                     + "admission_domain_id=?, incarnation_id=?, shuffle_mode=?, shuffle_provider=?, "
                     + "cdc_ingest_supported=?, stage_preparation_mode=?, "
-                    + "stage_preparation_backend_sha256=? WHERE worker_id=?";
+                    + "stage_preparation_backend_sha256=?, stage_preparation_max_source_bytes=?, "
+                    + "stage_preparation_allowed_mime_types=?::jsonb WHERE worker_id=?";
 
     private static final String SQL_HEARTBEAT =
             "UPDATE worker_registry SET memory_pressure=?, cpu_utilization=?, "
@@ -91,12 +95,18 @@ public final class JdbcWorkerRegistry implements WorkerRegistry {
             + "copy_task_tls_port=EXCLUDED.copy_task_tls_port, shuffle_mode=EXCLUDED.shuffle_mode, "
             + "shuffle_provider=EXCLUDED.shuffle_provider, cdc_ingest_supported=EXCLUDED.cdc_ingest_supported, "
             + "stage_preparation_mode=EXCLUDED.stage_preparation_mode, "
-            + "stage_preparation_backend_sha256=EXCLUDED.stage_preparation_backend_sha256 "
+            + "stage_preparation_backend_sha256=EXCLUDED.stage_preparation_backend_sha256, "
+            + "stage_preparation_max_source_bytes=EXCLUDED.stage_preparation_max_source_bytes, "
+            + "stage_preparation_allowed_mime_types=EXCLUDED.stage_preparation_allowed_mime_types "
             + "WHERE worker_registry.admission_domain_id=EXCLUDED.admission_domain_id "
             + "AND worker_registry.incarnation_id=EXCLUDED.incarnation_id "
             + "AND worker_registry.stage_preparation_mode IS NOT DISTINCT FROM EXCLUDED.stage_preparation_mode "
             + "AND worker_registry.stage_preparation_backend_sha256 IS NOT DISTINCT FROM "
-            + "EXCLUDED.stage_preparation_backend_sha256";
+            + "EXCLUDED.stage_preparation_backend_sha256 "
+            + "AND worker_registry.stage_preparation_max_source_bytes IS NOT DISTINCT FROM "
+            + "EXCLUDED.stage_preparation_max_source_bytes "
+            + "AND worker_registry.stage_preparation_allowed_mime_types IS NOT DISTINCT FROM "
+            + "EXCLUDED.stage_preparation_allowed_mime_types";
 
     private static final String SQL_UNREGISTER =
             "DELETE FROM worker_registry WHERE worker_id=? AND admission_domain_id=? AND incarnation_id=?";
@@ -136,6 +146,8 @@ public final class JdbcWorkerRegistry implements WorkerRegistry {
     private static final int PARAM_CDC_INGEST_SUPPORTED = 21;
     private static final int PARAM_STAGE_PREPARATION_MODE = 22;
     private static final int PARAM_STAGE_PREPARATION_SCOPE = 23;
+    private static final int PARAM_STAGE_PREPARATION_MAX_BYTES = 24;
+    private static final int PARAM_STAGE_PREPARATION_MIME_TYPES = 25;
 
     private static final int MAX_REGISTER_ATTEMPTS = 3;
 
@@ -215,8 +227,8 @@ public final class JdbcWorkerRegistry implements WorkerRegistry {
             ps.setString(parameter++, w.shuffleDeployment() == null ? null : w.shuffleDeployment().mode());
             ps.setString(parameter++, w.shuffleDeployment() == null ? null : w.shuffleDeployment().provider());
             ps.setBoolean(parameter++, w.cdcIngestSupported());
-            bindStagePreparation(ps, parameter, parameter + 1, w.stagePreparation());
-            parameter += 2;
+            bindStagePreparation(ps, parameter, parameter + 1, parameter + 2, parameter + 3, w.stagePreparation());
+            parameter += 4;
             ps.setString(parameter, w.workerId());
             return ps.executeUpdate();
         }
@@ -244,13 +256,21 @@ public final class JdbcWorkerRegistry implements WorkerRegistry {
         ps.setString(PARAM_SHUFFLE_MODE, w.shuffleDeployment() == null ? null : w.shuffleDeployment().mode());
         ps.setString(PARAM_SHUFFLE_PROVIDER, w.shuffleDeployment() == null ? null : w.shuffleDeployment().provider());
         ps.setBoolean(PARAM_CDC_INGEST_SUPPORTED, w.cdcIngestSupported());
-        bindStagePreparation(ps, PARAM_STAGE_PREPARATION_MODE, PARAM_STAGE_PREPARATION_SCOPE, w.stagePreparation());
+        bindStagePreparation(ps, PARAM_STAGE_PREPARATION_MODE, PARAM_STAGE_PREPARATION_SCOPE,
+                PARAM_STAGE_PREPARATION_MAX_BYTES, PARAM_STAGE_PREPARATION_MIME_TYPES, w.stagePreparation());
     }
 
     private static void bindStagePreparation(PreparedStatement ps, int modeIndex, int scopeIndex,
-            StagePreparationCapability stage) throws SQLException {
+            int sizeIndex, int mimeIndex, StagePreparationCapability stage) throws SQLException {
         ps.setString(modeIndex, stage == null ? null : stage.mode().name());
         ps.setString(scopeIndex, stage == null ? null : stage.backendSha256());
+        if (stage == null) {
+            ps.setNull(sizeIndex, Types.BIGINT);
+            ps.setString(mimeIndex, null);
+        } else {
+            ps.setLong(sizeIndex, stage.maxSourceBytes());
+            ps.setString(mimeIndex, serializeList(stage.allowedMimeTypes().stream().sorted().toList()));
+        }
     }
 
     private static boolean isUniqueViolation(SQLException failure) {
@@ -400,8 +420,16 @@ public final class JdbcWorkerRegistry implements WorkerRegistry {
     private static StagePreparationCapability stagePreparation(ResultSet row) throws SQLException {
         String mode = row.getString("stage_preparation_mode");
         String scope = row.getString("stage_preparation_backend_sha256");
-        if (mode == null && scope == null) return null;
-        return new StagePreparationCapability(StagePublicationMode.valueOf(mode), scope);
+        Long maxBytes = row.getObject("stage_preparation_max_source_bytes", Long.class);
+        String mimeTypes = row.getString("stage_preparation_allowed_mime_types");
+        // Earlier registrations retain their original scope but never imply a
+        // qualified source policy for the currently installed Worker.
+        if (maxBytes == null && mimeTypes == null) return null;
+        if (mode == null || scope == null || maxBytes == null || mimeTypes == null) {
+            throw new SQLException("Incomplete Worker Stage preparation policy");
+        }
+        return new StagePreparationCapability(StagePublicationMode.valueOf(mode), scope, maxBytes,
+                Set.copyOf(deserializeList(mimeTypes)));
     }
 
     private static String serializeList(List<String> list) {

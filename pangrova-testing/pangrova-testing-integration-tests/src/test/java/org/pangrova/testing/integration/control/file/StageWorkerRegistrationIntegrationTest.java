@@ -19,6 +19,7 @@ import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import org.pangrova.testing.testkit.postgres.SharedPostgres;
 
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import javax.sql.DataSource;
 
@@ -33,9 +34,11 @@ class StageWorkerRegistrationIntegrationTest {
             "CjIIAhogRdVbleB2e7KyN0ENsyhXMAxZ2xaezSU0lUC4Od3Gd8giDGFpLW5hdGl2ZS1y"
                     + "MigBMhZtZXRhZGF0YS1yZWdpc3RyeS10ZXN0";
     private static final StagePreparationCapability EXACT = new StagePreparationCapability(
-            StagePublicationMode.EXACT_VERSIONED, Sha256Digests.sha256Hex("exact-root"));
+            StagePublicationMode.EXACT_VERSIONED, Sha256Digests.sha256Hex("exact-root"), 64,
+            Set.of("application/octet-stream", "image/png"));
     private static final StagePreparationCapability GOVERNED = new StagePreparationCapability(
-            StagePublicationMode.GOVERNED_CONTENT, Sha256Digests.sha256Hex("governed-root"));
+            StagePublicationMode.GOVERNED_CONTENT, Sha256Digests.sha256Hex("governed-root"), 128,
+            Set.of("image/jpeg"));
 
     @Test
     void stageCapabilityJsonIsTypedAndPortAloneNeverPromisesManagedPreparation() throws Exception {
@@ -45,6 +48,10 @@ class StageWorkerRegistrationIntegrationTest {
         assertThat(decoded.matches(StagePublicationMode.EXACT_VERSIONED, EXACT.backendSha256())).isTrue();
         assertThat(decoded.matches(StagePublicationMode.GOVERNED_CONTENT, EXACT.backendSha256())).isFalse();
         assertThat(decoded.matches(StagePublicationMode.EXACT_VERSIONED, GOVERNED.backendSha256())).isFalse();
+        assertThat(decoded.supportsSource(64, "image/png")).isTrue();
+        assertThat(decoded.supportsSource(0, "image/png")).isTrue();
+        assertThat(decoded.supportsSource(65, "image/png")).isFalse();
+        assertThat(decoded.supportsSource(1, "image/jpeg")).isFalse();
         assertThat(snapshot(identity(), null).stagePreparation()).isNull();
         // Port validation precedes the existing independent Native catalogue validation.
         assertThatThrownBy(() -> new WorkerRegistrationRequest("stage", "worker.test", 8080, 9090, 9191, 2,
@@ -113,6 +120,58 @@ class StageWorkerRegistrationIntegrationTest {
         assertThat(registry.getWorker("stage").orElseThrow().stagePreparation()).isEqualTo(EXACT);
     }
 
+    @Test
+    void upgradeHoldsEarlierKnownStageScopeUntilNewIncarnationSuppliesActualPolicy() throws Exception {
+        DataSource db = SharedPostgres.isolatedDataSource();
+        Flyway.configure().dataSource(db).locations("classpath:db/migration").target("236").load().migrate();
+        var original = identity();
+        long now = System.currentTimeMillis();
+        try (var connection = db.getConnection(); var insert = connection.prepareStatement("""
+                INSERT INTO worker_registry(worker_id,host,http_port,transport_port,protocol_version,
+                    capability_inventory_proto,copy_task_tls_port,admission_domain_id,incarnation_id,
+                    last_heartbeat_ms,registered_at_ms,stage_preparation_mode,stage_preparation_backend_sha256)
+                VALUES('stage','worker.test',8080,9090,2,?,9443,?,?,?,?,?,?)
+                """)) {
+            insert.setString(1, REGISTRY_ONLY_INVENTORY);
+            insert.setString(2, original.admissionDomainId());
+            insert.setString(3, original.incarnationId());
+            insert.setLong(4, now);
+            insert.setLong(5, now);
+            insert.setString(6, EXACT.mode().name());
+            insert.setString(7, EXACT.backendSha256());
+            assertThat(insert.executeUpdate()).isOne();
+        }
+        var migration = Flyway.configure().dataSource(db).locations("classpath:db/migration").target("237").load();
+        assertThat(migration.migrate().migrationsExecuted).isOne();
+        migration.validate();
+        assertThat(migration.migrate().migrationsExecuted).isZero();
+        var current = Flyway.configure().dataSource(db).locations("classpath:db/migration").load();
+        current.migrate();
+        current.validate();
+        assertThat(current.migrate().migrationsExecuted).isZero();
+
+        var registry = new JdbcWorkerRegistry(db);
+        assertThat(registry.getWorker("stage").orElseThrow().stagePreparation()).isNull();
+        var metrics = new HeartbeatSnapshot("HIGH", 0.4, 2, 4096, null);
+        assertThat(registry.heartbeat(snapshot(original, null).registrationIdentity(), metrics).orElseThrow()
+                .stagePreparation()).isNull();
+        assertThat(registry.refreshRegistration(snapshot(original, EXACT))).isFalse();
+        assertThatThrownBy(() -> registry.register(snapshot(original, EXACT))).isInstanceOf(RuntimeException.class);
+        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
+                SELECT stage_preparation_mode,stage_preparation_backend_sha256,
+                    stage_preparation_max_source_bytes,stage_preparation_allowed_mime_types
+                FROM worker_registry WHERE worker_id='stage'
+                """); var rows = query.executeQuery()) {
+            assertThat(rows.next()).isTrue();
+            assertThat(rows.getString(1)).isEqualTo(EXACT.mode().name());
+            assertThat(rows.getString(2)).isEqualTo(EXACT.backendSha256());
+            assertThat(rows.getObject(3)).isNull();
+            assertThat(rows.getObject(4)).isNull();
+        }
+        registry.register(snapshot(identity(), EXACT));
+        assertThat(registry.getWorker("stage").orElseThrow().stagePreparation()).isEqualTo(EXACT);
+    }
+
     private static void exercise(WorkerRegistry registry) {
         var process = identity();
         var exact = snapshot(process, EXACT);
@@ -122,6 +181,13 @@ class StageWorkerRegistrationIntegrationTest {
         assertThat(registry.heartbeat(exact.registrationIdentity(), metrics).orElseThrow().stagePreparation())
                 .isEqualTo(EXACT);
         assertThat(registry.refreshRegistration(exact)).isTrue();
+        var resized = new StagePreparationCapability(EXACT.mode(), EXACT.backendSha256(), 32, EXACT.allowedMimeTypes());
+        var differentMime = new StagePreparationCapability(EXACT.mode(), EXACT.backendSha256(), EXACT.maxSourceBytes(),
+                Set.of("image/png"));
+        assertThat(registry.refreshRegistration(snapshot(process, resized))).isFalse();
+        assertThat(registry.refreshRegistration(snapshot(process, differentMime))).isFalse();
+        assertThatThrownBy(() -> registry.register(snapshot(process, resized))).isInstanceOf(RuntimeException.class);
+        assertThatThrownBy(() -> registry.register(snapshot(process, differentMime))).isInstanceOf(RuntimeException.class);
         assertThat(registry.refreshRegistration(snapshot(process, GOVERNED))).isFalse();
         assertThat(registry.refreshRegistration(snapshot(process, null))).isFalse();
         assertThatThrownBy(() -> registry.register(snapshot(process, GOVERNED))).isInstanceOf(RuntimeException.class);

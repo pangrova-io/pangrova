@@ -51,7 +51,6 @@ import org.pangrova.table.api.ownership.TableControlRecord;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.HexFormat;
-import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -106,7 +105,7 @@ public final class StageImportCurrentAuthority
             var source = resolveSource(request.stageId(), tenantId, authenticated);
             var target = resolveDestination(request.destinationTableId().toString(), source.identity());
             var destination = destination(target, source.identity(), true, -1);
-            request.selection().relativePaths().forEach(StageImportCurrentAuthority::mimeType);
+            request.selection().relativePaths().forEach(StageImportManifest::mimeType);
             return new StageImportJobStore.Submission(request.importId(), tenantId,
                     source.identity().principal(), source.stage().id(), source.stage().updatedAt(),
                     source.profile().profile().name(), UUID.fromString(source.profile().incarnationId()),
@@ -261,24 +260,6 @@ public final class StageImportCurrentAuthority
         }
     }
 
-    /** Deterministic media declaration; Worker independently checks its configured FILE MIME policy. */
-    public static String mimeType(String relativePath) {
-        int index = relativePath.lastIndexOf('.');
-        if (index < 0) return "application/octet-stream";
-        return switch (relativePath.substring(index + 1).toLowerCase(Locale.ROOT)) {
-            case "jpg", "jpeg" -> "image/jpeg";
-            case "png" -> "image/png";
-            case "webp" -> "image/webp";
-            case "pdf" -> "application/pdf";
-            case "txt", "md" -> "text/plain";
-            case "csv" -> "text/csv";
-            case "json" -> "application/json";
-            case "mp3" -> "audio/mpeg";
-            case "wav" -> "audio/wav";
-            case "mp4" -> "video/mp4";
-            default -> "application/octet-stream";
-        };
-    }
 
     @Override
     public void requireAttempt(Connection connection, StageImportManifest manifest, StageImportAccess.Attempt attempt)
@@ -309,7 +290,7 @@ public final class StageImportCurrentAuthority
         manifest.requireReceipt(receipt.receipt());
         // The private exact nonce-bound Worker owns actual managed readback and capability signing.
         // The Coordinator never opens media or holds the shared FILE signing key.
-        if (!mimeType(manifest.requireSource(receipt.receipt().sourceSha256()).relativePath())
+        if (!StageImportManifest.mimeType(manifest.requireSource(receipt.receipt().sourceSha256()).relativePath())
                 .equals(receipt.receipt().mimeType())) {
             throw denied();
         }
@@ -374,7 +355,7 @@ public final class StageImportCurrentAuthority
         var exact = ExactManagedPublicationCodec.decode(source);
         var entry = manifest.requireSource(sourceSha256);
         if (!source.getSourceVersionId().equals(entry.immutableVersion())
-                || !source.getMimeType().equals(mimeType(entry.relativePath()))) {
+                || !source.getMimeType().equals(StageImportManifest.mimeType(entry.relativePath()))) {
             throw denied();
         }
         var content = new StageImportManifest.CopyReceipt(sourceSha256,

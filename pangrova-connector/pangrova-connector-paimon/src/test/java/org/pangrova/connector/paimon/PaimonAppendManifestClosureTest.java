@@ -18,6 +18,8 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import java.nio.file.Files;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.StreamSupport;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -53,6 +55,42 @@ class PaimonAppendManifestClosureTest {
                     && !x.uri().contains("/manifest/manifest-list-")).findFirst().orElseThrow().uri();
             Files.write(java.nio.file.Path.of(oldMarker), new byte[]{42});
             assertThatThrownBy(() -> walk(table, first, io, standard)).hasMessageContaining("stored length");
+        }
+    }
+
+    @Test
+    void stopsAtAnActualManifestMetadataBoundaryAndPreservesAnIndependentReopen() throws Exception {
+        var observing = new AtomicBoolean();
+        var cancelled = new AtomicBoolean();
+        var manifestReads = new AtomicInteger();
+        var io = new LocalFileIO() {
+            @Override public org.apache.paimon.fs.FileStatus getFileStatus(Path path) throws java.io.IOException {
+                var status = super.getFileStatus(path);
+                if (observing.get() && path.getName().startsWith("manifest-")) cancelled.set(true);
+                return status;
+            }
+
+            @Override public org.apache.paimon.fs.SeekableInputStream newInputStream(Path path)
+                    throws java.io.IOException {
+                if (observing.get() && path.getName().startsWith("manifest-")) manifestReads.incrementAndGet();
+                return super.newInputStream(path);
+            }
+        };
+        try (var catalog = new FileSystemCatalog(io, new Path(directory.toString()))) {
+            var t = table(catalog);
+            append(t, 10);
+            append(t, 20);
+            var snapshot = t.snapshotManager().latestSnapshot();
+            var original = walk(t, snapshot, io, standard);
+            observing.set(true);
+            assertThatThrownBy(() -> PaimonAppendManifestClosure.inspectSelection(t, snapshot, io, standard,
+                    () -> {
+                        if (cancelled.get()) throw new IllegalStateException("qualification query closed");
+                    })).hasMessageContaining("qualification query closed");
+            assertThat(cancelled).isTrue();
+            assertThat(manifestReads).hasValue(0);
+            observing.set(false);
+            assertThat(walk(t, snapshot, io, standard)).isEqualTo(original);
         }
     }
 

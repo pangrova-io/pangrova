@@ -64,6 +64,8 @@ public final class CanonicalTaskReportValidator {
         validateAttempt(status, report, expectedRequest);
         validateState(status, report);
         CanonicalExecutionDrainReports.validateOrigin(status);
+        CdcEventTimeReceipts.validate(
+                expectedRequest == null ? null : expectedRequest.taskRequest(), status);
         validateCoverage(status, expectedRequest);
         validateTaskUsage(status, expectedRequest);
         validateNativeObjectReads(status);

@@ -107,18 +107,27 @@ public final class PaimonSnapshotCommitPolicy {
 
     static AppendSelection appendSelection(Head head, Snapshot snapshot, PaimonRetainedSchema.Bound bound,
             PaimonSharedObjectFileIO historical) throws IOException {
+        return appendSelection(head, snapshot, bound, historical, () -> {});
+    }
+
+    static AppendSelection appendSelection(Head head, Snapshot snapshot, PaimonRetainedSchema.Bound bound,
+            PaimonSharedObjectFileIO historical, Runnable checkpoint) throws IOException {
+        checkpoint.run();
         historical.requireRetainedScope(head.scope());
         var selected = PaimonAppendManifestClosure.inspectSelection(
-                bound.table(), snapshot, historical, bound.remaining());
+                bound.table(), snapshot, historical, bound.remaining(), checkpoint);
         var exact = new java.util.ArrayList<CatalogObjectMembership.Receipt>();
         for (var object : selected.objects()) {
+            checkpoint.run();
             var member = historical.admittedMember(object.uri());
             var revision = member.revision();
             exact.add(new CatalogObjectMembership.Receipt(member.namespace(), object.uri(), revision.versionId(),
                     revision.sizeBytes(), member.sha256()));
         }
-        return new AppendSelection(verifySelection(head, snapshot, selected.objects().iterator(), exact.iterator()),
-                exact, selected.dataFiles());
+        var membership = verifySelection(head, snapshot, selected.objects().iterator(),
+                PaimonCatalogAppendSession.checkpointed(exact.iterator(), checkpoint));
+        checkpoint.run();
+        return new AppendSelection(membership, exact, selected.dataFiles());
     }
 
     record AppendSelection(Membership membership, java.util.List<CatalogObjectMembership.Receipt> receipts,

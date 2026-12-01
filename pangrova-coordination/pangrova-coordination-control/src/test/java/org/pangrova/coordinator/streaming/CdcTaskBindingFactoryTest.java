@@ -1,6 +1,7 @@
 package org.pangrova.coordinator.streaming;
 
 import org.junit.jupiter.api.Test;
+import org.pangrova.common.cdc.CdcSourceIncarnation;
 import org.pangrova.connector.api.commit.WriteAuthorizationReceipt;
 import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
@@ -26,7 +27,7 @@ class CdcTaskBindingFactoryTest {
     @Test
     void bindsTheExactRangesAndPreCommitIdentity() {
         var request = CdcTaskBindingFactory.create(
-                attempt(), security(), grant(), 4_102_444_800_000L, stream(),
+                attempt(), security(), grant(), 4_102_444_800_000L, stream(), physicalSource(),
                 plan(), List.of(new CdcTaskRange("orders", 0, 10, 20)),
                 "00000000-0000-0000-0000-000000000001", 42L);
 
@@ -40,14 +41,31 @@ class CdcTaskBindingFactoryTest {
     @Test
     void changingRangesChangesThePreCommitIdentity() {
         var first = CdcTaskBindingFactory.create(attempt(), security(), grant(),
-                4_102_444_800_000L, stream(), plan(),
+                4_102_444_800_000L, stream(), physicalSource(), plan(),
                 List.of(new CdcTaskRange("orders", 0, 10, 20)), "uuid", 42L);
         var second = CdcTaskBindingFactory.create(attempt(), security(), grant(),
-                4_102_444_800_000L, stream(), plan(),
+                4_102_444_800_000L, stream(), physicalSource(), plan(),
                 List.of(new CdcTaskRange("orders", 0, 10, 21)), "uuid", 42L);
 
         assertThat(second.getCdcIngest().getCommitIdentitySha256())
                 .isNotEqualTo(first.getCdcIngest().getCommitIdentitySha256());
+    }
+
+    @Test
+    void changingObservedPhysicalSourceChangesThePreCommitIdentity() {
+        var ranges = List.of(new CdcTaskRange("orders", 0, 10, 20));
+        var first = CdcTaskBindingFactory.create(attempt(), security(), grant(), 4_102_444_800_000L,
+                stream(), physicalSource(), plan(), ranges, "uuid", 42L);
+        var second = CdcTaskBindingFactory.create(attempt(), security(), grant(), 4_102_444_800_000L,
+                stream(), new CdcSourceIncarnation("kafka", "another-fixture-source"),
+                plan(), ranges, "uuid", 42L);
+        assertThat(first.getCdcIngest().getSourceIncarnation()).isEqualTo(physicalSource().incarnation());
+        assertThat(second.getCdcIngest().getCommitIdentitySha256())
+                .isNotEqualTo(first.getCdcIngest().getCommitIdentitySha256());
+    }
+
+    private static CdcSourceIncarnation physicalSource() {
+        return new CdcSourceIncarnation("kafka", "fixture-physical-source");
     }
 
     private static TaskAttemptId attempt() {

@@ -69,7 +69,7 @@ class PaimonCdcMergeCommitTest extends PaimonDeleteFixture {
         var evidence = new CdcCommitEventTimeEvidence("canal-json", List.of(
                 new CdcCommitEventTimeEvidence.RangeEvidence(range, 1, 0, 1, 0,
                         Optional.of(sourceTime), Optional.of(sourceTime))));
-        var source = new CdcSourceCommitIdentity("orders", "checkpoint", List.of(range), Optional.of(evidence), Optional.empty());
+        var source = new CdcSourceCommitIdentity("orders", "checkpoint", List.of(range), Optional.of(evidence), Optional.empty(), Optional.empty());
         var context = PaimonCommitFixture.context(metadata, SESSION, output, List.of(fragment), source);
         metadata.finishDistributedWrite(SESSION, output, List.of(fragment), context);
 
@@ -105,7 +105,7 @@ class PaimonCdcMergeCommitTest extends PaimonDeleteFixture {
         var evidence = new CdcCommitEventTimeEvidence("canal-json", List.of(
                 new CdcCommitEventTimeEvidence.RangeEvidence(range, 0, 0, 0, 0, Optional.empty(), Optional.empty())));
         var source = new CdcSourceCommitIdentity("orders", "checkpoint", List.of(range),
-                Optional.of(evidence), Optional.empty());
+                Optional.of(evidence), Optional.empty(), Optional.empty());
         var context = PaimonCommitFixture.context(metadata, SESSION, output, List.of(fragment), source);
         metadata.finishDistributedWrite(SESSION, output, List.of(fragment), context);
         long published = snapshotId();

@@ -117,7 +117,7 @@ public final class StageImportPreparationDispatcher implements StageImportJobSer
             throw new IllegalArgumentException("Stage preparation mode differs from immutable manifest");
         }
         long heap = StageImportManifest.preparationHeapBytes(source.sizeBytes(), cleanupOnly);
-        var worker = selectWorker(activeWorkers.get(), manifest.backendSha256(), mode, heap);
+        var worker = selectWorker(activeWorkers.get(), manifest.backendSha256(), mode, heap, source, cleanupOnly);
         var target = ManagedFilePreparationTransport.Target.from(worker);
         var taskId = "stage-source-" + UUID.randomUUID();
         long deadline = java.time.Instant.now().plus(PREPARATION_DEADLINE).toEpochMilli();
@@ -164,11 +164,13 @@ public final class StageImportPreparationDispatcher implements StageImportJobSer
 
     /** Current durable membership must establish the exact Java operation and root, never just a TLS port. */
     static WorkerInfo selectWorker(List<WorkerInfo> workers, String backendSha256,
-            StagePublicationMode mode, long heapBytes) {
+            StagePublicationMode mode, long heapBytes, StageImportManifest.Source source, boolean cleanupOnly) {
+        String mimeType = StageImportManifest.mimeType(source.relativePath());
         return workers.stream()
                 .filter(w -> w.healthState() == HealthState.ACTIVE
                         && w.copyTaskTlsPort() > 0 && w.availableMemoryBytes() >= heapBytes
-                        && w.stagePreparation() != null && w.stagePreparation().matches(mode, backendSha256))
+                        && w.stagePreparation() != null && w.stagePreparation().matches(mode, backendSha256)
+                        && (cleanupOnly || w.stagePreparation().supportsSource(source.sizeBytes(), mimeType)))
                 .min(Comparator.comparingInt(WorkerInfo::inFlightTaskCount).thenComparing(WorkerInfo::workerId))
                 .orElseThrow(() -> new IllegalStateException("No matching private Stage preparation Worker available"));
     }

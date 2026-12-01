@@ -1,12 +1,10 @@
 package org.pangrova.streaming.source.kafka;
 
 import org.apache.kafka.clients.consumer.ConsumerConfig;
-import org.pangrova.common.cdc.CdcSourceInventory;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
 import org.pangrova.streaming.api.source.CdcSourceReader;
 import org.pangrova.streaming.api.source.CdcSourceFactory;
 
-import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -59,14 +57,6 @@ public final class KafkaCdcSourceFactory implements CdcSourceFactory {
         var source = sourceConfig(checkpointId, properties);
         return new KafkaCdcSourceReader(
                 source.bootstrapServers(), source.topic(), source.groupId(), source.properties());
-    }
-
-    // Standalone physical inventory qualification. Not an enrollment API or a source checkpoint reset.
-    CdcSourceInventory observeConfiguredInventory(
-            String checkpointId, Map<String, String> properties, Duration timeout) {
-        var source = sourceConfig(checkpointId, properties);
-        return KafkaSourceInventoryObserver.observeConfigured(source.bootstrapServers(), source.topic(),
-                source.groupId(), source.properties(), timeout);
     }
 
     private SourceConfig sourceConfig(String checkpointId, Map<String, String> properties) {

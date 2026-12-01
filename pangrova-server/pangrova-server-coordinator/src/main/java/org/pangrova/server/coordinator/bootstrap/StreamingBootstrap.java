@@ -18,8 +18,6 @@ import java.util.Optional;
 
 /** Binds stream DDL and transfers maintenance leadership to the supervised CDC runtime. */
 final class StreamingBootstrap {
-    private static final int MAX_STREAMS_PER_TENANT = 10;
-
     private final StreamDdlExecutor ddlExecutor;
     private final StreamStateStore stateStore;
     private final JdbcStreamOffsetStore offsetStore;
@@ -35,7 +33,7 @@ final class StreamingBootstrap {
         sources = CdcSourceRegistry.discover(loader);
         converters = CdcRecordConverterRegistry.discover(loader);
         ddlExecutor = new StreamDdlExecutor(new StreamDdlContext(
-                stateStore, converters, MAX_STREAMS_PER_TENANT, sources));
+                stateStore, converters, sources));
     }
 
     synchronized void onLeaderElected() {

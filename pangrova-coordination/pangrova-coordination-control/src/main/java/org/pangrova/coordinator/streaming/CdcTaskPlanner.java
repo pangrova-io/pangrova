@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.streaming;
 
+import org.pangrova.common.cdc.CdcSourceIncarnation;
 import org.pangrova.common.cdc.CdcSourceInventory;
 import org.pangrova.common.cdc.CdcWatermarkPolicy;
 import org.pangrova.connector.api.commit.CdcCommitEventTimeEvidence.RangeEvidence;
@@ -51,15 +52,21 @@ public final class CdcTaskPlanner {
             long baseSnapshotId) {
         Objects.requireNonNull(stream, "stream");
         Objects.requireNonNull(source, "source");
+        var inventory = source.inventory();
+        var physicalSource = inventory.physicalSource();
+        if (!physicalSource.provider().equals(stream.sourceProvider())) {
+            throw new IllegalStateException("CDC observed source differs from its configured provider");
+        }
         Objects.requireNonNull(writePlan, "writePlan");
         Objects.requireNonNull(baseAttempt, "baseAttempt");
         Objects.requireNonNull(security, "security");
         if (maxOffsetsPerPartitionPerBatch <= 0) {
             throw new IllegalArgumentException("CDC batch offset bound must be positive");
         }
+        var observedEnds = source.endOffsets();
         long batchLimit = maxOffsetsPerPartitionPerBatch;
         if (writePlan.outputHandle().requiresSingleCdcRange()) {
-            if (source.endOffsets().size() != 1) {
+            if (observedEnds.size() != 1) {
                 throw new UnsupportedOperationException("CDC mutation target requires a single source partition");
             }
             batchLimit = Math.min(maxRecordsPerRange, batchLimit);
@@ -67,7 +74,7 @@ public final class CdcTaskPlanner {
         source.requireCompleteCheckpoint(committedOffsets);
         Map<TopicPartitionOffset, Long> starts = new HashMap<>();
         Map<TopicPartitionOffset, Long> admittedEnds = new HashMap<>();
-        for (var observed : source.endOffsets().entrySet()) {
+        for (var observed : observedEnds.entrySet()) {
             TopicPartitionOffset partition = observed.getKey();
             long start = committedOffsets.get(partition);
             long logEnd = observed.getValue();
@@ -88,93 +95,70 @@ public final class CdcTaskPlanner {
                     .setGrantId(baseGrant.getGrantId() + "-" + index)
                     .build();
             tasks.add(CdcTaskBindingFactory.create(attempt, security, grant,
-                    deadlineEpochMs, stream, writePlan, grouped.get(index),
+                    deadlineEpochMs, stream, physicalSource, writePlan, grouped.get(index),
                     targetTableUuid, baseSnapshotId));
         }
-        return new CdcTaskPlan(stream, tasks, starts, admittedEnds, source.exactInventory());
+        return new CdcTaskPlan(stream, tasks, starts, admittedEnds, inventory);
     }
 
-    /** One immutable source observation shared by admission and task planning. */
-    public record SourceOffsets(Map<TopicPartitionOffset, Long> endOffsets,
-            Optional<CdcSourceInventory> exactInventory) {
+    /** One positive immutable provider observation; numeric ends are derived, never a second authority. */
+    public record SourceOffsets(CdcSourceInventory inventory) {
         public SourceOffsets {
-            endOffsets = Map.copyOf(endOffsets);
-            if (endOffsets.values().stream().anyMatch(end -> end < 0)) {
-                throw new IllegalArgumentException("CDC source has a negative end offset");
-            }
-            Objects.requireNonNull(exactInventory, "exactInventory");
-            if (exactInventory.isPresent() && !endOffsets.equals(inventoryEnds(exactInventory.orElseThrow()))) {
-                throw new IllegalArgumentException("CDC source offsets differ from its exact complete inventory");
-            }
+            Objects.requireNonNull(inventory, "inventory");
         }
 
-        /** Reads the partition inventory and its exclusive end offsets exactly once. */
+        /** The actual provider supplies its positive physical identity and complete current bounds. */
         public static SourceOffsets observe(CdcSourceReader reader) {
-            var exactInventory = reader.exactInventory();
-            if (exactInventory.isPresent()) {
-                return new SourceOffsets(inventoryEnds(exactInventory.orElseThrow()), exactInventory);
-            }
-            var partitions = List.copyOf(reader.partitions());
-            var observed = new SourceOffsets(reader.endOffsets(partitions), Optional.empty());
-            if (partitions.size() != observed.endOffsets.size()
-                    || !Set.copyOf(partitions).equals(observed.endOffsets.keySet())) {
-                throw new IllegalStateException("CDC source end offsets differ from its partition inventory");
-            }
-            return observed;
+            return new SourceOffsets(reader.exactInventory().orElseThrow(() ->
+                    new IllegalStateException("CDC exact physical source observation is unavailable")));
         }
 
-        /** No existing checkpoint partition may disappear from the provider's full source view. */
-        public Set<TopicPartitionOffset> uninitialized(Map<TopicPartitionOffset, Long> checkpoint) {
-            if (!endOffsets.keySet().containsAll(checkpoint.keySet())) {
-                throw new IllegalStateException("CDC source inventory lost a durable checkpoint partition");
-            }
-            var missing = new java.util.HashSet<>(endOffsets.keySet());
-            missing.removeAll(checkpoint.keySet());
-            return Set.copyOf(missing);
-        }
-
-        /** Initial positioning must not cross a known physical source change or a partition membership change. */
-        public boolean sameMembership(SourceOffsets other) {
-            return endOffsets.keySet().equals(other.endOffsets.keySet())
-                    && exactInventory.map(inventory ->
-                            other.exactInventory.filter(inventory::sameMembership).isPresent())
-                            .orElse(other.exactInventory.isEmpty());
-        }
-
-        /** One complete, valid durable next-offset vector is mandatory for both planning and idle decisions. */
-        public boolean isIdle(Map<TopicPartitionOffset, Long> checkpoint) {
-            requireCompleteCheckpoint(checkpoint);
-            return endOffsets.equals(checkpoint);
-        }
-
-        /** Requires every observed partition, with no prior partition lost or position beyond the log. */
-        public void requireCompleteCheckpoint(Map<TopicPartitionOffset, Long> checkpoint) {
-            if (!uninitialized(checkpoint).isEmpty()) {
-                throw new IllegalStateException("CDC source has an uninitialized durable checkpoint partition");
-            }
-            for (var position : checkpoint.entrySet()) {
-                long start = position.getValue();
-                long end = endOffsets.get(position.getKey());
-                if (start < 0 || end < start) {
-                    throw new IllegalArgumentException("Invalid CDC source interval for " + position.getKey());
-                }
-            }
-            if (exactInventory.isPresent()) {
-                for (var extent : exactInventory.orElseThrow().partitions()) {
-                    var key = new TopicPartitionOffset(extent.topic(), extent.partition());
-                    if (checkpoint.get(key) < extent.beginOffset()) {
-                        throw new IllegalArgumentException("CDC checkpoint history has expired for " + key);
-                    }
-                }
-            }
-        }
-
-        private static Map<TopicPartitionOffset, Long> inventoryEnds(CdcSourceInventory inventory) {
+        /** Derives the current exclusive end offsets from this complete source observation. */
+        public Map<TopicPartitionOffset, Long> endOffsets() {
             var offsets = new HashMap<TopicPartitionOffset, Long>();
             for (var extent : inventory.partitions()) {
                 offsets.put(new TopicPartitionOffset(extent.topic(), extent.partition()), extent.endOffset());
             }
             return Map.copyOf(offsets);
+        }
+
+        /** No existing checkpoint partition may disappear from the provider's full source view. */
+        public Set<TopicPartitionOffset> uninitialized(Map<TopicPartitionOffset, Long> checkpoint) {
+            var keys = endOffsets().keySet();
+            if (!keys.containsAll(checkpoint.keySet())) {
+                throw new IllegalStateException("CDC source inventory lost a durable checkpoint partition");
+            }
+            var missing = new java.util.HashSet<>(keys);
+            missing.removeAll(checkpoint.keySet());
+            return Set.copyOf(missing);
+        }
+
+        /** Initial positioning must not cross a physical source change or a partition membership change. */
+        public boolean sameMembership(SourceOffsets other) {
+            return other != null && inventory.sameMembership(other.inventory());
+        }
+
+        /** One complete, valid durable next-offset vector is mandatory for both planning and idle decisions. */
+        public boolean isIdle(Map<TopicPartitionOffset, Long> checkpoint) {
+            requireCompleteCheckpoint(checkpoint);
+            return endOffsets().equals(checkpoint);
+        }
+
+        /** Requires every observed partition, with no prior partition lost or position outside the log. */
+        public void requireCompleteCheckpoint(Map<TopicPartitionOffset, Long> checkpoint) {
+            if (!uninitialized(checkpoint).isEmpty()) {
+                throw new IllegalStateException("CDC source has an uninitialized durable checkpoint partition");
+            }
+            for (var extent : inventory.partitions()) {
+                var key = new TopicPartitionOffset(extent.topic(), extent.partition());
+                long start = checkpoint.get(key);
+                if (start < 0 || extent.endOffset() < start) {
+                    throw new IllegalArgumentException("Invalid CDC source interval for " + key);
+                }
+                if (start < extent.beginOffset()) {
+                    throw new IllegalArgumentException("CDC checkpoint history has expired for " + key);
+                }
+            }
         }
     }
 
@@ -186,15 +170,15 @@ public final class CdcTaskPlanner {
         private final String sourceFormat;
         private final long streamEpoch;
         private final CdcSourceCommitIdentity source;
-        private final Optional<CdcSourceInventory> exactInventory;
+        private final CdcSourceInventory exactInventory;
 
         private CdcTaskPlan(StreamState stream, List<TaskRequest> tasks,
                 Map<TopicPartitionOffset, Long> starts, Map<TopicPartitionOffset, Long> admittedEnds,
-                Optional<CdcSourceInventory> exactInventory) {
+                CdcSourceInventory exactInventory) {
             this.tasks = List.copyOf(tasks);
             this.tenantId = stream.tenantId();
             this.sourceFormat = stream.sourceFormat();
-            this.exactInventory = exactInventory;
+            this.exactInventory = Objects.requireNonNull(exactInventory, "exactInventory");
             this.streamEpoch = stream.epoch();
             if (tasks.isEmpty()) {
                 if (!starts.isEmpty() || !admittedEnds.isEmpty()) {
@@ -203,7 +187,7 @@ public final class CdcTaskPlanner {
                 this.source = null;
                 this.endOffsets = Map.of();
             } else {
-                this.source = sourceFromTasks(stream, this.tasks);
+                this.source = sourceFromTasks(stream, this.tasks, exactInventory.physicalSource());
                 this.endOffsets = Map.copyOf(exactCoverage(source, starts, admittedEnds));
             }
         }
@@ -226,26 +210,30 @@ public final class CdcTaskPlanner {
         /** Bind only the actual complete staged range observations to the original admitted intervals. */
         public CdcSourceCommitIdentity sourceWithEventTime(
                 StreamState stream, List<RangeEvidence> observed, Optional<CdcWatermarkPolicy> enrollment,
-                Optional<CdcSourceInventory> afterStaging) {
+                CdcSourceInventory afterStaging) {
             var admitted = sourceIdentity(stream);
+            requirePostStaging(afterStaging);
             var evidence = new CdcCommitEventTimeEvidence(stream.sourceFormat(), observed);
             var policy = qualifiedPolicy(stream, admitted, enrollment, afterStaging);
             return new CdcSourceCommitIdentity(admitted.streamId(), admitted.sourceEpoch(), admitted.ranges(),
-                    Optional.of(evidence), policy);
+                    Optional.of(evidence), policy, admitted.physicalSource());
         }
 
         private Optional<CdcWatermarkPolicy> qualifiedPolicy(StreamState stream, CdcSourceCommitIdentity admitted,
-                Optional<CdcWatermarkPolicy> enrollment, Optional<CdcSourceInventory> afterStaging) {
-            if (enrollment.isEmpty() || exactInventory.isEmpty() || afterStaging.isEmpty()) {
+                Optional<CdcWatermarkPolicy> enrollment, CdcSourceInventory afterStaging) {
+            if (enrollment.isEmpty()) {
                 return Optional.empty();
             }
-            var before = exactInventory.orElseThrow();
-            var after = afterStaging.orElseThrow();
+            var before = exactInventory;
+            var after = afterStaging;
             if (!before.provider().equals(stream.sourceProvider()) || !before.sameMembership(after)
                     || !covers(before, admitted) || !covers(after, admitted)) {
                 return Optional.empty();
             }
             var enrolled = enrollment.orElseThrow();
+            if (!enrolled.inventory().physicalSource().equals(before.physicalSource())) {
+                return Optional.empty();
+            }
             return Optional.of(new CdcWatermarkPolicy(enrolled.policyId(), enrolled.allowedLateness(), before));
         }
 
@@ -254,21 +242,32 @@ public final class CdcTaskPlanner {
                     range.topic(), range.partition(), range.startOffset(), range.endOffset()));
         }
 
+        /** Positive source identity and all original admitted bounds must still be observed. */
+        public void requirePostStaging(CdcSourceInventory observed) {
+            Objects.requireNonNull(observed, "observed");
+            if (source == null || !observed.physicalSource().equals(exactInventory.physicalSource())
+                    || !covers(observed, source)) {
+                throw new IllegalStateException("CDC staged ranges no longer have their admitted physical source");
+            }
+        }
+
         /** Verify publication matches the original admitted plan; only its durable receipt can advance offsets. */
         public void requireCommittedSource(CdcSourceCommitIdentity committed) {
             if (source == null || committed == null || !source.streamId().equals(committed.streamId())
                     || !source.sourceEpoch().equals(committed.sourceEpoch())
                     || !source.ranges().equals(committed.ranges())
+                    || !source.physicalSource().equals(committed.physicalSource())
                     || committed.eventTimeEvidence().filter(evidence ->
                             !sourceFormat.equals(evidence.sourceFormat())).isPresent()
                     || committed.watermarkPolicy().filter(policy ->
-                            !exactInventory.equals(Optional.of(policy.inventory())))
+                            !exactInventory.equals(policy.inventory()))
                             .isPresent()) {
                 throw new IllegalStateException("CDC publication source differs from its admitted plan");
             }
         }
 
-        private static CdcSourceCommitIdentity sourceFromTasks(StreamState stream, List<TaskRequest> tasks) {
+        private static CdcSourceCommitIdentity sourceFromTasks(StreamState stream, List<TaskRequest> tasks,
+                CdcSourceIncarnation physicalSource) {
             List<CdcSourceCommitIdentity.OffsetRange> ranges = new ArrayList<>();
             for (TaskRequest task : tasks) {
                 if (!task.hasCdcIngest()) {
@@ -278,7 +277,8 @@ public final class CdcTaskPlanner {
                 if (!ingest.getStreamId().equals(stream.streamName())
                         || !ingest.getTenantId().equals(stream.tenantId())
                         || !ingest.getSourceOwnershipEpoch().equals(String.valueOf(stream.epoch()))
-                        || !ingest.getSourceProvider().equals(stream.sourceProvider())
+                        || !ingest.getSourceProvider().equals(physicalSource.provider())
+                        || !ingest.getSourceIncarnation().equals(physicalSource.incarnation())
                         || !ingest.getFormatId().equals(stream.sourceFormat()) || ingest.getRangesCount() == 0) {
                     throw new IllegalStateException("CDC task belongs to a different stream revision or source");
                 }
@@ -288,7 +288,7 @@ public final class CdcTaskPlanner {
                 }
             }
             return new CdcSourceCommitIdentity(stream.streamName(), stream.checkpointId(), ranges,
-                    Optional.empty(), Optional.empty());
+                    Optional.empty(), Optional.empty(), Optional.of(physicalSource));
         }
 
         private static Map<TopicPartitionOffset, Long> exactCoverage(CdcSourceCommitIdentity source,

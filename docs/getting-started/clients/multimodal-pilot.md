@@ -375,8 +375,10 @@ the original HEAD observation and persist `request.to_wire()` before submit.
 `EXPECTED_EXACT` requires the current authorized immutable version and size to
 match every supplied source before any copy preparation or child write.
 A positively observed mismatch produces durable `FAILED` with
-`STAGE_SOURCE_VERSION_CHANGED` or `STAGE_SOURCE_SIZE_MISMATCH`; missing,
-transient or unauthorized observations do not prove a mismatch. This is a
+`STAGE_SOURCE_VERSION_CHANGED` or `STAGE_SOURCE_SIZE_MISMATCH`. A successful
+HEAD with no immutable version instead fails with
+`STAGE_SOURCE_IMMUTABLE_VERSION_UNAVAILABLE`; transport, permission and
+unavailable-object errors are not mismatches. This is a
 precondition, not arbitrary historical object access. Each successful
 discovery thereafter pins its actual immutable version for the existing copy.
 For later submission or reconciliation, restore the original UUID and

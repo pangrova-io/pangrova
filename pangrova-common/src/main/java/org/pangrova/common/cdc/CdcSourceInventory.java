@@ -27,6 +27,11 @@ public record CdcSourceInventory(String provider, String incarnation, List<Parti
         }
     }
 
+    /** The exact observed provider identity, independently of the mutable partition extents. */
+    public CdcSourceIncarnation physicalSource() {
+        return new CdcSourceIncarnation(provider, incarnation);
+    }
+
     /** Same physical source and complete partition membership; observed offset bounds may advance. */
     public boolean sameMembership(CdcSourceInventory other) {
         if (other == null || !provider.equals(other.provider) || !incarnation.equals(other.incarnation)

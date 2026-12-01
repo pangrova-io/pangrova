@@ -6,7 +6,10 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import org.junit.jupiter.api.Test;
+import org.pangrova.common.cdc.CdcSourceInventory;
+import org.pangrova.common.cdc.CdcSourceIncarnation;
 import org.pangrova.streaming.api.cdc.CdcEnvelope;
 import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
 import org.pangrova.streaming.api.exception.CdcRecordConversionException;
@@ -23,6 +26,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Actual format converters through the bounded range ingest, with a deterministic local source fixture. */
 class CdcRangeSourceEvidenceTest {
+    private static final CdcSourceIncarnation SOURCE = new CdcSourceIncarnation("fixture", "fixture-physical-source");
+
     @Test
     void exactRangeEvidenceDistinguishesOffsetsRowsSourceTimeAndDuplicates() {
         var first = new CdcTaskRange("orders", 0, 10, 14);
@@ -47,8 +52,8 @@ class CdcRangeSourceEvidenceTest {
         assertThat(result.consumedRecordCount()).isEqualTo(4);
         assertThat(result.decodedEnvelopeCount()).isEqualTo(5);
         assertThat(staged).hasSize(5);
-        assertThat(result.rangeEvidence()).hasSize(2);
-        assertThat(result.rangeEvidence().get(0)).satisfies(evidence -> {
+        assertThat(result.eventTimeEvidence().ranges()).hasSize(2);
+        assertThat(result.eventTimeEvidence().ranges().get(0)).satisfies(evidence -> {
             assertThat(evidence.range().topic()).isEqualTo(first.topic());
             assertThat(evidence.range().partition()).isEqualTo(first.partition());
             assertThat(evidence.range().startOffset()).isEqualTo(first.startOffset());
@@ -59,7 +64,7 @@ class CdcRangeSourceEvidenceTest {
             assertThat(evidence.earliest()).contains(Instant.ofEpochMilli(800));
             assertThat(evidence.latest()).contains(Instant.ofEpochMilli(1000));
         });
-        assertThat(result.rangeEvidence().get(1)).satisfies(evidence -> {
+        assertThat(result.eventTimeEvidence().ranges().get(1)).satisfies(evidence -> {
             assertThat(evidence.range().topic()).isEqualTo(second.topic());
             assertThat(evidence.range().partition()).isEqualTo(second.partition());
             assertThat(evidence.range().startOffset()).isEqualTo(second.startOffset());
@@ -84,7 +89,7 @@ class CdcRangeSourceEvidenceTest {
         assertThat(result.consumedRecordCount()).isEqualTo(1);
         assertThat(result.decodedEnvelopeCount()).isZero();
         assertThat(result.commitFragments()).containsExactly(new byte[]{1});
-        assertThat(result.rangeEvidence()).singleElement().satisfies(evidence -> {
+        assertThat(result.eventTimeEvidence().ranges()).singleElement().satisfies(evidence -> {
             assertThat(evidence.controlRecords()).isEqualTo(1);
             assertThat(evidence.earliest()).isEmpty();
             assertThat(evidence.latest()).isEmpty();
@@ -103,7 +108,7 @@ class CdcRangeSourceEvidenceTest {
     }
 
     private static CdcRangeIngestSpec spec(CdcTaskRange... ranges) {
-        return new CdcRangeIngestSpec("stream", "checkpoint", List.of(ranges),
+        return new CdcRangeIngestSpec("stream", "checkpoint", SOURCE, List.of(ranges),
                 20, Duration.ofMillis(1), Duration.ofSeconds(1));
     }
 
@@ -118,6 +123,12 @@ class CdcRangeSourceEvidenceTest {
         private boolean polled;
 
         private Reader(List<SourceRecord> records) { this.records = List.copyOf(records); }
+
+        @Override public Optional<CdcSourceInventory> exactInventory() {
+            return Optional.of(new CdcSourceInventory(SOURCE.provider(), SOURCE.incarnation(), List.of(
+                    new CdcSourceInventory.PartitionExtent("orders", 0, 0, 30),
+                    new CdcSourceInventory.PartitionExtent("orders", 1, 0, 30))));
+        }
 
         @Override public void seekToOffsets(Map<TopicPartitionOffset, Long> offsets) { seeks = Map.copyOf(offsets); }
 

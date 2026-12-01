@@ -6,6 +6,7 @@ import org.flywaydb.core.Flyway;
 import org.flywaydb.core.api.MigrationVersion;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.common.file.StageSourceSelection;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.file.api.importing.StageImportAccess;
@@ -268,10 +269,10 @@ class StageImportLifecyclePostgresTest {
                 .max(MigrationVersion::compareTo).orElseThrow();
         Flyway.configure().dataSource(db).locations("classpath:db/migration")
                 .target(predecessor.getVersion()).load().migrate();
-        var aborted = openUnboundCopy(db);
+        var aborted = openUnboundCopy(db, true);
         joinUnboundCopy(aborted);
         abortPublicCopy(aborted);
-        var stillOpen = openUnboundCopy(db);
+        var stillOpen = openUnboundCopy(db, true);
         joinUnboundCopy(stillOpen);
         var migration = Flyway.configure().dataSource(db).locations("classpath:db/migration")
                 .target("197").load();
@@ -285,7 +286,7 @@ class StageImportLifecyclePostgresTest {
         assertThat(count(db, "stage_import_copy_root_retirements")).isZero();
         assertThat(count(db, "managed_file_reference_roots")).isEqualTo(2);
 
-        var fresh = openUnboundCopy(db);
+        var fresh = openUnboundCopy(db, true);
         joinUnboundCopy(fresh);
         abortPublicCopy(fresh);
         assertStageRootRetirement(db, fresh, 1, 0);
@@ -350,7 +351,11 @@ class StageImportLifecyclePostgresTest {
         requireRetained(db, "TRUNCATE stage_import_copy_root_retirements");
     }
 
-    private static UnboundCopy openUnboundCopy(DataSource db) {
+    private static UnboundCopy openUnboundCopy(DataSource db) throws Exception {
+        return openUnboundCopy(db, false);
+    }
+
+    private static UnboundCopy openUnboundCopy(DataSource db, boolean beforeDiscoveryRejections) throws Exception {
         var fence = new JdbcExecutionTransactionFence();
         var jobs = new JdbcStageImportJobStore(db, fence);
         var current = new CurrentAuthority();
@@ -362,7 +367,15 @@ class StageImportLifecyclePostgresTest {
                 Instant.EPOCH, "profile", PROFILE, 1, destination, BACKEND, StagePublicationMode.GOVERNED_CONTENT,
                         StageSourceSelection.discoverCurrent(List.of("file.pdf")));
         var id = submission.importId();
-        jobs.submit(submission, USER);
+        if (beforeDiscoveryRejections) {
+            // Only the V196/V197 historical migration fixture uses the original
+            // pre-V207 job insertion; current admission requires its rejection ledger.
+            seedHistoricalJob(db, submission);
+            assertThat(jobs.find(id, submission.tenantId(), submission.principal()).orElseThrow().submission())
+                    .isEqualTo(submission);
+        } else {
+            jobs.submit(submission, USER);
+        }
         var owner = new JdbcExecutionAnchorStore(db).tryAcquire(submission.executionId(), "owner", "incarnation",
                 Duration.ofMinutes(5)).orElseThrow();
         var source = new StageImportManifest.Source("file.pdf", "version", "opaque-etag", 5);
@@ -374,6 +387,20 @@ class StageImportLifecyclePostgresTest {
         var receipt = new StageImportManifest.CopyReceipt(source.sha256(), object, BACKEND, "application/pdf");
         store.prepare(request, receipt, USER, owner);
         return new UnboundCopy(jobs, store, current, manifest, owner, request, receipt);
+    }
+
+    private static void seedHistoricalJob(DataSource db, StageImportJobStore.Submission submission) throws Exception {
+        try (var connection = db.getConnection(); var insert = connection.prepareStatement("""
+                INSERT INTO stage_import_jobs(import_id,tenant_id,principal,execution_id,submission_json)
+                VALUES(?,?,?,?,?::jsonb)
+                """)) {
+            insert.setObject(1, submission.importId());
+            insert.setString(2, submission.tenantId());
+            insert.setString(3, submission.principal());
+            insert.setString(4, submission.executionId());
+            insert.setString(5, JsonMapperFactory.create().writeValueAsString(submission));
+            assertThat(insert.executeUpdate()).isOne();
+        }
     }
 
     private static void joinUnboundCopy(UnboundCopy fixture) {

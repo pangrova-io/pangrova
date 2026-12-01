@@ -7,7 +7,6 @@ import org.apache.kafka.clients.admin.DescribeTopicsOptions;
 import org.apache.kafka.clients.admin.TopicDescription;
 import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
-import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.common.ClusterResource;
 import org.apache.kafka.common.ClusterResourceListener;
 import org.apache.kafka.common.KafkaException;
@@ -18,7 +17,6 @@ import org.apache.kafka.common.serialization.ByteArrayDeserializer;
 import org.pangrova.common.cdc.CdcSourceInventory;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.SourceUnavailableException;
-import org.pangrova.common.lifecycle.ResourceCloser;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -34,55 +32,13 @@ import java.util.concurrent.TimeoutException;
 import java.util.function.Supplier;
 
 /**
- * Standalone read-only qualification of a configured Kafka source's physical
- * cluster/topic incarnation and complete partition extents.
- *
- * <p>This observation is not a durable checkpoint association or a Worker
- * admission token. In particular, ordinary source readers do not infer an
- * incarnation for an existing checkpoint from a new observation.</p>
+ * Bounded read-only physical source observation using the actual data consumer.
+ * Admin describes the exact cluster/topic while the same consumer supplies its
+ * positive cluster witness and complete partition bounds. This is not a
+ * per-record topic UUID attestation.
  */
 final class KafkaSourceInventoryObserver {
-    private static final Duration CLOSE_TIMEOUT = Duration.ofSeconds(5);
-
     private KafkaSourceInventoryObserver() {}
-
-    static CdcSourceInventory observeConfigured(String bootstrapServers, String topic, String groupId,
-            Map<String, String> configuration, Duration timeout) {
-        var config = Map.copyOf(configuration);
-        var deadline = new Deadline(timeout);
-        Consumer<byte[], byte[]> consumer = null;
-        Admin admin = null;
-        Throwable primary = null;
-        var cluster = new ConsumerClusterWitness();
-        try {
-            // The official SDK registers a supplied deserializer's ClusterResourceListener.
-            // This metadata-only client never polls data, but observes its own actual cluster ID.
-            consumer = new KafkaConsumer<>(metadataConsumerProperties(bootstrapServers, groupId, config),
-                    new ByteArrayDeserializer(), cluster);
-            admin = Admin.create(adminProperties(bootstrapServers, config));
-            return observe(admin, consumer, cluster::clusterId, topic, deadline.remaining());
-        } catch (KafkaException failure) {
-            var unavailable = new SourceUnavailableException(PangrovaErrorCode.STREAM_SOURCE_UNAVAILABLE,
-                    "Kafka configured inventory clients are unavailable for topic=" + topic, failure);
-            primary = unavailable;
-            throw unavailable;
-        } catch (RuntimeException | Error failure) {
-            primary = failure;
-            throw failure;
-        } finally {
-            ResourceCloser.closeAll(primary,
-                    ResourceCloser.present(admin, resource -> resource.close(CLOSE_TIMEOUT)),
-                    ResourceCloser.present(consumer, resource -> resource.close(CLOSE_TIMEOUT)));
-        }
-    }
-
-    static Properties metadataConsumerProperties(String bootstrapServers, String groupId,
-            Map<String, String> configuration) {
-        var result = KafkaCdcSourceReader.consumerProperties(bootstrapServers, groupId, configuration);
-        // A standalone observation must never create a source topic if it disappears mid-observation.
-        result.put(ConsumerConfig.ALLOW_AUTO_CREATE_TOPICS_CONFIG, "false");
-        return result;
-    }
 
     static Properties adminProperties(String bootstrapServers, Map<String, String> configuration) {
         var result = new Properties();
@@ -96,7 +52,7 @@ final class KafkaSourceInventoryObserver {
         return result;
     }
 
-    private static CdcSourceInventory observe(Admin admin, Consumer<byte[], byte[]> consumer,
+    static CdcSourceInventory observe(Admin admin, Consumer<byte[], byte[]> consumer,
             Supplier<String> consumerCluster, String topic, Duration timeout) {
         return observe(remaining -> describe(admin, topic, remaining), consumer, consumerCluster, topic, timeout);
     }
