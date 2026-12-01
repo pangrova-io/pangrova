@@ -145,6 +145,7 @@ class DatasetMixedRetainedSourcePlanningIntegrationTest extends ContainerTestBas
             ConnectorSession iceSession, ConnectorSession lanceSession) throws Exception {
         Instant now = Instant.ofEpochMilli(System.currentTimeMillis());
         var relation = compileMixed(first, second);
+        var qualification = DatasetRetainedSourceAuthority.qualificationPlanner(registry);
         var key = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", "mixed"), 1);
         String iceCatalog = RetainedCatalogDeployment.open(registry, "lake", "tenant-a").fingerprint();
         String lanceCatalog = RetainedCatalogDeployment.open(registry, "lance_schema", "tenant-a").fingerprint();
@@ -192,19 +193,19 @@ class DatasetMixedRetainedSourcePlanningIntegrationTest extends ContainerTestBas
             var restarted = store(db, intent, new JdbcExecutionTransactionFence());
             DatasetVersionDescriptionFixture.verify(db, restarted, registry, context, key,
                     State.PUBLISHING, List.of(a.source(), b.source()));
-            assertThat(DatasetRetainedSourceAuthority.inspectCandidate(restarted, key, intent, now,
-                    admitted, replay, registry)).isEqualTo(proof.plan());
-            assertThat(DatasetRetainedSourceAuthority.qualifyCandidate(restarted, key, intent, now.plusMillis(1),
-                    admitted, replay, registry)).isEqualTo(proof.receipt());
-            var reopened = DatasetRetainedSourceAuthority.prepareQualificationPlan(restarted, proof.request(), intent,
-                    now, admitted, replay, registry);
+            assertThat(qualification.inspectCandidate(restarted, key, intent, now,
+                    admitted, replay)).isEqualTo(proof.plan());
+            assertThat(qualification.qualifyCandidate(restarted, key, intent, now.plusMillis(1),
+                    admitted, replay)).isEqualTo(proof.receipt());
+            var reopened = qualification.prepareQualificationPlan(restarted, proof.request(), intent,
+                    now, admitted, replay);
             verifyReopenedMetadata(proof, reopened);
             // A real later Iceberg snapshot must not silently substitute for the original retained selection.
             var table = lake.loadTable(TableIdentifier.of("raw", "a"));
             var newSource = selectSource(iceberg, iceSession, "a", Long.toString(table.currentSnapshot().snapshotId()));
             var changed = compileMixed(newSource, second);
-            assertThatThrownBy(() -> DatasetRetainedSourceAuthority.prepareQualificationPlan(restarted,
-                    proof.request(), intent, now, admitted, changed, registry)).isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(() -> qualification.prepareQualificationPlan(restarted,
+                    proof.request(), intent, now, admitted, changed)).isInstanceOf(IllegalStateException.class);
             // Independently test the durable V193 coverage comparison, without claiming this is SDK drift.
             assertThatThrownBy(() -> restarted.snapshotQualifications().prepareQualification(
                     proof.request(), intent, now, ignored -> Sha256Digests.sha256Hex("different coverage")))
@@ -212,8 +213,8 @@ class DatasetMixedRetainedSourcePlanningIntegrationTest extends ContainerTestBas
             // An out-of-band disappearance of this disposable test owner cannot authorize a new
             // private lease even though the immutable qualification receipt and SQL member remain.
             retention.unpin(b.source(), b.owner(), lanceSession, b.catalogSha256());
-            assertThatThrownBy(() -> DatasetRetainedSourceAuthority.prepareQualification(restarted,
-                    proof.request(), intent, now, admitted, replay, registry)).isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(() -> qualification.prepareQualification(restarted,
+                    proof.request(), intent, now, admitted, replay)).isInstanceOf(IllegalStateException.class);
             retention.validate(a.source(), a.owner(), iceSession, a.catalogSha256());
             assertThat(store.find(key).orElseThrow().state()).isEqualTo(State.PUBLISHING);
             assertThat(store.find(key).orElseThrow().readManifestSha256()).isEmpty();
@@ -320,20 +321,21 @@ class DatasetMixedRetainedSourcePlanningIntegrationTest extends ContainerTestBas
             Definition definition, Intent intent, QuerySession caller, AuthorizedRelation relation,
             CatalogRegistry registry, ExecutionAnchor anchor, Instant now) throws Exception {
         Key key = definition.key();
-        var plan = DatasetRetainedSourceAuthority.inspectCandidate(store, key, intent, now, caller, relation, registry);
+        var qualification = DatasetRetainedSourceAuthority.qualificationPlanner(registry);
+        var plan = qualification.inspectCandidate(store, key, intent, now, caller, relation);
         assertThat(plan.sources().get("lake.raw.a").count()).isOne();
         assertThat(plan.sources().get("lance_schema.db.records").count()).isEqualTo(3);
         var request = ReadRequest.snapshot(key, plan.manifestSha256(), intent.principal(), caller.queryId(),
                 definition.columns(), anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken(), now.plusSeconds(60));
-        assertThatThrownBy(() -> DatasetRetainedSourceAuthority.prepareQualification(store, request, intent,
-                now, caller, relation, registry)).hasMessageContaining("no immutable metadata qualification");
-        var receipt = DatasetRetainedSourceAuthority.qualifyCandidate(store, key, intent, now, caller, relation, registry);
+        assertThatThrownBy(() -> qualification.prepareQualification(store, request, intent,
+                now, caller, relation)).hasMessageContaining("no immutable metadata qualification");
+        var receipt = qualification.qualifyCandidate(store, key, intent, now, caller, relation);
         assertThat(receipt.manifestSha256()).isEqualTo(plan.manifestSha256());
         assertThat(receipt.coverageSha256()).isEqualTo(plan.coverageSha256());
         assertThat(receipt.memberCount()).isEqualTo(2);
         assertThat(store.find(key).orElseThrow().readManifestSha256()).isEmpty();
-        var handoff = DatasetRetainedSourceAuthority.prepareQualificationPlan(store, request, intent,
-                now, caller, relation, registry);
+        var handoff = qualification.prepareQualificationPlan(store, request, intent,
+                now, caller, relation);
         var lease = handoff.lease();
         assertThat(lease.state()).isEqualTo(ReadState.PREPARING);
         assertThat(handoff.coverageSha256()).isEqualTo(receipt.coverageSha256());
@@ -346,10 +348,10 @@ class DatasetMixedRetainedSourcePlanningIntegrationTest extends ContainerTestBas
         var stale = ReadRequest.snapshot(key, plan.manifestSha256(), intent.principal(), caller.queryId(),
                 definition.columns(), anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken() + 1,
                 request.expiresAt());
-        assertThatThrownBy(() -> DatasetRetainedSourceAuthority.prepareQualification(store, stale, intent,
-                now, caller, relation, registry))
+        assertThatThrownBy(() -> qualification.prepareQualification(store, stale, intent,
+                now, caller, relation))
                 .isInstanceOf(org.pangrova.query.api.exception.ExecutionOwnerLostException.class);
-        requireImmutableQualification(db);
+        requireImmutableQualification(db, request);
         return new QualificationProof(receipt, request, plan, handoff);
     }
 
@@ -454,19 +456,31 @@ class DatasetMixedRetainedSourcePlanningIntegrationTest extends ContainerTestBas
         }
     }
 
-    private static void requireImmutableQualification(DataSource db) throws Exception {
-        try (var connection = db.getConnection(); var sql = connection.createStatement()) {
-            assertThatThrownBy(() -> sql.executeUpdate("UPDATE dataset_snapshot_qualifications "
-                    + "SET coverage_sha256=repeat('f',64)")).hasMessageContaining("immutable");
-            assertThatThrownBy(() -> sql.executeUpdate("DELETE FROM dataset_snapshot_qualifications"))
-                    .hasMessageContaining("immutable");
-            assertThatThrownBy(() -> sql.executeUpdate("UPDATE training_dataset_read_leases SET state='ACTIVE'"
-                    + " WHERE read_purpose='QUALIFICATION'")).hasMessageContaining("no active data route");
-            assertThatThrownBy(() -> sql.executeUpdate("UPDATE training_dataset_read_leases SET state='DRAINED',"
-                    + "drained_at=clock_timestamp() WHERE read_purpose='QUALIFICATION'"))
-                    .hasMessageContaining("actual whole-query retirement");
-            assertThatThrownBy(() -> sql.executeUpdate("UPDATE dataset_source_retention_members SET pin_state='RELEASED'"))
-                    .hasMessageContaining("transition lacks an exact");
+    private static void requireImmutableQualification(DataSource db, ReadRequest request) throws Exception {
+        // Multiple independent qualification receipts and already drained leases can coexist.
+        // Prove the exact current member set and read owner, not arbitrary earlier rows.
+        var id = request.key().id();
+        Object[] key = {id.tenantId(), id.catalogName(), id.schemaName(), id.datasetName(), request.key().version()};
+        String version = " WHERE (tenant_id,catalog_name,schema_name,dataset_name,version)=(?,?,?,?,?)";
+        String read = " WHERE read_purpose='QUALIFICATION' AND tenant_id=? AND read_id=?";
+        try (var connection = db.getConnection()) {
+            rejectMutation(connection, "UPDATE dataset_snapshot_qualifications SET coverage_sha256=repeat('f',64)"
+                    + version, "immutable", key);
+            rejectMutation(connection, "DELETE FROM dataset_snapshot_qualifications" + version, "immutable", key);
+            rejectMutation(connection, "UPDATE training_dataset_read_leases SET state='ACTIVE'" + read,
+                    "no active data route", id.tenantId(), request.readId());
+            rejectMutation(connection, "UPDATE training_dataset_read_leases SET state='DRAINED',"
+                    + "drained_at=clock_timestamp()" + read, "actual whole-query retirement", id.tenantId(), request.readId());
+            rejectMutation(connection, "UPDATE dataset_source_retention_members SET pin_state='RELEASED'" + version,
+                    "transition lacks an exact", key);
+        }
+    }
+
+    private static void rejectMutation(java.sql.Connection connection, String statement, String failure, Object... values)
+            throws Exception {
+        try (var command = connection.prepareStatement(statement)) {
+            for (int i = 0; i < values.length; i++) command.setObject(i + 1, values[i]);
+            assertThatThrownBy(command::executeUpdate).hasMessageContaining(failure);
         }
     }
 

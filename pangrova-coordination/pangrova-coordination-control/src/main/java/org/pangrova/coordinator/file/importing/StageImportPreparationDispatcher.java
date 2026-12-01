@@ -107,28 +107,29 @@ public final class StageImportPreparationDispatcher implements StageImportJobSer
                 .filter(w -> w.copyTaskTlsPort() > 0 && w.availableMemoryBytes() >= heap)
                 .min(Comparator.comparingInt(WorkerInfo::inFlightTaskCount).thenComparing(WorkerInfo::workerId))
                 .orElseThrow(() -> new IllegalStateException("No private Stage preparation Worker available"));
+        var target = ManagedFilePreparationTransport.Target.from(worker);
         var taskId = "stage-source-" + UUID.randomUUID();
         long deadline = java.time.Instant.now().plus(PREPARATION_DEADLINE).toEpochMilli();
         var scope = new StageImportSourceHttp.Scope(manifest.tenantId(), manifest.principal(),
                 manifest.importId(),
-                manifest.sha256(), source.sha256(), manifest.executionId(), taskId, worker.workerId(),
-                worker.workerExecutionIdentity().admissionDomainId(),
-                worker.workerExecutionIdentity().incarnationId(),
+                manifest.sha256(), source.sha256(), manifest.executionId(), taskId, target.workerId(),
+                target.workerExecutionIdentity().admissionDomainId(),
+                target.workerExecutionIdentity().incarnationId(),
                 anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken(),
                 epoch.getAsLong(), deadline, StagePublicationMode.GOVERNED_CONTENT, cleanupOnly);
-        var command = command(scope, worker, cleanupOnly ? 0 : source.sizeBytes());
+        var command = command(scope, target, cleanupOnly ? 0 : source.sizeBytes());
         var checksum = ProtocolChecksums.sha256(command.toByteArray());
         var seal = TaskAdmissionSealRequest.newBuilder().setProtocol(command.getProtocol())
                 .setAttempt(command.getAttempt()).setDeadlineEpochMs(deadline).setCanonicalRequestChecksum(checksum)
                 .build();
-        var attempt = new StageImportAccess.Attempt(manifest.executionId(), taskId, worker.workerId(),
+        var attempt = new StageImportAccess.Attempt(manifest.executionId(), taskId, target.workerId(),
                 scope.workerAdmissionDomain(), scope.workerIncarnation(), anchor.ownerId(), anchor.ownerIncarnation(),
                 anchor.fencingToken(), scope.controlEpoch(), deadline,
                 HexFormat.of().formatHex(checksum.getDigest().toByteArray()), scope.publicationMode(), cleanupOnly);
         var event = new TaskStateEvent(
                 JournalEventContext.create(System.currentTimeMillis(), anchor.ownerId()),
-                manifest.executionId(), taskId, worker.workerId(), "SCHEDULED", 0, 0,
-                new TaskIssuance(worker.host(), worker.httpPort(), anchor.ownerIncarnation(),
+                manifest.executionId(), taskId, target.workerId(), "SCHEDULED", 0, 0,
+                new TaskIssuance(target.host(), worker.httpPort(), anchor.ownerIncarnation(),
                         anchor.fencingToken(), seal.toByteArray()));
         // No HTTP admission until both ordinary journal issuance and the private nonce are durably committed.
         persistIssuances.accept(List.of(event));
@@ -136,7 +137,7 @@ public final class StageImportPreparationDispatcher implements StageImportJobSer
         var request = new StageImportAccess.Request(manifest.importId(), manifest.sha256(), source.sha256(),
                 attempt, ticket);
         var response = dispatcher.prepareManagedFile(PrepareStageImportRequest.from(command,
-                new StageImportSourceHttp.Request(ticket.bearer(), scope, attempt.admissionSha256())), worker);
+                new StageImportSourceHttp.Request(ticket.bearer(), scope, attempt.admissionSha256())), target);
         if (!response.getIoJoined()) throw new IllegalStateException("Stage preparation has not joined I/O");
         imports.join(request, response.toByteArray(), response.hasSource(), actor, anchor);
         if (cleanupOnly) {
@@ -149,11 +150,12 @@ public final class StageImportPreparationDispatcher implements StageImportJobSer
         }
     }
 
-    static SourcePreparationRequest command(StageImportSourceHttp.Scope scope, WorkerInfo worker, long bytes) {
+    static SourcePreparationRequest command(StageImportSourceHttp.Scope scope,
+            ManagedFilePreparationTransport.Target target, long bytes) {
         long read = Math.multiplyExact(bytes, 2);
         var attempt = TaskAttemptId.newBuilder().setQueryOrJobId(scope.executionId()).setTaskId(scope.taskId())
                 .setPlanEpoch(1).setFencingToken((1L << 32) | 1L).setControlEpoch(scope.controlEpoch())
-                .setWorkerExecutionIdentity(worker.workerExecutionIdentity().toProto())
+                .setWorkerExecutionIdentity(target.workerExecutionIdentity().toProto())
                 .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId(scope.ownerId())
                         .setOwnerIncarnation(scope.ownerIncarnation())
                         .setFencingToken(scope.ownerFencingToken()));

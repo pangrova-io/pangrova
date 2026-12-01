@@ -275,12 +275,17 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
     }
 
     @Override
-    public ChangeProof verify(ChangeSetPlan plan) {
+    public ChangeProof verify(PinnedSource from, PinnedSource to, ChangeSetPlan plan) {
+        plan.requirePinnedEndpoints(from, to);
+        if (plan.mode() == ChangeSetMode.AFFECTED_KEY) {
+            var grouping = IcebergAffectedKeyProof.grouping(from, to, plan);
+            return IcebergAffectedKeyProof.verified(compareAffectedKeys(from, to, grouping), plan);
+        }
         SourceRef source = plan.source();
         requireSource(source);
         Table table = load(source);
-        long fromId = parseSnapshot(plan.fromSnapshot(), source);
-        long toId = parseSnapshot(plan.toSnapshot(), source);
+        long fromId = snapshotId(from, table);
+        long toId = snapshotId(to, table);
         List<PartitionChange> actual;
         boolean complete;
         switch (plan.mode()) {
@@ -295,10 +300,13 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
             }
             default -> throw unsupported(source, plan.mode());
         }
-        complete = complete && sameCurrentShape(table, plan.fromSnapshot(), plan.toSnapshot())
-                && Sha256Digests.equalSha256(plan.planFingerprint(), changeFingerprint(table, plan.source(),
+        Table current = load(source);
+        snapshotId(from, current);
+        snapshotId(to, current);
+        complete = complete && sameCurrentShape(current, plan.fromSnapshot(), plan.toSnapshot())
+                && Sha256Digests.equalSha256(plan.planFingerprint(), changeFingerprint(current, plan.source(),
                         plan.fromSnapshot(), plan.toSnapshot(), plan.mode(), actual));
-        return new ChangeProof(source, Long.toString(fromId), Long.toString(toId),
+        return new ChangeProof(source, plan.fromSnapshot().snapshotToken(), plan.toSnapshot().snapshotToken(),
                 plan.mode(), Sha256Digests.sha256Hex(plan.planFingerprint() + "|verified|" + complete),
                 STRATEGY_VERSION, Instant.now(), complete);
     }
@@ -343,19 +351,24 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
                             + pinned.source().canonicalName() + " is no longer available");
         }
         String tag = tagName(pinned.pinOwner(), snapshotId);
-        requireExact(table.refs().get(tag), snapshotId, tag);
+        var retained = table.refs().get(tag);
+        requireExact(retained, snapshotId, tag);
+        if (!Long.valueOf(Long.MAX_VALUE).equals(retained.maxRefAgeMs())) {
+            throw new MaterializationSourceException(MaterializationSourceFailureReason.PIN_UNSUPPORTED,
+                    "Materialization proof requires a non-expiring snapshot hold");
+        }
         return snapshotId;
     }
 
     private static long parseSnapshot(SourceSnapshotRef snapshot, SourceRef source, Table table) {
-        return IcebergAffectedKeyProof.exact(snapshot.snapshotToken())
-                ? IcebergAffectedKeyProof.requireToken(table, snapshot.snapshotToken())
+        return IcebergMaterializationSnapshotIdentity.exact(snapshot.snapshotToken())
+                ? IcebergMaterializationSnapshotIdentity.requireToken(table, snapshot.snapshotToken())
                 : parseSnapshot(snapshot, source);
     }
 
-    /** Private exact endpoint admission; no public affected-key capability is advertised. */
+    /** Exact selected physical identity, independent of the requested materialization strategy. */
     @Override
-    public SourceSnapshotRef describeAffectedKeySelected(SourceRef source, String tenant,
+    public SourceSnapshotRef describeExactSelected(SourceRef source, String tenant,
             org.pangrova.connector.api.metadata.table.ConnectorReadSelection selected, String policyFingerprint) {
         requireSource(source);
         requireText(tenant, "tenant");
@@ -365,42 +378,33 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
                 ? table.snapshot(selected.snapshotId().getAsLong()) : null;
         if (selected.state() != org.pangrova.connector.api.enums.ReadSnapshotState.SNAPSHOT
                 || !(selected.handle() instanceof org.pangrova.connector.iceberg.handle.IcebergTableHandle handle)
-                || !IcebergAffectedKeyProof.matchesScope(source, handle)
-                || !IcebergAffectedKeyProof.matchesIdentity(
+                || !IcebergMaterializationSnapshotIdentity.matchesScope(source, handle)
+                || !IcebergMaterializationSnapshotIdentity.matchesIdentity(
                         table, snapshot, selected, handle, physicalTableUuid(table))) {
             throw new MaterializationSourceException(MaterializationSourceFailureReason.SNAPSHOT_UNAVAILABLE,
-                    "Affected-key selected endpoint differs from the exact physical snapshot");
+                    "Selected materialization endpoint differs from the exact physical snapshot");
         }
-        return new SourceSnapshotRef(CONNECTOR_ID, IcebergAffectedKeyProof.token(table, snapshot),
+        return new SourceSnapshotRef(CONNECTOR_ID, IcebergMaterializationSnapshotIdentity.token(table, snapshot),
                 schemaFingerprint(table), policyFingerprint, Instant.now(), true);
     }
 
     @Override
     public boolean recognizesExactReadToken(SourceSnapshotRef snapshot) {
-        return CONNECTOR_ID.equals(snapshot.connectorId()) && IcebergAffectedKeyProof.exact(snapshot.snapshotToken());
+        return CONNECTOR_ID.equals(snapshot.connectorId())
+                && IcebergMaterializationSnapshotIdentity.exact(snapshot.snapshotToken());
     }
 
     @Override
-    public org.pangrova.connector.api.metadata.table.ConnectorReadSelection resolveAffectedKeySnapshot(
+    public org.pangrova.connector.api.metadata.table.ConnectorReadSelection resolveExactSnapshot(
             PinnedSource source) {
         requireSource(source.source());
         Table table = load(source.source());
-        var read = IcebergAffectedKeyProof.retainedRead(
-                table, source, durableAffectedKeySnapshot(source, table), schemaFingerprint(table));
+        var read = IcebergMaterializationSnapshotIdentity.retainedRead(
+                table, source, snapshotId(source, table), schemaFingerprint(table));
         Table current = load(source.source());
-        IcebergAffectedKeyProof.requireHeldShape(
-                current, source, durableAffectedKeySnapshot(source, current), schemaFingerprint(current));
+        IcebergMaterializationSnapshotIdentity.requireHeldShape(
+                current, source, snapshotId(source, current), schemaFingerprint(current));
         return read;
-    }
-
-    private long durableAffectedKeySnapshot(PinnedSource source, Table table) {
-        long id = snapshotId(source, table);
-        var tag = table.refs().get(tagName(source.pinOwner(), id));
-        if (tag == null || !Long.valueOf(Long.MAX_VALUE).equals(tag.maxRefAgeMs())) {
-            throw new MaterializationSourceException(MaterializationSourceFailureReason.PIN_UNSUPPORTED,
-                    "Affected-key read requires a non-expiring exact snapshot hold");
-        }
-        return id;
     }
 
     @Override
@@ -408,12 +412,6 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
         var evidence = compareAffectedKeys(from, to, grouping);
         return new ChangeSetPlan(from.source(), from.snapshot(), to.snapshot(), ChangeSetMode.AFFECTED_KEY,
                 evidence.fingerprint(), Instant.now(), List.of(), Optional.of(evidence.membership()));
-    }
-
-    @Override
-    public ChangeProof verifyAffectedKeys(PinnedSource from, PinnedSource to, ChangeSetPlan plan) {
-        var grouping = IcebergAffectedKeyProof.grouping(from, to, plan);
-        return IcebergAffectedKeyProof.verified(compareAffectedKeys(from, to, grouping), plan);
     }
 
     IcebergAffectedKeyProof.Evidence compareAffectedKeys(PinnedSource from, PinnedSource to, List<String> grouping) {

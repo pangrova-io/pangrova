@@ -104,7 +104,7 @@ class CoordinatorSourceSnapshotPinnerTest {
         assertThat(provider.changeSets).isEqualTo(1);
         assertThat(plan.fromSnapshot().snapshotToken()).isEqualTo("snap-1");
         assertThat(plan.toSnapshot().snapshotToken()).isEqualTo("snap-2");
-        assertThat(pinning.verify(plan).complete()).isTrue();
+        assertThat(pinning.verify(held("snap-1"), held("snap-2"), plan).complete()).isTrue();
         assertThat(provider.verifies).isEqualTo(1);
     }
 
@@ -233,7 +233,8 @@ class CoordinatorSourceSnapshotPinnerTest {
         }
 
         @Override
-        public ChangeProof verify(ChangeSetPlan plan) {
+        public ChangeProof verify(PinnedSource from, PinnedSource to, ChangeSetPlan plan) {
+            plan.requirePinnedEndpoints(from, to);
             verifies++;
             return new ChangeProof(plan.source(), plan.fromSnapshot().snapshotToken(),
                     plan.toSnapshot().snapshotToken(), plan.mode(), "proof-1", "v1",

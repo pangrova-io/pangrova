@@ -88,6 +88,8 @@ public final class PangrovaCli {
         try (PangrovaRestClient client = createClient(parsed);
                 var files = client.files(invocation.transport())) {
             receipt = invocation.command().execute(files);
+        } catch (IOException failure) {
+            throw new java.io.UncheckedIOException("FILE local operation failed", failure);
         }
         writeReceipt(receipt, "FILE operation", out);
     }

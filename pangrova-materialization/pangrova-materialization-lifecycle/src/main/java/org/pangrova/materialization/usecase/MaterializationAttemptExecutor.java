@@ -222,15 +222,15 @@ final class MaterializationAttemptExecutor {
                         "source " + source.canonicalName()
                                 + " was materialized from an empty snapshot and has no change-set interval");
             }
-            PinnedSource fromPin = hold(held, source, from.snapshotToken());
-            PinnedSource toPin = hold(held, source, entry.getValue().snapshotToken());
+            PinnedSource fromPin = hold(held, source, from);
+            PinnedSource toPin = hold(held, source, entry.getValue());
             ChangeSetPlan changeSet = planChangeSet(fromPin, toPin, mode);
             if (proof != null) {
                 throw MaterializationException.incrementalUnsupported(
                         "incremental refresh supports exactly one source change set");
             }
             changeSets.put(source, changeSet);
-            proof = verifyChangeSet(changeSet);
+            proof = verifyChangeSet(fromPin, toPin, changeSet);
         }
         if (proof == null) {
             throw MaterializationException.incrementalUnsupported(
@@ -278,10 +278,10 @@ final class MaterializationAttemptExecutor {
                 "refresh kind " + kind + " has no change-set mode");
     }
 
-    private ChangeProof verifyChangeSet(ChangeSetPlan plan) {
+    private ChangeProof verifyChangeSet(PinnedSource from, PinnedSource to, ChangeSetPlan plan) {
         ChangeProof proof;
         try {
-            proof = ports.sourcePinning().verify(plan);
+            proof = ports.sourcePinning().verify(from, to, plan);
         } catch (MaterializationSourceException failure) {
             throw MaterializationException.capabilityUnavailable(
                     "cannot verify the change set for " + plan.source().canonicalName()
@@ -298,13 +298,13 @@ final class MaterializationAttemptExecutor {
         return proof;
     }
 
-    private static PinnedSource hold(List<PinnedSource> held, SourceRef source, String token) {
+    private static PinnedSource hold(List<PinnedSource> held, SourceRef source, SourceSnapshotRef expected) {
         return held.stream()
                 .filter(pinned -> pinned.source().equals(source)
-                        && pinned.snapshot().snapshotToken().equals(token))
+                        && pinned.snapshot().equals(expected))
                 .findFirst()
                 .orElseThrow(() -> MaterializationException.requestRejected(
-                        "no physical hold exists for " + source.canonicalName() + " at " + token));
+                        "no physical hold exists for " + source.canonicalName() + " at " + expected.snapshotToken()));
     }
 
     private PinnedSource pinExact(

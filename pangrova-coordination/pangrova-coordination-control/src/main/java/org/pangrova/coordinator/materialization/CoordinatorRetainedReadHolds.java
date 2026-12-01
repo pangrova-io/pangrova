@@ -34,7 +34,7 @@ final class CoordinatorRetainedReadHolds {
         if (!provider.recognizesExactReadToken(expected)) {
             throw new IllegalArgumentException("Retained reads cannot reinterpret legacy snapshot tokens");
         }
-        var described = provider.describeAffectedKeySelected(source, scope.tenant(), selected,
+        var described = provider.describeExactSelected(source, scope.tenant(), selected,
                 expected.policyFingerprint());
         if (!described.snapshotToken().equals(expected.snapshotToken()) || !described.hasSameShape(expected)) {
             throw new IllegalArgumentException("Retained read differs from the original source-vector selection");
@@ -76,7 +76,7 @@ final class CoordinatorRetainedReadHolds {
         if (!pin.equals(selected.expectedPin(scope))) {
             throw new IllegalStateException("Connector returned a different retained read hold");
         }
-        var read = provider.resolveAffectedKeySnapshot(pin);
+        var read = provider.resolveExactSnapshot(pin);
         var receipt = new Receipt(pin, read.snapshotId().orElseThrow(), read.sourceIdentity(),
                 MaterializationAdmissionEvidence.physical(deployment.fingerprint(),
                         read.schemaIdentity().orElseThrow().tableIdentity()));

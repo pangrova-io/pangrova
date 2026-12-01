@@ -142,40 +142,37 @@ public interface SourceProvider {
     /**
      * Verifies that a change-set plan was fully evaluated.
      *
+     * Both original endpoint owners must still hold the exact snapshots while the plan is verified.
+     * @param from original retained base endpoint
+     * @param to original retained target endpoint
      * @param plan plan to verify
      * @return change proof; callers must check {@link ChangeProof#complete()}
      */
-    ChangeProof verify(ChangeSetPlan plan);
+    ChangeProof verify(PinnedSource from, PinnedSource to, ChangeSetPlan plan);
 
     /**
-     * Connector-specific selected physical endpoint for a candidate affected-key strategy.
-     * Capability advertisement and qualified execution are independently gated.
+     * Observes the exact physical identity of the connector's selected immutable snapshot.
+     * This proof is independent of refresh strategy; qualified execution remains separately gated.
      */
-    default SourceSnapshotRef describeAffectedKeySelected(SourceRef source, String tenant,
+    default SourceSnapshotRef describeExactSelected(SourceRef source, String tenant,
             ConnectorReadSelection selected, String policyFingerprint) {
         throw new MaterializationSourceException(MaterializationSourceFailureReason.CHANGESET_UNSUPPORTED,
-                "Connector cannot describe an affected-key endpoint");
+                "Connector cannot describe an exact materialization endpoint");
     }
 
     /** Recognizes an exact retained read token without interpreting or reopening legacy numeric tokens. */
     default boolean recognizesExactReadToken(SourceSnapshotRef snapshot) { return false; }
 
-    /** Reopens a held affected-key endpoint as its exact connector read selection. */
-    default ConnectorReadSelection resolveAffectedKeySnapshot(PinnedSource source) {
+    /** Reopens a held exact materialization endpoint as its connector read selection. */
+    default ConnectorReadSelection resolveExactSnapshot(PinnedSource source) {
         throw new MaterializationSourceException(MaterializationSourceFailureReason.CHANGESET_UNSUPPORTED,
-                "Connector cannot reopen an affected-key endpoint");
+                "Connector cannot reopen an exact materialization endpoint");
     }
 
     /** Plans typed grouping-key changes with independent holds for both exact endpoints. */
     default ChangeSetPlan affectedKeyChangeSet(PinnedSource from, PinnedSource to, java.util.List<String> grouping) {
         throw new MaterializationSourceException(MaterializationSourceFailureReason.CHANGESET_UNSUPPORTED,
                 "Connector cannot plan affected-key membership");
-    }
-
-    /** Recomputes complete membership of the exact pinned interval, not merely its endpoint IDs. */
-    default ChangeProof verifyAffectedKeys(PinnedSource from, PinnedSource to, ChangeSetPlan plan) {
-        throw new MaterializationSourceException(MaterializationSourceFailureReason.CHANGESET_UNSUPPORTED,
-                "Connector cannot verify affected-key membership");
     }
 
     /**

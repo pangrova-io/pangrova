@@ -197,16 +197,29 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
     }
 
     void verifyLegacyDiskAnnUpgrade(DataSource dataSource) throws Exception {
+        verifyLegacyGraphUpgrade(dataSource, "DISK_ANN");
+    }
+
+    @Test
+    void legacyHnswWriterUsesExactFallbackAndKeepsPriorPublicationDuringAuthorizedReplacement() throws Exception {
+        verifyLegacyGraphUpgrade(SharedPostgresContainer.migratedDataSource("native_hnsw_upgrade"), "HNSW");
+    }
+
+    void verifyLegacyGraphUpgrade(DataSource dataSource, String algorithm) throws Exception {
         var builds = GenerationAuthorityFixtures.artifacts().builds(dataSource);
         var publications = GenerationAuthorityFixtures.artifacts().indexPublications(dataSource);
         var indexes = new JdbcIndexMetadataStore(dataSource, TableWriteAuthorityFixture.create()::requireCurrent);
-        indexes.registerIndex(descriptor(IndexState.BUILDING));
+        indexes.registerIndex(descriptor(IndexState.BUILDING, algorithm));
         GenerationAuthorityFixtures.provision(dataSource, TENANT, "native-builder", authority());
-        publishTwoPartitions(dataSource, builds, publications, indexes,
-                BuiltInCapabilityCatalog.diskAnnArtifactFormat().toBuilder()
-                        .setWriterBuildId(BuiltInCapabilityIdentifiers.NATIVE_BUILD_ID).build());
-        assertThat(resolvePublishedVector(builds, false)).isEmpty();
-        assertThat(resolvePublishedVector(builds, true)).isEmpty();
+        var qualified = BuiltInCapabilityCatalog.vectorArtifactFormat(algorithm);
+        publishTwoPartitions(dataSource, builds, publications, indexes, qualified.toBuilder()
+                .setWriterBuildId(BuiltInCapabilityIdentifiers.NATIVE_BUILD_ID).build());
+        assertThat(resolvePublishedVector(builds, false, 64, algorithm)).isEmpty();
+        if (algorithm.equals("DISK_ANN")) {
+            assertThat(resolvePublishedVector(builds, true)).isEmpty();
+        } else {
+            assertThat(resolvePublishedVector(builds, false, 64, "DISK_ANN")).isEmpty();
+        }
         var prior = indexes.findActiveIndexGeneration(INDEX).orElseThrow();
         var registry = registry(snapshotMetadata());
         var coordinator = buildCoordinator();
@@ -251,18 +264,19 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
             IndexingConfig disabled = new IndexingConfig(temporaryDirectory.toString(), false, null,
                     new LifecycleConfig(null, new ConsistencyConfig(30, 0.8, false, 2), null));
             try (var checker = new IndexConsistencyChecker(new IndexConsistencyContext(indexes, services, accessor,
-                    disabled, new MaintenanceLeaderElection(new InMemoryDistributedLease(), "diskann-disabled")), null)) {
+                    disabled, new MaintenanceLeaderElection(new InMemoryDistributedLease(), algorithm + "-disabled")), null)) {
                 checker.checkAll();
                 assertThat(indexes.findIndex(INDEX).orElseThrow().state()).isEqualTo(IndexState.STALE);
                 assertThat(indexes.findIndex(INDEX).orElseThrow().staleReason())
-                        .isEqualTo("diskann_reachability_provenance_required");
+                        .isEqualTo(algorithm.equals("HNSW") ? "hnsw_strong_level_zero_provenance_required"
+                                : "diskann_reachability_provenance_required");
                 assertThat(indexes.findActiveIndexGeneration(INDEX)).contains(prior);
                 assertThat(pinTokens).isEmpty();
             }
             IndexingConfig enabled = new IndexingConfig(temporaryDirectory.toString(), false, null,
                     new LifecycleConfig(null, new ConsistencyConfig(30, 0.8, true, 2), null));
             try (var checker = new IndexConsistencyChecker(new IndexConsistencyContext(indexes, services, accessor,
-                    enabled, new MaintenanceLeaderElection(new InMemoryDistributedLease(), "diskann-enabled")), null)) {
+                    enabled, new MaintenanceLeaderElection(new InMemoryDistributedLease(), algorithm + "-enabled")), null)) {
                 checker.checkAll();
                 String attempt = indexes.findIndexGenerationSubmissionAttempt(INDEX, 1, SNAPSHOT).orElseThrow();
                 var owner = new org.pangrova.connector.api.index.SnapshotPinOwner(INDEX, 1, attempt);
@@ -270,18 +284,38 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
                 var queued = builds.findJob(TENANT, pin.jobId()).orElseThrow();
                 assertThat(queued.state()).isEqualTo(GenerationJobState.QUEUED);
                 assertThat(queued.expectedPages()).isEqualTo(2);
-                assertThat(queued.writerBuildId()).isEqualTo(BuiltInCapabilityIdentifiers.DISKANN_REACHABLE_WRITER_BUILD_ID);
+                assertThat(queued.writerBuildId()).isEqualTo(qualified.getWriterBuildId());
                 assertThat(pin.authority().principal()).isEqualTo("native-builder");
                 assertThat(pinTokens).containsExactly(owner);
                 assertThat(indexes.findActiveIndexGeneration(INDEX)).contains(prior);
                 assertThat(builds.findPublishedGeneration(TENANT, INDEX, "0", SNAPSHOT)).isPresent();
                 // Queueing does not bless any staged artifacts as an active generation.
-                assertThat(resolvePublishedVector(builds, false)).isEmpty();
+                assertThat(resolvePublishedVector(builds, false, 64, algorithm)).isEmpty();
             }
         } finally {
             coordinator.close();
             registry.shutdown();
         }
+    }
+
+    @Test
+    void qualifiedHnswPublicationOnlyResolvesItsExactGraphContract() throws Exception {
+        verifyQualifiedHnswPublication(SharedPostgresContainer.migratedDataSource("native_hnsw_qualified"));
+    }
+
+    void verifyQualifiedHnswPublication(DataSource dataSource) {
+        var builds = GenerationAuthorityFixtures.artifacts().builds(dataSource);
+        var publications = GenerationAuthorityFixtures.artifacts().indexPublications(dataSource);
+        var indexes = new JdbcIndexMetadataStore(dataSource, TableWriteAuthorityFixture.create()::requireCurrent);
+        indexes.registerIndex(descriptor(IndexState.BUILDING, "HNSW"));
+        GenerationAuthorityFixtures.provision(dataSource, TENANT, "native-builder", authority());
+        publishTwoPartitions(dataSource, builds, publications, indexes, BuiltInCapabilityCatalog.hnswArtifactFormat());
+        var active = indexes.findActiveIndexGeneration(INDEX).orElseThrow();
+        assertThat(IndexGenerationAdmission.incompatibility(indexes.findIndex(INDEX).orElseThrow(), active)).isEmpty();
+        assertThat(resolvePublishedVector(builds, false, 64, "HNSW")).containsKey("VECTOR:embedding");
+        assertThat(resolvePublishedVector(builds, false, 9, "HNSW")).isEmpty();
+        assertThat(resolvePublishedVector(builds, false, 64, "DISK_ANN")).isEmpty();
+        assertThat(resolvePublishedVector(builds, true)).isEmpty();
     }
 
     @Test
@@ -457,8 +491,10 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
                 HexFormat.of().formatHex(format.getSchemaSha256().toByteArray()), format.getWriterBuildId(),
                 "", "native-coverage-request", pages.size(), 0, GenerationJobState.QUEUED, 0, START, START, START);
         builds.createJob(job, dispatch(pages, format), pages);
-        completePage(builds, executions, pages.get(0), 11);
-        completePage(builds, executions, pages.get(1), 0);
+        String graphRole = BuiltInCapabilityIdentifiers.HNSW_ARTIFACT_FORMAT_ID.equals(format.getFormatId())
+                ? "HNSW_GRAPH" : "DISKANN_GRAPH";
+        completePage(builds, executions, pages.get(0), 11, graphRole);
+        completePage(builds, executions, pages.get(1), 0, graphRole);
         var claim = builds.claimReadyForPublication(
                 TENANT, JOB, executions.takeOwnership(TENANT, JOB, "publisher", 9),
                 9, Duration.ofSeconds(30), START.plusSeconds(10)).orElseThrow();
@@ -468,7 +504,7 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
 
     private void completePage(
             PostgresGenerationJobStore builds, GenerationExecutionFixtures executions,
-            GenerationPage page, long rows) {
+            GenerationPage page, long rows, String graphRole) {
         var lease = builds.claimNextPage(
                 TENANT, JOB, executions.takeOwnership(TENANT, JOB, "builder", 7),
                 7, Duration.ofSeconds(30), START.plusSeconds(1)).orElseThrow();
@@ -477,7 +513,7 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
         assertThat(builds.completePage(new GenerationPageCompletion(
                 TENANT, JOB, page.pageId(), lease.fencingToken(), lease.ownerEpoch(),
                 report, sha256(report), List.of(
-                        output("graph-" + page.pageId(), "DISKANN_GRAPH", page.pageId(), 0,
+                        output("graph-" + page.pageId(), graphRole, page.pageId(), 0,
                                 GenerationOutputScope.SOURCE_OBJECT, rows),
                         output("vectors-" + page.pageId(), "RAW_VECTORS", page.pageId(), 1,
                                 GenerationOutputScope.SOURCE_OBJECT, rows),
@@ -524,7 +560,10 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
                 .setDependencySetChecksum(Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
                         .setDigest(com.google.protobuf.ByteString.copyFrom(HexFormat.of().parseHex(dependency.sha256()))));
         byte[] bindings = OperatorBindingSet.newBuilder().addBindings(OperatorBinding.newBuilder()
-                .setPlanNodeId("build-1").setCapability(BuiltInCapabilityCatalog.diskAnnArtifactBuildPlanRef())
+                .setPlanNodeId("build-1").setCapability(
+                        BuiltInCapabilityIdentifiers.HNSW_ARTIFACT_FORMAT_ID.equals(format.getFormatId())
+                                ? BuiltInCapabilityCatalog.hnswArtifactBuildPlanRef()
+                                : BuiltInCapabilityCatalog.diskAnnArtifactBuildPlanRef())
                 .setOutputArtifact(output)).build().toByteArray();
         return GenerationDispatchSpecFactory.create(
                 JOB, GenerationStageGraphFactory.forArtifactPages(
@@ -539,6 +578,11 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
 
     private static Map<String, ?> resolvePublishedVector(
             PostgresGenerationJobStore builds, boolean filtered, long budget) {
+        return resolvePublishedVector(builds, filtered, budget, "DISK_ANN");
+    }
+
+    private static Map<String, ?> resolvePublishedVector(
+            PostgresGenerationJobStore builds, boolean filtered, long budget, String algorithm) {
         var resolver = new RetrievalGenerationResolver(new PublishedGenerationBindingResolver(builds));
         var source = "VECTOR:embedding";
         var fragment = new SerializedPlanFragment(new byte[0], List.of(new RetrievalTopKPlanHint(
@@ -546,8 +590,9 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
                 List.of(1), new byte[0])));
         var intent = new RetrievalGenerationIntent(TENANT, source, INDEX, GenerationOutputTypeIds.VECTOR_INDEX,
                 "0", TABLE.toString(), SNAPSHOT, filtered ? BuiltInCapabilityCatalog.filteredDiskAnnRetrievalPlanRef()
-                        : BuiltInCapabilityCatalog.diskAnnRetrievalPlanRef(),
-                List.of(org.pangrova.protocol.v2.NamedValue.newBuilder().setName("search_list_size")
+                        : BuiltInCapabilityCatalog.vectorRetrievalPlanRef(algorithm),
+                List.of(org.pangrova.protocol.v2.NamedValue.newBuilder()
+                        .setName(algorithm.equals("HNSW") ? "ef_search" : "search_list_size")
                         .setValue(org.pangrova.protocol.v2.TypedValue.newBuilder()
                                 .setType(org.pangrova.protocol.v2.LogicalType.newBuilder().setCanonicalSql("BIGINT"))
                                 .setInt64Value(budget)).build()), 10);
@@ -561,9 +606,13 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
     }
 
     static IndexDescriptor descriptor(IndexState state) {
+        return descriptor(state, "DISK_ANN");
+    }
+
+    private static IndexDescriptor descriptor(IndexState state, String algorithm) {
         return new IndexDescriptor(
                 INDEX, "native_idx", TABLE.catalog(), TABLE.schema(), TABLE.table(),
-                List.of("embedding"), IndexType.VECTOR, Map.of("algorithm", "DISK_ANN"),
+                List.of("embedding"), IndexType.VECTOR, Map.of("algorithm", algorithm),
                 state, null, 0, SNAPSHOT, null, START, START, TENANT)
                 .withSourceSchemaFingerprint(IndexSchemaFingerprint.of(List.of("embedding"), NativeIndexCoverageReadMetadata.columns()));
     }

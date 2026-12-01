@@ -1,6 +1,8 @@
 package org.pangrova.connector.api.materialization;
 
 import org.pangrova.connector.api.enums.ChangeSetMode;
+import org.pangrova.connector.api.enums.MaterializationSourceFailureReason;
+import org.pangrova.connector.api.exception.MaterializationSourceException;
 
 import java.time.Instant;
 import java.util.List;
@@ -80,6 +82,15 @@ public record ChangeSetPlan(
         // Retain that representation, but no strategy can admit it as complete.
         if (mode != ChangeSetMode.AFFECTED_KEY && keys.isPresent()) {
             throw new IllegalArgumentException("only affected-key mode may carry typed membership");
+        }
+    }
+    /** Requires the real two held endpoints to be the exact ones admitted by this plan. */
+    public void requirePinnedEndpoints(PinnedSource from, PinnedSource to) {
+        if (from == null || to == null || !source.equals(from.source()) || !source.equals(to.source())
+                || !from.tenant().equals(to.tenant()) || !fromSnapshot.equals(from.snapshot())
+                || !toSnapshot.equals(to.snapshot())) {
+            throw new MaterializationSourceException(MaterializationSourceFailureReason.PROOF_INCOMPLETE,
+                    "Change-set verification requires the original exact held endpoints");
         }
     }
 }

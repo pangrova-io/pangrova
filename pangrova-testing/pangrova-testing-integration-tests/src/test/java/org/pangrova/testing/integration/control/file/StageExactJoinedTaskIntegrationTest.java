@@ -227,7 +227,7 @@ class StageExactJoinedTaskIntegrationTest {
         }
     }
 
-    private static PrepareStageImportRequest request(StageOriginalLateReceiptIntegrationTest.IssuedAttempt issued) {
+    static PrepareStageImportRequest request(StageOriginalLateReceiptIntegrationTest.IssuedAttempt issued) {
         var request = issued.attempt().request();
         var attempt = request.attempt();
         var scope = new StageImportSourceHttp.Scope("tenant", "alice", request.importId(), request.manifestSha256(),
@@ -239,7 +239,7 @@ class StageExactJoinedTaskIntegrationTest {
                 new StageImportSourceHttp.Request(request.ticket().bearer(), scope, attempt.admissionSha256()));
     }
 
-    private static UUID requireJoined(DataSource db, StageOriginalLateReceiptIntegrationTest.IssuedAttempt issued,
+    static UUID requireJoined(DataSource db, StageOriginalLateReceiptIntegrationTest.IssuedAttempt issued,
             PrepareStageImportRequest request, SourcePreparationResult result, BlobObjectId content, UUID priorWinner)
             throws Exception {
         assertThat(result.hasSource()).isTrue();

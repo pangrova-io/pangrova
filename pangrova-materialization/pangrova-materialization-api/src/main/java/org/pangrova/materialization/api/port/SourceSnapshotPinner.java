@@ -44,12 +44,14 @@ public interface SourceSnapshotPinner {
     ChangeSetPlan changeSet(PinnedSource from, PinnedSource to, ChangeSetMode mode);
 
     /**
-     * Verifies that a change-set plan was fully evaluated.
+     * Verifies the plan while both exact original snapshot holds remain active.
      *
+     * @param from original held base endpoint
+     * @param to original held target endpoint
      * @param plan plan to verify
      * @return change proof; callers must check {@link ChangeProof#complete()}
      */
-    ChangeProof verify(ChangeSetPlan plan);
+    ChangeProof verify(PinnedSource from, PinnedSource to, ChangeSetPlan plan);
 
     /**
      * Releases a hold previously returned by {@link #pin}.

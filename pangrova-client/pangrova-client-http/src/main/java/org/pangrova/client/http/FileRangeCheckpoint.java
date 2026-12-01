@@ -11,7 +11,7 @@ import java.util.Set;
 public record FileRangeCheckpoint(FileVersion version, long start, long stop, long nextOffset) {
     public static final long MAX_WINDOW_BYTES = 64L * 1024 * 1024;
     private static final int CHECKPOINT_VERSION = 1;
-    private static final int MAX_JSON_BYTES = 64 * 1024;
+    public static final int MAX_JSON_BYTES = 64 * 1024;
     private static final Set<String> TOP_FIELDS = Set.of("checkpoint_version", "file", "range", "next_offset");
     private static final Set<String> FILE_FIELDS = Set.of("location", "version", "size", "etag", "content_type");
     private static final Set<String> RANGE_FIELDS = Set.of("start", "stop");

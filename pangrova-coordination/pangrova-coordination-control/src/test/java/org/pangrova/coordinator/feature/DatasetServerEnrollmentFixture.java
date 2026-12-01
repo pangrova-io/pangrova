@@ -7,6 +7,10 @@ import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Intent;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.PinState;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadStrategy;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadRequest;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadState;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReleaseAction;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.State;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.common.resilience.CircuitBreakerPolicy;
@@ -18,6 +22,7 @@ import org.pangrova.coordinator.query.execution.QueryDispatcherContext;
 import org.pangrova.coordinator.query.execution.dispatch.StatementDispatcher;
 import org.pangrova.coordinator.query.execution.dispatch.StatementDispatcherContext;
 import org.pangrova.coordinator.query.security.AccessControlEnforcer;
+import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.coordinator.scheduler.RemoteTaskDispatcher;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
 import org.pangrova.coordinator.worker.WorkerManager;
@@ -36,6 +41,7 @@ import org.pangrova.persistence.coordination.memory.membership.InMemoryWorkerReg
 import org.pangrova.persistence.generation.api.job.GenerationJobStore;
 import org.pangrova.persistence.jdbc.api.generation.GenerationTransactionAuthority;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
+import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore;
 import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
 import org.pangrova.persistence.security.postgresql.policy.JdbcRoleStore;
@@ -68,6 +74,7 @@ import javax.sql.DataSource;
 import java.lang.reflect.Proxy;
 import java.sql.Connection;
 import java.time.Instant;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -123,13 +130,17 @@ final class DatasetServerEnrollmentFixture {
             var jobs = GenerationJobStore.class.cast(Proxy.newProxyInstance(
                     GenerationJobStore.class.getClassLoader(), new Class<?>[]{GenerationJobStore.class},
                     (proxy, method, arguments) -> { throw new AssertionError("No public job for vector enrollment"); }));
-            var service = new TrainingDatasetStatementService(catalog, store, jobs, access, (sql, actor) -> {
-                compileCount.incrementAndGet();
-                var relation = dispatcher.compileAuthorizedRelation(sql, actor);
-                compiled.set(relation);
-                return relation;
-            }, new SnapshotGenerationSplitPlanner(registry), "file:/unused-vector-export", registry,
-                    reference -> { throw new AssertionError("No artifact storage in vector enrollment"); });
+            java.util.function.Function<JdbcTrainingDatasetLifecycleStore, TrainingDatasetStatementService> services =
+                    durable -> new TrainingDatasetStatementService(new JdbcFeatureCatalogStore(db), durable, jobs, access,
+                            (sql, actor) -> {
+                                compileCount.incrementAndGet();
+                                var relation = dispatcher.compileAuthorizedRelation(sql, actor);
+                                compiled.set(relation);
+                                return relation;
+                            }, new SnapshotGenerationSplitPlanner(registry), "file:/unused-vector-export", registry,
+                            reference -> { throw new AssertionError("No artifact storage in vector enrollment"); });
+            var persisted = new EnrollmentPersistence(db, store, services.apply(store),
+                    store(db, access, caller, expectedIntent), services, catalog);
             var state = new QueryStateMachine();
             String queryId = "dataset-vector-enrollment";
             var authority = state.bindConnectorAuthority(tracker.openQueryIssuance(queryId));
@@ -137,7 +148,7 @@ final class DatasetServerEnrollmentFixture {
                     caller.userIdentity(), caller.tenantId(), Optional.empty(), caller.traceContext())
                     .withQueryAuthority(authority);
             try {
-                var fixture = new EnrollmentServices(registry, service, store, catalog, grants, policies,
+                var fixture = new EnrollmentServices(registry, persisted, grants, policies,
                         compiled, compileCount, expectedIntent);
                 verifyEnrollment(fixture, session, first, second, query, sdk, tracker);
             } finally {
@@ -149,18 +160,22 @@ final class DatasetServerEnrollmentFixture {
         }
     }
 
-    private record EnrollmentServices(CatalogRegistry registry, TrainingDatasetStatementService service,
-            JdbcTrainingDatasetLifecycleStore store, JdbcFeatureCatalogStore catalog, JdbcGrantStore grants,
-            JdbcRowPolicyStore policies, AtomicReference<AuthorizedRelation> compiled, AtomicInteger compileCount,
-            AtomicReference<Intent> expectedIntent) {}
+    private record EnrollmentPersistence(DataSource db, JdbcTrainingDatasetLifecycleStore store,
+            TrainingDatasetStatementService service, JdbcTrainingDatasetLifecycleStore reopened,
+            java.util.function.Function<JdbcTrainingDatasetLifecycleStore, TrainingDatasetStatementService> services,
+            JdbcFeatureCatalogStore catalog) {}
+
+    private record EnrollmentServices(CatalogRegistry registry, EnrollmentPersistence persistence,
+            JdbcGrantStore grants, JdbcRowPolicyStore policies, AtomicReference<AuthorizedRelation> compiled,
+            AtomicInteger compileCount, AtomicReference<Intent> expectedIntent) {}
 
     private static void verifyEnrollment(EnrollmentServices fixture,
             QuerySession caller, DatasetRetainedSourceAuthorityIntegrationTest.Selected first,
             DatasetRetainedSourceAuthorityIntegrationTest.Selected second, String query,
             HadoopCatalog sdk, CoordinatorTaskTracker tracker) throws Exception {
-        var service = fixture.service();
-        var store = fixture.store();
-        var catalog = fixture.catalog();
+        var service = fixture.persistence().service();
+        var store = fixture.persistence().store();
+        var catalog = fixture.persistence().catalog();
         var compileCount = fixture.compileCount();
         Instant until = Instant.now().plusSeconds(180);
         var selectors = new java.util.LinkedHashMap<String, String>();
@@ -220,6 +235,11 @@ final class DatasetServerEnrollmentFixture {
                         Map.of(first.source().id(), first.source().snapshot()), Map.of("id", "BIGINT"), until)), caller);
         assertThat(single.definition().source()).isEqualTo(first.source());
         assertThat(store.sourceHolds(single.definition().key())).hasSize(1);
+        fixture.expectedIntent().set(intent(single.definition().key(), caller, fixture.compiled().get()));
+        var published = service.publish(new PublishTrainingDatasetStatement(scalar, 1), caller);
+        assertThat(published.state()).isEqualTo(State.PUBLISHED);
+        assertThat(published.readManifestSha256()).isPresent();
+        release(fixture, published, Instant.now());
 
         Identifier wrong = Identifier.of("lake", "ml", "wrong_vector");
         assertThatThrownBy(() -> service.createQualificationCandidate(new CreateTrainingDatasetStatement(wrong, 1, false,
@@ -227,7 +247,8 @@ final class DatasetServerEnrollmentFixture {
                 .hasMessageContaining("exact authenticated source set");
         assertThat(store.find(TrainingDatasetStatementService.key(wrong, 1, caller))).isEmpty();
 
-        verifyRetainedMetadata(store, fixture.registry(), caller, key, created, members, relation, fixture.expectedIntent());
+        verifyRetainedMetadata(fixture, caller, created, relation, tracker, sdk);
+        verifyTerminalMemberFailure(fixture, caller, query, selectors, until);
     }
 
     private static void verifyHistoricalReplay(TrainingDatasetStatementService service,
@@ -264,43 +285,146 @@ final class DatasetServerEnrollmentFixture {
         }
     }
 
-    private static void verifyRetainedMetadata(JdbcTrainingDatasetLifecycleStore store, CatalogRegistry registry,
-            QuerySession caller, Key key, org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version created,
-            List<org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SourceHoldStatus> members,
-            AuthorizedRelation relation, AtomicReference<Intent> expectedIntent) {
-        Instant now = Instant.now();
+    private static Intent intent(Key key, QuerySession caller, AuthorizedRelation relation) {
         var permissions = new ArrayList<>(relation.requireReadPermissions());
-        permissions.add(new TablePermission(new QualifiedTableName("lake", "ml", "vector_enrollment"),
-                Set.of(), Privilege.ALTER, AuthorizedReadMode.NONE, PolicySnapshot.empty()));
-        var intent = new Intent(caller.userIdentity().principal(), new DeferredAuthorizationScope(permissions, Optional.empty()));
-        expectedIntent.set(intent);
-        store.reservePublication(key, intent, now);
-        var retention = new TrainingDatasetSourceRetention(registry);
-        for (var member : members) {
-            var hold = member.hold();
-            var version = store.find(key).orElseThrow();
-            store.confirmSourceHold(key, intent, hold, admitted -> retention.pin(admitted.source(), admitted.owner(),
-                    TrainingDatasetSourceRetention.retainedSession(version, admitted.source()), admitted.catalogSha256()), now);
-        }
+        permissions.add(new TablePermission(new QualifiedTableName(key.id().catalogName(), key.id().schemaName(),
+                key.id().datasetName()), Set.of(), Privilege.ALTER, AuthorizedReadMode.NONE, PolicySnapshot.empty()));
+        return new Intent(caller.userIdentity().principal(), new DeferredAuthorizationScope(permissions, Optional.empty()));
+    }
+
+    private static void verifyRetainedMetadata(EnrollmentServices fixture, QuerySession caller, Version created,
+            AuthorizedRelation relation, CoordinatorTaskTracker tracker, HadoopCatalog sdk) throws Exception {
+        var persistence = fixture.persistence();
+        var store = persistence.store();
+        var service = persistence.service();
+        Key key = created.definition().key();
+        fixture.expectedIntent().set(intent(key, caller, relation));
+        var originalMembers = store.sourceHolds(key);
+        var secondary = TrainingDatasetSourceRetention.name(originalMembers.get(1).hold().source());
+        revokeSource(fixture.grants(), secondary);
+        assertThatThrownBy(() -> service.qualifyPublication(key, caller)).isInstanceOf(AuthorizationDeniedException.class);
+        assertThat(store.find(key)).contains(created);
+        assertThat(store.sourceHolds(key)).isEqualTo(originalMembers);
+        grantSource(fixture.grants(), secondary.toString());
+        var receipt = service.qualifyPublication(key, caller);
         var pinned = store.find(key).orElseThrow();
         assertThat(pinned.pinState()).isEqualTo(PinState.PINNED);
-        var plan = DatasetRetainedSourceAuthority.inspectCandidate(store, key, intent, now, caller, relation, registry);
-        assertThat(plan.sources().keySet()).containsExactlyInAnyOrderElementsOf(
-                members.stream().map(member -> member.hold().source().id()).toList());
-        assertThat(plan.sources().values()).allMatch(coverage -> coverage.count() > 0);
-        assertThat(store.find(key).orElseThrow().readManifestSha256()).isEmpty();
-        assertThat(store.find(key).orElseThrow().state()).isEqualTo(State.PUBLISHING);
+        assertThat(pinned.state()).isEqualTo(State.PUBLISHING);
+        assertThat(receipt.memberCount()).isEqualTo(2);
+        assertThat(pinned.readManifestSha256()).isEmpty();
+        DatasetRetainedSourceAuthorityIntegrationTest.append(sdk.loadTable(TableIdentifier.of("raw", "a")),
+                "qualification-after-publish", 257L);
+        // A newly constructed persistence and service use the same exact stored definition and owner set.
+        var restarted = persistence.services().apply(persistence.reopened());
+        assertThat(restarted.qualifyPublication(key, caller)).isEqualTo(receipt);
+        verifyMetadataRead(fixture, caller, pinned, receipt, restarted, tracker, secondary);
+        release(fixture, pinned, Instant.now());
+    }
+
+    private static void verifyMetadataRead(EnrollmentServices fixture, QuerySession caller, Version pinned,
+            org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SnapshotQualificationReceipt receipt,
+            TrainingDatasetStatementService restarted, CoordinatorTaskTracker tracker, QualifiedTableName secondary) {
+        var persistence = fixture.persistence();
+        var store = persistence.reopened();
+        Key key = pinned.definition().key();
+        String queryId = "dataset-enrollment-qualification-read";
+        var anchors = new JdbcExecutionAnchorStore(persistence.db());
+        var anchor = anchors.tryAcquireLimitedQuery(queryId, "coordinator", "server-enrollment-fixture",
+                Duration.ofMinutes(2), caller.tenantId(), 4).orElseThrow().anchor();
+        var state = new QueryStateMachine();
+        var authority = state.bindConnectorAuthority(tracker.openQueryIssuance(queryId));
+        var fresh = new QuerySession(queryId, Map.of("catalog", "lake", "schema", "ml"),
+                caller.userIdentity(), caller.tenantId(), Optional.empty(), caller.traceContext())
+                .withQueryAuthority(authority);
+        Instant now = Instant.now();
+        ReadRequest request = ReadRequest.snapshot(key, receipt.manifestSha256(), pinned.intent().orElseThrow().principal(), queryId,
+                pinned.definition().columns(), anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken(),
+                now.plusSeconds(60));
+        Instant expired = pinned.definition().retentionUntil().plusSeconds(1);
+        try {
+            revokeSource(fixture.grants(), secondary);
+            assertThatThrownBy(() -> restarted.prepareQualificationRead(request, fresh))
+                    .isInstanceOf(AuthorizationDeniedException.class);
+            assertThat(store.snapshotQualifications().findQualification(caller.tenantId(), queryId)).isEmpty();
+            grantSource(fixture.grants(), secondary.toString());
+            var metadata = restarted.prepareQualificationRead(request, fresh);
+            assertThat(metadata.lease().state()).isEqualTo(ReadState.PREPARING);
+            assertThat(metadata.coverageSha256()).isEqualTo(receipt.coverageSha256());
+            var first = metadata.page(secondary.toString(), metadata.start(secondary.toString()), 1);
+            assertThat(first.members()).hasSize(1);
+            var reopened = restarted.prepareQualificationRead(request, fresh);
+            assertThat(reopened.page(secondary.toString(), first.next(), 2))
+                    .isEqualTo(metadata.page(secondary.toString(), first.next(), 2));
+            assertThat(store.findRead(caller.tenantId(), queryId)).isEmpty();
+            assertThat(store.activateRead(request, now)).isFalse();
+            store.retire(key, now);
+            assertThat(store.snapshotQualifications().closeQualification(request, now)).isTrue();
+            assertThat(store.snapshotQualifications().reconcileQualification(request, expired)).isFalse();
+            assertThat(store.claimSourceReleases(key, expired)).isEmpty();
+        } finally {
+            state.tryTransition(org.pangrova.query.api.enums.QueryState.CANCELLED);
+            tracker.sealQueryIssuance(queryId);
+            authority.cleanupMetadata().requireSuccess();
+            tracker.retireQueryIssuance(queryId);
+        }
+        assertThat(anchors.releaseLocallyDrainedQuery(anchor)).isTrue();
+        assertThat(store.snapshotQualifications().reconcileQualification(request, expired)).isTrue();
+        assertThat(store.snapshotQualifications().findQualification(caller.tenantId(), queryId).orElseThrow().state())
+                .isEqualTo(ReadState.DRAINED);
+    }
+
+    private static void verifyTerminalMemberFailure(EnrollmentServices fixture, QuerySession caller,
+            String query, Map<String, String> selectors, Instant until) {
+        var persistence = fixture.persistence();
+        var store = persistence.store();
+        var service = persistence.service();
+        Identifier failing = Identifier.of("lake", "ml", "terminal_member_failure");
+        var created = service.createQualificationCandidate(new CreateTrainingDatasetStatement(failing, 1, false,
+                definition(query, selectors, Map.of("left_id", "BIGINT", "right_id", "INTEGER"), until)), caller);
+        Key key = created.definition().key();
+        fixture.expectedIntent().set(intent(key, caller, fixture.compiled().get()));
+        var members = store.sourceHolds(key);
+        DatasetSourceHold rejected = members.get(1).hold();
+        var sourceName = TrainingDatasetSourceRetention.name(rejected.source());
+        var session = SessionContextConverter.toConnectorSession(caller, sourceName.catalog(), sourceName.schema());
+        var retention = new TrainingDatasetSourceRetention(fixture.registry());
+        assertThat(retention.revokeUnconfirmed(rejected.source(), rejected.owner(), session, rejected.catalogSha256()))
+                .isTrue();
+        assertThatThrownBy(() -> service.qualifyPublication(key, caller)).isInstanceOf(RuntimeException.class);
+        var partial = store.find(key).orElseThrow();
+        assertThat(partial.state()).isEqualTo(State.PUBLISHING);
+        assertThat(partial.readManifestSha256()).isEmpty();
+        assertThat(store.sourceHolds(key)).extracting(status -> status.state())
+                .containsExactly(PinState.PINNED, PinState.INTENDED);
+        assertThatThrownBy(() -> service.qualifyPublication(key, caller)).isInstanceOf(RuntimeException.class);
+        assertThat(store.sourceHolds(key)).extracting(status -> status.state())
+                .containsExactly(PinState.PINNED, PinState.INTENDED);
+        release(fixture, partial, Instant.now());
+    }
+
+    private static void release(EnrollmentServices fixture, Version version, Instant now) {
+        var store = fixture.persistence().store();
+        Key key = version.definition().key();
         store.retire(key, now);
-        var expired = created.definition().retentionUntil().plusSeconds(1);
+        var expired = version.definition().retentionUntil().plusSeconds(1);
+        var retention = new TrainingDatasetSourceRetention(fixture.registry());
         var claims = store.claimSourceReleases(key, expired);
-        assertThat(claims).hasSize(2);
+        assertThat(claims).hasSize(store.sourceHolds(key).size());
         for (var claim : claims) {
             var hold = claim.hold();
-            retention.unpin(hold.source(), hold.owner(),
-                    TrainingDatasetSourceRetention.retainedSession(pinned, hold.source()), hold.catalogSha256());
+            var session = TrainingDatasetSourceRetention.retainedSession(version, hold.source());
+            if (claim.action() == ReleaseAction.REVOKE_UNCERTAIN) {
+                assertThat(retention.revokeUnconfirmed(hold.source(), hold.owner(), session, hold.catalogSha256())).isTrue();
+            } else {
+                retention.unpin(hold.source(), hold.owner(), session, hold.catalogSha256());
+            }
             store.acknowledgeSourceRelease(claim, expired);
         }
         assertThat(store.find(key).orElseThrow().state()).isEqualTo(State.RETIRED);
+    }
+
+    private static void revokeSource(JdbcGrantStore grants, QualifiedTableName name) {
+        assertThat(grants.revokeGrants(ROLE, Privilege.SELECT, name.catalog(), name.schema(), name.table())).isOne();
     }
 
     private static String definition(String query, Map<String, String> sources, Map<String, String> schema,

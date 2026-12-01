@@ -167,20 +167,24 @@ public final class PaimonMaterializationSourceProvider implements SourceProvider
     }
 
     @Override
-    public ChangeProof verify(ChangeSetPlan plan) {
+    public ChangeProof verify(PinnedSource from, PinnedSource to, ChangeSetPlan plan) {
+        plan.requirePinnedEndpoints(from, to);
         SourceRef source = plan.source();
         requireSource(source);
         if (plan.mode() != ChangeSetMode.APPEND_ONLY) {
             throw unsupported(source, plan.mode());
         }
         FileStoreTable table = load(source);
-        long fromId = parseSnapshot(plan.fromSnapshot(), source);
-        long toId = parseSnapshot(plan.toSnapshot(), source);
-        boolean complete = sameCurrentShape(table, plan.fromSnapshot(), plan.toSnapshot())
-                && appendOnly(table, fromId, toId, source)
+        long fromId = snapshotId(from, table);
+        long toId = snapshotId(to, table);
+        boolean intervalComplete = appendOnly(table, fromId, toId, source);
+        FileStoreTable current = load(source);
+        snapshotId(from, current);
+        snapshotId(to, current);
+        boolean complete = intervalComplete && sameCurrentShape(current, plan.fromSnapshot(), plan.toSnapshot())
                 && Sha256Digests.equalSha256(plan.planFingerprint(),
-                        changeFingerprint(table, source, plan.fromSnapshot(), plan.toSnapshot(), plan.mode()));
-        return new ChangeProof(source, Long.toString(fromId), Long.toString(toId),
+                        changeFingerprint(current, source, plan.fromSnapshot(), plan.toSnapshot(), plan.mode()));
+        return new ChangeProof(source, plan.fromSnapshot().snapshotToken(), plan.toSnapshot().snapshotToken(),
                 plan.mode(), Sha256Digests.sha256Hex(plan.planFingerprint() + "|verified|" + complete),
                 STRATEGY_VERSION, Instant.now(), complete);
     }

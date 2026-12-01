@@ -300,6 +300,10 @@ TEST_F(NativeCommandGetCapabilitiesTest, AdvertisesTypedBoundedRetrievalContract
   EXPECT_EQ(
       hnsw_artifact.supported_artifact_formats(0).SerializeAsString(),
       pangrova::capability::hnswArtifactFormat().SerializeAsString());
+  EXPECT_EQ(pangrova::capability::hnswArtifactFormat().writer_build_id(),
+            pangrova::capability::kHnswStrongLevelZeroWriterBuildId);
+  EXPECT_NE(pangrova::capability::hnswArtifactFormat().writer_build_id(),
+            pangrova::capability::kExactTopKRetrievalBuildId);
 
   const auto& ivf_pq_artifact = inventory.capabilities(5);
   EXPECT_TRUE(

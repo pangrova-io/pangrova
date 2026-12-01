@@ -616,21 +616,14 @@ public class RemoteTaskDispatcher implements TaskDispatcher, ManagedFilePreparat
     /** Sends an already journaled managed FILE preparation using the existing private mTLS transport. */
     @Override
     public org.pangrova.protocol.v2.SourcePreparationResult prepareManagedFile(
-            org.pangrova.protocol.rest.copy.preparation.PrepareStageImportRequest request, WorkerInfo worker) {
-        var attempt = request.preparation().getAttempt();
+            org.pangrova.protocol.rest.copy.preparation.PrepareStageImportRequest request,
+            ManagedFilePreparationTransport.Target target) {
         var transport = copyTaskTlsClient;
-        if (transport == null || worker.copyTaskTlsPort() == 0
-                || internalAuthSecret == null || internalAuthSecret.isBlank()
-                || !worker.workerExecutionIdentity().toProto().equals(attempt.getWorkerExecutionIdentity())
-                || controlEpochSupplier == null || controlEpochSupplier.getAsLong() != attempt.getControlEpoch()
-                || executionOwnerResolver == null
-                || !attempt.getExecutionOwner().equals(executionOwnerResolver.apply(attempt.getQueryOrJobId()))) {
-            throw new IllegalStateException("Managed FILE preparation requires current private Worker transport");
-        }
+        requireCurrentManagedFileTarget(request, target, transport);
         long remaining = request.preparation().getDeadlineEpochMs() - System.currentTimeMillis();
         if (remaining <= 0) throw new IllegalStateException("Managed FILE preparation deadline elapsed");
         try {
-            var endpoint = new URI("https", null, worker.host(), worker.copyTaskTlsPort(),
+            var endpoint = new URI("https", null, target.host(), target.copyTaskTlsPort(),
                     "/v1/task/copy-stage/managed-file", null, null);
             var mapper = org.pangrova.common.json.JsonMapperFactory.shared();
             var builder = HttpRequest.newBuilder(endpoint).timeout(Duration.ofMillis(remaining))
@@ -661,6 +654,21 @@ public class RemoteTaskDispatcher implements TaskDispatcher, ManagedFilePreparat
         } catch (InterruptedException failure) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("Managed FILE preparation interrupted; outcome unknown");
+        }
+    }
+
+    private void requireCurrentManagedFileTarget(
+            org.pangrova.protocol.rest.copy.preparation.PrepareStageImportRequest request,
+            ManagedFilePreparationTransport.Target target, HttpClient transport) {
+        var attempt = request.preparation().getAttempt();
+        if (transport == null || internalAuthSecret == null || internalAuthSecret.isBlank()
+                || !target.workerId().equals(request.source().scope().workerId())
+                || !target.workerExecutionIdentity().toProto().equals(attempt.getWorkerExecutionIdentity())
+                || controlEpochSupplier == null || controlEpochSupplier.getAsLong() != attempt.getControlEpoch()
+                || executionOwnerResolver == null
+                || !ExecutionOwnerIdentity.from(attempt.getExecutionOwner()).equals(
+                        executionOwnerResolver.apply(attempt.getQueryOrJobId()))) {
+            throw new IllegalStateException("Managed FILE preparation requires current private Worker transport");
         }
     }
 

@@ -337,7 +337,8 @@ public final class MaterializationTestFixtures {
         }
 
         @Override
-        public ChangeProof verify(ChangeSetPlan plan) {
+        public ChangeProof verify(PinnedSource from, PinnedSource to, ChangeSetPlan plan) {
+            plan.requirePinnedEndpoints(from, to);
             return new ChangeProof(plan.source(), plan.fromSnapshot().snapshotToken(),
                     plan.toSnapshot().snapshotToken(), plan.mode(),
                     "proof-" + plan.planFingerprint(), "v1", NOW, true);
@@ -371,7 +372,8 @@ public final class MaterializationTestFixtures {
             }
 
             @Override
-            public ChangeProof verify(ChangeSetPlan plan) {
+            public ChangeProof verify(PinnedSource from, PinnedSource to, ChangeSetPlan plan) {
+                plan.requirePinnedEndpoints(from, to);
                 throw new MaterializationSourceException(
                         MaterializationSourceFailureReason.PIN_UNSUPPORTED,
                         "source does not support change proofs");

@@ -1,4 +1,5 @@
 #include "vector/hnsw/HnswIndex.h"
+#include "vector/hnsw/HnswConnectivity.h"
 
 #include <algorithm>
 #include <cmath>
@@ -201,7 +202,8 @@ uint64_t HnswIndex::estimatePeakBuildBytes(
   const uint64_t search_scratch_bytes = checkedMultiply(
       static_cast<uint64_t>(ef_construction), 96);
   return checkedAdd(
-      checkedAdd(checkedAdd(vector_bytes, graph_bytes), search_scratch_bytes),
+      checkedAdd(checkedAdd(checkedAdd(vector_bytes, graph_bytes), search_scratch_bytes),
+                 detail::connectivityScratchBytes(static_cast<uint64_t>(count))),
       1 << 20);
 }
 
@@ -231,6 +233,9 @@ void HnswIndex::build(
   }
   vectors_.assign(vectors, vectors + values);
   levels_.resize(static_cast<size_t>(count));
+  // A new build owns a new graph; retained adjacency from a previous standalone
+  // build must never participate in insertion or the connectivity proof.
+  links_.clear();
   links_.resize(static_cast<size_t>(count));
   entry_point_ = -1;
   maximum_level_ = -1;
@@ -278,6 +283,14 @@ void HnswIndex::build(
       throw std::runtime_error(
           "RESOURCE_EXHAUSTED: HNSW resident graph exceeds memory grant");
     }
+  }
+  detail::ensureLevelZeroConnectivity(links_, static_cast<size_t>(config_.max_connections * 2),
+      [&](uint32_t left, uint32_t right) {
+        return vectorDistance(vectorAt(left), vectorAt(right), static_cast<size_t>(dimension));
+      });
+  if (memory_grant_bytes != std::numeric_limits<uint64_t>::max() &&
+      checkedAdd(retained_input_bytes, memoryBytes()) > memory_grant_bytes) {
+    throw std::runtime_error("RESOURCE_EXHAUSTED: HNSW connected graph exceeds memory grant");
   }
 }
 

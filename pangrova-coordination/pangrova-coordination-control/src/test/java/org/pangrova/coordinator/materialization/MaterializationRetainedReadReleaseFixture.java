@@ -95,7 +95,7 @@ final class MaterializationRetainedReadReleaseFixture {
         assertThat(table.refs()).doesNotContainKey(tag);
         assertThat(store.begin(attempt, Role.BEFORE)).isEqualTo(first);
         assertProtected(db, attempt, published, true);
-        assertThat(provider.resolveAffectedKeySnapshot(before).snapshotId()).isPresent();
+        assertThat(provider.resolveExactSnapshot(before).snapshotId()).isPresent();
         var replayed = recovered.release(attempt, Role.BEFORE);
         assertThat(replayed.confirmed()).isTrue();
         assertThat(replayed.id()).isEqualTo(first.id());
@@ -135,9 +135,9 @@ final class MaterializationRetainedReadReleaseFixture {
             assertThat(recovered.release(attempt, role)).isEqualTo(released);
         }
         // Legacy independent holds are never removed by the new release lifecycle.
-        assertThat(provider.resolveAffectedKeySnapshot(before).snapshotId()).isPresent();
-        assertThat(provider.resolveAffectedKeySnapshot(target).snapshotId()).isPresent();
-        assertThat(provider.resolveAffectedKeySnapshot(base).snapshotId()).isPresent();
+        assertThat(provider.resolveExactSnapshot(before).snapshotId()).isPresent();
+        assertThat(provider.resolveExactSnapshot(target).snapshotId()).isPresent();
+        assertThat(provider.resolveExactSnapshot(base).snapshotId()).isPresent();
         assertThat(repository.findGeneration(published.id()).orElseThrow()).isEqualTo(originalGeneration);
     }
 

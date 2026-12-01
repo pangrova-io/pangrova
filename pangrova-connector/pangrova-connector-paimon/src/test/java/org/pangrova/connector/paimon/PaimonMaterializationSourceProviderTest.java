@@ -96,7 +96,7 @@ class PaimonMaterializationSourceProviderTest {
             PinnedSource to = provider.pin(SOURCE, "t1", describe(provider, catalog), "attempt-2");
 
             ChangeSetPlan plan = provider.changeSet(from, to, ChangeSetMode.APPEND_ONLY);
-            ChangeProof proof = provider.verify(plan);
+            ChangeProof proof = provider.verify(from, to, plan);
             assertThat(proof.complete()).isTrue();
             proof.requireComplete();
 
@@ -118,8 +118,16 @@ class PaimonMaterializationSourceProviderTest {
             commit(catalog, 2);
             var to = provider.pin(SOURCE, "t1", describe(provider, catalog), "attempt-2");
             var plan = provider.changeSet(from, to, ChangeSetMode.APPEND_ONLY);
-            assertThat(provider.verify(plan).complete()).isTrue();
-            assertThat(provider.verify(provider.changeSet(to, to, ChangeSetMode.APPEND_ONLY)).complete()).isTrue();
+            assertThat(provider.verify(from, to, plan).complete()).isTrue();
+            assertThat(provider.verify(to, to, provider.changeSet(to, to, ChangeSetMode.APPEND_ONLY)).complete()).isTrue();
+            var table = (FileStoreTable) catalog.getTable(Identifier.create("db", "items"));
+            var baseRows = new java.util.ArrayList<>(rows(table.copy(Map.of(
+                    "scan.snapshot-id", from.snapshot().snapshotToken()))));
+            baseRows.addAll(rows(table.copyWithoutTimeTravel(Map.of("scan.mode", "incremental",
+                    "incremental-between", from.snapshot().snapshotToken() + "," + to.snapshot().snapshotToken()))));
+            assertThat(baseRows).containsExactlyInAnyOrderElementsOf(rows(table.copy(Map.of(
+                    "scan.snapshot-id", to.snapshot().snapshotToken()))));
+            assertThat(baseRows).containsExactlyInAnyOrder(new Row(1L, "val-1"), new Row(2L, "val-2"));
             assertThatThrownBy(() -> provider.changeSet(to, from, ChangeSetMode.APPEND_ONLY))
                     .isInstanceOf(MaterializationSourceException.class)
                     .extracting(failure -> ((MaterializationSourceException) failure).reason())
@@ -128,8 +136,10 @@ class PaimonMaterializationSourceProviderTest {
                     + SOURCE.canonicalName() + "|1|2|APPEND_ONLY");
             var old = new ChangeSetPlan(SOURCE, from.snapshot(), to.snapshot(), ChangeSetMode.APPEND_ONLY,
                     legacy, java.time.Instant.now(), List.of());
-            assertThat(provider.verify(old).complete()).isFalse();
+            assertThat(provider.verify(from, to, old).complete()).isFalse();
             provider.unpin(from);
+            assertThatThrownBy(() -> provider.verify(from, to, plan))
+                    .isInstanceOf(MaterializationSourceException.class);
             assertThatThrownBy(() -> provider.changeSet(from, to, ChangeSetMode.APPEND_ONLY))
                     .isInstanceOf(MaterializationSourceException.class)
                     .extracting(failure -> ((MaterializationSourceException) failure).reason())
@@ -147,9 +157,9 @@ class PaimonMaterializationSourceProviderTest {
             commit(catalog, 2);
             var to = provider.pin(SOURCE, "t1", describe(provider, catalog), "attempt-2");
             var plan = provider.changeSet(from, to, ChangeSetMode.APPEND_ONLY);
-            assertThat(provider.verify(plan).complete()).isTrue();
+            assertThat(provider.verify(from, to, plan).complete()).isTrue();
             catalog.alterTable(Identifier.create("db", "items"), SchemaChange.addColumn("extra", DataTypes.STRING()), false);
-            assertThat(provider.verify(plan).complete()).isFalse();
+            assertThat(provider.verify(from, to, plan).complete()).isFalse();
             assertThatThrownBy(() -> provider.changeSet(from, to, ChangeSetMode.APPEND_ONLY))
                     .isInstanceOf(MaterializationSourceException.class)
                     .extracting(failure -> ((MaterializationSourceException) failure).reason())
@@ -167,7 +177,7 @@ class PaimonMaterializationSourceProviderTest {
             commit(catalog, 2);
             var to = provider.pin(SOURCE, "t1", describe(provider, catalog), "attempt-2");
             var oldPlan = provider.changeSet(from, to, ChangeSetMode.APPEND_ONLY);
-            assertThat(provider.verify(oldPlan).complete()).isTrue();
+            assertThat(provider.verify(from, to, oldPlan).complete()).isTrue();
 
             var id = Identifier.create("db", "items");
             String original = ((FileStoreTable) catalog.getTable(id)).uuid();
@@ -178,7 +188,8 @@ class PaimonMaterializationSourceProviderTest {
             commit(catalog, 10);
             commit(catalog, 20);
             assertThat(((FileStoreTable) catalog.getTable(id)).uuid()).isNotEqualTo(original);
-            assertThat(provider.verify(oldPlan).complete()).isFalse();
+            assertThatThrownBy(() -> provider.verify(from, to, oldPlan))
+                    .isInstanceOf(MaterializationSourceException.class);
         }
     }
 
@@ -200,7 +211,7 @@ class PaimonMaterializationSourceProviderTest {
             ChangeSetPlan unproven = new ChangeSetPlan(SOURCE, from.snapshot(), to.snapshot(),
                     ChangeSetMode.APPEND_ONLY, "plan:overwrite", java.time.Instant.now(),
                     java.util.List.of());
-            assertThat(provider.verify(unproven).complete()).isFalse();
+            assertThat(provider.verify(from, to, unproven).complete()).isFalse();
         }
     }
 
@@ -243,6 +254,20 @@ class PaimonMaterializationSourceProviderTest {
         options.set("warehouse", warehouse.toUri().toString());
         return CatalogFactory.createCatalog(CatalogContext.create(options));
     }
+
+    private static List<Row> rows(Table table) throws Exception {
+        var builder = table.newReadBuilder();
+        var result = new java.util.ArrayList<Row>();
+        try (var rows = builder.newRead().createReader(builder.newScan().plan()).toCloseableIterator()) {
+            while (rows.hasNext()) {
+                var row = rows.next();
+                result.add(new Row(row.getLong(0), row.getString(1).toString()));
+            }
+        }
+        return result;
+    }
+
+    private record Row(long id, String value) {}
 
     private static void createTable(Catalog catalog, boolean primaryKey) throws Exception {
         catalog.createDatabase("db", false);

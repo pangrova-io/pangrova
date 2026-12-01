@@ -227,7 +227,7 @@ class AffectedKeyRefreshOracleIntegrationTest extends ContainerTestBase {
             var metadata = metadata();
             var handle = metadata.getPhysicalTableHandle(session(), new SchemaTableName(source.schema(), source.table()));
             var read = metadata.bindRead(session(), handle);
-            var observed = provider().describeAffectedKeySelected(source, TENANT, read, POLICY);
+            var observed = provider().describeExactSelected(source, TENANT, read, POLICY);
             return new Selected(provider().pin(source, TENANT, observed, UUID.randomUUID().toString()), read);
         }
 
@@ -288,7 +288,7 @@ class AffectedKeyRefreshOracleIntegrationTest extends ContainerTestBase {
                 List<String> affected) throws SQLException {
             load(target, expected);
             var change = provider().affectedKeyChangeSet(previous.pin(), target.pin(), List.of(GROUP));
-            var proof = provider().verifyAffectedKeys(previous.pin(), target.pin(), change);
+            var proof = provider().verify(previous.pin(), target.pin(), change);
             assertThat(proof.complete()).isTrue();
             var membership = change.affectedKeys().orElseThrow();
             assertThat(membership.keys().stream().map(key -> key.values().get(0).canonical()).toList())
@@ -326,7 +326,7 @@ class AffectedKeyRefreshOracleIntegrationTest extends ContainerTestBase {
             var changed = new ChangeSetPlan(source, previous.pin().snapshot(), target.pin().snapshot(),
                     ChangeSetMode.AFFECTED_KEY, original.planFingerprint(), Instant.now(), List.of(),
                     Optional.of(incomplete));
-            assertThatThrownBy(() -> provider().verifyAffectedKeys(previous.pin(), target.pin(), changed))
+            assertThatThrownBy(() -> provider().verify(previous.pin(), target.pin(), changed))
                     .hasMessageContaining("differs from the exact pinned plan");
         }
 

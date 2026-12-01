@@ -46,6 +46,23 @@ class BuiltInCapabilityCatalogTest {
     }
 
     @Test
+    void hnswV2RequiresStrongLevelZeroProducerForBuildAndRetrieval() {
+        var format = BuiltInCapabilityCatalog.hnswArtifactFormat();
+        assertThat(format.getMajorVersion()).isEqualTo(2);
+        assertThat(format.getWriterBuildId())
+                .isEqualTo(BuiltInCapabilityIdentifiers.HNSW_STRONG_LEVEL_ZERO_WRITER_BUILD_ID)
+                .isNotEqualTo(BuiltInCapabilityIdentifiers.NATIVE_BUILD_ID);
+        assertThat(BuiltInCapabilityCatalog.vectorArtifactFormat("HNSW")).isEqualTo(format);
+        assertThat(BuiltInCapabilityCatalog.trustedGraphRetrievalFormat(BuiltInCapabilityCatalog.hnswRetrievalPlanRef()))
+                .contains(format);
+        assertThat(BuiltInCapabilityCatalog.trustedGraphRetrievalFormat(
+                BuiltInCapabilityCatalog.filteredDiskAnnRetrievalPlanRef()))
+                .contains(BuiltInCapabilityCatalog.diskAnnArtifactFormat());
+        assertThat(BuiltInCapabilityCatalog.trustedGraphRetrievalFormat(
+                BuiltInCapabilityCatalog.ivfPqRetrievalPlanRef())).isEmpty();
+    }
+
+    @Test
     void bm25BindsCurrentFormatAndSharedPhysicalLocator() {
         var build = BuiltInCapabilityCatalog.bm25ArtifactBuildPlanRef();
         var retrieval = BuiltInCapabilityCatalog.bm25RetrievalPlanRef();

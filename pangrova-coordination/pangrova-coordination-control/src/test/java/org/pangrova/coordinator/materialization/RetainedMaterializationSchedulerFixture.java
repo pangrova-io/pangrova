@@ -69,8 +69,8 @@ final class RetainedMaterializationSchedulerFixture {
         var physical = base.generation().physicalTable();
         var baseTable = fixture.sdk().loadTable(TableIdentifier.of(physical.schema(), physical.table()));
         var sourceTable = fixture.sdk().loadTable(TableIdentifier.of("raw", "events"));
-        long baseSnapshot = provider.resolveAffectedKeySnapshot(base.physical()).snapshotId().orElseThrow();
-        long targetSnapshot = provider.resolveAffectedKeySnapshot(target).snapshotId().orElseThrow();
+        long baseSnapshot = provider.resolveExactSnapshot(base.physical()).snapshotId().orElseThrow();
+        long targetSnapshot = provider.resolveExactSnapshot(target).snapshotId().orElseThrow();
         var expected = new ArrayList<String>();
         var excluded = new ArrayList<String>();
         try (var scans = baseTable.newScan().useSnapshot(baseSnapshot).planFiles()) {

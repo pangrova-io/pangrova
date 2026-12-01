@@ -61,13 +61,22 @@ class WorkerCapabilityMatcherTest {
 
     @Test
     void qualifiedDiskAnnWriterCannotBeDispatchedToLegacyWorkers() {
-        var qualified = BuiltInCapabilityCatalog.diskAnnArtifactFormat();
-        var legacy = qualified.toBuilder()
-                .setWriterBuildId(BuiltInCapabilityIdentifiers.NATIVE_BUILD_ID).build();
-        for (var required : List.of(
+        verifyGraphWriterPlacement(BuiltInCapabilityCatalog.diskAnnArtifactFormat(), List.of(
                 BuiltInCapabilityCatalog.diskAnnArtifactBuildPlanRef(),
                 BuiltInCapabilityCatalog.diskAnnRetrievalPlanRef(),
-                BuiltInCapabilityCatalog.filteredDiskAnnRetrievalPlanRef())) {
+                BuiltInCapabilityCatalog.filteredDiskAnnRetrievalPlanRef()));
+    }
+
+    @Test
+    void qualifiedHnswWriterCannotBeDispatchedToLegacyWorkers() {
+        verifyGraphWriterPlacement(BuiltInCapabilityCatalog.hnswArtifactFormat(), List.of(
+                BuiltInCapabilityCatalog.hnswArtifactBuildPlanRef(), BuiltInCapabilityCatalog.hnswRetrievalPlanRef()));
+    }
+
+    private static void verifyGraphWriterPlacement(ArtifactFormatRef qualified, List<CapabilityRef> capabilities) {
+        var legacy = qualified.toBuilder()
+                .setWriterBuildId(BuiltInCapabilityIdentifiers.NATIVE_BUILD_ID).build();
+        for (var required : capabilities) {
             var oldDescriptor = capability(legacy.getWriterBuildId(), legacy).toBuilder()
                     .setRef(required.toBuilder().setImplementationBuildId(legacy.getWriterBuildId())).build();
             var newDescriptor = oldDescriptor.toBuilder().clearSupportedArtifactFormats()

@@ -29,7 +29,7 @@ final class IcebergRetainedReadRelease {
         if (catalog.getClass() != JdbcCatalog.class
                 || !IcebergRefOperations.isLocalAbsoluteLocation(request.tableLocation())
                 || !Sha256Digests.isSha256Hex(request.sourceIdentity())
-                || !IcebergAffectedKeyProof.token(request.selectedSnapshot(), request.sourceIdentity())
+                || !IcebergMaterializationSnapshotIdentity.token(request.selectedSnapshot(), request.sourceIdentity())
                         .equals(request.pin().snapshot().snapshotToken())) {
             throw unavailable("Exact release requires the original JDBC Iceberg selection");
         }

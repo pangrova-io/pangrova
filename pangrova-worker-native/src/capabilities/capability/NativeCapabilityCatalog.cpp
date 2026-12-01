@@ -671,9 +671,11 @@ bool isHnswArtifactBuild(
 }
 
 pangrova::protocol::v2::ArtifactFormatRef hnswArtifactFormat() {
-  return annArtifactFormat(
+  auto format = annArtifactFormat(
       kHnswArtifactFormatId, kHnswArtifactFormatMajor,
       hnswArtifactFormatSignature());
+  format.set_writer_build_id(kHnswStrongLevelZeroWriterBuildId);
+  return format;
 }
 
 pangrova::protocol::v2::CapabilityDescriptor hnswArtifactBuildDescriptor() {

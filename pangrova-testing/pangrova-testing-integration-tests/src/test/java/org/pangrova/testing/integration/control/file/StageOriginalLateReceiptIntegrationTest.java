@@ -492,6 +492,13 @@ class StageOriginalLateReceiptIntegrationTest {
 
     static IssuedAttempt openIssuedOriginal(DataSource db, ObjectLocation destination, String sourceProfile,
             StageImportManifest.Source original, BlobObjectId content, long deadlineWindow, boolean redeem) {
+        return openIssuedOriginal(db, destination, sourceProfile, original, content, deadlineWindow, redeem,
+                fixtureWorkerIdentity());
+    }
+
+    static IssuedAttempt openIssuedOriginal(DataSource db, ObjectLocation destination, String sourceProfile,
+            StageImportManifest.Source original, BlobObjectId content, long deadlineWindow, boolean redeem,
+            WorkerExecutionIdentity actualWorker) {
         var fence = new JdbcExecutionTransactionFence();
         var jobs = new JdbcStageImportJobStore(db, fence);
         // Actual production issuance check; the unrelated subject/catalog fixture is never exercised.
@@ -510,7 +517,8 @@ class StageOriginalLateReceiptIntegrationTest {
         jobs.discover(submission.importId(), original, owner);
         var manifest = jobs.sealDiscovery(submission.importId(), owner).manifest().orElseThrow();
         store.seal(manifest, USER, owner);
-        return issueExistingSource(db, store, jobs, manifest, owner, original, content, deadlineWindow, redeem);
+        return issueExistingSource(db, store, jobs, manifest, owner, original, content, deadlineWindow, redeem,
+                actualWorker);
     }
 
     private static IssuedAttempt issueExisting(DataSource db, JdbcStageImportStore store,
@@ -528,18 +536,25 @@ class StageOriginalLateReceiptIntegrationTest {
     static IssuedAttempt issueExistingSource(DataSource db, JdbcStageImportStore store,
             JdbcStageImportJobStore jobs, StageImportManifest manifest, ExecutionAnchor owner,
             StageImportManifest.Source original, BlobObjectId content, long deadlineWindow, boolean redeem) {
+        return issueExistingSource(db, store, jobs, manifest, owner, original, content, deadlineWindow, redeem,
+                fixtureWorkerIdentity());
+    }
+
+    private static IssuedAttempt issueExistingSource(DataSource db, JdbcStageImportStore store,
+            JdbcStageImportJobStore jobs, StageImportManifest manifest, ExecutionAnchor owner,
+            StageImportManifest.Source original, BlobObjectId content, long deadlineWindow, boolean redeem,
+            WorkerExecutionIdentity actualWorker) {
         long deadline = System.currentTimeMillis() + deadlineWindow;
         String task = "stage-oracle-" + UUID.randomUUID();
-        String domain = UUID.randomUUID().toString();
-        String incarnation = UUID.randomUUID().toString();
+        String domain = actualWorker.getAdmissionDomainId();
+        String incarnation = actualWorker.getIncarnationId();
         String source = original.sha256();
         var scope = new StageImportSourceHttp.Scope("tenant", "alice", manifest.importId(), manifest.sha256(),
                 source, manifest.executionId(), task, "worker", domain, incarnation, owner.ownerId(),
                 owner.ownerIncarnation(), owner.fencingToken(), 1, deadline, StagePublicationMode.EXACT_VERSIONED, false);
         var attempt = TaskAttemptId.newBuilder().setQueryOrJobId(manifest.executionId()).setTaskId(task)
                 .setPlanEpoch(1).setFencingToken((1L << 32) | 1L).setControlEpoch(1)
-                .setWorkerExecutionIdentity(WorkerExecutionIdentity.newBuilder()
-                        .setAdmissionDomainId(domain).setIncarnationId(incarnation))
+                .setWorkerExecutionIdentity(actualWorker)
                 .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId(owner.ownerId())
                         .setOwnerIncarnation(owner.ownerIncarnation()).setFencingToken(owner.fencingToken()));
         long bytes = content.size();
@@ -571,6 +586,11 @@ class StageOriginalLateReceiptIntegrationTest {
                 "application/octet-stream");
         return new IssuedAttempt(new Attempt(jobs, store, manifest, owner, request, receipt),
                 context.eventId(), seal, command.getResourceGrant(), command);
+    }
+
+    private static WorkerExecutionIdentity fixtureWorkerIdentity() {
+        return WorkerExecutionIdentity.newBuilder().setAdmissionDomainId(UUID.randomUUID().toString())
+                .setIncarnationId(UUID.randomUUID().toString()).build();
     }
 
     private static CatalogReadAccess unusedCatalogs() {

@@ -51,6 +51,16 @@ its original version vector; substituting a different version is rejected. This
 is metadata enrollment and read-safety qualification, not public multi-source SQL
 admission, publication, execution, a read lease, or proof of deterministic row order.
 
+Internal publication qualification now uses the ordinary publication service's
+canonical compile and complete per-member authority, then reserves the durable
+intent and confirms each exact connector owner. No separate caller-authored
+compiler plan or retention authority is admitted. The private receipt records
+source-qualified coverage only. Its PREPARING metadata lease reopens under the
+actual query owner, checks all current SELECT/ALTER obligations and exact retained
+members, and permits bounded resume by the same coverage and lease identity.
+It has no ACTIVE route or data ticket. A partial member failure leaves its durable
+intent unresolved; retirement releases only the exact owners after real query drain.
+
 A failed connector operation never certifies the other sources. Cleanup waits for retention
 and read drain; an unavailable catalog does not prevent independent eligible owners from
 being released. The version cannot complete retirement until every owner is proved clear.

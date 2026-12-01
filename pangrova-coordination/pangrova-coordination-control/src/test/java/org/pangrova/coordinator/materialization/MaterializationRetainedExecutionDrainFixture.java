@@ -103,9 +103,9 @@ final class MaterializationRetainedExecutionDrainFixture implements AutoCloseabl
         var store = new JdbcMaterializationRetainedReadHolds(db);
         var edge = new CoordinatorRetainedReadHolds(fixture.registry(), store);
         var reservation = new MaterializationRetainedReadHolds(scope,
-                edge.capture(scope, Role.TARGET, target.source(), target.snapshot(), provider.resolveAffectedKeySnapshot(target)),
-                edge.capture(scope, Role.BEFORE, before.source(), before.snapshot(), provider.resolveAffectedKeySnapshot(before)),
-                edge.capture(scope, Role.BASE_PHYSICAL, base.source(), base.snapshot(), provider.resolveAffectedKeySnapshot(base)));
+                edge.capture(scope, Role.TARGET, target.source(), target.snapshot(), provider.resolveExactSnapshot(target)),
+                edge.capture(scope, Role.BEFORE, before.source(), before.snapshot(), provider.resolveExactSnapshot(before)),
+                edge.capture(scope, Role.BASE_PHYSICAL, base.source(), base.snapshot(), provider.resolveExactSnapshot(base)));
         assertThat(edge.reserve(reservation)).isEqualTo(MaterializationRetainedReadHoldStore.Outcome.RESERVED);
         for (var role : Role.values()) assertThat(edge.acquire(scope, role).matches(scope, reservation.selection(role))).isTrue();
         tracker.openQueryIssuance(original.executionId());

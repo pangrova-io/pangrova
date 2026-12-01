@@ -174,6 +174,21 @@ endpoints and typed grouping values. Missing history, duplicate identifiers,
 equality deletes and exceeded proof bounds are rejected. Existing numeric
 snapshot tokens remain unchanged; they cannot authorize this proof.
 
+All change-set verification now receives the two actual retained endpoint
+values from the attempt, not only a serialized plan. The connector checks
+both owner-scoped SDK tags before and after re-evaluating the interval. Losing either
+hold makes verification fail even if the underlying snapshot still exists.
+Exact Iceberg selected-snapshot observation and retained-read reconstruction
+use the same physical token for all strategies; verification dispatches typed
+membership through one connector method, not a second affected-key contract. Existing ordinary numeric selectors are not promoted
+to exact physical freshness evidence.
+
+Local SDK tests compare the complete row multiset from a fresh pinned target
+with base plus interval append (Iceberg and Paimon), and with an Iceberg
+partition replacement assembled from the proven affected partition membership.
+They preserve duplicates, removed partitions and unchanged partitions. The
+private proofs do not qualify Native dispatch or add another public strategy.
+
 The candidate now carries distinct typed affected-key membership in the
 shared change-set SPI; partition membership cannot stand in for grouping
 keys. The connector re-derives membership under both endpoint pins. An

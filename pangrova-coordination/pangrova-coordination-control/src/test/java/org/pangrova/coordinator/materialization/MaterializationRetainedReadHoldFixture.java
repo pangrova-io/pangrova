@@ -50,11 +50,11 @@ final class MaterializationRetainedReadHoldFixture {
         var edge = new CoordinatorRetainedReadHolds(fixture.registry(), store);
         var reservation = new MaterializationRetainedReadHolds(scope,
                 edge.capture(scope, Role.TARGET, target.source(), target.snapshot(),
-                        provider.resolveAffectedKeySnapshot(target)),
+                        provider.resolveExactSnapshot(target)),
                 edge.capture(scope, Role.BEFORE, before.source(), before.snapshot(),
-                        provider.resolveAffectedKeySnapshot(before)),
+                        provider.resolveExactSnapshot(before)),
                 edge.capture(scope, Role.BASE_PHYSICAL, base.source(), base.snapshot(),
-                        provider.resolveAffectedKeySnapshot(base)));
+                        provider.resolveExactSnapshot(base)));
         verifyNewerBaseCannotReplacePublication(fixture, published, provider, edge, store, reservation);
         reserveConcurrently(fixture, store, reservation);
         assertThat(store.find(scope.attempt()).orElseThrow().reservation()).isEqualTo(reservation);
@@ -100,7 +100,7 @@ final class MaterializationRetainedReadHoldFixture {
 
         for (var role : Role.values()) {
             var selected = reservation.selection(role);
-            var actual = provider.resolveAffectedKeySnapshot(selected.expectedPin(scope));
+            var actual = provider.resolveExactSnapshot(selected.expectedPin(scope));
             assertThat(actual.snapshotId().orElseThrow()).isEqualTo(selected.selectedSnapshot());
             assertThat(actual.sourceIdentity()).isEqualTo(selected.sourceIdentity());
         }
@@ -115,7 +115,7 @@ final class MaterializationRetainedReadHoldFixture {
         var table = fixture.sdk().loadTable(TableIdentifier.of(source.schema(), source.table()));
         table.newAppend().appendFile(AffectedKeyInsertReadFenceIntegrationTest.aggregateFile(table, "later", 1, 99)).commit();
         var latest = fixture.selected(source.schema(), source.table());
-        var latestToken = provider.describeAffectedKeySelected(source, original.scope().tenant(), latest,
+        var latestToken = provider.describeExactSelected(source, original.scope().tenant(), latest,
                 original.base().snapshot().policyFingerprint());
         var latestBase = edge.capture(original.scope(), Role.BASE_PHYSICAL, source, latestToken, latest);
         assertThat(latestBase.selectedSnapshot()).isNotEqualTo(original.base().selectedSnapshot());

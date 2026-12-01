@@ -51,7 +51,7 @@ class IcebergRetainedReadReleaseTest {
             var provider = new IcebergMaterializationSourceProvider("lake", catalog);
             var request = hold(provider, table, "BEFORE");
             assertThatThrownBy(() -> provider.releaseRetainedRead(request)).hasMessageContaining("original JDBC");
-            assertThat(provider.resolveAffectedKeySnapshot(request.pin()).snapshotId())
+            assertThat(provider.resolveExactSnapshot(request.pin()).snapshotId())
                     .hasValue(request.selectedSnapshot());
         }
     }
@@ -76,7 +76,7 @@ class IcebergRetainedReadReleaseTest {
             table.expireSnapshots().expireSnapshotId(first).cleanExpiredFiles(false).commit();
             table.refresh();
             assertThat(table.snapshot(first)).isNull(); // only fixture metadata expiry, no data deletion
-            assertThat(provider.resolveAffectedKeySnapshot(independent.pin()).snapshotId())
+            assertThat(provider.resolveExactSnapshot(independent.pin()).snapshotId())
                     .hasValue(independent.selectedSnapshot());
         }
         try (var reopened = catalog(name, jdbcUrl, user, password, warehouse)) {
@@ -112,7 +112,7 @@ class IcebergRetainedReadReleaseTest {
             assertThatThrownBy(() -> IcebergRetainedReadRelease.removeObservedReference(
                     operations, frozen, intent, tag)).hasMessageContaining("no confirmed outcome");
             assertThat(second.loadTable(TABLE).properties()).containsEntry("release.fixture.revision", "new");
-            assertThat(owner.resolveAffectedKeySnapshot(intent.pin()).snapshotId()).hasValue(intent.selectedSnapshot());
+            assertThat(owner.resolveExactSnapshot(intent.pin()).snapshotId()).hasValue(intent.selectedSnapshot());
             var pool = Executors.newFixedThreadPool(2);
             try {
                 var a = pool.submit(() -> removeOrProveAfterConflict(owner, intent));
@@ -122,10 +122,10 @@ class IcebergRetainedReadReleaseTest {
             } finally {
                 pool.shutdownNow();
             }
-            assertThat(owner.resolveAffectedKeySnapshot(independent.pin()).snapshotId())
+            assertThat(owner.resolveExactSnapshot(independent.pin()).snapshotId())
                     .hasValue(independent.selectedSnapshot());
             assertThat(owner.releaseRetainedRead(intent).matches(intent)).isTrue();
-            assertThatThrownBy(() -> owner.resolveAffectedKeySnapshot(intent.pin()))
+            assertThatThrownBy(() -> owner.resolveExactSnapshot(intent.pin()))
                     .isInstanceOf(MaterializationSourceException.class);
         }
     }
@@ -158,7 +158,7 @@ class IcebergRetainedReadReleaseTest {
         table.refresh();
         var selected = IcebergReadBinder.bindData(table,
                 IcebergTableHandleFactory.fromTable("db", "events", table), null);
-        var snapshot = provider.describeAffectedKeySelected(SOURCE, "fixture", selected, "fixture-policy");
+        var snapshot = provider.describeExactSelected(SOURCE, "fixture", selected, "fixture-policy");
         var pin = provider.pin(SOURCE, "fixture", snapshot,
                 "materialization-retained-v1:" + UUID.randomUUID() + ':' + role);
         var physical = selected.schemaIdentity().orElseThrow().tableIdentity();

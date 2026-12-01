@@ -110,6 +110,44 @@ Each successful operation writes one typed JSON receipt to stdout; bad
 arguments and service failures exit nonzero without a successful receipt. No
 SQL, provider credentials, raw signed grant or independent transport is added.
 
+### Bounded FILE download and resume
+
+Use a dedicated local destination and checkpoint path. The download command
+creates a new file by default and never overwrites existing data. It observes
+one current FILE version, streams at most one configured window at a time,
+forces the local bytes, and atomically persists the corresponding canonical
+`FileRangeCheckpoint` before proceeding. At most 64 MiB per window (default
+64 MiB) and at most the configured SDK chunk size are held/read at a time.
+
+```bash
+bin/pangrova-cli.sh --host coordinator.example.test --port 8443 --ssl true \
+  --token-env PANGROVA_TOKEN --file-worker-origins https://worker.example.test:8443 \
+  --file-worker-ca /approved/worker-ca.pem --file-action download \
+  --file-kind stages --file-catalog lake --file-schema raw --file-space media \
+  --file-path images/example.jpg --file-destination /private/example.part \
+  --file-checkpoint /private/example-checkpoint.json --file-window-bytes 16777216
+```
+
+After an interruption, run the same command with `--file-resume true`.
+The resumed version comes exclusively from the existing checkpoint, not a
+fresh HEAD. A changed current version fails instead of combining object
+versions. The CLI verifies the local extent against confirmed progress and
+truncates at most one explicitly selected window of unconfirmed tail before
+reading that window again. Preserve the same dedicated local destination and
+its confirmed bytes; this receipt tracks confirmed offsets, not a digest of
+all previously stored bytes. An already complete checkpoint verifies the
+expected local size and performs no Coordinator or Worker request.
+
+The local output may be partial until the successful completion receipt;
+this is a caller-owned file, not an atomic final publication promise. Use a
+private directory, do not modify or share its destination/checkpoint between
+owners, and reserve the checkpoint's `.lock` sidecar for the CLI: it uses
+exclusive file locks and durable same-directory atomic receipt updates.
+Unsupported local atomic/durability semantics fail rather than weakening the
+checkpoint. Successful stdout is the canonical complete checkpoint JSON;
+failures exit nonzero without a success receipt. A zero-byte object completes
+without a range request.
+
 ### Interactive Mode
 
 ```

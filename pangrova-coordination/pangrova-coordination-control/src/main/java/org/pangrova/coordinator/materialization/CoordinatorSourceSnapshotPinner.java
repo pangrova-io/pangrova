@@ -48,8 +48,9 @@ final class CoordinatorSourceSnapshotPinner implements SourceSnapshotPinner {
     }
 
     @Override
-    public ChangeProof verify(ChangeSetPlan plan) {
-        return provider(plan.source()).verify(plan);
+    public ChangeProof verify(PinnedSource from, PinnedSource to, ChangeSetPlan plan) {
+        plan.requirePinnedEndpoints(from, to);
+        return provider(plan.source()).verify(from, to, plan);
     }
 
     @Override

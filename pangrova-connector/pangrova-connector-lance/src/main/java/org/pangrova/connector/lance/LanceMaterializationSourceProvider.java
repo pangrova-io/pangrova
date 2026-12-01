@@ -158,7 +158,7 @@ public final class LanceMaterializationSourceProvider implements SourceProvider 
     }
 
     @Override
-    public ChangeProof verify(ChangeSetPlan plan) {
+    public ChangeProof verify(PinnedSource from, PinnedSource to, ChangeSetPlan plan) {
         SourceRef source = plan == null ? null : plan.source();
         ChangeSetMode mode = plan == null ? null : plan.mode();
         requireSource(source);

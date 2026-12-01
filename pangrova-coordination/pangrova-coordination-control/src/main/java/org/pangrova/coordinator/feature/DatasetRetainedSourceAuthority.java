@@ -309,58 +309,80 @@ final class DatasetRetainedSourceAuthority {
         return java.util.HexFormat.of().formatHex(digest.digest());
     }
 
-    /** Enumerate real protected split metadata under the same locked version/member observation. */
-    static CandidatePlan inspectCandidate(TrainingDatasetLifecycleStore lifecycle, Key key, Intent intent,
-            java.time.Instant now, QuerySession caller, AuthorizedRelation relation, CatalogRegistry catalogs) {
-        requireCandidateCaller(key, intent, caller);
-        try (var operation = caller.queryAuthority().orElseThrow().enterOperation()) {
-            return lifecycle.inspectSnapshotPlanning(key, intent, now, receipt ->
-                    inspectLocked(receipt, caller, relation, catalogs));
-        }
+    /** Borrow the real catalog service only through its exact protected inspection operation. */
+    static QualificationPlanner qualificationPlanner(CatalogRegistry catalogs) {
+        return new QualificationPlanner(catalogs);
     }
 
-    /** Records only the actual metadata proof; the candidate is still PUBLISHING and not publicly readable. */
-    static SnapshotQualificationReceipt qualifyCandidate(TrainingDatasetLifecycleStore lifecycle, Key key,
-            Intent intent, java.time.Instant now, QuerySession caller, AuthorizedRelation relation,
-            CatalogRegistry catalogs) {
-        requireCandidateCaller(key, intent, caller);
-        try (var operation = caller.queryAuthority().orElseThrow().enterOperation()) {
-            return lifecycle.snapshotQualifications().recordQualification(key, intent, now, receipt ->
-                    inspectLocked(receipt, caller, relation, catalogs).coverageSha256());
-        }
+    @FunctionalInterface
+    private interface Inspection {
+        CandidatePlan apply(TrainingDatasetLifecycleStore.SnapshotPlanningReceipt receipt,
+                QuerySession caller, AuthorizedRelation relation);
     }
 
-    /** Reserves a private PREPARING lease against the actual query owner and revalidates every live source. */
-    static ReadLease prepareQualification(TrainingDatasetLifecycleStore lifecycle, ReadRequest request, Intent intent,
-            java.time.Instant now, QuerySession caller, AuthorizedRelation relation, CatalogRegistry catalogs) {
-        return prepareQualificationPlan(lifecycle, request, intent, now, caller, relation, catalogs).lease();
-    }
+    /** The same concrete planner owns qualification coverage and lease admission; no supplied coverage is trusted. */
+    static final class QualificationPlanner {
+        private final Inspection inspect;
 
-    /** No plan escapes unless the same actual V193 transaction confirms the existing durable coverage and lease. */
-    static PreparedQualificationPlan prepareQualificationPlan(TrainingDatasetLifecycleStore lifecycle,
-            ReadRequest request, Intent intent, java.time.Instant now, QuerySession caller,
-            AuthorizedRelation relation, CatalogRegistry catalogs) {
-        requireCandidateCaller(request.key(), intent, caller);
-        if (!request.readId().equals(caller.queryId())) {
-            throw new IllegalStateException("Qualification read differs from its metadata query owner");
+        private QualificationPlanner(CatalogRegistry catalogs) {
+            Objects.requireNonNull(catalogs);
+            inspect = (receipt, caller, relation) -> inspectLocked(receipt, caller, relation, catalogs);
         }
-        try (var operation = caller.queryAuthority().orElseThrow().enterOperation()) {
-            var inspected = new AtomicReference<CandidatePlan>();
-            var lease = lifecycle.snapshotQualifications().prepareQualification(request, intent, now, receipt -> {
-                var plan = inspectLocked(receipt, caller, relation, catalogs);
-                if (!inspected.compareAndSet(null, plan)) {
-                    throw new IllegalStateException(
-                            "Dataset qualification planning repeated inside its lease admission");
+
+        /** Enumerate real protected split metadata under the same locked version/member observation. */
+        CandidatePlan inspectCandidate(TrainingDatasetLifecycleStore lifecycle, Key key, Intent intent,
+                java.time.Instant now, QuerySession caller, AuthorizedRelation relation) {
+            requireCandidateCaller(key, intent, caller);
+            try (var operation = caller.queryAuthority().orElseThrow().enterOperation()) {
+                return lifecycle.inspectSnapshotPlanning(key, intent, now, receipt ->
+                        inspect.apply(receipt, caller, relation));
+            }
+        }
+
+        /** Records only the actual metadata proof; the candidate is still PUBLISHING and not publicly readable. */
+        SnapshotQualificationReceipt qualifyCandidate(TrainingDatasetLifecycleStore lifecycle, Key key,
+                Intent intent, java.time.Instant now, QuerySession caller, AuthorizedRelation relation) {
+            requireCandidateCaller(key, intent, caller);
+            try (var operation = caller.queryAuthority().orElseThrow().enterOperation()) {
+                return lifecycle.snapshotQualifications().recordQualification(key, intent, now, receipt ->
+                        inspect.apply(receipt, caller, relation).coverageSha256());
+            }
+        }
+
+        /** Reserves a private PREPARING lease against the actual query owner and revalidates every live source. */
+        ReadLease prepareQualification(TrainingDatasetLifecycleStore lifecycle, ReadRequest request, Intent intent,
+                java.time.Instant now, QuerySession caller, AuthorizedRelation relation) {
+            return prepareQualificationPlan(lifecycle, request, intent, now, caller, relation).lease();
+        }
+
+        /** No plan escapes unless the same actual V193 transaction confirms the existing durable coverage and lease. */
+        PreparedQualificationPlan prepareQualificationPlan(TrainingDatasetLifecycleStore lifecycle,
+                ReadRequest request, Intent intent, java.time.Instant now, QuerySession caller,
+                AuthorizedRelation relation) {
+            requireCandidateCaller(request.key(), intent, caller);
+            if (!request.readId().equals(caller.queryId())) {
+                throw new IllegalStateException("Qualification read differs from its metadata query owner");
+            }
+            try (var operation = caller.queryAuthority().orElseThrow().enterOperation()) {
+                var inspected = new AtomicReference<CandidatePlan>();
+                var lease = lifecycle.snapshotQualifications().prepareQualification(request, intent, now, receipt -> {
+                    var plan = inspect.apply(receipt, caller, relation);
+                    if (!inspected.compareAndSet(null, plan)) {
+                        throw new IllegalStateException(
+                                "Dataset qualification planning repeated inside its lease admission");
+                    }
+                    return plan.coverageSha256();
+                });
+                var plan = inspected.get();
+                if (plan == null) {
+                    throw new IllegalStateException("Dataset qualification omitted its metadata inspection");
                 }
-                return plan.coverageSha256();
-            });
-            var plan = inspected.get();
-            if (plan == null) throw new IllegalStateException("Dataset qualification omitted its metadata inspection");
-            return new PreparedQualificationPlan(lease, plan, request);
+                return new PreparedQualificationPlan(lease, plan, request);
+            }
         }
     }
 
-    private static void requireCandidateCaller(Key key, Intent intent, QuerySession caller) {
+    static void requireCandidateCaller(Key key, Intent intent, QuerySession caller) {
         if (!key.id().tenantId().equals(caller.tenantId())
                 || !intent.principal().equals(caller.userIdentity().principal())
                 || caller.queryAuthority().isEmpty() || caller.snapshotReadFence().isPresent()

@@ -158,7 +158,7 @@ final class PausedReplacementFixture {
             Optional<AttemptCommandIntent> requestedIntent) throws Exception {
         String tenant = pending.id().tenant().value();
         var id = AttemptId.random();
-        var snapshot = provider.describeAffectedKeySelected(SOURCE, tenant, fixture.selected("raw", "events"),
+        var snapshot = provider.describeExactSelected(SOURCE, tenant, fixture.selected("raw", "events"),
                 definition.policySnapshot().fingerprints().get(SOURCE));
         var target = provider.pin(SOURCE, tenant, snapshot, id.value().toString());
         try {
@@ -172,7 +172,7 @@ final class PausedReplacementFixture {
                     reserved.attempt().sourceVector(), destination, Map.of(), Optional.empty(), PartitionAlignment.NONE));
             var deployment = RetainedCatalogDeployment.open(fixture.registry(), destination.catalog(), tenant);
             var reads = Map.of("lake.raw.events", AffectedKeyInsertReadFenceIntegrationTest.Fixture.retained(
-                    provider.resolveAffectedKeySnapshot(target), deployment));
+                    provider.resolveExactSnapshot(target), deployment));
             var allocated = AffectedKeyInsertReadFenceIntegrationTest.allocate(fixture, reserved, plan, provider,
                     target, Optional.empty(), reads, access);
             new JdbcMaterializationPlanAdmissions(fixture.db()).admit(allocated.admission());

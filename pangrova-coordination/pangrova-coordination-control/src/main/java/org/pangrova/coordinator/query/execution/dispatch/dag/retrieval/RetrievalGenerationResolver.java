@@ -170,17 +170,16 @@ public final class RetrievalGenerationResolver {
                         intent.tenantId(), intent.artifactId(), intent.artifactType(), intent.generation(),
                         intent.sourceId(), intent.sourceSnapshot(),
                         GenerationSourceCoverage.COMPLETE_GENERATION), sourceSplits)
-                // A legacy v2 graph may be disconnected. Do not dispatch it
-                // and rely on a late Native error: the normal unavailable-
-                // artifact path binds the exact vector plan instead.
+                // A graph produced before the connectivity proof is optional.
+                // Reject its format before dispatch, preserving ordinary exact SQL.
                 .filter(resolved -> {
-                    var format = resolved.binding().getFormat();
-                    boolean compatible =
-                            !BuiltInCapabilityIdentifiers.DISKANN_ARTIFACT_FORMAT_ID.equals(format.getFormatId())
-                            || BuiltInCapabilityCatalog.diskAnnArtifactFormat().equals(format);
+                    var actual = resolved.binding().getFormat();
+                    var expected = BuiltInCapabilityCatalog.trustedGraphRetrievalFormat(intent.capability());
+                    boolean compatible = expected.map(actual::equals).orElseGet(() ->
+                            !BuiltInCapabilityCatalog.requiresTrustedGraphProducer(actual.getFormatId()));
                     if (!compatible) {
-                        LOG.info("event=legacy_diskann_generation_unavailable artifactId={} writerBuildId={}",
-                                intent.artifactId(), format.getWriterBuildId());
+                        LOG.info("event=unqualified_graph_generation_unavailable artifactId={} writerBuildId={}",
+                                intent.artifactId(), actual.getWriterBuildId());
                     }
                     return compatible;
                 })

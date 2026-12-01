@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "SelectedAnnRecallOracle.h"
 #include "vector/hnsw/HnswIndex.h"
 #include "vector/ivfpq/IvfPqIndex.h"
 #include "vector/ann/BinaryIndexIo.h"
@@ -51,6 +52,36 @@ std::vector<float> lineVectors(int64_t count, int64_t dimension) {
         static_cast<float>(row % 5) / 10.0F;
   }
   return values;
+}
+
+TEST(NativeAnnIndexTest, PersistedMultiObjectRecallSeparatesCoverageDiscoveryAndExactRank) {
+  TestDirectory directory;
+  const auto selected = quality::componentFixture();
+  const auto hnswPath = directory.path() / "hnsw";
+  const auto ivfPath = directory.path() / "ivfpq";
+  std::filesystem::create_directories(hnswPath);
+  std::filesystem::create_directories(ivfPath);
+  const auto hnsw = quality::measure<quality::HnswPolicy>(selected, hnswPath);
+  const auto ivf = quality::measure<quality::IvfPqPolicy>(selected, ivfPath);
+  ASSERT_EQ(hnsw.size(), quality::queries(selected).size() * 3 * 3);
+  ASSERT_EQ(ivf.size(), hnsw.size());
+  for (const auto* measurements : {&hnsw, &ivf}) {
+    for (const auto& sample : *measurements) {
+      EXPECT_GT(sample.physical_rows, sample.eligible_rows);
+      EXPECT_EQ(sample.artifact_rows, sample.eligible_rows);
+      EXPECT_LE(sample.discovered_rows, sample.artifact_rows);
+      EXPECT_LE(sample.candidate_hits, sample.truth_rows);
+      EXPECT_EQ(sample.final_hits, sample.candidate_hits);
+    }
+  }
+  // All clusters and a full candidate request are exhaustive for IVF-PQ.
+  // An approximate low-budget result has no asserted empirical guarantee.
+  for (const auto& sample : ivf) {
+    if (sample.budget == 2) {
+      EXPECT_EQ(sample.discovered_rows, sample.artifact_rows);
+      EXPECT_EQ(sample.final_hits, sample.truth_rows);
+    }
+  }
 }
 
 TEST(NativeAnnIndexTest, HnswBuildsPersistsAndEnforcesResidentQuota) {

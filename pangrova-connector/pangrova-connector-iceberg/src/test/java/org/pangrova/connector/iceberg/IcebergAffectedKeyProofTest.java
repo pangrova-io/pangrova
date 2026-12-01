@@ -85,7 +85,7 @@ class IcebergAffectedKeyProofTest {
             table.newRowDelta().addDeletes(IcebergDeleteWriter.buildPositionDeleteFile(
                     table, a.path().toString(), List.of(0L))).addRows(updated).commit();
             var moved = pin(provider, metadata, table);
-            var retainedInitial = provider.resolveAffectedKeySnapshot(initial);
+            var retainedInitial = provider.resolveExactSnapshot(initial);
             assertThat(retainedInitial.snapshotId()).isPresent();
             assertThat(retainedInitial.snapshotId().orElseThrow()).isNotEqualTo(table.currentSnapshot().snapshotId());
             assertThat(initial.snapshot().snapshotToken()).endsWith(retainedInitial.sourceIdentity());
@@ -121,7 +121,7 @@ class IcebergAffectedKeyProofTest {
             assertThatThrownBy(() -> provider.compareAffectedKeys(reinserted, initial, List.of("group_key")))
                     .hasMessageContaining("ancestry");
             provider.unpin(initial);
-            assertThatThrownBy(() -> provider.resolveAffectedKeySnapshot(initial)).hasMessageContaining("pin");
+            assertThatThrownBy(() -> provider.resolveExactSnapshot(initial)).hasMessageContaining("pin");
             assertThatThrownBy(() -> provider.compareAffectedKeys(initial, reinserted, List.of("group_key")))
                     .hasMessageContaining("pin");
         } finally {
@@ -173,7 +173,7 @@ class IcebergAffectedKeyProofTest {
         table.refresh();
         var handle = (IcebergTableHandle) metadata.getPhysicalTableHandle(SESSION, new SchemaTableName("db", "events"));
         var selected = IcebergReadBinder.bindData(table, handle, null);
-        var observed = provider.describeAffectedKeySelected(SOURCE, "fixture", selected, "policy");
+        var observed = provider.describeExactSelected(SOURCE, "fixture", selected, "policy");
         assertThat(observed.snapshotToken()).startsWith("iceberg-affected-key-v1:");
         return provider.pin(SOURCE, "fixture", observed, UUID.randomUUID().toString());
     }

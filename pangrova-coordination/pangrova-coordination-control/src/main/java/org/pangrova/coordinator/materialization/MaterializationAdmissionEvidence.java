@@ -90,7 +90,7 @@ final class MaterializationAdmissionEvidence {
             RetainedInput source) {
         requireAttempt(attempt, plan, anchor, source);
         String tenant = attempt.object().tenant().value();
-        var selected = source.provider().resolveAffectedKeySnapshot(source.target());
+        var selected = source.provider().resolveExactSnapshot(source.target());
         var target = source.target().source();
         var deployment = RetainedCatalogDeployment.open(source.registry(), target.catalog(), tenant);
         var targetRead = new QuerySession.RetainedReadSelection(selected.snapshotId().orElseThrow(),
@@ -131,7 +131,7 @@ final class MaterializationAdmissionEvidence {
         requirePin(attempt, previous.before());
         var keys = change.affectedKeys().orElseThrow();
         String digest = keys.fingerprint(target, source.target().tenant(), change.fromSnapshot(), change.toSnapshot());
-        var proof = source.provider().verifyAffectedKeys(previous.before(), source.target(), change);
+        var proof = source.provider().verify(previous.before(), source.target(), change);
         if (!Sha256Digests.equalSha256(digest, change.planFingerprint()) || !proof.complete()
                 || !Sha256Digests.equalSha256(AffectedKeyMembership.verificationFingerprint(digest),
                         proof.proofFingerprint())) {
@@ -178,7 +178,7 @@ final class MaterializationAdmissionEvidence {
                 || !table.table().equals(pinned.table())) {
             throw new IllegalArgumentException("Base hold does not identify the exact physical generation");
         }
-        var retained = source.provider().resolveAffectedKeySnapshot(base.physical());
+        var retained = source.provider().resolveExactSnapshot(base.physical());
         var deployment = RetainedCatalogDeployment.open(source.registry(), table.catalog(), base.physical().tenant());
         var session = SessionContextConverter.toConnectorSession(source.session(), table.catalog(), table.schema());
         var metadata = source.registry().metadataForQuery(table.catalog(), session);

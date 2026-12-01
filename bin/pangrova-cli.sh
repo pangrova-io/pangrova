@@ -64,9 +64,9 @@ Stage Import Options:
   --stage-import-timeout <duration>
                            Await-only explicit deadline; no implicit cancellation
 
-FILE Observation Options:
-  --file-action <metadata|stat|list>
-                           One authorized FILE observation (JSON stdout), no SQL execution
+FILE Operation Options:
+  --file-action <metadata|stat|list|download>
+                           One authorized FILE operation (JSON stdout), no SQL execution
   --file-kind <stages|volumes>
   --file-catalog <name> --file-schema <name> --file-space <name>
                            Exact logical FILE space identity
@@ -74,6 +74,10 @@ FILE Observation Options:
   --file-prefix <relative> Listing prefix (default: root)
   --file-page-size <n>     One bounded page, 1 through 1000 (default: 1000)
   --file-page-token <token> Exact continuation from the prior page
+  --file-destination <path> Dedicated local download file (new by default)
+  --file-checkpoint <path> Canonical durable download progress receipt
+  --file-resume <true|false> Explicit download resume (default: false)
+  --file-window-bytes <n> Confirmed download window, at most 64 MiB
   --file-worker-origins <uri[,uri...]>
                            Explicit reachable Worker HTTPS origins
   --file-worker-ca <path> Independent Worker PEM trust roots

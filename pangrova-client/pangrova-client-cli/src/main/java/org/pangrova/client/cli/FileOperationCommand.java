@@ -2,6 +2,7 @@ package org.pangrova.client.cli;
 
 import org.pangrova.client.http.FileClient;
 import org.pangrova.client.http.FileLocation;
+import org.pangrova.client.http.FileRangeCheckpoint;
 import org.pangrova.client.http.FileSpace;
 import org.pangrova.client.http.FileTransportConfig;
 import org.pangrova.client.http.FileVersion;
@@ -9,6 +10,7 @@ import org.pangrova.common.file.RelativeObjectPath;
 import org.pangrova.filesystem.api.object.FileListing;
 import org.pangrova.filesystem.api.object.FileStat;
 
+import java.io.IOException;
 import java.net.URI;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -18,7 +20,8 @@ import java.util.Objects;
 import java.util.Set;
 
 /** A standalone FILE observation on the existing authorized Java SDK, never a second transport. */
-sealed interface FileOperationCommand {
+sealed interface FileOperationCommand permits FileOperationCommand.Metadata, FileOperationCommand.Stat,
+        FileOperationCommand.ListPage, FileDownloadCommand {
     String ACTION = "--file-action";
     String KIND = "--file-kind";
     String CATALOG = "--file-catalog";
@@ -33,11 +36,15 @@ sealed interface FileOperationCommand {
     String PLAINTEXT = "--file-allow-plain-http";
     String TIMEOUT = "--file-timeout";
     String CHUNK = "--file-chunk-bytes";
+    String DESTINATION = "--file-destination";
+    String CHECKPOINT = "--file-checkpoint";
+    String RESUME = "--file-resume";
+    String WINDOW = "--file-window-bytes";
     Set<String> OPTIONS = Set.of(ACTION, KIND, CATALOG, SCHEMA, SPACE, PATH, PREFIX, TOKEN, PAGE_SIZE,
-            ORIGINS, CA, PLAINTEXT, TIMEOUT, CHUNK);
+            ORIGINS, CA, PLAINTEXT, TIMEOUT, CHUNK, DESTINATION, CHECKPOINT, RESUME, WINDOW);
     Set<String> COMMON = Set.of(ACTION, KIND, CATALOG, SCHEMA, SPACE, ORIGINS, CA, PLAINTEXT, TIMEOUT, CHUNK);
 
-    Object execute(FileClient files);
+    Object execute(FileClient files) throws IOException;
 
     record Invocation(FileTransportConfig transport, FileOperationCommand command) {
         public Invocation {
@@ -69,6 +76,13 @@ sealed interface FileOperationCommand {
                 yield new ListPage(space, RelativeObjectPath.requirePrefix(params.getOrDefault(PREFIX, "")),
                         params.get(TOKEN), positiveInt(params, PAGE_SIZE, FileClient.MAX_PAGE_SIZE,
                         FileClient.MAX_PAGE_SIZE));
+            }
+            case "download" -> {
+                requireOnly(params, PATH, DESTINATION, CHECKPOINT, RESUME, WINDOW);
+                yield new FileDownloadCommand(new FileLocation(space, required(params, PATH)),
+                        Path.of(required(params, DESTINATION)), Path.of(required(params, CHECKPOINT)),
+                        bool(params, RESUME), positiveInt(params, WINDOW, (int) FileRangeCheckpoint.MAX_WINDOW_BYTES,
+                        (int) FileRangeCheckpoint.MAX_WINDOW_BYTES));
             }
             default -> throw new IllegalArgumentException("Unknown FILE action");
         };

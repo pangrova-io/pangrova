@@ -310,7 +310,7 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
             MaterializationStatusFixture.creating(fixture, header, access);
         }
         var initialId = AttemptId.random();
-        var observed = provider.describeAffectedKeySelected(SOURCE, TENANT, fixture.selected("raw", "events"), POLICY);
+        var observed = provider.describeExactSelected(SOURCE, TENANT, fixture.selected("raw", "events"), POLICY);
         var initial = provider.pin(SOURCE, TENANT, observed, initialId.value().toString());
         var full = reserve(repository, fixture, header, definition, initialId, initial, Optional.empty(), base,
                 new ReservationFence(lease.epoch(), UUID.randomUUID().toString(), Optional.empty(), command), List.of(initial));
@@ -318,7 +318,7 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
                 full.attempt().sourceVector(), base, Map.of(), Optional.empty(),
                 new PartitionAlignment(PartitionAlignmentShape.AGGREGATE,
                         List.of(new PartitionAlignment.Column("group_key", "g", true)))));
-        var data = provider.resolveAffectedKeySnapshot(initial);
+        var data = provider.resolveExactSnapshot(initial);
         var deployment = RetainedCatalogDeployment.open(fixture.registry(), LAKE, TENANT);
         var reads = Map.of(key("raw", "events"), Fixture.retained(data, deployment));
         Allocation allocated;
@@ -425,12 +425,12 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
             var fixture = new Fixture(old.db(), old.sdk(), old.registry(), old.metadata(), actor);
             var id = AttemptId.random();
             var before = provider.pin(SOURCE, TENANT, observed, id.value().toString());
-            var targetSnapshot = provider.describeAffectedKeySelected(SOURCE, TENANT,
+            var targetSnapshot = provider.describeExactSelected(SOURCE, TENANT,
                     fixture.selected("raw", "events"), POLICY);
             var target = provider.pin(SOURCE, TENANT, targetSnapshot, id.value().toString());
             var physical = published.physicalTable();
             var baseSource = new SourceRef("iceberg", LAKE, physical.schema(), physical.table());
-            var baseSnapshot = provider.describeAffectedKeySelected(baseSource, TENANT,
+            var baseSnapshot = provider.describeExactSelected(baseSource, TENANT,
                     fixture.selected(physical.schema(), physical.table()), POLICY);
             var basePin = provider.pin(baseSource, TENANT, baseSnapshot, id.value().toString());
             try (var drain = MaterializationRetainedExecutionDrainFixture.open(fixture.db(), runtime)) {
@@ -447,7 +447,7 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
                 }
                 if (drain != null) drain.acquire(fixture, next, published, provider, target, before, basePin);
                 var change = provider.affectedKeyChangeSet(before, target, List.of("group_key"));
-                var proof = provider.verifyAffectedKeys(before, target, change);
+                var proof = provider.verify(before, target, change);
                 var plan = new AffectedKeyRefreshStrategyFactory().create().plan(new RefreshContext(definition,
                         Optional.of(published), next.attempt().sourceVector(), destination, Map.of(SOURCE, change),
                         Optional.of(proof), new PartitionAlignment(PartitionAlignmentShape.AGGREGATE,
@@ -460,8 +460,8 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
                                     target, store), retainedBase, runtime == MaterializationRuntimeQualification.BASE_ONLY,
                             drain == null ? null : drain::issue);
                 } else {
-                    var reads = fixture.retained(physical, provider.resolveAffectedKeySnapshot(basePin),
-                            provider.resolveAffectedKeySnapshot(target));
+                    var reads = fixture.retained(physical, provider.resolveExactSnapshot(basePin),
+                            provider.resolveExactSnapshot(target));
                     allocated = allocate(fixture, next, plan, provider, target, Optional.of(retainedBase),
                             reads, fixture.authority(physical));
                 }
@@ -616,7 +616,7 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
         var initial = fixture.pin(provider);
         var initialBase = fixture.selected(base.schema(), base.table());
         var baseSource = new SourceRef("iceberg", LAKE, base.schema(), base.table());
-        var baseObserved = provider.describeAffectedKeySelected(baseSource, TENANT, initialBase, POLICY);
+        var baseObserved = provider.describeExactSelected(baseSource, TENANT, initialBase, POLICY);
         var basePin = provider.pin(baseSource, TENANT, baseObserved, UUID.randomUUID().toString());
         sourceTable.refresh();
         var moved = rawFile(sourceTable, 1, "y", 5);
@@ -630,8 +630,8 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
         var laterBase = aggregateFile(baseTable, "later", 1, 10);
         baseTable.newAppend().appendFile(laterBase).commit();
 
-        var targetRead = provider.resolveAffectedKeySnapshot(target);
-        var baseRead = provider.resolveAffectedKeySnapshot(basePin);
+        var targetRead = provider.resolveExactSnapshot(target);
+        var baseRead = provider.resolveExactSnapshot(basePin);
         assertThat(baseRead.sourceIdentity()).isEqualTo(initialBase.sourceIdentity());
         assertThat(targetRead.snapshotId().orElseThrow()).isNotEqualTo(sourceTable.currentSnapshot().snapshotId());
         assertThat(baseRead.snapshotId().orElseThrow()).isNotEqualTo(baseTable.currentSnapshot().snapshotId());
@@ -664,7 +664,7 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
                 .hasMessageContaining("Incomplete retained scan set");
         verifyBaseCopy(fixture, authority, base, destination, retained);
         provider.unpin(target);
-        assertThatThrownBy(() -> provider.resolveAffectedKeySnapshot(target)).hasMessageContaining("pin");
+        assertThatThrownBy(() -> provider.resolveExactSnapshot(target)).hasMessageContaining("pin");
         provider.unpin(initial);
         provider.unpin(basePin);
     }
@@ -704,7 +704,7 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
                 new SourceVector(Map.of(SOURCE, from.snapshot()), 1), now)
                 .commit(new CommitEvidence("fixture-iceberg", base.table(), "fixture", "1", now), now).publish(now);
         var change = provider.affectedKeyChangeSet(from, to, List.of("group_key"));
-        var proof = provider.verifyAffectedKeys(from, to, change);
+        var proof = provider.verify(from, to, change);
         var context = new RefreshContext(definition, Optional.of(generation),
                 new SourceVector(Map.of(SOURCE, to.snapshot()), 1), destination, Map.of(SOURCE, change),
                 Optional.of(proof), new PartitionAlignment(PartitionAlignmentShape.AGGREGATE,
@@ -740,7 +740,7 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
         }
 
         PinnedSource pin(IcebergMaterializationSourceProvider provider) {
-            var observed = provider.describeAffectedKeySelected(SOURCE, TENANT, selected("raw", "events"), POLICY);
+            var observed = provider.describeExactSelected(SOURCE, TENANT, selected("raw", "events"), POLICY);
             return provider.pin(SOURCE, TENANT, observed, UUID.randomUUID().toString());
         }
 
