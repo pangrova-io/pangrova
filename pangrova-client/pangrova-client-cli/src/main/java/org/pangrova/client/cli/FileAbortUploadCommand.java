@@ -13,13 +13,13 @@ import java.util.Objects;
 record FileAbortUploadCommand(FileLocation location, Path receiptPath) implements FileOperationCommand {
     FileAbortUploadCommand {
         Objects.requireNonNull(location, "FILE location");
-        receiptPath = LocalFileReceiptStore.absoluteFile(receiptPath);
+        receiptPath = LocalReceiptStore.absoluteFile(receiptPath);
     }
 
     @Override
     public Map<String, Object> execute(FileClient files) throws IOException {
-        LocalFileReceiptStore.requireDistinct(receiptPath, LocalFileReceiptStore.lockPath(receiptPath));
-        try (var store = new LocalFileReceiptStore(receiptPath, MultipartReceipt.MAX_JSON_BYTES)) {
+        LocalReceiptStore.requireDistinct(receiptPath, LocalReceiptStore.lockPath(receiptPath));
+        try (var store = new LocalReceiptStore(receiptPath, MultipartReceipt.MAX_JSON_BYTES)) {
             var receipt = MultipartReceipt.fromJson(store.load());
             if (!location.equals(receipt.location())) {
                 throw new IOException("Multipart receipt differs from the requested FILE location");

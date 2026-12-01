@@ -21,7 +21,6 @@ import java.io.PrintStream;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 
 /**
  * Read-Eval-Print Loop for interactive SQL execution.
@@ -181,11 +180,9 @@ final class SqlShell {
             throw new IllegalArgumentException("Selected SQL session requires both revision and idempotency key");
         }
         if (sql == null || sql.isBlank()) throw new IllegalArgumentException("SQL must not be blank");
-        Map<String, String> sessionProps = new java.util.HashMap<>();
-        if (catalog != null) sessionProps.put("catalog", catalog);
-        if (schema != null) sessionProps.put("schema", schema);
-        QueryExecution query = selection == null ? client.beginQuery(sql, Map.copyOf(sessionProps))
-                : client.beginSessionQuery(sql, Map.copyOf(sessionProps), selection, idempotencyKey);
+        var sessionProps = PangrovaCli.sessionProperties(catalog, schema);
+        QueryExecution query = selection == null ? client.beginQuery(sql, sessionProps)
+                : client.beginSessionQuery(sql, sessionProps, selection, idempotencyKey);
         String queryId = query.submission().queryId();
         out.println(style.dim("Query submitted: " + queryId));
         consumeAndComplete(query);

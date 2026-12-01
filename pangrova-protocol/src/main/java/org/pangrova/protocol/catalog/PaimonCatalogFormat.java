@@ -62,6 +62,9 @@ public interface PaimonCatalogFormat {
     boolean retry(PaimonStagedObject.Plan plan, PaimonAppendAuthority.Preparations authority, Publisher publisher)
             throws Exception;
 
+    /** Pure selected declaration from already-authorized accepted metadata, with unknown physical work statistics. */
+    ConnectorReadSelection metadataSelection(PaimonRetainedPublication publication, PaimonInitialSchema seed);
+
     /**
      * Exact retained schema and already admitted physical file candidates, not an ordinary task or row read.
      * The host must confirm each emitted ordinal against the same publication owner and only use a complete result.

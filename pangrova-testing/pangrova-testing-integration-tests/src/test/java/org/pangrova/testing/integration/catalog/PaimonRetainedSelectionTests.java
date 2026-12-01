@@ -79,7 +79,7 @@ final class PaimonRetainedSelectionTests {
 
         var root = proof.root();
         var source = new QualifiedTableName(root.deployment().catalog(), root.schema(), root.table());
-        var relation = compile(db, source, selection);
+        var relation = compileSelected(db, source, selection);
         assertThat(relation.sources()).hasSize(1);
         var scan = relation.sources().get(0);
         assertThat(scan.readBinding()).contains(selection);
@@ -109,7 +109,8 @@ final class PaimonRetainedSelectionTests {
         }
     }
 
-    private static AuthorizedRelation compile(DataSource db, QualifiedTableName source, ConnectorReadSelection selection)
+    static AuthorizedRelation compileSelected(DataSource db, QualifiedTableName source,
+            ConnectorReadSelection selection)
             throws Exception {
         var root = CalciteSchema.createRootSchema(false);
         root.add(source.catalog(), new AbstractSchema()).add(source.schema(), new AbstractSchema())

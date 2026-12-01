@@ -5,6 +5,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.schema.TableSchema;
 import org.pangrova.connector.api.enums.FieldIdStability;
 import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.connector.api.enums.TableDeclarationEvidence;
@@ -25,15 +26,32 @@ final class PaimonRetainedReadSelection {
     private PaimonRetainedReadSelection() {}
 
     static ConnectorReadSelection from(PaimonRetainedPublication publication, FileStoreTable table, int files) {
+        if (!publication.root().scope().tableRoot().equals(table.location().toString())) {
+            throw new IllegalStateException("Retained Paimon selected table differs from the accepted publication");
+        }
+        return fromSchema(publication, table.schema(), files);
+    }
+
+    static ConnectorReadSelection fromMetadata(PaimonRetainedPublication publication, TableSchema schema) {
+        return fromSchema(publication, schema, -1);
+    }
+
+    private static ConnectorReadSelection fromSchema(PaimonRetainedPublication publication, TableSchema schema,
+            int files) {
         var root = publication.root();
-        var schema = table.schema();
-        if (!root.scope().tableRoot().equals(table.location().toString()) || root.schemaId() != schema.id()
+        if (root.schemaId() != schema.id()
                 || !root.schemaFingerprint().equals(PaimonTableIdentity.schemaFingerprint(schema))) {
             throw new IllegalStateException("Retained Paimon selected schema differs from the accepted publication");
         }
-        // The immutable closure already verified the exact schema object, including its options.
-        // A caller's same-field schema or the SDK's synthesized UUID cannot replace that evidence.
-        var options = schema.options();
+        // The caller has established exact accepted schema membership (or the owned SDK closure).
+        // The SDK's synthesized UUID or a caller's same-field declaration cannot substitute for it.
+        // FileStoreTable synthesizes its path when the SDK opens a seed. Make the
+        // retained declaration identical before and after opening, using only the accepted root.
+        var options = new java.util.HashMap<>(schema.options());
+        String observedPath = options.putIfAbsent("path", root.scope().tableRoot());
+        if (observedPath != null && !observedPath.equals(root.scope().tableRoot())) {
+            throw new IllegalStateException("Retained Paimon SDK options changed the accepted physical root");
+        }
         var fields = PaimonTypeMapper.toPangrovaColumns(schema.logicalRowType(), options);
         var declaration = new ConnectorTableReadMetadata(new ConnectorTableMetadata(
                 new SchemaTableName(root.schema(), root.table()),

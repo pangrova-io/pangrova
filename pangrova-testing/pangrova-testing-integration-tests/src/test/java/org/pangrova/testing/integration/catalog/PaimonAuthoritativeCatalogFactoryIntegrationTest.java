@@ -1,5 +1,8 @@
 package org.pangrova.testing.integration.catalog;
 
+import org.pangrova.coordinator.feature.DatasetSelectedSourceEvidence;
+import org.pangrova.connector.api.metadata.table.TableStatistics;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.State;
 import org.pangrova.protocol.source.ExactSourceReadContract;
 import org.pangrova.protocol.catalog.PaimonRetainedFileRead;
@@ -135,6 +138,9 @@ class PaimonAuthoritativeCatalogFactoryIntegrationTest {
                 definition.columns(), definition.typedColumns(), Map.of("file.format", "orc"))))
                 .isInstanceOf(IllegalArgumentException.class);
         var created = catalog.create("tenant", definition);
+        assertThatThrownBy(() -> catalog.observeMetadata("tenant", "db", "docs", 1))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(wire.requests()).isEmpty();
         assertThat(wire.requests()).isEmpty();
         assertThat(count(db, "paimon_catalog_heads")).isEqualTo(1);
         assertThat(count(db, "paimon_catalog_initial_schemas")).isEqualTo(1);
@@ -154,6 +160,14 @@ class PaimonAuthoritativeCatalogFactoryIntegrationTest {
         var first = catalog.append(firstIntent, table, List.of(row(101, "west")).iterator(), drafts);
         assertThat(first.snapshot()).isEqualTo(1);
         var owner = new SnapshotPinOwner(UUID.randomUUID().toString(), 0, "first-retained");
+        int requestsBeforeMetadata = wire.requests().size();
+        long ownersBeforeMetadata = count(db, "paimon_retained_publication_owners");
+        assertThat(ownersBeforeMetadata).isZero();
+        var firstMetadata = catalog.observeMetadata("tenant", "db", "docs", first.snapshot());
+        assertThat(firstMetadata.publication()).isEqualTo(first);
+        assertThat(firstMetadata.selection().statistics()).isEqualTo(TableStatistics.UNKNOWN);
+        assertThat(wire.requests()).hasSize(requestsBeforeMetadata);
+        assertThat(count(db, "paimon_retained_publication_owners")).isEqualTo(ownersBeforeMetadata);
         catalog.pin(first, owner);
         // Restart the production host factory; the prior accepted parent comes from PG and exact SDK receipts.
         var restarted = discover(db).open(deployment);
@@ -200,13 +214,16 @@ class PaimonAuthoritativeCatalogFactoryIntegrationTest {
         assertThat(count(db, "paimon_catalog_publications")).isEqualTo(2);
         var nextOwner = new SnapshotPinOwner(UUID.randomUUID().toString(), 0, "second-retained");
         restarted.pin(second, nextOwner);
-        verifyRetainedReads(db, wire, deployment, first, second, owner, nextOwner, table, drafts);
+        verifyRetainedReads(db, wire, deployment, firstMetadata, second, owner, nextOwner, table, drafts);
     }
 
     private static void verifyRetainedReads(DataSource db, OssVersionedObjectFixture wire,
-            SourceCatalogDeployment deployment, PaimonRetainedPublication first, PaimonRetainedPublication second,
-            SnapshotPinOwner owner, SnapshotPinOwner nextOwner, UUID table, Path drafts) throws Exception {
+            SourceCatalogDeployment deployment, PaimonAuthoritativeCatalogFactory.ObservedMetadata firstMetadata,
+            PaimonRetainedPublication second, SnapshotPinOwner owner, SnapshotPinOwner nextOwner,
+            UUID table, Path drafts) throws Exception {
+        var first = firstMetadata.publication();
         var reopened = discover(db).open(deployment);
+        verifyObservedMetadata(db, wire, reopened, firstMetadata, second);
         var historical = new ArrayList<Long>();
         reopened.read(first.reference(), owner, row -> historical.add(row.getLong("id")));
         assertThat(historical).containsExactly(101L);
@@ -214,7 +231,7 @@ class PaimonAuthoritativeCatalogFactoryIntegrationTest {
         reopened.read(second.reference(), nextOwner, row -> live.add(row.getLong("id")));
         assertThat(live).hasSize(2).contains(101L);
         assertThat(live).containsAnyOf(202L, 303L);
-        verifyDatasetInspection(db, reopened, first);
+        verifyDatasetInspection(db, reopened, first, firstMetadata.selection());
         assertThat(wire.requests()).noneMatch(req -> "DELETE".equals(req.method()));
         assertThat(wire.requests()).allSatisfy(request -> {
             assertThat(request.authorization()).startsWith("OSS4-HMAC-SHA256").contains("cn-hangzhou");
@@ -250,14 +267,43 @@ class PaimonAuthoritativeCatalogFactoryIntegrationTest {
         }
     }
 
+    private static void verifyObservedMetadata(DataSource db, OssVersionedObjectFixture wire,
+            PaimonAuthoritativeCatalogFactory.Catalog catalog, PaimonAuthoritativeCatalogFactory.ObservedMetadata first,
+            PaimonRetainedPublication second) throws Exception {
+        int requests = wire.requests().size();
+        long owners = count(db, "paimon_retained_publication_owners");
+        assertThat(catalog.observeMetadata("tenant", "db", "docs", first.publication().snapshot())).isEqualTo(first);
+        var current = catalog.observeMetadata("tenant", "db", "docs", second.snapshot());
+        assertThat(current.publication()).isEqualTo(second);
+        assertThat(current.selection().sourceIdentity()).isNotEqualTo(first.selection().sourceIdentity());
+        assertThat(current.selection().statistics()).isEqualTo(TableStatistics.UNKNOWN);
+        assertThatThrownBy(() -> catalog.observeMetadata("tenant", "db", "docs", second.snapshot() + 100))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> catalog.observeMetadata("tenant", "db", "absent", first.publication().snapshot()))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> catalog.observeMetadata("other", "db", "docs", first.publication().snapshot()))
+                .isInstanceOf(SecurityException.class);
+        assertThat(wire.requests()).hasSize(requests);
+        assertThat(count(db, "paimon_retained_publication_owners")).isEqualTo(owners);
+    }
+
     private static void verifyDatasetInspection(DataSource db, PaimonAuthoritativeCatalogFactory.Catalog catalog,
-            PaimonRetainedPublication publication) throws Exception {
+            PaimonRetainedPublication publication, ConnectorReadSelection metadata) throws Exception {
+        var source = new QualifiedTableName(publication.root().deployment().catalog(),
+                publication.root().schema(), publication.root().table());
+        // Compile the actual pure selected metadata before the new Dataset owner exists.
+        var protectedRelation = PaimonRetainedSelectionTests.compileSelected(db, source, metadata);
         var retained = new JdbcPaimonRetainedPublications(db);
         try (var held = PaimonDatasetReferenceTests.enroll(db, retained, publication)) {
             var restored = held.restore();
             assertThat(restored).isEqualTo(publication);
             var selected = new ArrayList<PaimonRetainedFileRead>();
             var declaration = catalog.inspect(restored.reference(), held.owner(), selected::add);
+            assertThat(declaration.declaration()).isEqualTo(metadata.declaration());
+            assertThat(declaration.schemaIdentity()).isEqualTo(metadata.schemaIdentity());
+            assertThat(declaration.sourceIdentity()).isEqualTo(metadata.sourceIdentity());
+            DatasetSelectedSourceEvidence.requireSelection(held.status().hold(), protectedRelation.sources().get(0),
+                    protectedRelation.sourceSchemas().get(source.toString()));
             assertThat(selected).hasSize(1).allMatch(file -> file.publication().equals(publication));
             var splits = selected.stream().map(file -> file.candidate().descriptor()).toList();
             PaimonRetainedSelectionTests.verifySelected(db, declaration, publication, held.status().hold(), splits);

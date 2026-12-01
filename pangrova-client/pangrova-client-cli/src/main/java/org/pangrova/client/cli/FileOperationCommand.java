@@ -104,7 +104,7 @@ sealed interface FileOperationCommand permits FileOperationCommand.Metadata, Fil
             case "delete" -> {
                 requireOnly(params, PATH, VERSION_RECEIPT);
                 yield new Delete(new FileLocation(space, required(params, PATH)),
-                        LocalFileReceiptStore.absoluteFile(Path.of(required(params, VERSION_RECEIPT))));
+                        LocalReceiptStore.absoluteFile(Path.of(required(params, VERSION_RECEIPT))));
             }
             case "presign" -> {
                 requireOnly(params, PATH, URL_MODE, URL_TTL);
@@ -226,7 +226,7 @@ sealed interface FileOperationCommand permits FileOperationCommand.Metadata, Fil
     record Delete(FileLocation location, Path receipt) implements FileOperationCommand {
         @Override
         public Map<String, Object> execute(FileClient files) throws IOException {
-            var version = FileVersion.fromJson(LocalFileReceiptStore.readExact(receipt, FileVersion.MAX_JSON_BYTES));
+            var version = FileVersion.fromJson(LocalReceiptStore.readExact(receipt, FileVersion.MAX_JSON_BYTES));
             if (!location.equals(version.location())) {
                 throw new IllegalArgumentException("FILE deletion receipt differs from the requested logical object");
             }

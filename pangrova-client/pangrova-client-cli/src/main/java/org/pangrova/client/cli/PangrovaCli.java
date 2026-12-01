@@ -60,6 +60,10 @@ public final class PangrovaCli {
 
     private static void run(String[] args, BufferedReader reader, java.io.PrintStream out, TerminalStyle style) {
         CliArgs parsed = parseArgs(args);
+        if (parsed.execution instanceof QueryJobRun job) {
+            runQueryJob(parsed, job.command(), out);
+            return;
+        }
         if (parsed.execution instanceof FileRun file) {
             runFileOperation(parsed, file.invocation(), out);
             return;
@@ -92,6 +96,17 @@ public final class PangrovaCli {
             throw new java.io.UncheckedIOException("FILE local operation failed", failure);
         }
         writeReceipt(receipt, "FILE operation", out);
+    }
+
+    private static void runQueryJob(CliArgs parsed, QueryJobCommand command, java.io.PrintStream out) {
+        Object receipt;
+        try (PangrovaRestClient client = createClient(parsed)) {
+            receipt = command.execute(client);
+        } catch (IOException failure) {
+            throw new java.io.UncheckedIOException("Query job receipt operation failed", failure);
+        }
+        writeReceipt(receipt, "Query job", out);
+        command.requireSuccess(receipt);
     }
 
     private static void runSessionCommand(CliArgs parsed, SqlSessionCommand command, java.io.PrintStream out) {
@@ -205,6 +220,8 @@ public final class PangrovaCli {
     }
 
     private static CliRun parseExecution(java.util.Map<String, String> params) {
+        var job = QueryJobCommand.parse(params);
+        if (job != null) return new QueryJobRun(job);
         var file = FileOperationCommand.parse(params);
         if (file != null) return new FileRun(file);
         var stage = StageImportCommand.parse(params);
@@ -217,7 +234,7 @@ public final class PangrovaCli {
                 materialPath(params.get("--execution-receipt"))), selected);
     }
 
-    private static SelectedSession parseSelectedSession(java.util.Map<String, String> params) {
+    static SelectedSession parseSelectedSession(java.util.Map<String, String> params) {
         String id = params.get("--sql-session-id");
         String revision = params.get("--sql-session-revision");
         String key = params.get("--idempotency-key");
@@ -231,6 +248,13 @@ public final class PangrovaCli {
         }
         return new SelectedSession(new SqlSessionSelection(id, Long.parseLong(revision)),
                 SqlSessionIdempotencyKeys.requireValid(key));
+    }
+
+    static java.util.Map<String, String> sessionProperties(String catalog, String schema) {
+        var defaults = new java.util.HashMap<String, String>();
+        if (catalog != null) defaults.put("catalog", catalog);
+        if (schema != null) defaults.put("schema", schema);
+        return java.util.Map.copyOf(defaults);
     }
 
     private static ResultTransportSecurity parseResultSecurity(java.util.Map<String, String> params) {
@@ -367,6 +391,7 @@ public final class PangrovaCli {
                 "--timezone", "--locale"));
         allowed.addAll(StageImportCommand.OPTIONS);
         allowed.addAll(FileOperationCommand.OPTIONS);
+        allowed.addAll(QueryJobCommand.OPTIONS);
         for (int i = 0; i < args.length; i++) {
             String option = args[i];
             String value;
@@ -440,7 +465,7 @@ public final class PangrovaCli {
     }
 
     /** Each invocation owns exactly one execution mode. */
-    sealed interface CliRun permits InteractiveRun, BatchRun, SessionRun, StageRun, FileRun {}
+    sealed interface CliRun permits InteractiveRun, BatchRun, SessionRun, StageRun, FileRun, QueryJobRun {}
 
     record InteractiveRun() implements CliRun {}
 
@@ -465,6 +490,12 @@ public final class PangrovaCli {
     record FileRun(FileOperationCommand.Invocation invocation) implements CliRun {
         FileRun {
             java.util.Objects.requireNonNull(invocation, "FILE command");
+        }
+    }
+
+    record QueryJobRun(QueryJobCommand command) implements CliRun {
+        QueryJobRun {
+            java.util.Objects.requireNonNull(command, "Query job command");
         }
     }
 

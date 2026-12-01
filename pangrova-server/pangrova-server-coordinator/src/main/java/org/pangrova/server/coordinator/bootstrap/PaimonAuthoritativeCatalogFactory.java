@@ -102,6 +102,9 @@ public final class PaimonAuthoritativeCatalogFactory {
 
     public record Created(PaimonRetainedPublication.Root root, UUID revision) {}
 
+    /** Metadata-only observation; not a retained owner, read grant, result ticket or dispatch authority. */
+    public record ObservedMetadata(PaimonRetainedPublication publication, ConnectorReadSelection selection) {}
+
     public record Planned(PaimonRetainedPublication.Root root, UUID revision, long snapshot, byte[] outputWire) {
         public Planned {
             outputWire = outputWire.clone();
@@ -179,6 +182,23 @@ public final class PaimonAuthoritativeCatalogFactory {
                 throw new IllegalStateException("Paimon original catalog parent changed");
             }
             return jdbc.committedPublication(owner, input.plan());
+        }
+
+        /**
+         * Observe exactly one accepted version after the host caller's protected source authorization.
+         * The current head locates only the enrolled root. No provider opens, file read or new owner.
+         */
+        public ObservedMetadata observeMetadata(String tenant, String schema, String table, long snapshot) {
+            var observed = jdbc.observeExactMetadata(tenant, schema, table, snapshot);
+            var publication = observed.publication();
+            requireDeployment(publication.root().deployment());
+            var selection = format.metadataSelection(publication, observed.seed());
+            current(deployment);
+            if (!selection.sourceIdentity().equals(publication.reference().readIdentity())
+                    || selection.snapshotId().isEmpty() || selection.snapshotId().getAsLong() != snapshot) {
+                throw new IllegalStateException("Paimon exact metadata selection returned a different publication");
+            }
+            return new ObservedMetadata(publication, selection);
         }
 
         /** Explicit durable owner admission. It grants no GC or Native execution authority. */

@@ -186,14 +186,41 @@ public final class JdbcPaimonCatalogAuthority {
 
     /** Exact metadata observation after trusted planner admission, without opening a provider or mutable catalog. */
     public PlanningInput planningInput(String tenant, UUID table) {
+        return readMetadata(tenant, (connection, declaration) -> {
+            var head = JdbcPaimonInitialSchemas.head(connection, deployment, tenant, table, false);
+            return new PlanningInput(head.root(), head.revision(), head.snapshot(), head.seed(), declaration);
+        });
+    }
+
+    public record SelectedMetadata(PaimonRetainedPublication publication, PaimonInitialSchema seed,
+            SourceCatalogDeclaration declaration) {}
+
+    /**
+     * Metadata only after trusted source authorization: exact accepted revision and SDK seed, no owner or row access.
+     */
+    public SelectedMetadata observeExactMetadata(String tenant, String schema, String table, long snapshot) {
+        if (snapshot <= 0 || schema == null || schema.isBlank() || table == null || table.isBlank()) {
+            throw new IllegalArgumentException("Invalid exact Paimon metadata selector");
+        }
+        return readMetadata(tenant, (connection, declaration) -> {
+            var root = JdbcPaimonInitialSchemas.namedHead(connection, deployment, tenant, schema, table);
+            var publication = JdbcPaimonAcceptedRequests.requireSnapshot(connection, root.root(), snapshot);
+            JdbcPaimonInitialSchemas.requireAcceptedSeed(connection, publication, root.seed());
+            return new SelectedMetadata(publication, root.seed(), declaration);
+        });
+    }
+
+    @FunctionalInterface
+    private interface MetadataObservation<T> {
+        T observe(Connection connection, SourceCatalogDeclaration declaration) throws SQLException;
+    }
+
+    private <T> T readMetadata(String tenant, MetadataObservation<T> observation) {
         try (var connection = connections.open()) {
             connection.setAutoCommit(false);
             try {
                 guard.requireCatalog(connection, tenant);
-                var declaration = descriptor(connection);
-                var head = JdbcPaimonInitialSchemas.head(connection, deployment, tenant, table, false);
-                var result = new PlanningInput(head.root(), head.revision(), head.snapshot(),
-                        head.seed(), declaration);
+                var result = observation.observe(connection, descriptor(connection));
                 connection.commit();
                 return result;
             } catch (RuntimeException | SQLException failure) {

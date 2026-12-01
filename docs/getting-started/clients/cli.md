@@ -73,6 +73,52 @@ The `PANGROVA_COORDINATOR_URL` environment variable (for example
 `http://host:8080`) is parsed into `--host`/`--port` when those options are not
 given explicitly.
 
+### Detached query job lifecycle
+
+Submit one existing SQL file and retain the returned owner authority for
+later control, without running the synchronous result-consumption shell.
+
+```bash
+bin/pangrova-cli.sh --host coordinator.example.test --port 8443 --ssl true \
+  --token-env PANGROVA_TOKEN --query-job-action submit \
+  --file /private/query.sql --query-job-receipt /private/query-job.json
+```
+
+The local SQL text is limited to 8 MiB of valid UTF-8; the deployment's
+configured HTTP request limit still applies. Submit may use the
+same `--catalog`, `--schema` or explicit selected durable session
+`--sql-session-id`, `--sql-session-revision`, and `--idempotency-key` as
+ordinary batch SQL. It creates a new permission-protected receipt on a
+POSIX-capable filesystem; use a private caller-owned directory. Before
+sending SQL, it durably records an unconfirmed marker with the exact
+idempotency key and SQL SHA-256 (not the SQL text). The same key is sent in
+the existing acceptance request and retained with the actual receipt. Only
+an actual accepted owner receipt is durably published as accepted. An
+existing receipt, including an unconfirmed marker, is never silently
+replaced by a new submission. Keep it and reconcile an unknown outcome
+explicitly; the CLI does not retry unknown non-idempotent SQL.
+
+Use the same deployment and authentication for subsequent commands:
+
+- `--query-job-action status --query-job-receipt /private/query-job.json`
+  obtains one current owner-bound observation (optional
+  `--query-job-timeout`, default 30 seconds).
+- `--query-job-action cancel --query-job-receipt /private/query-job.json`
+  requests cancellation once, returning the actual outcome. Accepted
+  cancellation is a request, not terminal or drain evidence.
+- `--query-job-action await --query-job-receipt /private/query-job.json
+  --query-job-target terminal --query-job-timeout 10m` observes until the
+  selected milestone. Choose `drained` to require actual drain evidence.
+  The exit status proves the requested observation, not SQL success:
+  inspect the returned state. A timeout does not cancel the query.
+
+The receipt contains private owner and result route authority; never log or
+share that file. Stdout contains only the accepted query identity, state,
+disposition, observation evidence, or cancellation outcome, not the route
+or result ticket. These operations do not consume query results, including
+streaming SELECT results, and do not establish that a result was fetched.
+Use synchronous SQL batch execution when result consumption is required.
+
 ### Authorized FILE observations
 
 The CLI reuses the Java FILE SDK for named Stage and Volume objects. Choose one

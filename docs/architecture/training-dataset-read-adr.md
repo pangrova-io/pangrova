@@ -86,6 +86,18 @@ candidate file versions after later appends. Ordinary connector/Native dispatch
 still rejects this retained private selection; public Dataset Paimon enrollment
 and data execution require separate protected compiler and runtime qualification.
 
+An internal metadata-only exact selection can also be observed before any Dataset
+owner is reserved. The V215 head locates the exclusive physical root within its
+current catalog incarnation and tenant; the accepted publication lookup requires
+exactly one requested numeric snapshot and its original reference revision. The
+actual immutable initial SDK schema bytes must match that accepted membership.
+The common selected declaration derives its SDK-synthesized path only from the
+accepted physical root, before as well as after opening. The SDK decodes this
+declaration without opening a provider, or observing a file,
+row, or new retention owner. Physical work estimates remain unknown until owned
+inspection. Public Paimon discovery, protected Dataset compiler integration and
+Native execution are still separate qualification boundaries.
+
 The private format adapter can validate the exact typed SDK request and attach a
 permanent tag to an already exclusively owned physical main-branch table. Its
 reserved tag namespace is not available to ordinary Pangrova create/drop-tag SQL or create/delete-tag and rollback procedures.

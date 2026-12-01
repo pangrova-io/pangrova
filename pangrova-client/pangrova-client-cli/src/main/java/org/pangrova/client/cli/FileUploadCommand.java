@@ -27,9 +27,9 @@ record FileUploadCommand(FileLocation location, Path source, Mode mode, String c
     FileUploadCommand {
         Objects.requireNonNull(location, "FILE location");
         Objects.requireNonNull(mode, "FILE upload mode");
-        source = LocalFileReceiptStore.absoluteFile(source);
-        uploadReceipt = uploadReceipt == null ? null : LocalFileReceiptStore.absoluteFile(uploadReceipt);
-        resultReceipt = resultReceipt == null ? null : LocalFileReceiptStore.absoluteFile(resultReceipt);
+        source = LocalReceiptStore.absoluteFile(source);
+        uploadReceipt = uploadReceipt == null ? null : LocalReceiptStore.absoluteFile(uploadReceipt);
+        resultReceipt = resultReceipt == null ? null : LocalReceiptStore.absoluteFile(resultReceipt);
         if (mode == Mode.SINGLE && (!BINARY_MIME.equals(contentType) || uploadReceipt != null || resume)) {
             throw new IllegalArgumentException("Single FILE upload is binary only and does not resume");
         }
@@ -43,8 +43,8 @@ record FileUploadCommand(FileLocation location, Path source, Mode mode, String c
         requireLocalPaths();
         BasicFileAttributes identity = sourceIdentity();
         try (var result = resultReceipt == null ? null
-                : new LocalFileReceiptStore(resultReceipt, FileVersion.MAX_JSON_BYTES)) {
-            if (resultReceipt != null && LocalFileReceiptStore.exists(resultReceipt)) {
+                : new LocalReceiptStore(resultReceipt, FileVersion.MAX_JSON_BYTES)) {
+            if (resultReceipt != null && LocalReceiptStore.exists(resultReceipt)) {
                 throw new IOException("FILE result receipt already exists");
             }
             FileVersion version;
@@ -67,13 +67,13 @@ record FileUploadCommand(FileLocation location, Path source, Mode mode, String c
         paths.add(source);
         if (uploadReceipt != null) {
             paths.add(uploadReceipt);
-            paths.add(LocalFileReceiptStore.lockPath(uploadReceipt));
+            paths.add(LocalReceiptStore.lockPath(uploadReceipt));
         }
         if (resultReceipt != null) {
             paths.add(resultReceipt);
-            paths.add(LocalFileReceiptStore.lockPath(resultReceipt));
+            paths.add(LocalReceiptStore.lockPath(resultReceipt));
         }
-        LocalFileReceiptStore.requireDistinct(paths.toArray(Path[]::new));
+        LocalReceiptStore.requireDistinct(paths.toArray(Path[]::new));
     }
 
     private BasicFileAttributes sourceIdentity() throws IOException {
@@ -96,7 +96,7 @@ record FileUploadCommand(FileLocation location, Path source, Mode mode, String c
         try {
             // The same FileChannel owns this OS lock and is transferred to the SDK. No other
             // source FD is kept open as a putative lock across independently closed part channels.
-            LocalFileReceiptStore.acquireShared(opened);
+            LocalReceiptStore.acquireShared(opened);
             requireIdentity(identity, opened);
             opened.position(offset);
             return opened;
@@ -113,13 +113,13 @@ record FileUploadCommand(FileLocation location, Path source, Mode mode, String c
     private FileVersion multipart(FileClient files, BasicFileAttributes identity) throws IOException {
         Path receiptPath = uploadReceipt;
         if (receiptPath == null) throw new IllegalStateException("Multipart receipt path is required");
-        try (var store = new LocalFileReceiptStore(receiptPath, MultipartReceipt.MAX_JSON_BYTES)) {
+        try (var store = new LocalReceiptStore(receiptPath, MultipartReceipt.MAX_JSON_BYTES)) {
             MultipartReceipt receipt;
             if (resume) {
                 receipt = MultipartReceipt.fromJson(store.load());
                 requireResume(receipt, identity.size());
             } else {
-                if (LocalFileReceiptStore.exists(receiptPath)) {
+                if (LocalReceiptStore.exists(receiptPath)) {
                     throw new IOException("Multipart receipt already exists; resume explicitly");
                 }
                 receipt = files.beginUpload(location, identity.size(), contentType);

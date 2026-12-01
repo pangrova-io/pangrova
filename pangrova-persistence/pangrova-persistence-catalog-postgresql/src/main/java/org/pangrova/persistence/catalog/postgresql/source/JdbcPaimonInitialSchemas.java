@@ -3,6 +3,7 @@ package org.pangrova.persistence.catalog.postgresql.source;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.protocol.catalog.PaimonCatalogProposal;
 import org.pangrova.protocol.catalog.PaimonInitialSchema;
+import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication.Root;
 
 import java.sql.Connection;
@@ -73,6 +74,53 @@ final class JdbcPaimonInitialSchemas {
                 var root = JdbcPaimonAcceptedRequests.root(row);
                 return new Head(root, row.getObject("reference_revision", UUID.class),
                         row.getLong("snapshot_id"), require(c, root));
+            }
+        }
+    }
+
+    /** Logical name only establishes the one immutable physical root within this exact deployment. */
+    static Head namedHead(Connection c, SourceCatalogDeployment deployment, String tenant, String schema, String table)
+            throws SQLException {
+        try (var query = c.prepareStatement("""
+                SELECT table_uuid FROM paimon_catalog_heads WHERE catalog_name=? AND catalog_incarnation=?
+                  AND catalog_revision=? AND tenant_id=? AND schema_name=? AND table_name=? AND branch='main'
+                FOR SHARE
+                """)) {
+            query.setString(1, deployment.catalog());
+            query.setString(2, deployment.incarnation());
+            query.setLong(3, deployment.revision());
+            query.setString(4, tenant);
+            query.setString(5, schema);
+            query.setString(6, table);
+            UUID id;
+            try (var rows = query.executeQuery()) {
+                if (!rows.next()) throw new IllegalStateException("No exact authoritative Paimon table");
+                id = rows.getObject("table_uuid", UUID.class);
+                if (rows.next()) throw new IllegalStateException("Ambiguous authoritative Paimon table");
+            }
+            var selected = head(c, deployment, tenant, id, false);
+            if (!selected.root().schema().equals(schema) || !selected.root().table().equals(table)) {
+                throw new IllegalStateException("Paimon selected physical root differs from its exact name");
+            }
+            return selected;
+        }
+    }
+
+    /** Accepted metadata must carry exactly the original immutable SDK schema bytes. */
+    static void requireAcceptedSeed(Connection c, PaimonRetainedPublication publication, PaimonInitialSchema seed)
+            throws SQLException {
+        try (var query = c.prepareStatement("""
+                SELECT bytes,sha256 FROM paimon_catalog_members WHERE fingerprint=? AND uri=? LIMIT 2
+                """)) {
+            query.setString(1, publication.fingerprint());
+            query.setString(2, seed.objectUri());
+            try (var rows = query.executeQuery()) {
+                if (!rows.next() || rows.getLong("bytes") != seed.wire().length
+                        || !java.util.Arrays.equals(rows.getBytes("sha256"), HexFormat.of().parseHex(seed.sha256()))
+                        || rows.next()) {
+                    throw new IllegalStateException(
+                            "Paimon accepted publication lacks the exact immutable initial schema");
+                }
             }
         }
     }

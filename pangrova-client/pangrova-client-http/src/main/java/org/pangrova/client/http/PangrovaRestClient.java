@@ -117,13 +117,19 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
      * Non-idempotent POST: does not retry after the request may have been sent.
      */
     public SubmitQueryResponse submitQuery(String sql, Map<String, String> sessionProperties) {
-        return submitQuery(sql, sessionProperties, routing.current());
+        return submitQuery(sql, sessionProperties, routing.current(), null);
+    }
+
+    /** Submits once with a caller-retained explicit acceptance key; never retries an uncertain POST. */
+    public SubmitQueryResponse submitQuery(String sql, Map<String, String> sessionProperties, String idempotencyKey) {
+        return submitQuery(sql, sessionProperties, routing.current(),
+                SqlSessionIdempotencyKeys.requireValid(idempotencyKey));
     }
 
     @Override
     public QueryExecution beginQuery(String sql, Map<String, String> sessionProperties) {
         var selection = routing.current();
-        var receipt = submitQuery(sql, sessionProperties, selection);
+        var receipt = submitQuery(sql, sessionProperties, selection, null);
         return new OwnerQuery(receipt, routing.owner(selection, receipt.ownerEndpoint()));
     }
 
@@ -134,11 +140,11 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
     }
 
     private SubmitQueryResponse submitQuery(String sql, Map<String, String> sessionProperties,
-            EndpointSelector.Selection selection) {
+            EndpointSelector.Selection selection, String idempotencyKey) {
         var properties = new java.util.HashMap<>(branchRoutes);
         if (sessionProperties != null) properties.putAll(sessionProperties);
         var request = new SubmitQueryRequest(sql, properties);
-        return postNonIdempotent("/v1/query/submit", request, SubmitQueryResponse.class, selection);
+        return postNonIdempotent("/v1/query/submit", request, SubmitQueryResponse.class, selection, idempotencyKey);
     }
 
     /** Borrows this REST client's owner for the public Stage import lifecycle. */
@@ -612,11 +618,6 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
     }
 
     // ---- internal HTTP helpers ----
-
-    private <T> T postNonIdempotent(String path, Object body, Class<T> responseType,
-                                   EndpointSelector.Selection selection) {
-        return postNonIdempotent(path, body, responseType, selection, null);
-    }
 
     private <T> T postNonIdempotent(String path, Object body, Class<T> responseType,
             EndpointSelector.Selection selection, String explicitKey) {

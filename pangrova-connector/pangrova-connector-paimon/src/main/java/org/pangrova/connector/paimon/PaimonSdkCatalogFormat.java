@@ -205,6 +205,22 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
         }
     }
 
+    @Override public ConnectorReadSelection metadataSelection(PaimonRetainedPublication publication,
+            PaimonInitialSchema seed) {
+        var root = publication.root();
+        var schema = TableSchema.fromJson(seed.json());
+        requireInitial(schema);
+        String expectedUri = new org.apache.paimon.schema.SchemaManager(null,
+                new org.apache.paimon.fs.Path(root.scope().tableRoot()), root.branch())
+                .toSchemaPath(schema.id()).toString();
+        if (root.schemaId() != schema.id() || !root.schemaFingerprint().equals(seed.fingerprint())
+                || !seed.fingerprint().equals(PaimonTableIdentity.schemaFingerprint(schema))
+                || !seed.objectUri().equals(expectedUri)) {
+            throw new IllegalStateException("Paimon accepted metadata differs from its immutable SDK declaration");
+        }
+        return PaimonRetainedReadSelection.fromMetadata(publication, schema);
+    }
+
     @Override public ConnectorReadSelection inspect(PaimonAcceptedRequest accepted,
             Iterator<CatalogObjectMembership.Receipt> members, Map<String, String> resolvedCatalog,
             SourceCatalogDeclaration declaration, Consumer<PaimonRetainedPublication> requireOwner,

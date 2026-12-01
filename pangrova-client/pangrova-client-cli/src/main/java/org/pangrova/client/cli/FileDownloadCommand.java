@@ -20,43 +20,43 @@ record FileDownloadCommand(FileLocation location, Path destination, Path checkpo
         long windowBytes) implements FileOperationCommand {
     FileDownloadCommand {
         Objects.requireNonNull(location, "FILE location");
-        destination = LocalFileReceiptStore.absoluteFile(destination);
-        checkpoint = LocalFileReceiptStore.absoluteFile(checkpoint);
+        destination = LocalReceiptStore.absoluteFile(destination);
+        checkpoint = LocalReceiptStore.absoluteFile(checkpoint);
         if (windowBytes < 1 || windowBytes > FileRangeCheckpoint.MAX_WINDOW_BYTES) {
             throw new IllegalArgumentException("Invalid FILE checkpoint window");
         }
-        if (destination.equals(checkpoint) || destination.equals(LocalFileReceiptStore.lockPath(checkpoint))) {
+        if (destination.equals(checkpoint) || destination.equals(LocalReceiptStore.lockPath(checkpoint))) {
             throw new IllegalArgumentException("FILE destination and checkpoint require distinct paths");
         }
     }
 
     @Override
     public JsonNode execute(FileClient files) throws IOException {
-        LocalFileReceiptStore.requireDistinct(destination, checkpoint, LocalFileReceiptStore.lockPath(checkpoint));
-        if (!Files.isDirectory(LocalFileReceiptStore.parent(destination))) {
+        LocalReceiptStore.requireDistinct(destination, checkpoint, LocalReceiptStore.lockPath(checkpoint));
+        if (!Files.isDirectory(LocalReceiptStore.parent(destination))) {
             throw new IOException("FILE destination directory is absent");
         }
-        try (var store = new LocalFileReceiptStore(checkpoint, FileRangeCheckpoint.MAX_JSON_BYTES)) {
+        try (var store = new LocalReceiptStore(checkpoint, FileRangeCheckpoint.MAX_JSON_BYTES)) {
             if (resume) return continueDownload(files, store);
             return beginDownload(files, store);
         }
     }
 
-    private JsonNode beginDownload(FileClient files, LocalFileReceiptStore store) throws IOException {
-        if (LocalFileReceiptStore.exists(destination) || LocalFileReceiptStore.exists(checkpoint)) {
+    private JsonNode beginDownload(FileClient files, LocalReceiptStore store) throws IOException {
+        if (LocalReceiptStore.exists(destination) || LocalReceiptStore.exists(checkpoint)) {
             throw new IOException("FILE destination or checkpoint already exists; resume explicitly");
         }
         var progress = FileRangeCheckpoint.begin(files.stat(location));
-        try (var target = LocalFileReceiptStore.createPrivateData(destination);
-                var ownership = LocalFileReceiptStore.acquire(target)) {
+        try (var target = LocalReceiptStore.createPrivateData(destination);
+                var ownership = LocalReceiptStore.acquire(target)) {
             target.force(true);
-            LocalFileReceiptStore.forceDirectory(LocalFileReceiptStore.parent(destination));
+            LocalReceiptStore.forceDirectory(LocalReceiptStore.parent(destination));
             store.persist(progress.toJson());
             return transfer(files, target, store, progress);
         }
     }
 
-    private JsonNode continueDownload(FileClient files, LocalFileReceiptStore store) throws IOException {
+    private JsonNode continueDownload(FileClient files, LocalReceiptStore store) throws IOException {
         var progress = FileRangeCheckpoint.fromJson(store.load());
         if (!location.equals(progress.version().location()) || progress.start() != 0
                 || progress.stop() != progress.version().size()) {
@@ -66,7 +66,7 @@ record FileDownloadCommand(FileLocation location, Path destination, Path checkpo
             throw new IOException("FILE resume requires the existing regular destination");
         }
         try (var target = FileChannel.open(destination, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
-                var ownership = LocalFileReceiptStore.acquire(target)) {
+                var ownership = LocalReceiptStore.acquire(target)) {
             long size = target.size();
             long unconfirmed = size - progress.nextOffset();
             if (unconfirmed < 0 || size > progress.stop() || unconfirmed > windowBytes) {
@@ -80,7 +80,7 @@ record FileDownloadCommand(FileLocation location, Path destination, Path checkpo
         }
     }
 
-    private JsonNode transfer(FileClient files, FileChannel target, LocalFileReceiptStore store,
+    private JsonNode transfer(FileClient files, FileChannel target, LocalReceiptStore store,
             FileRangeCheckpoint progress) throws IOException {
         var output = Channels.newOutputStream(target);
         while (!progress.complete()) {
