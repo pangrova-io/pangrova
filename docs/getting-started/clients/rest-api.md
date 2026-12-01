@@ -412,6 +412,23 @@ cancellation requests are scoped to the submitting principal.
 `GET /v1/query/{queryId}/state?history=true` reads diagnostic history and returns
 only `query_id` and the recorded `state`.
 
+The Java SDK exposes this exact diagnostic observation separately from the live
+query handle:
+
+```java
+try (var client = PangrovaRestClient.builder().coordinatorHost("localhost").build()) {
+    QueryHistoryStatus history = client.queryDiagnostics().history(queryId);
+    System.out.println(history.state());
+}
+```
+
+It reads the selected query with one bounded request (64 KiB maximum metadata
+response), through the existing authenticated REST ingress. It neither waits for
+a live owner nor recovers a signed receipt, and it does not automatically replay a
+failed request. The immutable history response has no result endpoint, live
+version, physical drain assertion, or authority to read query data, including
+when the recorded state is terminal.
+
 #### Recover a signed receipt
 
 After `QUERY_OWNER_UNAVAILABLE`, call

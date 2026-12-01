@@ -11,6 +11,22 @@ import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.persistence.table.api.provider.TableControlRegistrationTransaction;
+import org.pangrova.persistence.security.postgresql.policy.JdbcRoleStore;
+import org.pangrova.query.dispatch.StatementExecutionContext;
+import org.pangrova.query.session.SessionTableNames;
+import org.pangrova.parser.syntax.AntlrSqlParser;
+import org.pangrova.parser.api.ast.statement.CreateTableStatement;
+import org.pangrova.planner.metadata.TableDeclarationCompiler;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.security.api.enums.Privilege;
+import org.pangrova.security.api.identity.UserIdentity;
+import org.pangrova.security.policy.authorization.DynamicRbacAccessControl;
+import org.pangrova.table.api.ownership.TableControlStore;
+import org.pangrova.table.api.identity.CatalogDeploymentIdentity;
+import org.pangrova.table.config.TableControlSettings;
+import org.pangrova.table.registration.TableRegistrations;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
@@ -56,12 +72,16 @@ public final class PaimonAuthoritativeCatalogFactory {
     private final JdbcPaimonCatalogAuthority.Security security;
     private final JdbcPaimonRetainedPublications retained;
     private final PostgresCatalogDeploymentRepository catalogs;
+    private final TableControlRegistrationTransaction registrations;
+    private final AntlrSqlParser createParser = new AntlrSqlParser();
 
     private PaimonAuthoritativeCatalogFactory(DataSource data, SecretResolver secrets,
-            CurrentModelAuthority models, PaimonCatalogFormat format) {
+            CurrentModelAuthority models, PaimonCatalogFormat format,
+            TableControlRegistrationTransaction registrations) {
         this.data = Objects.requireNonNull(data);
         this.secrets = Objects.requireNonNull(secrets);
         this.format = Objects.requireNonNull(format);
+        this.registrations = Objects.requireNonNull(registrations);
         security = new JdbcPaimonCatalogAuthority.Security(new JdbcExecutionTransactionFence(), models,
                 CoordinatorTableWriteAuthority.create(), format::verifyTarget, format::verifyPlannedAppend);
         retained = new JdbcPaimonRetainedPublications(data);
@@ -70,11 +90,15 @@ public final class PaimonAuthoritativeCatalogFactory {
 
     /** Select the actual bundled format service; no required dependency for a deployment without that plugin. */
     public static Optional<PaimonAuthoritativeCatalogFactory> discover(DataSource data, SecretResolver secrets,
-            CurrentModelAuthority models, ClassLoader loader) {
+            CurrentModelAuthority models, ClassLoader loader, TableControlStore control) {
         var installed = ServiceLoader.load(PaimonCatalogFormat.class, loader).stream().toList();
         if (installed.size() > 1) throw new IllegalStateException("Duplicate authoritative Paimon format services");
-        return installed.isEmpty() ? Optional.empty()
-                : Optional.of(new PaimonAuthoritativeCatalogFactory(data, secrets, models, installed.get(0).get()));
+        if (installed.isEmpty()) return Optional.empty();
+        if (!(control instanceof TableControlRegistrationTransaction registrations)) {
+            throw new IllegalStateException("Authoritative Paimon requires the installed atomic table registry");
+        }
+        return Optional.of(new PaimonAuthoritativeCatalogFactory(data, secrets, models, installed.get(0).get(),
+                registrations));
     }
 
     /** Borrow the existing host authority for private Dataset qualification, not a serving catalog. */
@@ -197,7 +221,52 @@ public final class PaimonAuthoritativeCatalogFactory {
          * Post-admission metadata operation, like the managed-source create port. No external object
          * is registered or adopted. The owner reserves a new physical table root and immutable SDK declaration.
          */
-        public Created create(String tenant, ConnectorTableMetadata definition) {
+        public Created create(StatementExecutionContext context) {
+            var session = Objects.requireNonNull(context.session(), "live statement session");
+            var state = Objects.requireNonNull(context.stateMachine(), "live statement state");
+            var actor = session.userIdentity();
+            var owner = state.journalGrant();
+            if (!foregroundCreate(session) || !state.isOwnedBy(actor.principal()) || !state.hasJournalOwnership()
+                    || owner == null || !context.queryId().equals(session.queryId())
+                    || !context.queryId().equals(owner.executionId())
+                    || !session.tenantId().equals(state.getTenantId()) || !state.hasConnectorAuthority()
+                    || session.queryAuthority().orElse(null) != state.connectorAuthority()
+                    || !TableControlSettings.fromSystemProperties().enabled()) {
+                throw new SecurityException("Authoritative Paimon CREATE requires its exact live foreground statement");
+            }
+            try (var operation = state.connectorAuthority().enterOperation()) {
+                String sql = state.getSql();
+                if (sql == null || !(createParser.parse(sql) instanceof CreateTableStatement statement)
+                        || !ordinaryCreate(statement)) {
+                    throw new IllegalArgumentException("Expected one explicit ordinary Paimon CREATE TABLE statement");
+                }
+                var target = SessionTableNames.resolveTableRef(statement.tableName().parts(), session);
+                if (!deployment.catalog().equals(target.catalog())) {
+                    throw new SecurityException("Original CREATE belongs to another catalog");
+                }
+                var definition = TableDeclarationCompiler.compile(new SchemaTableName(target.schema(), target.table()),
+                        statement);
+                return createAdmitted(owner, actor, session.tenantId(), sql, definition);
+            }
+        }
+
+        private static boolean foregroundCreate(org.pangrova.query.api.session.QuerySession session) {
+            return session.userIdentity() != null && session.tenantId() != null && !session.tenantId().isBlank()
+                    && !session.internalMaterializationExecution() && session.stageImportWrite().isEmpty()
+                    && session.snapshotReadFence().isEmpty() && session.sourceSnapshots().isEmpty()
+                    && session.sourceIncrementalRanges().isEmpty() && session.queryAuthority().isPresent();
+        }
+
+        private static boolean ordinaryCreate(CreateTableStatement statement) {
+            return statement.tableName().parts().size() == 3 && !statement.ifNotExists()
+                    && statement.primaryKeyColumns().isEmpty() && statement.sortColumns().isEmpty()
+                    && !statement.useZOrder() && statement.comment().isEmpty()
+                    && statement.columns().stream().allMatch(column -> column.nullable()
+                            && column.defaultValue().isEmpty() && column.embeddingSpec().isEmpty());
+        }
+
+        private Created createAdmitted(ExecutionAnchor owner, UserIdentity actor, String tenant, String sql,
+                ConnectorTableMetadata definition) {
             var descriptor = current(deployment);
             var name = definition.table();
             if (!canonicalName(name.schema()) || !canonicalName(name.table())) {
@@ -209,12 +278,33 @@ public final class PaimonAuthoritativeCatalogFactory {
             var catalog = resolved(descriptor, tenant);
             var source = new PaimonRetainedPublication.Root(deployment, tenant, table, "main", name.schema(),
                     name.table(), format.scope(catalog, root), 0, seed.fingerprint());
-            UUID revision = jdbc.createInitial(source, seed, (declaration, expected) -> {
+            UUID revision = jdbc.createInitial(owner, actor, sql, source, seed, (declaration, expected) -> {
                 if (!expected.scope().equals(format.scope(declaration.properties(), expected.scope().tableRoot()))) {
                     throw new SecurityException("Paimon table registration differs from the current catalog route");
                 }
-            });
+            }, initialRegistration());
             return new Created(source, revision);
+        }
+
+        private JdbcPaimonCatalogAuthority.InitialRegistration initialRegistration() {
+            return new JdbcPaimonCatalogAuthority.InitialRegistration() {
+                @Override public void authorize(java.sql.Connection connection, PaimonRetainedPublication.Root root,
+                        UserIdentity actor) throws java.sql.SQLException {
+                    var subject = JdbcRoleStore.read(connection, actor.principal(), actor.groups());
+                    DynamicRbacAccessControl.requireTableGrant(actor, subject.grants(), deployment.catalog(),
+                            root.schema(), root.table(), Privilege.CREATE_TABLE);
+                }
+
+                @Override public void register(java.sql.Connection connection, PaimonRetainedPublication.Root root,
+                        UserIdentity actor) throws java.sql.SQLException {
+                    var identity = new TableIdentity("PAIMON", root.tableUuid().toString(), root.scope().tableRoot(),
+                            root.schemaFingerprint());
+                    var record = TableRegistrations.freshCreatedRecord(deployment.catalog(), root.schema(),
+                            root.table(), actor.principal(), identity, java.time.Instant.now(),
+                            new CatalogDeploymentIdentity(deployment.incarnation(), deployment.revision()));
+                    registrations.insertFresh(connection, record);
+                }
+            };
         }
 
         /** Planning after ordinary metadata authorization; the existing journal seals these exact output bytes. */

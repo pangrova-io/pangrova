@@ -209,7 +209,7 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
      * only a direct projection of that source column can carry the predicate
      * into the definition result.
      */
-    private static PartitionAlignment partitionAlignment(PlannedQuery planned) {
+    static PartitionAlignment partitionAlignment(PlannedQuery planned) {
         PartitionAlignmentShape shape = planned.isAppendOnlyScanCompatible()
                 ? PartitionAlignmentShape.SCAN
                 : planned.isPartitionLocalAggregate()

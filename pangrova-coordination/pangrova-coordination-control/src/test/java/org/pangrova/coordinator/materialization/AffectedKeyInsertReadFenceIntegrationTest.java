@@ -259,13 +259,18 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
     private static void runAdmissions(Fixture fixture, PhysicalTableRef base, PhysicalTableRef destination,
             boolean enrolled, MaterializationRuntimeQualification runtime) throws Exception {
         var sourceTable = fixture.sdk().createTable(TableIdentifier.of("raw", "events"), RAW,
-                PartitionSpec.unpartitioned(), Map.of("format-version", "2"));
+                runtime.partitionRetained() ? PartitionSpec.builderFor(RAW).identity("group_key").build()
+                        : PartitionSpec.unpartitioned(), Map.of("format-version", "2"));
         var baseTable = fixture.sdk().createTable(TableIdentifier.of(base.schema(), base.table()), AGG,
                 PartitionSpec.unpartitioned(), Map.of("format-version", "2"));
         fixture.sdk().createTable(TableIdentifier.of(destination.schema(), destination.table()), AGG,
                 PartitionSpec.unpartitioned(), Map.of("format-version", "2"));
-        var originalFile = rawFile(sourceTable, 1, "x", 4);
-        sourceTable.newAppend().appendFile(originalFile).commit();
+        var initialFiles = runtime.partitionRetained() ? PartitionRetainedReadFixture.initialSource(sourceTable)
+                : List.of(rawFile(sourceTable, 1, "x", 4));
+        var originalFile = initialFiles.get(0);
+        var append = sourceTable.newAppend();
+        initialFiles.forEach(append::appendFile);
+        append.commit();
         fixture.adopt("raw", "events");
         fixture.adopt(base.schema(), base.table());
         fixture.adopt(destination.schema(), destination.table());
@@ -293,8 +298,8 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
         var header = MaterializationObject.creating(object, SuspendedPublicationFixture.kind(runtime), IncarnationId.random(),
                 principal, SecurityMode.DEFINER,
                 runtime.scheduledClaim() ? RefreshMode.FULL : RefreshMode.INCREMENTAL,
-                runtime.scheduledClaim()
-                        ? Optional.empty() : Optional.of(StrategyId.AFFECTED_KEY), Instant.now());
+                runtime.scheduledClaim() ? Optional.empty() : Optional.of(runtime.partitionRetained()
+                        ? StrategyId.PARTITION_REPLACE : StrategyId.AFFECTED_KEY), Instant.now());
         var validated = fixture.compile(sql(), fixture.actor(), access);
         var definition = runtime == MaterializationRuntimeQualification.SOURCE_FRESHNESS
                 ? MaterializationFreshnessFixture.definition(fixture, object, header.kind(), sql(), access)
@@ -316,8 +321,15 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
         var initialId = AttemptId.random();
         var observed = provider.describeExactSelected(SOURCE, TENANT, fixture.selected("raw", "events"),
                 definition.policySnapshot().fingerprints().get(SOURCE));
+        if (runtime.fullRetained()) {
+            FullRetainedReadFixture.exercise(new FullRetainedReadFixture.Context(
+                    fixture, repository, provider, store, header, definition, base),
+                    lease.epoch(), command, observed, sourceTable, originalFile, access, runtime);
+            return;
+        }
         var initial = provider.pin(SOURCE, TENANT, observed, initialId.value().toString());
-        var full = reserve(repository, fixture, header, definition, initialId, initial, Optional.empty(), base,
+        var full = reserve(repository, fixture, header, definition,
+                new ReservationInput(initialId, observed, RefreshKind.FULL, Optional.empty(), base),
                 new ReservationFence(lease.epoch(), UUID.randomUUID().toString(), Optional.empty(), command), List.of(initial));
         var strategy = new FullRefreshStrategyFactory().create().plan(new RefreshContext(definition, Optional.empty(),
                 full.attempt().sourceVector(), base, Map.of(), Optional.empty(),
@@ -327,16 +339,18 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
         var deployment = RetainedCatalogDeployment.open(fixture.registry(), LAKE, TENANT);
         var reads = Map.of(key("raw", "events"), Fixture.retained(data, deployment));
         Allocation allocated;
-        if (runtime.fullRuntime()) {
+        if (runtime.fullRuntime() && !runtime.partitionRetained()) {
             allocated = RetainedMaterializationSchedulerFixture.full(
                     new RetainedMaterializationSchedulerFixture.Input(fixture, full, definition, strategy, provider,
-                            initial, store), access, sourceTable, originalFile, runtime == MaterializationRuntimeQualification.BASE_ONLY);
+                            initial, store), access, sourceTable, originalFile, runtime == MaterializationRuntimeQualification.BASE_ONLY, null);
         } else {
             allocated = allocate(fixture, full, strategy, provider, initial, Optional.empty(), reads, access);
             if (enrolled) admitConcurrently(fixture.db(), store, allocated.admission());
         }
-        var file = aggregateFile(baseTable, "x", 1, 4);
-        byte[] fragment = ("[" + ContentFileParser.toJson(file, baseTable.spec()) + "]").getBytes(StandardCharsets.UTF_8);
+        var baseFiles = runtime.partitionRetained() ? PartitionRetainedReadFixture.initialBase(baseTable)
+                : List.of(aggregateFile(baseTable, "x", 1, 4));
+        byte[] fragment = ("[" + baseFiles.stream().map(file -> ContentFileParser.toJson(file, baseTable.spec()))
+                .collect(java.util.stream.Collectors.joining(",")) + "]").getBytes(StandardCharsets.UTF_8);
         var intent = intent(full, allocated, List.of(fragment));
         assertThat(journal.recordIntent(intent)).isEqualTo(WriteCommitState.PENDING);
         assertThat(journal.tryBeginPublication(intent, full.anchor().fencingToken())).isTrue();
@@ -362,12 +376,18 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
             assertThat(store.admit(allocated.admission())).isEqualTo(MaterializationPlanAdmissionStore.Outcome.REPLAYED);
             var changed = allocated.admission();
             var differentPlan = new MaterializationPlanAdmission(changed.attempt(), changed.owner(), changed.sourceVectorHash(),
-                    "1".repeat(64), changed.affectedMembershipSha256(), changed.read(), changed.base(), changed.output());
+                    "1".repeat(64), changed.affectedMembershipSha256(), changed.connectorInterval(), changed.read(), changed.base(), changed.output());
             assertThatThrownBy(() -> store.admit(differentPlan)).hasMessageContaining("Conflicting immutable");
         } else {
             assertThatThrownBy(() -> store.admit(allocated.admission())).hasMessageContaining("admit materialization plan");
         }
         provider.unpin(initial);
+        if (runtime.partitionRetained()) {
+            PartitionRetainedReadFixture.exercise(new PartitionRetainedReadFixture.Context(fixture, repository,
+                    provider, store, definition, published.generation(), destination, lease.epoch()),
+                    sourceTable, baseTable, initialFiles, observed, runtime);
+            return;
+        }
         if (runtime == MaterializationRuntimeQualification.SOURCE_FRESHNESS) {
             MaterializationFreshnessFixture.verify(fixture, repository, published.generation(), sourceTable, access);
             return;
@@ -444,8 +464,9 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
             var basePin = provider.pin(baseSource, TENANT, baseSnapshot, id.value().toString());
             try (var drain = MaterializationRetainedExecutionDrainFixture.open(fixture.db(), runtime)) {
                 var header = repository.findObject(published.object()).orElseThrow();
-                var next = reserve(repository, fixture, header, definition, id, target, Optional.of(published),
-                        destination, new ReservationFence(epoch,
+                var next = reserve(repository, fixture, header, definition,
+                        new ReservationInput(id, targetSnapshot, RefreshKind.INCREMENTAL_AFFECTED_KEY,
+                                Optional.of(published), destination), new ReservationFence(epoch,
                                 drain == null ? UUID.randomUUID().toString() : drain.incarnation(), Optional.empty(), CommandId.random()), List.of(target));
                 repository.pinReader(new ReaderPin(published.id(), ReaderId.refreshAttempt(id),
                         "materialization-attempt:" + id.value(), Instant.now().plusSeconds(900), Instant.now()));
@@ -515,14 +536,20 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
         }
     }
 
+    record ReservationInput(AttemptId id, org.pangrova.connector.api.materialization.SourceSnapshotRef target,
+            RefreshKind kind, Optional<Generation> base, PhysicalTableRef destination) {}
+
     static Reserved reserve(JdbcMaterializationRepository repository, Fixture fixture, MaterializationObject header,
-            DefinitionRevision definition, AttemptId id, PinnedSource target, Optional<Generation> base,
-            PhysicalTableRef destination, ReservationFence owner, List<PinnedSource> pins) {
+            DefinitionRevision definition, ReservationInput input, ReservationFence owner, List<PinnedSource> pins) {
+        var id = input.id();
+        var target = input.target();
+        var kind = input.kind();
+        var base = input.base();
+        var destination = input.destination();
         var anchor = new JdbcExecutionAnchorStore(fixture.db()).tryAcquire(fixture.actor().queryId(), "fixture-owner",
                 owner.incarnation(), Duration.ofMinutes(15)).orElseThrow();
         var now = Instant.now();
-        var vector = new SourceVector(Map.of(SOURCE, target.snapshot()), 1);
-        var kind = base.isPresent() ? RefreshKind.INCREMENTAL_AFFECTED_KEY : RefreshKind.FULL;
+        var vector = new SourceVector(Map.of(SOURCE, target), 1);
         var generation = Generation.candidate(GenerationId.random(), header.id(), header.incarnation(), definition.revision(), id,
                 base.map(Generation::id), destination, kind, vector, now);
         var fence = new ExecutionFence(anchor.executionId(), owner.epoch(), now.plusSeconds(600));
@@ -574,7 +601,7 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
         var output = new MaterializationAdmissionEvidence.AllocatedOutput(handle, wire, receipt);
         var protectedInput = new MaterializationAdmissionEvidence.ProtectedInput(fixture.registry(), selected,
                 new MaterializationAdmissionEvidence.SnapshotInput(fence, compiled.plan(), compiled.compiler()),
-                provider, target, base);
+                provider, target, base, Optional.empty());
         return new Allocation(MaterializationAdmissionEvidence.capture(reserved.attempt(), plan, reserved.anchor(),
                 protectedInput, output), output);
     }
@@ -740,6 +767,14 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
             return connector.bindRead(session, connector.getPhysicalTableHandle(session, new SchemaTableName(schema, name)));
         }
 
+        ConnectorReadSelection selectedAt(String schema, String name, long snapshot) {
+            var session = connectorSession(schema);
+            var connector = registry.metadataForQuery(LAKE, session);
+            var selected = connector.getPhysicalTableHandle(session, new SchemaTableName(schema, name))
+                    .withTimeTravelSnapshot(Long.toString(snapshot));
+            return connector.bindRead(session, selected);
+        }
+
         void adopt(String schema, String name) {
             var session = connectorSession(schema);
             var connector = registry.metadataForQuery(LAKE, session);
@@ -849,8 +884,14 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
 
     private static DataFile write(Table table, GenericRecord row) throws IOException {
         var output = table.io().newOutputFile(table.location() + "/data/" + UUID.randomUUID() + ".parquet");
-        var writer = Parquet.writeData(output).schema(table.schema()).createWriterFunc(GenericParquetWriter::create)
-                .withSpec(table.spec()).build();
+        var builder = Parquet.writeData(output).schema(table.schema()).createWriterFunc(GenericParquetWriter::create)
+                .withSpec(table.spec());
+        if (table.spec().isPartitioned()) {
+            var partition = new org.apache.iceberg.PartitionKey(table.spec(), table.schema());
+            partition.partition(row);
+            builder.withPartition(partition);
+        }
+        var writer = builder.build();
         try (writer) {
             writer.write(row);
         }

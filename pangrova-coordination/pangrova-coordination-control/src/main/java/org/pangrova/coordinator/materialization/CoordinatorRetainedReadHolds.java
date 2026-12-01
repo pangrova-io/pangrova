@@ -13,10 +13,12 @@ import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Selection;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRetainedReadHoldStore;
+import org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors;
 
 import java.util.Objects;
+import java.util.Optional;
 
-/** Private connector acquisition edge for the durable three-role retained-input cohort. */
+/** Private connector acquisition edge for the durable retained-input cohort. */
 final class CoordinatorRetainedReadHolds {
     private final CatalogRegistry catalogs;
     private final MaterializationRetainedReadHoldStore store;
@@ -43,7 +45,10 @@ final class CoordinatorRetainedReadHolds {
                 selected.schemaIdentity().orElseThrow().tableIdentity());
         deployment.verifyCurrent();
         return new Selection(role, source, expected, selected.snapshotId().orElseThrow(),
-                selected.sourceIdentity(), identity);
+                selected.sourceIdentity(), identity, scope.recordsRelationKey(role)
+                        ? Optional.of(PlanningSnapshotSelectors.tableKey(
+                                source.catalog(), source.schema(), source.table()))
+                        : Optional.empty());
     }
 
     MaterializationRetainedReadHoldStore.Outcome reserve(MaterializationRetainedReadHolds reservation) {

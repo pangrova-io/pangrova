@@ -314,3 +314,22 @@ V224 records the independently validated physical scalar source owner and
 canonical source-authority header SHA-256 in the existing generation manifest.
 It requires both witnesses only for the current v4 semantic scalar writer;
 historical and Native manifests remain unwitnessed rather than being relabeled.
+
+V225 extends the existing private retained-read authority to the exact
+single-source Iceberg FULL shape: one original TARGET member, no physical
+base, and the immutable canonical planner relation key. The original V199
+admission and V204 execution drain govern the same membership before task
+issuance and V205 completes only after its exact connector release receipt.
+Existing three-role identities and receipts remain untouched; unresolved
+pre-admission acquisition is not inferred to have drained. No public Native
+route or physical data reclamation is introduced.
+
+V226 extends the same private retained authority to exact single-source
+Iceberg partition replacement. The original target, before and physical base
+members remain held; only the target and base own planner relation keys.
+An immutable connector interval plan/proof receipt is distinct from affected-key
+membership. Original V199 admission independently matches the canonical snapshot
+scan set, V204 retains actual issuance/drain, and V205 requires every original
+member receipt. Existing FULL and affected-key data remain unchanged without
+backfilled proof. This does not activate a public Native route or physical
+data reclamation.

@@ -71,40 +71,43 @@ void validateHeader(const Header& header) {
   }
 }
 
-void writeU32(std::ostream& output, uint32_t value) {
-  for (int shift = 0; shift < 32; shift += 8) {
-    output.put(static_cast<char>((value >> shift) & 0xff));
+template <typename UInt>
+void writeLittleEndian(std::ostream& output, UInt value) {
+  std::array<char, sizeof(UInt)> bytes{};
+  for (size_t index = 0; index < bytes.size(); ++index) {
+    bytes[index] = static_cast<char>((value >> (index * 8)) & 0xff);
   }
+  output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+}
+
+template <typename UInt>
+UInt readLittleEndian(std::istream& input, const char* context) {
+  std::array<char, sizeof(UInt)> bytes{};
+  input.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+  if (!input) {
+    throw std::runtime_error(std::string("Truncated BM25 statistics: ") + context);
+  }
+  UInt value = 0;
+  for (size_t index = 0; index < bytes.size(); ++index) {
+    value |= static_cast<UInt>(static_cast<unsigned char>(bytes[index])) << (index * 8);
+  }
+  return value;
+}
+
+void writeU32(std::ostream& output, uint32_t value) {
+  writeLittleEndian(output, value);
 }
 
 void writeU64(std::ostream& output, uint64_t value) {
-  for (int shift = 0; shift < 64; shift += 8) {
-    output.put(static_cast<char>((value >> shift) & 0xff));
-  }
+  writeLittleEndian(output, value);
 }
 
 uint32_t readU32(std::istream& input, const char* context) {
-  uint32_t value = 0;
-  for (int shift = 0; shift < 32; shift += 8) {
-    const int byte = input.get();
-    if (byte == std::char_traits<char>::eof()) {
-      throw std::runtime_error(std::string("Truncated BM25 statistics: ") + context);
-    }
-    value |= static_cast<uint32_t>(static_cast<unsigned char>(byte)) << shift;
-  }
-  return value;
+  return readLittleEndian<uint32_t>(input, context);
 }
 
 uint64_t readU64(std::istream& input, const char* context) {
-  uint64_t value = 0;
-  for (int shift = 0; shift < 64; shift += 8) {
-    const int byte = input.get();
-    if (byte == std::char_traits<char>::eof()) {
-      throw std::runtime_error(std::string("Truncated BM25 statistics: ") + context);
-    }
-    value |= static_cast<uint64_t>(static_cast<unsigned char>(byte)) << shift;
-  }
-  return value;
+  return readLittleEndian<uint64_t>(input, context);
 }
 
 void writeHeader(
@@ -228,16 +231,25 @@ class ShardReader final {
   void advance() {
     if (read_count_ == header_.term_count) {
       has_value_ = false;
-      if (streamOffset(input_, "term section") != header_.index_offset
+      if (term_offset_ != header_.index_offset
+          || streamOffset(input_, "term section") != term_offset_
           || index_.peek() != std::char_traits<char>::eof() || index_.bad()) {
         throw std::runtime_error("BM25 statistics sparse index or trailing bytes are invalid");
       }
       return;
     }
-    const uint64_t offset = streamOffset(input_, "term entry");
+    // The term cursor only performs exact sequential reads. Derive the
+    // current offset from those admitted bytes instead of seeking/telling
+    // the buffered file stream for each vocabulary entry. The serialized
+    // sparse index and actual final stream position independently verify it.
+    const uint64_t offset = term_offset_;
+    constexpr uint64_t fixed_bytes = sizeof(uint32_t) + sizeof(uint64_t);
+    if (offset > header_.index_offset || header_.index_offset - offset <= fixed_bytes) {
+      throw std::runtime_error("BM25 statistics term length is outside safe bounds");
+    }
     const auto length = readU32(input_, "term length");
-    if (length == 0 || length > kMaxTermBytes || offset > header_.index_offset
-        || 12 + static_cast<uint64_t>(length) > header_.index_offset - offset) {
+    if (length == 0 || length > kMaxTermBytes
+        || static_cast<uint64_t>(length) > header_.index_offset - offset - fixed_bytes) {
       throw std::runtime_error("BM25 statistics term length is outside safe bounds");
     }
     next_.resize(length);
@@ -249,6 +261,7 @@ class ShardReader final {
     }
     current_.swap(next_);
     if (read_count_ % kIndexStride == 0) validateBlock(offset);
+    term_offset_ = offset + fixed_bytes + length;
     ++read_count_;
     has_value_ = true;
   }
@@ -284,6 +297,7 @@ class ShardReader final {
   OwnerString current_;
   OwnerString next_;
   uint64_t read_count_{0};
+  uint64_t term_offset_{kHeaderBytes};
   uint64_t frequency_{0};
   bool has_value_{false};
 };
@@ -345,6 +359,67 @@ MappedTerm readMappedTerm(
     throw std::runtime_error("BM25 statistics document frequency is invalid");
   }
   return MappedTerm{term, frequency};
+}
+
+uint64_t sparseResidentBase(const Header& header, size_t entry_bytes, uint64_t limit) {
+  if (header.block_count > std::numeric_limits<uint64_t>::max() / entry_bytes) {
+    throw std::runtime_error("BM25 sparse index size overflows");
+  }
+  const uint64_t resident = checkedAdd(sizeof(Bm25CorpusStats),
+      header.block_count * entry_bytes, "sparse index entries");
+  if (resident > limit || header.block_count > std::numeric_limits<size_t>::max()) {
+    throw std::runtime_error("BM25 corpus statistics exceed memory reservation");
+  }
+  return resident;
+}
+
+// Both the pre-admission sizing pass and the admitted load validate the exact
+// immutable body and serialized sparse index. Only the latter owns block keys.
+template <typename BlockConsumer>
+uint64_t inspectMappedCorpus(const uint8_t* data, size_t size, const Header& header,
+    uint64_t resident, uint64_t limit, BlockConsumer&& acceptBlock) {
+  uint64_t term_offset = kHeaderBytes;
+  uint64_t index_offset = header.index_offset;
+  uint64_t blocks = 0;
+  std::string_view previous;
+  for (uint64_t ordinal = 0; ordinal < header.term_count; ++ordinal) {
+    const uint64_t entry_offset = term_offset;
+    const auto entry = readMappedTerm(data, header.index_offset, term_offset,
+        header.document_count);
+    if (!previous.empty() && entry.term <= previous) {
+      throw std::runtime_error("BM25 statistics terms are not strictly ordered");
+    }
+    if (ordinal % kIndexStride == 0) {
+      resident = checkedAdd(resident, entry.term.size(), "sparse index term");
+      if (resident > limit) {
+        throw std::runtime_error("BM25 corpus statistics exceed memory reservation");
+      }
+      const uint64_t length = readMappedInteger(
+          data, size, index_offset, 4, "index term length");
+      if (length == 0 || length > kMaxTermBytes ||
+          index_offset > size || length > size - index_offset) {
+        throw std::runtime_error("BM25 statistics sparse index term is invalid");
+      }
+      std::string_view indexed_term(
+          reinterpret_cast<const char*>(data + index_offset), static_cast<size_t>(length));
+      index_offset += length;
+      const uint64_t file_offset = readMappedInteger(
+          data, size, index_offset, 8, "index file offset");
+      if (indexed_term != entry.term || file_offset != entry_offset) {
+        throw std::runtime_error("BM25 statistics sparse index is inconsistent");
+      }
+      acceptBlock(entry.term, entry_offset, ordinal);
+      ++blocks;
+    }
+    previous = entry.term;
+  }
+  if (term_offset != header.index_offset || blocks != header.block_count) {
+    throw std::runtime_error("BM25 statistics term section is inconsistent");
+  }
+  if (index_offset != size) {
+    throw std::runtime_error("BM25 corpus statistics contain trailing bytes");
+  }
+  return resident;
 }
 
 std::runtime_error systemFailure(const std::string& action) {
@@ -535,9 +610,7 @@ void Bm25CorpusStats::mergeSortedShards(
   checkpoint();
 }
 
-Bm25CorpusStats Bm25CorpusStats::load(
-    const std::string& path,
-    uint64_t max_resident_bytes) {
+Bm25CorpusStats Bm25CorpusStats::mapFile(const std::string& path) {
   const int descriptor = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
   if (descriptor < 0) {
     throw systemFailure("Cannot open BM25 corpus statistics");
@@ -564,76 +637,25 @@ Bm25CorpusStats Bm25CorpusStats::load(
   result.file_descriptor_ = descriptor;
   result.mapped_data_ = static_cast<const uint8_t*>(mapping);
   result.mapped_size_ = size;
-  try {
-    const Header header = readMappedHeader(result.mapped_data_, size);
-    if (header.block_count >
-        std::numeric_limits<uint64_t>::max() / sizeof(BlockEntry)) {
-      throw std::runtime_error("BM25 sparse index size overflows");
-    }
-    uint64_t resident = checkedAdd(
-        sizeof(Bm25CorpusStats),
-        header.block_count * sizeof(BlockEntry), "sparse index entries");
-    if (resident > max_resident_bytes ||
-        header.block_count > std::numeric_limits<size_t>::max()) {
-      throw std::runtime_error("BM25 corpus statistics exceed memory reservation");
-    }
-    result.blocks_.reserve(static_cast<size_t>(header.block_count));
-    uint64_t offset = kHeaderBytes;
-    std::string_view previous;
-    for (uint64_t ordinal = 0; ordinal < header.term_count; ++ordinal) {
-      const uint64_t term_offset = offset;
-      MappedTerm entry = readMappedTerm(
-          result.mapped_data_, header.index_offset, offset,
-          header.document_count);
-      if (!previous.empty() && entry.term <= previous) {
-        throw std::runtime_error("BM25 statistics terms are not strictly ordered");
-      }
-      if (ordinal % kIndexStride == 0) {
-        resident = checkedAdd(resident, entry.term.size(), "sparse index term");
-        if (resident > max_resident_bytes) {
-          throw std::runtime_error(
-              "BM25 corpus statistics exceed memory reservation");
-        }
-        result.blocks_.push_back(BlockEntry{
-            std::string(entry.term), term_offset, ordinal});
-      }
-      previous = entry.term;
-    }
-    if (offset != header.index_offset ||
-        result.blocks_.size() != header.block_count) {
-      throw std::runtime_error("BM25 statistics term section is inconsistent");
-    }
-    for (const auto& expected : result.blocks_) {
-      const uint64_t length = readMappedInteger(
-          result.mapped_data_, size, offset, 4, "index term length");
-      if (length == 0 || length > kMaxTermBytes ||
-          offset > size || length > size - offset) {
-        throw std::runtime_error("BM25 statistics sparse index term is invalid");
-      }
-      std::string_view term(
-          reinterpret_cast<const char*>(result.mapped_data_ + offset),
-          static_cast<size_t>(length));
-      offset += length;
-      const uint64_t file_offset = readMappedInteger(
-          result.mapped_data_, size, offset, 8, "index file offset");
-      if (term != expected.first_term ||
-          file_offset != expected.file_offset) {
-        throw std::runtime_error("BM25 statistics sparse index is inconsistent");
-      }
-    }
-    if (offset != size) {
-      throw std::runtime_error("BM25 corpus statistics contain trailing bytes");
-    }
-    result.document_count_ = header.document_count;
-    result.total_document_length_ = header.total_document_length;
-    result.term_count_ = header.term_count;
-    result.resident_bytes_ = resident;
-    ::madvise(mapping, size, MADV_RANDOM);
-    return result;
-  } catch (...) {
-    result.release();
-    throw;
-  }
+  return result;
+}
+
+Bm25CorpusStats Bm25CorpusStats::load(
+    const std::string& path,
+    uint64_t max_resident_bytes) {
+  auto result = mapFile(path);
+  const Header header = readMappedHeader(result.mapped_data_, result.mapped_size_);
+  const uint64_t base = sparseResidentBase(header, sizeof(BlockEntry), max_resident_bytes);
+  result.blocks_.reserve(static_cast<size_t>(header.block_count));
+  result.resident_bytes_ = inspectMappedCorpus(result.mapped_data_, result.mapped_size_,
+      header, base, max_resident_bytes, [&](std::string_view term, uint64_t offset, uint64_t ordinal) {
+        result.blocks_.push_back(BlockEntry{std::string(term), offset, ordinal});
+      });
+  result.document_count_ = header.document_count;
+  result.total_document_length_ = header.total_document_length;
+  result.term_count_ = header.term_count;
+  ::madvise(const_cast<uint8_t*>(result.mapped_data_), result.mapped_size_, MADV_RANDOM);
+  return result;
 }
 
 uint64_t Bm25CorpusStats::documentCountFromDisk(const std::string& path) {
@@ -645,8 +667,15 @@ uint64_t Bm25CorpusStats::documentCountFromDisk(const std::string& path) {
 }
 
 uint64_t Bm25CorpusStats::residentBytesFromDisk(const std::string& path) {
-  return Bm25CorpusStats::load(
-      path, std::numeric_limits<uint64_t>::max()).residentBytes();
+  // ParsedArtifactCache has not yet reserved the payload's memory at this point.
+  // Validate and size the same file without allocating the sparse block vector
+  // or its copied terms. The admitted load builds that payload separately.
+  auto mapped = mapFile(path);
+  const Header header = readMappedHeader(mapped.mapped_data_, mapped.mapped_size_);
+  constexpr uint64_t limit = std::numeric_limits<uint64_t>::max();
+  const uint64_t base = sparseResidentBase(header, sizeof(BlockEntry), limit);
+  return inspectMappedCorpus(mapped.mapped_data_, mapped.mapped_size_, header, base, limit,
+      [](std::string_view, uint64_t, uint64_t) {});
 }
 
 Bm25CorpusStats::~Bm25CorpusStats() {

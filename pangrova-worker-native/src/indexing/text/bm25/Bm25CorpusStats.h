@@ -70,6 +70,7 @@ class Bm25CorpusStats final {
   };
 
   Bm25CorpusStats() = default;
+  static Bm25CorpusStats mapFile(const std::string& path);
   void release() noexcept;
 
   uint64_t document_count_{0};

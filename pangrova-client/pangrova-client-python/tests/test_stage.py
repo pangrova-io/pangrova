@@ -169,6 +169,8 @@ class StageClientTest(unittest.TestCase):
             FileEntry.from_wire(location, body | {"immutableVersionId": "other"}, head_observed=True)
         source = StageSource.from_entry(FileEntry.from_wire(location, body, head_observed=True))
         request = StageImportRequest.expected_exact(str(uuid4()), str(uuid4()), str(uuid4()), (source,))
+        restored = StageImportRequest.from_wire(request.to_wire())
+        self.assertEqual(restored, request)
         fixture = CoordinatorFixture()
         observed = []
         def response(method, path, payload):
@@ -178,7 +180,7 @@ class StageClientTest(unittest.TestCase):
                          "failureCode": "STAGE_SOURCE_VERSION_CHANGED"}
         fixture.override = response
         with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
-            status = StageClient(client).submit_import(request)
+            status = StageClient(client).submit_import(restored)
             self.assertTrue(status.terminal)
             self.assertEqual(status.failure_code, "STAGE_SOURCE_VERSION_CHANGED")
         self.assertEqual(observed, [{"importId": request.import_id, "stageId": request.stage_id,
@@ -189,6 +191,7 @@ class StageClientTest(unittest.TestCase):
                                                      request.destination_table_id, ("a.png",))
         self.assertEqual(current.to_wire()["selection"], {"mode": "DISCOVER_CURRENT", "sources": [
             {"relativePath": "a.png", "immutableVersionId": None, "sizeBytes": None}]})
+        self.assertEqual(StageImportRequest.from_wire(current.to_wire()), current)
         for mode, entries in ((StageSelectionMode.DISCOVER_CURRENT, (source,)),
                               (StageSelectionMode.EXPECTED_EXACT, (StageSource("b.pdf"),)),
                               (StageSelectionMode.EXPECTED_EXACT, (source, source))):
@@ -197,6 +200,23 @@ class StageClientTest(unittest.TestCase):
         for bad in (("null", 0), ("version", -1), ("version", True), ("version", 1 << 63), ("version", None)):
             with self.assertRaises(ValueError):
                 StageSource("a.png", *bad)
+
+    def test_stage_request_restore_validates_complete_canonical_shape(self):
+        request = StageImportRequest.expected_exact(str(uuid4()), str(uuid4()), str(uuid4()), (
+            StageSource("b.pdf", "v2", 23), StageSource("a.png", "v1", 19)))
+        wire = request.to_wire()
+        expected = wire["selection"]
+        for malformed in (
+                wire | {"paths": ["a.png"]}, wire | {"importId": None}, wire | {"selection": None},
+                wire | {"selection": expected | {"mode": "CURRENT"}},
+                wire | {"selection": expected | {"sources": []}},
+                wire | {"selection": expected | {"sources": [expected["sources"][0]] * 2}},
+                wire | {"selection": expected | {"sources": [{"relativePath": "a.png", "sizeBytes": 19}]}},
+                wire | {"selection": expected | {"sources": [expected["sources"][0] | {"sizeBytes": True}]}},
+                wire | {"selection": expected | {"sources": [expected["sources"][0] | {"sizeBytes": "19"}]}},
+                wire | {"selection": expected | {"mode": "DISCOVER_CURRENT"}}):
+            with self.subTest(malformed=malformed), self.assertRaises(ValueError):
+                StageImportRequest.from_wire(malformed)
 
     def test_observed_rejection_is_distinct_from_unattempted_sources(self):
         job = str(uuid4())

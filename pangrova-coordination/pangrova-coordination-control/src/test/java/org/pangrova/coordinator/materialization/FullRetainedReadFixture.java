@@ -1,0 +1,158 @@
+package org.pangrova.coordinator.materialization;
+
+import org.apache.iceberg.DataFile;
+import org.apache.iceberg.Table;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.materialization.SourceSnapshotRef;
+import org.pangrova.connector.iceberg.IcebergMaterializationSourceProvider;
+import org.pangrova.materialization.api.domain.AttemptId;
+import org.pangrova.materialization.api.domain.CommandId;
+import org.pangrova.materialization.api.domain.DefinitionRevision;
+import org.pangrova.materialization.api.domain.MaterializationObject;
+import org.pangrova.materialization.api.domain.MaterializationPlanAdmission;
+import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Selection;
+import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Role;
+import org.pangrova.materialization.api.domain.PartitionAlignment;
+import org.pangrova.materialization.api.domain.PhysicalTableRef;
+import org.pangrova.materialization.api.refresh.RefreshContext;
+import org.pangrova.materialization.api.enums.MaterializationEventType;
+import org.pangrova.materialization.strategy.FullRefreshStrategyFactory;
+import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRetainedReadHoldStore;
+import org.pangrova.persistence.materialization.postgresql.JdbcMaterializationPlanAdmissions;
+import org.pangrova.persistence.materialization.postgresql.JdbcMaterializationRepository;
+import org.pangrova.persistence.materialization.postgresql.JdbcMaterializationRetainedReadHolds;
+import org.pangrova.persistence.materialization.postgresql.JdbcMaterializationRetainedReadReleases;
+import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
+import org.pangrova.persistence.query.api.enums.WriteCommitState;
+import org.pangrova.security.policy.authorization.DynamicRbacAccessControl;
+
+import javax.sql.DataSource;
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.pangrova.coordinator.materialization.AffectedKeyInsertReadFenceIntegrationTest.SOURCE;
+
+/** Genuine SDK original hold, protected planning, positive journal retirement and exact CAS release. */
+final class FullRetainedReadFixture {
+    private FullRetainedReadFixture() {}
+
+    record Context(AffectedKeyInsertReadFenceIntegrationTest.Fixture fixture,
+            JdbcMaterializationRepository repository, IcebergMaterializationSourceProvider provider,
+            JdbcMaterializationPlanAdmissions admissions, MaterializationObject header,
+            DefinitionRevision definition, PhysicalTableRef candidate) {}
+
+    static void exercise(Context context, long epoch, CommandId command, SourceSnapshotRef observed,
+            Table sourceTable, DataFile originalFile, DynamicRbacAccessControl access,
+            MaterializationRuntimeQualification mode) throws Exception {
+        var fixture = context.fixture();
+        var repository = context.repository();
+        var provider = context.provider();
+        var admissions = context.admissions();
+        var header = context.header();
+        var definition = context.definition();
+        var candidate = context.candidate();
+        var db = fixture.db();
+        var id = AttemptId.random();
+        try (var drain = MaterializationRetainedExecutionDrainFixture.open(db, mode)) {
+            var full = AffectedKeyInsertReadFenceIntegrationTest.reserve(repository, fixture, header, definition,
+                    new AffectedKeyInsertReadFenceIntegrationTest.ReservationInput(
+                            id, observed, org.pangrova.materialization.api.enums.RefreshKind.FULL,
+                            Optional.empty(), candidate),
+                    new AffectedKeyInsertReadFenceIntegrationTest.ReservationFence(epoch, drain.incarnation(),
+                            Optional.empty(), command), List.of());
+            var pin = drain.acquireFull(fixture, full, SOURCE, observed, fixture.selected("raw", "events"));
+            var hold = new JdbcMaterializationRetainedReadHolds(db).find(id).orElseThrow();
+            assertThat(hold.states()).containsExactlyEntriesOf(Map.of(Role.TARGET,
+                    MaterializationRetainedReadHoldStore.State.HELD));
+            assertThat(hold.reservation().scope().base()).isEmpty();
+            var original = hold.reservation().selection(Role.TARGET);
+            requireCanonicalScope(db, original);
+            long snapshot = original.selectedSnapshot();
+            sourceTable.refresh();
+            String originalTag = tag(pin.pinOwner(), snapshot);
+            assertThat(sourceTable.refs()).containsKey(originalTag).doesNotContainKey(tag(id.value().toString(), snapshot));
+            assertThat(count(db, id, "SELECT count(*) FROM materialization.source_pins WHERE attempt_id=?")).isZero();
+
+            var plan = new FullRefreshStrategyFactory().create().plan(new RefreshContext(definition, Optional.empty(),
+                    full.attempt().sourceVector(), candidate, Map.of(), Optional.empty(), PartitionAlignment.NONE));
+            var allocated = RetainedMaterializationSchedulerFixture.full(
+                    new RetainedMaterializationSchedulerFixture.Input(fixture, full, definition, plan, provider,
+                            pin, admissions), access, sourceTable, originalFile, false, drain::issue);
+            // This fixture proves actual protected scheduler/journal admission, not successful Native work.
+            var journal = new JdbcWriteCommitJournal(db);
+            var intent = AffectedKeyInsertReadFenceIntegrationTest.intent(full, allocated, List.of());
+            assertThat(journal.recordIntent(intent)).isEqualTo(WriteCommitState.PENDING);
+            assertThat(journal.abortBeforePublication(intent, full.anchor().fencingToken())).isTrue();
+            repository.settleAttempt(full.attempt(), full.attempt().fail("cancelled", Instant.now()), full.generation(),
+                    AffectedKeyInsertReadFenceIntegrationTest.event(MaterializationEventType.ATTEMPT_FAILED, header.id()));
+            drain.finish();
+
+            // Lose the actual official JDBC-catalog CAS acknowledgement before confirmation.
+            var releaseStore = new JdbcMaterializationRetainedReadReleases(db);
+            var release = releaseStore.begin(id, Role.TARGET);
+            assertThat(release.confirmed()).isFalse();
+            assertThat(provider.releaseRetainedRead(release.request()).matches(release.request())).isTrue();
+            sourceTable.refresh();
+            assertThat(sourceTable.refs()).doesNotContainKey(originalTag);
+            assertThat(count(db, id, """
+                    SELECT count(*) FROM materialization.retained_read_release_completions WHERE attempt_id=?
+                    """)).isZero();
+            var recovered = new CoordinatorRetainedReadRelease(fixture.registry(),
+                    new JdbcMaterializationRetainedReadReleases(db));
+            var confirmed = recovered.release(id, Role.TARGET);
+            assertThat(confirmed.confirmed()).isTrue();
+            assertThat(confirmed.id()).isEqualTo(release.id());
+            assertThat(recovered.release(id, Role.TARGET)).isEqualTo(confirmed);
+            assertThat(count(db, id, """
+                    SELECT count(*) FROM materialization.retained_read_release_completions WHERE attempt_id=?
+                    """)).isOne();
+            assertThat(count(db, id, "SELECT count(*) FROM materialization.retained_read_releases WHERE attempt_id=?"))
+                    .isOne();
+            assertThat(new JdbcMaterializationRetainedReadHolds(db).find(id).orElseThrow()).isEqualTo(hold);
+            assertThat(count(db, id, "SELECT count(*) FROM materialization.source_pins WHERE attempt_id=?")).isZero();
+            sourceTable.refresh();
+            assertThat(sourceTable.currentSnapshot()).isNotNull();
+            assertThat(sourceTable.snapshot(snapshot)).isNotNull();
+        }
+    }
+
+    private static void requireCanonicalScope(DataSource db, Selection original) throws java.sql.SQLException {
+        var selected = new MaterializationPlanAdmission.SelectedSource(original.readRelationKey().orElseThrow(),
+                original.selectedSnapshot(), original.sourceIdentity(), original.identity().catalogSha256());
+        var exact = new MaterializationPlanAdmission.ReadEvidence("a".repeat(64), List.of(selected));
+        try (var connection = db.getConnection(); var query = connection.prepareStatement(
+                "SELECT materialization.full_retained_read_scope_matches(?,?,?,?,?)")) {
+            query.setBytes(1, exact.canonicalScope());
+            query.setString(2, selected.name());
+            query.setLong(3, selected.snapshot());
+            query.setString(4, selected.sourceIdentity());
+            query.setString(5, selected.catalogSha256());
+            try (var rows = query.executeQuery()) {
+                rows.next();
+                assertThat(rows.getBoolean(1)).isTrue();
+            }
+            query.setString(2, selected.name() + "_different");
+            try (var rows = query.executeQuery()) {
+                rows.next();
+                assertThat(rows.getBoolean(1)).isFalse();
+            }
+        }
+    }
+
+    private static String tag(String pinOwner, long snapshot) {
+        return "pangrova_materialization_" + Sha256Digests.sha256Hex(pinOwner).substring(0, 32) + '_' + snapshot;
+    }
+
+    private static long count(DataSource db, AttemptId attempt, String sql) throws java.sql.SQLException {
+        try (var connection = db.getConnection(); var query = connection.prepareStatement(sql)) {
+            query.setObject(1, attempt.value());
+            try (var rows = query.executeQuery()) {
+                rows.next();
+                return rows.getLong(1);
+            }
+        }
+    }
+}

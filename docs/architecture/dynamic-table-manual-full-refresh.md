@@ -281,36 +281,55 @@ V199 admission before scheduler write-context publication, canonical task
 owner, and historical replay rejection. Later source and base commits remain
 outside the selected physical read scope. This is control-plane evidence,
 not Native query execution or a public strategy activation.
-The private durable retained-read cohort reserves exactly three typed roles
-(TARGET, BEFORE, BASE_PHYSICAL) before physical acquisition. The original
-target and before values must match their attempt and base-generation source
-vectors, and the physical base must match the original admitted publication
-and commit evidence. Each role has its own SDK hold owner, distinct from
-legacy attempt-scoped tags. ACQUIRING is recorded before SDK I/O; only an
-exact non-expiring retained snapshot and matching selected physical identity
-can confirm HELD. An uncertain acquisition is retried with the same owner;
-a confirmed hold is re-observed, not synthesized. The base generation row lock
-and its existing non-expiring reader pin protect collection even by an older
-Coordinator; new collectors also check the unresolved role before physical
-drop. Legacy source sweeps cannot name these independent role tags.
-The public planner and production CTAS selector remain unchanged. This
-private cohort does not dispatch, authorize a new commit, or release any hold.
-A new affected-key admission with all three exact held roles and the original
-live Coordinator work reservation now enrolls a private execution drain ledger
-before the first task can be issued. It retains the original canonical task
-identity and seal, the first positive compact exit receipt per issued task,
-and the exact fenced terminal event. Only the existing actual anchor retirement
-transaction may produce the drain receipt, after the local joined Coordinator
-or recovered predecessor drain, all original issued tasks, and any required
-remote exchange revocation converge. An enrolled no-task execution still needs
-its original permit and positive terminal retirement; a pending remote cleanup
-intent blocks it even without a remote scope. Old-version retirements produce
-no receipt and no historical missing evidence is backfilled. The durable read
-holds and non-expiring base reader remain protected after execution drain.
-Local control-plane tests verify actual SDK holds, PostgreSQL journals and
-retirement, and the no-allocation remote cleanup protocol. Real Native
-execution, allocated remote exchange drain, restart and publication remain
-unqualified. A separate recoverable and positively verified release protocol
-must consume this evidence before the role tags or base reader can be released.
+The private durable retained-read lifecycle supports two exact member sets.
+The single-source Iceberg FULL shape reserves only the original TARGET,
+including its canonical planner relation key; it has no base and does not
+acquire a duplicate ordinary source tag. The affected-key shape reserves
+exactly TARGET, BEFORE and BASE_PHYSICAL. The original target and before
+values must match the attempt and base-generation source vectors, and the
+physical base must match the original admitted publication and commit evidence.
+Each member's SDK hold owner is immutable. ACQUIRING is recorded before SDK
+I/O; only the exact non-expiring retained snapshot and selected physical
+identity can confirm HELD. Uncertain acquisitions are not synthesized from
+later observations. When present, the existing protected base reader and
+generation row serialize collection. The ordinary automatic source-pin sweeper
+cannot release these role-owned inputs.
+
+The existing V199 admission enrolls the complete original held set and live
+Coordinator work reservation before the first actual task issuance. The FULL
+scope matches the exact original planner relation key and selected connector
+identity bytes. V204 retains the canonical task identity and seal, first
+positive compact exit receipt per issued task, and exact fenced terminal
+event. Only the existing anchor retirement transaction can produce the drain
+receipt after all original tasks, Coordinator work and any required remote
+exchange revocation converge. Even a no-task execution needs its original
+permit and positive terminal retirement. Unresolved pre-admission holds and
+old retirements are not retrospectively enrolled.
+
+V205 releases only the original positively held members after this exact
+drain and settled attempt. The certified local JDBC catalog route removes only
+the original SDK hold, using its immutable physical identity and exact CAS;
+a lost acknowledgement is re-observed for the same durable intent. All member
+receipts are required to finish. Only a shape with an original base releases
+its corresponding protected generation reader. V225 preserves existing
+three-role records, including unresolved ones, without backfilling receipts.
+The public planner and production CTAS strategy activation remain unchanged.
+Local control-plane and official SDK/PostgreSQL fixtures are not a qualification
+of real Native execution, allocated remote exchange drain or cloud release.
+V226 extends the same private retained lifecycle to an exact single-source
+Iceberg identity-partition replacement. Its original TARGET and BEFORE
+snapshots must remain held while the connector proves the complete changed
+partition membership, and BASE_PHYSICAL must identify the actual earlier
+admitted publication. The protected definition is recompiled against the
+original target and current original-definer authorization; the registered
+strategy must produce the same canonical SQL and plan digest. Unqualified
+row filters or masks reject this cohort. The admission records the verified
+connector interval plan/proof and its strategy version independently of
+affected-key membership. Nonempty membership consumes exact target and base
+snapshot scans; empty membership consumes only the original base, but all three
+physical holds still require positive drain and release. Ordinary immutable
+snapshot fences cannot be substituted with an append-range reading the same
+upper snapshot. Real Native/cloud execution and typed APPEND interval
+admission remain separately unqualified.
 Row filters or column masks remain excluded until affected keys can be proven
 under the same policy transformations. Affected-key and CDC remain unregistered.

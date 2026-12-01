@@ -29,6 +29,14 @@ void MetadataReadContext::checkpoint() const {
   }
 }
 
+facebook::velox::memory::MemoryPool& MetadataReadContext::requireMemoryPool() const {
+  checkpoint();
+  if (!budget_ || !region_pool_) {
+    throw std::invalid_argument("Task metadata decoding requires its admitted memory pool");
+  }
+  return *region_pool_;
+}
+
 std::shared_ptr<facebook::velox::ReadFile> MetadataReadContext::open(const std::string& uri) const {
   checkpoint();
   // The task must still own its read fence before path resolution initializes

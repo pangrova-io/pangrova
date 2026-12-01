@@ -28,7 +28,8 @@ final class BoundedHttpExchange {
     /** Product-specific error semantics over the same bounded HTTP owner. */
     enum Purpose {
         FILE("FILE", "INVALID_FILE_RESPONSE", "FILE"),
-        DATASET_METADATA("DATASET_METADATA", "INVALID_DATASET_METADATA_RESPONSE", "Dataset metadata");
+        DATASET_METADATA("DATASET_METADATA", "INVALID_DATASET_METADATA_RESPONSE", "Dataset metadata"),
+        QUERY_DIAGNOSTICS("QUERY_DIAGNOSTICS", "INVALID_QUERY_DIAGNOSTICS_RESPONSE", "Query diagnostics");
 
         private final String prefix;
         private final String invalidCode;

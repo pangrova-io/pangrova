@@ -5,6 +5,7 @@ import javax.sql.DataSource;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
 import org.pangrova.query.dispatch.StatementExecutionContext;
 import org.pangrova.coordinator.query.execution.dispatch.task.CtasTask;
+import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.materialization.api.exception.MaterializationException;
 import org.pangrova.materialization.api.domain.Principal;
 import org.pangrova.materialization.api.domain.TenantId;
@@ -17,6 +18,7 @@ import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.persistence.materialization.api.publication.MaterializationCatalog;
 import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRepository;
 import org.pangrova.persistence.materialization.api.lifecycle.MaterializationPlanAdmissionStore;
+import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRetainedReadHoldStore;
 import org.pangrova.planner.analysis.SqlCompiler;
 import org.pangrova.security.api.authorization.AccessControl;
 
@@ -30,7 +32,7 @@ import org.pangrova.security.api.authorization.AccessControl;
 public final class MaterializationKernelFactory {
 
     private final MaterializationExtensionRegistry extensions;
-    private final MaterializationPlanAdmissionStore planAdmissions;
+    private final RetainedAuthorityStores retainedAuthority;
     private final MaterializationRepository repository;
     private final MaterializationCatalog catalog;
     private final CatalogRegistry catalogs;
@@ -56,9 +58,9 @@ public final class MaterializationKernelFactory {
             HighAvailabilityCoordinationService coordination, CtasTask ctas,
             DataSource metadataDataSource, AccessControl accessControl,
             java.util.function.Supplier<SqlCompiler> compiler, MaterializationExtensionRegistry extensions,
-            MaterializationPlanAdmissionStore planAdmissions) {
+            RetainedAuthorityStores retainedAuthority) {
         this.extensions = Objects.requireNonNull(extensions, "extensions");
-        this.planAdmissions = Objects.requireNonNull(planAdmissions, "planAdmissions");
+        this.retainedAuthority = Objects.requireNonNull(retainedAuthority, "retainedAuthority");
         this.repository = Objects.requireNonNull(repository, "repository");
         this.catalog = Objects.requireNonNull(catalog, "catalog");
         this.catalogs = Objects.requireNonNull(catalogs, "catalogs");
@@ -67,6 +69,15 @@ public final class MaterializationKernelFactory {
         this.metadataDataSource = Objects.requireNonNull(metadataDataSource, "metadataDataSource");
         this.accessControl = Objects.requireNonNull(accessControl, "accessControl");
         this.compiler = Objects.requireNonNull(compiler, "compiler");
+    }
+
+    /** Existing durable admissions and exact original retained reads. */
+    public record RetainedAuthorityStores(MaterializationPlanAdmissionStore admissions,
+            MaterializationRetainedReadHoldStore holds) {
+        public RetainedAuthorityStores {
+            Objects.requireNonNull(admissions, "admissions");
+            Objects.requireNonNull(holds, "holds");
+        }
     }
 
     /**
@@ -86,8 +97,11 @@ public final class MaterializationKernelFactory {
                 catalog,
                 planner,
                 new NativeCtasExecutionEngine(context, catalogs, ctas, metadataDataSource, compiler,
-                        new MaterializationRetainedAdmission.RuntimeAuthority(planAdmissions,
-                                coordination::requireExecutionAnchor, coordination::validateDurableExecutionToken)),
+                        new MaterializationRetainedAdmission.RuntimeAuthority(
+                                retainedAuthority.admissions(), retainedAuthority.holds(),
+                                coordination::requireExecutionAnchor, coordination::validateDurableExecutionToken,
+                                extensions, selected -> compiler.get().forSession(
+                                        SessionContextConverter.toConnectorSession(selected)), accessControl)),
                 new CoordinatorSourceSnapshotPinner(catalogs),
                 new CoordinatorMaterializationAuthorizer(context.session(), accessControl),
                 fence,

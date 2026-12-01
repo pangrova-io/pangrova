@@ -4,6 +4,7 @@ import static org.pangrova.persistence.jdbc.operation.JdbcOperations.rollbackAft
 
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.table.api.identity.TableRef;
+import org.pangrova.persistence.table.api.provider.TableControlRegistrationTransaction;
 import org.pangrova.table.api.exception.TableControlException;
 import org.pangrova.table.api.enums.OwnershipMode;
 import org.pangrova.table.api.enums.TableControlProvenance;
@@ -39,7 +40,8 @@ import static org.pangrova.persistence.jdbc.operation.JdbcOperations.setJson;
  * the Persistence Memory table control provider.
  */
 @ThreadSafe
-public final class JdbcTableControlStore implements TableControlStore, TableReadOwnerStore {
+public final class JdbcTableControlStore
+        implements TableControlStore, TableReadOwnerStore, TableControlRegistrationTransaction {
 
     private static final String COLUMNS = "table_id, catalog_name, schema_name, table_name, "
             + "format, format_table_uuid, format_location, ownership_mode, state, provenance, "
@@ -205,6 +207,21 @@ public final class JdbcTableControlStore implements TableControlStore, TableRead
             throw new IllegalArgumentException("Observation must describe the saved table and version");
         }
         saveTransaction(record, Optional.of(observation));
+    }
+
+    /** Joins the caller's authority transaction without committing or replacing a prior stable name. */
+    @Override
+    public void insertFresh(Connection connection, TableControlRecord record) throws SQLException {
+        if (connection.getAutoCommit() || record.state() != TableControlState.ACTIVE
+                || record.ownershipMode() != OwnershipMode.MANAGED
+                || record.provenance() != TableControlProvenance.CREATED || record.metadataRevision() != 1
+                || record.catalogIncarnationId() == null || record.catalogRevision() == null
+                || record.formatTableUuid() == null || record.formatTableUuid().isBlank()
+                || record.formatLocation() == null || record.formatLocation().isBlank()
+                || record.ownerPrincipal() == null || record.ownerPrincipal().isBlank()) {
+            throw new IllegalArgumentException("Fresh stable registration requires exact physical authority");
+        }
+        writeRevision(connection, INSERT, record, Optional.empty());
     }
 
     private void saveTransaction(TableControlRecord record,

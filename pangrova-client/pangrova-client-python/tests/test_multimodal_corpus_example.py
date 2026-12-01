@@ -16,10 +16,13 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
+from uuid import uuid4
 
 from pangrova import Client
-from pangrova.files import FileClient, FileLocation
+from pangrova.files import FileClient, FileLocation, FileSpace, FileVersion
+from pangrova.stage import StageImportRequest
 from test_client import CoordinatorFixture, coordinator
 from test_seekable_file import media_corpus
 
@@ -36,6 +39,7 @@ class CorpusHttpFixture:
         self.part_count = 0
         self.list_calls = 0
         self.auth_forwarded = False
+        self.immutable_head = True
 
     def register_current(self, path, local, digest):
         self.objects[path] = {"local": local,
@@ -96,7 +100,9 @@ class CorpusHttpFixture:
                 route, query = self.query()
                 if route == "/v1/file-space/head":
                     path = self.require_grant(query, "head")
-                    self.send_json(owner.objects[path]["metadata"])
+                    metadata = owner.objects[path]["metadata"]
+                    self.send_json(metadata | {"immutableVersionId": metadata["providerVersion"]
+                                               if owner.immutable_head else None})
                     return
                 body = self.request_body()
                 if route == "/v1/file-space/list":
@@ -238,6 +244,39 @@ class MultimodalCorpusExampleTest(unittest.TestCase):
                 digest.update(chunk)
         return digest.hexdigest()
 
+    def test_prepared_report_selection_requires_exact_named_stage_and_complete_sources(self):
+        root = Path(__file__).resolve().parents[3]
+        examples = root / "examples/python"
+        sys.path.insert(0, str(examples))
+        try:
+            from prepare_stage_import import prepare_request
+        finally:
+            sys.path.remove(str(examples))
+        space = FileSpace("stages", "lake.raw", "media", "landing")
+        stage = {"catalog": space.catalog, "schema": space.schema, "space": space.space}
+        entry = {"path": "corpus/a.txt", "providerVersion": "v1", "immutableVersionId": "v1", "size": 3,
+                 "etag": "etag", "mimeType": "text/plain", "sha256": "a" * 64, "inspection": {}}
+        valid = {"qualification": "verified-conditional-current-file-plane", "stage": stage,
+                 "prefix": "corpus", "objects": [entry]}
+        ids = tuple(str(uuid4()) for _ in range(3))
+        with tempfile.TemporaryDirectory() as temp:
+            report = Path(temp) / "report.json"
+            report.write_text(json.dumps(valid))
+            self.assertEqual(prepare_request(report, space, *ids).selection.sources[0].relative_path, "corpus/a.txt")
+            for invalid in (valid | {"stage": {"catalog": "lake", "schema": "raw.media", "space": "landing"}},
+                            valid | {"objects": [entry, entry]},
+                            valid | {"objects": [entry | {"path": "other/a.txt"}]},
+                            valid | {"objects": [entry | {"immutableVersionId": "v2"}]},
+                            valid | {"objects": [entry | {"size": True}]},
+                            valid | {"objects": [entry | {"sha256": None}]},
+                            valid | {"objects": []}):
+                report.write_text(json.dumps(invalid))
+                with self.assertRaises(ValueError):
+                    prepare_request(report, space, *ids)
+            report.write_text(json.dumps(valid))
+            with patch("prepare_stage_import.MAX_REPORT_BYTES", 64), self.assertRaises(ValueError):
+                prepare_request(report, space, *ids)
+
     def test_real_stream_example_downloads_across_fresh_windows_and_verifies_empty_version(self):
         root = Path(__file__).resolve().parents[3]
         example = root / "examples/python/stream_file.py"
@@ -355,6 +394,25 @@ class MultimodalCorpusExampleTest(unittest.TestCase):
                     self.assertIn("Verified 4 current-version FILE objects", complete.stdout)
                     self.assertTrue(all(request[2].get("Authorization") == "Bearer fixture-token"
                                         for request in coord.requests))
+                    # An otherwise verified current conditional identity is not immutable HEAD evidence.
+                    sys.path.insert(0, str(example.parent))
+                    try:
+                        from multimodal_corpus import inspect_current
+                    finally:
+                        sys.path.remove(str(example.parent))
+                    fixture.immutable_head = False
+                    path = "isolated-corpus/text/description.txt"
+                    current = fixture.objects[path]["metadata"]
+                    location = FileLocation("stages", "lake", "media", "landing", path)
+                    uploaded = FileVersion(location, current["providerVersion"], current["size"],
+                                           current["etag"], current["contentType"])
+                    with Client(url, token="fixture-token", ca_file=tls[0]) as client:
+                        no_immutable = inspect_current(FileClient(client, worker_origins=[worker], ca_file=tls[0]),
+                                                       location, uploaded, self.digest_file(fixture.objects[path]["local"]),
+                                                       "text/plain")
+                    self.assertIsNone(no_immutable["immutableVersionId"])
+                    self.assertEqual(no_immutable["providerVersion"], uploaded.version)
+                    fixture.immutable_head = True
                     # A second run cannot silently replace an existing corpus prefix.
                     uploads = fixture.upload_counter
                     repeated = list(args)
@@ -376,7 +434,7 @@ class MultimodalCorpusExampleTest(unittest.TestCase):
                     self.assertEqual(len(coord.requests), calls)
             observed = json.loads(report.read_text())
             self.assertEqual(observed["qualification"], "verified-conditional-current-file-plane")
-            self.assertEqual(observed["stage"], "lake.media.landing")
+            self.assertEqual(observed["stage"], {"catalog": "lake", "schema": "media", "space": "landing"})
             self.assertEqual(len(observed["objects"]), len(data))
             self.assertGreater(fixture.part_count, len(data))
             self.assertGreaterEqual(fixture.list_calls, 3)
@@ -396,6 +454,7 @@ class MultimodalCorpusExampleTest(unittest.TestCase):
                 self.assertEqual(item["size"], len(expected))
                 self.assertEqual(item["sha256"], hashlib.sha256(expected).hexdigest())
                 self.assertEqual(item["etag"], fixture.objects[item["path"]]["metadata"]["etag"])
+                self.assertEqual(item["immutableVersionId"], item["providerVersion"])
                 self.assertEqual(fixture.objects[item["path"]]["local"].read_bytes(), expected)
                 receipt = json.loads((receipts / f"{number:04d}.json").read_text())
                 self.assertEqual(receipt["sourceManifest"]["sha256"], item["sha256"])
@@ -406,3 +465,40 @@ class MultimodalCorpusExampleTest(unittest.TestCase):
             self.assertEqual(kinds["application/pdf"]["kind"], "pdf-header-trailer")
             self.assertEqual(kinds["text/plain"]["kind"], "utf8-text")
             self.assertEqual(kinds["audio/wav"]["frames"], 262144)
+
+            # Offline handoff of the actual TLS-observed report has no network,
+            # credentials or replacement HEAD. Every saved expectation survives restart.
+            prepare = example.parent / "prepare_stage_import.py"
+            request_path = directory / "stage-request.json"
+            import_id, stage_id, destination_id = (str(uuid4()) for _ in range(3))
+            prepare_args = [sys.executable, str(prepare), "--report", str(report), "--catalog", "lake",
+                            "--schema", "media", "--stage", "landing", "--stage-id", stage_id,
+                            "--destination-table-id", destination_id, "--import-id", import_id,
+                            "--request", str(request_path)]
+            offline_env = {key: value for key, value in os.environ.items() if not key.startswith("PANGROVA_")}
+            result = subprocess.run(prepare_args, env=offline_env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+            self.assertIn("Prepared 4 exact Stage source expectations; not submitted", result.stdout)
+            wire = json.loads(request_path.read_text())
+            restored = StageImportRequest.from_wire(wire)
+            self.assertEqual(restored.to_wire(), wire)
+            self.assertEqual(restored.import_id, import_id)
+            self.assertEqual(restored.stage_id, stage_id)
+            self.assertEqual(restored.destination_table_id, destination_id)
+            self.assertEqual(wire["selection"], {"mode": "EXPECTED_EXACT", "sources": sorted(
+                [{"relativePath": item["path"], "immutableVersionId": item["immutableVersionId"],
+                  "sizeBytes": item["size"]} for item in observed["objects"]], key=lambda item: item["relativePath"])})
+            if os.name == "posix":
+                self.assertEqual(request_path.stat().st_mode & 0o777, 0o600)
+            repeated = subprocess.run(prepare_args, env=offline_env, capture_output=True, text=True, timeout=20)
+            self.assertNotEqual(repeated.returncode, 0)
+            self.assertEqual(json.loads(request_path.read_text()), wire)
+            absent_report = directory / "conditional-only-report.json"
+            absent_report.write_text(json.dumps(observed | {"objects": [no_immutable]}))
+            rejected_request = directory / "rejected-request.json"
+            absent = list(prepare_args)
+            absent[absent.index(str(report))] = str(absent_report)
+            absent[absent.index(str(request_path))] = str(rejected_request)
+            rejected = subprocess.run(absent, env=offline_env, capture_output=True, text=True, timeout=20)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertFalse(rejected_request.exists())

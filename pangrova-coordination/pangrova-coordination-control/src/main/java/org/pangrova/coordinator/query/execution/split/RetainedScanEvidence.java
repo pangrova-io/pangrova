@@ -54,6 +54,7 @@ public final class RetainedScanEvidence {
                 () -> new IllegalStateException("Immutable snapshot read lost its compiled connector selection"));
         var physicalName = binding.declaration().metadata().table();
         if (!scan.schemaName().equals(physicalName.schema()) || !scan.tableName().equals(physicalName.table())
+                || binding.handle().incrementalRange().isPresent()
                 || binding.snapshotId().isEmpty() || binding.snapshotId().orElseThrow() != selected.snapshot()
                 || !selected.sourceIdentity().equals(binding.sourceIdentity())) {
             throw new IllegalStateException("Immutable snapshot read lost exact source binding");

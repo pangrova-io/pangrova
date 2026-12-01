@@ -123,6 +123,20 @@ class StageSourceSelection:
     def to_wire(self) -> dict:
         return {"mode": self.mode.value, "sources": [source.to_wire() for source in self.sources]}
 
+    @classmethod
+    def from_wire(cls, payload: dict) -> StageSourceSelection:
+        """Restore the sole typed wire shape without coercion or legacy aliases."""
+        if (type(payload) is not dict or set(payload) != {"mode", "sources"}
+                or type(payload["mode"]) is not str or type(payload["sources"]) is not list
+                or not 1 <= len(payload["sources"]) <= _MAX_SOURCES):
+            raise ValueError("Malformed Stage source selection")
+        sources = []
+        for fields in payload["sources"]:
+            if type(fields) is not dict or set(fields) != {"relativePath", "immutableVersionId", "sizeBytes"}:
+                raise ValueError("Malformed Stage source selection")
+            sources.append(StageSource(fields["relativePath"], fields["immutableVersionId"], fields["sizeBytes"]))
+        return cls(StageSelectionMode(payload["mode"]), tuple(sources))
+
 
 @dataclass(frozen=True, slots=True)
 class StageImportRequest:
@@ -150,6 +164,14 @@ class StageImportRequest:
     def to_wire(self) -> dict:
         return {"importId": self.import_id, "stageId": self.stage_id,
                 "destinationTableId": self.destination_table_id, "selection": self.selection.to_wire()}
+
+    @classmethod
+    def from_wire(cls, payload: dict) -> StageImportRequest:
+        """Restore a saved caller-owned intent; does not submit or observe newer objects."""
+        if type(payload) is not dict or set(payload) != {"importId", "stageId", "destinationTableId", "selection"}:
+            raise ValueError("Malformed Stage import request")
+        return cls(payload["importId"], payload["stageId"], payload["destinationTableId"],
+                   StageSourceSelection.from_wire(payload["selection"]))
 
 
 @dataclass(frozen=True, slots=True)

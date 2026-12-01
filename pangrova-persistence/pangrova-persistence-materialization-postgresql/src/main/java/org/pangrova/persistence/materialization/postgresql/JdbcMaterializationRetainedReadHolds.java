@@ -5,9 +5,11 @@ import org.pangrova.connector.api.materialization.SourceSnapshotRef;
 import org.pangrova.materialization.api.domain.AttemptId;
 import org.pangrova.materialization.api.domain.GenerationId;
 import org.pangrova.materialization.api.domain.MaterializationPlanAdmission.Owner;
+import org.pangrova.materialization.api.enums.RefreshKind;
 import org.pangrova.materialization.api.domain.MaterializationPlanAdmission.PhysicalIdentity;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Receipt;
+import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Base;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Role;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Scope;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Selection;
@@ -27,10 +29,10 @@ import java.util.Optional;
 import java.util.UUID;
 import javax.sql.DataSource;
 
-/** Private durable role acquisitions; legacy source pin and reader lease paths remain independent. */
+/** Private durable exact role acquisitions; ordinary unenrolled source pins remain independent. */
 public final class JdbcMaterializationRetainedReadHolds implements MaterializationRetainedReadHoldStore {
     private static final String SELECT = """
-            SELECT h.*, a.tenant_id
+            SELECT h.*, a.tenant_id, a.refresh_kind
             FROM materialization.retained_read_holds h
             JOIN materialization.attempts a ON a.attempt_id=h.attempt_id
             WHERE h.attempt_id=? ORDER BY h.role
@@ -40,11 +42,11 @@ public final class JdbcMaterializationRetainedReadHolds implements Materializati
                 owner_incarnation, execution_fencing_token, control_epoch, base_generation_id,
                 base_producing_attempt_id, connector_id, catalog_name, schema_name, table_name, snapshot_token,
                 schema_fingerprint, policy_fingerprint, observed_at, selected_snapshot, source_identity,
-                catalog_sha256, table_uuid, table_location, physical_schema_sha256, pin_owner)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                catalog_sha256, table_uuid, table_location, physical_schema_sha256, pin_owner, read_relation_key)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """;
     private static final String LOCK = """
-            SELECT tenant_id,base_generation_id
+            SELECT tenant_id,base_generation_id,refresh_kind
             FROM materialization.require_retained_read_owner(?,?,?,?,?,?)
             """;
     private final JdbcMaterializationSql sql;
@@ -85,6 +87,7 @@ public final class JdbcMaterializationRetainedReadHolds implements Materializati
         return sql.inTransaction("begin retained read acquisition", connection -> {
             lockScope(connection, scope);
             var recorded = requireRecorded(connection, scope);
+            recorded.reservation().selection(role);
             var state = recorded.states().get(role);
             if (state != State.RESERVED) return state;
             try (var statement = connection.prepareStatement("""
@@ -132,7 +135,9 @@ public final class JdbcMaterializationRetainedReadHolds implements Materializati
             statement.setLong(6, scope.controlEpoch());
             try (var rows = statement.executeQuery()) {
                 if (!rows.next() || !scope.tenant().equals(rows.getString("tenant_id"))
-                        || !scope.baseGeneration().value().equals(rows.getObject("base_generation_id", UUID.class))) {
+                        || !scope.kind().name().equals(rows.getString("refresh_kind"))
+                        || !Objects.equals(scope.base().map(Base::generation).map(GenerationId::value).orElse(null),
+                                rows.getObject("base_generation_id", UUID.class))) {
                     throw conflict();
                 }
             }
@@ -167,19 +172,22 @@ public final class JdbcMaterializationRetainedReadHolds implements Materializati
             }
             states.put(entry.selection().role(), entry.state());
         }
-        var reservation = new MaterializationRetainedReadHolds(scope, selections.get(Role.TARGET),
-                selections.get(Role.BEFORE), selections.get(Role.BASE_PHYSICAL));
+        var reservation = new MaterializationRetainedReadHolds(scope, List.copyOf(selections.values()));
         return Optional.of(new Recorded(reservation, states));
     }
 
     private record Entry(Scope scope, Selection selection, State state) {}
 
     private static Entry entry(ResultSet row) throws SQLException {
+        UUID base = row.getObject("base_generation_id", UUID.class);
+        UUID producing = row.getObject("base_producing_attempt_id", UUID.class);
+        if ((base == null) != (producing == null)) throw conflict();
         var scope = new Scope(new AttemptId(row.getObject("attempt_id", UUID.class)),
                 new Owner(row.getString("execution_anchor"), row.getString("owner_id"),
                     row.getString("owner_incarnation"), row.getLong("execution_fencing_token")),
-                row.getLong("control_epoch"), new GenerationId(row.getObject("base_generation_id", UUID.class)),
-                new AttemptId(row.getObject("base_producing_attempt_id", UUID.class)), row.getString("tenant_id"));
+                row.getLong("control_epoch"), RefreshKind.valueOf(row.getString("refresh_kind")),
+                Optional.ofNullable(base)
+                    .map(id -> new Base(new GenerationId(id), new AttemptId(producing))), row.getString("tenant_id"));
         var source = new SourceRef(row.getString("connector_id"), row.getString("catalog_name"),
                 row.getString("schema_name"), row.getString("table_name"));
         var snapshot = new SourceSnapshotRef(source.connectorId(), row.getString("snapshot_token"),
@@ -188,7 +196,8 @@ public final class JdbcMaterializationRetainedReadHolds implements Materializati
         var identity = new PhysicalIdentity(row.getString("catalog_sha256"), row.getObject("table_uuid", UUID.class),
                 row.getString("table_location"), row.getString("physical_schema_sha256"));
         var selection = new Selection(Role.valueOf(row.getString("role")), source, snapshot,
-                row.getLong("selected_snapshot"), row.getString("source_identity"), identity);
+                row.getLong("selected_snapshot"), row.getString("source_identity"), identity,
+                Optional.ofNullable(row.getString("read_relation_key")));
         var state = State.valueOf(row.getString("state"));
         if (!scope.pinOwner(selection.role()).equals(row.getString("pin_owner"))
                 || (state == State.HELD
@@ -211,8 +220,8 @@ public final class JdbcMaterializationRetainedReadHolds implements Materializati
         statement.setString(i++, owner.incarnation());
         statement.setLong(i++, owner.fencingToken());
         statement.setLong(i++, scope.controlEpoch());
-        statement.setObject(i++, scope.baseGeneration().value());
-        statement.setObject(i++, scope.baseProducingAttempt().value());
+        statement.setObject(i++, scope.base().map(Base::generation).map(GenerationId::value).orElse(null));
+        statement.setObject(i++, scope.base().map(Base::producingAttempt).map(AttemptId::value).orElse(null));
         statement.setString(i++, source.connectorId());
         statement.setString(i++, source.catalog());
         statement.setString(i++, source.schema());
@@ -227,7 +236,8 @@ public final class JdbcMaterializationRetainedReadHolds implements Materializati
         statement.setObject(i++, identity.tableUuid());
         statement.setString(i++, identity.location());
         statement.setString(i++, identity.schemaSha256());
-        statement.setString(i, scope.pinOwner(selection.role()));
+        statement.setString(i++, scope.pinOwner(selection.role()));
+        statement.setString(i, selection.readRelationKey().orElse(null));
     }
 
     private static MaterializationException conflict() {

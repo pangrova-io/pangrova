@@ -7,7 +7,7 @@ import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds;
 import java.util.Map;
 import java.util.Optional;
 
-/** Internal three-role reservation and acquisition receipts, not an execution or release authority. */
+/** Internal exact member reservation and acquisition receipts, not an execution or release authority. */
 @Internal
 public interface MaterializationRetainedReadHoldStore {
     enum State { RESERVED, ACQUIRING, HELD }
@@ -19,13 +19,13 @@ public interface MaterializationRetainedReadHoldStore {
         public Recorded {
             java.util.Objects.requireNonNull(reservation, "reservation");
             states = Map.copyOf(states);
-            if (!states.keySet().equals(java.util.EnumSet.allOf(MaterializationRetainedReadHolds.Role.class))) {
+            if (!states.keySet().equals(reservation.scope().roles())) {
                 throw new IllegalArgumentException("Incomplete durable retained read hold set");
             }
         }
     }
 
-    /** Atomically reserves all three roles under the exact current attempt. */
+    /** Atomically reserves the complete original role set under the exact current attempt. */
     Outcome reserve(MaterializationRetainedReadHolds reservation);
 
     /** Historical observation; this method never grants permission to acquire or dispatch. */

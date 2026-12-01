@@ -87,6 +87,46 @@ TEST_F(TaskObjectReadBudgetTest, ContentQualificationHonorsCancellationBeforeBac
   EXPECT_EQ(owner->activeReads(), 0);
 }
 
+TEST_F(TaskObjectReadBudgetTest, WholeContentQualificationAdmitsBeforeAnyMultiWindowRead) {
+  constexpr uint64_t window = 64U * 1024U;
+  const std::string contents(2 * window + 17, 'q');
+  {
+    std::ofstream output(path_, std::ios::binary | std::ios::trunc);
+    output.write(contents.data(), static_cast<std::streamsize>(contents.size()));
+    output.close();
+    ASSERT_TRUE(output.good());
+  }
+  std::array<unsigned char, EVP_MAX_MD_SIZE> actual{};
+  unsigned int size = 0;
+  ASSERT_EQ(EVP_Digest(contents.data(), contents.size(), actual.data(), &size, EVP_sha256(), nullptr), 1);
+  ASSERT_EQ(size, 32u);
+  const std::string digest(reinterpret_cast<const char*>(actual.data()), size);
+
+  auto insufficient = std::make_shared<TaskObjectReadBudget>(window + 1);
+  TaskBudgetReadFile refused(open(), insufficient, {});
+  EXPECT_THROW(refused.verifySha256(digest, contents.size()), std::runtime_error);
+  const auto denied = insufficient->snapshot();
+  EXPECT_EQ(denied.requested_bytes, 0u);
+  EXPECT_EQ(denied.returned_bytes, 0u);
+  EXPECT_EQ(denied.payload_calls, 0u);
+  EXPECT_EQ(insufficient->activeReads(), 0u);
+
+  auto owner = std::make_shared<TaskObjectReadBudget>(contents.size() + 4);
+  TaskBudgetReadFile admitted(open(), owner, {});
+  admitted.verifySha256(digest, contents.size());
+  const auto verified = owner->snapshot();
+  EXPECT_EQ(verified.requested_bytes, contents.size());
+  EXPECT_EQ(verified.returned_bytes, contents.size());
+  EXPECT_EQ(verified.payload_calls, 3u);
+  EXPECT_EQ(verified.metadata_calls, 1u);
+  EXPECT_EQ(verified.failed_calls, 0u);
+  EXPECT_EQ(owner->activeReads(), 0u);
+  std::array<char, 4> bytes{};
+  EXPECT_EQ(admitted.pread(0, bytes.size(), bytes.data()), "qqqq");
+  EXPECT_EQ(owner->requestedBytes(), contents.size() + bytes.size());
+  EXPECT_EQ(owner->snapshot().payload_calls, 4u);
+}
+
 TEST_F(TaskObjectReadBudgetTest, DownloadQualificationAndHydrationShareOneActualReadGrant) {
   auto owner = std::make_shared<TaskObjectReadBudget>(24);
   TaskBudgetReadFile download(open(), owner, {});
@@ -177,19 +217,52 @@ TEST_F(TaskObjectReadBudgetTest, ActualDiscontiguousRegionsReadOnlyTheirAdmitted
   EXPECT_EQ(pool->usedBytes(), 0);
 }
 
+TEST_F(TaskObjectReadBudgetTest, InvalidLaterRegionDoesNotAdmitOrReadAnyPayload) {
+  auto owner = std::make_shared<TaskObjectReadBudget>(8);
+  auto pool = pangrova::test::testLeafPool("owned-read-invalid-region");
+  TaskBudgetReadFile input(open(), owner, {}, nullptr, pool);
+  const std::array<facebook::velox::common::Region, 2> regions{{{0, 4}, {100, 4}}};
+  std::array<folly::IOBuf, 2> output;
+  EXPECT_THROW(input.preadv(folly::Range(regions.data(), regions.size()),
+      folly::Range(output.data(), output.size())), std::invalid_argument);
+  const auto sample = owner->snapshot();
+  EXPECT_EQ(sample.requested_bytes, 0u);
+  EXPECT_EQ(sample.returned_bytes, 0u);
+  EXPECT_EQ(sample.payload_calls, 0u);
+  EXPECT_EQ(sample.failed_calls, 0u);
+  EXPECT_EQ(owner->activeReads(), 0u);
+  EXPECT_EQ(pool->usedBytes(), 0);
+  EXPECT_EQ(output[0].length(), 0u);
+  EXPECT_EQ(output[1].length(), 0u);
+}
+
 TEST_F(TaskObjectReadBudgetTest, LaterRegionFailurePreservesTheFirstBackendReturn) {
   auto owner = std::make_shared<TaskObjectReadBudget>(8);
   auto pool = pangrova::test::testLeafPool("owned-read-region-failure");
+  auto oracle = open();
   TaskBudgetReadFile input(open(), owner, {}, nullptr, pool);
-  const std::array<facebook::velox::common::Region, 2> regions{{{0, 4}, {100, 4}}};
+  ASSERT_EQ(input.size(), 36u);
+  const std::array<facebook::velox::common::Region, 2> regions{{{0, 4}, {24, 4}}};
+  // Both ranges belong to the originally admitted file. A genuine local
+  // change after opening makes the second backend read short or exceptional.
+  std::filesystem::resize_file(path_, 4);
+  std::array<char, 4> probe{};
+  uint64_t laterReturned = 0;
+  bool laterFailed = false;
+  try {
+    laterReturned = oracle->pread(24, probe.size(), probe.data()).size();
+  } catch (const std::exception&) {
+    laterFailed = true;
+  }
+  ASSERT_TRUE(laterFailed || laterReturned < probe.size());
   std::array<folly::IOBuf, 2> output;
   EXPECT_THROW(input.preadv(folly::Range(regions.data(), regions.size()),
       folly::Range(output.data(), output.size())), std::exception);
   const auto sample = owner->snapshot();
   EXPECT_EQ(sample.requested_bytes, 8);
-  EXPECT_EQ(sample.returned_bytes, 4);
+  EXPECT_EQ(sample.returned_bytes, 4 + laterReturned);
   EXPECT_EQ(sample.payload_calls, 2);
-  EXPECT_EQ(sample.failed_calls, 1);
+  EXPECT_EQ(sample.failed_calls, laterFailed ? 1u : 0u);
   EXPECT_EQ(owner->activeReads(), 0);
   EXPECT_EQ(pool->usedBytes(), 0);
   EXPECT_EQ(output[0].length(), 0u);

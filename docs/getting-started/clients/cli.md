@@ -50,6 +50,9 @@ bin/pangrova-cli.sh --host localhost --port 8080
 | `--ssl-trust-store <path>` / `--ssl-trust-store-password <password>` | — | JKS/PKCS12 trust-store settings for REST HTTPS only |
 | `--result-tls-root-ca <path>` | — | PEM result-channel trust roots; requires the actual endpoint to advertise TLS |
 | `--result-tls-certificate-chain <path>` / `--result-tls-private-key <path>` | — | PEM client certificate and key for result-channel mutual TLS; both and explicit result trust roots are required |
+| `--dataset-action status` | — | Observe one exact logical Dataset version without opening a read |
+| `--dataset-catalog <name>` / `--dataset-schema <name>` / `--dataset-name <name>` | — | Explicit Dataset identity; all three required |
+| `--dataset-version <integer>` | — | Exact positive signed 64-bit version; no implicit latest selection |
 | `--stage-import-action <submit/status/sources/cancel/await>` | — | Execute one standalone authorized Stage lifecycle action |
 | `--stage-import-request <path>` | — | Submit-only canonical bounded JSON request file |
 | `--stage-import-id <uuid>` | — | Exact Stage job identity for status, sources, cancellation or await |
@@ -72,6 +75,28 @@ or undecodable output is never displayed as a successful result.
 The `PANGROVA_COORDINATOR_URL` environment variable (for example
 `http://host:8080`) is parsed into `--host`/`--port` when those options are not
 given explicitly.
+
+### Observe a Dataset version
+
+```bash
+bin/pangrova-cli.sh --host coordinator.example.test --port 8443 --ssl true \
+  --token-env PANGROVA_TOKEN --dataset-action status \
+  --dataset-catalog lake --dataset-schema training --dataset-name samples --dataset-version 42
+```
+
+This performs one bounded, authenticated metadata observation through the same
+Java REST client as other CLI operations. It writes one JSON object to stdout
+with the exact identifier in `id` (`catalog`, `schema`, `name`, `version`),
+lifecycle state, read strategy and capability, schema and manifest digests,
+retention time, columns, source versions, and any available materialized row
+count and generation metadata. Absent metadata remains JSON null.
+
+The command exits zero when the selected version was observed successfully,
+even when its state is not `PUBLISHED`. It exits nonzero without a success
+object on a failed request or invalid response. An observation is not a read
+lease, proof of current availability, or authorization to read retained files.
+It neither submits a query nor starts a Dataset read, and cannot be combined
+with other standalone actions or SQL batch options.
 
 ### Detached query job lifecycle
 

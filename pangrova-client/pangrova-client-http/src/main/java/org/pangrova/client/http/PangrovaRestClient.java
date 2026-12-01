@@ -149,6 +149,12 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
         return new DatasetMetadataClient(routing, executor, responseHandler, config.requestTimeout(),
                 this::addRequestHeaders);
     }
+    /** Reads detached diagnostic history through this existing REST owner. */
+    public QueryDiagnosticsClient queryDiagnostics() {
+        return new QueryDiagnosticsClient(routing, executor, responseHandler, config.requestTimeout(),
+                this::addRequestHeaders);
+    }
+
     /** Borrows this REST client's owner for the public Stage import lifecycle. */
     public StageImportClient stageImports() {
         return new StageImportClient(new StageImportTransport(routing, executor, responseHandler,
@@ -307,9 +313,7 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
         return expected;
     }
 
-    /**
-     * Lists all catalogs (top-level namespaces) from the coordinator.
-     */
+    /** Lists all catalogs (top-level namespaces) from the coordinator. */
     public List<String> listCatalogs() {
         var node = get("/v1/namespaces", JsonNode.class);
         return CatalogMetadataParser.parseCatalogs(node);
@@ -321,17 +325,13 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
         return CatalogMetadataParser.parseSchemas(node, catalog);
     }
 
-    /**
-     * Lists tables in a given namespace (catalog).
-     */
+    /** Lists tables in a given namespace (catalog). */
     public List<MetadataTableIdentifier> listTables(String namespace) {
         var node = get("/v1/namespaces/" + UriComponents.encode(namespace) + "/tables", JsonNode.class);
         return CatalogMetadataParser.parseTables(node);
     }
 
-    /**
-     * Loads table metadata including column information.
-     */
+    /** Loads table metadata including column information. */
     public MetadataTableInfo loadTableMetadata(List<String> namespace, String table) {
         if (namespace == null || namespace.isEmpty() || namespace.stream().anyMatch(
                 part -> part == null || part.isEmpty() || part.contains("\u001f"))) {

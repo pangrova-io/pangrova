@@ -452,6 +452,17 @@ public Paimon OSS discovery, or Flight result delivery.
 
 ### Private authoritative Paimon enrollment
 
+A new private authoritative V215 table is registered from the original admitted
+foreground CREATE TABLE statement, not a separate caller declaration or tenant
+string. The live Coordinator statement reservation and its immutable SQL,
+principal and tenant are rechecked on the same PostgreSQL transaction as the
+current catalog and CREATE privilege. The original SDK seed, exclusive root,
+stable MANAGED TableControl record, name reservation and normal invalidation
+commit together or not at all. Existing names are never replaced by this port;
+unqualified SQL clauses and historical roots without a stable registration are
+not inferred or backfilled. This private create operation does not expose a
+public DDL or ordinary serving catalog.
+
 The private multi-source qualification service opens its real query-operation
 permit before observing any source. It uses V215's exact accepted Paimon
 metadata observation with the current tenant-visible durable catalog

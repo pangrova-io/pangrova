@@ -66,6 +66,12 @@ Detached Query Job Options:
                            Consume-only dedicated new Arrow IPC result file
                            Submit uses --file and optional exact session selection
 
+Dataset Metadata Options:
+  --dataset-action status  Observe one exact logical Dataset version (JSON stdout)
+  --dataset-catalog <name> --dataset-schema <name> --dataset-name <name>
+                           Exact Dataset identity (no default or latest selection)
+  --dataset-version <n>    Positive signed 64-bit version; no read lease is opened
+
 Stage Import Options:
   --stage-import-action <submit|status|sources|cancel|await>
                            Execute one standalone authorized Stage job action (JSON stdout)

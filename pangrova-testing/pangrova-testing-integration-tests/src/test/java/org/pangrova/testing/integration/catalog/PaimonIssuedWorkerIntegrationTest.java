@@ -25,9 +25,7 @@ import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
-import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
-import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.paimon.PaimonIssuedPageSink;
 import org.pangrova.connector.paimon.handle.PaimonOutputHandleCodec;
 import org.pangrova.connector.paimon.handle.PaimonOutputTableHandle;
@@ -92,7 +90,6 @@ import org.pangrova.testing.testkit.function.ActualNativeCatalogue;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
-import org.pangrova.types.enums.PangrovaType;
 import org.pangrova.types.value.TypedRow;
 
 import javax.sql.DataSource;
@@ -175,10 +172,10 @@ class PaimonIssuedWorkerIntegrationTest {
         var deployment = new SourceCatalogDeployment("lake", descriptor.incarnationId(), 1);
         var declaration = new SourceCatalogDeclaration(deployment, "paimon", properties, Set.of("tenant"));
         var catalog = discover(db).open(deployment);
-        var definition = new ConnectorTableMetadata(new SchemaTableName("db", "docs"), List.of("id"),
-                List.of(new ConnectorTableMetadata.Column("id", PangrovaType.BIGINT)),
-                Map.of("file.format", "parquet", "manifest.merge-min-count", "1000"));
-        var created = catalog.create("tenant", definition);
+        String sql = "CREATE TABLE lake.db.docs (id BIGINT) "
+                + "WITH ('file.format' = 'parquet', 'manifest.merge-min-count' = '1000')";
+        PaimonInitialRegistrationFixture.grantCreate(db);
+        var created = PaimonInitialRegistrationFixture.create(db, catalog, "tenant", sql);
         var table = created.root().tableUuid();
         var location = ObjectLocation.forRoot(PaimonRetainedPublication.REVISION_PROFILE, StorageType.OSS,
                 created.root().scope().tableRoot(), wire.endpoint(), "cn-hangzhou",
@@ -366,7 +363,9 @@ class PaimonIssuedWorkerIntegrationTest {
         return PaimonAuthoritativeCatalogFactory.discover(db, ignored -> {
             throw new AssertionError("Literal test catalog needs no secret resolution");
         }, new JdbcCurrentModelAuthority(new JdbcCurrentDirectRoleReader()),
-                PaimonIssuedWorkerIntegrationTest.class.getClassLoader()).orElseThrow();
+                PaimonIssuedWorkerIntegrationTest.class.getClassLoader(),
+                new org.pangrova.persistence.table.postgresql.provider.PostgresTableStoreFactory()
+                        .create(Optional.of(db)).control()).orElseThrow();
     }
 
     private record Issued(UUID event, TaskRequest request, OriginalSdkWriteAdmission.Paimon admission,

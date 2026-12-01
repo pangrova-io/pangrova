@@ -205,7 +205,6 @@ final class PaimonDatasetQualificationTests {
         var deployment = observed.publication().root().deployment();
         var stores = new org.pangrova.persistence.table.postgresql.provider.PostgresTableStoreFactory()
                 .create(Optional.of(fixture.db()));
-        // Real persisted deployment and actual TableControl registration; no local serving handle is invented.
         var control = new org.pangrova.table.ownership.TableControlService(stores.control(), catalog -> {
             var current = fixture.registry().requireVisibleDescriptor(catalog, actor.tenantId());
             if (!deployment.catalog().equals(current.name()) || !deployment.incarnation().equals(current.incarnationId())
@@ -214,17 +213,14 @@ final class PaimonDatasetQualificationTests {
             }
             return new org.pangrova.table.api.identity.CatalogDeploymentIdentity(current.incarnationId(), current.revision());
         });
-        var createdRegistration = control.registrations().registerCreated(
-                source.catalog(), source.schema(), source.table(), actor.userIdentity().principal(),
-                Optional.of(physical), Optional.empty()).orElseThrow();
+        // Compare the accepted SDK identity to the actual atomic CREATE registration, never manufacture a new owner.
+        var createdRegistration = stores.control().find(source.catalog(), source.schema(), source.table()).orElseThrow();
         var owner = fixture.registry().retainedMetadataTableControl(source, deployment, actor.tenantId());
-        var registered = owner.findForRead(source, "V215 retained fixture owner").orElseThrow();
-        assertThat(registered).usingRecursiveComparison().ignoringFields("createdAt", "updatedAt")
-                .isEqualTo(createdRegistration);
-        assertThat(Duration.between(createdRegistration.createdAt(), registered.createdAt()).abs())
-                .isLessThan(Duration.ofNanos(1000));
-        assertThat(Duration.between(createdRegistration.updatedAt(), registered.updatedAt()).abs())
-                .isLessThan(Duration.ofNanos(1000));
+        var registered = owner.findForRead(source, "V215 retained owner").orElseThrow();
+        assertThat(registered).isEqualTo(createdRegistration);
+        assertThat(registered.ownerPrincipal()).isEqualTo(actor.userIdentity().principal());
+        assertThat(registered.formatTableUuid()).isEqualTo(physical.formatTableUuid());
+        assertThat(registered.formatLocation()).isEqualTo(physical.location());
         owner.requireRetainedReadIdentity(registered, physical, "V215 retained fixture owner");
         assertThatThrownBy(() -> owner.requireReadIdentity(registered, Optional.of(physical), "ordinary"))
                 .hasMessageContaining("does not admit an ordinary live read");

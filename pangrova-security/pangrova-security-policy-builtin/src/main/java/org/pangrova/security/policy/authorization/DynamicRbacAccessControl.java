@@ -459,7 +459,9 @@ public final class DynamicRbacAccessControl implements AccessControl {
         requireTableGrant(user, resolveGrants(user), catalog, schema, table, privilege);
     }
 
-    private static void requireTableGrant(UserIdentity user, List<PrivilegeGrant> userGrants,
+    /** Evaluates the ordinary table privilege against a current, transaction-resolved grant set. */
+    @org.pangrova.common.api.annotation.Internal
+    public static void requireTableGrant(UserIdentity user, List<PrivilegeGrant> userGrants,
             String catalog, String schema, String table, Privilege privilege) {
         PrivilegeGrant matchedGrant = userGrants.stream()
                 .filter(g -> g.privilege().implies(privilege) && g.coversTable(catalog, schema, table))

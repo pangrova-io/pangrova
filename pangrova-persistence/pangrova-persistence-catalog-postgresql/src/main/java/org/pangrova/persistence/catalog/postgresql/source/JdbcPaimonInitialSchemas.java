@@ -51,6 +51,21 @@ final class JdbcPaimonInitialSchemas {
         }
     }
 
+    static void requireFreshName(Connection connection, Root root) throws SQLException {
+        try (var read = connection.prepareStatement("""
+                SELECT 1 FROM paimon_catalog_heads WHERE catalog_name=? AND catalog_incarnation=?
+                  AND schema_name=? AND table_name=? AND branch='main' LIMIT 1
+                """)) {
+            read.setString(1, root.deployment().catalog());
+            read.setString(2, root.deployment().incarnation());
+            read.setString(3, root.schema());
+            read.setString(4, root.table());
+            try (var rows = read.executeQuery()) {
+                if (rows.next()) throw new IllegalStateException("Paimon table name already has an authoritative root");
+            }
+        }
+    }
+
     record Head(Root root, UUID revision, long snapshot, PaimonInitialSchema seed) {}
 
     static Head head(Connection c, SourceCatalogDeployment deployment, String tenant, UUID table,

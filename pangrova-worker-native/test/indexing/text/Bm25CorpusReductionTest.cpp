@@ -143,6 +143,59 @@ TEST(Bm25CorpusReductionTest, StreamsSparseIndexesAndRetainsNoVocabularySizedAll
   EXPECT_EQ(owner.live(), 0);
 }
 
+TEST(Bm25CorpusReductionTest, SequentialCursorPreservesSparseBlockOffsetsAndRejectsTruncation) {
+  pangrova::test::TestTempDirectory directory;
+  auto file = [&](const std::string& name) { return (directory.path() / name).string(); };
+  std::vector<std::pair<std::string, uint64_t>> terms;
+  std::vector<std::pair<std::string, uint64_t>> combined;
+  for (size_t ordinal = 0; ordinal < 513; ++ordinal) {
+    auto suffix = std::to_string(ordinal);
+    auto term = std::string(8 - suffix.size(), '0') + suffix + std::string(ordinal % 37, 'a');
+    terms.emplace_back(term, 1);
+    combined.emplace_back(std::move(term), 2);
+  }
+  Bm25CorpusStats::writeShard(file("left"), 1, terms.size(), terms);
+  Bm25CorpusStats::writeShard(file("right"), 1, terms.size(), terms);
+  Bm25CorpusStats::writeShard(file("fresh"), 2, terms.size() * 2, combined);
+  const auto expected = fileBytes(file("fresh"));
+  ReductionOwner owner;
+  Bm25CorpusStats::mergeSortedShards({file("left"), file("right")}, file("merged"),
+      owner, expected.size(), [] {});
+  EXPECT_EQ(fileBytes(file("merged")), expected);
+  auto merged = Bm25CorpusStats::load(file("merged"), std::numeric_limits<uint64_t>::max());
+  for (size_t ordinal : {size_t{0}, size_t{255}, size_t{256}, size_t{511}, size_t{512}}) {
+    EXPECT_EQ(merged.documentFrequency(terms[ordinal].first), 2);
+  }
+  EXPECT_EQ(owner.live(), 0);
+
+  const auto original = fileBytes(file("left"));
+  uint64_t index_offset = 0;
+  for (size_t index = 0; index < sizeof(uint64_t); ++index) {
+    index_offset |= static_cast<uint64_t>(static_cast<unsigned char>(original[40 + index])) << (index * 8);
+  }
+  ASSERT_LT(index_offset, original.size());
+  // Ordinary truncated source receipts at integer, term body and sparse index
+  // boundaries must never become a successful merged corpus.
+  for (size_t length : {size_t{7}, size_t{63}, size_t{66}, size_t{77},
+           static_cast<size_t>(index_offset - 1), static_cast<size_t>(index_offset + 3),
+           original.size() - 1}) {
+    std::ofstream damaged(file("truncated"), std::ios::binary | std::ios::trunc);
+    damaged.write(original.data(), static_cast<std::streamsize>(length));
+    damaged.close();
+    EXPECT_THROW(Bm25CorpusStats::mergeSortedShards({file("truncated"), file("right")},
+        file("rejected"), owner, expected.size(), [] {}), std::runtime_error);
+    EXPECT_EQ(owner.live(), 0);
+  }
+  auto damaged_bytes = original;
+  damaged_bytes.back() ^= 1;  // Invalid final sparse-block file offset.
+  std::ofstream damaged(file("offset"), std::ios::binary | std::ios::trunc);
+  damaged.write(damaged_bytes.data(), static_cast<std::streamsize>(damaged_bytes.size()));
+  damaged.close();
+  EXPECT_THROW(Bm25CorpusStats::mergeSortedShards({file("offset"), file("right")},
+      file("rejected"), owner, expected.size(), [] {}), std::runtime_error);
+  EXPECT_EQ(owner.live(), 0);
+}
+
 TEST(Bm25CorpusReductionTest, ZeroLengthDocumentsRemainDistinctFromNoShard) {
   pangrova::test::TestTempDirectory directory;
   const auto first = (directory.path() / "first").string();

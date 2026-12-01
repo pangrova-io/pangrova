@@ -14,6 +14,7 @@
 #include <ctime>
 #include <iostream>
 #include <optional>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -189,6 +190,86 @@ ssize_t readLocal(int descriptor, char* destination, size_t bytes, off_t offset)
   return received;
 }
 
+void completeRegionPreflight() {
+  const auto close = [](std::FILE* file) { (void)std::fclose(file); };
+  std::unique_ptr<std::FILE, decltype(close)> file(std::tmpfile(), close);
+  require(static_cast<bool>(file), "Cannot create actual local region fixture");
+  const std::string_view original = "0123456789abcdefghijklmnopqrstuvwxyz";
+  require(std::fwrite(original.data(), 1, original.size(), file.get()) == original.size()
+      && std::fflush(file.get()) == 0, "Cannot prepare actual local regions");
+  const auto descriptor = ::fileno(file.get());
+  require(descriptor >= 0, "Cannot obtain local region file");
+  struct Region {
+    uint64_t offset;
+    uint64_t length;
+  };
+  const std::array<Region, 2> invalid{{{0, 4}, {100, 4}}};
+  const std::array<Region, 2> originallyValid{{{0, 4}, {24, 4}}};
+  const auto read = [&](const std::array<Region, 2>& regions,
+                        const std::shared_ptr<TaskObjectReadBudget>& budget, bool preflight) {
+    uint64_t payload = 0;
+    for (const auto& region : regions) {
+      if (preflight) requireExactReadRange(original.size(), region.offset, region.length);
+      else (void)exactReadAdd(region.offset, region.length);
+      payload = exactReadAdd(payload, region.length);
+    }
+    auto reservation = budget->begin(payload);
+    std::array<std::array<char, 4>, 2> joined{};
+    for (size_t i = 0; i < regions.size(); ++i) {
+      reservation.startCall();
+      const auto received = readLocal(descriptor, joined[i].data(), regions[i].length, regions[i].offset);
+      if (received < 0) throw std::runtime_error("Actual local region read failed");
+      reservation.completeCall(static_cast<uint64_t>(received));
+      if (static_cast<uint64_t>(received) != regions[i].length) {
+        throw std::runtime_error("Actual local region read was incomplete");
+      }
+    }
+    return joined;
+  };
+
+  auto former = std::make_shared<TaskObjectReadBudget>(8);
+  bool refused = false;
+  try { (void)read(invalid, former, false); } catch (const std::runtime_error&) { refused = true; }
+  const auto prefix = former->snapshot();
+  require(refused && prefix.requested_bytes == 8 && prefix.returned_bytes == 4
+      && prefix.payload_calls == 2 && former->activeReads() == 0,
+      "Former actual local invalid-later case does not observe its first range");
+
+  auto invalidBudget = std::make_shared<TaskObjectReadBudget>(8);
+  refused = false;
+  try { (void)read(invalid, invalidBudget, true); } catch (const std::invalid_argument&) { refused = true; }
+  const auto denied = invalidBudget->snapshot();
+  require(refused && denied.requested_bytes == 0 && denied.returned_bytes == 0
+      && denied.payload_calls == 0 && denied.failed_calls == 0 && invalidBudget->activeReads() == 0,
+      "Invalid original region admitted or read payload before complete preflight");
+
+  auto validBudget = std::make_shared<TaskObjectReadBudget>(8);
+  const auto complete = read(originallyValid, validBudget, true);
+  require(std::string_view(complete[0].data(), complete[0].size()) == "0123"
+      && std::string_view(complete[1].data(), complete[1].size()) == "opqr"
+      && validBudget->requestedBytes() == 8 && validBudget->completedReturnedBytes() == 8
+      && validBudget->snapshot().payload_calls == 2, "Valid disjoint original regions differ");
+  requireExactReadRange(original.size(), original.size(), 0);
+  requireExactReadRange(original.size(), original.size() - 4, 4);
+  bool outsideZero = false;
+  try { requireExactReadRange(original.size(), original.size() + 1, 0); }
+  catch (const std::invalid_argument&) { outsideZero = true; }
+  require(outsideZero, "Zero-length original range escaped the admitted file extent");
+
+  // Same admitted original length, but a real local file truncates after
+  // opening. This is a backend outcome, not invalid input geometry.
+  require(::ftruncate(descriptor, 4) == 0, "Cannot truncate the isolated local fixture");
+  auto changed = std::make_shared<TaskObjectReadBudget>(8);
+  refused = false;
+  try { (void)read(originallyValid, changed, true); } catch (const std::runtime_error&) { refused = true; }
+  const auto actual = changed->snapshot();
+  require(refused && actual.requested_bytes == 8 && actual.returned_bytes == 4
+      && actual.payload_calls == 2 && actual.failed_calls == 0 && changed->activeReads() == 0,
+      "Real later short response lost the earlier joined region or original grant");
+  std::cout << "PASS original owning-region preflight: invalid later formerly returned4/requested8, "
+               "now returned0/requested0; valid-bound truncated backend still returns first4\n";
+}
+
 void singleCallLifecycle(int descriptor, const FixtureBytes& expected) {
   {
     auto budget = std::make_shared<TaskObjectReadBudget>(expected.size());
@@ -353,8 +434,11 @@ void actualSingleCallComparison() {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  if (argc != 1 && (argc != 2 || std::string_view(argv[1]) != "region-preflight")) return 2;
   try {
+    completeRegionPreflight();
+    if (argc == 2) return 0;
     retainedActualPayload();
     stagedFailureAndPublication();
     actualBoundedRangeAccounting();

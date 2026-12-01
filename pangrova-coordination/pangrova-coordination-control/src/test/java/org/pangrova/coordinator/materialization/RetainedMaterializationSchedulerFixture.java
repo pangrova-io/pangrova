@@ -48,7 +48,8 @@ final class RetainedMaterializationSchedulerFixture {
     }
 
     static Allocation full(Input input, DynamicRbacAccessControl access, Table sourceTable,
-            DataFile original, boolean equivalentRewrite) throws Exception {
+            DataFile original, boolean equivalentRewrite,
+            java.util.function.Consumer<MaterializationSchedulerOracle.Prepared> observer) throws Exception {
         var later = equivalentRewrite ? rawFile(sourceTable, 1, "x", 4) : rawFile(sourceTable, 2, "later", 9);
         if (equivalentRewrite) {
             sourceTable.newRewrite().rewriteFiles(Set.of(original), Set.of(later)).commit();
@@ -56,7 +57,7 @@ final class RetainedMaterializationSchedulerFixture {
             sourceTable.newAppend().appendFile(later).commit();
         }
         return allocate(input, Optional.empty(), access,
-                new Paths(List.of(original.path().toString()), List.of(later.path().toString())), null);
+                new Paths(List.of(original.path().toString()), List.of(later.path().toString())), observer);
     }
 
     static Allocation affected(Input input, MaterializationAdmissionEvidence.BaseRead base, boolean baseOnly,
@@ -95,6 +96,12 @@ final class RetainedMaterializationSchedulerFixture {
         return allocate(input, Optional.of(base), fixture.authority(physical), new Paths(expected, excluded), observer);
     }
 
+    static Allocation partition(Input input, MaterializationAdmissionEvidence.BaseRead base,
+            DynamicRbacAccessControl access, List<String> included, List<String> excluded,
+            java.util.function.Consumer<MaterializationSchedulerOracle.Prepared> observer) throws Exception {
+        return allocate(input, Optional.of(base), access, new Paths(included, excluded), observer);
+    }
+
     private static Allocation allocate(Input input, Optional<MaterializationAdmissionEvidence.BaseRead> base,
             DynamicRbacAccessControl access, Paths paths,
             java.util.function.Consumer<MaterializationSchedulerOracle.Prepared> observer) throws Exception {
@@ -105,11 +112,20 @@ final class RetainedMaterializationSchedulerFixture {
         var anchors = new JdbcExecutionAnchorStore(fixture.db());
         List<PinnedSource> held = base.map(value -> List.of(target, value.before(), value.physical()))
                 .orElse(List.of(target));
+        var holdStore = new org.pangrova.persistence.materialization.postgresql.JdbcMaterializationRetainedReadHolds(
+                fixture.db());
+        var retainedRead = (base.isEmpty() || plan.kind()
+                == org.pangrova.materialization.api.enums.RefreshKind.INCREMENTAL_PARTITION_REPLACE)
+                ? holdStore.find(reserved.attempt().id()).map(
+                org.pangrova.persistence.materialization.api.lifecycle.MaterializationRetainedReadHoldStore.Recorded::reservation)
+                : Optional.<org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds>empty();
         var request = new ExecutionRequest(reserved.attempt(), input.definition(), reserved.capability(), Map.of(),
-                Optional.of(plan), held);
+                Optional.of(plan), held, retainedRead);
         var authority = new MaterializationRetainedAdmission.RuntimeAuthority(input.store(),
-                query -> anchors.current(query).orElseThrow(), (query, token) -> anchors.current(query)
-                        .filter(current -> current.fencingToken() == token).isPresent());
+                holdStore, query -> anchors.current(query).orElseThrow(), (query, token) -> anchors.current(query)
+                        .filter(current -> current.fencingToken() == token).isPresent(),
+                org.pangrova.materialization.extension.MaterializationExtensionRegistry.discover(
+                        RetainedMaterializationSchedulerFixture.class.getClassLoader()), fixture::compiler, access);
         MaterializationRetainedAdmission admission = choose(input, base, request, authority);
         var session = fixture.actor().withSourceSnapshots(admission.selectors());
         assertThat(session.snapshotReadFence()).isEmpty(); // separate internal route, not a weakened Dataset fence
@@ -120,7 +136,10 @@ final class RetainedMaterializationSchedulerFixture {
                 authorityResolver(fixture), admission);
         assertThat(result.splits().stream().flatMap(split -> split.filePaths().stream()).toList())
                 .containsAll(paths.included()).doesNotContainAnyElementsOf(paths.excluded());
-        int expectedSources = base.isPresent() && !plan.changeSets().get(SOURCE).affectedKeys().orElseThrow().keys().isEmpty()
+        int expectedSources = base.isPresent()
+                && (plan.kind() == org.pangrova.materialization.api.enums.RefreshKind.INCREMENTAL_PARTITION_REPLACE
+                        ? !plan.changeSets().get(SOURCE).changedPartitions().isEmpty()
+                        : !plan.changeSets().get(SOURCE).affectedKeys().orElseThrow().keys().isEmpty())
                 ? 2 : 1;
         assertThat(result.scope().fence().sourceCount()).isEqualTo(expectedSources);
         var output = new MaterializationAdmissionEvidence.AllocatedOutput(result.write().outputHandle(),
@@ -128,7 +147,8 @@ final class RetainedMaterializationSchedulerFixture {
                 result.write().authorizationReceipt());
         var protectedInput = new MaterializationAdmissionEvidence.ProtectedInput(fixture.registry(), session,
                 new MaterializationAdmissionEvidence.SnapshotInput(result.scope().fence(), result.insert(),
-                        result.compiler()), input.provider(), target, base);
+                        result.compiler()), input.provider(), target, base,
+                retainedRead);
         var exact = MaterializationAdmissionEvidence.capture(reserved.attempt(), plan, reserved.anchor(), protectedInput, output);
         assertThat(input.store().admit(exact)).isEqualTo(MaterializationPlanAdmissionStore.Outcome.REPLAYED);
         if (observer != null) observer.accept(result);
@@ -143,11 +163,16 @@ final class RetainedMaterializationSchedulerFixture {
             return MaterializationRetainedAdmission.selectFull(request, fixture.actor(), fixture.registry(), authority)
                     .orElseThrow();
         }
+        if (request.attempt().refreshKind()
+                == org.pangrova.materialization.api.enums.RefreshKind.INCREMENTAL_PARTITION_REPLACE) {
+            return MaterializationRetainedAdmission.qualifyPartition(request, fixture.actor(),
+                    fixture.registry(), authority, base.orElseThrow());
+        }
         // Public CTAS selection still rejects the affected-key kind even with all genuine SDK holds.
         assertThatThrownBy(() -> MaterializationRetainedAdmission.selectFull(
                 request, fixture.actor(), fixture.registry(), authority)).hasMessageContaining("only qualified FULL");
         var missingPhysical = new ExecutionRequest(request.attempt(), request.definition(), request.capability(), Map.of(),
-                request.plan(), List.of(input.target(), base.orElseThrow().before()));
+                request.plan(), List.of(input.target(), base.orElseThrow().before()), Optional.empty());
         assertThatThrownBy(() -> MaterializationRetainedAdmission.qualifyAffectedKey(
                 missingPhysical, fixture.actor(), fixture.registry(), authority, base.orElseThrow()))
                 .hasMessageContaining("actual target, before and physical base holds");

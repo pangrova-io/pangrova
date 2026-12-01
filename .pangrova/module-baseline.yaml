@@ -1942,7 +1942,8 @@ artifacts:
         - pangrova-common
         - pangrova-connector-api
         - pangrova-execution-api
-      test: []
+      test:
+        - pangrova-connector-api
     exportedPackages:
       - org.pangrova.materialization.api.definition
       - org.pangrova.materialization.api.domain
@@ -4144,6 +4145,7 @@ artifacts:
       pangrova-security-api: compile
     imports:
       main:
+        - pangrova-common
         - pangrova-file
         - pangrova-persistence-security-api
         - pangrova-security-api
@@ -4995,6 +4997,7 @@ artifacts:
       - org.pangrova.table.maintenance
       - org.pangrova.table.ownership
       - org.pangrova.table.policy
+      - org.pangrova.table.registration
       - org.pangrova.table.statistics
     providers:
       {}

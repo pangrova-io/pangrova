@@ -17,3 +17,9 @@ sample with identical byte/call counters. Five paired measurements alternate
 the order and report local median wall and process CPU times (not a provider
 or Velox throughput benchmark). The fixture verifies ordinary metadata, EOF
 failure, grant admission, cancellation and joined drain behavior.
+
+The complete owning-region preflight fixture uses an actual 36-byte local
+file. An invalid later original range now causes zero payload admission or
+read, while a genuine short backend response after valid original bounds
+still retains earlier joined range accounting. Run `./run.sh region-preflight`
+for only this small fixture.

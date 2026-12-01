@@ -5,6 +5,9 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.ResultDisposition;
 import org.pangrova.common.lifecycle.ProcessIncarnationStore;
 import org.pangrova.connector.api.materialization.PinnedSource;
+import org.pangrova.connector.api.materialization.SourceSnapshotRef;
+import org.pangrova.connector.api.materialization.SourceRef;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.iceberg.IcebergMaterializationSourceProvider;
 import org.pangrova.coordinator.query.execution.MaterializationSchedulerOracle;
 import org.pangrova.coordinator.scheduler.TaskDispatcher;
@@ -16,6 +19,7 @@ import org.pangrova.materialization.api.domain.Generation;
 import org.pangrova.materialization.api.domain.MaterializationPlanAdmission.Owner;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Role;
+import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Base;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Scope;
 import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRetainedReadHoldStore;
 import org.pangrova.persistence.materialization.postgresql.JdbcMaterializationRetainedReadHolds;
@@ -94,20 +98,68 @@ final class MaterializationRetainedExecutionDrainFixture implements AutoCloseabl
     void acquire(AffectedKeyInsertReadFenceIntegrationTest.Fixture fixture,
             AffectedKeyInsertReadFenceIntegrationTest.Reserved next, Generation published,
             IcebergMaterializationSourceProvider provider, PinnedSource target, PinnedSource before, PinnedSource base) {
+        initialize(next, java.util.Optional.of(new Base(published.id(), published.producingAttempt())),
+                target.tenant());
+        var store = new JdbcMaterializationRetainedReadHolds(db);
+        var edge = new CoordinatorRetainedReadHolds(fixture.registry(), store);
+        var reservation = new MaterializationRetainedReadHolds(scope, List.of(
+                edge.capture(scope, Role.TARGET, target.source(), target.snapshot(), provider.resolveExactSnapshot(target)),
+                edge.capture(scope, Role.BEFORE, before.source(), before.snapshot(), provider.resolveExactSnapshot(before)),
+                edge.capture(scope, Role.BASE_PHYSICAL, base.source(), base.snapshot(), provider.resolveExactSnapshot(base))));
+        assertThat(edge.reserve(reservation)).isEqualTo(MaterializationRetainedReadHoldStore.Outcome.RESERVED);
+        for (var role : Role.values()) assertThat(edge.acquire(scope, role).matches(scope, reservation.selection(role))).isTrue();
+        openIssuance();
+    }
+
+    PinnedSource acquireFull(AffectedKeyInsertReadFenceIntegrationTest.Fixture fixture,
+            AffectedKeyInsertReadFenceIntegrationTest.Reserved full, SourceRef source, SourceSnapshotRef observed,
+            ConnectorReadSelection selected) {
+        initialize(full, java.util.Optional.empty(), full.attempt().object().tenant().value());
+        var store = new JdbcMaterializationRetainedReadHolds(db);
+        var edge = new CoordinatorRetainedReadHolds(fixture.registry(), store);
+        var selection = edge.capture(scope, Role.TARGET, source, observed, selected);
+        var reservation = new MaterializationRetainedReadHolds(scope, List.of(selection));
+        assertThat(edge.reserve(reservation)).isEqualTo(MaterializationRetainedReadHoldStore.Outcome.RESERVED);
+        assertThat(store.find(scope.attempt()).orElseThrow().states())
+                .containsExactlyEntriesOf(java.util.Map.of(Role.TARGET, MaterializationRetainedReadHoldStore.State.RESERVED));
+        var receipt = edge.acquire(scope, Role.TARGET);
+        assertThat(receipt.matches(scope, selection)).isTrue();
+        assertThat(edge.acquire(scope, Role.TARGET)).isEqualTo(receipt);
+        openIssuance();
+        return receipt.pin();
+    }
+
+    record SelectedInput(Role role, SourceRef source, SourceSnapshotRef snapshot, ConnectorReadSelection selected) {}
+
+    java.util.Map<Role, PinnedSource> acquirePartition(AffectedKeyInsertReadFenceIntegrationTest.Fixture fixture,
+            AffectedKeyInsertReadFenceIntegrationTest.Reserved next, Generation published, List<SelectedInput> selected) {
+        initialize(next, java.util.Optional.of(new Base(published.id(), published.producingAttempt())),
+                next.attempt().object().tenant().value());
+        var store = new JdbcMaterializationRetainedReadHolds(db);
+        var edge = new CoordinatorRetainedReadHolds(fixture.registry(), store);
+        var reservation = new MaterializationRetainedReadHolds(scope, selected.stream().map(input ->
+                edge.capture(scope, input.role(), input.source(), input.snapshot(), input.selected())).toList());
+        assertThat(edge.reserve(reservation)).isEqualTo(MaterializationRetainedReadHoldStore.Outcome.RESERVED);
+        var result = new java.util.EnumMap<Role, PinnedSource>(Role.class);
+        for (var role : scope.roles()) {
+            var receipt = edge.acquire(scope, role);
+            assertThat(receipt.matches(scope, reservation.selection(role))).isTrue();
+            result.put(role, receipt.pin());
+        }
+        openIssuance();
+        return java.util.Map.copyOf(result);
+    }
+
+    private void initialize(AffectedKeyInsertReadFenceIntegrationTest.Reserved next,
+            java.util.Optional<Base> base, String tenant) {
         original = next.anchor();
         assertThat(states.reserveCoordinatorStatement(original)).isTrue();
         states.appendFencedAdmissionSync(queryEvent(original, "QUEUED", null), original);
         scope = new Scope(next.attempt().id(), new Owner(original.executionId(), original.ownerId(),
-                original.ownerIncarnation(), original.fencingToken()), next.attempt().fence().controlEpoch(),
-                published.id(), published.producingAttempt(), target.tenant());
-        var store = new JdbcMaterializationRetainedReadHolds(db);
-        var edge = new CoordinatorRetainedReadHolds(fixture.registry(), store);
-        var reservation = new MaterializationRetainedReadHolds(scope,
-                edge.capture(scope, Role.TARGET, target.source(), target.snapshot(), provider.resolveExactSnapshot(target)),
-                edge.capture(scope, Role.BEFORE, before.source(), before.snapshot(), provider.resolveExactSnapshot(before)),
-                edge.capture(scope, Role.BASE_PHYSICAL, base.source(), base.snapshot(), provider.resolveExactSnapshot(base)));
-        assertThat(edge.reserve(reservation)).isEqualTo(MaterializationRetainedReadHoldStore.Outcome.RESERVED);
-        for (var role : Role.values()) assertThat(edge.acquire(scope, role).matches(scope, reservation.selection(role))).isTrue();
+                original.ownerIncarnation(), original.fencingToken()), next.attempt().fence().controlEpoch(), next.attempt().refreshKind(), base, tenant);
+    }
+
+    private void openIssuance() {
         tracker.openQueryIssuance(original.executionId());
         tracker.addExecutionDrainListener(actual -> {
             var compact = CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(actual);
@@ -171,7 +223,7 @@ final class MaterializationRetainedExecutionDrainFixture implements AutoCloseabl
     void finish() throws Exception {
         if (mode.releaseRuntime()) {
             MaterializationRetainedReadReleaseFixture.requireNotReady(db, scope.attempt(),
-                    mode == MaterializationRuntimeQualification.RELEASE_ZERO);
+                    mode == MaterializationRuntimeQualification.RELEASE_ZERO || mode.fullRetained() || mode.partitionRetained());
         }
         tracker.sealQueryIssuance(original.executionId());
         if (mode.recovered()) {
@@ -185,7 +237,7 @@ final class MaterializationRetainedExecutionDrainFixture implements AutoCloseabl
                 SELECT count(*) FROM materialization.reader_pins
                 WHERE generation_id=(SELECT base_generation_id FROM materialization.retained_read_holds
                     WHERE attempt_id=? AND role='BASE_PHYSICAL') AND expires_at='infinity'::timestamptz
-                """)).isEqualTo(1);
+                """)).isEqualTo(scope.base().isPresent() ? 1 : 0);
     }
 
     private void finishLocal() throws Exception {

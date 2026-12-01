@@ -363,8 +363,9 @@ public final class CoordinatorBootstrap {
             var tables = new PostgresTableProjectionRepository(metadataDataSource);
             var projections = new PostgresMetadataProjectionTransactions(metadataDataSource);
             ClassLoader cl = getClass().getClassLoader();
+            var tableStores = loadTableStores(cl, metadataDataSource);
             paimonCatalogFactory = PaimonAuthoritativeCatalogFactory.discover(metadataDataSource, secretResolver,
-                    modelAuthority, cl);
+                    modelAuthority, cl, tableStores.control());
             nativeDatasetControl = new NativeDatasetControlBootstrap(config.internalAuthSecret(),
                     () -> query, () -> ha == null ? null : ha.haService(), metadataDataSource, modelAuthority);
             connectorHandleFactory = new PluginConnectorHandleFactory(
@@ -376,7 +377,7 @@ public final class CoordinatorBootstrap {
             try {
                 var federationFactory = new PluginFederationHandleFactory(cl, secretResolver, cache);
                 metadataBootstrap = MetadataBootstrap.initialize(
-                        loadTableStores(cl, metadataDataSource), deployments, tables, projections,
+                        tableStores, deployments, tables, projections,
                                 new PostgresMetadataSyncRepository(metadataDataSource),
                         connectorHandleFactory, federationFactory,
                         new JdbcMaterializationRepository(metadataDataSource),

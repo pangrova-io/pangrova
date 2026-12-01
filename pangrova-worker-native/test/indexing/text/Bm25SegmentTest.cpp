@@ -870,6 +870,44 @@ TEST(Bm25CorpusStatsTest, SparseIndexBoundsMemoryAndFindsBlockEdges) {
       std::runtime_error);
 }
 
+TEST(Bm25CorpusStatsTest, ResidentSizingValidatesWithoutChangingTheAdmittedFootprint) {
+  TestFile file;
+  std::vector<std::pair<std::string, uint64_t>> terms;
+  for (size_t ordinal = 0; ordinal < 769; ++ordinal) {
+    auto suffix = std::to_string(ordinal);
+    auto key = "term-" + std::string(5 - suffix.size(), '0') + suffix;
+    if (ordinal % 256 == 0) key.append(64 * 1024, 'a');
+    terms.emplace_back(std::move(key), 1);
+  }
+  Bm25CorpusStats::writeShard(file.path(), 1, terms.size(), terms);
+  const uint64_t reserved = Bm25CorpusStats::residentBytesFromDisk(file.path());
+  {
+    const auto statistics = Bm25CorpusStats::load(file.path(), reserved);
+    EXPECT_EQ(statistics.residentBytes(), reserved);
+    EXPECT_EQ(statistics.documentFrequency(terms[256].first), 1);
+    EXPECT_EQ(statistics.documentFrequency(terms[768].first), 1);
+  }
+  EXPECT_THROW(Bm25CorpusStats::load(file.path(), reserved - 1), std::runtime_error);
+
+  // The pre-admission sizing pass retains complete validation, not just
+  // header or index length estimation. An ordinary damaged term frequency
+  // and a truncated sparse index cannot acquire a parsed-cache reservation.
+  TestFile damaged;
+  std::filesystem::copy_file(file.path(), damaged.path(), std::filesystem::copy_options::overwrite_existing);
+  const uint64_t first_frequency = 64 + 4 + terms.front().first.size();
+  {
+    std::fstream output(damaged.path(), std::ios::binary | std::ios::in | std::ios::out);
+    output.seekp(first_frequency);
+    const std::array<char, sizeof(uint64_t)> zero{};
+    output.write(zero.data(), static_cast<std::streamsize>(zero.size()));
+  }
+  EXPECT_THROW(Bm25CorpusStats::residentBytesFromDisk(damaged.path()), std::runtime_error);
+  EXPECT_THROW(Bm25CorpusStats::load(damaged.path(), reserved), std::runtime_error);
+  std::filesystem::resize_file(file.path(), std::filesystem::file_size(file.path()) - 1);
+  EXPECT_THROW(Bm25CorpusStats::residentBytesFromDisk(file.path()), std::runtime_error);
+  EXPECT_THROW(Bm25CorpusStats::load(file.path(), reserved), std::runtime_error);
+}
+
 TEST(Bm25CorpusStatsTest, RejectsTruncatedSparseIndex) {
   TestFile file;
   Bm25CorpusStats::writeShard(file.path(), 2, 4, {{"alpha", 1}});

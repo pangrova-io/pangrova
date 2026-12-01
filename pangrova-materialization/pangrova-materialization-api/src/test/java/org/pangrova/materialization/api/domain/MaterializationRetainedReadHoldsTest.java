@@ -1,0 +1,101 @@
+package org.pangrova.materialization.api.domain;
+
+import org.junit.jupiter.api.Test;
+import org.pangrova.connector.api.enums.ChangeSetMode;
+import org.pangrova.connector.api.materialization.SourceRef;
+import org.pangrova.connector.api.materialization.SourceSnapshotRef;
+import org.pangrova.materialization.api.domain.MaterializationPlanAdmission.ConnectorIntervalEvidence;
+import org.pangrova.materialization.api.domain.MaterializationPlanAdmission.Owner;
+import org.pangrova.materialization.api.domain.MaterializationPlanAdmission.PhysicalIdentity;
+import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Role;
+import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Scope;
+import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Selection;
+import org.pangrova.materialization.api.enums.RefreshKind;
+
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/** Pure domain-shape regression; actual acquisition and connector proof are independently qualified. */
+class MaterializationRetainedReadHoldsTest {
+    private static final String DIGEST = "a".repeat(64);
+    private static final SourceRef SOURCE = new SourceRef("iceberg", "lake", "raw", "events");
+    private static final SourceRef BASE_SOURCE = new SourceRef("iceberg", "lake", "hidden", "base");
+
+    @Test
+    void preservesExplicitOriginalRoleShapeAndCanonicalOrder() {
+        var scope = scope(RefreshKind.INCREMENTAL_PARTITION_REPLACE);
+        var members = members(scope);
+        var supplied = new ArrayList<>(List.of(members.get(2), members.get(0), members.get(1)));
+        var retained = new MaterializationRetainedReadHolds(scope, supplied);
+        supplied.clear();
+        assertThat(retained.selections()).containsExactlyElementsOf(members);
+        assertThat(retained.selection(Role.BEFORE).readRelationKey()).isEmpty();
+        assertThat(retained.selection(Role.TARGET).expectedPin(scope).pinOwner())
+                .isNotEqualTo(retained.selection(Role.BEFORE).expectedPin(scope).pinOwner());
+        assertThatThrownBy(() -> new MaterializationRetainedReadHolds(scope, members.subList(0, 2)))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Incomplete");
+        var oldAffected = scope(RefreshKind.INCREMENTAL_AFFECTED_KEY);
+        var old = new MaterializationRetainedReadHolds(oldAffected, members(oldAffected));
+        assertThat(old.selections()).allSatisfy(member -> assertThat(member.readRelationKey()).isEmpty());
+        assertThatThrownBy(() -> new MaterializationRetainedReadHolds(oldAffected, members))
+                .hasMessageContaining("relation key");
+    }
+
+    @Test
+    void requiresDisjointIntervalProofAndActualNumberOfSnapshotScans() {
+        var target = identity("file:/fixture/source");
+        var base = identity("file:/fixture/base");
+        var output = identity("file:/fixture/output");
+        var one = new MaterializationPlanAdmission.ReadEvidence(DIGEST,
+                List.of(new MaterializationPlanAdmission.SelectedSource("lake.hidden.base", 12, "base-identity", DIGEST)));
+        var both = new MaterializationPlanAdmission.ReadEvidence(DIGEST, List.of(
+                new MaterializationPlanAdmission.SelectedSource("lake.raw.events", 13, "target-identity", DIGEST),
+                new MaterializationPlanAdmission.SelectedSource("lake.hidden.base", 12, "base-identity", DIGEST)));
+        var interval = new ConnectorIntervalEvidence(ChangeSetMode.PARTITION_REPLACE, DIGEST, DIGEST, "fixture", true);
+        var attempt = AttemptId.random();
+        var owner = new Owner("fixture", "owner", "incarnation", 1);
+        var baseEvidence = new MaterializationPlanAdmission.BaseEvidence(12, base);
+        var outputEvidence = new MaterializationPlanAdmission.OutputEvidence(output, DIGEST, DIGEST);
+        assertThat(new MaterializationPlanAdmission(attempt, owner, DIGEST, DIGEST, Optional.empty(),
+                Optional.of(interval), both, Optional.of(baseEvidence), outputEvidence).connectorInterval())
+                .contains(interval);
+        assertThatThrownBy(() -> new MaterializationPlanAdmission(attempt, owner, DIGEST, DIGEST, Optional.empty(),
+                Optional.of(interval), one, Optional.of(baseEvidence), outputEvidence))
+                .hasMessageContaining("scope");
+        assertThatThrownBy(() -> new MaterializationPlanAdmission(attempt, owner, DIGEST, DIGEST, Optional.of(DIGEST),
+                Optional.of(interval), both, Optional.of(baseEvidence), outputEvidence))
+                .hasMessageContaining("Incremental evidence");
+        assertThat(target).isNotEqualTo(base);
+    }
+
+    private static Scope scope(RefreshKind kind) {
+        return new Scope(AttemptId.random(), new Owner("fixture", "owner", "incarnation", 1), 1, kind,
+                Optional.of(new MaterializationRetainedReadHolds.Base(GenerationId.random(), AttemptId.random())),
+                "tenant");
+    }
+
+    private static List<Selection> members(Scope scope) {
+        var identity = identity("file:/fixture/source");
+        var base = identity("file:/fixture/base");
+        return List.of(member(scope, Role.TARGET, SOURCE, identity, 11),
+                member(scope, Role.BEFORE, SOURCE, identity, 10),
+                member(scope, Role.BASE_PHYSICAL, BASE_SOURCE, base, 12));
+    }
+
+    private static Selection member(Scope scope, Role role, SourceRef source, PhysicalIdentity identity, long snapshot) {
+        return new Selection(role, source, new SourceSnapshotRef("iceberg", "fixture-" + snapshot, DIGEST, DIGEST,
+                Instant.EPOCH, true), snapshot, "source-" + snapshot, identity,
+                scope.recordsRelationKey(role) ? Optional.of(source.catalog() + "." + source.schema() + "." + source.table())
+                        : Optional.empty());
+    }
+
+    private static PhysicalIdentity identity(String location) {
+        return new PhysicalIdentity(DIGEST, UUID.randomUUID(), location, DIGEST);
+    }
+}

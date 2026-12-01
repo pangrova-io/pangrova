@@ -106,7 +106,8 @@ def pcm_audio(stream) -> dict:
 
 def inspect_current(files, location, uploaded, expected_sha256: str, mime_type: str) -> dict:
     """Verify exact current provider identity and stream content; then use bounded standard consumers."""
-    version = files.stat(location)
+    entry = files.metadata(location)
+    version = entry.require_version()
     if (version.version != uploaded.version or version.size != uploaded.size
             or version.content_type != mime_type):
         raise ValueError("Current FILE metadata differs from the acknowledged upload")
@@ -140,7 +141,8 @@ def inspect_current(files, location, uploaded, expected_sha256: str, mime_type: 
     else:
         inspection = {"kind": "checksum-only"}
 
-    return {"path": location.path, "providerVersion": version.version, "size": version.size,
+    return {"path": location.path, "providerVersion": version.version,
+            "immutableVersionId": entry.immutable_version_id, "size": version.size,
             "etag": version.etag, "mimeType": mime_type, "sha256": expected_sha256, "inspection": inspection}
 
 
@@ -184,7 +186,8 @@ def run_corpus(files, space: FileSpace, prefix: str, items: tuple[SourceItem, ..
             uploaded, receipt = upload_source(files, location, source, receipt_path, content_type=item.mime_type)
         objects.append(inspect_current(files, location, uploaded, receipt.source_manifest.sha256, item.mime_type))
     verify_listing(files, space, prefix, objects)
-    return {"qualification": "verified-conditional-current-file-plane", "stage": f"{space.catalog}.{space.schema}.{space.space}",
+    return {"qualification": "verified-conditional-current-file-plane",
+            "stage": {"catalog": space.catalog, "schema": space.schema, "space": space.space},
             "prefix": prefix, "objects": objects}
 
 

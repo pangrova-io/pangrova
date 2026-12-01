@@ -35,7 +35,6 @@ import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.transaction.ConnectorTransactionHandle;
 import org.pangrova.connector.iceberg.handle.IcebergOutputHandleCodec;
 import org.pangrova.connector.iceberg.handle.IcebergOutputTableHandle;
-import org.pangrova.connector.iceberg.write.IcebergPageSinkProvider;
 import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
 import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
 import org.pangrova.types.value.TypedRow;
@@ -78,7 +77,7 @@ class IcebergCdcPartitionMutationTest {
     private Catalog coordinatorCatalog;
     private Catalog workerCatalog;
     private IcebergMetadata metadata;
-    private IcebergPageSinkProvider worker;
+    private IcebergConnector worker;
 
     @BeforeEach
     void openCatalogs() {
@@ -87,13 +86,17 @@ class IcebergCdcPartitionMutationTest {
         ((SupportsNamespaces) coordinatorCatalog).createNamespace(Namespace.of("db"));
         workerCatalog = new HadoopCatalog(new Configuration(), warehouse.toString());
         metadata = new IcebergMetadata(coordinatorCatalog, CATALOG);
-        worker = new IcebergPageSinkProvider(workerCatalog);
+        worker = new IcebergConnector(CATALOG, workerCatalog);
     }
 
     @AfterEach
     void closeCatalogs() throws Exception {
         try {
-            if (workerCatalog instanceof AutoCloseable closeable) closeable.close();
+            if (worker != null) {
+                worker.shutdown();
+            } else if (workerCatalog instanceof AutoCloseable closeable) {
+                closeable.close();
+            }
         } finally {
             if (coordinatorCatalog instanceof AutoCloseable closeable) closeable.close();
         }
@@ -113,7 +116,7 @@ class IcebergCdcPartitionMutationTest {
             ((SupportsNamespaces) fixture.coordinatorCatalog).createNamespace(Namespace.of("db"));
             fixture.workerCatalog = CatalogUtil.buildIcebergCatalog(name, properties, config);
             fixture.metadata = new IcebergMetadata(fixture.coordinatorCatalog, CATALOG);
-            fixture.worker = new IcebergPageSinkProvider(fixture.workerCatalog);
+            fixture.worker = new IcebergConnector(CATALOG, fixture.workerCatalog);
             fixture.orderedMovesDeletesNullPartitionsAndReplayPreserveExactRows();
             // Re-use the same physical database and catalog, with a new table lifetime.
             fixture.coordinatorCatalog.dropTable(IDENTIFIER, true);
@@ -301,7 +304,7 @@ class IcebergCdcPartitionMutationTest {
         append(List.of(original));
         var output = beginMerge();
         byte[] fragment;
-        try (var sink = worker.createCdcPageSink(TX, SESSION, output)) {
+        try (var sink = worker.getPageSinkProvider().createCdcPageSink(TX, SESSION, output)) {
             var incomplete = TypedRow.builder().putLong("id", 1).putString("region", "x").build();
             assertThatThrownBy(() -> sink.appendRow(incomplete, CdcRowKind.UPDATE_BEFORE))
                     .hasMessageContaining("complete row image");
@@ -343,7 +346,7 @@ class IcebergCdcPartitionMutationTest {
         var handle = metadata.getTableHandle(SESSION, NAME);
         var output = metadata.beginInsert(SESSION, handle);
         byte[] fragment;
-        try (var sink = worker.createPageSink(TX, SESSION, output)) {
+        try (var sink = worker.getPageSinkProvider().createPageSink(TX, SESSION, output)) {
             sink.appendPage(new Page(List.of("id", "region", "value"), rows.stream().map(Row::typed).toList()));
             fragment = sink.finishWithMetadata();
         }
@@ -360,7 +363,7 @@ class IcebergCdcPartitionMutationTest {
     }
 
     private byte[] stage(IcebergOutputTableHandle output, Mutation... changes) {
-        try (var sink = worker.createCdcPageSink(TX, SESSION, output)) {
+        try (var sink = worker.getPageSinkProvider().createCdcPageSink(TX, SESSION, output)) {
             for (Mutation change : changes) sink.appendRow(change.row().typed(), change.kind());
             return sink.finishWithMetadata();
         }

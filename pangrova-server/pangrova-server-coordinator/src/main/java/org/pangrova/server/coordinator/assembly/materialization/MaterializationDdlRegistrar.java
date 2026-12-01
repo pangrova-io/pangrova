@@ -75,8 +75,11 @@ public final class MaterializationDdlRegistrar {
                 accessControl,
                 compiler,
                 MaterializationExtensionRegistry.discover(MaterializationDdlRegistrar.class.getClassLoader()),
-                new org.pangrova.persistence.materialization.postgresql.JdbcMaterializationPlanAdmissions(
-                        metadataDataSource));
+                new MaterializationKernelFactory.RetainedAuthorityStores(
+                        new org.pangrova.persistence.materialization.postgresql.JdbcMaterializationPlanAdmissions(
+                                metadataDataSource),
+                        new org.pangrova.persistence.materialization.postgresql.JdbcMaterializationRetainedReadHolds(
+                                metadataDataSource)));
         KernelDynamicTableService dynamicTables = new KernelDynamicTableService(kernels);
         factory.registerTask(CreateDynamicTableStatement.class, dynamicTables::create);
         factory.registerTask(AlterDynamicTableStatement.class, dynamicTables::alter);

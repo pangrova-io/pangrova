@@ -151,7 +151,7 @@ final class MaterializationAttemptExecutor {
         ExecutionResult result;
         try {
             result = ports.execution().execute(new ExecutionRequest(
-                    attempt, definition, capability, sessionProperties, Optional.of(plan), held));
+                    attempt, definition, capability, sessionProperties, Optional.of(plan), held, Optional.empty()));
         } catch (RuntimeException failure) {
             quarantine(attempt, generation, failure);
             // A logical failure or lease expiry cannot establish that issued readers exited.

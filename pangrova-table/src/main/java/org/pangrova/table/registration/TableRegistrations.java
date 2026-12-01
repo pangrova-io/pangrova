@@ -91,10 +91,8 @@ public final class TableRegistrations {
             return Optional.of(updated);
         }
 
-        TableControlRecord created = withIdentity(newRecord(
-                catalog, schema, table, ownerPrincipal, TableControlProvenance.CREATED, now, deployment),
-                identity, version, now)
-                .build();
+        TableControlRecord created = createdRecord(catalog, schema, table, ownerPrincipal,
+                identity, version, now, deployment);
         if (existing.isPresent()) {
             store.replaceRegistration(existing.get(), created, now);
         } else {
@@ -301,6 +299,24 @@ public final class TableRegistrations {
         LOG.info("event=table_control_legacy_allowlisted table={}.{}.{} tableId={}",
                 catalog, schema, table, legacy.tableId());
         return legacy;
+    }
+
+    /** Builds the same new MANAGED registration from positively proven physical identity, without persisting it. */
+    @org.pangrova.common.api.annotation.Internal
+    public static TableControlRecord freshCreatedRecord(String catalog, String schema, String table,
+            String ownerPrincipal, TableIdentity identity, Instant now, CatalogDeploymentIdentity deployment) {
+        if (!identity.hasFormatUuid() || identity.location().isBlank() || identity.schemaFingerprint().isBlank()) {
+            throw new IllegalArgumentException("Fresh controlled table requires exact format identity");
+        }
+        return createdRecord(catalog, schema, table, ownerPrincipal, Optional.of(identity), Optional.empty(),
+                now, deployment);
+    }
+
+    private static TableControlRecord createdRecord(String catalog, String schema, String table,
+            String ownerPrincipal, Optional<TableIdentity> identity, Optional<TableVersionToken> version,
+            Instant now, CatalogDeploymentIdentity deployment) {
+        return withIdentity(newRecord(catalog, schema, table, ownerPrincipal,
+                TableControlProvenance.CREATED, now, deployment), identity, version, now).build();
     }
 
     private static TableControlRecord.Builder newRecord(String catalog, String schema, String table,

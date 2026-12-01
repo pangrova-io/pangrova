@@ -8,4 +8,4 @@ trap 'rm -rf -- "$scratch"' EXIT
 "${CXX:-c++}" -std=c++20 -O2 -Wall -Wextra -Werror -I"$worker/src" \
     "$here/owned_read_regions.cc" "$worker/src/engine/resource/TaskObjectReadBudget.cpp" \
     -pthread -o "$scratch/probe"
-"$scratch/probe"
+"$scratch/probe" "$@"

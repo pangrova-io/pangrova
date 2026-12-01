@@ -50,9 +50,18 @@ public record JournalSessionPayload(String queryId, String tenantId, String prin
 
     /** Reads the principal only for the exact query captured by admission. */
     public static Optional<String> admittedPrincipal(String queryId, String payload) {
-        return CanonicalJsonMapper.readObjectTextFields(payload)
-                .filter(fields -> queryId.equals(fields.get("queryId")))
-                .map(fields -> fields.get("principal"))
+        return admittedFields(queryId, payload).map(fields -> fields.get("principal"))
                 .filter(principal -> !principal.isBlank());
+    }
+
+    /** Requires the exact original admitted foreground subject, including the resolved tenant. */
+    public static boolean matchesAdmittedSubject(String queryId, String tenant, String principal, String payload) {
+        return admittedFields(queryId, payload).filter(fields -> tenant.equals(fields.get("tenantId"))
+                && principal.equals(fields.get("principal"))).isPresent();
+    }
+
+    private static Optional<Map<String, String>> admittedFields(String queryId, String payload) {
+        return CanonicalJsonMapper.readObjectTextFields(payload)
+                .filter(fields -> queryId.equals(fields.get("queryId")));
     }
 }

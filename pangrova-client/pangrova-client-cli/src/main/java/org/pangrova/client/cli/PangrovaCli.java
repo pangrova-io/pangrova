@@ -72,6 +72,10 @@ public final class PangrovaCli {
             runStageCommand(parsed, stage.command(), out);
             return;
         }
+        if (parsed.execution instanceof DatasetRun dataset) {
+            runDatasetCommand(parsed, dataset.command(), out);
+            return;
+        }
         if (parsed.execution instanceof SessionRun session) {
             runSessionCommand(parsed, session.command(), out);
             return;
@@ -107,6 +111,14 @@ public final class PangrovaCli {
         }
         writeReceipt(receipt, "Query job", out);
         command.requireSuccess(receipt);
+    }
+
+    private static void runDatasetCommand(CliArgs parsed, DatasetMetadataCommand command, java.io.PrintStream out) {
+        Object receipt;
+        try (PangrovaRestClient client = createClient(parsed)) {
+            receipt = command.execute(client.trainingDatasets());
+        }
+        writeReceipt(receipt, "Dataset observation", out);
     }
 
     private static void runSessionCommand(CliArgs parsed, SqlSessionCommand command, java.io.PrintStream out) {
@@ -226,6 +238,8 @@ public final class PangrovaCli {
         if (file != null) return new FileRun(file);
         var stage = StageImportCommand.parse(params);
         if (stage != null) return new StageRun(stage);
+        var dataset = DatasetMetadataCommand.parse(params);
+        if (dataset != null) return new DatasetRun(dataset);
         var session = SqlSessionCommand.parse(params);
         if (session != null) return new SessionRun(session);
         var selected = parseSelectedSession(params);
@@ -390,6 +404,7 @@ public final class PangrovaCli {
                 "--idempotency-key", "--sql-session-action", "--sql-session-lifetime-ms", "--query-id",
                 "--timezone", "--locale"));
         allowed.addAll(StageImportCommand.OPTIONS);
+        allowed.addAll(DatasetMetadataCommand.OPTIONS);
         allowed.addAll(FileOperationCommand.OPTIONS);
         allowed.addAll(QueryJobCommand.OPTIONS);
         for (int i = 0; i < args.length; i++) {
@@ -465,7 +480,7 @@ public final class PangrovaCli {
     }
 
     /** Each invocation owns exactly one execution mode. */
-    sealed interface CliRun permits InteractiveRun, BatchRun, SessionRun, StageRun, FileRun, QueryJobRun {}
+    sealed interface CliRun permits InteractiveRun, BatchRun, SessionRun, StageRun, FileRun, QueryJobRun, DatasetRun {}
 
     record InteractiveRun() implements CliRun {}
 
@@ -490,6 +505,12 @@ public final class PangrovaCli {
     record FileRun(FileOperationCommand.Invocation invocation) implements CliRun {
         FileRun {
             java.util.Objects.requireNonNull(invocation, "FILE command");
+        }
+    }
+
+    record DatasetRun(DatasetMetadataCommand command) implements CliRun {
+        DatasetRun {
+            java.util.Objects.requireNonNull(command, "Dataset observation command");
         }
     }
 

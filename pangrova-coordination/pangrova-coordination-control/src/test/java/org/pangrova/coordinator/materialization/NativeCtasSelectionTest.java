@@ -80,7 +80,7 @@ class NativeCtasSelectionTest {
         var capability = new MaterializationWriteCapability(object, incarnation, 1, id, candidate,
                 new GenerationId(UUID.randomUUID()), vector.canonicalHash(), definer, 1, now, now.plusSeconds(120));
         var request = new ExecutionRequest(attempt, definition, capability, Map.of(), Optional.empty(),
-                List.of(new PinnedSource(object.tenant().value(), source, empty, id.value().toString())));
+                List.of(new PinnedSource(object.tenant().value(), source, empty, id.value().toString())), Optional.empty());
         // No data-plane services may be consulted for this unqualified retained source.
         var engine = new NativeCtasExecutionEngine(null, null, null, null, null);
         assertThatThrownBy(() -> engine.execute(request)).isInstanceOf(MaterializationException.class)

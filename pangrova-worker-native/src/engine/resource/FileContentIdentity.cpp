@@ -9,6 +9,8 @@
 #include <limits>
 #include <stdexcept>
 
+#include <openssl/crypto.h>
+
 namespace pangrova::resource {
 namespace {
 
@@ -172,7 +174,9 @@ void copyExactFileRanges(const FileContentIdentity& expected, std::span<char> sc
     offset += count;
   }
   checkpoint();
-  if (digest.finish() != expected) {
+  const auto actual = digest.finish();
+  if (actual.size != expected.size ||
+      CRYPTO_memcmp(actual.sha256.data(), expected.sha256.data(), expected.sha256.size()) != 0) {
     throw FileContentError("File ranges differ from their immutable identity");
   }
   checkpoint();

@@ -16,9 +16,7 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
-import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
-import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreProviders;
@@ -44,7 +42,6 @@ import org.pangrova.testing.testkit.file.OssVersionedObjectFixture;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
-import org.pangrova.types.enums.PangrovaType;
 import org.pangrova.types.value.TypedRow;
 
 import javax.sql.DataSource;
@@ -115,7 +112,9 @@ class PaimonAuthoritativeCatalogFactoryIntegrationTest {
         return PaimonAuthoritativeCatalogFactory.discover(db, ignored -> {
             throw new AssertionError("Literal test catalog needs no secret resolution");
         }, new JdbcCurrentModelAuthority(new JdbcCurrentDirectRoleReader()),
-                PaimonAuthoritativeCatalogFactoryIntegrationTest.class.getClassLoader()).orElseThrow();
+                PaimonAuthoritativeCatalogFactoryIntegrationTest.class.getClassLoader(),
+                new org.pangrova.persistence.table.postgresql.provider.PostgresTableStoreFactory()
+                        .create(Optional.of(db)).control()).orElseThrow();
     }
 
     private static void verify(DataSource db, Path scratch, OssVersionedObjectFixture wire) throws Exception {
@@ -129,15 +128,9 @@ class PaimonAuthoritativeCatalogFactoryIntegrationTest {
         new PostgresCatalogDeploymentRepository(db).saveCatalogDescriptor(descriptor);
         var deployment = new SourceCatalogDeployment("lake", descriptor.incarnationId(), 1);
         var catalog = discover(db).open(deployment);
-        var definition = new ConnectorTableMetadata(new SchemaTableName("db", "docs"), List.of("id", "region"),
-                List.of(new ConnectorTableMetadata.Column("id", PangrovaType.BIGINT),
-                        new ConnectorTableMetadata.Column("region", PangrovaType.VARCHAR)),
-                Map.of("partition-by", "region", "file.format", "parquet", "manifest.merge-min-count", "1000"));
-        assertThatThrownBy(() -> catalog.create("other", definition)).isInstanceOf(SecurityException.class);
-        assertThatThrownBy(() -> catalog.create("tenant", new ConnectorTableMetadata(definition.table(),
-                definition.columns(), definition.typedColumns(), Map.of("file.format", "orc"))))
-                .isInstanceOf(IllegalArgumentException.class);
-        var created = catalog.create("tenant", definition);
+        String sql = "CREATE TABLE lake.db.docs (id BIGINT, region VARCHAR) PARTITIONED BY (region) "
+                + "WITH ('file.format' = 'parquet', 'manifest.merge-min-count' = '1000')";
+        var created = PaimonInitialRegistrationTests.verify(db, catalog, sql);
         assertThatThrownBy(() -> catalog.observeMetadata("tenant", "db", "docs", 1))
                 .isInstanceOf(IllegalStateException.class);
         assertThat(wire.requests()).isEmpty();

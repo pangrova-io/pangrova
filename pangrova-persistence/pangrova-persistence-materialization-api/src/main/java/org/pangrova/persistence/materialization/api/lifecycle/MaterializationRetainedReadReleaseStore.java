@@ -11,7 +11,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 
-/** Internal positive release of the original three roles after durable execution retirement. */
+/** Internal positive release of the original held member set after durable execution retirement. */
 @Internal
 public interface MaterializationRetainedReadReleaseStore {
     /** Immutable persisted role identity. A confirmed intent is historical, not permission for more I/O. */
@@ -36,6 +36,6 @@ public interface MaterializationRetainedReadReleaseStore {
     /** Commits intent before any connector mutation. Only positive retired, settled original attempts qualify. */
     Intent begin(AttemptId attempt, Role role);
 
-    /** First observation is immutable; final confirmation releases the original base reader atomically. */
+    /** First observation is immutable; final confirmation releases the original base reader atomically when present. */
     Intent confirm(Intent expected, RetainedReadRelease.Receipt observed, String catalogSha256);
 }

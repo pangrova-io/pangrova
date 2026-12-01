@@ -257,9 +257,12 @@ inspected with the seekable reader (not full image/PDF decoding). Other explicit
 MIME types receive checksum-only verification. A bounded paginated listing
 checks the isolated corpus paths and sizes; listings do not grant version access.
 
-The report records the exact Stage, prefix, object path, observed provider
-version, size, ETag, MIME and client-verified checksum, with no signed grant or
-upload token. Keep the separate upload receipts private. On failure, do not
+The report records the Stage as separate catalog, schema and space names,
+the prefix, object path, observed provider version, explicit nullable immutable
+version ID from that same HEAD, size, ETag, MIME and client-verified checksum,
+with no signed grant or upload token. A conditional current provider version
+is not necessarily an immutable version ID. Keep the report and separate upload
+receipts private. On failure, do not
 automatically retry or replace a prior upload; use the exact receipt and
 `stream_file.py resume-upload` only for known acknowledged progress. The
 prefix pre-check is not atomic create-if-absent. These are individually
@@ -324,23 +327,49 @@ with Client(os.environ["PANGROVA_URL"], token=os.environ["PANGROVA_TOKEN"]) as c
 
 The same request contract has two deliberate selection modes. Use
 `discover_current` when you only have the logical paths: the async importer
-selects a current immutable source by authorized HEAD. When continuing from a
-known upload or previously observed corpus, use `expected_exact` with each
-actual immutable HEAD and its size. For example:
+selects a current immutable source by authorized HEAD. When continuing from the
+verified corpus report, prepare `EXPECTED_EXACT` from the original observed
+immutable versions and byte sizes without another HEAD. Choose a new request
+path and caller-owned import UUID:
+
+```bash
+python examples/python/prepare_stage_import.py \
+  --report /private/corpus-report.json \
+  --catalog lake --schema media --stage landing \
+  --stage-id "$PANGROVA_STAGE_ID" \
+  --destination-table-id "$PANGROVA_DESTINATION_TABLE_ID" \
+  --import-id "$PANGROVA_IMPORT_ID" --request /private/stage-request.json
+```
+
+This command is offline and **does not submit an import**. The report is
+bounded to 64 MiB of metadata and must contain at most 4096 explicit files;
+split larger reports into smaller separately verified corpora. It refuses
+reports without the original explicit immutable version ID for every object;
+it never substitutes the generic provider version or performs another HEAD.
+The supplied administrative UUIDs must correspond to the named Stage
+incarnation and intended destination table. The report is caller-owned
+metadata, not authorization or a server attestation of publication.
+
+When ready to submit, restore the same canonical request and use the existing
+authenticated Stage client:
 
 ```python
-from uuid import uuid4
-from pangrova.stage import StageSource, StageImportRequest
+import json
+from pathlib import Path
+from pangrova.stage import StageClient, StageImportRequest
 
-# At original upload verification, uploaded is the acknowledged FileVersion
-# and files is the authorized FileClient. Require an actual immutable HEAD.
-source = StageSource.from_entry(files.metadata(uploaded.location))
-if source.immutable_version_id != uploaded.version or source.size_bytes != uploaded.size:
-    raise ValueError("Current Stage object no longer matches the original upload")
-request = StageImportRequest.expected_exact(
-    str(uuid4()), stage_id, destination_table_id, (source,))
-# Persist the exact request.to_wire() in private application state before submit.
+request = StageImportRequest.from_wire(json.loads(
+    Path("/private/stage-request.json").read_text(encoding="utf-8")))
+jobs = StageClient(client)  # existing authorized Client
+status = jobs.submit_import(request)
+if not status.terminal:
+    status = jobs.wait(request.import_id)
+assert status.state == "PUBLISHED"
 ```
+
+Applications not using the corpus example can construct `StageSource` from
+an actual authorized immutable `FileEntry` using `StageSource.from_entry` at
+the original HEAD observation and persist `request.to_wire()` before submit.
 
 `EXPECTED_EXACT` requires the current authorized immutable version and size to
 match every supplied source before any copy preparation or child write.
@@ -349,8 +378,8 @@ A positively observed mismatch produces durable `FAILED` with
 transient or unauthorized observations do not prove a mismatch. This is a
 precondition, not arbitrary historical object access. Each successful
 discovery thereafter pins its actual immutable version for the existing copy.
-For later submission or reconciliation, reconstruct the original UUID and
-selection from those saved values, not a new HEAD. Compare published SQL
+For later submission or reconciliation, restore the original UUID and
+selection with `StageImportRequest.from_wire`, not a new HEAD. Compare published SQL
 metadata (MIME, size and checksum) to the report in an isolated empty
 destination. No claim of managed bytes follows from the caller's expectation
 alone.

@@ -71,8 +71,8 @@ read/write and lifecycle qualification on its actual provider.
 
 | Table format | AWS S3 and certified S3-compatible stores | Alibaba Cloud OSS |
 | --- | --- | --- |
-| Iceberg | Scoped JDBC and official pinned Iceberg S3FileIO; private original Worker JVM append/whole-table overwrite receipts, exact coordinator publication, retained closure and same-database pointer CAS are qualified in file-backed versioned-provider fixtures. Native S3 exists; real provider and packaged lifecycle acceptance remain open. Hadoop/REST object warehouses and vended credentials are separate. | Official pinned Iceberg metadata FileIO and shared OSS Java V2 provider use explicit V4 and region. Private retained closure, original issued Worker JVM append/whole-table overwrite receipts and exact coordinator publication pass actual SDK/TLS and PostgreSQL integration, including an unknown write held without publication. Arbitrary mutation, public Native admission, real cloud and reclamation remain gated. |
-| Paimon | Official Paimon 1.4.1 SDK and shared filesystem FileIO; private catalog CAS, retained append membership and historical reads pass file-backed versioned-provider fixtures. Native S3 exists; public object-storage catalog admission, real provider and distributed commit/drain qualification remain open. | Official Paimon 1.4.1 plus the shared OSS Java V2 provider pass actual V4 SDK/TLS and PostgreSQL integration for partitioned append, immutable receipts, historical reads and exact accepted replay; private unpartitioned JVM Worker Parquet issuance also passes original ACK adoption, retained history and the same catalog CAS. Native scans, public catalog admission, real cloud and reclamation remain gated. |
+| Iceberg | Published Apache Iceberg 1.12.0, scoped JDBC and official S3FileIO. Private original Worker JVM append/whole-table overwrite receipts, retained historical reads, exact acceptance/replay and same-database pointer CAS pass PostgreSQL and actual AWS SDK 2.54.17 against a local versioned S3 HTTPS fixture. Unknown original writes remain held. Native S3 exists; real cloud and packaged lifecycle acceptance remain open. Hadoop/REST object warehouses and vended credentials are separate. | Published Apache Iceberg 1.12.0; scoped official metadata FileIO and the shared OSS Java V2 provider use explicit V4 and region. Private coordinator publication and original issued Worker JVM append/whole-table overwrite receipts pass PostgreSQL and the actual OSS Java V2 SDK against a local versioned HTTPS fixture, including gzip metadata, exact historical reads, rollback/replay and an unknown original write held without publication. Arbitrary mutation, public Native admission, real cloud and reclamation remain gated. |
+| Paimon | Official Paimon 2.1.1 and shared filesystem FileIO. Private catalog CAS, original Worker JVM append receipts, immutable membership and historical reads pass PostgreSQL and the actual AWS SDK 2.54.17 against a local versioned S3 HTTPS fixture. Native S3 exists; public object-storage catalog admission, real cloud and distributed commit/drain qualification remain open. | Official Paimon 2.1.1 and shared OSS Java V2 provider pass actual V4 SDK/TLS and PostgreSQL integration for partitioned append, immutable receipts, historical reads and exact accepted replay; private unpartitioned JVM Worker Parquet issuance also passes original acknowledgement adoption, retained history and the same catalog CAS. Native scans, public catalog admission, real cloud and reclamation remain gated. |
 | Managed Lance | Scoped Native Rust SDK S3 storage and accepted snapshot publication components; independent upstream local SDK fixtures do not attest remote object receipts. End-to-end provider, exact retained membership and cleanup qualification remain open. | Independent Java JNI 0.39.0 has an upstream native OSS provider, not the pinned managed writer. Its OSS endpoint/virtual-host behavior is separate from Pangrova's exact versioned Native SPI. The pinned Rust 0.20.0 route still rejects OSS; public admission is disabled. |
 
 The Java provider/format integration evidence above uses an isolated versioned
@@ -138,15 +138,20 @@ not a durable historical table-version proof; retained metadata object
 membership and full commit/recovery qualification remain required. Both public
 Paimon object-storage routes remain gated.
 
-The private Paimon 1.4.1 catalog commit adapter accepts only a previously
-sealed main-branch append on an exclusively catalog-managed table. The SDK
-callback does not supply its own parent, object closure, or execution owner.
+The private Paimon 2.1.1 catalog commit adapter accepts only a previously
+sealed main-branch append on an exclusively catalog-managed table. The SDK's
+base snapshot UUID must match the original accepted parent (null only at the
+initial, zero-snapshot bootstrap). The callback cannot authorize its own
+parent, object closure or execution owner. It also requires a current
+SDK-authored snapshot v3 UUID, writer version and WRITE operation.
 A PostgreSQL transaction recovers the sealed request, verifies current grants,
 and advances the accepted snapshot and write journal together. A competing
-parent returns `success: false`; denied, malformed or unprepared requests are
-errors, not permission to rebase. Replaying the exact accepted request with a
+parent returns `success: false` at the catalog boundary; the private writer
+terminates that attempt rather than letting the SDK rebase. Denied, malformed or
+unprepared requests are errors. Replaying the exact accepted request with a
 current authorized execution succeeds while the authenticated redo is still
 retained. A compact receipt alone does not grant a new write or replay right.
+Older UUID-less SDK requests are not interpreted as current accepted proofs.
 No public REST endpoint or filesystem-catalog takeover is enabled by this
 adapter; its PostgreSQL and loopback SDK tests do not attest remote objects.
 
@@ -155,7 +160,7 @@ a frozen table-scoped map of previously attested versions. It never lists or
 writes objects and never selects a current version, including on a missing
 receipt. The decoder verifies the retained schema bytes against their SHA-256
 and the catalog schema fingerprint, streams both manifest lists and their
-manifest rows through Paimon 1.4.1, and checks the retained versions and
+manifest rows through Paimon 2.1.1, and checks the retained versions and
 declared sizes of data files and sidecars. It does not download data payloads
 to enumerate them. This bounded path rejects unqualified snapshots (including
 retired entries, index manifests, schema changes and external/blob layouts),

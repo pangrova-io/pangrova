@@ -34,6 +34,8 @@ class MetadataReadContext final {
   static MetadataReadContext unscoped();
   std::shared_ptr<facebook::velox::ReadFile> open(const std::string& uri) const;
   void checkpoint() const;
+  // Retained for this context; live metadata decoders must not use a process pool.
+  facebook::velox::memory::MemoryPool& requireMemoryPool() const;
   folly::CancellationToken cancellationToken() const { return cancellation_; }
  private:
   MetadataReadContext() = default;

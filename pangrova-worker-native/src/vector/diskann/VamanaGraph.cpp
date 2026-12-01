@@ -712,6 +712,14 @@ bool VamanaIndex::loadFromDisk(
   if (!in) {
     return false;
   }
+  // Narrower PQ code widths use only their declared centroid range. Eight
+  // bits accepts every uint8_t value without an extra validation pass.
+  if (config_.pqBitsPerCode < 8 &&
+      std::any_of(pqCodes_.begin(), pqCodes_.end(), [&](uint8_t code) {
+        return code >= numCentroids;
+      })) {
+    return false;
+  }
 
   indexPath_ = path;
 

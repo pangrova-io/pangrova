@@ -2,6 +2,7 @@ package org.pangrova.materialization.api.domain;
 
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.text.Utf8Order;
+import org.pangrova.connector.api.enums.ChangeSetMode;
 
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
@@ -14,7 +15,8 @@ import java.util.UUID;
 
 /** Original internal pre-dispatch evidence, not a write permission or another attempt lifecycle. */
 public record MaterializationPlanAdmission(AttemptId attempt, Owner owner, String sourceVectorHash,
-        String strategyPlanSha256, Optional<String> affectedMembershipSha256, ReadEvidence read,
+        String strategyPlanSha256, Optional<String> affectedMembershipSha256,
+        Optional<ConnectorIntervalEvidence> connectorInterval, ReadEvidence read,
         Optional<BaseEvidence> base, OutputEvidence output) {
 
     private static final int MAX_SOURCE_NAME_BYTES = 2048;
@@ -28,11 +30,30 @@ public record MaterializationPlanAdmission(AttemptId attempt, Owner owner, Strin
         requireDigest(strategyPlanSha256);
         affectedMembershipSha256 = Objects.requireNonNull(affectedMembershipSha256, "affectedMembershipSha256");
         affectedMembershipSha256.ifPresent(MaterializationPlanAdmission::requireDigest);
+        connectorInterval = Objects.requireNonNull(connectorInterval, "connectorInterval");
         Objects.requireNonNull(read, "read");
         base = Objects.requireNonNull(base, "base");
         Objects.requireNonNull(output, "output");
-        if (affectedMembershipSha256.isPresent() != base.isPresent()) {
-            throw new IllegalArgumentException("Affected-key membership and published base evidence must agree");
+        if ((affectedMembershipSha256.isPresent() && connectorInterval.isPresent())
+                || (affectedMembershipSha256.isPresent() || connectorInterval.isPresent()) != base.isPresent()) {
+            throw new IllegalArgumentException("Incremental evidence and published base must agree");
+        }
+        if (connectorInterval.isPresent()
+                && read.sources().size() != (connectorInterval.orElseThrow().targetRead() ? 2 : 1)) {
+            throw new IllegalArgumentException("Partition read scope does not match the verified interval");
+        }
+    }
+
+    /** Exact verified connector interval for the partition strategy; affected-key keeps its own membership. */
+    public record ConnectorIntervalEvidence(ChangeSetMode mode, String changeSetSha256, String proofSha256,
+            String strategyVersion, boolean targetRead) {
+        public ConnectorIntervalEvidence {
+            if (mode != ChangeSetMode.PARTITION_REPLACE) {
+                throw new IllegalArgumentException("Unsupported retained connector interval mode");
+            }
+            requireDigest(changeSetSha256);
+            requireDigest(proofSha256);
+            requireText(strategyVersion, 128);
         }
     }
 

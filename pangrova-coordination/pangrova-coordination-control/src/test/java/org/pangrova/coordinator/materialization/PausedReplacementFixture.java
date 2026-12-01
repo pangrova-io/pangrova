@@ -163,7 +163,9 @@ final class PausedReplacementFixture {
         var target = provider.pin(SOURCE, tenant, snapshot, id.value().toString());
         try {
             var reserved = AffectedKeyInsertReadFenceIntegrationTest.reserve(repository, fixture, pending,
-                    definition, id, target, Optional.empty(), destination,
+                    definition, new AffectedKeyInsertReadFenceIntegrationTest.ReservationInput(
+                            id, snapshot, org.pangrova.materialization.api.enums.RefreshKind.FULL,
+                            Optional.empty(), destination),
                     new AffectedKeyInsertReadFenceIntegrationTest.ReservationFence(
                             epoch, UUID.randomUUID().toString(), claim, command, requestedIntent),
                     List.of(target));

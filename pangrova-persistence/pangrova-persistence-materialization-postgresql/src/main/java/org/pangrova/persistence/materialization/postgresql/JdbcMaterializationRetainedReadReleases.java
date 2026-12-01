@@ -15,7 +15,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 
-/** Durable per-role release intent and atomic complete three-role settlement. */
+/** Durable per-role release intent and atomic complete original member settlement. */
 public final class JdbcMaterializationRetainedReadReleases implements MaterializationRetainedReadReleaseStore {
     private final JdbcMaterializationSql sql;
 
@@ -29,6 +29,7 @@ public final class JdbcMaterializationRetainedReadReleases implements Materializ
         Objects.requireNonNull(role, "role");
         return sql.inTransaction("begin retained read release", connection -> {
             var original = lockOriginal(connection, attempt);
+            original.selection(role);
             var existing = read(connection, original, role);
             if (existing.isPresent()) return existing.orElseThrow();
             try (var statement = connection.prepareStatement("""
@@ -90,7 +91,8 @@ public final class JdbcMaterializationRetainedReadReleases implements Materializ
                 INSERT INTO materialization.retained_read_release_completions (attempt_id,terminal_event_id)
                 SELECT d.attempt_id,d.terminal_event_id FROM materialization.retained_execution_drain_receipts d
                 WHERE d.attempt_id=? AND (SELECT count(*) FROM materialization.retained_read_releases r
-                    WHERE r.attempt_id=d.attempt_id AND r.state='RELEASED')=3
+                    WHERE r.attempt_id=d.attempt_id AND r.state='RELEASED')
+                    =(SELECT count(*) FROM materialization.retained_read_holds h WHERE h.attempt_id=d.attempt_id)
                 AND NOT EXISTS (SELECT 1 FROM materialization.retained_read_release_completions c
                     WHERE c.attempt_id=d.attempt_id)
                 """)) {

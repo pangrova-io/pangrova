@@ -316,6 +316,127 @@ void finalRangePublicationCheckpoint(const std::filesystem::path& path) {
   std::cout << "PASS first/last-range cancellation and ordinary truncated/changed exact source\n";
 }
 
+void wholeFileVerification(const std::filesystem::path& path) {
+  constexpr size_t windowBytes = 64 * 1024;
+  const std::string contents(2 * windowBytes + 17, 'q');
+  write(path, contents);
+  std::ifstream source(path, std::ios::binary);
+  std::array<char, windowBytes> scratch{};
+  const auto identity = inspectFileContent(source, scratch);
+
+  // Genuine former per-window admission: a remaining grant that admits the
+  // first window but not the whole file performs an unnecessary prefix read.
+  rewindFileContent(source);
+  auto previous = std::make_shared<TaskObjectReadBudget>(windowBytes + 1);
+  bool oldDenied = false;
+  try {
+    copyExactFileRanges(identity, scratch, [&](uint64_t offset, std::span<char> window) {
+      auto attempt = previous->beginCall(window.size());
+      const auto bytes = localRange(source, offset, window);
+      attempt.completeCall(bytes.size());
+      return bytes;
+    }, [](std::string_view) {}, [] {});
+  } catch (const ObjectReadRejected& failure) {
+    oldDenied = failure.reason() == ObjectReadRejected::Reason::EXHAUSTED;
+  }
+  const auto prefix = previous->snapshot();
+  require(oldDenied && prefix.requested_bytes == windowBytes && prefix.returned_bytes == windowBytes
+      && prefix.payload_calls == 1 && previous->activeReads() == 0,
+      "Former local range verification no longer matches its actual prefix accounting");
+
+  // Same production range helper, one prospective owner as TaskBudgetReadFile.
+  // read and checkpoint callbacks hold actual range evidence, not a mock provider.
+  const auto verify = [&](std::ifstream& input, const std::shared_ptr<TaskObjectReadBudget>& budget,
+                          bool stopAfterFirst, uint64_t& calls) {
+    auto verification = budget->begin(identity.size);
+    copyExactFileRanges(identity, scratch, [&](uint64_t offset, std::span<char> window) {
+      require(budget->activeReads() == 1 && budget->requestedBytes() == identity.size,
+          "Whole verification lost or duplicated its prospective reservation");
+      verification.startCall();
+      const auto bytes = localRange(input, offset, window);
+      verification.completeCall(bytes.size());
+      ++calls;
+      if (stopAfterFirst && calls == 1) budget->requestCancel();
+      return bytes;
+    }, [](std::string_view) {}, [&] {
+      require(budget->activeReads() == 1, "Whole digest lost its owner before completion");
+      if (budget->stopped()) throw ReadStopped("Whole verification cancelled");
+    });
+  };
+
+  rewindFileContent(source);
+  auto denied = std::make_shared<TaskObjectReadBudget>(windowBytes + 1);
+  uint64_t calls = 0;
+  bool refused = false;
+  try { verify(source, denied, false, calls); }
+  catch (const ObjectReadRejected& failure) {
+    refused = failure.reason() == ObjectReadRejected::Reason::EXHAUSTED;
+  }
+  const auto insufficient = denied->snapshot();
+  require(refused && calls == 0 && insufficient.requested_bytes == 0 && insufficient.returned_bytes == 0
+      && insufficient.payload_calls == 0 && denied->activeReads() == 0
+      && source.tellg() == std::streampos(0), "Insufficient whole grant entered a local window");
+
+  auto admitted = std::make_shared<TaskObjectReadBudget>(identity.size + 4);
+  verify(source, admitted, false, calls);
+  const auto verified = admitted->snapshot();
+  require(calls == 3 && verified.requested_bytes == identity.size && verified.returned_bytes == identity.size
+      && verified.payload_calls == 3 && verified.failed_calls == 0 && admitted->activeReads() == 0,
+      "Complete whole verification lost or duplicated actual joined ranges");
+  {
+    auto next = admitted->beginCall(4);
+    const auto bytes = localRange(source, 0, std::span<char>(scratch.data(), 4));
+    require(bytes == "qqqq", "Subsequent actual local scan differs");
+    next.completeCall(bytes.size());
+  }
+  require(admitted->requestedBytes() == identity.size + 4
+      && admitted->completedReturnedBytes() == identity.size + 4 && admitted->snapshot().payload_calls == 4,
+      "Verification double charged the subsequent admitted scan");
+
+  rewindFileContent(source);
+  auto stopped = std::make_shared<TaskObjectReadBudget>(identity.size);
+  calls = 0;
+  bool cancelled = false;
+  try { verify(source, stopped, true, calls); }
+  catch (const ReadStopped&) { cancelled = true; }
+  const auto cancellation = stopped->snapshot();
+  require(cancelled && calls == 1 && cancellation.requested_bytes == identity.size
+      && cancellation.returned_bytes == windowBytes && cancellation.payload_calls == 1
+      && cancellation.failed_calls == 0 && stopped->activeReads() == 0,
+      "Cancelled verification refunded admitted bytes or started another window");
+
+  source.close();
+  write(path, std::string_view(contents.data(), windowBytes + 7));
+  std::ifstream truncated(path, std::ios::binary);
+  auto partial = std::make_shared<TaskObjectReadBudget>(identity.size);
+  calls = 0;
+  require(contentRejected([&] { verify(truncated, partial, false, calls); }),
+      "Truncated whole verification accepted its original digest");
+  const auto shortRead = partial->snapshot();
+  bool noRefund = false;
+  try { (void)partial->beginCall(1); }
+  catch (const ObjectReadRejected& failure) {
+    noRefund = failure.reason() == ObjectReadRejected::Reason::EXHAUSTED;
+  }
+  require(noRefund && calls == 2 && shortRead.requested_bytes == identity.size
+      && shortRead.returned_bytes == windowBytes + 7 && shortRead.payload_calls == 2
+      && shortRead.failed_calls == 0 && partial->activeReads() == 0,
+      "A genuine short returned range changed its accounting or refunded the original grant");
+  truncated.close();
+  write(path, std::string(contents.size(), 'r'));
+  std::ifstream changed(path, std::ios::binary);
+  auto changedBudget = std::make_shared<TaskObjectReadBudget>(identity.size);
+  calls = 0;
+  require(contentRejected([&] { verify(changed, changedBudget, false, calls); }),
+      "Changed same-length whole verification accepted its original digest");
+  const auto changedRead = changedBudget->snapshot();
+  require(calls == 3 && changedRead.requested_bytes == identity.size && changedRead.returned_bytes == identity.size
+      && changedRead.payload_calls == 3 && changedRead.failed_calls == 0 && changedBudget->activeReads() == 0,
+      "Content mismatch changed actual whole-file read accounting");
+  std::cout << "PASS real 128 KiB + 17 verification: refused grant former prefix=65536 bytes, "
+               "whole admission=0; complete/cancelled/short/changed outcomes retain exact original ownership\n";
+}
+
 void boundedLargeFile(const std::filesystem::path& path) {
   constexpr size_t chunkBytes = 64 * 1024;
   constexpr uint64_t chunks = 1536;  // 96 MiB of actual local file bytes.
@@ -351,9 +472,11 @@ void boundedLargeFile(const std::filesystem::path& path) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc != 2) return 2;
+  if (argc != 2 && (argc != 3 || std::string_view(argv[2]) != "whole-verification")) return 2;
   try {
     const std::filesystem::path directory(argv[1]);
+    wholeFileVerification(directory / "whole.bin");
+    if (argc == 3) return 0;
     exactLocalPayload();
     ordinaryReadFailures();
     changedRealFile(directory / "changed.bin");

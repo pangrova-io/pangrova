@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -9,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "TestTempDirectory.h"
 #include "vector/diskann/DiskAnnBuilder.h"
 
 namespace pangrova::vector::diskann::test {
@@ -93,6 +95,39 @@ TEST(VamanaBuildAdmissionTest, ScratchQuotaCancellationAndNonfiniteInputsRelease
     EXPECT_THROW(invalid.build(values.data(), 64, 4, {owner, [] {}}), std::invalid_argument);
   }
   EXPECT_EQ(owner.used, 0);
+}
+
+TEST(VamanaBuildAdmissionTest, SupportedPqWidthsRetainExactRankAfterRoundTrip) {
+  std::array<float, 64 * 4> values{};
+  for (size_t i = 0; i < values.size(); ++i) {
+    values[i] = static_cast<float>(i % 97) / 16;
+  }
+  pangrova::test::TestTempDirectory directory;
+  for (const int bits : {1, 2, 4, 8}) {
+    auto policy = config();
+    policy.pqBitsPerCode = bits;
+    const std::string path = (directory.path() /
+        ("width-" + std::to_string(bits) + ".graph")).string();
+    VamanaIndex built(policy, path);
+    built.build(values.data(), 64, 4);
+    ASSERT_TRUE(built.saveToDisk(path));
+    auto resident = VamanaIndex::residentBytesFromDisk(path, 4);
+    ASSERT_TRUE(resident.has_value());
+    VamanaIndex loaded(policy, path);
+    ASSERT_TRUE(loaded.loadFromDisk(path, *resident));
+    CountingOwner owner;
+    {
+      auto expected = built.searchCandidates(values.data(), 17, 64, owner, [] {});
+      auto actual = loaded.searchCandidates(values.data(), 17, 64, owner, [] {});
+      ASSERT_EQ(actual.size(), expected.size());
+      for (size_t index = 0; index < actual.size(); ++index) {
+        EXPECT_EQ(actual[index].nodeId, expected[index].nodeId);
+        EXPECT_EQ(std::bit_cast<uint32_t>(actual[index].distance),
+                  std::bit_cast<uint32_t>(expected[index].distance));
+      }
+    }
+    EXPECT_EQ(owner.used, 0);
+  }
 }
 
 }  // namespace

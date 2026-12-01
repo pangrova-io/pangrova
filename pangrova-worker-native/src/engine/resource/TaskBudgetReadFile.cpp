@@ -1,15 +1,14 @@
 #include "engine/resource/TaskBudgetReadFile.h"
 #include "engine/resource/ExactRangePlan.h"
+#include "engine/resource/FileContentIdentity.h"
 #include "engine/resource/TaskReadBuffer.h"
 
-#include <algorithm>
 #include <array>
-#include <exception>
 #include <cstring>
+#include <exception>
 #include <limits>
+#include <span>
 #include <stdexcept>
-#include <openssl/crypto.h>
-#include <openssl/evp.h>
 
 #include "folly/executors/InlineExecutor.h"
 #include "velox/common/file/FileSystems.h"
@@ -84,25 +83,21 @@ void TaskBudgetReadFile::verifySha256(std::string_view expected, uint64_t declar
   if (expected.size() != 32 || declaredLength != size_) {
     throw std::runtime_error("Task file differs from its pinned length or SHA-256 declaration");
   }
-  std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> digest(EVP_MD_CTX_new(), EVP_MD_CTX_free);
-  if (!digest || EVP_DigestInit_ex(digest.get(), EVP_sha256(), nullptr) != 1) {
-    throw std::runtime_error("Cannot initialize task file qualification");
-  }
+  const FileContentIdentity identity{std::string(expected), declaredLength};
   std::array<char, 64 * 1024> buffer;
-  for (uint64_t offset = 0; offset < declaredLength;) {
-    const auto length = std::min<uint64_t>(buffer.size(), declaredLength - offset);
-    auto bytes = pread(offset, length, buffer.data());
-    if (bytes.size() != length || EVP_DigestUpdate(digest.get(), bytes.data(), bytes.size()) != 1) {
-      throw std::runtime_error("Task file qualification read was truncated");
-    }
-    offset += length;
-  }
-  std::array<unsigned char, EVP_MAX_MD_SIZE> actual{};
-  unsigned int size = 0;
-  if (EVP_DigestFinal_ex(digest.get(), actual.data(), &size) != 1 || size != expected.size() ||
-      CRYPTO_memcmp(actual.data(), expected.data(), size) != 0) {
-    throw std::runtime_error("Task file differs from its pinned SHA-256");
-  }
+  const facebook::velox::FileIoContext context{};
+  const auto s3_context = s3ReadContext(context);
+  // Verification either admits the complete original length or performs no
+  // backend read. This owner stays through the final digest; only actual
+  // joined ranges report returned bytes and calls. No nested pread admission.
+  auto verification = budget_->begin(declaredLength);
+  copyExactFileRanges(identity, buffer,
+      [&](uint64_t offset, std::span<char> window) {
+        verification.startCall();
+        const auto bytes = input_->pread(offset, window.size(), window.data(), s3_context ? *s3_context : context);
+        verification.completeCall(bytes.size());
+        return bytes;
+      }, [](std::string_view) {}, [&] { checkpoint(cancellation_, *budget_); });
   checkpoint(cancellation_, *budget_);
 }
 
@@ -142,7 +137,9 @@ uint64_t TaskBudgetReadFile::preadv(
   }
   uint64_t bytes = 0;
   for (const auto& region : regions) {
-    addLength(region.offset, region.length);
+    // Owning regions require complete outputs. Validate their entire
+    // original file extent before reserving bytes or entering the backend.
+    requireExactReadRange(size_, region.offset, region.length);
     bytes = addLength(bytes, region.length);
     if (region.length != 0) (void)TaskReadBuffer::checkedSize(region.length);
   }

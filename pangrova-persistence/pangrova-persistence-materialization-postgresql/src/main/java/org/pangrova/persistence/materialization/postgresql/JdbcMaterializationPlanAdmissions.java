@@ -18,9 +18,10 @@ public final class JdbcMaterializationPlanAdmissions implements MaterializationP
             strategy_plan_sha256, affected_membership_sha256, read_plan_sha256, read_scope, read_scope_sha256,
             source_vector_hash, base_read_snapshot, base_catalog_sha256, base_table_uuid, base_location,
             base_schema_sha256, output_catalog_sha256, output_table_uuid, output_location, output_schema_sha256,
-            output_handle_sha256, authorization_sha256
+            output_handle_sha256, authorization_sha256, connector_interval_mode, connector_change_set_sha256,
+            connector_change_proof_sha256, connector_strategy_version, target_read
             """;
-    private static final String PARAMETERS = String.join(",", java.util.Collections.nCopies(22, "?"));
+    private static final String PARAMETERS = String.join(",", java.util.Collections.nCopies(27, "?"));
     private static final String INSERT = "INSERT INTO materialization.attempt_plan_admissions (" + FIELDS
             + ") VALUES (" + PARAMETERS + ") ON CONFLICT (attempt_id) DO NOTHING";
     private static final String EXACT = "SELECT 1 FROM materialization.attempt_plan_admissions WHERE ("
@@ -79,6 +80,18 @@ public final class JdbcMaterializationPlanAdmissions implements MaterializationP
         bindIdentity(statement, i, value.output().identity());
         statement.setString(i + 4, value.output().handleSha256());
         statement.setString(i + 5, value.output().authorizationSha256());
+        i += 6;
+        if (value.connectorInterval().isPresent()) {
+            var interval = value.connectorInterval().orElseThrow();
+            statement.setString(i++, interval.mode().name());
+            statement.setString(i++, interval.changeSetSha256());
+            statement.setString(i++, interval.proofSha256());
+            statement.setString(i++, interval.strategyVersion());
+            statement.setBoolean(i, interval.targetRead());
+        } else {
+            for (int j = 0; j < 4; j++) statement.setNull(i++, Types.VARCHAR);
+            statement.setNull(i, Types.BOOLEAN);
+        }
     }
 
     private static void bindIdentity(PreparedStatement statement, int i,

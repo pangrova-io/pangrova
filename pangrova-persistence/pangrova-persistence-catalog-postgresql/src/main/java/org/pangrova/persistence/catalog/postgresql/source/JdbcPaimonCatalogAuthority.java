@@ -4,6 +4,10 @@ import org.pangrova.connector.api.commit.NativeWriteFinalization;
 import org.pangrova.connector.api.enums.NativeWriteCommitOutcome;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal;
+import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
+import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.persistence.jdbc.api.JdbcConnectionSource;
 import org.pangrova.persistence.jdbc.api.query.ExecutionTransactionFence;
 import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
@@ -35,7 +39,6 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Objects;
 import java.util.UUID;
-import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 
 /** Internal, single-writer-path backend: the locked database head IS the visible catalog pointer.
@@ -162,9 +165,19 @@ public final class JdbcPaimonCatalogAuthority {
         void require(SourceCatalogDeclaration declaration, Root root);
     }
 
-    /** Post-admission metadata creation atomically reserves a fresh root and its actual SDK schema. */
-    public UUID createInitial(Root root, PaimonInitialSchema seed, ScopeCheck scope) {
+    /** The host lends its current CREATE privilege evaluator and installed stable registration writer. */
+    public interface InitialRegistration {
+        void authorize(Connection connection, Root root, UserIdentity actor) throws SQLException;
+        void register(Connection connection, Root root, UserIdentity actor) throws SQLException;
+    }
+
+    /** Atomically enrolls the exact admitted CREATE, fresh root, immutable seed and stable table registration. */
+    public UUID createInitial(ExecutionAnchor owner, UserIdentity actor, String sql, Root root,
+            PaimonInitialSchema seed, ScopeCheck scope, InitialRegistration registration) {
+        Objects.requireNonNull(owner);
+        Objects.requireNonNull(actor);
         Objects.requireNonNull(scope);
+        Objects.requireNonNull(registration);
         String tableRoot = root.scope().tableRoot();
         CatalogObjectScope.object(URI.create(tableRoot).getScheme(),
                 tableRoot, seed.objectUri());
@@ -175,18 +188,27 @@ public final class JdbcPaimonCatalogAuthority {
         try (var connection = connections.open()) {
             connection.setAutoCommit(false);
             try {
-                AuthorizationTransactionGate.lockPublication(connection);
+                AuthorizationTransactionGate.lockMutation(connection);
+                fence(connection, owner);
+                JdbcQueryStateJournal.requireLiveStatement(connection, owner, root.tenant(), actor.principal(), sql);
                 guard.requireCatalog(connection, root.tenant());
-                var declaration = descriptor(connection);
+                JdbcTenantStore.requireTableTenant(connection, actor.principal(), root.tenant(),
+                        new QualifiedTableName(deployment.catalog(), root.schema(), root.table()));
+                var declaration = guard.currentDeclaration(connection);
                 if (!"paimon".equals(declaration.provider())) {
                     throw new IllegalStateException("Expected the authoritative Paimon deployment");
                 }
                 scope.require(declaration, root);
+                registration.authorize(connection, root, actor);
+                JdbcPaimonInitialSchemas.requireFreshName(connection, root);
                 UUID revision = UUID.randomUUID();
                 JdbcPaimonInitialSchemas.create(connection, root, revision, seed);
+                registration.register(connection, root, actor);
+                fence(connection, owner);
+                JdbcQueryStateJournal.requireLiveStatement(connection, owner, root.tenant(), actor.principal(), sql);
                 connection.commit();
                 return revision;
-            } catch (RuntimeException | SQLException failure) {
+            } catch (RuntimeException | SQLException | Error failure) {
                 org.pangrova.persistence.jdbc.operation.JdbcOperations.rollbackAfterFailure(connection, failure);
                 throw failure;
             }
@@ -254,7 +276,7 @@ public final class JdbcPaimonCatalogAuthority {
             connection.setAutoCommit(false);
             try {
                 guard.requireCatalog(connection, tenant);
-                var result = observation.observe(connection, descriptor(connection));
+                var result = observation.observe(connection, guard.currentDeclaration(connection));
                 connection.commit();
                 return result;
             } catch (RuntimeException | SQLException failure) {
@@ -545,7 +567,7 @@ public final class JdbcPaimonCatalogAuthority {
         return authorized(owner, (c, intent) -> {
             requireStageIntent(plan, intent);
             requireOriginalPlan(owner, plan.root(), plan.parentSnapshot(), intent);
-            security.plan().verify(project(intent), descriptor(c), plan.root(), plan.parentRevision(),
+            security.plan().verify(project(intent), guard.currentDeclaration(c), plan.root(), plan.parentRevision(),
                     plan.parentSnapshot());
             // Preserve the exact current table/deployment declaration; only its logical revision may have advanced.
             try (var lock = c.prepareStatement("SELECT * FROM paimon_catalog_heads "
@@ -583,7 +605,7 @@ public final class JdbcPaimonCatalogAuthority {
             long plannedSnapshot, WriteCommitEntry intent) throws SQLException {
         requireOriginalPlan(owner, root, plannedSnapshot, intent);
         requireWritable(intent, true);
-        security.plan().verify(project(intent), descriptor(c), root, plannedRevision, plannedSnapshot);
+        security.plan().verify(project(intent), guard.currentDeclaration(c), root, plannedRevision, plannedSnapshot);
         try (var lock = c.prepareStatement("SELECT * FROM paimon_catalog_heads "
                 + "WHERE table_uuid=? AND branch=? AND reference_revision=? AND snapshot_id=? FOR SHARE")) {
             lock.setObject(1, root.tableUuid());
@@ -690,7 +712,7 @@ public final class JdbcPaimonCatalogAuthority {
                 }
                 var originalParent = acceptedOriginalParent(c, JdbcPaimonAcceptedRequests.root(row),
                         p.parentRevision(), p.parentSnapshot());
-                security.sdk().verify(project(intent), p, descriptor(c), row.getLong("schema_id"),
+                security.sdk().verify(project(intent), p, guard.currentDeclaration(c), row.getLong("schema_id"),
                         row.getString("schema_fingerprint"), originalParent);
                 return p.parentRevision().equals(row.getObject("reference_revision", UUID.class))
                         && p.parentSnapshot() == row.getLong("snapshot_id");
@@ -705,26 +727,6 @@ public final class JdbcPaimonCatalogAuthority {
         return Optional.of(new PaimonAcceptedRequest(accepted, JdbcPaimonAcceptedRequests.original(c, accepted)));
     }
 
-    private SourceCatalogDeclaration descriptor(Connection c) throws SQLException {
-        // The tenant/current deployment guard already holds FOR SHARE on this revision.
-        try (var read = c.prepareStatement("SELECT provider,properties,allowed_tenants FROM catalog_definitions "
-                + "WHERE name=? AND incarnation_id=? AND revision=?")) {
-            read.setString(1, deployment.catalog());
-            read.setString(2, deployment.incarnation());
-            read.setLong(3, deployment.revision());
-            try (var row = read.executeQuery()) {
-                if (!row.next()) throw new SecurityException("Paimon catalog descriptor is no longer current");
-                var properties = CanonicalJsonMapper.readValue(row.getString(2),
-                        new com.fasterxml.jackson.core.type.TypeReference<java.util.Map<String, String>>() {});
-                String allowed = row.getString(3);
-                var tenants = allowed == null ? java.util.Set.<String>of() : CanonicalJsonMapper.readValue(allowed,
-                        new com.fasterxml.jackson.core.type.TypeReference<java.util.Set<String>>() {});
-                return new SourceCatalogDeclaration(deployment, row.getString(1), properties, tenants);
-            } catch (com.fasterxml.jackson.core.JsonProcessingException failure) {
-                throw new IllegalStateException("Invalid stored Paimon deployment descriptor", failure);
-            }
-        }
-    }
 
     private static boolean prepared(Connection c, PaimonCatalogProposal p) throws SQLException {
         try (var read = c.prepareStatement("SELECT table_uuid,branch,parent_revision,parent_snapshot,request_digest,"
