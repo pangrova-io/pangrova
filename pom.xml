@@ -91,7 +91,7 @@
 
         <!-- Testing dependencies -->
         <junit.version>6.1.3</junit.version>
-        <assertj.version>3.24.2</assertj.version>
+        <assertj.version>3.27.7</assertj.version>
         <!-- Testcontainers 2.x manages technology modules as testcontainers-* artifacts. -->
         <testcontainers.version>2.0.5</testcontainers.version>
         <jqwik.version>1.8.2</jqwik.version>
