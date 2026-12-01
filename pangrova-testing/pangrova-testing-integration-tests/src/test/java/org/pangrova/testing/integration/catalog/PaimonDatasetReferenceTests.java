@@ -35,6 +35,9 @@ import org.pangrova.coordinator.feature.PaimonDatasetRetainedSource;
 import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
 import org.pangrova.generation.api.job.GenerationDispatchSpec;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
+import org.pangrova.metadata.api.catalog.ConnectorHandleFactory;
+import org.pangrova.metadata.api.enums.CatalogDeploymentUse;
+import org.pangrova.server.coordinator.bootstrap.PaimonAuthoritativeCatalogFactory;
 import org.pangrova.persistence.ai.postgresql.feature.JdbcTrainingDatasetLifecycleStore;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonRetainedPublications;
@@ -201,32 +204,48 @@ final class PaimonDatasetReferenceTests {
         @Override public void close() { catalog.shutdown(); }
     }
 
-    /** Only a descriptor handle; all data access must use the actual retained SDK fixture. */
-    /**
-     * Uses the actual peer-reconciliation load isolation. Unqualified Paimon object storage
-     * cannot obtain a serving handle; its durable descriptor remains available to V215.
-     */
+    /** Uses real startup for explicit private declarations, and preserves the old ordinary rejection fixture. */
     static CatalogRegistry openDescriptorRegistry(DataSource db, String privateCatalog, String tenant) {
-        var registry = new CatalogRegistry(new PostgresTableStoreFactory().create(Optional.of(db)),
-                new PostgresCatalogDeploymentRepository(db), descriptor -> {
-                    if ("paimon".equals(descriptor.provider())) {
-                        new org.pangrova.connector.paimon.PaimonConnectorFactory()
-                                .validateConfiguration(descriptor.properties());
-                        throw new AssertionError("The private object-store descriptor must not serve ordinary data");
-                    }
-                    if ("iceberg".equals(descriptor.provider())) {
-                        return new org.pangrova.metadata.connector.ConnectorCatalogHandle(descriptor,
-                                new org.pangrova.connector.iceberg.IcebergConnector(descriptor.name(),
-                                        new org.apache.iceberg.hadoop.HadoopCatalog(new org.apache.hadoop.conf.Configuration(),
-                                                descriptor.properties().get("warehouse"))));
-                    }
-                    throw new AssertionError("Unexpected fixture catalog");
-                }, null, null);
+        var stores = new PostgresTableStoreFactory().create(Optional.of(db));
+        var repository = new PostgresCatalogDeploymentRepository(db);
+        var declaration = repository.getCatalogDescriptor(privateCatalog).orElseThrow();
+        boolean explicitlyPrivate = declaration.deploymentUse() == CatalogDeploymentUse.PRIVATE_RETAINED_METADATA;
+        ConnectorHandleFactory serving = descriptor -> {
+            if ("paimon".equals(descriptor.provider())) {
+                new org.pangrova.connector.paimon.PaimonConnectorFactory()
+                        .validateConfiguration(descriptor.properties());
+                throw new AssertionError("The private object-store descriptor must not serve ordinary data");
+            }
+            if ("iceberg".equals(descriptor.provider())) {
+                return new org.pangrova.metadata.connector.ConnectorCatalogHandle(descriptor,
+                        new org.pangrova.connector.iceberg.IcebergConnector(descriptor.name(),
+                                new org.apache.iceberg.hadoop.HadoopCatalog(new org.apache.hadoop.conf.Configuration(),
+                                        descriptor.properties().get("warehouse"))));
+            }
+            throw new AssertionError("Unexpected fixture catalog");
+        };
+        var factory = explicitlyPrivate ? PaimonAuthoritativeCatalogFactory.withPrivateMetadata(serving,
+                PaimonAuthoritativeCatalogFactory.discover(db, ignored -> {
+                    throw new AssertionError("Literal fixture declaration needs no secrets");
+                }, new org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority(
+                        new org.pangrova.persistence.security.postgresql.policy.JdbcCurrentDirectRoleReader()),
+                        PaimonDatasetReferenceTests.class.getClassLoader(), stores.control())) : serving;
+        var registry = new CatalogRegistry(stores, repository, factory, null, null);
         try {
-            var report = registry.reconcileFromStore();
-            assertThat(report.loadFailed()).contains(privateCatalog);
+            if (explicitlyPrivate) {
+                registry.initialize();
+                assertThat(registry.reconcileFromStore().isEmpty()).isTrue();
+                assertThat(registry.getCatalogDescriptor(privateCatalog)).isEmpty();
+                assertThatThrownBy(() -> registry.requireVisibleDescriptor(privateCatalog, tenant))
+                        .hasMessageContaining("not found");
+                assertThat(registry.requireRetainedSourceDescriptor(privateCatalog, tenant)).isEqualTo(declaration);
+            } else {
+                // Existing ordinary Paimon object storage still cannot obtain a serving handle.
+                var report = registry.reconcileFromStore();
+                assertThat(report.loadFailed()).contains(privateCatalog);
+                assertThat(registry.requireVisibleDescriptor(privateCatalog, tenant).provider()).isEqualTo("paimon");
+            }
             assertThat(registry.listCatalogNames()).doesNotContain(privateCatalog);
-            assertThat(registry.requireVisibleDescriptor(privateCatalog, tenant).provider()).isEqualTo("paimon");
             return registry;
         } catch (RuntimeException | Error failure) {
             registry.shutdown();

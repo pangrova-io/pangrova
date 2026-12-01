@@ -131,7 +131,7 @@ final class MaterializationRetainedExecutionDrainFixture implements AutoCloseabl
 
     record SelectedInput(Role role, SourceRef source, SourceSnapshotRef snapshot, ConnectorReadSelection selected) {}
 
-    java.util.Map<Role, PinnedSource> acquirePartition(AffectedKeyInsertReadFenceIntegrationTest.Fixture fixture,
+    java.util.Map<Role, PinnedSource> acquireInterval(AffectedKeyInsertReadFenceIntegrationTest.Fixture fixture,
             AffectedKeyInsertReadFenceIntegrationTest.Reserved next, Generation published, List<SelectedInput> selected) {
         initialize(next, java.util.Optional.of(new Base(published.id(), published.producingAttempt())),
                 next.attempt().object().tenant().value());
@@ -223,7 +223,7 @@ final class MaterializationRetainedExecutionDrainFixture implements AutoCloseabl
     void finish() throws Exception {
         if (mode.releaseRuntime()) {
             MaterializationRetainedReadReleaseFixture.requireNotReady(db, scope.attempt(),
-                    mode == MaterializationRuntimeQualification.RELEASE_ZERO || mode.fullRetained() || mode.partitionRetained());
+                    mode == MaterializationRuntimeQualification.RELEASE_ZERO || mode.fullRetained() || mode.partitionRetained() || mode.appendRetained());
         }
         tracker.sealQueryIssuance(original.executionId());
         if (mode.recovered()) {

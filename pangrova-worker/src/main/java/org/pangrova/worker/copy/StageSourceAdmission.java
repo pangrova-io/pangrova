@@ -1,5 +1,6 @@
 package org.pangrova.worker.copy;
 
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageAddressingMode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.file.api.importing.StageImportManifest;
@@ -24,8 +25,8 @@ final class StageSourceAdmission {
         var source = response.source();
         var entry = new StageImportManifest.Source(source.relativePath(), source.immutableVersion(),
                 source.etag(), source.sizeBytes());
-        if (!request.source().scope().sourceSha256().equals(entry.sha256())
-                || !backendSha256.equals(response.backendSha256())
+        if (!Sha256Digests.equalSha256(request.source().scope().sourceSha256(), entry.sha256())
+                || !Sha256Digests.equalSha256(backendSha256, response.backendSha256())
                 || !request.source().scope().cleanupOnly()
                         && (!allowedMimeTypes.contains(source.mimeType()) || entry.sizeBytes() > maxBytes)) {
             throw new AccessDeniedException("Stage source differs from current immutable Worker policy");

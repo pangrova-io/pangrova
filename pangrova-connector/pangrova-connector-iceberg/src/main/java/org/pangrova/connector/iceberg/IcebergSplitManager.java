@@ -33,7 +33,6 @@ import org.apache.iceberg.TableScan;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.expressions.Expression;
-import org.apache.iceberg.io.CloseableIterable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -322,22 +321,16 @@ public class IcebergSplitManager implements ConnectorSplitManager {
     private ConnectorSplitSource scanIncrementalFiles(Table table, IcebergTableHandle handle,
             String qualifiedTableName, Snapshot base, long toSnapshot,
             Constraint constraint, SplitPlanningBudget budget) {
-        // Get fromSnapshot's sequence number for defensive filtering.
-        // In format v2, each data file carries a dataSequenceNumber; files with
-        // sequence <= fromSnapshot's sequence existed at or before fromSnapshot
-        // and must be excluded from incremental results.
+        // The SDK selects manifest entries ADDED by snapshots in this exact range.
+        // Data sequence describes applicability of deletes, not when a file was added.
         long fromSnapshot = base.snapshotId();
-        long fromSequenceNumber = base.sequenceNumber();
 
         IncrementalAppendScan scan = applyIncrementalConstraintFilter(table.newIncrementalAppendScan()
                 .fromSnapshotExclusive(fromSnapshot).toSnapshot(toSnapshot), constraint);
         Schema readSchema = IcebergReadSchema.scanSchema(handle, table);
         var columnMappings = IcebergTaskToSplit.computeColumnMappings(table, readSchema);
-        return new IcebergSplitSource(table.name(), () -> CloseableIterable.filter(scan.planFiles(), task -> {
-            // Manifest merges may retain entries already present at the start snapshot.
-            Long fileSequence = task.file().dataSequenceNumber();
-            return fromSequenceNumber <= 0 || fileSequence == null || fileSequence > fromSequenceNumber;
-        }), task -> taskToSplit.convert(task, qualifiedTableName, "INCREMENTAL", toSnapshot,
+        return new IcebergSplitSource(table.name(), scan::planFiles,
+                task -> taskToSplit.convert(task, qualifiedTableName, "INCREMENTAL", toSnapshot,
                 fromSnapshot, toSnapshot, readSchema, columnMappings),
                 budget, rangeTargetSize(handle, budget), 0, null);
     }

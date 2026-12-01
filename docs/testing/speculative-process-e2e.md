@@ -15,6 +15,17 @@ the query peer signing key and TLS root. Each process has its own certificates.
 Clients can resume the original signed route at a peer and then consume the
 owner's Worker stream over authenticated Flight.
 
+This is the current local development acceptance boundary. Use real local
+files, owned local PostgreSQL and service containers, and the actual official
+storage SDKs against test-local versioned storage fixtures. Do not require an
+AWS or Alibaba Cloud account, a remote cluster or user data. Keep provider
+semantics separate: actual S3 SDK calls to owned MinIO or the S3 HTTPS fixture,
+and actual OSS SDK calls to the independent OSS V4 HTTPS fixture. These
+qualify the local protocol, immutable versions, receipts and recovery, not the
+vendors' production services. Independent local process and same-source CI
+acceptance remain required; real-cloud and cross-host certification are
+separate future deployment checks, not current development gates.
+
 Provide `pangrova.e2e.local.lib-dir`, `pangrova.e2e.local.jar-manifest` and
 `pangrova.e2e.local.native-lib` as for `IndependentLocalProcessesE2ETest`. The runtime
 inventory contains `lib/` with ordinary dependencies and the platform Native bundle,
@@ -57,6 +68,17 @@ Linux production CI stages the libraries, Native classifier, manifest and source
 receipt from the same immutable deployment image using
 `.pangrova/scripts/stage-production-regression-native.sh`.
 
+Use only the actual current source's Native build, classifier, runtime and
+capture artifacts. The existing Linux Native platform CI must also pass the
+separate `pangrova_oss_range_qualification` CMake target for the pinned
+official OSS SDK; its signed-range, CNAME, cancellation and deadline fixtures
+run locally on that host. Check the recorded SDK source, selected Native
+transport inputs, artifact digest and internal SHA-256 manifest. A successful
+private component fixture does not install a default Native OSS reader or
+writer, and a previously built Native library cannot qualify a newer source
+revision. The existing platform CTest, sanitizer, JNI, packaged Worker
+capability and full-regression gates remain mandatory.
+
 The executable CLI is never a service or test classpath dependency. Its main Maven
 artifact remains thin; the attached `exec` artifact contains dependencies for its
 separate JVM. This follows Maven Shade's
@@ -90,6 +112,31 @@ Flight transport, and the CLI receipt must confirm consumption.
 
 A missing artifact, rejected runtime hash, child startup failure, or failed scenario
 is a test failure; the fixture does not skip or replace it with an in-process worker.
+
+## Local acceptance selectors
+
+Use the existing staged runtime and the `-Pnative-runtime,full-regression`
+Maven profile for applicable packaged tests. Select the actual test classes
+with `-Dtest=<class-or-method>` and `-Dpangrova.e2e.excludedGroups=none`,
+retaining the required runtime properties above (and exact image provenance
+properties from CI when using image staging).
+
+| Local scenario | Existing test selectors |
+| --- | --- |
+| Independent startup, registration, cancellation and bounded transport | `IndependentLocalProcessesE2ETest`, `WorkerBootstrapE2ETest`, `WorkerMembershipAdmissionE2ETest`, `IndependentClientCancellationE2ETest`, `NativeExchangeTransportExternalIntegrationTest`. |
+| Query/write recovery, actual process loss and durable original owner | `IndependentSpeculativeExecutionE2ETest`, `IndependentRelationalWriteRecoveryE2ETest`, `IndependentClusteringE2ETest`, `IndependentCdcProcessesE2ETest`, `PersistentTenantOverloadE2ETest`. |
+| Historical Dataset, governed FILE and local owned S3 | `IndependentDatasetSnapshotE2ETest`, `IndependentStageStoragePilotE2ETest`, `LocalGovernedFileSqlE2ETest`, `CopySourceReadHttpE2ETest#privateTicketStagesExactVersionAndRestartsFromManagedBytes`. |
+| Local private format/provider receipt qualification (SDK and PostgreSQL) | `IcebergJdbcPublicationIntegrationTest#officialOssWholeTableOverwritePublication`, `IcebergIssuedWorkerIntegrationTest#issuedWorkerWholeOverwriteOssWire`, `PaimonOssSdkWireTest`, `S3FormatSdkWireIntegrationTest`. These are distinct from public packaged Native paths. |
+| Exact cleanup of test-owned objects and retained generations | `S3ExactVersionReclaimTest`, `OssExactReclaimOwnerHttpTest`, `GcGenerationFencingE2ETest`, `IndexGcConsistencyE2ETest`, as applicable in their owning test modules. |
+
+The current CI isolated Native runtime-owner loop and whole regression run
+remain required. Use the same test-owned inputs to check actual row/byte
+identity, original object receipts, interrupted publication, cancellation and
+read/worker drain on the supported routes. Do not qualify missing public
+format operations merely because a private SDK test passes. Benchmark only
+actual comparable local workloads at the declared feasible capacity, using
+the [storage performance protocol](storage-performance-benchmark-methodology.md);
+record unmeasured larger sizes and hardware instead of claiming them.
 
 ## Independent relational write recovery
 

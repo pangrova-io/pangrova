@@ -329,6 +329,19 @@ tag without that exact ledger owner is not proof of drain and is retained.
 A bound INTENDED job is not eligible for automatic acquisition or query
 retention; current recovery replays only unbound, admitted reservations.
 
+Scalar construction pins also persist the exact selected physical owner before
+the connector operation. The drain and terminal-generation fences still apply.
+Iceberg acquisition and release compare the original owner against one actual
+table metadata base and use its atomic metadata CAS. A same-name replacement
+cannot acknowledge release of the original hold; an absent canonical tag is
+idempotent only on the verified original owner. Historical scalar pin rows
+without physical owner evidence remain unresolved, even if their historical
+state says RELEASED; this does not assert that an actual provider hold remains.
+No historical state or owner proof is rewritten from current names. Ordinary Paimon scalar acquisition and reads remain supported,
+but its current tag mutation has not qualified incarnation-atomic release.
+Such holds are retained until a qualified provider-specific release proof is
+available; this can delay physical snapshot reclamation.
+
 Paimon stores tags as `tag-<name>` filenames. With the current decimal
 signed-long snapshot ID (at most 19 digits), non-negative integer generation
 (at most 10 digits), and the longest controlled generated attempt (39 ASCII

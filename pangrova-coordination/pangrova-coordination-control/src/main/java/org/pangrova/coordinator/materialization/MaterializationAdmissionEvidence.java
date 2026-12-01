@@ -18,6 +18,10 @@ import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
 import org.pangrova.coordinator.query.execution.split.RetainedScanEvidence;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.execution.api.stage.MaterializationReadScope;
+import org.pangrova.execution.api.stage.MaterializationReadScope.SnapshotMember;
+import org.pangrova.execution.api.stage.MaterializationReadScope.AppendMember;
+import org.pangrova.execution.api.stage.MaterializationReadScope.Member;
 import org.pangrova.materialization.api.domain.Generation;
 import org.pangrova.materialization.api.domain.MaterializationPlanAdmission;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds;
@@ -34,7 +38,6 @@ import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec;
 
 import java.security.MessageDigest;
-import java.util.ArrayList;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -54,13 +57,13 @@ final class MaterializationAdmissionEvidence {
     record RetainedInput(CatalogRegistry registry, QuerySession session, SourceProvider provider,
             PinnedSource target, Optional<BaseRead> base, Optional<MaterializationRetainedReadHolds> roleHolds) {}
 
-    record ProtectedInput(CatalogRegistry registry, QuerySession session, SnapshotInput compiled,
+    record ProtectedInput(CatalogRegistry registry, QuerySession session, ReadInput compiled,
             SourceProvider provider, PinnedSource target, Optional<BaseRead> base,
             Optional<MaterializationRetainedReadHolds> roleHolds) {
         RetainedInput retained() { return new RetainedInput(registry, session, provider, target, base, roleHolds); }
     }
 
-    record QualifiedReads(Map<String, QuerySession.RetainedReadSelection> reads,
+    record QualifiedReads(Map<String, Member> reads,
             Optional<String> membership, Optional<QualifiedInterval> interval,
             Optional<MaterializationPlanAdmission.BaseEvidence> base) {
         QualifiedReads { reads = Map.copyOf(reads); }
@@ -68,7 +71,7 @@ final class MaterializationAdmissionEvidence {
 
     record QualifiedInterval(MaterializationPlanAdmission.ConnectorIntervalEvidence evidence, ChangeProof proof) {}
 
-    record SnapshotInput(QuerySession.SnapshotReadFence fence, PlannedQuery insert, SqlCompiler compiler) {}
+    record ReadInput(MaterializationReadScope scope, PlannedQuery insert, SqlCompiler compiler) {}
 
     record AllocatedOutput(ConnectorOutputTableHandle handle, org.pangrova.protocol.v2.WriteOutputBinding issued,
             WriteAuthorizationReceipt authority) {}
@@ -77,24 +80,21 @@ final class MaterializationAdmissionEvidence {
             ProtectedInput source, AllocatedOutput output) {
         requireAttempt(attempt, plan, anchor, source.retained());
         var compiled = source.compiled();
-        RetainedScanEvidence.requireInsertInput(compiled.fence(), compiled.insert(), compiled.compiler());
+        RetainedScanEvidence.requireInsertInput(compiled.scope(), compiled.insert(), compiled.compiler());
         var changes = qualifyReads(attempt, plan, anchor, source.retained());
         var reads = changes.reads();
-        var expected = QuerySession.SnapshotReadFence.forSources(reads, compiled.fence().planSha256());
-        if (!expected.equals(compiled.fence())) {
+        var expected = new MaterializationReadScope(compiled.scope().planSha256(),
+                java.util.List.copyOf(reads.values()));
+        if (!expected.equals(compiled.scope())) {
             throw new IllegalArgumentException("Retained read selection differs from the protected INSERT scope");
         }
         var receipt = output(attempt, source, output,
                 changes.membership().isPresent() || changes.interval().isPresent());
-        var canonicalReads = new ArrayList<MaterializationPlanAdmission.SelectedSource>();
-        reads.forEach((name, read) -> canonicalReads.add(new MaterializationPlanAdmission.SelectedSource(
-                name, read.snapshot(), read.sourceIdentity(), read.catalogSha256())));
         var owner = new MaterializationPlanAdmission.Owner(anchor.executionId(), anchor.ownerId(),
                 anchor.ownerIncarnation(), anchor.fencingToken());
         return new MaterializationPlanAdmission(attempt.id(), owner, attempt.sourceVector().canonicalHash(),
                 plan.planFingerprint(), changes.membership(), changes.interval().map(QualifiedInterval::evidence),
-                new MaterializationPlanAdmission.ReadEvidence(
-                        compiled.fence().planSha256(), canonicalReads), changes.base(), receipt);
+                compiled.scope(), changes.base(), receipt);
     }
 
     /** Shared selection before protected compilation and independent requalification before durable admission. */
@@ -105,12 +105,12 @@ final class MaterializationAdmissionEvidence {
         var selected = source.provider().resolveExactSnapshot(source.target());
         var target = source.target().source();
         var deployment = RetainedCatalogDeployment.open(source.registry(), target.catalog(), tenant);
-        var targetRead = new QuerySession.RetainedReadSelection(selected.snapshotId().orElseThrow(),
-                selected.sourceIdentity(), deployment.fingerprint());
         String relationKey = PlanningSnapshotSelectors.tableKey(target.catalog(), target.schema(), target.table());
+        var targetRead = new SnapshotMember(relationKey, selected.snapshotId().orElseThrow(),
+                selected.sourceIdentity(), deployment.fingerprint());
         verifyRoleSelection(source, Role.TARGET, selected, deployment, Optional.of(relationKey));
         deployment.verifyCurrent();
-        var reads = new java.util.HashMap<String, QuerySession.RetainedReadSelection>();
+        var reads = new java.util.HashMap<String, Member>();
         reads.put(relationKey, targetRead);
         var changes = qualifyChanges(attempt, plan, source, target, reads);
         return new QualifiedReads(reads, changes.membership(), changes.interval(), changes.base());
@@ -149,7 +149,7 @@ final class MaterializationAdmissionEvidence {
             Optional<MaterializationPlanAdmission.BaseEvidence> base) {}
 
     private static QualifiedChanges qualifyChanges(RefreshAttempt attempt, RefreshPlan plan, RetainedInput source,
-            SourceRef target, Map<String, QuerySession.RetainedReadSelection> reads) {
+            SourceRef target, Map<String, Member> reads) {
         if (plan.kind() == RefreshKind.FULL) {
             if (source.base().isPresent() || !plan.changeSets().isEmpty()) {
                 throw new IllegalArgumentException("FULL admission cannot carry an incremental base");
@@ -159,13 +159,16 @@ final class MaterializationAdmissionEvidence {
         var previous = source.base().orElseThrow();
         return switch (plan.kind()) {
             case INCREMENTAL_AFFECTED_KEY -> qualifyAffected(attempt, plan, source, target, previous, reads);
-            case INCREMENTAL_PARTITION_REPLACE -> qualifyPartition(attempt, plan, source, target, previous, reads);
+            case INCREMENTAL_PARTITION_REPLACE -> qualifyInterval(attempt, plan, source, target, previous, reads,
+                    ChangeSetMode.PARTITION_REPLACE);
+            case INCREMENTAL_APPEND_ONLY -> qualifyInterval(attempt, plan, source, target, previous, reads,
+                    ChangeSetMode.APPEND_ONLY);
             default -> throw new IllegalArgumentException("Unsupported private retained incremental plan");
         };
     }
 
     private static QualifiedChanges qualifyAffected(RefreshAttempt attempt, RefreshPlan plan, RetainedInput source,
-            SourceRef target, BaseRead previous, Map<String, QuerySession.RetainedReadSelection> reads) {
+            SourceRef target, BaseRead previous, Map<String, Member> reads) {
         var change = requireChange(attempt, plan, source, target, previous, ChangeSetMode.AFFECTED_KEY);
         requirePin(attempt, previous.before());
         var keys = change.affectedKeys().orElseThrow();
@@ -181,11 +184,11 @@ final class MaterializationAdmissionEvidence {
                 Optional.of(appendBase(attempt, source, previous, reads)));
     }
 
-    private static QualifiedChanges qualifyPartition(RefreshAttempt attempt, RefreshPlan plan, RetainedInput source,
-            SourceRef target, BaseRead previous, Map<String, QuerySession.RetainedReadSelection> reads) {
+    private static QualifiedChanges qualifyInterval(RefreshAttempt attempt, RefreshPlan plan, RetainedInput source,
+            SourceRef target, BaseRead previous, Map<String, Member> reads, ChangeSetMode mode) {
         source.roleHolds().orElseThrow(() -> new IllegalArgumentException(
-                "Partition admission requires the original durable role owners"));
-        var change = requireChange(attempt, plan, source, target, previous, ChangeSetMode.PARTITION_REPLACE);
+                "Connector interval admission requires the original durable role owners"));
+        var change = requireChange(attempt, plan, source, target, previous, mode);
         requireRolePin(source, Role.BEFORE, previous.before());
         var before = source.provider().resolveExactSnapshot(previous.before());
         var deployment = RetainedCatalogDeployment.open(
@@ -193,13 +196,19 @@ final class MaterializationAdmissionEvidence {
         verifyRoleSelection(source, Role.BEFORE, before, deployment, Optional.empty());
         deployment.verifyCurrent();
         var proof = source.provider().verify(previous.before(), source.target(), change);
-        if (!proof.complete() || proof.mode() != ChangeSetMode.PARTITION_REPLACE || !proof.source().equals(target)
+        if (!proof.complete() || proof.mode() != mode || !proof.source().equals(target)
                 || !proof.fromToken().equals(change.fromSnapshot().snapshotToken())
                 || !proof.toToken().equals(change.toSnapshot().snapshotToken())) {
-            throw new IllegalArgumentException("Partition interval is not completely proved by the original connector");
+            throw new IllegalArgumentException("Interval is not completely proved by the original connector");
         }
-        boolean targetRead = !change.changedPartitions().isEmpty();
-        if (!targetRead) reads.clear();
+        boolean targetRead = mode == ChangeSetMode.APPEND_ONLY || !change.changedPartitions().isEmpty();
+        if (!targetRead) {
+            reads.clear();
+        } else if (mode == ChangeSetMode.APPEND_ONLY) {
+            var key = PlanningSnapshotSelectors.tableKey(target.catalog(), target.schema(), target.table());
+            var selected = reads.get(key).selected();
+            reads.put(key, new AppendMember(selected, before.snapshotId().orElseThrow(), before.sourceIdentity()));
+        }
         var interval = new MaterializationPlanAdmission.ConnectorIntervalEvidence(proof.mode(),
                 change.planFingerprint(), proof.proofFingerprint(), proof.strategyVersion(), targetRead);
         return new QualifiedChanges(Optional.empty(), Optional.of(new QualifiedInterval(interval, proof)),
@@ -256,7 +265,7 @@ final class MaterializationAdmissionEvidence {
     }
 
     private static MaterializationPlanAdmission.BaseEvidence appendBase(RefreshAttempt attempt, RetainedInput source,
-            BaseRead base, Map<String, QuerySession.RetainedReadSelection> reads) {
+            BaseRead base, Map<String, Member> reads) {
         if (source.roleHolds().isPresent()) {
             requireRolePin(source, Role.BASE_PHYSICAL, base.physical());
         } else {
@@ -277,7 +286,7 @@ final class MaterializationAdmissionEvidence {
         deployment.verifyCurrent();
         var name = PlanningSnapshotSelectors.tableKey(table.catalog(), table.schema(), table.table());
         verifyRoleSelection(source, Role.BASE_PHYSICAL, retained, deployment, Optional.of(name));
-        if (reads.putIfAbsent(name, new QuerySession.RetainedReadSelection(snapshot,
+        if (reads.putIfAbsent(name, new SnapshotMember(name, snapshot,
                 retained.sourceIdentity(), deployment.fingerprint())) != null) {
             throw new IllegalArgumentException("Base and target read identities collide");
         }

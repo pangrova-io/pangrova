@@ -28,7 +28,7 @@ import java.util.Map;
 /**
  * In-memory ResultSet backed by a list of Object arrays.
  * Used for DatabaseMetaData results (getCatalogs, getSchemas, getTables, getColumns, etc.)
- * where data is fetched from REST and returned as a standard JDBC ResultSet.
+ * where bounded native metadata is detached before returning a standard JDBC ResultSet.
  *
  * <p>Forward-only, read-only. Column indices are 1-based per JDBC spec.</p>
  */

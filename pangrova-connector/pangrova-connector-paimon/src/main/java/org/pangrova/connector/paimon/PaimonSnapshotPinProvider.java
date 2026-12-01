@@ -1,10 +1,12 @@
 package org.pangrova.connector.paimon;
 
 import org.pangrova.common.connector.SnapshotPinTags;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.index.SnapshotPinReference;
 import org.pangrova.connector.api.index.SnapshotPinProvider;
 import org.pangrova.connector.api.exception.SnapshotExpiredException;
+import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
 import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 
 import org.apache.paimon.Snapshot;
@@ -28,7 +30,21 @@ final class PaimonSnapshotPinProvider implements SnapshotPinProvider {
     @Override
     public void pinSnapshot(String catalogName, String schemaName, String tableName,
                             String snapshotToken, SnapshotPinOwner owner) {
-        FileStoreTable table = load(schemaName, tableName);
+        pinLoaded(schemaName, tableName, load(schemaName, tableName), snapshotToken, owner, null);
+    }
+
+    @Override
+    public void pinScalarSnapshot(String catalogName, String schema, String table, String snapshot,
+            SnapshotPinOwner owner, PhysicalSourceOwner physicalOwner) {
+        // Preserve ordinary Paimon acquisition. Its SDK tag mutation does not
+        // prove an incarnation-atomic release, so unpinScalarSnapshot remains unsupported.
+        pinLoaded(schema, table, load(schema, table), snapshot, owner,
+                Objects.requireNonNull(physicalOwner, "physicalOwner"));
+    }
+
+    private void pinLoaded(String schemaName, String tableName, FileStoreTable table,
+            String snapshotToken, SnapshotPinOwner owner, PhysicalSourceOwner expected) {
+        requireObservedOwner(table, expected);
         long snapshotId = snapshotId(snapshotToken);
         String tag = tag(owner, snapshotToken);
         if (exactTagExists(table, owner, snapshotToken, snapshotId)) {
@@ -41,7 +57,16 @@ final class PaimonSnapshotPinProvider implements SnapshotPinProvider {
             throw new SnapshotExpiredException(snapshotToken,
                     "Cannot pin expired Paimon snapshot " + snapshotToken);
         }
-        requireExact(taggedSnapshot(load(schemaName, tableName), tag), snapshotId, tag);
+        FileStoreTable observed = load(schemaName, tableName);
+        requireObservedOwner(observed, expected);
+        requireExact(taggedSnapshot(observed, tag), snapshotId, tag);
+    }
+
+    private static void requireObservedOwner(FileStoreTable table, PhysicalSourceOwner expected) {
+        if (expected != null && (!"main".equals(table.snapshotManager().branch())
+                || !Sha256Digests.equalSha256(expected.identity(), PaimonReadBinder.identity(table, null)))) {
+            throw new IllegalStateException("Scalar snapshot source incarnation changed");
+        }
     }
 
     @Override

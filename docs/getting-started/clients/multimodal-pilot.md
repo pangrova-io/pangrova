@@ -293,7 +293,8 @@ using the actual administrative catalog identity; names are not UUIDs and the
 Lance physical dataset UUID is not a table-control identity. Bind the Stage
 import service to the actual authorized managed FILE backend in Coordinator
 configuration. The first cohort supports versioned S3 and managed Lance, not
-all object stores.
+all object stores. For local acceptance, use the versioned local S3-compatible
+service and its explicitly configured storage profile, not a real cloud bucket.
 
 ```python
 import os
@@ -440,6 +441,106 @@ immutable Dataset containing FILE metadata does not confer a new byte-read
 route. External consumers must use a separately authorized and qualified byte
 plane; do not substitute current Stage bytes for a retained managed reference.
 
+## Local acceptance matrix
+
+No real cloud resources are required for the local acceptance campaign. Run
+these layers separately; a local provider protocol fixture is not a packaged
+Native service test, and an upstream format fixture is not a managed
+publication. Use only new test data and local endpoints.
+
+### Python FILE and corpus contracts
+
+From the repository root, run the existing source tests with base Python
+(no Arrow or training extra required):
+
+```bash
+sdk=pangrova-client/pangrova-client-python
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$sdk/src:$sdk/tests" \
+  python3 -m unittest -v test_stage test_files test_file_checkpoint \
+  test_seekable_file test_multimodal_corpus_example
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$sdk/src:$sdk/acceptance" \
+  python3 -m unittest -v test_multimodal_contract test_file_consumer_contract
+```
+
+The focused qualification passed 48 source tests and eight acceptance
+contract tests. These execute real PNG, PDF, PCM WAV and UTF-8 corpus upload,
+conditional byte reads, bounded pagination and the offline exact-import
+request handoff against the file-backed local TLS fixture. The sparse ZIP64
+test selects 524,276 bytes in four ranges from a logical object larger than
+100 GiB; it does not transfer 100 GiB. The acceptance consumer also verifies
+complete SHA-256 and window limits on a small local object. This is client
+behavior, not the deployed Stage importer.
+
+### Actual storage SDK and metadata authority fixtures
+
+With the repository's pinned JDK, dependencies and local PostgreSQL
+Testcontainers available, select the existing provider and publication
+regressions. They use local TLS endpoints and isolated synthetic objects:
+
+```bash
+tests=ExactObjectRangeTransferTest,StageExactPublicationAuthorityTest
+tests="$tests,SparseExactRangeSdkIntegrationTest,StageS3ExactMultipartIntegrationTest"
+tests="$tests,StageExactJoinedTaskIntegrationTest,StageExactPublicationTransportIntegrationTest"
+tests="$tests,StagePrivateOrchestrationIntegrationTest,LanceExactAppendMembershipIntegrationTest"
+mvn -B -pl pangrova-testing/pangrova-testing-integration-tests -am \
+  -Dtest="$tests" -Dsurefire.failIfNoSpecifiedTests=false test
+```
+
+These selectors cover the components already qualified in focused local SDK
+and PostgreSQL runs: original version receipts, bounded range transfer,
+private Stage single/multipart publication and drain, retained historical
+bytes, and actual selected Lance Java SDK fragment membership. The sparse
+provider test verifies 19 bytes in six exact ranges on each provider at
+large offsets and EOF. The Lance Java fixture uses the current pinned Java
+SDK, not modern semantic Blob v2. Run the complete selected reactor against
+the current revision; earlier focused component passes do not substitute for
+that run or the packaged Native gate. The private OSS fixture is not a
+public managed OSS Stage import capability; its current product gate is
+unchanged.
+
+### Official modern Lance format fixture
+
+In an isolated environment with the exact upstream packages (or a verified
+local wheelhouse), run the existing standalone oracle and physical fixture:
+
+```bash
+python3 -m venv .lance-oracle
+. .lance-oracle/bin/activate
+python -m pip install -r pangrova-worker-native/lance-ffi/sdk-tests/requirements-blob-v2-oracle.txt
+python pangrova-worker-native/lance-ffi/sdk-tests/blob_v2_format_oracle.py
+fixture_root="$(mktemp -d)"
+python pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog/physical_fixtures.py \
+  modern "$fixture_root"
+```
+
+Use a sparse-file-capable local filesystem for the large logical fixture.
+The requirements pin PyLance 14.0.2 and PyArrow 20.0.0 for upstream evidence.
+The [Lance compatibility evidence](../connectors/lance-compatibility.md)
+describes the modern descriptor, row identity, schema and separate shared
+provider byte-transport qualification. These independent checks do not enable
+the future managed Native SDK replacement or public historical Blob reads.
+
+### Same-revision packaged local service tests
+
+Follow the [independent local process runtime preparation](../../testing/speculative-process-e2e.md)
+with the genuine source-matched Native artifact, launcher jars and runtime
+manifest. Use the existing production regression selectors:
+
+- `IndependentStageStoragePilotE2ETest#installedPythonMulticorpusPilotPreservesExactVersionedBytesAndManagedRows`
+  with `-Dpangrova.e2e.file.backend=s3` starts independent production roles
+  and a local versioned MinIO service, then runs the installed-wheel pilot.
+- `LocalGovernedFileSqlE2ETest` with `-Dpangrova.e2e.file.backend=local`
+  exercises the local managed FILE backend and actual Native SQL.
+
+Select the methods using the documented Maven command and exact same-source
+runtime prerequisites, including the source revision, with
+`-Dpangrova.e2e.excludedGroups=none`. Missing Native artifacts, unavailable
+local infrastructure or failed assertions are not passes; do not substitute
+an in-process test double for the independent service. Local packaged
+acceptance remains a distinct gate. External multi-host, real-cloud and
+large-scale performance campaigns are optional later qualifications, not
+requirements for this local-only campaign.
+
 ## Run the independent live storage gate
 
 The opt-in gate requires real Coordinator and at least two independent Workers
@@ -447,7 +548,10 @@ from one committed source revision, reachable TLS data-plane origins, and
 the above isolated, empty destination. It uses a fresh installed SDK wheel
 and actual public REST, SQL, Native execution, Arrow Flight and versioned
 Stage PUT/range requests. It does not qualify inference, model training, or
-vector relevance.
+vector relevance. For the local-only campaign, these may all be independent
+processes and simulated storage services on one host; the packaged local
+regression above provisions its own isolated versioned MinIO service. Do not
+configure real cloud endpoints or use production credentials for this run.
 
 Provide a deployment evidence file as documented in
 [Live Python SDK acceptance](python-acceptance.md), including exact

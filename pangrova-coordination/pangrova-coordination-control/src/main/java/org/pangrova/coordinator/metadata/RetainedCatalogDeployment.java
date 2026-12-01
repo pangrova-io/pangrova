@@ -38,7 +38,7 @@ public final class RetainedCatalogDeployment {
     /** The private authoritative Paimon host proves its own exact root without a public serving handle. */
     public static RetainedCatalogDeployment openPaimonMetadata(CatalogRegistry registry, String name, String tenant) {
         if (tenant == null || tenant.isBlank()) throw new IllegalArgumentException("Retained source lacks a tenant");
-        var descriptor = registry.requireVisibleDescriptor(name, tenant);
+        var descriptor = registry.requireRetainedSourceDescriptor(name, tenant);
         if (!"paimon".equals(descriptor.provider())) {
             throw new IllegalStateException("Authoritative retained metadata requires its exact Paimon deployment");
         }
@@ -80,7 +80,9 @@ public final class RetainedCatalogDeployment {
 
     /** Returns only the exact tenant-visible current declaration, not a connector handle. */
     public CatalogDescriptor descriptor() {
-        var descriptor = registry.requireVisibleDescriptor(name, tenant);
+        var descriptor = scope == Scope.PAIMON_AUTHORITATIVE_METADATA
+                ? registry.requireRetainedSourceDescriptor(name, tenant)
+                : registry.requireVisibleDescriptor(name, tenant);
         if (descriptor.state() != CatalogState.ACTIVE || !fingerprint.equals(digest(descriptor))) {
             throw new IllegalStateException("Retained source catalog deployment changed");
         }

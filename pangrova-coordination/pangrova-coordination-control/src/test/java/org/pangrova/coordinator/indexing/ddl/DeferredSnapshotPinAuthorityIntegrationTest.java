@@ -59,7 +59,10 @@ class DeferredSnapshotPinAuthorityIntegrationTest {
 
     @Test
     void drainedDurableOwnerReleasesButUnrecordedCanonicalOwnerIsRetained() throws Exception {
-        var db = SharedPostgresContainer.migratedDataSource("deferred_pin_authority");
+        exercise(SharedPostgresContainer.migratedDataSource("deferred_pin_authority"));
+    }
+
+    void exercise(javax.sql.DataSource db) throws Exception {
         var indexes = new JdbcIndexMetadataStore(db, TableWriteAuthorityFixture.create()::requireCurrent);
         var claims = new JdbcIndexBuildClaimRepository(db);
         GenerationAuthorityFixtures.provision(db, TENANT, "builder",
@@ -100,8 +103,13 @@ class DeferredSnapshotPinAuthorityIntegrationTest {
                 indexes.registerIndexWithBuildAuthority(descriptor, "builder");
                 var owner = new SnapshotPinOwner(index, 0, "known-attempt");
                 assertThat(claims.tryClaim(index, 0, owner.attemptId(), now)).isTrue();
-                deferred.pinSnapshot("cat", "db", "items", snapshot, owner);
+                var scoped = IndexSourceAuthority.forDescriptor(indexes, null, resolver, descriptor);
+                var physicalOwner = scoped.validateSelectedSourceOwner("cat", scoped.selectScalarRead(descriptor))
+                        .orElseThrow();
+                deferred.pinScalarSnapshot("cat", "db", "items", snapshot, owner, physicalOwner);
                 assertThat(indexes.findScalarSnapshotPin(owner).orElseThrow().state()).isEqualTo("INTENDED");
+                assertThat(indexes.findScalarSnapshotPin(owner).orElseThrow().physicalOwner())
+                        .contains(physicalOwner);
                 raw.validateSnapshotPin("cat", "db", "items", snapshot, owner);
                 assertThatThrownBy(() -> deferred.unpinSnapshot("cat", "db", "items", snapshot, owner))
                         .isInstanceOf(IllegalStateException.class).hasMessageContaining("drain/terminal proof");

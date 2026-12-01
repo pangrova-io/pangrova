@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.materialization;
 
+import org.pangrova.execution.api.stage.MaterializationReadScope;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.Table;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -9,7 +10,6 @@ import org.pangrova.materialization.api.domain.AttemptId;
 import org.pangrova.materialization.api.domain.CommandId;
 import org.pangrova.materialization.api.domain.DefinitionRevision;
 import org.pangrova.materialization.api.domain.MaterializationObject;
-import org.pangrova.materialization.api.domain.MaterializationPlanAdmission;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Selection;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Role;
 import org.pangrova.materialization.api.domain.PartitionAlignment;
@@ -120,9 +120,9 @@ final class FullRetainedReadFixture {
     }
 
     private static void requireCanonicalScope(DataSource db, Selection original) throws java.sql.SQLException {
-        var selected = new MaterializationPlanAdmission.SelectedSource(original.readRelationKey().orElseThrow(),
+        var selected = new MaterializationReadScope.SnapshotMember(original.readRelationKey().orElseThrow(),
                 original.selectedSnapshot(), original.sourceIdentity(), original.identity().catalogSha256());
-        var exact = new MaterializationPlanAdmission.ReadEvidence("a".repeat(64), List.of(selected));
+        var exact = new MaterializationReadScope("a".repeat(64), List.of(selected));
         try (var connection = db.getConnection(); var query = connection.prepareStatement(
                 "SELECT materialization.full_retained_read_scope_matches(?,?,?,?,?)")) {
             query.setBytes(1, exact.canonicalScope());

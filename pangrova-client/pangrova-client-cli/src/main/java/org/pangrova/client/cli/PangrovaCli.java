@@ -76,6 +76,10 @@ public final class PangrovaCli {
             runDatasetCommand(parsed, dataset.command(), out);
             return;
         }
+        if (parsed.execution instanceof DiagnosticsRun diagnostics) {
+            runDiagnostics(parsed, diagnostics.command(), out);
+            return;
+        }
         if (parsed.execution instanceof SessionRun session) {
             runSessionCommand(parsed, session.command(), out);
             return;
@@ -119,6 +123,14 @@ public final class PangrovaCli {
             receipt = command.execute(client.trainingDatasets());
         }
         writeReceipt(receipt, "Dataset observation", out);
+    }
+
+    private static void runDiagnostics(CliArgs parsed, QueryDiagnosticsCommand command, java.io.PrintStream out) {
+        Object receipt;
+        try (PangrovaRestClient client = createClient(parsed)) {
+            receipt = command.execute(client.queryDiagnostics());
+        }
+        writeReceipt(receipt, "Query diagnostics", out);
     }
 
     private static void runSessionCommand(CliArgs parsed, SqlSessionCommand command, java.io.PrintStream out) {
@@ -240,6 +252,8 @@ public final class PangrovaCli {
         if (stage != null) return new StageRun(stage);
         var dataset = DatasetMetadataCommand.parse(params);
         if (dataset != null) return new DatasetRun(dataset);
+        var diagnostics = QueryDiagnosticsCommand.parse(params);
+        if (diagnostics != null) return new DiagnosticsRun(diagnostics);
         var session = SqlSessionCommand.parse(params);
         if (session != null) return new SessionRun(session);
         var selected = parseSelectedSession(params);
@@ -405,6 +419,7 @@ public final class PangrovaCli {
                 "--timezone", "--locale"));
         allowed.addAll(StageImportCommand.OPTIONS);
         allowed.addAll(DatasetMetadataCommand.OPTIONS);
+        allowed.addAll(QueryDiagnosticsCommand.OPTIONS);
         allowed.addAll(FileOperationCommand.OPTIONS);
         allowed.addAll(QueryJobCommand.OPTIONS);
         for (int i = 0; i < args.length; i++) {
@@ -480,7 +495,8 @@ public final class PangrovaCli {
     }
 
     /** Each invocation owns exactly one execution mode. */
-    sealed interface CliRun permits InteractiveRun, BatchRun, SessionRun, StageRun, FileRun, QueryJobRun, DatasetRun {}
+    sealed interface CliRun permits InteractiveRun, BatchRun, SessionRun, StageRun, FileRun, QueryJobRun,
+            DatasetRun, DiagnosticsRun {}
 
     record InteractiveRun() implements CliRun {}
 
@@ -511,6 +527,12 @@ public final class PangrovaCli {
     record DatasetRun(DatasetMetadataCommand command) implements CliRun {
         DatasetRun {
             java.util.Objects.requireNonNull(command, "Dataset observation command");
+        }
+    }
+
+    record DiagnosticsRun(QueryDiagnosticsCommand command) implements CliRun {
+        DiagnosticsRun {
+            java.util.Objects.requireNonNull(command, "Query diagnostics command");
         }
     }
 

@@ -72,12 +72,21 @@ public final class CatalogMetadataClient {
     }
 
     public CatalogMetadataCursor<String> listCatalogs(Duration timeout) {
-        return open(plan("SHOW CATALOGS", CATALOG, row -> text(row, 0), ignored -> true),
-                new QueryObservation(timeout));
+        return listCatalogs(new QueryObservation(timeout));
+    }
+
+    /** Lists catalogs within a caller-owned shared observation budget. */
+    public CatalogMetadataCursor<String> listCatalogs(QueryObservation observation) {
+        return open(plan("SHOW CATALOGS", CATALOG, row -> text(row, 0), ignored -> true), observation);
     }
 
     public CatalogMetadataCursor<String> listSchemas(String catalog, String pattern, Duration timeout) {
-        return schemas(catalog, MetadataNamePattern.compile(pattern), new QueryObservation(timeout));
+        return listSchemas(catalog, pattern, new QueryObservation(timeout));
+    }
+
+    /** Lists schemas without extending the caller's original observation budget. */
+    public CatalogMetadataCursor<String> listSchemas(String catalog, String pattern, QueryObservation observation) {
+        return schemas(catalog, MetadataNamePattern.compile(pattern), observation);
     }
 
     private CatalogMetadataCursor<String> schemas(String catalog, MetadataNamePattern pattern,
@@ -93,15 +102,27 @@ public final class CatalogMetadataClient {
                 MAX_SCHEMA_BYTES, timeout));
     }
 
+    /** Traverses tables using the same budget as preceding and following metadata queries. */
+    public CatalogTableCursor listTables(List<String> namespace, String schemaPattern, String tablePattern,
+            QueryObservation observation) {
+        return scanTables(namespace, schemaPattern, tablePattern, MAX_SCHEMA_NAMES, MAX_SCHEMA_BYTES, observation);
+    }
+
     /** The catalog-wide manifest is bounded and fully drained before issuing any table query. */
     public CatalogTableCursor listTables(List<String> namespace, TableScanOptions options) {
         Objects.requireNonNull(options, "Table scan options");
+        return scanTables(namespace, options.schemaPattern(), options.tablePattern(), options.maxSchemas(),
+                options.maxSchemaBytes(), new QueryObservation(options.timeout()));
+    }
+
+    private CatalogTableCursor scanTables(List<String> namespace, String schemaPattern, String tablePattern,
+            int maxSchemas, int maxSchemaBytes, QueryObservation observation) {
+        Objects.requireNonNull(observation, "Catalog observation");
         var names = List.copyOf(namespace);
         if (names.isEmpty() || names.size() > 2) throw new IllegalArgumentException("Expected catalog or schema");
         names.forEach(CatalogMetadataClient::identifier);
-        var schemas = MetadataNamePattern.compile(options.schemaPattern());
-        var tables = MetadataNamePattern.compile(options.tablePattern());
-        var observation = new QueryObservation(options.timeout());
+        var schemas = MetadataNamePattern.compile(schemaPattern);
+        var tables = MetadataNamePattern.compile(tablePattern);
         String catalog = names.get(0);
         Function<String, CatalogMetadataCursor<MetadataTableIdentifier>> openTables =
                 schema -> tables(catalog, schema, tables, observation);
@@ -116,7 +137,7 @@ public final class CatalogMetadataClient {
                 String schema = scan.row();
                 if (manifest.contains(schema)) continue;
                 bytes += schema.getBytes(StandardCharsets.UTF_8).length;
-                if (manifest.size() >= options.maxSchemas() || bytes > options.maxSchemaBytes()) {
+                if (manifest.size() >= maxSchemas || bytes > maxSchemaBytes) {
                     throw new PangrovaClientException("CATALOG_SCHEMA_MANIFEST_LIMIT",
                             "Catalog schema manifest exceeds its explicit bound; select an exact schema", null);
                 }
@@ -147,16 +168,27 @@ public final class CatalogMetadataClient {
     }
 
     public CatalogMetadataCursor<ColumnDescription> describeTable(MetadataTableIdentifier table, Duration timeout) {
-        return listColumns(table, null, timeout);
+        return describeTable(table, new QueryObservation(timeout));
+    }
+
+    /** Describes the complete ordered columns within a shared observation budget. */
+    public CatalogMetadataCursor<ColumnDescription> describeTable(MetadataTableIdentifier table,
+            QueryObservation observation) {
+        return columns(table, null, observation);
     }
 
     /** Streams actual table columns filtered by the existing JDBC metadata pattern semantics. */
     public CatalogMetadataCursor<ColumnDescription> listColumns(MetadataTableIdentifier table, String pattern,
             Duration timeout) {
+        return columns(table, pattern, new QueryObservation(timeout));
+    }
+
+    private CatalogMetadataCursor<ColumnDescription> columns(MetadataTableIdentifier table, String pattern,
+            QueryObservation observation) {
         var names = MetadataNamePattern.compile(pattern);
         return open(plan("DESCRIBE TABLE " + tableName(table), COLUMN,
                 row -> new ColumnDescription(text(row, 0), text(row, 1)), row -> names.matches(row.columnName())),
-                new QueryObservation(timeout));
+                observation);
     }
 
     public CatalogMetadataCursor<ExtendedColumnDescription> describeTableExtended(MetadataTableIdentifier table,

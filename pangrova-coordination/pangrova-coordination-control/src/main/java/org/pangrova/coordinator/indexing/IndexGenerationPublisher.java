@@ -24,7 +24,7 @@ public final class IndexGenerationPublisher {
             throw new IllegalArgumentException("A logical empty scalar publication cannot contain physical objects");
         }
         return store.publishIndexGeneration(new IndexPublicationRequest(
-                descriptor.indexId(), source.selection().sourceIdentity(), source.ownerIdentity(),
+                descriptor.indexId(), source.selection().sourceIdentity(), source.physicalOwner().identity(),
                 descriptor.generation(), descriptor.buildSnapshotId(), descriptor.indexType().name(),
                 IndexGenerationFormat.currentScalar(), expectedObjects, descriptor.updatedAt(), Instant.now()));
     }

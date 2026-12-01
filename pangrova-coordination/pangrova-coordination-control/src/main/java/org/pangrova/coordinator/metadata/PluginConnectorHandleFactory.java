@@ -4,6 +4,7 @@ import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.catalog.CatalogHandle;
+import org.pangrova.metadata.api.enums.CatalogDeploymentUse;
 import org.pangrova.metadata.connector.ConnectorCatalogHandle;
 import org.pangrova.metadata.api.catalog.ConnectorHandleFactory;
 import org.pangrova.metadata.api.exception.CatalogProviderNotFoundException;
@@ -65,6 +66,9 @@ public final class PluginConnectorHandleFactory implements ConnectorHandleFactor
 
     @Override
     public CatalogHandle create(CatalogDescriptor descriptor) {
+        if (descriptor.deploymentUse() != CatalogDeploymentUse.SERVING) {
+            throw new IllegalArgumentException("A private metadata declaration has no serving connector handle");
+        }
         String provider = descriptor.provider();
         ConnectorFactory factory = resolveFactory(provider);
         Connector connector = createConnector(factory, descriptor);

@@ -1944,6 +1944,7 @@ artifacts:
         - pangrova-execution-api
       test:
         - pangrova-connector-api
+        - pangrova-execution-api
     exportedPackages:
       - org.pangrova.materialization.api.definition
       - org.pangrova.materialization.api.domain

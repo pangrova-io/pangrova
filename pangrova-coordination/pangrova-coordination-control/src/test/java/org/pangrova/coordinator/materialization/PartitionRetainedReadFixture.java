@@ -6,7 +6,6 @@ import org.apache.iceberg.data.Record;
 import org.apache.iceberg.data.parquet.GenericParquetReaders;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.parquet.Parquet;
-import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.enums.ChangeSetMode;
 import org.pangrova.connector.api.materialization.ChangeSetPlan;
 import org.pangrova.connector.api.materialization.PartitionChange;
@@ -17,32 +16,21 @@ import org.pangrova.connector.api.metadata.Constraint;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.SnapshotRange;
 import org.pangrova.coordinator.query.execution.split.RetainedScanEvidence;
-import org.pangrova.connector.iceberg.IcebergMaterializationSourceProvider;
-import org.pangrova.coordinator.task.TestConnectorQuery;
 import org.pangrova.materialization.api.domain.AttemptId;
 import org.pangrova.materialization.api.domain.CommandId;
-import org.pangrova.materialization.api.domain.DefinitionRevision;
-import org.pangrova.materialization.api.domain.Generation;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Role;
-import org.pangrova.materialization.api.domain.PhysicalTableRef;
 import org.pangrova.materialization.api.domain.ReaderId;
 import org.pangrova.materialization.api.domain.ReaderPin;
 import org.pangrova.materialization.api.enums.MaterializationEventType;
 import org.pangrova.materialization.api.enums.RefreshKind;
 import org.pangrova.materialization.api.refresh.RefreshContext;
 import org.pangrova.materialization.extension.MaterializationExtensionRegistry;
-import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRetainedReadHoldStore;
-import org.pangrova.persistence.materialization.postgresql.JdbcMaterializationPlanAdmissions;
-import org.pangrova.persistence.materialization.postgresql.JdbcMaterializationRepository;
-import org.pangrova.persistence.materialization.postgresql.JdbcMaterializationRetainedReadHolds;
-import org.pangrova.persistence.materialization.postgresql.JdbcMaterializationRetainedReadReleases;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
 import org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors;
 import org.pangrova.planner.analysis.SplitSourceDescriptor;
 import org.pangrova.query.api.session.QuerySession;
 
-import javax.sql.DataSource;
 import java.io.IOException;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -52,7 +40,6 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.UUID;
 import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -64,11 +51,6 @@ import static org.pangrova.coordinator.materialization.AffectedKeyInsertReadFenc
 /** Actual official SDK rows and private control-plane retained partition admission, not Native execution. */
 final class PartitionRetainedReadFixture {
     private PartitionRetainedReadFixture() {}
-
-    record Context(AffectedKeyInsertReadFenceIntegrationTest.Fixture original,
-            JdbcMaterializationRepository repository, IcebergMaterializationSourceProvider provider,
-            JdbcMaterializationPlanAdmissions admissions, DefinitionRevision definition, Generation published,
-            PhysicalTableRef destination, long epoch) {}
 
     record PhysicalInput(Table source, Table base, long before, long target, long baseSnapshot,
             List<DataFile> added, boolean changed) {}
@@ -88,28 +70,11 @@ final class PartitionRetainedReadFixture {
                 aggregateFile(base, "unchanged", 2, 18), aggregateFile(base, null, 1, 6));
     }
 
-    static void exercise(Context context, Table source, Table base, List<DataFile> initial,
-            SourceSnapshotRef before, MaterializationRuntimeQualification mode) throws Exception {
-        var old = context.original();
-        var actor = old.actor();
-        var lifetime = new TestConnectorQuery("partition-retained-" + UUID.randomUUID(),
-                actor.userIdentity().principal(), actor.tenantId(), actor.sessionProperties());
-        old.metadata().beginQuery(lifetime.metadataSession());
-        try {
-            var nextActor = new QuerySession(lifetime.authority().queryId(), actor.sessionProperties(),
-                    actor.userIdentity(), actor.tenantId(), Optional.empty(),
-                    new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture())
-                    .withQueryAuthority(lifetime.authority()).withInternalMaterializationExecution();
-            var fixture = new AffectedKeyInsertReadFenceIntegrationTest.Fixture(
-                    old.db(), old.sdk(), old.registry(), old.metadata(), nextActor);
-            var input = mutate(source, base, initial,
-                    mode == MaterializationRuntimeQualification.PARTITION_RELEASE_CHANGED);
-            qualify(context, fixture, input, before, mode);
-        } finally {
-            lifetime.seal();
-            old.metadata().cleanupQuery(lifetime.authority());
-            lifetime.retire();
-        }
+    static void exercise(RetainedIncrementalReadFixture.Context context, Table source, Table base,
+            List<DataFile> initial, SourceSnapshotRef before, MaterializationRuntimeQualification mode) throws Exception {
+        RetainedIncrementalReadFixture.withChild(context, fixture -> qualify(context, fixture,
+                mutate(source, base, initial, mode == MaterializationRuntimeQualification.PARTITION_RELEASE_CHANGED),
+                before, mode));
     }
 
     private static PhysicalInput mutate(Table source, Table base, List<DataFile> initial, boolean changed)
@@ -132,7 +97,7 @@ final class PartitionRetainedReadFixture {
                 baseSnapshot, added, changed);
     }
 
-    private static void qualify(Context context, AffectedKeyInsertReadFenceIntegrationTest.Fixture fixture,
+    private static void qualify(RetainedIncrementalReadFixture.Context context, AffectedKeyInsertReadFenceIntegrationTest.Fixture fixture,
             PhysicalInput input, SourceSnapshotRef before, MaterializationRuntimeQualification mode) throws Exception {
         var repository = context.repository();
         var provider = context.provider();
@@ -156,7 +121,7 @@ final class PartitionRetainedReadFixture {
                             Optional.empty(), CommandId.random()), List.of());
             repository.pinReader(new ReaderPin(published.id(), ReaderId.refreshAttempt(id),
                     "materialization-attempt:" + id.value(), Instant.now().plusSeconds(900), Instant.now()));
-            var pins = drain.acquirePartition(fixture, next, published, List.of(
+            var pins = drain.acquireInterval(fixture, next, published, List.of(
                     new MaterializationRetainedExecutionDrainFixture.SelectedInput(
                             Role.TARGET, SOURCE, observed, targetSelected),
                     new MaterializationRetainedExecutionDrainFixture.SelectedInput(
@@ -193,7 +158,7 @@ final class PartitionRetainedReadFixture {
             excluded.add(laterSource.path().toString());
             excluded.add(laterBase.path().toString());
 
-            var allocated = RetainedMaterializationSchedulerFixture.partition(
+            var allocated = RetainedMaterializationSchedulerFixture.interval(
                     new RetainedMaterializationSchedulerFixture.Input(fixture, next, context.definition(), plan,
                             provider, pins.get(Role.TARGET), context.admissions()), baseRead,
                     fixture.authority(published.physicalTable()), included, excluded, drain::issue);
@@ -212,7 +177,7 @@ final class PartitionRetainedReadFixture {
                     AffectedKeyInsertReadFenceIntegrationTest.event(
                             MaterializationEventType.ATTEMPT_FAILED, published.object()));
             drain.finish();
-            release(fixture, context, input, id);
+            RetainedIncrementalReadFixture.verifyRelease(fixture, context.provider(), input.source(), input.base(), id);
         }
     }
 
@@ -293,53 +258,4 @@ final class PartitionRetainedReadFixture {
         return result;
     }
 
-    private static void release(AffectedKeyInsertReadFenceIntegrationTest.Fixture fixture, Context context,
-            PhysicalInput input, AttemptId id) throws Exception {
-        var db = fixture.db();
-        var store = new JdbcMaterializationRetainedReadReleases(db);
-        var original = new JdbcMaterializationRetainedReadHolds(db).find(id).orElseThrow();
-        assertThat(original.states().values()).containsOnly(MaterializationRetainedReadHoldStore.State.HELD);
-        assertThat(count(db, id, "SELECT count(*) FROM materialization.source_pins WHERE attempt_id=?")).isZero();
-        assertBaseReader(db, id, true);
-        var first = store.begin(id, Role.BEFORE);
-        assertThat(context.provider().releaseRetainedRead(first.request()).matches(first.request())).isTrue();
-        var recovered = new CoordinatorRetainedReadRelease(fixture.registry(),
-                new JdbcMaterializationRetainedReadReleases(db));
-        assertThat(recovered.release(id, Role.BEFORE).id()).isEqualTo(first.id());
-        assertBaseReader(db, id, true);
-        assertThat(recovered.release(id, Role.TARGET).confirmed()).isTrue();
-        assertBaseReader(db, id, true);
-        assertThat(recovered.release(id, Role.BASE_PHYSICAL).confirmed()).isTrue();
-        assertBaseReader(db, id, false);
-        assertThat(count(db, id, "SELECT count(*) FROM materialization.retained_read_release_completions WHERE attempt_id=?"))
-                .isOne();
-        assertThat(new JdbcMaterializationRetainedReadHolds(db).find(id).orElseThrow()).isEqualTo(original);
-        for (var role : original.reservation().scope().roles()) {
-            var selection = original.reservation().selection(role);
-            var table = role == Role.BASE_PHYSICAL ? input.base() : input.source();
-            table.refresh();
-            String tag = "pangrova_materialization_" + Sha256Digests.sha256Hex(
-                    selection.expectedPin(original.reservation().scope()).pinOwner()).substring(0, 32)
-                    + '_' + selection.selectedSnapshot();
-            assertThat(table.refs()).doesNotContainKey(tag);
-            assertThat(table.snapshot(selection.selectedSnapshot())).isNotNull();
-        }
-    }
-
-    private static void assertBaseReader(DataSource db, AttemptId id, boolean expected) throws java.sql.SQLException {
-        assertThat(count(db, id, """
-                SELECT count(*) FROM materialization.reader_pins p
-                WHERE p.reader_kind='REFRESH_ATTEMPT' AND p.reader_id=CAST(? AS text)
-                """)).isEqualTo(expected ? 1 : 0);
-    }
-
-    private static long count(DataSource db, AttemptId id, String sql) throws java.sql.SQLException {
-        try (var connection = db.getConnection(); var query = connection.prepareStatement(sql)) {
-            query.setObject(1, id.value());
-            try (var rows = query.executeQuery()) {
-                rows.next();
-                return rows.getLong(1);
-            }
-        }
-    }
 }

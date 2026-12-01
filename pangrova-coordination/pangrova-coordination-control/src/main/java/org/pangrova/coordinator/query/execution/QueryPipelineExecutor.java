@@ -189,17 +189,9 @@ final class QueryPipelineExecutor {
         var owner = session.queryAuthority().orElseThrow(() ->
                 new IllegalStateException("Selected compilation requires its live query owner"));
         try (var operation = owner.enterOperation()) {
-            var deployments = selectedDeployments(session, exact.keySet());
-            metadata.forEach((table, expected) -> {
-                var observed = deployments.get(table.catalog());
-                if (!expected.catalog().equals(table.catalog())
-                        || !expected.incarnation().equals(observed.incarnationId())
-                        || expected.revision() != observed.revision()) {
-                    throw new IllegalStateException("Exact metadata-only catalog deployment changed");
-                }
-            });
+            var deployments = selectedDeployments(session, exact.keySet(), metadata);
             var relation = compileAuthorizedRelation(sql, session, exact, metadata);
-            if (!deployments.equals(selectedDeployments(session, exact.keySet())) || owner.isClosed()) {
+            if (!deployments.equals(selectedDeployments(session, exact.keySet(), metadata)) || owner.isClosed()) {
                 throw new IllegalStateException("Selected compilation lost its current owner or catalog deployment");
             }
             return relation;
@@ -207,17 +199,27 @@ final class QueryPipelineExecutor {
     }
 
     private Map<String, CatalogDeploymentIdentity> selectedDeployments(QuerySession session,
-            java.util.Set<QualifiedTableName> sources) {
+            java.util.Set<QualifiedTableName> sources, Map<QualifiedTableName, SourceCatalogDeployment> metadata) {
         var deployments = new java.util.HashMap<String, CatalogDeploymentIdentity>();
         for (var table : sources) {
             securityPolicyApplier.requireBranchRead(table.catalog(), table.schema(), table.table(), session);
-            deployments.computeIfAbsent(table.catalog(), catalog -> {
-                var descriptor = catalogRegistry.requireVisibleDescriptor(catalog, session.tenantId());
-                if (descriptor.state() != CatalogState.ACTIVE) {
-                    throw new IllegalStateException("Exact selected catalog is not active: " + catalog);
-                }
-                return descriptor.identity();
-            });
+            var expected = metadata.get(table);
+            var descriptor = expected == null
+                    ? catalogRegistry.requireVisibleDescriptor(table.catalog(), session.tenantId())
+                    : catalogRegistry.requireRetainedSourceDescriptor(table.catalog(), session.tenantId());
+            if (descriptor.state() != CatalogState.ACTIVE) {
+                throw new IllegalStateException("Exact selected catalog is not active: " + table.catalog());
+            }
+            if (expected != null && (!"paimon".equals(descriptor.provider())
+                    || !expected.catalog().equals(table.catalog())
+                    || !expected.incarnation().equals(descriptor.incarnationId())
+                    || expected.revision() != descriptor.revision())) {
+                throw new IllegalStateException("Exact metadata-only catalog deployment changed");
+            }
+            var previous = deployments.putIfAbsent(table.catalog(), descriptor.identity());
+            if (previous != null && !previous.equals(descriptor.identity())) {
+                throw new IllegalStateException("Exact selected catalog changed within the source vector");
+            }
         }
         return deployments;
     }

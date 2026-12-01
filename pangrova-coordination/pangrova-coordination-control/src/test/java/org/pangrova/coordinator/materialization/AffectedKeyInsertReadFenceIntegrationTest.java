@@ -261,9 +261,10 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
         var sourceTable = fixture.sdk().createTable(TableIdentifier.of("raw", "events"), RAW,
                 runtime.partitionRetained() ? PartitionSpec.builderFor(RAW).identity("group_key").build()
                         : PartitionSpec.unpartitioned(), Map.of("format-version", "2"));
-        var baseTable = fixture.sdk().createTable(TableIdentifier.of(base.schema(), base.table()), AGG,
+        var resultSchema = runtime.appendRetained() ? RAW : AGG;
+        var baseTable = fixture.sdk().createTable(TableIdentifier.of(base.schema(), base.table()), resultSchema,
                 PartitionSpec.unpartitioned(), Map.of("format-version", "2"));
-        fixture.sdk().createTable(TableIdentifier.of(destination.schema(), destination.table()), AGG,
+        fixture.sdk().createTable(TableIdentifier.of(destination.schema(), destination.table()), resultSchema,
                 PartitionSpec.unpartitioned(), Map.of("format-version", "2"));
         var initialFiles = runtime.partitionRetained() ? PartitionRetainedReadFixture.initialSource(sourceTable)
                 : List.of(rawFile(sourceTable, 1, "x", 4));
@@ -299,16 +300,23 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
                 principal, SecurityMode.DEFINER,
                 runtime.scheduledClaim() ? RefreshMode.FULL : RefreshMode.INCREMENTAL,
                 runtime.scheduledClaim() ? Optional.empty() : Optional.of(runtime.partitionRetained()
-                        ? StrategyId.PARTITION_REPLACE : StrategyId.AFFECTED_KEY), Instant.now());
-        var validated = fixture.compile(sql(), fixture.actor(), access);
+                        ? StrategyId.PARTITION_REPLACE : runtime.appendRetained() ? StrategyId.APPEND_ONLY : StrategyId.AFFECTED_KEY), Instant.now());
+        String definitionSql = runtime.appendRetained()
+                ? "SELECT id, group_key, amount FROM lake.raw.events WHERE amount >= 4" : sql();
+        var validated = fixture.compile(definitionSql, fixture.actor(), access);
+        var resultColumns = runtime.appendRetained()
+                ? List.of(new ColumnDefinition("id", "BIGINT", false, 0),
+                        new ColumnDefinition("group_key", "VARCHAR", true, 1),
+                        new ColumnDefinition("amount", "BIGINT", false, 2))
+                : List.of(new ColumnDefinition("g", "VARCHAR", true, 0),
+                        new ColumnDefinition("n", "BIGINT", false, 1),
+                        new ColumnDefinition("total", "BIGINT", true, 2));
         var definition = runtime == MaterializationRuntimeQualification.SOURCE_FRESHNESS
                 ? MaterializationFreshnessFixture.definition(fixture, object, header.kind(), sql(), access)
-                : new DefinitionRevision(object, 1, sql(), new DefinitionFingerprint(sql(),
+                : new DefinitionRevision(object, 1, definitionSql, new DefinitionFingerprint(definitionSql,
                         org.pangrova.common.crypto.Sha256Digests.sha256Hex(
                                 validated.plan().serializeValidated(validated.compiler()))),
-                        new OutputSchema(List.of(new ColumnDefinition("g", "VARCHAR", true, 0),
-                                new ColumnDefinition("n", "BIGINT", false, 1),
-                                new ColumnDefinition("total", "BIGINT", true, 2))),
+                        new OutputSchema(resultColumns),
                         Set.of(SOURCE), Set.of(), new PolicySnapshot(Map.of(SOURCE, POLICY)), SecurityMode.DEFINER,
                         principal, Map.of(), Instant.now());
         var command = CommandId.random();
@@ -339,7 +347,7 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
         var deployment = RetainedCatalogDeployment.open(fixture.registry(), LAKE, TENANT);
         var reads = Map.of(key("raw", "events"), Fixture.retained(data, deployment));
         Allocation allocated;
-        if (runtime.fullRuntime() && !runtime.partitionRetained()) {
+        if (runtime.fullRuntime() && !runtime.partitionRetained() && !runtime.appendRetained()) {
             allocated = RetainedMaterializationSchedulerFixture.full(
                     new RetainedMaterializationSchedulerFixture.Input(fixture, full, definition, strategy, provider,
                             initial, store), access, sourceTable, originalFile, runtime == MaterializationRuntimeQualification.BASE_ONLY, null);
@@ -348,7 +356,8 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
             if (enrolled) admitConcurrently(fixture.db(), store, allocated.admission());
         }
         var baseFiles = runtime.partitionRetained() ? PartitionRetainedReadFixture.initialBase(baseTable)
-                : List.of(aggregateFile(baseTable, "x", 1, 4));
+                : List.of(runtime.appendRetained() ? rawFile(baseTable, 1, "x", 4)
+                        : aggregateFile(baseTable, "x", 1, 4));
         byte[] fragment = ("[" + baseFiles.stream().map(file -> ContentFileParser.toJson(file, baseTable.spec()))
                 .collect(java.util.stream.Collectors.joining(",")) + "]").getBytes(StandardCharsets.UTF_8);
         var intent = intent(full, allocated, List.of(fragment));
@@ -382,8 +391,14 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
             assertThatThrownBy(() -> store.admit(allocated.admission())).hasMessageContaining("admit materialization plan");
         }
         provider.unpin(initial);
+        if (runtime.appendRetained()) {
+            AppendRetainedReadFixture.exercise(new RetainedIncrementalReadFixture.Context(fixture, repository,
+                    provider, store, definition, published.generation(), destination, lease.epoch()),
+                    sourceTable, baseTable, initialFiles, observed, runtime);
+            return;
+        }
         if (runtime.partitionRetained()) {
-            PartitionRetainedReadFixture.exercise(new PartitionRetainedReadFixture.Context(fixture, repository,
+            PartitionRetainedReadFixture.exercise(new RetainedIncrementalReadFixture.Context(fixture, repository,
                     provider, store, definition, published.generation(), destination, lease.epoch()),
                     sourceTable, baseTable, initialFiles, observed, runtime);
             return;
@@ -573,6 +588,14 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
         return new Reserved(repository.findAttempt(id).orElseThrow(), generation, anchor, capability);
     }
 
+    static List<org.pangrova.execution.api.stage.MaterializationReadScope.Member> snapshotMembers(
+            Map<String, QuerySession.RetainedReadSelection> selections) {
+        return selections.entrySet().stream().<org.pangrova.execution.api.stage.MaterializationReadScope.Member>map(
+                entry -> new org.pangrova.execution.api.stage.MaterializationReadScope.SnapshotMember(
+                        entry.getKey(), entry.getValue().snapshot(), entry.getValue().sourceIdentity(),
+                        entry.getValue().catalogSha256())).toList();
+    }
+
     record Allocation(MaterializationPlanAdmission admission, MaterializationAdmissionEvidence.AllocatedOutput output) {}
 
     static Allocation allocate(Fixture fixture, Reserved reserved, RefreshPlan plan,
@@ -583,7 +606,7 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
         var selected = fixture.sessionFor(reads);
         var compiled = fixture.compile("INSERT INTO " + RefreshSql.qualified(candidate) + " " + plan.canonicalSql(),
                 selected, access);
-        var fence = RetainedScanEvidence.captureInsertInput(reads, compiled.plan(), compiled.compiler());
+        var fence = RetainedScanEvidence.captureInsertInput(snapshotMembers(reads), compiled.plan(), compiled.compiler());
         var session = SessionContextConverter.toConnectorSession(selected, LAKE, candidate.schema());
         var metadata = fixture.registry().metadataForQuery(LAKE, session);
         var handle = metadata.beginInsert(session, metadata.getPhysicalTableHandle(session,
@@ -600,7 +623,7 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
                 Set.of(Privilege.INSERT), compiled.plan().dmlWriteTarget().orElseThrow().declaration().orElseThrow(), true));
         var output = new MaterializationAdmissionEvidence.AllocatedOutput(handle, wire, receipt);
         var protectedInput = new MaterializationAdmissionEvidence.ProtectedInput(fixture.registry(), selected,
-                new MaterializationAdmissionEvidence.SnapshotInput(fence, compiled.plan(), compiled.compiler()),
+                new MaterializationAdmissionEvidence.ReadInput(fence, compiled.plan(), compiled.compiler()),
                 provider, target, base, Optional.empty());
         return new Allocation(MaterializationAdmissionEvidence.capture(reserved.attempt(), plan, reserved.anchor(),
                 protectedInput, output), output);
@@ -677,7 +700,7 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
         var session = fixture.sessionFor(retained);
         var authority = fixture.authority(base);
         var compiled = fixture.compile(sql, session, authority);
-        var fence = RetainedScanEvidence.captureInsertInput(retained, compiled.plan(), compiled.compiler());
+        var fence = RetainedScanEvidence.captureInsertInput(snapshotMembers(retained), compiled.plan(), compiled.compiler());
         RetainedScanEvidence.requireInsertInput(fence, compiled.plan(), compiled.compiler());
         assertThat(fence.sourceCount()).isEqualTo(2);
         assertThat(compiled.plan().insertReadInput().dmlWriteTarget()).isEmpty();
@@ -686,7 +709,7 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
         RetainedScanEvidence.requireInsertInput(fence, repeated.plan(), repeated.compiler());
         // The existing Dataset read-fence session is deliberately read-only;
         // internal materialization execution cannot attach it without durable admission.
-        assertThatThrownBy(() -> session.withSnapshotReadFence(fence))
+        assertThatThrownBy(() -> session.withSnapshotReadFence(QuerySession.SnapshotReadFence.forSources(retained, fence.planSha256())))
                 .hasMessageContaining("Snapshot read fence differs");
         verifySplits(fixture, compiled, session, List.of(moved, baseFile), List.of(laterSource, laterBase));
 
@@ -695,8 +718,8 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
         var current = fixture.compile(sql, fixture.actor(), authority);
         assertThatThrownBy(() -> RetainedScanEvidence.requireInsertInput(fence, current.plan(), current.compiler()))
                 .hasMessageContaining("exact source binding");
-        assertThatThrownBy(() -> RetainedScanEvidence.captureInsertInput(
-                Map.of(key("raw", "events"), retained.get(key("raw", "events"))), compiled.plan(), compiled.compiler()))
+        assertThatThrownBy(() -> RetainedScanEvidence.captureInsertInput(snapshotMembers(
+                Map.of(key("raw", "events"), retained.get(key("raw", "events")))), compiled.plan(), compiled.compiler()))
                 .hasMessageContaining("Incomplete retained scan set");
         verifyBaseCopy(fixture, authority, base, destination, retained);
         provider.unpin(target);
@@ -712,10 +735,10 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
         var baseOnly = Map.of(key(base.schema(), base.table()), retained.get(key(base.schema(), base.table())));
         var selected = fixture.sessionFor(baseOnly);
         var copy = fixture.compile(prefix + " SELECT * FROM " + source, selected, authority);
-        var fence = RetainedScanEvidence.captureInsertInput(baseOnly, copy.plan(), copy.compiler());
+        var fence = RetainedScanEvidence.captureInsertInput(snapshotMembers(baseOnly), copy.plan(), copy.compiler());
         assertThat(fence.sourceCount()).isEqualTo(1);
         RetainedScanEvidence.requireInsertInput(fence, copy.plan(), copy.compiler());
-        assertThatThrownBy(() -> RetainedScanEvidence.captureInsertInput(retained, copy.plan(), copy.compiler()))
+        assertThatThrownBy(() -> RetainedScanEvidence.captureInsertInput(snapshotMembers(retained), copy.plan(), copy.compiler()))
                 .hasMessageContaining("Incomplete retained scan set");
         // A normal changed read expression of the same selected source is not the admitted copy.
         var changed = fixture.compile(prefix + " SELECT g, n, total + 1 FROM " + source, selected, authority);

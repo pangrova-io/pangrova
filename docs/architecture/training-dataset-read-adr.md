@@ -497,7 +497,12 @@ positive immutable physical table identity and exact typed declaration
 without claiming format field IDs that the connector has not established.
 The protected schema verification is unchanged.
 
-The local qualification uses the actual catalog reconciliation path to
-demonstrate that the unqualified Paimon descriptor has no ordinary serving
-handle. Startup admission of an authoritative descriptor-only deployment
-and the complete Native/Flight data-read path require separate evidence.
+V227 makes the private retained-metadata declaration explicit in the current
+catalog descriptor and immutable V35 history. All prior declarations remain
+SERVING, including an ordinary Paimon descriptor that cannot load a serving
+object-storage connector. Only an explicitly private declaration is verified
+by the installed authoritative host during metadata startup and reconciliation;
+its revision identity is never a serving handle or ordinary catalog listing.
+A changed current revision must be reverified before a protected exact selection.
+Ordinary invalid startup still fails; private mode never enables public catalog
+admission or the complete Native/Flight data-read path.

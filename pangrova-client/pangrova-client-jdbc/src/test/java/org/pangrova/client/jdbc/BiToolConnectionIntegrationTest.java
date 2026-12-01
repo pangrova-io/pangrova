@@ -39,7 +39,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * Integration test simulating DBeaver and IntelliJ JDBC connection patterns.
  *
- * <p>Validates the full BI tool workflow:
+ * <p>Validates the full BI tool workflow:</p>
  * <ol>
  *   <li>Connection establishment via DriverManager.getConnection</li>
  *   <li>DatabaseMetaData discovery (getCatalogs, getSchemas, getTables, getColumns)</li>
@@ -92,11 +92,8 @@ class BiToolConnectionIntegrationTest {
     @Test
     @DisplayName("DBeaver pattern: connect → getMetaData → getCatalogs → getSchemas → getTables → getColumns → close")
     void dbeaverMetadataDiscoveryPattern() throws Exception {
-        startCatalogResultServer();
-        registerSubmitEndpoint(new AtomicReference<>());
-        httpServer.start();
-
-        try (Connection conn = DriverManager.getConnection("jdbc:pangrova://127.0.0.1:" + httpPort)) {
+        try (var peer = new NativeMetadataProtocolPeer();
+             Connection conn = DriverManager.getConnection("jdbc:pangrova://localhost:" + peer.port())) {
             assertThat(conn).isNotNull();
             assertThat(conn.isClosed()).isFalse();
 
@@ -104,7 +101,7 @@ class BiToolConnectionIntegrationTest {
             assertThat(metaData).isNotNull();
             assertThat(metaData.getDatabaseProductName()).isEqualTo("Pangrova");
             assertThat(metaData.getDriverName()).isEqualTo("Pangrova JDBC Driver");
-            assertThat(metaData.getURL()).contains("127.0.0.1:" + httpPort);
+            assertThat(metaData.getURL()).contains("localhost:" + peer.port());
 
             conn.setCatalog("local_default");
             conn.setSchema("other_default");
@@ -143,6 +140,7 @@ class BiToolConnectionIntegrationTest {
                 assertThat(columns.getInt("DATA_TYPE")).isEqualTo(java.sql.Types.BIGINT);
                 assertThat(columns.getInt("ORDINAL_POSITION")).isEqualTo(1);
             }
+            peer.assertSequentialDrain();
         }
     }
 

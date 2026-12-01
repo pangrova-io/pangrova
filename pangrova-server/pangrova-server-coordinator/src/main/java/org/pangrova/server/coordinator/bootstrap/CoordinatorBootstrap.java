@@ -379,7 +379,9 @@ public final class CoordinatorBootstrap {
                 metadataBootstrap = MetadataBootstrap.initialize(
                         tableStores, deployments, tables, projections,
                                 new PostgresMetadataSyncRepository(metadataDataSource),
-                        connectorHandleFactory, federationFactory,
+                        PaimonAuthoritativeCatalogFactory.withPrivateMetadata(
+                                connectorHandleFactory, paimonCatalogFactory),
+                        federationFactory,
                         new JdbcMaterializationRepository(metadataDataSource),
                         new JdbcMaterializationCatalog(metadataDataSource), cache);
             } catch (RuntimeException | Error failure) {

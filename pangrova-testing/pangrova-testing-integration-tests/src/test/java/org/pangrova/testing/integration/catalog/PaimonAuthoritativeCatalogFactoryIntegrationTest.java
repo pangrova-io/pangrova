@@ -22,6 +22,7 @@ import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreProviders;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.enums.CatalogState;
+import org.pangrova.metadata.api.enums.CatalogDeploymentUse;
 import org.pangrova.metadata.api.enums.CatalogType;
 import org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
@@ -44,6 +45,7 @@ import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 import org.pangrova.types.value.TypedRow;
 
+import javax.net.ssl.SSLContext;
 import javax.sql.DataSource;
 import java.io.ByteArrayInputStream;
 import java.nio.file.Files;
@@ -76,7 +78,21 @@ class PaimonAuthoritativeCatalogFactoryIntegrationTest {
         exercise(MigratedPostgres.create(), directory);
     }
 
+    @Test
+    @Timeout(240)
+    void explicitPrivateDeclarationRestartsWithoutServingAndQualifiesTheSameRetainedSources() throws Exception {
+        exercisePrivateDeployment(MigratedPostgres.create(), directory);
+    }
+
     static void exercise(DataSource db, Path scratch) throws Exception {
+        exercise(db, scratch, false);
+    }
+
+    static void exercisePrivateDeployment(DataSource db, Path scratch) throws Exception {
+        exercise(db, scratch, true);
+    }
+
+    private static void exercise(DataSource db, Path scratch, boolean privateDeployment) throws Exception {
         PaimonCatalogAuthorityIntegrationTest.installSecurity(db);
         try (var ca = new TestTlsAuthority(scratch);
              var wire = new OssVersionedObjectFixture(TestHttpsEndpoint.serverContext(
@@ -90,12 +106,16 @@ class PaimonAuthoritativeCatalogFactoryIntegrationTest {
             String oldStore = System.getProperty("javax.net.ssl.trustStore");
             String oldPassword = System.getProperty("javax.net.ssl.trustStorePassword");
             String oldType = System.getProperty("javax.net.ssl.trustStoreType");
+            SSLContext originalContext = SSLContext.getDefault();
             try {
                 System.setProperty("javax.net.ssl.trustStore", trust.toString());
                 System.setProperty("javax.net.ssl.trustStorePassword", "test-fixture");
                 System.setProperty("javax.net.ssl.trustStoreType", "JKS");
-                verify(db, scratch, wire);
+                // The actual OSS system TLS strategy borrows the JVM default context, not changed properties.
+                SSLContext.setDefault(TestHttpsEndpoint.trustContext(ca.root()));
+                verify(db, scratch, wire, privateDeployment);
             } finally {
+                SSLContext.setDefault(originalContext);
                 restoreProperty("javax.net.ssl.trustStore", oldStore);
                 restoreProperty("javax.net.ssl.trustStorePassword", oldPassword);
                 restoreProperty("javax.net.ssl.trustStoreType", oldType);
@@ -117,14 +137,18 @@ class PaimonAuthoritativeCatalogFactoryIntegrationTest {
                         .create(Optional.of(db)).control()).orElseThrow();
     }
 
-    private static void verify(DataSource db, Path scratch, OssVersionedObjectFixture wire) throws Exception {
-        String warehouse = "oss://session-test/wh";
+    private static void verify(DataSource db, Path scratch, OssVersionedObjectFixture wire,
+            boolean privateDeployment) throws Exception {
+        // Independent live SDK/HTTPS fixtures must never share the same physical bucket identity.
+        String bucket = "pg-paimon-" + UUID.randomUUID().toString().replace("-", "");
+        String warehouse = "oss://" + bucket + "/wh";
         var properties = Map.of("warehouse", warehouse, "native.storage.oss.endpoint", wire.endpoint(),
                 "native.storage.oss.region", "cn-hangzhou", "native.storage.oss.path-style-access", "true",
                 "native.storage.oss.tls-enabled", "true", "native.storage.oss.access-key", "fixture",
                 "native.storage.oss.secret-key", "fixture");
         var descriptor = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,
-                properties, "", Set.of("tenant"));
+                properties, "", Set.of("tenant"), UUID.randomUUID().toString(), 1,
+                privateDeployment ? CatalogDeploymentUse.PRIVATE_RETAINED_METADATA : CatalogDeploymentUse.SERVING);
         new PostgresCatalogDeploymentRepository(db).saveCatalogDescriptor(descriptor);
         var deployment = new SourceCatalogDeployment("lake", descriptor.incarnationId(), 1);
         var catalog = discover(db).open(deployment);
@@ -201,7 +225,8 @@ class PaimonAuthoritativeCatalogFactoryIntegrationTest {
             executor.shutdownNow();
         }
         assertThat(elected).hasSize(1);
-        assertOriginalWrites(db, wire.requests().subList(originalRequests, wire.requests().size()), left, right);
+        assertOriginalWrites(db, wire.requests().subList(originalRequests, wire.requests().size()), left, right,
+                created.root());
         var second = elected.get(0);
         assertThat(second.snapshot()).isEqualTo(2);
         assertThat(count(db, "paimon_catalog_publications")).isEqualTo(2);
@@ -370,7 +395,8 @@ class PaimonAuthoritativeCatalogFactoryIntegrationTest {
     }
 
     private static void assertOriginalWrites(DataSource db, List<OssVersionedObjectFixture.Request> requests,
-            ExecutionAnchor left, ExecutionAnchor right) throws Exception {
+            ExecutionAnchor left, ExecutionAnchor right, PaimonRetainedPublication.Root root) throws Exception {
+        String bucket = java.net.URI.create(root.scope().tableRoot()).getHost();
         var actual = requests.stream().filter(request -> "PUT".equals(request.method()))
                 .map(OssVersionedObjectFixture.Request::path).toList();
         assertThat(actual).isNotEmpty().doesNotHaveDuplicates();
@@ -383,7 +409,7 @@ class PaimonAuthoritativeCatalogFactoryIntegrationTest {
             query.setString(1, left.executionId());
             query.setString(2, right.executionId());
             try (var rows = query.executeQuery()) {
-                while (rows.next()) reserved.add("/session-test/" + rows.getString(1));
+                while (rows.next()) reserved.add("/" + bucket + "/" + rows.getString(1));
             }
         }
         assertThat(reserved).containsAll(actual);
@@ -395,7 +421,7 @@ class PaimonAuthoritativeCatalogFactoryIntegrationTest {
                 root.scope().tableRoot(), wire.endpoint(), "cn-hangzhou",
                 Map.of("access-key-id", "fixture", "secret-access-key", "fixture"),
                 Map.of("path-style-access", "true"));
-        String prefix = "/session-test/" + location.baseKey() + "/";
+        String prefix = "/" + location.profile().bucket() + "/" + location.baseKey() + "/";
         try (var provider = ObjectStoreProviders.open(StorageType.OSS,
                 PaimonAuthoritativeCatalogFactoryIntegrationTest.class.getClassLoader())) {
             var storage = provider.accessor(location.profile());

@@ -35,12 +35,21 @@ public record MaterializationRetainedReadHolds(Scope scope, List<Selection> sele
         if (scope.base().isPresent()) {
             requireIncrementalShape(selections);
         }
+        if (scope.kind() == RefreshKind.INCREMENTAL_APPEND_ONLY) {
+            var target = selection(Role.TARGET, selections);
+            var before = selection(Role.BEFORE, selections);
+            if (target.selectedSnapshot() == before.selectedSnapshot()
+                    || target.sourceIdentity().equals(before.sourceIdentity())) {
+                throw new IllegalArgumentException("Append retained read requires distinct original endpoints");
+            }
+        }
         for (var member : selections) {
             if (member.readRelationKey().isPresent() != scope.recordsRelationKey(member.role())) {
                 throw new IllegalArgumentException("Retained read member relation key differs from its strategy role");
             }
         }
-        if (scope.kind() == RefreshKind.INCREMENTAL_PARTITION_REPLACE
+        if ((scope.kind() == RefreshKind.INCREMENTAL_PARTITION_REPLACE
+                || scope.kind() == RefreshKind.INCREMENTAL_APPEND_ONLY)
                 && selection(Role.TARGET, selections).readRelationKey().equals(
                         selection(Role.BASE_PHYSICAL, selections).readRelationKey())) {
             throw new IllegalArgumentException("Target and base retained read relation keys collide");
@@ -83,7 +92,8 @@ public record MaterializationRetainedReadHolds(Scope scope, List<Selection> sele
             Objects.requireNonNull(kind, "kind");
             if (!((kind == RefreshKind.FULL && base.isEmpty())
                     || ((kind == RefreshKind.INCREMENTAL_AFFECTED_KEY
-                            || kind == RefreshKind.INCREMENTAL_PARTITION_REPLACE) && base.isPresent()))) {
+                            || kind == RefreshKind.INCREMENTAL_PARTITION_REPLACE
+                            || kind == RefreshKind.INCREMENTAL_APPEND_ONLY) && base.isPresent()))) {
                 throw new IllegalArgumentException("Unsupported retained original strategy/base shape");
             }
             text(tenant, MAX_NAME_BYTES);
@@ -100,8 +110,8 @@ public record MaterializationRetainedReadHolds(Scope scope, List<Selection> sele
             if (!roles().contains(Objects.requireNonNull(role))) {
                 throw new IllegalArgumentException("Role is outside the retained read scope: " + role);
             }
-            return kind == RefreshKind.FULL || (kind == RefreshKind.INCREMENTAL_PARTITION_REPLACE
-                    && role != Role.BEFORE);
+            return kind == RefreshKind.FULL || ((kind == RefreshKind.INCREMENTAL_PARTITION_REPLACE
+                    || kind == RefreshKind.INCREMENTAL_APPEND_ONLY) && role != Role.BEFORE);
         }
 
         /** Stable owner of the explicitly reserved member. */

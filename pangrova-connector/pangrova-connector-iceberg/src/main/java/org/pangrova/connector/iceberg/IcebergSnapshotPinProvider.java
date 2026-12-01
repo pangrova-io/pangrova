@@ -1,6 +1,7 @@
 package org.pangrova.connector.iceberg;
 
 import org.pangrova.common.connector.SnapshotPinTags;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.index.SnapshotPinReference;
 import org.pangrova.connector.api.index.SnapshotPinProvider;
@@ -9,6 +10,7 @@ import org.pangrova.connector.api.exception.SnapshotExpiredException;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.SnapshotRef;
+import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Catalog;
@@ -85,6 +87,32 @@ final class IcebergSnapshotPinProvider implements SnapshotPinProvider {
             throw new SnapshotExpiredException(snapshotToken,
                     "Pinned Iceberg snapshot is no longer readable: " + snapshotToken);
         }
+    }
+
+    @Override
+    public void pinScalarSnapshot(String catalogName, String schema, String table, String snapshot,
+            SnapshotPinOwner owner, PhysicalSourceOwner physicalOwner) {
+        pin(guardedPhysicalTable(schema, table, physicalOwner), snapshot, owner);
+    }
+
+    @Override
+    public void unpinScalarSnapshot(String catalogName, String schema, String table, String snapshot,
+            SnapshotPinOwner owner, PhysicalSourceOwner physicalOwner) {
+        unpin(guardedPhysicalTable(schema, table, physicalOwner), snapshot, owner);
+    }
+
+    private Table guardedPhysicalTable(String schema, String name, PhysicalSourceOwner expected) {
+        Objects.requireNonNull(expected, "physicalOwner");
+        Table table = load(schema, name);
+        if (!(table instanceof HasTableOperations operations)) {
+            throw new IllegalStateException("Scalar snapshot retention requires authoritative Iceberg metadata");
+        }
+        var base = operations.operations().current();
+        if (base == null || !Sha256Digests.equalSha256(expected.identity(), IcebergReadBinder.identity(base, null))) {
+            throw new IllegalStateException("Scalar snapshot source incarnation changed");
+        }
+        return new BaseTable(new IcebergDeclarationTableOperations(operations.operations(), base, () -> {}),
+                table.name());
     }
 
     @Override

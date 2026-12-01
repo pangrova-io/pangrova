@@ -148,7 +148,7 @@ final class VersionedCopyStager {
     static long beginStage(StageImportManifest.CopyScope scope, String backendSha256, long maxSourceBytes,
             long maxStageNanos, CopyPreparation budget) {
         var entry = scope.source();
-        if (!scope.backendSha256().equals(backendSha256) || entry.sizeBytes() > maxSourceBytes) {
+        if (!Sha256Digests.equalSha256(scope.backendSha256(), backendSha256) || entry.sizeBytes() > maxSourceBytes) {
             throw new AccessDeniedException("Managed Stage source differs from its exact manifest");
         }
         long deadline = System.nanoTime() + maxStageNanos;
@@ -265,7 +265,8 @@ final class VersionedCopyStager {
             StageReceiptSink sink, long deadline, CopyPreparation budget) throws IOException {
         if (prepared == null) return Optional.empty();
         scope.requireReceipt(prepared);
-        if (!prepared.sourceSha256().equals(scope.source().sha256()) || !prepared.mimeType().equals(mimeType)) {
+        if (!Sha256Digests.equalSha256(prepared.sourceSha256(), scope.source().sha256())
+                || !prepared.mimeType().equals(mimeType)) {
             throw new AccessDeniedException("Prepared Stage content differs from retry identity");
         }
         // Only explicit provider absence permits source replay. A denied/unknown HEAD holds the receipt.

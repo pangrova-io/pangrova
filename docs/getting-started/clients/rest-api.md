@@ -47,6 +47,29 @@ It returns HTTP 404 until that record is available or after it leaves local rete
 Use `?history=true` on either JSON profile endpoint to read durable audit history.
 The history lookup still requires the submitting principal.
 
+The Java SDK exposes the existing JSON profile through an explicitly selected
+diagnostic source:
+
+```java
+try (var client = PangrovaRestClient.builder().coordinatorHost("localhost").build()) {
+    var profile = client.queryDiagnostics().profile(
+            queryId, QueryDiagnosticsClient.ProfileSource.DURABLE_HISTORY);
+    System.out.println(profile.timing().totalWallMs());
+    System.out.println(profile.taskAttempts().size());
+}
+```
+
+Use `CURRENT_COORDINATOR` for the local retained owner profile and
+`DURABLE_HISTORY` for the recorded audit history. Each call is a single bounded
+GET (16 MiB maximum response), with no implicit retry or owner receipt recovery.
+The detached snapshot has typed audit totals and a deeply immutable
+`document()` containing all current fields, including the complete recorded
+attempts, operator counters, Native I/O and execution graph where available.
+Numbers retain exact signed 64-bit values; missing nullable telemetry remains
+null. An empty attempt list does not imply that no execution occurred.
+The profile can contain the submitting principal's SQL: do not log the entire
+document. It never grants access to query results or asserts physical drain.
+
 The JSON profile returns query audit timing and memory totals. Each element of `attempts`
 identifies an issued stage, partition, plan epoch, task attempt, and Worker. `reportState`
 and `reportSequence` identify the measured snapshot. The attempt includes measured output

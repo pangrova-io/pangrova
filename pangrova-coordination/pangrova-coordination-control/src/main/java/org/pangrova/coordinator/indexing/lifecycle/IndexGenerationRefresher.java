@@ -12,7 +12,7 @@ import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
 import org.pangrova.persistence.indexing.api.metadata.IndexGenerationManifest;
 import org.pangrova.connector.api.index.ColumnValueReader;
 import org.pangrova.connector.api.index.FileSystemAccessor;
-import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.coordinator.indexing.ScalarSelectedSource;
 import org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver;
 import org.pangrova.indexing.api.evolution.IndexSchemaRebuildPolicy;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
@@ -214,7 +214,7 @@ final class IndexGenerationRefresher {
         long reused = plan.reuse() ? store.copyIndexGenerationMappings(
                 descriptor.indexId(), descriptor.generation(), rebuilding.generation(), plan.removedFiles()) : 0;
         long built = buildAddedFiles(store, coordinator, rebuilding,
-                plan.buildFiles(), accessors, plan.target().selection());
+                plan.buildFiles(), accessors, plan.target());
         if (Math.addExact(reused, built) != plan.expectedObjects()) {
             throw new IllegalStateException("Scalar replacement differs from its complete selected inventory");
         }
@@ -251,10 +251,10 @@ final class IndexGenerationRefresher {
             IndexDescriptor rebuilding,
             List<DataFileInfo> dataFiles,
             ConnectorAccessorResolver accessors,
-            ConnectorReadSelection source) {
+            ScalarSelectedSource source) {
         if (dataFiles.isEmpty()) {
             IndexBuildResult pinned = coordinator.submitBuildTask(
-                    rebuilding, List.of(), null, null).join();
+                    rebuilding, List.of(), null, null, source.physicalOwner(), null).join();
             if (!pinned.isFullySuccessful()) {
                 throw new IllegalStateException("Empty replacement could not pin its source snapshot");
             }
@@ -263,9 +263,9 @@ final class IndexGenerationRefresher {
         FileSystemAccessor fileSystem = accessors
                 .resolve(rebuilding.catalogName());
         ColumnValueReader columnReader = accessors
-                .resolveColumnValueReader(rebuilding.catalogName(), source, dataFiles);
+                .resolveColumnValueReader(rebuilding.catalogName(), source.selection(), dataFiles);
         IndexBuildResult result = coordinator.submitBuildTask(
-                rebuilding, dataFiles, fileSystem, columnReader,
+                rebuilding, dataFiles, fileSystem, columnReader, source.physicalOwner(),
                 batch -> BuildMappingPersister.persist(
                         store, batch, rebuilding.generation(),
                         rebuilding.buildSnapshotId()))

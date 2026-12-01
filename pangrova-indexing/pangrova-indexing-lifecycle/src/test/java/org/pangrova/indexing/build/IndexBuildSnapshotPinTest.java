@@ -22,6 +22,7 @@ import org.pangrova.indexing.storage.IndexStorageManager;
 import org.pangrova.connector.api.index.SnapshotPinProvider;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.index.SnapshotPinReference;
+import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.indexing.api.enums.IndexState;
 import org.pangrova.indexing.api.enums.IndexType;
@@ -37,6 +38,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class IndexBuildSnapshotPinTest {
     @TempDir Path storage;
+    private static final PhysicalSourceOwner TEST_PHYSICAL_OWNER = new PhysicalSourceOwner("a".repeat(64));
 
     @Test
     void pinFailurePreventsSuccessfulBuildResult() {
@@ -122,11 +124,24 @@ class IndexBuildSnapshotPinTest {
     void durableProviderRecordsExactDrainBeforeSuccessfulFutureCompletesWithoutUnpinning() {
         var provider = new DurableRecordingPinProvider();
         try (var builder = builder(provider)) {
-            assertThat(builder.submitBuildTask(descriptor("opaque-snapshot"), List.of(), null, null).join()
+            assertThat(builder.submitBuildTask(descriptor("opaque-snapshot"), List.of(), null, null,
+                    TEST_PHYSICAL_OWNER, null).join()
                     .isFullySuccessful()).isTrue();
             assertThat(provider.drainedOwner).isEqualTo(provider.owner);
+            assertThat(provider.selectedPhysicalOwner).isEqualTo(TEST_PHYSICAL_OWNER);
             assertThat(provider.drainedSnapshot).isEqualTo("opaque-snapshot");
             assertThat(provider.unpins.get()).isZero();
+        }
+    }
+
+    @Test
+    void durableConstructionCannotSubmitWithoutSelectedPhysicalOwner() {
+        var provider = new DurableRecordingPinProvider();
+        try (var builder = builder(provider)) {
+            assertThatThrownBy(() -> builder.submitBuildTask(descriptor("42"), List.of(), null, null))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("physical owner");
+            assertThat(provider.selectedPhysicalOwner).isNull();
+            assertThat(provider.drainedOwner).isNull();
         }
     }
 
@@ -168,7 +183,7 @@ class IndexBuildSnapshotPinTest {
             try (var builder = new IndexBuildCoordinator(context, null)) {
                 var result = builder.submitBuildTask(descriptor("42"),
                         List.of(new DataFileInfo("file", 2, 10, "test")),
-                        new LocalFileSystemAccessor(), reader).join();
+                        new LocalFileSystemAccessor(), reader, TEST_PHYSICAL_OWNER, null).join();
                 assertThat(result.isFullySuccessful()).as(scenario).isEqualTo(complete);
                 assertThat(provider.drainedOwner != null).isEqualTo(complete);
                 assertThatThrownBy(() -> captured.get().hasNext()).hasMessageContaining("cursor has been sealed");
@@ -203,6 +218,14 @@ class IndexBuildSnapshotPinTest {
             implements ScalarSnapshotPinLifecycle {
         private SnapshotPinOwner drainedOwner;
         private String drainedSnapshot;
+        private PhysicalSourceOwner selectedPhysicalOwner;
+
+        @Override
+        public void pinScalarSnapshot(String catalog, String schema, String table, String snapshot,
+                SnapshotPinOwner owner, PhysicalSourceOwner physicalOwner) {
+            selectedPhysicalOwner = physicalOwner;
+            pinSnapshot(catalog, schema, table, snapshot, owner);
+        }
 
         @Override
         public void markBuildDrained(SnapshotPinOwner owner, String snapshot) {

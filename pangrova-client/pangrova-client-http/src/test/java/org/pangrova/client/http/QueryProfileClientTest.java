@@ -1,0 +1,319 @@
+package org.pangrova.client.http;
+
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
+import com.sun.net.httpserver.HttpsConfigurator;
+import com.sun.net.httpserver.HttpsServer;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.client.http.QueryDiagnosticsClient.ProfileSource;
+import org.pangrova.common.client.exception.PangrovaClientException;
+import org.pangrova.common.client.exception.PangrovaConnectionException;
+import org.pangrova.common.client.exception.PangrovaProtocolException;
+import org.pangrova.common.client.exception.PangrovaServerException;
+import org.pangrova.common.client.query.QueryOwnerEndpoint;
+import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
+import org.pangrova.testing.testkit.security.TestTlsAuthority;
+
+import java.io.IOException;
+import java.math.BigInteger;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class QueryProfileClientTest {
+    private static final String ID = "query profile 样本";
+    private static final String PATH = "/v1/query/profile/query%20profile%20%E6%A0%B7%E6%9C%AC/json";
+    private static final long LARGE = 9_007_199_254_740_993L;
+    private static final String TOKEN = "fixture-profile-token";
+
+    @TempDir
+    Path directory;
+
+    @Test
+    void explicitCurrentAndHistoricalProfilesUseSameTlsOwnerAndRetainCompleteMetrics() throws Exception {
+        var received = new CopyOnWriteArrayList<Request>();
+        var payload = profile();
+        try (var authority = new TestTlsAuthority(directory)) {
+            var identity = authority.issue("query-profile-rest", "localhost", false);
+            var store = directory.resolve("query-profile.jks");
+            TestHttpsEndpoint.writeTrustStore(store, authority.root(), "fixture-password".toCharArray());
+            var server = HttpsServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            server.setHttpsConfigurator(new HttpsConfigurator(TestHttpsEndpoint.serverContext(authority.root(), identity)));
+            server.createContext("/v1/query", exchange -> {
+                received.add(capture(exchange));
+                sendJson(exchange, 200, payload);
+            });
+            server.start();
+            try (var rest = PangrovaRestClient.builder().coordinatorHost("localhost")
+                    .coordinatorPort(server.getAddress().getPort()).useTls(true).trustStorePath(store.toString())
+                    .trustStorePassword("fixture-password").bearerToken(TOKEN).build()) {
+                var diagnostics = rest.queryDiagnostics();
+                for (var source : ProfileSource.values()) {
+                    var observed = diagnostics.profile(ID, source);
+                    assertThat(observed.queryId()).isEqualTo(ID);
+                    assertThat(observed.source()).isEqualTo(source);
+                    assertThat(observed.success()).isTrue();
+                    assertThat(observed.telemetryAvailable()).isTrue();
+                    assertThat(observed.timing().inputRows()).isEqualTo(LARGE);
+                    assertThat(observed.memory().shuffleReadBytes()).isEqualTo(Long.MAX_VALUE);
+                    assertThat(observed.taskAttempts()).hasSize(1);
+                    assertThat(observed.taskAttempts().get(0)).containsEntry("planEpoch", LARGE);
+                    assertThat(observed.document().get("attempts")).isSameAs(observed.taskAttempts());
+                    assertThat(JsonMapperFactory.writer().writeValueAsString(observed.document()))
+                            .isEqualTo(JsonMapperFactory.writer().writeValueAsString(payload));
+                    assertThat(observed.toString()).doesNotContain("SELECT", TOKEN);
+                    assertThatThrownBy(observed.document()::clear).isInstanceOf(UnsupportedOperationException.class);
+                    assertThatThrownBy(observed.taskAttempts()::clear).isInstanceOf(UnsupportedOperationException.class);
+                    var attempt = observed.taskAttempts().get(0);
+                    assertThatThrownBy(attempt::clear).isInstanceOf(UnsupportedOperationException.class);
+                    var operators = (List<?>) attempt.get("operators");
+                    assertThatThrownBy(operators::clear).isInstanceOf(UnsupportedOperationException.class);
+                    assertThatThrownBy(((Map<?, ?>) operators.get(0))::clear)
+                            .isInstanceOf(UnsupportedOperationException.class);
+                }
+            } finally {
+                server.stop(0);
+            }
+        }
+        assertThat(received).containsExactly(
+                new Request("GET", PATH, "Bearer " + TOKEN, null, 0),
+                new Request("GET", PATH + "?history=true", "Bearer " + TOKEN, null, 0));
+    }
+
+    @Test
+    void absentTelemetryAndNullableAuditDataRemainAbsent() throws Exception {
+        var payload = profile();
+        payload.put("sql", null);
+        payload.put("attempts", List.of());
+        payload.put("executionGraph", null);
+        payload.put("telemetryAvailable", false);
+        payload.put("success", false);
+        var server = server(exchange -> sendJson(exchange, 200, payload));
+        try (var rest = rest(server)) {
+            var observed = rest.queryDiagnostics().profile(ID, ProfileSource.DURABLE_HISTORY);
+            assertThat(observed.telemetryAvailable()).isFalse();
+            assertThat(observed.success()).isFalse();
+            assertThat(observed.taskAttempts()).isEmpty();
+            assertThat(observed.document()).containsEntry("executionGraph", null).containsEntry("sql", null);
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void malformedOrInconsistentProfilesAreNotAcceptedOrReplayed() throws Exception {
+        var reply = new AtomicReference<String>();
+        var calls = new AtomicInteger();
+        var server = server(exchange -> {
+            calls.incrementAndGet();
+            sendBytes(exchange, 200, reply.get().getBytes(StandardCharsets.UTF_8));
+        });
+        var cases = List.<Consumer<Map<String, Object>>>of(
+                value -> value.put("queryId", "another-query"),
+                value -> value.put("success", "true"),
+                value -> value.put("telemetryAvailable", false),
+                value -> value.put("attempts", List.of(42)),
+                value -> value.remove("executionGraph"),
+                value -> value.put("timing", Map.of("totalWallMs", 1, "totalCpuMs", 1, "inputRows", 1.5, "outputRows", 1)),
+                value -> value.put("attempts", List.of(Map.of("counter", BigInteger.valueOf(Long.MAX_VALUE).add(BigInteger.ONE)))),
+                value -> value.put("sql", List.of("not text")));
+        var malformed = new ArrayList<String>();
+        for (var change : cases) {
+            var payload = profile();
+            change.accept(payload);
+            malformed.add(JsonMapperFactory.writer().writeValueAsString(payload));
+        }
+        var json = JsonMapperFactory.writer().writeValueAsString(profile());
+        malformed.add(json + " {}");
+        malformed.add(json.substring(0, json.length() - 1) + ",\"success\":true}");
+        malformed.add("{\"queryId\":\"fixture\",\"executionGraph\":" + "[".repeat(65) + "0" + "]".repeat(65) + "}");
+        try (var rest = rest(server)) {
+            for (String value : malformed) {
+                reply.set(value);
+                assertThatThrownBy(() -> rest.queryDiagnostics().profile(ID, ProfileSource.CURRENT_COORDINATOR))
+                        .isInstanceOf(PangrovaProtocolException.class)
+                        .satisfies(error -> assertThat(((PangrovaProtocolException) error).errorCode())
+                                .isEqualTo("INVALID_QUERY_DIAGNOSTICS_RESPONSE"))
+                        .hasNoCause();
+            }
+            assertThat(calls).hasValue(malformed.size());
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void remoteMissingAndUnavailableProfilesDoNotRetryOrOpenResult() throws Exception {
+        var calls = new AtomicInteger();
+        var status = new AtomicInteger(404);
+        var server = server(exchange -> {
+            calls.incrementAndGet();
+            sendJson(exchange, status.get(), Map.of("error_code", "FIXTURE_ERROR", "message", "Profile unavailable"));
+        });
+        try (var rest = rest(server)) {
+            var diagnostics = rest.queryDiagnostics();
+            assertThatThrownBy(() -> diagnostics.profile(ID, ProfileSource.CURRENT_COORDINATOR))
+                    .isInstanceOf(PangrovaClientException.class).hasMessage("Profile unavailable");
+            status.set(503);
+            assertThatThrownBy(() -> diagnostics.profile(ID, ProfileSource.DURABLE_HISTORY))
+                    .isInstanceOf(PangrovaServerException.class).hasMessage("Profile unavailable");
+            assertThat(calls).hasValue(2);
+            rest.close();
+            assertThatThrownBy(() -> diagnostics.profile(ID, ProfileSource.DURABLE_HISTORY))
+                    .isInstanceOf(IllegalStateException.class);
+            assertThat(calls).hasValue(2);
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void oversizedAndDelayedProfilesRemainBounded() throws Exception {
+        var calls = new AtomicInteger();
+        var oversized = server(exchange -> {
+            calls.incrementAndGet();
+            long length = 16L * 1024 * 1024 + 1;
+            exchange.sendResponseHeaders(200, length);
+            byte[] chunk = new byte[8192];
+            try (exchange) {
+                var output = exchange.getResponseBody();
+                while (length > 0) {
+                    int count = (int) Math.min(chunk.length, length);
+                    output.write(chunk, 0, count);
+                    length -= count;
+                }
+            } catch (IOException disconnected) {
+                exchange.close();
+            }
+        });
+        try (var rest = rest(oversized)) {
+            assertThatThrownBy(() -> rest.queryDiagnostics().profile(ID, ProfileSource.DURABLE_HISTORY))
+                    .isInstanceOf(PangrovaProtocolException.class).hasMessageContaining("byte limit");
+        } finally {
+            oversized.stop(0);
+        }
+        var latch = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var delayed = server(exchange -> {
+            calls.incrementAndGet();
+            latch.countDown();
+            try {
+                release.await(3, TimeUnit.SECONDS);
+                sendJson(exchange, 200, profile());
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                exchange.close();
+            } catch (IOException disconnected) {
+                exchange.close();
+            }
+        });
+        try (var rest = PangrovaRestClient.builder().coordinatorHost("127.0.0.1")
+                .coordinatorPort(delayed.getAddress().getPort()).requestTimeout(Duration.ofMillis(600)).build()) {
+            assertThatThrownBy(() -> rest.queryDiagnostics().profile(ID, ProfileSource.CURRENT_COORDINATOR))
+                    .isInstanceOf(PangrovaConnectionException.class)
+                    .satisfies(error -> assertThat(((PangrovaConnectionException) error).errorCode())
+                            .isEqualTo("QUERY_DIAGNOSTICS_REQUEST_TIMEOUT"));
+            assertThat(latch.await(1, TimeUnit.SECONDS)).isTrue();
+            assertThat(calls).hasValue(2);
+        } finally {
+            release.countDown();
+            delayed.stop(0);
+        }
+    }
+
+    private static Map<String, Object> profile() {
+        var payload = new LinkedHashMap<String, Object>();
+        payload.put("queryId", ID);
+        payload.put("sql", "SELECT id FROM fixture");
+        payload.put("success", true);
+        payload.put("attempts", List.of(attempt()));
+        payload.put("timing", Map.of("totalWallMs", 1001, "totalCpuMs", 100, "inputRows", LARGE, "outputRows", 20));
+        payload.put("memory", Map.of("peakMemoryBytes", 1024, "spilledBytes", 0, "inputBytes", 80,
+                "outputBytes", 40, "shuffleReadBytes", Long.MAX_VALUE, "shuffleWriteBytes", 64));
+        payload.put("telemetryAvailable", true);
+        payload.put("executionGraph", Map.of("stages", List.of(Map.of("stageId", 1, "taskType", "SCAN",
+                "plannedParallelism", 1)), "exchanges", List.of(), "transitions", List.of(), "selectedAttempts", List.of(),
+                "downstreamPreparations", List.of(), "stageDispatchWork", List.of(), "runtimeFilterWaits", List.of()));
+        return payload;
+    }
+
+    private static Map<String, Object> attempt() {
+        var result = new LinkedHashMap<String, Object>();
+        result.put("stageId", 1);
+        result.put("partitionId", 0);
+        result.put("planEpoch", LARGE);
+        result.put("attemptId", 2);
+        result.put("taskId", "task-2");
+        result.put("workerId", "worker-1");
+        result.put("reportState", "FINISHED");
+        result.put("reportSequence", LARGE);
+        result.put("elapsedTimeMs", 1001);
+        result.put("cpuTimeMs", 100);
+        result.put("backpressureWaitMs", 0);
+        result.put("operators", List.of(Map.ofEntries(Map.entry("operatorType", "Scan"), Map.entry("planNodeId", "n1"),
+                Map.entry("inputRows", LARGE), Map.entry("outputRows", 20), Map.entry("inputBytes", 80),
+                Map.entry("outputBytes", 40), Map.entry("cpuNanos", 400), Map.entry("wallNanos", 800),
+                Map.entry("peakMemoryBytes", 1024), Map.entry("spillBytes", 0), Map.entry("blockedNanos", 0),
+                Map.entry("waitForProducerNanos", 0), Map.entry("waitForConsumerNanos", 0),
+                Map.entry("waitForSplitNanos", 0), Map.entry("waitForConnectorNanos", 0))));
+        result.put("nativeObjectReads", Map.of("requestedBytes", LARGE, "returnedBytes", LARGE, "payloadCalls", 1,
+                "metadataCalls", 2, "failedCalls", 0, "s3SdkAttempts", 3, "s3SdkRetries", 0,
+                "s3ResponseBodyBytes", LARGE));
+        var delivery = new LinkedHashMap<String, Object>();
+        delivery.put("payloadBatches", 0);
+        delivery.put("firstPayloadNanos", null);
+        delivery.put("producerEofNanos", 123L);
+        delivery.put("transportCompleteNanos", 456L);
+        result.put("nativeResultDelivery", delivery);
+        return result;
+    }
+
+    private static HttpServer server(com.sun.net.httpserver.HttpHandler handler) throws IOException {
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/query", handler);
+        server.start();
+        return server;
+    }
+
+    private static PangrovaRestClient rest(HttpServer server) {
+        return PangrovaRestClient.builder().coordinatorHost("127.0.0.1")
+                .coordinatorPort(server.getAddress().getPort()).requestTimeout(Duration.ofSeconds(5)).build();
+    }
+
+    private static Request capture(HttpExchange exchange) throws IOException {
+        return new Request(exchange.getRequestMethod(), exchange.getRequestURI().toASCIIString(),
+                exchange.getRequestHeaders().getFirst("Authorization"),
+                exchange.getRequestHeaders().getFirst(QueryOwnerEndpoint.ROUTE_HEADER),
+                exchange.getRequestBody().readAllBytes().length);
+    }
+
+    private static void sendJson(HttpExchange exchange, int status, Object payload) throws IOException {
+        sendBytes(exchange, status, JsonMapperFactory.writer().writeValueAsBytes(payload));
+    }
+
+    private static void sendBytes(HttpExchange exchange, int status, byte[] payload) throws IOException {
+        exchange.getResponseHeaders().set("Content-Type", "application/json");
+        exchange.sendResponseHeaders(status, payload.length);
+        try (exchange) {
+            exchange.getResponseBody().write(payload);
+        }
+    }
+
+    private record Request(String method, String path, String authorization, String routeTicket, int bodyBytes) {}
+}

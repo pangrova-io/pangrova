@@ -422,6 +422,40 @@ files, not a production producer or a completeness proof. No Blob publication,
 historical data-file GC, external read/delete authority, production modern schema
 identity or real S3/OSS route is enabled by this independent qualification.
 
+#### Official Blob bytes through the shared S3 and OSS storage SPI
+
+A separate compositional qualification generated the actual four physical
+snapshots above with official PyLance 14.0.2 and PyArrow 20.0.0, covering
+descriptor kinds 0–5. It also generated two managed Blob datasets with
+nonuniform payloads: implicit kind 4 (128 bytes) and explicit base ID 7,
+kind 5 (4096 bytes). The SDK read a 29-byte range from each by stable row
+ID, then independently reopened its original and renamed schemas. In the
+implicit dataset, row ID 3 survived compaction and schema rename from version
+1 to version 5 with a changed physical address and the same Blob descriptor;
+explicit-base row ID 4 retained its descriptor from version 1 to version 2.
+The selected bytes matched the corresponding physical sidecar ranges. The
+independent scalar mutation oracle also retained all seven surviving stable
+IDs through version 1 to version 7 and reopened the original historical schema.
+
+The separate byte-transport check used those original SDK-authored sidecars
+through Pangrova's shared exact-object SPI, the official AWS SDK 2.54.17
+(Apache HTTP 5) and Alibaba OSS SDK 0.6.1 against independent local HTTPS
+fixtures. It verified each original versioned write acknowledgment and exact
+readback, wrote a separate same-length current replacement, observed the
+new current version, and read the original selected 29-byte range again in
+bounded 16-byte windows. Both descriptor kinds matched the actual SDK's
+SHA-256 on both providers (four results); the providers issued 84 and 86
+signed requests respectively, including the S3 expected bucket owner.
+No physical deletion was performed.
+
+This was a composition of local format generation and actual provider byte
+transport, **not** an SDK-driven remote Lance table read/write or a managed
+publication. It does not connect the modern Lance Object Store interface to
+the Worker authority, establish accepted snapshot membership, enable stable
+row mutation or Blob 2.2 reads, qualify real cloud services, or measure
+large-object throughput. The official 14.0.3 replacement cohort still needs
+its own complete qualification.
+
 ### Exact spilled stable-row lineage qualification
 
 Modern Lance stores a fragment's stable IDs, creation versions and last-update
@@ -752,6 +786,26 @@ backends, SQL integration and performance. Reused readers currently
 revalidate receipts per page and use bounded fully decoded file metadata;
 this is deliberately not a production-scale performance claim, modern
 write activation, overlay support, or physical GC.
+
+The production scan partition contract currently carries the accepted
+snapshot, fragment ID, physical row count and manifest/V1 schema digests,
+not the fragment's exact physical object receipts. The existing accepted
+source closure authority (V191) can return the original manifest and visit
+its complete retained exact member set. A modern reader must consume only
+the selected bounded receipts under the existing task and source-retention
+owner; it cannot reconstruct them from current provider observations.
+
+The current Native scoped object reader offers joined bounded range reads,
+but its local open and empty range are not a positive historical metadata
+observation. The modern Object Store interface requires actual exact
+version and size verification, including empty objects. Qualify that
+generic provider stat operation under the same task/credential lease and
+operation/byte accounting before using the adapter; do not synthesize metadata
+from the requested receipt or create provider clients in Lance format code. The
+current split enumerator also equates physical row totals with the accepted
+no-deletion table row count. Before admitting modern deletions, qualify
+separate physical and visible row totals from the actual accepted manifest
+and retain strict coverage of both.
 
 ### Single managed writer SDK qualification
 

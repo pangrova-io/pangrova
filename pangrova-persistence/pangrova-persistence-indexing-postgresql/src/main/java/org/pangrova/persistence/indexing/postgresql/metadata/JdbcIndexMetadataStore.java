@@ -23,6 +23,7 @@ import org.pangrova.indexing.api.evolution.SchemaChangeEvent;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.indexing.api.enums.IndexState;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
+import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
 import org.pangrova.connector.api.index.statistics.DataFileStatistics;
 import org.pangrova.connector.api.index.statistics.FileColumnStatistics;
 
@@ -87,8 +88,8 @@ public final class JdbcIndexMetadataStore implements IndexMetadataStore {
 
     @Override
     public boolean reserveScalarSnapshotPin(IndexDescriptor descriptor, String snapshot,
-                                              SnapshotPinOwner owner, Instant now) {
-        return scalarSnapshotPinStore.reserve(descriptor, snapshot, owner, now);
+                                              SnapshotPinOwner owner, PhysicalSourceOwner physicalOwner, Instant now) {
+        return scalarSnapshotPinStore.reserve(descriptor, snapshot, owner, physicalOwner, now);
     }
 
     @Override
@@ -107,13 +108,15 @@ public final class JdbcIndexMetadataStore implements IndexMetadataStore {
     }
 
     @Override
-    public Optional<ScalarPin> claimScalarSnapshotPinCleanup(SnapshotPinOwner owner, Instant now) {
-        return scalarSnapshotPinStore.claim(owner, now);
+    public Optional<ScalarPin> claimScalarSnapshotPinCleanup(SnapshotPinOwner owner,
+            PhysicalSourceOwner physicalOwner, Instant now) {
+        return scalarSnapshotPinStore.claim(owner, physicalOwner, now);
     }
 
     @Override
-    public void markScalarSnapshotPinReleased(SnapshotPinOwner owner, String snapshot, Instant now) {
-        scalarSnapshotPinStore.markReleased(owner, snapshot, now);
+    public void markScalarSnapshotPinReleased(SnapshotPinOwner owner, String snapshot,
+            PhysicalSourceOwner physicalOwner, Instant now) {
+        scalarSnapshotPinStore.markReleased(owner, snapshot, physicalOwner, now);
     }
 
     @Override
@@ -433,7 +436,7 @@ public final class JdbcIndexMetadataStore implements IndexMetadataStore {
     @Override
     public void purgeIndex(String indexId) {
         withIndexLifecycleLock(indexId, () -> {
-            if (scalarSnapshotPinStore.hasUnreleased(indexId)) {
+            if (scalarSnapshotPinStore.hasUnresolvedRetirement(indexId)) {
                 throw new IllegalStateException("Scalar snapshot pin cleanup is incomplete for " + indexId);
             }
             if (mappedArtifactStore.hasPending(indexId)) {

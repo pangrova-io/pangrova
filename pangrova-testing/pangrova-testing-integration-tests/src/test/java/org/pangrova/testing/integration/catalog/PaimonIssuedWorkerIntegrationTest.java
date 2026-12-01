@@ -92,6 +92,7 @@ import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 import org.pangrova.types.value.TypedRow;
 
+import javax.net.ssl.SSLContext;
 import javax.sql.DataSource;
 import java.io.ByteArrayInputStream;
 import java.nio.file.Files;
@@ -147,12 +148,15 @@ class PaimonIssuedWorkerIntegrationTest {
             var properties = List.of("javax.net.ssl.trustStore", "javax.net.ssl.trustStorePassword",
                     "javax.net.ssl.trustStoreType");
             var originals = properties.stream().map(System::getProperty).toArray(String[]::new);
+            SSLContext originalContext = SSLContext.getDefault();
             try {
                 System.setProperty(properties.get(0), trust.toString());
                 System.setProperty(properties.get(1), "test-fixture");
                 System.setProperty(properties.get(2), "JKS");
+                SSLContext.setDefault(TestHttpsEndpoint.trustContext(ca.root()));
                 verify(db, scratch, wire, dispatch);
             } finally {
+                SSLContext.setDefault(originalContext);
                 for (int i = 0; i < properties.size(); i++) {
                     if (originals[i] == null) System.clearProperty(properties.get(i));
                     else System.setProperty(properties.get(i), originals[i]);

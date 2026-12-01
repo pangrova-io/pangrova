@@ -2,8 +2,12 @@ package org.pangrova.coordinator.query.execution.split;
 
 import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.enums.ReadSnapshotState;
+import org.pangrova.connector.api.enums.TableDeclarationEvidence;
+import org.pangrova.connector.api.metadata.table.SnapshotRange;
+import org.pangrova.execution.api.stage.MaterializationReadScope;
+import org.pangrova.execution.api.stage.MaterializationReadScope.Member;
 import org.pangrova.planner.analysis.PlannedQuery;
 import org.pangrova.planner.analysis.SplitSourceDescriptor;
 import org.pangrova.planner.analysis.SqlCompiler;
@@ -23,18 +27,53 @@ public final class RetainedScanEvidence {
         }
     }
 
-    /** Captures only the actual protected INSERT read input, against previously retained source identities. */
-    public static SnapshotReadFence captureInsertInput(Map<String, RetainedReadSelection> retained,
+    /** Captures only the actual protected INSERT read input, against its retained typed members. */
+    public static MaterializationReadScope captureInsertInput(List<Member> retained,
             PlannedQuery protectedInsert, SqlCompiler compiler) {
         PlannedQuery input = protectedInsert.insertReadInput();
-        var fence = SnapshotReadFence.forSources(retained, Sha256Digests.sha256Hex(input.serializeValidated(compiler)));
-        requireComplete(fence, input.splitSources());
-        return fence;
+        var scope = new MaterializationReadScope(
+                Sha256Digests.sha256Hex(input.serializeValidated(compiler)), retained);
+        requireInsertInput(scope, protectedInsert, compiler);
+        return scope;
     }
 
     /** Rechecks the same protected INSERT input at dispatch; a DML plan is not an ordinary SELECT plan. */
-    public static void requireInsertInput(SnapshotReadFence fence, PlannedQuery protectedInsert, SqlCompiler compiler) {
-        requirePlan(fence, protectedInsert.insertReadInput(), compiler);
+    public static void requireInsertInput(MaterializationReadScope scope, PlannedQuery protectedInsert,
+            SqlCompiler compiler) {
+        var input = protectedInsert.insertReadInput();
+        var scans = input.splitSources();
+        if (scans.size() != scope.sourceCount()) throw new IllegalStateException("Incomplete retained scan set");
+        var names = new HashSet<String>();
+        for (var scan : scans) {
+            if (!names.add(name(scan))) throw new IllegalStateException("Duplicate scan in immutable read plan");
+            require(scope, scan);
+        }
+        if (!scope.planSha256().equals(Sha256Digests.sha256Hex(input.serializeValidated(compiler)))) {
+            throw new IllegalStateException("Immutable materialization read plan or selected source changed");
+        }
+    }
+
+    /** Internal typed scope: snapshot and append-range members have disjoint selectors. */
+    static Member require(MaterializationReadScope scope, SplitSourceDescriptor scan) {
+        var selected = scope.requireSource(name(scan));
+        var binding = scan.readBinding().orElseThrow(
+                () -> new IllegalStateException(
+                        "Immutable materialization read lost its compiled connector selection"));
+        var physical = binding.declaration().metadata().table();
+        var target = selected.selected();
+        var range = selected instanceof MaterializationReadScope.AppendMember append
+                ? java.util.Optional.of(new SnapshotRange(append.beforeSnapshot(), target.snapshot()))
+                : java.util.Optional.<SnapshotRange>empty();
+        if (!scan.schemaName().equals(physical.schema()) || !scan.tableName().equals(physical.table())
+                || !binding.handle().incrementalRange().equals(range)
+                || binding.state() != ReadSnapshotState.SNAPSHOT
+                || binding.declaration().declarationEvidence() != TableDeclarationEvidence.EXACT
+                || binding.schemaIdentity().isEmpty()
+                || binding.snapshotId().orElse(-1) != target.snapshot()
+                || !target.sourceIdentity().equals(binding.sourceIdentity())) {
+            throw new IllegalStateException("Immutable materialization read lost exact source binding");
+        }
+        return selected;
     }
 
     /** The complete physical plan must have exactly one immutable scan per enrolled source. */

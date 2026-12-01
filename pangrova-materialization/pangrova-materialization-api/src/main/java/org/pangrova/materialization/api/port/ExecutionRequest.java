@@ -79,7 +79,8 @@ public record ExecutionRequest(
         var scope = original.scope();
         var target = original.selection(MaterializationRetainedReadHolds.Role.TARGET);
         if ((attempt.refreshKind() != RefreshKind.FULL
-                    && attempt.refreshKind() != RefreshKind.INCREMENTAL_PARTITION_REPLACE)
+                    && attempt.refreshKind() != RefreshKind.INCREMENTAL_PARTITION_REPLACE
+                    && attempt.refreshKind() != RefreshKind.INCREMENTAL_APPEND_ONLY)
                 || scope.kind() != attempt.refreshKind()
                 || !scope.base().map(MaterializationRetainedReadHolds.Base::generation).equals(attempt.baseGeneration())
                 || !scope.attempt().equals(attempt.id()) || !scope.tenant().equals(attempt.object().tenant().value())

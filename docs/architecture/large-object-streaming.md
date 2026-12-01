@@ -83,6 +83,11 @@ joined Stage authority, ordinary selected payload streaming and cancellation.
 Neither fixture enables a public historical FILE route, Native Blob v2
 publication, real cloud qualification or physical reclamation.
 
+The [separate modern Lance Blob byte composition proof](../getting-started/connectors/lance-compatibility.md#official-blob-bytes-through-the-shared-s3-and-oss-storage-spi)
+also checks actual SDK-authored implicit and explicit Blob sidecar ranges
+through both provider implementations after current-version replacement.
+It does not qualify remote Lance dataset access or the modern Native reader.
+
 ## Exact provider object revisions
 
 For remote S3 and native OSS byte access, the shared storage contract now

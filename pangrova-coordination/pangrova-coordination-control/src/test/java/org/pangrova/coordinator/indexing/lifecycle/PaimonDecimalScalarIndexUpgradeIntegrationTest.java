@@ -437,6 +437,7 @@ class PaimonDecimalScalarIndexUpgradeIntegrationTest {
         var result = fixture.services().dataSkipping().submitBuildTask(descriptor,
                 List.of(new DataFileInfo(file.path(), file.rowCount(), file.sizeBytes(), file.format())),
                 accessors.resolve("cat"), legacy,
+                accessors.validateSelectedSourceOwner("cat", accessors.selectScalarRead(descriptor)).orElseThrow(),
                 batch -> BuildMappingPersister.persist(fixture.indexes(), batch, 0, snapshot)).join();
         assertThat(result.isFullySuccessful()).isTrue();
         fixture.indexes().publishIndexGeneration(new IndexPublicationRequest(id, id, "a".repeat(64), 0, snapshot,

@@ -333,3 +333,28 @@ upper snapshot. Real Native/cloud execution and typed APPEND interval
 admission remain separately unqualified.
 Row filters or column masks remain excluded until affected keys can be proven
 under the same policy transformations. Affected-key and CDC remain unregistered.
+
+V228 extends the original retained execution to single-source Iceberg
+`APPEND_ONLY` only in the private control-plane qualification. Source TARGET
+and BEFORE are both actual held SDK identities; the BASE_PHYSICAL member is
+the previous published output snapshot. The protected definition must still
+be a replay-safe projection/filter of that exact source, checked by the
+registered append strategy during admission. The admitted read scope is
+exactly one typed append interval `(before, target]` and one complete physical
+base snapshot. A plan that eliminates either logical scan is outside this
+first qualified cohort; no base-only refresh is inferred. Its bounded
+canonical V2 transcript distinguishes the two member types and includes both
+endpoint identities. Existing FULL,
+affected-key and partition-replacement snapshot-only transcripts remain V1.
+Ordinary Dataset snapshot fences and client SQL sessions are unchanged.
+Split enumeration re-observes both original provider holds and the verified
+append proof, checks the exact catalog deployment and compiled selection, and
+uses the official Iceberg incremental append scan's added entry membership.
+Data sequence is not an admission timestamp; a newly added file may preserve
+an older data sequence and must not silently disappear. Missing intervening
+history, changed definition/policy/schema, mismatched physical identity or
+unqualified scope rejects the refresh rather than binding a later snapshot.
+The same original three-member enrollment, positive execution drain and SDK
+release receipts are required before releasing the base reader. No public
+Native incremental dispatch or real multi-Worker/cloud execution is qualified
+by these local SDK/PostgreSQL fixtures.

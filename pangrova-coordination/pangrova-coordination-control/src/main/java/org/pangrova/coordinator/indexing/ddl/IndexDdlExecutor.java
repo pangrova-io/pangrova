@@ -468,7 +468,7 @@ public final class IndexDdlExecutor implements AutoCloseable {
                 // through the same pin-and-publication barrier as a nonempty build.
                 registerBuildCompletionHandler(descriptor, proof, dataFiles.size(),
                         deps.buildServices().dataSkipping().submitBuildTask(
-                                descriptor, dataFiles, null, null));
+                                descriptor, dataFiles, null, null, proof.physicalOwner(), null));
                 return;
             }
             var fsAccessor = accessors.resolve(tableRef.catalog());
@@ -480,7 +480,7 @@ public final class IndexDdlExecutor implements AutoCloseable {
                             descriptor.buildSnapshotId());
 
             Future<?> future = deps.buildServices().dataSkipping().submitBuildTask(
-                    descriptor, dataFiles, fsAccessor, columnReader, mappingConsumer);
+                    descriptor, dataFiles, fsAccessor, columnReader, proof.physicalOwner(), mappingConsumer);
             registerBuildCompletionHandler(descriptor, proof, dataFiles.size(), future);
         } catch (Exception e) {
             recordBuildFailure(descriptor, nativeAttempt, e);

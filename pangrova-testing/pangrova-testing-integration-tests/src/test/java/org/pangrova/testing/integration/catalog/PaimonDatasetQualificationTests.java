@@ -195,7 +195,7 @@ final class PaimonDatasetQualificationTests {
 
         // Bind existing stable table control from the actual certified V215 root and selected metadata.
         var source = sources.paimon();
-        var desc = fixture.registry().requireVisibleDescriptor(source.catalog(), actor.tenantId());
+        var desc = fixture.registry().requireRetainedSourceDescriptor(source.catalog(), actor.tenantId());
         var observed = authority.observe(new SourceCatalogDeployment(desc.name(), desc.incarnationId(), desc.revision()),
                 actor.tenantId(), source.schema(), source.table(), sources.paimonSelection().snapshotId().orElseThrow());
         var physical = observed.selection().schemaIdentity().orElseThrow().tableIdentity();
@@ -206,7 +206,7 @@ final class PaimonDatasetQualificationTests {
         var stores = new org.pangrova.persistence.table.postgresql.provider.PostgresTableStoreFactory()
                 .create(Optional.of(fixture.db()));
         var control = new org.pangrova.table.ownership.TableControlService(stores.control(), catalog -> {
-            var current = fixture.registry().requireVisibleDescriptor(catalog, actor.tenantId());
+            var current = fixture.registry().requireRetainedSourceDescriptor(catalog, actor.tenantId());
             if (!deployment.catalog().equals(current.name()) || !deployment.incarnation().equals(current.incarnationId())
                     || deployment.revision() != current.revision()) {
                 throw new IllegalStateException("Original private catalog deployment changed");
@@ -330,7 +330,7 @@ final class PaimonDatasetQualificationTests {
         authority.pin(publication, owner);
         var next = new CatalogDescriptor(original.name(), original.type(), original.provider(), original.state(),
                 original.properties(), "new descriptor revision", original.allowedTenants(), original.incarnationId(),
-                original.revision() + 1);
+                original.revision() + 1, original.deploymentUse());
         catalogs.saveCatalogDescriptor(next);
         assertThatThrownBy(() -> authority.restore(publication.reference(), owner))
                 .hasMessageContaining("deployment changed");

@@ -6,7 +6,7 @@ enum MaterializationRuntimeQualification {
     DRAIN_LOCAL, DRAIN_RECOVERED, DRAIN_ZERO, DRAIN_REMOTE_ZERO,
     DRAIN_JOURNAL_LOCAL, DRAIN_JOURNAL_RECOVERED, RELEASE_ZERO, RELEASE_JOURNAL_RECOVERED,
     FULL_RELEASE_ZERO, FULL_RELEASE_JOURNAL_RECOVERED,
-    PARTITION_RELEASE_CHANGED, PARTITION_RELEASE_BASE_ONLY, SUSPENDED_DYNAMIC_READ, SUSPENDED_MV_READ,
+    PARTITION_RELEASE_CHANGED, PARTITION_RELEASE_BASE_ONLY, APPEND_RELEASE_ZERO, APPEND_RELEASE_RECOVERED, SUSPENDED_DYNAMIC_READ, SUSPENDED_MV_READ,
     PAUSED_REPLACEMENT_DIRECT, PAUSED_REPLACEMENT_RECOVERY, PAUSED_REPLACEMENT_STALE, SCHEDULE_CLAIM, SCHEDULE_CLAIM_RECOVERY, MODE_CHANGE_COMPLETION, SOURCE_FRESHNESS;
 
     boolean fullRuntime() { return this != NONE && !scheduledClaim() && !suspendedRead() && !pausedReplacement() && !modeChange() && this != SOURCE_FRESHNESS; }
@@ -19,18 +19,20 @@ enum MaterializationRuntimeQualification {
     }
 
     boolean journalOnly() {
-        return this == DRAIN_JOURNAL_LOCAL || this == DRAIN_JOURNAL_RECOVERED || this == RELEASE_JOURNAL_RECOVERED || this == FULL_RELEASE_JOURNAL_RECOVERED || this == PARTITION_RELEASE_CHANGED;
+        return this == DRAIN_JOURNAL_LOCAL || this == DRAIN_JOURNAL_RECOVERED || this == RELEASE_JOURNAL_RECOVERED || this == FULL_RELEASE_JOURNAL_RECOVERED || this == PARTITION_RELEASE_CHANGED || this == APPEND_RELEASE_RECOVERED;
     }
 
     boolean recovered() {
-        return this == DRAIN_RECOVERED || this == DRAIN_JOURNAL_RECOVERED || this == RELEASE_JOURNAL_RECOVERED || this == FULL_RELEASE_JOURNAL_RECOVERED || this == PARTITION_RELEASE_CHANGED;
+        return this == DRAIN_RECOVERED || this == DRAIN_JOURNAL_RECOVERED || this == RELEASE_JOURNAL_RECOVERED || this == FULL_RELEASE_JOURNAL_RECOVERED || this == PARTITION_RELEASE_CHANGED || this == APPEND_RELEASE_RECOVERED;
     }
 
-    boolean zeroTasks() { return this == DRAIN_ZERO || this == DRAIN_REMOTE_ZERO || this == RELEASE_ZERO || this == FULL_RELEASE_ZERO || this == PARTITION_RELEASE_BASE_ONLY; }
+    boolean zeroTasks() { return this == DRAIN_ZERO || this == DRAIN_REMOTE_ZERO || this == RELEASE_ZERO || this == FULL_RELEASE_ZERO || this == PARTITION_RELEASE_BASE_ONLY || this == APPEND_RELEASE_ZERO; }
 
-    boolean releaseRuntime() { return this == RELEASE_ZERO || this == RELEASE_JOURNAL_RECOVERED || fullRetained() || partitionRetained(); }
+    boolean releaseRuntime() { return this == RELEASE_ZERO || this == RELEASE_JOURNAL_RECOVERED || fullRetained() || partitionRetained() || appendRetained(); }
 
     boolean partitionRetained() { return this == PARTITION_RELEASE_CHANGED || this == PARTITION_RELEASE_BASE_ONLY; }
+
+    boolean appendRetained() { return this == APPEND_RELEASE_ZERO || this == APPEND_RELEASE_RECOVERED; }
 
     boolean fullRetained() { return this == FULL_RELEASE_ZERO || this == FULL_RELEASE_JOURNAL_RECOVERED; }
 

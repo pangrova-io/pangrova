@@ -1,6 +1,7 @@
 package org.pangrova.worker.copy;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.file.api.importing.StageExactMultipartPublication;
 import org.pangrova.file.api.importing.StageExactPublication;
 import org.pangrova.file.api.importing.StageImportManifest;
@@ -93,7 +94,7 @@ public final class StageExactSourcePublisher {
     private static void requireDestination(ObjectStoreAccessor accessor, ObjectLocation location,
             StageImportManifest.CopyScope scope, boolean multipart) {
         if (scope.source().sizeBytes() > StageExactMultipartPublication.MAX_BYTES
-                || !scope.backendSha256().equals(location.revisionScopeSha256())
+                || !Sha256Digests.equalSha256(scope.backendSha256(), location.revisionScopeSha256())
                 || accessor.storageType() != location.profile().type() || !accessor.supportsExactVersionReads()
                 || (multipart ? !accessor.supportsReservedMultipart(location)
                               : !accessor.supportsReservedPut(location))) {

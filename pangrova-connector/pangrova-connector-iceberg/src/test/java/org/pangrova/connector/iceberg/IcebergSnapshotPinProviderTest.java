@@ -14,6 +14,7 @@ import org.pangrova.common.connector.SnapshotPinTags;
 import org.pangrova.connector.api.exception.SnapshotExpiredException;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.index.SnapshotPinReference;
+import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -72,6 +73,38 @@ class IcebergSnapshotPinProviderTest {
                     .retainLast(1).cleanExpiredFiles(false).commit();
             table.refresh();
             assertThat(table.snapshot(old)).isNull();
+        }
+    }
+
+    @Test
+    void scalarConstructionReleaseRequiresTheActualPhysicalOwnerOnIndependentTables() throws IOException {
+        HadoopTestGuard.assumeHadoopCompatible();
+        try (var catalog = new HadoopCatalog(new Configuration(), warehouse.toString())) {
+            catalog.createNamespace(Namespace.of("db"));
+            var schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()));
+            var table = catalog.createTable(TableIdentifier.of("db", "items"), schema);
+            var independent = catalog.createTable(TableIdentifier.of("db", "independent"), schema);
+            table.newAppend().commit();
+            independent.newAppend().commit();
+            String token = Long.toString(table.currentSnapshot().snapshotId());
+            var expected = new PhysicalSourceOwner(IcebergReadBinder.identity(table, null));
+            var other = new PhysicalSourceOwner(IcebergReadBinder.identity(independent, null));
+            var owner = new SnapshotPinOwner("scalar-index", 0, "attempt");
+            var pins = new IcebergSnapshotPinProvider(catalog);
+            pins.pinScalarSnapshot("cat", "db", "items", token, owner, expected);
+            pins.pinScalarSnapshot("cat", "db", "items", token, owner, expected);
+            pins.validateSnapshotPin("cat", "db", "items", token, owner);
+            table.refresh();
+            table.manageSnapshots().createTag("user_keep", table.currentSnapshot().snapshotId()).commit();
+
+            assertThatThrownBy(() -> pins.unpinScalarSnapshot("cat", "db", "items", token, owner, other))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("incarnation changed");
+            pins.validateSnapshotPin("cat", "db", "items", token, owner);
+            pins.unpinScalarSnapshot("cat", "db", "items", token, owner, expected);
+            pins.unpinScalarSnapshot("cat", "db", "items", token, owner, expected);
+            assertThat(pins.getSnapshotPinsForIndex("cat", "db", "items", owner.indexId())).isEmpty();
+            table.refresh();
+            assertThat(table.refs()).containsKey("user_keep");
         }
     }
 

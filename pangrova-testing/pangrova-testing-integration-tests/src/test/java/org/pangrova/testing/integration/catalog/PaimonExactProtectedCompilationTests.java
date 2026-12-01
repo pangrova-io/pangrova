@@ -185,6 +185,19 @@ final class PaimonExactProtectedCompilationTests {
         }
     }
 
+    private static void verifyPrivateRequiresExactScope(
+            org.pangrova.metadata.catalog.registry.CatalogRegistry registry, QueryDispatcher dispatcher,
+            QuerySession admitted, QualifiedTableName source, ConnectorReadSelection paimon) {
+        var descriptor = registry.requireRetainedSourceDescriptor(source.catalog(), admitted.tenantId());
+        if (descriptor.deploymentUse()
+                == org.pangrova.metadata.api.enums.CatalogDeploymentUse.PRIVATE_RETAINED_METADATA) {
+            assertThatThrownBy(() -> dispatcher.compileSelectedAuthorizedRelation(
+                    "SELECT id FROM " + source, admitted.withSourceSnapshots(Map.of(key(source),
+                            paimon.snapshotId().orElseThrow())), Map.of(source, paimon), Map.of()))
+                    .hasMessageContaining("not found");
+        }
+    }
+
     private static DynamicRbacAccessControl readAccess(DataSource db, JdbcGrantStore grants,
             org.pangrova.metadata.catalog.registry.CatalogRegistry registry) {
         var roles = new JdbcRoleStore(db);
@@ -204,6 +217,8 @@ final class PaimonExactProtectedCompilationTests {
         grant(grants, ICEBERG);
         grants.addGrant(PrivilegeGrant.of("writer", Privilege.ALL, "SCHEMA", source.catalog(), "ml", null, null));
         PaimonDatasetQualificationTests.verifyUnboundPolicyAndRebind(fixture, actor, sources, observer);
+        verifyPrivateRequiresExactScope(fixture.registry(), fixture.dispatcher(), actor, source,
+                sources.paimonSelection());
         assertThatThrownBy(() -> fixture.access().beginReadAuthorization(actor.userIdentity()).rowFilter(
                 source.catalog(), source.schema(), source.table())).hasMessageContaining(source.catalog());
         assertThat(grants.revokeGrants("writer", Privilege.SELECT, ICEBERG.catalog(),

@@ -45,9 +45,11 @@ final class ScalarPublicationSource {
         String originalOwner = active.scalarSourceAuthority().orElseThrow().ownerIdentity();
         if (active.sourceSnapshot().equals(snapshot)) {
             return active.sourceId().equals(target.selection().sourceIdentity())
-                    && originalOwner.equals(target.ownerIdentity()) ? Observation.QUALIFIED : Observation.UNQUALIFIED;
+                    && originalOwner.equals(target.physicalOwner().identity())
+                    ? Observation.QUALIFIED : Observation.UNQUALIFIED;
         }
-        return originalOwner.equals(target.ownerIdentity()) ? Observation.QUALIFIED : Observation.UNQUALIFIED;
+        return originalOwner.equals(target.physicalOwner().identity())
+                ? Observation.QUALIFIED : Observation.UNQUALIFIED;
     }
 
     static Observation observeCurrent(IndexMetadataStore store, IndexDescriptor descriptor,

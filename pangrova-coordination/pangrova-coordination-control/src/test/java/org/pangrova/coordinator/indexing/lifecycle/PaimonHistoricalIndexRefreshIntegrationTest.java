@@ -156,6 +156,23 @@ class PaimonHistoricalIndexRefreshIntegrationTest {
                     assertThat(indexes.getIndexFileMappings(indexId).stream().map(IndexFileMapping::generation))
                             .contains(0, 1, 2);
                 }
+                // Ordinary Paimon scalar acquisition/read/refresh still works.
+                // Its current SDK does not qualify incarnation-atomic tag release.
+                var candidates = indexes.listScalarSnapshotPinCleanupCandidates(Instant.now(), 100).stream()
+                        .filter(pin -> pin.owner().indexId().equals(indexId)).toList();
+                assertThat(candidates).hasSize(3);
+                assertThat(candidates).allMatch(pin -> pin.physicalOwner().isPresent());
+                var deferred = new DeferredSnapshotPinProvider(indexes, null, resolver);
+                assertThat(deferred.cleanupDrainedScalarPins(() -> true)).isZero();
+                var actualPins = connector.getMetadata(null).getIndexSupport().orElseThrow()
+                        .getSnapshotPinProvider().orElseThrow().getSnapshotPinsForIndex("cat", "db", "items", indexId);
+                for (var candidate : candidates) {
+                    assertThat(indexes.findScalarSnapshotPin(candidate.owner()).orElseThrow().state())
+                            .isEqualTo("RELEASING");
+                    assertThat(actualPins).anyMatch(pin -> pin.owner().equals(candidate.owner())
+                            && pin.snapshotToken().equals(candidate.snapshot()));
+                }
+                verify(indexes, serializer, indexId, compacted, 2, key("first", 17), key("second", 23));
             } finally {
                 registry.shutdown();
             }

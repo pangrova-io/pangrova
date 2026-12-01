@@ -333,3 +333,23 @@ scan set, V204 retains actual issuance/drain, and V205 requires every original
 member receipt. Existing FULL and affected-key data remain unchanged without
 backfilled proof. This does not activate a public Native route or physical
 data reclamation.
+
+V227 preserves all existing catalog declarations as SERVING and adds an
+immutable explicit PRIVATE_RETAINED_METADATA use to current descriptors and
+V35 history. An authoritative Paimon descriptor is verified by the installed
+private format host without a serving catalog handle; ordinary catalog
+visibility and startup validation remain unchanged. Lifecycle revisions and
+retired history preserve their original use, with no automatic conversion or
+public serving activation.
+
+V228 extends the original retained materialization ledger to private Iceberg
+APPEND_ONLY. Its exact two-member V2 scope contains an append range with both
+held endpoints and the original complete physical base snapshot. Old V1 FULL,
+affected-key and PARTITION_REPLACE receipts and rows remain unchanged. The
+existing positive original execution drain and exact three-member release
+protocol remain the only path to unpin the base reader. No public Native
+incremental activation or physical data reclamation is introduced.
+
+V229 records the immutable original physical-source owner in the existing scalar
+snapshot-pin ledger. Unknown historical pins remain held and do not authorize
+physical retirement.

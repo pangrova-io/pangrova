@@ -2,20 +2,20 @@ package org.pangrova.coordinator.indexing;
 
 import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
 import org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver;
 import org.pangrova.generation.api.exception.GenerationSourceUnqualifiedException;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.indexing.api.descriptor.IndexSchemaFingerprint;
-import org.pangrova.persistence.indexing.api.metadata.ScalarSourceAuthority;
 
 /** Exact connector selection and its independently validated physical owner, captured before a scalar build. */
 public final class ScalarSelectedSource {
     private final ConnectorReadSelection selection;
-    private final String ownerIdentity;
+    private final PhysicalSourceOwner physicalOwner;
 
-    private ScalarSelectedSource(ConnectorReadSelection selection, String ownerIdentity) {
+    private ScalarSelectedSource(ConnectorReadSelection selection, PhysicalSourceOwner physicalOwner) {
         this.selection = selection;
-        this.ownerIdentity = ScalarSourceAuthority.requireCanonicalOwner(ownerIdentity);
+        this.physicalOwner = java.util.Objects.requireNonNull(physicalOwner, "physicalOwner");
     }
 
     /** Captures the actual selected owner before any scalar artifact is built. */
@@ -42,15 +42,15 @@ public final class ScalarSelectedSource {
         if (source.state() == ReadSnapshotState.EMPTY && !source.sourceIdentity().equals(owner.identity())) {
             throw new IllegalStateException("Selected logical empty source differs from its physical owner");
         }
-        return new ScalarSelectedSource(source, owner.identity());
+        return new ScalarSelectedSource(source, owner);
     }
 
     public ConnectorReadSelection selection() {
         return selection;
     }
 
-    public String ownerIdentity() {
-        return ownerIdentity;
+    public PhysicalSourceOwner physicalOwner() {
+        return physicalOwner;
     }
 
     /** The actual selected immutable source and owner still agree at publication. */
@@ -60,7 +60,7 @@ public final class ScalarSelectedSource {
                 || !selection.snapshotId().equals(observed.selection.snapshotId())
                 || !selection.sourceIdentity().equals(observed.selection.sourceIdentity())
                 || !selection.schemaIdentity().equals(observed.selection.schemaIdentity())
-                || !ownerIdentity.equals(observed.ownerIdentity)) {
+                || !physicalOwner.equals(observed.physicalOwner)) {
             throw new GenerationSourceUnqualifiedException("Selected scalar source owner changed during build");
         }
     }

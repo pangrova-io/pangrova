@@ -42,6 +42,7 @@ import org.pangrova.indexing.api.enums.IndexState;
 import org.pangrova.indexing.api.enums.IndexType;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
 
 import java.nio.file.Path;
 import java.nio.file.Files;
@@ -205,9 +206,15 @@ class IndexGcIcebergPinIntegrationTest {
                         "a".repeat(64), 0, Long.toString(snapshot), 0, old, 0));
                 var directPin = connector.getMetadata(null).getIndexSupport().orElseThrow()
                         .getSnapshotPinProvider().orElseThrow();
-                directPin.pinSnapshot("cat", "db", "items", Long.toString(snapshot),
-                        new org.pangrova.connector.api.index.SnapshotPinOwner(
-                                descriptor.indexId(), 0, "attempt-1"));
+                var deferredPin = new DeferredSnapshotPinProvider(indexes, null, resolver);
+                var constructionOwner = new org.pangrova.connector.api.index.SnapshotPinOwner(
+                        descriptor.indexId(), 0, OWNER);
+                var physicalOwner = selectedOwner(indexes, resolver, descriptor);
+                deferredPin.pinScalarSnapshot("cat", "db", "items", Long.toString(snapshot),
+                        constructionOwner, physicalOwner);
+                deferredPin.markBuildDrained(constructionOwner, Long.toString(snapshot));
+                assertThat(new JdbcIndexBuildClaimRepository(dataSource).release(
+                        descriptor.indexId(), 0, OWNER)).isTrue();
                 indexes.dropIndex(descriptor.indexId(), old);
                 try (var connection = dataSource.getConnection(); var statement = connection.createStatement()) {
                     statement.execute("DELETE FROM security_grants WHERE privilege='SELECT'");
@@ -263,7 +270,8 @@ class IndexGcIcebergPinIntegrationTest {
                         descriptor -> new ConnectorCatalogHandle(descriptor, connector), null, null);
                 registry.register(new CatalogDescriptor("cat", CatalogType.CONNECTOR,
                         "iceberg", CatalogState.ACTIVE, Map.of(), "", Set.of("tenant-a")));
-                var provider = new DeferredSnapshotPinProvider(indexes, null, new ConnectorAccessorResolver(registry));
+                var resolver = new ConnectorAccessorResolver(registry);
+                var provider = new DeferredSnapshotPinProvider(indexes, null, resolver);
                 var direct = new IcebergMetadata(catalog, "cat").getIndexSupport().orElseThrow()
                         .getSnapshotPinProvider().orElseThrow();
                 Instant now = Instant.now().minusSeconds(2);
@@ -278,11 +286,14 @@ class IndexGcIcebergPinIntegrationTest {
                 var drained = new org.pangrova.connector.api.index.SnapshotPinOwner(
                         descriptor.indexId(), 0, java.util.UUID.randomUUID().toString());
                 assertThat(claims.tryClaim(descriptor.indexId(), 0, unknown.attemptId(), now)).isTrue();
-                provider.pinSnapshot("cat", "db", "items", token, unknown);
+                var physicalOwner = selectedOwner(indexes, resolver, descriptor);
+                provider.pinScalarSnapshot("cat", "db", "items", token, unknown, physicalOwner);
                 // Simulate a lost claim while its source-reading stack has not acknowledged drain.
                 assertThat(claims.release(descriptor.indexId(), 0, unknown.attemptId())).isTrue();
                 assertThat(claims.tryClaim(descriptor.indexId(), 0, drained.attemptId(), now)).isTrue();
-                provider.pinSnapshot("cat", "db", "items", token, drained);
+                provider.pinScalarSnapshot("cat", "db", "items", token, drained, physicalOwner);
+                assertThat(indexes.findScalarSnapshotPin(drained).orElseThrow().physicalOwner())
+                        .contains(physicalOwner);
                 provider.markBuildDrained(drained, token);
                 assertThat(provider.cleanupDrainedScalarPins(() -> true)).isZero();
                 assertThat(claims.release(descriptor.indexId(), 0, drained.attemptId())).isTrue();
@@ -315,8 +326,8 @@ class IndexGcIcebergPinIntegrationTest {
                 // be retried until its due timestamp, then the real connector retry is safe.
                 Instant previousAttempt = Instant.now().minus(java.time.Duration.ofMinutes(16));
                 indexes.markScalarSnapshotPinDrained(unknown, token, previousAttempt.minusSeconds(1));
-                assertThat(indexes.claimScalarSnapshotPinCleanup(unknown, previousAttempt)).isPresent();
-                assertThat(indexes.claimScalarSnapshotPinCleanup(unknown, previousAttempt.plusSeconds(1)))
+                assertThat(indexes.claimScalarSnapshotPinCleanup(unknown, physicalOwner, previousAttempt)).isPresent();
+                assertThat(indexes.claimScalarSnapshotPinCleanup(unknown, physicalOwner, previousAttempt.plusSeconds(1)))
                         .isEmpty();
                 assertThat(indexes.listScalarSnapshotPinCleanupCandidates(Instant.now(), 10))
                         .extracting(org.pangrova.persistence.indexing.api.metadata.ScalarSnapshotPins.ScalarPin::owner)
@@ -330,6 +341,13 @@ class IndexGcIcebergPinIntegrationTest {
                 connector.shutdown();
             }
         }
+    }
+
+    private static PhysicalSourceOwner selectedOwner(JdbcIndexMetadataStore indexes,
+            ConnectorAccessorResolver resolver, IndexDescriptor descriptor) {
+        var accessors = IndexSourceAuthority.forDescriptor(indexes, null, resolver, descriptor);
+        return accessors.validateSelectedSourceOwner(descriptor.catalogName(), accessors.selectScalarRead(descriptor))
+                .orElseThrow();
     }
 
     private static void publishGeneration(JdbcIndexMetadataStore indexes, String indexId,

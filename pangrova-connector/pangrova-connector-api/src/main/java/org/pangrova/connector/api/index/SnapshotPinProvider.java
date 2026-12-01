@@ -1,6 +1,7 @@
 package org.pangrova.connector.api.index;
 
 import org.pangrova.common.api.annotation.Experimental;
+import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
 
 import java.util.List;
 
@@ -35,6 +36,22 @@ public interface SnapshotPinProvider {
                              String tableName,
                              String snapshotToken,
                              SnapshotPinOwner owner);
+
+    /**
+     * Reserves a scalar construction pin for the admitted physical source.
+     * Providers may support ordinary acquisition without atomic owner qualification;
+     * that never confers release authority.
+     */
+    default void pinScalarSnapshot(String catalog, String schema, String table, String snapshot,
+            SnapshotPinOwner owner, PhysicalSourceOwner physicalOwner) {
+        throw new UnsupportedOperationException("Connector does not support scalar construction pins");
+    }
+
+    /** Releases only an exact physical owner; lack of owner-atomic mutation must retain the hold. */
+    default void unpinScalarSnapshot(String catalog, String schema, String table, String snapshot,
+            SnapshotPinOwner owner, PhysicalSourceOwner physicalOwner) {
+        throw new UnsupportedOperationException("Connector does not support incarnation-fenced scalar pin release");
+    }
 
     /**
      * Reserves a non-index durable hold with a physical table incarnation fence.

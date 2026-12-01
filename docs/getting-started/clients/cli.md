@@ -40,7 +40,7 @@ bin/pangrova-cli.sh --host localhost --port 8080
 | `--sql-session-revision <revision>` | — | Exact durable revision for selected SQL batch; requires `--file`, session ID and key |
 | `--idempotency-key <key>` | — | Retained caller key for session open or selected SQL batch |
 | `--sql-session-lifetime-ms <integer>` | — | Open-only lifetime, 1,000 through 86,400,000 milliseconds |
-| `--query-id <uuid>` | — | Accepted SET query identity, receipt action only |
+| `--query-id <id>` | — | Exact query identity for an accepted SET receipt (UUID) or query diagnostics |
 | `--timezone <zone>` / `--locale <tag>` | — | Optional timezone ID and BCP 47 locale, session open only |
 | `--query-timeout <duration>` | `30m` | Query deadline for status and result reads (for example `30s`, `5m`, `1h`) |
 | `--token <token>` | — | Bearer authentication; mutually exclusive with user/password |
@@ -50,6 +50,8 @@ bin/pangrova-cli.sh --host localhost --port 8080
 | `--ssl-trust-store <path>` / `--ssl-trust-store-password <password>` | — | JKS/PKCS12 trust-store settings for REST HTTPS only |
 | `--result-tls-root-ca <path>` | — | PEM result-channel trust roots; requires the actual endpoint to advertise TLS |
 | `--result-tls-certificate-chain <path>` / `--result-tls-private-key <path>` | — | PEM client certificate and key for result-channel mutual TLS; both and explicit result trust roots are required |
+| `--query-diagnostics-action <history/profile>` | — | Observe one exact query without recovering its receipt |
+| `--query-profile-source <current/history>` | — | Required for profile only; select actual current Coordinator or durable history |
 | `--dataset-action status` | — | Observe one exact logical Dataset version without opening a read |
 | `--dataset-catalog <name>` / `--dataset-schema <name>` / `--dataset-name <name>` | — | Explicit Dataset identity; all three required |
 | `--dataset-version <integer>` | — | Exact positive signed 64-bit version; no implicit latest selection |
@@ -75,6 +77,32 @@ or undecodable output is never displayed as a successful result.
 The `PANGROVA_COORDINATOR_URL` environment variable (for example
 `http://host:8080`) is parsed into `--host`/`--port` when those options are not
 given explicitly.
+
+### Observe query diagnostics
+
+```bash
+bin/pangrova-cli.sh --host coordinator.example.test --port 8443 --ssl true \
+  --token-env PANGROVA_TOKEN --query-diagnostics-action history --query-id "$QUERY_ID"
+
+bin/pangrova-cli.sh --host coordinator.example.test --port 8443 --ssl true \
+  --token-env PANGROVA_TOKEN --query-diagnostics-action profile --query-id "$QUERY_ID" \
+  --query-profile-source history
+```
+
+History returns only the exact query ID and recorded state. Profile requires an
+explicit source: `current` observes the selected Coordinator's retained profile;
+`history` reads durable audit history. The bounded JSON output preserves the
+audit totals, complete available task attempts, Native counters and execution
+graph, **omitting the original SQL text** from the profile document. The Java
+and Python APIs provide the complete authorized profile when needed.
+
+These are diagnostic observations, not assertions of physical drain or result
+access. A recorded failure remains a successful observation and exits zero.
+Missing or invalid responses exit nonzero without a success object. The CLI
+does not submit SQL, cancel a query, recover a receipt, or retry the diagnostic
+request. Use the detached query job status operation for a live owner-bound
+receipt instead. Other actions and batch options cannot be combined with
+these diagnostics.
 
 ### Observe a Dataset version
 

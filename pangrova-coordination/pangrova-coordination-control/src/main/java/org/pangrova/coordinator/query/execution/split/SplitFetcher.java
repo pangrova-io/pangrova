@@ -1,6 +1,9 @@
 package org.pangrova.coordinator.query.execution.split;
 
 import org.pangrova.execution.authority.MaterializationScanScope;
+import org.pangrova.execution.api.stage.MaterializationReadScope;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.common.crypto.Sha256Digests;
 import java.util.Optional;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -68,7 +71,7 @@ public final class SplitFetcher {
         if (sources.isEmpty()) return List.of();
         List<ConnectorSplit> allSplits = new ArrayList<>();
         enumerate(sources, registry, snapshotOverrides, queryOutputColumns, context, fileGranularity,
-                SplitSink.collecting(allSplits), context.snapshotReadFence());
+                SplitSink.collecting(allSplits), Optional.empty());
         return allSplits;
     }
 
@@ -82,12 +85,12 @@ public final class SplitFetcher {
             Map<String, Long> snapshotOverrides, List<String> queryOutputColumns,
             QuerySession context, FileGranularity fileGranularity, Consumer<ConnectorSplit> visitor) {
         enumerate(sources, registry, snapshotOverrides, queryOutputColumns, context, fileGranularity,
-                SplitSink.visiting(visitor), context.snapshotReadFence());
+                SplitSink.visiting(visitor), Optional.empty());
     }
 
     private static void enumerate(List<SplitSourceDescriptor> sources, CatalogRegistry registry,
             Map<String, Long> snapshotOverrides, List<String> queryOutputColumns, QuerySession context,
-            FileGranularity fileGranularity, SplitSink sink, Optional<QuerySession.SnapshotReadFence> retainedFence) {
+            FileGranularity fileGranularity, SplitSink sink, Optional<MaterializationScanScope> materialization) {
         if (sources.isEmpty()) return;
         if (registry == null) {
             throw new PangrovaException(PangrovaErrorCode.CONNECTOR_SPLIT_FETCH_FAILED,
@@ -100,7 +103,7 @@ public final class SplitFetcher {
             requireUninterruptedEnumeration();
             checkSplitFetchLimits(sink.count(), deadlineNanos);
             fetchConnectorSplits(desc, registry, snapshotOverrides, queryOutputColumns, context, sink,
-                    stage, retainedFence);
+                    stage, materialization);
         }
         requireUninterruptedEnumeration();
         checkSplitFetchLimits(sink.count(), deadlineNanos);
@@ -138,7 +141,7 @@ public final class SplitFetcher {
         scope.requireSession(session);
         List<ConnectorSplit> selected = new ArrayList<>();
         enumerate(sources, registry, session.sourceSnapshots(), columns, session, granularity,
-                SplitSink.collecting(selected), Optional.of(scope.fence()));
+                SplitSink.collecting(selected), Optional.of(scope));
         return toSplitWithPaths(selected);
     }
 
@@ -179,12 +182,13 @@ public final class SplitFetcher {
             SplitSourceDescriptor desc, CatalogRegistry registry,
             Map<String, Long> snapshotOverrides, List<String> queryOutputColumns,
             QuerySession context, SplitSink sink, SplitPlanningBudget stage,
-            Optional<QuerySession.SnapshotReadFence> retainedFence) {
-        var deployment = retainedFence.map(fence -> {
-            var selected = RetainedScanEvidence.require(fence, desc);
-            return RetainedCatalogDeployment.open(registry, desc.catalogName(), context.tenantId())
-                    .requireExpected(selected.catalogSha256());
-        });
+            Optional<MaterializationScanScope> materialization) {
+        var expectedCatalog = materialization.map(scope ->
+                RetainedScanEvidence.require(scope.readScope(), desc).catalogSha256())
+                .or(() -> context.snapshotReadFence().map(fence ->
+                        RetainedScanEvidence.require(fence, desc).catalogSha256()));
+        var deployment = expectedCatalog.map(expected -> RetainedCatalogDeployment
+                .open(registry, desc.catalogName(), context.tenantId()).requireExpected(expected));
         CatalogHandle catalog = deployment.map(RetainedCatalogDeployment::serving)
                 .orElseGet(() -> registry.getCatalog(desc.catalogName()));
         ConnectorSession session = SessionContextConverter.toConnectorSession(
@@ -199,6 +203,7 @@ public final class SplitFetcher {
             throw new PangrovaException(PangrovaErrorCode.CONNECTOR_SPLIT_FETCH_FAILED,
                     "Selected planning snapshot differs from execution selector: " + desc.qualifiedName());
         }
+        verifyAppend(materialization, desc, catalog, binding);
         ConnectorTableHandle tableHandle = binding.handle();
 
         java.util.Set<String> tableColumnSet = new java.util.LinkedHashSet<>(desc.tableColumns());
@@ -212,6 +217,7 @@ public final class SplitFetcher {
         if (binding.state() == org.pangrova.connector.api.enums.ReadSnapshotState.EMPTY
                 || desc.constraint() == Constraint.NONE) {
             metadata.validateReadBinding(session, binding);
+            verifyAppend(materialization, desc, catalog, binding);
             deployment.ifPresent(RetainedCatalogDeployment::verifyCurrent);
             return;
         }
@@ -231,8 +237,44 @@ public final class SplitFetcher {
                 stage.forSource(stage.remainingSplits() - sink.count(), fileGranularity));
         int previousCount = sink.count();
         drainSource(source, sink, stage.deadlineNanos(), nativeBinding::bind);
+        verifyAppend(materialization, desc, catalog, binding);
         deployment.ifPresent(RetainedCatalogDeployment::verifyCurrent);
         LOG.debug("event=splits_fetched table={} splitCount={}", desc.qualifiedName(), sink.count() - previousCount);
+    }
+
+    /** Reobserve the two actual provider holds and append proof before returning any admitted range splits. */
+    private static void verifyAppend(Optional<MaterializationScanScope> materialization,
+            SplitSourceDescriptor desc, CatalogHandle catalog, ConnectorReadSelection binding) {
+        var scope = materialization.flatMap(MaterializationScanScope::appendAuthority);
+        if (scope.isEmpty()) return;
+        var authority = scope.orElseThrow();
+        var member = RetainedScanEvidence.require(materialization.orElseThrow().readScope(), desc);
+        if (!(member instanceof MaterializationReadScope.AppendMember append)) return;
+        if (!authority.name().equals(append.name())
+                || !authority.target().source().catalog().equals(desc.catalogName())
+                || !authority.target().source().schema().equals(desc.schemaName())
+                || !authority.target().source().table().equals(desc.tableName())) {
+            throw new IllegalStateException("Append range differs from its admitted provider source");
+        }
+        var provider = catalog.getMaterializationSourceProvider().orElseThrow();
+        var before = provider.resolveExactSnapshot(authority.before());
+        var target = provider.resolveExactSnapshot(authority.target());
+        if (before.snapshotId().orElse(-1) != append.beforeSnapshot()
+                || !before.sourceIdentity().equals(append.beforeIdentity())
+                || target.snapshotId().orElse(-1) != append.selected().snapshot()
+                || !target.sourceIdentity().equals(append.selected().sourceIdentity())
+                || before.schemaIdentity().isEmpty() || !before.schemaIdentity().equals(target.schemaIdentity())
+                || !target.schemaIdentity().equals(binding.schemaIdentity())) {
+            throw new IllegalStateException("Append range lost its original exact retained endpoints");
+        }
+        var proof = provider.verify(authority.before(), authority.target(), authority.changeSet());
+        if (!proof.complete() || !proof.source().equals(authority.proof().source())
+                || proof.mode() != authority.proof().mode() || !proof.fromToken().equals(authority.proof().fromToken())
+                || !proof.toToken().equals(authority.proof().toToken())
+                || !proof.strategyVersion().equals(authority.proof().strategyVersion())
+                || !Sha256Digests.equalSha256(proof.proofFingerprint(), authority.proof().proofFingerprint())) {
+            throw new IllegalStateException("Append range lost its original verified connector proof");
+        }
     }
 
     private static ConnectorTableHandle applySnapshotOverride(

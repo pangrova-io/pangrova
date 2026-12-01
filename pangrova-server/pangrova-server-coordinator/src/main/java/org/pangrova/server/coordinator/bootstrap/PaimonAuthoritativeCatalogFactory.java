@@ -28,6 +28,9 @@ import org.pangrova.table.config.TableControlSettings;
 import org.pangrova.table.registration.TableRegistrations;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
+import org.pangrova.metadata.api.catalog.CatalogHandle;
+import org.pangrova.metadata.api.catalog.ConnectorHandleFactory;
+import org.pangrova.metadata.api.enums.CatalogDeploymentUse;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonCatalogAuthority;
@@ -101,6 +104,36 @@ public final class PaimonAuthoritativeCatalogFactory {
                 registrations));
     }
 
+    /** Compose ordinary serving handles with the actual installed private declaration verifier. */
+    public static ConnectorHandleFactory withPrivateMetadata(ConnectorHandleFactory serving,
+            Optional<PaimonAuthoritativeCatalogFactory> authoritative) {
+        Objects.requireNonNull(serving);
+        Objects.requireNonNull(authoritative);
+        return new ConnectorHandleFactory() {
+            @Override public CatalogHandle create(CatalogDescriptor descriptor) {
+                return serving.create(descriptor);
+            }
+
+            @Override public void verifyPrivateMetadata(CatalogDescriptor descriptor) {
+                authoritative.orElseThrow(() -> new IllegalStateException("No installed Paimon metadata authority"))
+                        .verifyPrivateMetadata(descriptor);
+            }
+        };
+    }
+
+    /** Verify an exact persisted declaration without constructing a serving connector or reading objects. */
+    private void verifyPrivateMetadata(CatalogDescriptor descriptor) {
+        if (descriptor.deploymentUse() != CatalogDeploymentUse.PRIVATE_RETAINED_METADATA) {
+            throw new IllegalArgumentException("Expected an explicit private retained metadata declaration");
+        }
+        var persisted = catalogs.getCatalogDescriptor(descriptor.name()).orElseThrow(
+                () -> new IllegalStateException("Authoritative Paimon catalog is unavailable"));
+        if (!descriptor.equals(persisted)) {
+            throw new IllegalStateException("Authoritative Paimon catalog deployment changed");
+        }
+        requireStorageDescriptor(persisted);
+    }
+
     /** Borrow the existing host authority for private Dataset qualification, not a serving catalog. */
     public PaimonSourceAuthority datasetSourceAuthority() {
         return new PaimonSourceAuthority() {
@@ -160,13 +193,16 @@ public final class PaimonAuthoritativeCatalogFactory {
 
     /** Select one current descriptor only; no mutable external catalog is opened. */
     public Catalog open(SourceCatalogDeployment deployment) {
-        var descriptor = current(deployment);
+        requireStorageDescriptor(current(deployment));
+        return new Catalog(deployment);
+    }
+
+    private static void requireStorageDescriptor(CatalogDescriptor descriptor) {
         CatalogStorageRoutingContract.validateRaw(descriptor.provider(), descriptor.properties());
         var root = descriptor.properties().getOrDefault("warehouse", "");
         if (!root.startsWith("s3://") && !root.startsWith("oss://")) {
             throw new IllegalArgumentException("Expected an exclusive Paimon object-storage warehouse");
         }
-        return new Catalog(deployment);
     }
 
     private CatalogDescriptor current(SourceCatalogDeployment deployment) {

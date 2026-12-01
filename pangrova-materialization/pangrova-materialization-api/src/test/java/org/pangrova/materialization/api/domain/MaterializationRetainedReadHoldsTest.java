@@ -1,5 +1,6 @@
 package org.pangrova.materialization.api.domain;
 
+import org.pangrova.execution.api.stage.MaterializationReadScope;
 import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.enums.ChangeSetMode;
 import org.pangrova.connector.api.materialization.SourceRef;
@@ -52,11 +53,11 @@ class MaterializationRetainedReadHoldsTest {
         var target = identity("file:/fixture/source");
         var base = identity("file:/fixture/base");
         var output = identity("file:/fixture/output");
-        var one = new MaterializationPlanAdmission.ReadEvidence(DIGEST,
-                List.of(new MaterializationPlanAdmission.SelectedSource("lake.hidden.base", 12, "base-identity", DIGEST)));
-        var both = new MaterializationPlanAdmission.ReadEvidence(DIGEST, List.of(
-                new MaterializationPlanAdmission.SelectedSource("lake.raw.events", 13, "target-identity", DIGEST),
-                new MaterializationPlanAdmission.SelectedSource("lake.hidden.base", 12, "base-identity", DIGEST)));
+        var one = new MaterializationReadScope(DIGEST,
+                List.of(new MaterializationReadScope.SnapshotMember("lake.hidden.base", 12, "base-identity", DIGEST)));
+        var both = new MaterializationReadScope(DIGEST, List.of(
+                new MaterializationReadScope.SnapshotMember("lake.raw.events", 13, "target-identity", DIGEST),
+                new MaterializationReadScope.SnapshotMember("lake.hidden.base", 12, "base-identity", DIGEST)));
         var interval = new ConnectorIntervalEvidence(ChangeSetMode.PARTITION_REPLACE, DIGEST, DIGEST, "fixture", true);
         var attempt = AttemptId.random();
         var owner = new Owner("fixture", "owner", "incarnation", 1);
@@ -72,6 +73,33 @@ class MaterializationRetainedReadHoldsTest {
                 Optional.of(interval), both, Optional.of(baseEvidence), outputEvidence))
                 .hasMessageContaining("Incremental evidence");
         assertThat(target).isNotEqualTo(base);
+    }
+
+    @Test
+    void appendScopeAndModeCannotBeSubstitutedForSnapshots() {
+        var scope = scope(RefreshKind.INCREMENTAL_APPEND_ONLY);
+        var hold = new MaterializationRetainedReadHolds(scope, members(scope));
+        assertThat(hold.selection(Role.BEFORE).readRelationKey()).isEmpty();
+        var target = hold.selection(Role.TARGET);
+        var base = hold.selection(Role.BASE_PHYSICAL);
+        var before = hold.selection(Role.BEFORE);
+        var targetRead = new MaterializationReadScope.SnapshotMember(target.readRelationKey().orElseThrow(),
+                target.selectedSnapshot(), target.sourceIdentity(), DIGEST);
+        var baseRead = new MaterializationReadScope.SnapshotMember(base.readRelationKey().orElseThrow(),
+                base.selectedSnapshot(), base.sourceIdentity(), DIGEST);
+        var range = new MaterializationReadScope.AppendMember(targetRead, before.selectedSnapshot(), before.sourceIdentity());
+        var read = new MaterializationReadScope(DIGEST, List.of(baseRead, range));
+        var wrongRead = new MaterializationReadScope(DIGEST, List.of(baseRead, targetRead));
+        var interval = new ConnectorIntervalEvidence(ChangeSetMode.APPEND_ONLY, DIGEST, DIGEST, "fixture", true);
+        var baseEvidence = new MaterializationPlanAdmission.BaseEvidence(base.selectedSnapshot(), base.identity());
+        var output = new MaterializationPlanAdmission.OutputEvidence(identity("file:/fixture/output"), DIGEST, DIGEST);
+        assertThat(new MaterializationPlanAdmission(scope.attempt(), scope.owner(), DIGEST, DIGEST, Optional.empty(),
+                Optional.of(interval), read, Optional.of(baseEvidence), output).read()).isEqualTo(read);
+        assertThatThrownBy(() -> new MaterializationPlanAdmission(scope.attempt(), scope.owner(), DIGEST, DIGEST,
+                Optional.empty(), Optional.of(interval), wrongRead, Optional.of(baseEvidence), output))
+                .hasMessageContaining("range member");
+        assertThatThrownBy(() -> new ConnectorIntervalEvidence(ChangeSetMode.APPEND_ONLY, DIGEST, DIGEST,
+                "fixture", false)).hasMessageContaining("mode");
     }
 
     private static Scope scope(RefreshKind kind) {

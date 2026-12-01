@@ -74,6 +74,29 @@ try-with-resources. Closing a partial result closes Flight and requests
 cancellation if its query is still active. `isBeforeFirst()` and `isLast()`
 are optional JDBC operations and are unsupported for the streaming cursor.
 
+### Native catalog metadata
+
+The JDBC driver's `getCatalogs`, `getSchemas`, `getTables` and `getColumns`
+use the same authenticated native SQL metadata authority as the Java and Python
+SDKs, not the open-catalog REST interoperability adapter. Explicit JDBC catalog
+arguments do not inherit connection-local catalog/schema defaults. Name patterns
+use case-sensitive JDBC percent, underscore and backslash-escape semantics.
+
+Metadata is returned as a bounded detached forward-only ResultSet. Each call
+has one monotonic budget derived from the configured request timeout. Native
+rows are consumed and the actual query is physically drained before another
+metadata query starts. Column discovery first drains the complete selected table
+manifest, then describes those tables in order; it never requires two slots.
+Each retained manifest and result is bounded to 4,096 rows and 16 MiB of logical
+metadata payload. An exceeded bound fails with SQLException and no partial result;
+narrow the catalog, schema, table or column selection.
+
+`getTables` exposes the supported TABLE relation type. The native DESCRIBE
+contract supplies column names and types, not nullability, defaults or all
+precision information. JDBC reports unknown fields as specified (including
+`columnNullableUnknown` and empty `IS_NULLABLE`) rather than inventing facts.
+The original column ordinal is preserved before applying the JDBC column pattern.
+
 ### Prepared Parameter Admission
 
 Supported prepared-statement setters accept only the actual one-based parameter

@@ -100,7 +100,7 @@ final class TrainingDatasetSourceRetention {
     /** The private source metadata authority is selected by the current tenant-visible format. */
     RetainedCatalogDeployment qualificationDeployment(QualifiedTableName name, ConnectorSession session) {
         String tenant = session.getProperties().get("tenant_id");
-        var descriptor = catalogs.requireVisibleDescriptor(name.catalog(), tenant);
+        var descriptor = catalogs.requireRetainedSourceDescriptor(name.catalog(), tenant);
         return "paimon".equals(descriptor.provider())
                 ? RetainedCatalogDeployment.openPaimonMetadata(catalogs, name.catalog(), tenant)
                 : deployment(name, session, null);

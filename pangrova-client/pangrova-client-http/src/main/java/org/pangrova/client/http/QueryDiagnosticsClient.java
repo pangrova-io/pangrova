@@ -1,5 +1,6 @@
 package org.pangrova.client.http;
 
+import com.fasterxml.jackson.core.StreamReadConstraints;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectReader;
@@ -18,9 +19,17 @@ import java.util.function.Consumer;
 /** Bounded diagnostic observations independent of a live query or its submission receipt. */
 public final class QueryDiagnosticsClient {
     private static final int MAX_HISTORY_BYTES = 64 * 1024;
+    private static final int MAX_PROFILE_BYTES = 16 * 1024 * 1024;
+    private static final int MAX_PROFILE_DEPTH = 64;
     private static final ObjectReader READER = JsonMapperFactory.reader().forType(JsonNode.class)
             .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
             .with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY);
+    private static final ObjectReader PROFILE_READER = profileReader();
+
+    /** Explicit source of a diagnostic profile, not a proof of a live owner or result grant. */
+    public enum ProfileSource {
+        CURRENT_COORDINATOR, DURABLE_HISTORY
+    }
 
     private final EndpointSelector routing;
     private final RetryableHttpExecutor executor;
@@ -41,17 +50,43 @@ public final class QueryDiagnosticsClient {
     public QueryHistoryStatus history(String queryId) {
         String id = QueryHistoryStatus.requireQueryId(queryId);
         String path = "/v1/query/" + UriComponents.encode(id) + "/state?history=true";
+        return decodeHistory(read(path, MAX_HISTORY_BYTES, "Query history"), id);
+    }
+
+    /** Reads the selected query's retained profile from the explicitly requested diagnostic source. */
+    public QueryProfileSnapshot profile(String queryId, ProfileSource source) {
+        String id = QueryHistoryStatus.requireQueryId(queryId);
+        Objects.requireNonNull(source, "Profile source");
+        String path = "/v1/query/profile/" + UriComponents.encode(id) + "/json";
+        if (source == ProfileSource.DURABLE_HISTORY) path += "?history=true";
+        byte[] body = read(path, MAX_PROFILE_BYTES, "Query profile");
+        try {
+            return new QueryProfileSnapshot(PROFILE_READER.readTree(body), id, source);
+        } catch (IOException | IllegalArgumentException invalidProfile) {
+            throw invalid(HttpStatusCodes.OK, "Query profile");
+        }
+    }
+
+    private byte[] read(String path, int maxBytes, String operation) {
         var selected = routing.current();
         var builder = HttpRequest.newBuilder(URI.create(selected.baseUrl() + path))
                 .timeout(timeout).GET().header("Accept", "application/json");
         headers.accept(builder);
         var response = executor.executeBounded(routing.bind(selected, builder.build()),
-                MAX_HISTORY_BYTES, BoundedHttpExchange.Purpose.QUERY_DIAGNOSTICS);
+                maxBytes, BoundedHttpExchange.Purpose.QUERY_DIAGNOSTICS);
         responses.checkBounded(response);
         if (response.statusCode() != HttpStatusCodes.OK) {
-            throw invalid(response.statusCode());
+            throw invalid(response.statusCode(), operation);
         }
-        return decodeHistory(response.body(), id);
+        return response.body();
+    }
+
+    private static ObjectReader profileReader() {
+        var mapper = JsonMapperFactory.create();
+        mapper.getFactory().setStreamReadConstraints(StreamReadConstraints.builder()
+                .maxNestingDepth(MAX_PROFILE_DEPTH).build());
+        return mapper.readerFor(JsonNode.class).with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                .with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY);
     }
 
     private static QueryHistoryStatus decodeHistory(byte[] body, String expectedId) {
@@ -60,16 +95,16 @@ public final class QueryDiagnosticsClient {
             if (node == null || !node.isObject() || node.size() != 2
                     || !node.path("query_id").isTextual() || !node.path("state").isTextual()
                     || !expectedId.equals(node.get("query_id").textValue())) {
-                throw invalid(HttpStatusCodes.OK);
+                throw invalid(HttpStatusCodes.OK, "Query history");
             }
             return new QueryHistoryStatus(expectedId, node.get("state").textValue());
         } catch (IOException | IllegalArgumentException failure) {
-            throw invalid(HttpStatusCodes.OK);
+            throw invalid(HttpStatusCodes.OK, "Query history");
         }
     }
 
-    private static PangrovaProtocolException invalid(int status) {
+    private static PangrovaProtocolException invalid(int status, String operation) {
         return new PangrovaProtocolException("INVALID_QUERY_DIAGNOSTICS_RESPONSE",
-                "Query history does not match the requested diagnostic contract", status);
+                operation + " does not match the requested diagnostic contract", status);
     }
 }

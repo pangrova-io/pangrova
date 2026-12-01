@@ -11,6 +11,8 @@ import org.pangrova.planner.security.RowFilterApplier;
 import org.pangrova.security.api.authorization.AccessControl;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.execution.api.stage.MaterializationReadScope;
+import org.pangrova.connector.api.metadata.table.SnapshotRange;
 import org.pangrova.execution.authority.MaterializationScanScope;
 import org.pangrova.materialization.api.enums.RefreshKind;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds;
@@ -160,23 +162,26 @@ final class MaterializationRetainedAdmission implements MaterializationInsertAdm
                 provider, Optional.of(base), Optional.empty());
     }
 
-    /** Unregistered exact partition-replacement cohort; production CTAS still calls only selectFull. */
-    static MaterializationRetainedAdmission qualifyPartition(ExecutionRequest request, QuerySession requester,
+    /** Unregistered exact connector interval cohort; production CTAS still calls only selectFull. */
+    static MaterializationRetainedAdmission qualifyInterval(ExecutionRequest request, QuerySession requester,
             CatalogRegistry catalogs, RuntimeAuthority runtime, MaterializationAdmissionEvidence.BaseRead base) {
-        if (runtime == null || request.attempt().refreshKind() != RefreshKind.INCREMENTAL_PARTITION_REPLACE
+        var kind = request.attempt().refreshKind();
+        if (runtime == null || (kind != RefreshKind.INCREMENTAL_PARTITION_REPLACE
+                && kind != RefreshKind.INCREMENTAL_APPEND_ONLY)
                 || request.retainedRead().isEmpty() || !requester.internalMaterializationExecution()
                 || requester.queryAuthority().isEmpty() || requester.snapshotReadFence().isPresent()) {
             throw MaterializationException.capabilityUnavailable(
-                    "Partition admission requires its original enrolled retained execution");
+                    "Connector interval admission requires its original enrolled retained execution");
         }
         requireDefiner(request, requester);
         var original = runtime.holds().find(request.attempt().id()).orElseThrow(() ->
-                MaterializationException.capabilityUnavailable("Partition retained read set is absent"));
+                MaterializationException.capabilityUnavailable("Connector interval retained read set is absent"));
         if (request.retainedRead().filter(original.reservation()::equals).isEmpty()
-                || original.reservation().scope().kind() != RefreshKind.INCREMENTAL_PARTITION_REPLACE
+                || original.reservation().scope().kind() != kind
                 || original.states().values().stream().anyMatch(state ->
                         state != MaterializationRetainedReadHoldStore.State.HELD)) {
-            throw MaterializationException.capabilityUnavailable("Partition retained read set is not fully held");
+            throw MaterializationException.capabilityUnavailable(
+                    "Connector interval retained read set is not fully held");
         }
         var reservation = original.reservation();
         var target = reservation.selection(Role.TARGET).expectedPin(reservation.scope());
@@ -186,7 +191,7 @@ final class MaterializationRetainedAdmission implements MaterializationInsertAdm
                 || reservation.selections().stream().anyMatch(member -> !provider.recognizesExactReadToken(
                         member.snapshot()))) {
             throw MaterializationException.capabilityUnavailable(
-                    "Partition admission requires original exact SDK tokens");
+                    "Connector interval admission requires original exact SDK tokens");
         }
         return new MaterializationRetainedAdmission(catalogs, runtime, request, requester, target, provider,
                 Optional.of(base), Optional.of(reservation));
@@ -216,7 +221,21 @@ final class MaterializationRetainedAdmission implements MaterializationInsertAdm
 
     Map<String, Long> selectors() {
         var selected = new java.util.HashMap<String, Long>();
-        qualified.reads().forEach((name, read) -> selected.put(name, read.snapshot()));
+        qualified.reads().forEach((name, read) -> {
+            if (read instanceof MaterializationReadScope.SnapshotMember snapshot) {
+                selected.put(name, snapshot.snapshot());
+            }
+        });
+        return Map.copyOf(selected);
+    }
+
+    Map<String, SnapshotRange> ranges() {
+        var selected = new java.util.HashMap<String, SnapshotRange>();
+        qualified.reads().forEach((name, read) -> {
+            if (read instanceof MaterializationReadScope.AppendMember append) {
+                selected.put(name, new SnapshotRange(append.beforeSnapshot(), append.selected().snapshot()));
+            }
+        });
         return Map.copyOf(selected);
     }
 
@@ -225,21 +244,22 @@ final class MaterializationRetainedAdmission implements MaterializationInsertAdm
         requireCurrent();
         if (!session.internalMaterializationExecution() || session.queryAuthority().isEmpty()
                 || session.snapshotReadFence().isPresent() || session.stageImportWrite().isPresent()
-                || session.sqlSessionAdmission().isPresent() || !session.sourceIncrementalRanges().isEmpty()
+                || session.sqlSessionAdmission().isPresent() || !session.sourceIncrementalRanges().equals(ranges())
                 || !session.queryId().equals(owner.executionId()) || !session.sourceSnapshots().equals(selectors())
                 || session.userIdentity() == null
                 || !request.attempt().definer().name().equals(session.userIdentity().principal())) {
             throw MaterializationException.fenceRejected(
                     "Qualified retained protected INSERT differs from its original owner");
         }
-        if (qualified.interval().isPresent()) requirePartitionReplan(session);
-        var fence = RetainedScanEvidence.captureInsertInput(qualified.reads(), protectedInsert, compiler);
+        if (qualified.interval().isPresent()) requireIntervalReplan(session);
+        var scope = RetainedScanEvidence.captureInsertInput(java.util.List.copyOf(qualified.reads().values()),
+                protectedInsert, compiler);
         var input = new MaterializationAdmissionEvidence.ProtectedInput(catalogs, session,
-                new MaterializationAdmissionEvidence.SnapshotInput(fence, protectedInsert, compiler),
+                new MaterializationAdmissionEvidence.ReadInput(scope, protectedInsert, compiler),
                 provider, target, base, roleHolds);
         return (handle, issued, authorization) -> {
             requireCurrent();
-            if (qualified.interval().isPresent()) requirePartitionReplan(session);
+            if (qualified.interval().isPresent()) requireIntervalReplan(session);
             var value = MaterializationAdmissionEvidence.capture(request.attempt(), request.plan().orElseThrow(), owner,
                     input, new MaterializationAdmissionEvidence.AllocatedOutput(handle, issued, authorization));
             if (!value.connectorInterval().equals(qualified.interval().map(
@@ -255,18 +275,27 @@ final class MaterializationRetainedAdmission implements MaterializationInsertAdm
                     request.attempt().definer().name(), request.attempt().candidateTable().qualifiedName(),
                     value.output().handleSha256(), new org.pangrova.protocol.rest.task.ExecutionOwnerIdentity(
                             owner.ownerId(), owner.ownerIncarnation(), owner.fencingToken()),
-                    request.attempt().fence().controlEpoch(), fence);
+                    request.attempt().fence().controlEpoch(), scope, appendAuthority());
         };
     }
 
+    private Optional<MaterializationScanScope.AppendAuthority> appendAuthority() {
+        var range = qualified.reads().values().stream()
+                .filter(MaterializationReadScope.AppendMember.class::isInstance).findFirst();
+        return range.map(member -> new MaterializationScanScope.AppendAuthority(member.name(),
+                base.orElseThrow().before(), target, request.plan().orElseThrow().changeSets().get(target.source()),
+                qualified.interval().orElseThrow().proof()));
+    }
+
     /** Replan from the actual original definition and pinned target, including base-only refreshes. */
-    private void requirePartitionReplan(QuerySession session) {
+    private void requireIntervalReplan(QuerySession session) {
         var plan = request.plan().orElseThrow();
         var proof = qualified.interval().orElseThrow().proof();
         var previous = base.orElseThrow();
         var member = roleHolds.orElseThrow().selection(Role.TARGET);
         var key = member.readRelationKey().orElseThrow();
-        var targetSession = session.withSourceSnapshots(Map.of(key, member.selectedSnapshot()));
+        var targetSession = session.withSourceIncrementalRanges(Map.of())
+                .withSourceSnapshots(Map.of(key, member.selectedSnapshot()));
         var definitionCompiler = runtime.definitionCompiler().apply(targetSession);
         var security = new SecurityPolicyApplier(
                 definitionCompiler, new AccessControlEnforcer(runtime.accessControl()),
@@ -277,7 +306,7 @@ final class MaterializationRetainedAdmission implements MaterializationInsertAdm
         if (authorized.policies().values().stream().anyMatch(policy -> policy.rowFilter().isPresent()
                 || policy.columnMasks().values().stream().anyMatch(Optional::isPresent))) {
             throw MaterializationException.capabilityUnavailable(
-                    "Partition definition has unqualified policy transforms");
+                    "Connector interval definition has unqualified policy transforms");
         }
         var original = authorized.plan();
         var expected = QuerySession.SnapshotReadFence.forSources(Map.of(key,
@@ -286,17 +315,22 @@ final class MaterializationRetainedAdmission implements MaterializationInsertAdm
                 Sha256Digests.sha256Hex(original.serializeValidated(definitionCompiler)));
         RetainedScanEvidence.requirePlan(expected, original, definitionCompiler);
         if (!original.isResultCacheSafe()) {
-            throw MaterializationException.capabilityUnavailable("Partition definition is not replay safe");
+            throw MaterializationException.capabilityUnavailable("Connector interval definition is not replay safe");
+        }
+        if (plan.kind() == RefreshKind.INCREMENTAL_APPEND_ONLY && !original.isAppendOnlyScanCompatible()) {
+            throw MaterializationException.capabilityUnavailable(
+                    "Append definition is not a replay-safe projection/filter");
         }
         var alignment = CoordinatorMaterializationPlanner.partitionAlignment(original);
         var context = new RefreshContext(request.definition(), Optional.of(previous.generation()),
                 request.attempt().sourceVector(), request.attempt().candidateTable(),
                 plan.changeSets(), Optional.of(proof), alignment);
-        var strategy = runtime.extensions().strategy(RefreshKind.INCREMENTAL_PARTITION_REPLACE.strategyId());
+        var strategy = runtime.extensions().strategy(plan.kind().strategyId());
         var replanned = strategy.plan(context);
         strategy.verify(replanned, proof);
         if (!replanned.equals(plan)) {
-            throw MaterializationException.fenceRejected("Original partition strategy differs from exact replan");
+            throw MaterializationException.fenceRejected(
+                    "Original connector interval strategy differs from exact replan");
         }
     }
 

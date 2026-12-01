@@ -1,14 +1,10 @@
 package org.pangrova.materialization.api.domain;
 
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.common.text.Utf8Order;
 import org.pangrova.connector.api.enums.ChangeSetMode;
+import org.pangrova.execution.api.stage.MaterializationReadScope;
 
-import java.io.ByteArrayOutputStream;
-import java.io.DataOutputStream;
-import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -16,12 +12,10 @@ import java.util.UUID;
 /** Original internal pre-dispatch evidence, not a write permission or another attempt lifecycle. */
 public record MaterializationPlanAdmission(AttemptId attempt, Owner owner, String sourceVectorHash,
         String strategyPlanSha256, Optional<String> affectedMembershipSha256,
-        Optional<ConnectorIntervalEvidence> connectorInterval, ReadEvidence read,
+        Optional<ConnectorIntervalEvidence> connectorInterval, MaterializationReadScope read,
         Optional<BaseEvidence> base, OutputEvidence output) {
 
-    private static final int MAX_SOURCE_NAME_BYTES = 2048;
     private static final int MAX_PHYSICAL_IDENTITY_BYTES = 8192;
-    private static final int MAX_READ_SCOPE_BYTES = 65536;
 
     public MaterializationPlanAdmission {
         Objects.requireNonNull(attempt, "attempt");
@@ -40,15 +34,19 @@ public record MaterializationPlanAdmission(AttemptId attempt, Owner owner, Strin
         }
         if (connectorInterval.isPresent()
                 && read.sources().size() != (connectorInterval.orElseThrow().targetRead() ? 2 : 1)) {
-            throw new IllegalArgumentException("Partition read scope does not match the verified interval");
+            throw new IllegalArgumentException("Read scope does not match the verified connector interval");
+        }
+        boolean append = connectorInterval.map(interval -> interval.mode() == ChangeSetMode.APPEND_ONLY).orElse(false);
+        if (append != read.sources().stream().anyMatch(MaterializationReadScope.AppendMember.class::isInstance)) {
+            throw new IllegalArgumentException("Append interval requires the exact admitted range member");
         }
     }
 
-    /** Exact verified connector interval for the partition strategy; affected-key keeps its own membership. */
+    /** Exact verified connector interval for partition and append strategies; affected-key keeps its own membership. */
     public record ConnectorIntervalEvidence(ChangeSetMode mode, String changeSetSha256, String proofSha256,
             String strategyVersion, boolean targetRead) {
         public ConnectorIntervalEvidence {
-            if (mode != ChangeSetMode.PARTITION_REPLACE) {
+            if (mode != ChangeSetMode.PARTITION_REPLACE && (mode != ChangeSetMode.APPEND_ONLY || !targetRead)) {
                 throw new IllegalArgumentException("Unsupported retained connector interval mode");
             }
             requireDigest(changeSetSha256);
@@ -64,56 +62,6 @@ public record MaterializationPlanAdmission(AttemptId attempt, Owner owner, Strin
             requireText(ownerId, 128);
             requireText(incarnation, 64);
             if (fencingToken <= 0) throw new IllegalArgumentException("Invalid execution fence");
-        }
-    }
-
-    /** Exact selected connector identity and deployment, not a current table name alone. */
-    public record SelectedSource(String name, long snapshot, String sourceIdentity, String catalogSha256) {
-        public SelectedSource {
-            requireText(name, MAX_SOURCE_NAME_BYTES);
-            requireText(sourceIdentity, MAX_PHYSICAL_IDENTITY_BYTES);
-            requireDigest(catalogSha256);
-            if (snapshot <= 0) throw new IllegalArgumentException("Invalid retained source snapshot");
-        }
-    }
-
-    /** Canonical, length-framed version 1 scope; bounded before serialization. */
-    public record ReadEvidence(String planSha256, List<SelectedSource> sources) {
-        public ReadEvidence {
-            requireDigest(planSha256);
-            if (sources.isEmpty() || sources.size() > 16) {
-                throw new IllegalArgumentException("Invalid selected source count");
-            }
-            sources = List.copyOf(sources.stream()
-                    .sorted((a, b) -> Utf8Order.compareUnsigned(a.name(), b.name())).toList());
-            if (sources.stream().map(SelectedSource::name).distinct().count() != sources.size()
-                    || canonical(sources).length > MAX_READ_SCOPE_BYTES) {
-                throw new IllegalArgumentException("Duplicate or oversized retained read scope");
-            }
-        }
-
-        public byte[] canonicalScope() { return canonical(sources); }
-
-        private static byte[] canonical(List<SelectedSource> sources) {
-            try (var bytes = new ByteArrayOutputStream(); var out = new DataOutputStream(bytes)) {
-                frame(out, "materialization-read-scope-v1");
-                out.writeInt(sources.size());
-                for (var source : sources) {
-                    frame(out, source.name());
-                    out.writeLong(source.snapshot());
-                    frame(out, source.sourceIdentity());
-                    frame(out, source.catalogSha256());
-                }
-                return bytes.toByteArray();
-            } catch (IOException impossible) {
-                throw new IllegalStateException("Cannot encode in-memory read scope", impossible);
-            }
-        }
-
-        private static void frame(DataOutputStream out, String text) throws IOException {
-            byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
-            out.writeInt(bytes.length);
-            out.write(bytes);
         }
     }
 

@@ -8,6 +8,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Optional;
 import java.util.Queue;
 import java.util.Set;
 import java.util.UUID;
@@ -22,6 +23,7 @@ import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.pangrova.connector.api.index.ColumnValueReader;
 import org.pangrova.connector.api.index.FileSystemAccessor;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
+import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -68,7 +70,7 @@ public final class IndexBuildCoordinator implements AutoCloseable {
         batchFlushSize = context.config().batchFlushSize();
     }
 
-    /** Submits a build without a mapping callback. */
+    /** Submits a standalone build without a mapping callback or durable pin ownership. */
     public CompletableFuture<IndexBuildResult> submitBuildTask(
             IndexDescriptor descriptor,
             List<DataFileInfo> dataFiles,
@@ -77,21 +79,47 @@ public final class IndexBuildCoordinator implements AutoCloseable {
         return submitBuildTask(descriptor, dataFiles, fileSystemAccessor, reader, null);
     }
 
-    /** Submits a build and streams completed mapping batches to the supplied callback. */
+    /** Submits a standalone build and streams completed mapping batches to the supplied callback. */
     public CompletableFuture<IndexBuildResult> submitBuildTask(
             IndexDescriptor descriptor,
             List<DataFileInfo> dataFiles,
             FileSystemAccessor fileSystemAccessor,
             ColumnValueReader reader,
             Consumer<List<BuildFileMapping>> mappingConsumer) {
+        return submitBuildTask(descriptor, dataFiles, fileSystemAccessor, reader, Optional.empty(), mappingConsumer);
+    }
+
+    /** Submits a scalar build with the actual original selected physical source. */
+    public CompletableFuture<IndexBuildResult> submitBuildTask(
+            IndexDescriptor descriptor,
+            List<DataFileInfo> dataFiles,
+            FileSystemAccessor fileSystemAccessor,
+            ColumnValueReader reader,
+            PhysicalSourceOwner physicalOwner,
+            Consumer<List<BuildFileMapping>> mappingConsumer) {
+        return submitBuildTask(descriptor, dataFiles, fileSystemAccessor, reader,
+                Optional.of(physicalOwner), mappingConsumer);
+    }
+
+    private CompletableFuture<IndexBuildResult> submitBuildTask(
+            IndexDescriptor descriptor,
+            List<DataFileInfo> dataFiles,
+            FileSystemAccessor fileSystemAccessor,
+            ColumnValueReader reader,
+            Optional<PhysicalSourceOwner> physicalOwner,
+            Consumer<List<BuildFileMapping>> mappingConsumer) {
         if (descriptor == null) {
             throw new IllegalArgumentException("descriptor must not be null");
+        }
+        if (context.snapshotPinProvider() instanceof ScalarSnapshotPinLifecycle && physicalOwner.isEmpty()) {
+            throw new IllegalArgumentException("Durable scalar build requires its selected physical owner");
         }
         BuildRequest request = new BuildRequest(
                 descriptor,
                 dataFiles == null ? List.of() : List.copyOf(dataFiles),
                 fileSystemAccessor,
                 reader,
+                physicalOwner,
                 mappingConsumer);
         BuildAttempt attempt = new BuildAttempt(request);
         attempt.future.whenComplete((result, failure) -> {
@@ -530,12 +558,14 @@ public final class IndexBuildCoordinator implements AutoCloseable {
     private void pinBuildSnapshot(BuildAttempt attempt, SnapshotPinOwner owner) {
         IndexDescriptor descriptor = attempt.request.descriptor();
         try {
-            context.snapshotPinProvider().pinSnapshot(
-                    descriptor.catalogName(),
-                    descriptor.schemaName(),
-                    descriptor.tableName(),
-                    descriptor.buildSnapshotId(),
-                    owner);
+            if (context.snapshotPinProvider() instanceof ScalarSnapshotPinLifecycle lifecycle) {
+                lifecycle.pinScalarSnapshot(descriptor.catalogName(), descriptor.schemaName(),
+                        descriptor.tableName(), descriptor.buildSnapshotId(), owner,
+                        attempt.request.physicalOwner().orElseThrow());
+            } else {
+                context.snapshotPinProvider().pinSnapshot(descriptor.catalogName(), descriptor.schemaName(),
+                        descriptor.tableName(), descriptor.buildSnapshotId(), owner);
+            }
         } catch (RuntimeException runtimeException) {
             LOG.error(
                     "event=index_build_pin_failed indexId={} snapshotId={} error={}",
@@ -591,6 +621,7 @@ public final class IndexBuildCoordinator implements AutoCloseable {
             List<DataFileInfo> dataFiles,
             FileSystemAccessor fileSystemAccessor,
             ColumnValueReader reader,
+            Optional<PhysicalSourceOwner> physicalOwner,
             Consumer<List<BuildFileMapping>> mappingConsumer) {}
 
     /** Owns cancellation intent and serializes it with this submission's terminal result. */

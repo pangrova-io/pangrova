@@ -46,7 +46,7 @@ Durable SQL Session Options:
   --sql-session-id <uuid>  Exact session identity for head, receipt, close or selected SQL
   --sql-session-lifetime-ms <milliseconds>
                            Open-only lifetime (1000 through 86400000)
-  --query-id <uuid>        Accepted SET query identity for the receipt action
+  --query-id <id>          Exact query ID (SET receipt or diagnostics action)
   --timezone <zone>        Optional timezone default for open
   --locale <tag>           Optional locale default for open
   --idempotency-key <key>  Retained key for open or selected SQL batch
@@ -65,6 +65,13 @@ Detached Query Job Options:
   --query-job-output <path>
                            Consume-only dedicated new Arrow IPC result file
                            Submit uses --file and optional exact session selection
+
+Query Diagnostics Options:
+  --query-diagnostics-action <history|profile>
+                           Observe one exact query's diagnostics (JSON stdout)
+  --query-id <id>          Exact query identity; no receipt recovery or SQL execution
+  --query-profile-source <current|history>
+                           Required for profile only; stdout omits the original SQL
 
 Dataset Metadata Options:
   --dataset-action status  Observe one exact logical Dataset version (JSON stdout)
