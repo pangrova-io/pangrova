@@ -931,7 +931,7 @@ pub extern "C" fn lance_ffi_last_error() -> *const c_char {
 /// Exact ABI implemented by this pinned Rust crate.
 #[no_mangle]
 pub extern "C" fn lance_ffi_abi_version() -> u32 {
-    14
+    15
 }
 
 // =============================================================================

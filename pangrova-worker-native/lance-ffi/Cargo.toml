@@ -25,6 +25,8 @@ futures = "0.3"
 prost = "0.13"
 prost-types = "0.13"
 sha2 = "0.10"
+# Use the same official HTTP-date decoder already locked by object_store.
+chrono = { version = "=0.4.39", default-features = false, features = ["clock"] }
 object_store = "0.10"
 # The already locked transport, with explicit no-proxy/no-redirect/no-retry policies
 # for scoped exact-generation reads. SigV4 stays in object_store::aws::AwsAuthorizer.

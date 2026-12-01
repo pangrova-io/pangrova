@@ -9,7 +9,7 @@ import hmac
 import urllib.parse
 
 
-def verify(headers, path, bucket, object_key, version, token="fixture-sts"):
+def verify(headers, path, bucket, object_key, version, token="fixture-sts", method="GET"):
     url = urllib.parse.urlsplit(path)
     pairs = urllib.parse.parse_qsl(url.query, keep_blank_values=True)
     query = dict(pairs)
@@ -42,9 +42,10 @@ def verify(headers, path, bucket, object_key, version, token="fixture-sts"):
         f"{name}:{headers[name].strip()}\n" for name in sorted(signed)
     )
     canonical_uri = urllib.parse.quote(f"/{bucket}/{object_key}", safe="/-_.~")
+    assert method in ("GET", "HEAD")
     canonical = "\n".join(
         [
-            "GET",
+            method,
             canonical_uri,
             canonical_query,
             canonical_headers,
@@ -66,5 +67,9 @@ def verify(headers, path, bucket, object_key, version, token="fixture-sts"):
     assert hmac.compare_digest(
         expected, hmac.new(key, signed_data, "sha256").hexdigest()
     )
-    assert headers["x-oss-range-behavior"] == "standard"
+    if method == "GET":
+        assert headers["x-oss-range-behavior"] == "standard"
+    else:
+        assert headers["Range"] is None
+        assert headers["x-oss-range-behavior"] is None
     assert headers["Accept-Encoding"] == "identity"

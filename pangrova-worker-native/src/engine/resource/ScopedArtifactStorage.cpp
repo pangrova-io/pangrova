@@ -69,6 +69,38 @@ class S3ScopedObjectVersionReader final : public ScopedObjectVersionReader {
     }
   }
 
+  ObservedObjectStat statExact(const ScopedRangeReadContext& context) const override {
+    if (!context.stopped || !context.beforeCall || context.deadline == ScopedRangeReadContext::Clock::time_point::max()) {
+      throw ScopedRangeReadError(RangeStatus::UNSUPPORTED);
+    }
+    if (context.stopped()) throw ScopedRangeReadError(RangeStatus::REVOKED);
+    const auto until = std::min(context.deadline, ScopedRangeReadContext::Clock::now() + std::chrono::seconds(30));
+    if (ScopedRangeReadContext::Clock::now() >= until) throw ScopedRangeReadError(RangeStatus::DEADLINE);
+    context.beforeCall();
+    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+        until - ScopedRangeReadContext::Clock::now()).count();
+    if (remaining <= 0) throw ScopedRangeReadError(RangeStatus::DEADLINE);
+    LanceCObjectStat observed{};
+    const auto status = lance_ffi_version_reader_stat(reader_.get(), static_cast<uint64_t>(remaining), &observed);
+    switch (status) {
+      case LANCE_C_STAT_OK: break;
+      case LANCE_C_STAT_DEADLINE: throw ScopedRangeReadError(RangeStatus::DEADLINE);
+      case LANCE_C_STAT_AUTHORIZATION: throw ScopedRangeReadError(RangeStatus::AUTHORIZATION);
+      case LANCE_C_STAT_RESPONSE: throw ScopedRangeReadError(RangeStatus::RESPONSE);
+      default: throw ScopedRangeReadError(RangeStatus::TRANSPORT);
+    }
+    if (observed.version_len == 0 || observed.version_len > PANGROVA_LANCE_STAT_MAX_VERSION_BYTES ||
+        observed.etag_len > PANGROVA_LANCE_STAT_MAX_ETAG_BYTES) {
+      throw ScopedRangeReadError(RangeStatus::RESPONSE);
+    }
+    std::optional<std::string> etag;
+    if (observed.etag_len) {
+      etag.emplace(reinterpret_cast<const char*>(observed.etag), observed.etag_len);
+    }
+    return ObservedObjectStat(std::string(reinterpret_cast<const char*>(observed.version), observed.version_len),
+        observed.size, std::chrono::sys_seconds{std::chrono::seconds{observed.last_modified_seconds}}, std::move(etag));
+  }
+
  private:
   const SourceReaderHandle reader_;
 };

@@ -10,10 +10,12 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 
 #include "engine/resource/TaskObjectReadBudget.h"
 #include "engine/resource/ScopedObjectVersionReader.h"
+#include "engine/resource/ScopedTaskReadDeadline.h"
 
 namespace pangrova::resource {
 
@@ -91,6 +93,58 @@ class StorageReadLease final : public std::enable_shared_from_this<StorageReadLe
     return reserve(bytes, until, TaskObjectReadBudget::Operation::PAYLOAD);
   }
 
+  // One explicit metadata-only observation through the original scoped
+  // reader. It shares the task/credential drain fences and call limit with
+  // range reads; neither the object size nor HEAD headers charge payload.
+  // Re-admission must name the task's already anchored original deadline.
+  ObservedObjectStat statExact(const ScopedObjectVersionReader& reader, std::string_view expectedVersion,
+      uint64_t expectedSize, uint64_t deadlineEpochMs, Deadline until) {
+    if (expectedVersion.empty() || expectedVersion.size() > 1024 || expectedVersion == "null" ||
+        std::any_of(expectedVersion.begin(), expectedVersion.end(), [](unsigned char c) {
+          return c <= 32 || c == 127;
+        })) {
+      throw std::invalid_argument("Exact object stat requires the original provider version");
+    }
+    const auto task = budget_->requireExactReadDeadline(deadlineEpochMs);
+    const auto taskUntil = task ? task->callDeadline() : std::nullopt;
+    if (!taskUntil) throw ScopedRangeReadError(RangeStatus::DEADLINE);
+    auto reservation = reserve(0, std::min(until, *taskUntil), TaskObjectReadBudget::Operation::METADATA);
+    const auto currentStatus = [&] {
+      const auto status = reservation.status();
+      if (status != RangeStatus::OK) return status;
+      return task->callDeadline() ? RangeStatus::OK : RangeStatus::DEADLINE;
+    };
+    const auto checkpoint = [&] {
+      const auto status = currentStatus();
+      if (status != RangeStatus::OK) throw ScopedRangeReadError(status);
+    };
+    checkpoint();
+    bool started = false;
+    ScopedRangeReadContext context;
+    context.deadline = reservation.deadline();
+    context.stopped = [&] { return currentStatus() != RangeStatus::OK; };
+    context.beforeCall = [&] {
+      checkpoint();
+      reservation.startCall();
+      started = true;
+    };
+    try {
+      auto observed = reader.statExact(context);
+      if (!started || observed.version != expectedVersion || observed.size != expectedSize ||
+          (observed.etag && !validEtag(*observed.etag))) {
+        throw ScopedRangeReadError(RangeStatus::RESPONSE);
+      }
+      // Record the genuine joined positive response before a late owner stop
+      // can suppress the returned metadata. No payload bytes were consumed.
+      reservation.completeCall(0);
+      checkpoint();
+      return observed;
+    } catch (const ScopedRangeReadError&) {
+      checkpoint();
+      throw;
+    }
+  }
+
   // Establish a provider-local reader under the *same* credential and task
   // drain owner as its range reads. The factory may construct local signing
   // state but must not perform I/O. An unsuccessful opening destroys any
@@ -113,6 +167,10 @@ class StorageReadLease final : public std::enable_shared_from_this<StorageReadLe
   }
 
  private:
+  static bool validEtag(std::string_view etag) {
+    return !etag.empty() && etag.size() <= 4096 && etag != "*" &&
+        std::none_of(etag.begin(), etag.end(), [](unsigned char c) { return c < 32 || c == 127; });
+  }
   static void requireActive(const Reservation& reservation) {
     const auto status = reservation.status();
     if (status != RangeStatus::OK) throw ScopedRangeReadError(status);

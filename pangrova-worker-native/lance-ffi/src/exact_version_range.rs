@@ -1,15 +1,34 @@
 //! Shared scoped exact-version range transport. The existing object_store
 //! provider resolves the URL and signs requests; reqwest supplies explicit
 //! one-attempt, bounded response policy. Never interprets OSS as S3.
+use chrono::DateTime;
 use object_store::aws::{AmazonS3, AwsAuthorizer, AwsCredential};
 use object_store::path::Path;
 use object_store::signer::Signer;
 use reqwest::{header, Client, Method, StatusCode};
 use sha2::{Digest, Sha256};
-use std::{sync::Arc, time::Duration};
+use std::{sync::Arc, time::{Duration, Instant}};
 use url::Url;
 
 pub(crate) const MAX_RANGE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_STAT_HEADER_BYTES: usize = 16 * 1024;
+pub(crate) const MAX_STAT_VERSION_BYTES: usize = 1024;
+pub(crate) const MAX_STAT_ETAG_BYTES: usize = 4096;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ExactStatFailure {
+    Transport,
+    Deadline,
+    Authorization,
+    Response,
+}
+
+pub(crate) struct ExactVersionStat {
+    pub version: String,
+    pub size: u64,
+    pub last_modified_seconds: i64,
+    pub etag: Option<String>,
+}
 
 pub(crate) struct ExactVersionReader {
     client: Client,
@@ -78,6 +97,71 @@ impl ExactVersionReader {
             version: version.to_owned(),
             object_size,
         })
+    }
+
+    // Same original signed object/credential/route as range GET. A positive
+    // HEAD is a distinct operation, never a current-version lookup or empty GET.
+    pub(crate) async fn stat(&self, timeout: Duration) -> Result<ExactVersionStat, ExactStatFailure> {
+        let timeout = timeout.min(Duration::from_secs(30));
+        let start = Instant::now();
+        if timeout.is_zero() {
+            return Err(ExactStatFailure::Deadline);
+        }
+        let mut request = self.client
+            .head(self.url.clone())
+            .header(header::ACCEPT_ENCODING, "identity")
+            .build()
+            .map_err(|_| ExactStatFailure::Transport)?;
+        AwsAuthorizer::new(&self.credential, "s3", &self.region).authorize(&mut request, None);
+        let remaining = timeout.checked_sub(start.elapsed()).filter(|value| !value.is_zero())
+            .ok_or(ExactStatFailure::Deadline)?;
+        *request.timeout_mut() = Some(remaining);
+        let response = self.client.execute(request).await.map_err(|failure| {
+            if failure.is_timeout() { ExactStatFailure::Deadline } else { ExactStatFailure::Transport }
+        })?;
+        match response.status() {
+            StatusCode::OK => (),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return Err(ExactStatFailure::Authorization),
+            _ => return Err(ExactStatFailure::Response),
+        }
+        // HEAD has no response payload. Content-Length is the original full
+        // object size, not a range/body allocation. Only actual headers become
+        // observed metadata; do not use the issued receipt as the response.
+        let headers = response.headers();
+        let accepted_header_bytes = headers.iter().fold(0usize, |bytes, (name, value)| {
+            bytes.saturating_add(name.as_str().len()).saturating_add(value.as_bytes().len())
+        });
+        if accepted_header_bytes > MAX_STAT_HEADER_BYTES
+            || headers.contains_key(header::CONTENT_RANGE)
+            || headers.contains_key(header::TRANSFER_ENCODING)
+            || headers.get_all(header::CONTENT_ENCODING).iter().count() > 1
+            || headers.get(header::CONTENT_ENCODING)
+                .is_some_and(|value| value.as_bytes() != b"identity")
+        {
+            return Err(ExactStatFailure::Response);
+        }
+        let version = stat_header(headers, "x-amz-version-id", MAX_STAT_VERSION_BYTES)?;
+        let length = stat_header(headers, "content-length", 20)?;
+        if !length.bytes().all(|value| value.is_ascii_digit()) {
+            return Err(ExactStatFailure::Response);
+        }
+        let size = length.parse::<u64>().map_err(|_| ExactStatFailure::Response)?;
+        if version != self.version.as_str() || size != self.object_size {
+            return Err(ExactStatFailure::Response);
+        }
+        let modified = stat_header(headers, "last-modified", 128)?;
+        let last_modified_seconds = DateTime::parse_from_rfc2822(modified)
+            .map_err(|_| ExactStatFailure::Response)?.timestamp();
+        let etag = if headers.contains_key(header::ETAG) {
+            let observed = stat_header(headers, "etag", MAX_STAT_ETAG_BYTES)?;
+            if observed == "*" {
+                return Err(ExactStatFailure::Response);
+            }
+            Some(observed.to_owned())
+        } else {
+            None
+        };
+        Ok(ExactVersionStat { version: version.to_owned(), size, last_modified_seconds, etag })
     }
 
     // The destination belongs to the synchronous caller, remains live until
@@ -152,6 +236,16 @@ fn single_header<'a>(headers: &'a header::HeaderMap, name: &str) -> Option<&'a [
         return None;
     }
     Some(value.as_bytes())
+}
+
+fn stat_header<'a>(headers: &'a header::HeaderMap, name: &str, maximum: usize)
+    -> Result<&'a str, ExactStatFailure> {
+    let value = single_header(headers, name).ok_or(ExactStatFailure::Response)?;
+    let text = std::str::from_utf8(value).map_err(|_| ExactStatFailure::Response)?;
+    if text.is_empty() || text.len() > maximum || text.chars().any(char::is_control) {
+        return Err(ExactStatFailure::Response);
+    }
+    Ok(text)
 }
 
 // Same canonical filesystem route as ObjectLocation.revisionScopeSha256.
@@ -286,6 +380,27 @@ mod tests {
             signature.contains("signedheaders=accept-encoding;") && signature.contains(";range;")
         );
     }
+    fn stat_request(client: &mut BufReader<TcpStream>) {
+        let mut headers = String::new();
+        loop {
+            let mut line = String::new();
+            assert_ne!(client.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" { break; }
+            headers.push_str(&line);
+        }
+        assert!(headers.starts_with(
+            "HEAD /bucket/warehouse/file.parquet?versionId=old%2Bversion%2F%3D HTTP/1.1"
+        ));
+        let lower = headers.to_ascii_lowercase();
+        assert!(lower.contains("accept-encoding: identity\r\n"));
+        assert!(!lower.contains("\r\nrange:"));
+        assert!(lower.contains("authorization: aws4-hmac-sha256 credential=fixture-access/"));
+        assert!(lower.contains("/test-region/s3/aws4_request"));
+        assert!(lower.contains("x-amz-security-token: fixture-session\r\n"));
+        assert!(lower.lines().find(|line| line.starts_with("authorization: "))
+            .unwrap().contains("signedheaders=accept-encoding;"));
+    }
+
     fn store(listener: &TcpListener) -> AmazonS3 {
         AmazonS3Builder::new()
             .with_bucket_name("bucket")
@@ -312,6 +427,100 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    #[test]
+    fn exact_stat_observes_original_large_object_and_reuses_same_reader_for_ranges() {
+        let listener = listener();
+        let store = store(&listener);
+        let server = thread::spawn(move || {
+            let mut head = BufReader::new(accept(&listener));
+            stat_request(&mut head);
+            write!(head.get_mut(), "HTTP/1.1 200 OK\r\nContent-Length: {SIZE}\r\nx-amz-version-id: {VERSION}\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nETag: \"original-etag\"\r\nConnection: close\r\n\r\n").unwrap();
+            drop(head);
+            let mut get = BufReader::new(accept(&listener));
+            request(&mut get, OFFSET);
+            write!(get.get_mut(), "HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nContent-Range: bytes {OFFSET}-{}/{SIZE}\r\nx-amz-version-id: {VERSION}\r\nConnection: close\r\n\r\nold!", OFFSET+3).unwrap();
+        });
+        runtime().block_on(async {
+            let reader = reader(&store).await;
+            let actual = reader.stat(Duration::from_secs(3)).await.unwrap();
+            assert_eq!(actual.version, VERSION);
+            assert_eq!(actual.size, SIZE);
+            assert_eq!(actual.last_modified_seconds, 1445412480);
+            assert_eq!(actual.etag.as_deref(), Some("\"original-etag\""));
+            let mut output = [0; 4];
+            reader.read(OFFSET, &mut output).await.unwrap();
+            assert_eq!(output, *b"old!");
+        });
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn exact_stat_requires_positive_historical_version_size_and_actual_timestamp() {
+        for (status, headers, expected) in [
+            ("200 OK", format!("Content-Length: {SIZE}\r\nx-amz-version-id: newer\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT"), ExactStatFailure::Response),
+            ("200 OK", format!("Content-Length: 4\r\nx-amz-version-id: {VERSION}\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT"), ExactStatFailure::Response),
+            ("200 OK", format!("Content-Length: {SIZE}\r\nx-amz-version-id: {VERSION}"), ExactStatFailure::Response),
+            ("403 Forbidden", "Content-Length: 0".into(), ExactStatFailure::Authorization),
+            ("404 Not Found", "Content-Length: 0".into(), ExactStatFailure::Response),
+        ] {
+            let listener = listener();
+            let store = store(&listener);
+            let server = thread::spawn(move || {
+                let mut client = BufReader::new(accept(&listener));
+                stat_request(&mut client);
+                write!(client.get_mut(), "HTTP/1.1 {status}\r\n{headers}\r\nConnection: close\r\n\r\n").unwrap();
+            });
+            runtime().block_on(async {
+                let reader = reader(&store).await;
+                assert!(matches!(reader.stat(Duration::from_secs(3)).await, Err(failure) if failure == expected));
+            });
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn exact_stat_uses_the_call_timeout_and_does_not_retry() {
+        let listener = listener();
+        let store = store(&listener);
+        let server = thread::spawn(move || {
+            let mut client = BufReader::new(accept(&listener));
+            stat_request(&mut client);
+            // Legitimate retained-object metadata response is delayed beyond
+            // its admitted call deadline. Do not open a second connection.
+            thread::sleep(Duration::from_millis(600));
+            let _ = write!(client.get_mut(), "HTTP/1.1 200 OK\r\nContent-Length: {SIZE}\r\nx-amz-version-id: {VERSION}\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nConnection: close\r\n\r\n");
+            thread::sleep(Duration::from_millis(100));
+            assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        });
+        runtime().block_on(async {
+            let reader = reader(&store).await;
+            assert!(matches!(reader.stat(Duration::from_millis(300)).await, Err(ExactStatFailure::Deadline)));
+        });
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn exact_stat_zero_size_and_optional_etag_are_real_metadata_not_empty_range() {
+        let listener = listener();
+        let store = store(&listener);
+        let server = thread::spawn(move || {
+            let mut client = BufReader::new(accept(&listener));
+            stat_request(&mut client);
+            write!(client.get_mut(), "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nx-amz-version-id: {VERSION}\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nConnection: close\r\n\r\n").unwrap();
+        });
+        runtime().block_on(async {
+            let reader = ExactVersionReader::s3(
+                &store, &Path::parse("warehouse/file.parquet").unwrap(), "test-region", VERSION, 0
+            ).await.unwrap();
+            assert!(matches!(reader.stat(Duration::ZERO).await, Err(ExactStatFailure::Deadline)));
+            let actual = reader.stat(Duration::from_secs(3)).await.unwrap();
+            assert_eq!((actual.size, actual.version.as_str()), (0, VERSION));
+            assert_eq!(actual.last_modified_seconds, 1445412480);
+            assert!(actual.etag.is_none());
+        });
+        server.join().unwrap();
     }
 
     #[test]

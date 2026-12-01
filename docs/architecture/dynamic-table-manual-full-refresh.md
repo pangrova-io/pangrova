@@ -416,7 +416,12 @@ A failure before execution leaves the exact retained allocation to the
 positive execution-drain and release protocol; an ambiguous data-plane
 failure continues to quarantine the candidate. Even a positive zero-task
 allocation receipt does not authorize deleting a physical candidate.
-The exact original role remains protected while that candidate is
-quarantined under the current release contract. The public runtime does
-not select this private qualified allocation until actual Native execution
-qualification is complete.
+The exact original role may be released while the candidate remains
+quarantined only when the original immutable allocation-only drain proves
+that all original roles were positively held and the protected plan was
+never admitted. The original quarantined candidate generation and write
+capability must still match. This is source retention settlement, not
+candidate settlement: admitted or uncertain executions remain held and a
+quarantined candidate is not eligible for collection. The public runtime
+does not select this private qualified allocation until actual Native
+execution qualification is complete.

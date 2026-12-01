@@ -107,16 +107,24 @@ std::string identity(const DataSplit& split, const ExactObjectRevisionRef& recei
     frame(input, value);
   }
   frame(input, std::to_string(receipt.size_bytes()));
+  // Iceberg v1 bytes are unchanged. The retained Paimon cohort additionally
+  // commits its exact physical schema/row/partition declaration.
+  if (split.connector_id() == "paimon") {
+    frame(input, "paimon-append-whole-file-v1");
+    frame(input, split.file_detail().SerializeAsString());
+    frame(input, std::to_string(split.partition_values_size()));
+    for (const auto& value : split.partition_values()) frame(input, value.SerializeAsString());
+  }
   return std::string(kExactSourceSplitIdPrefix) + hex(digest(input));
 }
-}  // namespace
 
-ExactSourceIdentity requireExactSourceIdentity(const DataSplit& split) {
+const ExactObjectRevisionRef& requireSourceReceipt(const DataSplit& split,
+    std::string_view connector, const char* message) {
   const auto& catalog = split.catalog();
   const auto& fingerprint = catalog.configuration_fingerprint();
   const auto& receipt = split.exact_source_revision();
   if (!split.has_catalog() || !split.has_exact_source_revision()
-      || split.connector_id() != "iceberg" || catalog.connector_provider() != "iceberg"
+      || split.connector_id() != connector || catalog.connector_provider() != connector
       || !nonblank(catalog.catalog_name()) || !nonblank(catalog.catalog_incarnation_id())
       || catalog.catalog_revision() == 0 || catalog.catalog_revision() > INT64_MAX
       || fingerprint.algorithm() != Checksum::ALGORITHM_SHA256 || fingerprint.digest().size() != 32
@@ -127,8 +135,144 @@ ExactSourceIdentity requireExactSourceIdentity(const DataSplit& split) {
       || receipt.scope_sha256().size() != 32 || !receipt.has_size_bytes()
       || !bounded(receipt.version_id(), 1024) || receipt.version_id() == "null"
       || receipt.version_id().find(' ') != std::string::npos) {
-    throw std::invalid_argument("Exact source receipt requires its Iceberg storage deployment");
+    throw std::invalid_argument(message);
   }
+  return receipt;
+}
+
+std::string requireReceiptIdentity(const DataSplit& split, const ExactObjectRevisionRef& receipt) {
+  const auto [bucket, key] = objectLocation(receipt.provider(), split.opaque_location(), false);
+  (void)bucket;
+  if (key != receipt.object_key()) throw std::invalid_argument("Exact source key differs from its provider URI");
+  const auto expected = identity(split, receipt);
+  if (split.split_id().size() != expected.size()
+      || CRYPTO_memcmp(split.split_id().data(), expected.data(), expected.size()) != 0) {
+    throw std::invalid_argument("Exact source identity differs from its retained original version");
+  }
+  return expected;
+}
+
+// Java String.isBlank uses Character.isWhitespace, not every Unicode
+// space separator. Match that finite UTF-8 set for this canonical cohort.
+bool javaBlank(std::string_view value) {
+  constexpr std::array<std::string_view, 15> whitespace{
+      "\xE1\x9A\x80",
+      "\xE2\x80\x80", "\xE2\x80\x81", "\xE2\x80\x82", "\xE2\x80\x83",
+      "\xE2\x80\x84", "\xE2\x80\x85", "\xE2\x80\x86", "\xE2\x80\x88",
+      "\xE2\x80\x89", "\xE2\x80\x8A", "\xE2\x80\xA8", "\xE2\x80\xA9",
+      "\xE2\x81\x9F", "\xE3\x80\x80"};
+  while (!value.empty()) {
+    const auto first = static_cast<unsigned char>(value.front());
+    if (first == 0x20 || (first >= 9 && first <= 13) || (first >= 0x1c && first <= 0x1f)) {
+      value.remove_prefix(1);
+    } else {
+      auto found = std::find_if(whitespace.begin(), whitespace.end(),
+          [&](std::string_view codepoint) { return value.starts_with(codepoint); });
+      if (found == whitespace.end()) return false;
+      value.remove_prefix(found->size());
+    }
+  }
+  return true;
+}
+
+[[noreturn]] void unsupportedPaimon() {
+  throw std::invalid_argument("Exact Paimon source requires its whole append-only Parquet file "
+      "without schema changes, merge, deletes or dependent sidecars");
+}
+
+// These accepted shapes contain no map entries. Reconstruct the exact
+// canonical messages, including presence of empty nested messages, just
+// like the Java contract; extra or unknown fields must not survive.
+template <typename Message>
+bool sameShape(const Message& actual, const Message& expected) {
+  return actual.SerializeAsString() == expected.SerializeAsString();
+}
+
+void requirePaimonScan(const PhysicalFileScanDetail& scan) {
+  if (scan.physical_rows() > INT64_MAX || scan.file_schema_id() > INT64_MAX) unsupportedPaimon();
+  PhysicalFileScanDetail expected;
+  expected.set_physical_rows(scan.physical_rows());
+  expected.set_row_start(0);
+  expected.set_row_end(scan.physical_rows());
+  expected.set_file_schema_id(scan.file_schema_id());
+  expected.mutable_schema_evolution();
+  if (!sameShape(scan, expected)) unsupportedPaimon();
+}
+
+void requirePaimonAppend(const DataSplit& split, const PaimonSplitDetail& paimon) {
+  if (paimon.snapshot_id() <= 0 || split.source_snapshot() != std::to_string(paimon.snapshot_id())
+      || paimon.lsm_levels_size() != 1) unsupportedPaimon();
+  PaimonSplitDetail expected;
+  expected.set_read_mode(PAIMON_READ_MODE_APPEND);
+  expected.set_bucket_id(paimon.bucket_id());
+  expected.set_snapshot_id(paimon.snapshot_id());
+  expected.set_merge_engine(PAIMON_MERGE_ENGINE_DEDUPLICATE);
+  expected.set_changelog_producer(PAIMON_CHANGELOG_PRODUCER_NONE);
+  expected.mutable_merge_policy();
+  *expected.add_lsm_levels() = paimon.lsm_levels(0);
+  if (!sameShape(paimon, expected)) unsupportedPaimon();
+}
+
+void requirePaimonFile(const DataSplit& split, const PhysicalFileScanDetail& scan, const LsmLevelDetail& level) {
+  if (level.level() < 0 || level.files_size() != 1) unsupportedPaimon();
+  LsmLevelDetail expectedLevel;
+  expectedLevel.set_level(level.level());
+  expectedLevel.set_total_record_count(static_cast<int64_t>(scan.physical_rows()));
+  *expectedLevel.add_files() = level.files(0);
+  if (!sameShape(level, expectedLevel)) unsupportedPaimon();
+  const auto& file = level.files(0);
+  if (file.min_sequence_number() > INT64_MAX || file.max_sequence_number() > INT64_MAX
+      || file.max_sequence_number() < file.min_sequence_number()) unsupportedPaimon();
+  PhysicalFileReference expectedFile;
+  expectedFile.set_opaque_location(split.opaque_location());
+  expectedFile.set_file_format(FILE_FORMAT_PARQUET);
+  *expectedFile.mutable_scan() = scan;
+  expectedFile.set_file_size(split.length());
+  expectedFile.set_min_sequence_number(file.min_sequence_number());
+  expectedFile.set_max_sequence_number(file.max_sequence_number());
+  if (!sameShape(file, expectedFile)) unsupportedPaimon();
+}
+
+void requirePaimonPartitions(const DataSplit& split) {
+  std::string_view previous;
+  for (const auto& value : split.partition_values()) {
+    const auto& column = value.column_name();
+    const auto ordered = std::lexicographical_compare(previous.begin(), previous.end(),
+        column.begin(), column.end(), [](unsigned char left, unsigned char right) { return left < right; });
+    if (javaBlank(column) || (!previous.empty() && !ordered)) unsupportedPaimon();
+    PartitionValue expected;
+    expected.set_column_name(column);
+    auto* typed = expected.mutable_value();
+    typed->mutable_type()->set_canonical_sql("VARCHAR");
+    typed->set_string_value(value.value().string_value());
+    if (!sameShape(value, expected)) unsupportedPaimon();
+    previous = column;
+  }
+}
+
+void requirePaimonShape(const DataSplit& split, const ExactObjectRevisionRef& receipt) {
+  const auto& detail = split.file_detail();
+  if (!split.has_file_detail() || !detail.has_paimon() || !detail.has_physical_file_scan()
+      || split.start_offset() != 0 || split.length() == 0 || split.length() > INT64_MAX
+      || split.length() != receipt.size_bytes() || split.data_object_id() != split.opaque_location()) {
+    unsupportedPaimon();
+  }
+  FileSplitDetail expected;
+  expected.set_file_format(FILE_FORMAT_PARQUET);
+  *expected.mutable_paimon() = detail.paimon();
+  *expected.mutable_physical_file_scan() = detail.physical_file_scan();
+  if (!sameShape(detail, expected)) unsupportedPaimon();
+  requirePaimonScan(detail.physical_file_scan());
+  requirePaimonAppend(split, detail.paimon());
+  requirePaimonFile(split, detail.physical_file_scan(), detail.paimon().lsm_levels(0));
+  requirePaimonPartitions(split);
+}
+}  // namespace
+
+ExactSourceIdentity requireExactSourceIdentity(const DataSplit& split) {
+  const auto& receipt = requireSourceReceipt(split, "iceberg",
+      "Exact source receipt requires its Iceberg storage deployment");
+  const auto& catalog = split.catalog();
   const auto& detail = split.file_detail();
   const auto& iceberg = detail.iceberg();
   if (!split.has_file_detail() || !detail.has_iceberg() || detail.has_scan_partition()
@@ -144,16 +288,21 @@ ExactSourceIdentity requireExactSourceIdentity(const DataSplit& split) {
       || split.length() != receipt.size_bytes()) {
     throw std::invalid_argument("Exact source receipt requires whole Parquet with one snapshot and no dependent files");
   }
-  const auto [bucket, key] = objectLocation(receipt.provider(), split.opaque_location(), false);
-  (void)bucket;
-  if (key != receipt.object_key()) throw std::invalid_argument("Exact source key differs from its provider URI");
-  const auto expected = identity(split, receipt);
-  if (split.split_id().size() != expected.size()
-      || CRYPTO_memcmp(split.split_id().data(), expected.data(), expected.size()) != 0) {
-    throw std::invalid_argument("Exact source identity differs from its retained original version");
-  }
+  const auto expected = requireReceiptIdentity(split, receipt);
   return {receipt.provider(), split.opaque_location(), receipt.object_key(), receipt.version_id(),
       receipt.scope_sha256(), catalog.SerializeAsString(), expected, receipt.size_bytes()};
+}
+
+std::string inspectPaimonExactSourceIdentity(const DataSplit& split) {
+  const auto& receipt = requireSourceReceipt(split, "paimon",
+      "Exact source receipt requires its Paimon storage deployment");
+  const auto& catalog = split.catalog();
+  if (javaBlank(catalog.catalog_name()) || javaBlank(catalog.catalog_incarnation_id())
+      || javaBlank(split.source_id()) || javaBlank(receipt.version_id()) || javaBlank(receipt.object_key())) {
+    unsupportedPaimon();
+  }
+  requirePaimonShape(split, receipt);
+  return requireReceiptIdentity(split, receipt);
 }
 
 ExactSourceStorageRoute requireExactSourceStorageRoute(const ExactSourceIdentity& source,

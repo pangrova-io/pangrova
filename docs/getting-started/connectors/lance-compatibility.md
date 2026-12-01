@@ -14,7 +14,7 @@ The [Lance connector guide](lance.md) describes the supported SQL operations.
 | Component | Pinned version | Evidence |
 |---|---:|---|
 | Rust Lance SDK | 0.20.0 | `pangrova-worker-native/lance-ffi/Cargo.toml` and the owned SDK tree |
-| Lance C ABI | 14 | `pangrova-worker-native/lance-ffi/include/lance_c_ffi.h` |
+| Lance C ABI | 15 | `pangrova-worker-native/lance-ffi/include/lance_c_ffi.h` |
 | Arrow Rust crates | 53 | `pangrova-worker-native/lance-ffi/Cargo.toml` |
 | Object Store Rust crate | 0.10.2 | owned `object_store-0.10.2` tree |
 | Java Lance SDK used by Paimon's independent Lance reader | 0.39 | Paimon connector dependency; not the managed writer |

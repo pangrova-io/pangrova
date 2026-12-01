@@ -13,7 +13,7 @@
 #include <thread>
 #include <vector>
 
-namespace pb = pangrova::protocol::v2;
+namespace protocolV2 = pangrova::protocol::v2;
 using namespace pangrova::resource;
 using Clock = StorageReadLease::Clock;
 using namespace std::chrono_literals;
@@ -47,10 +47,10 @@ std::string framedSha(std::initializer_list<std::string> values) {
   return {reinterpret_cast<const char*>(digest.data()), size};
 }
 
-pb::TaskRequest fixture(std::string endpoint, bool pathStyle, std::string name, std::string version,
+protocolV2::TaskRequest fixture(std::string endpoint, bool pathStyle, std::string name, std::string version,
     uint64_t size, std::string token = "fixture-sts",
-    pb::OssExecutionSettings::AddressingMode mode = pb::OssExecutionSettings::ADDRESSING_MODE_UNSPECIFIED) {
-  pb::TaskRequest task;
+    protocolV2::OssExecutionSettings::AddressingMode mode = protocolV2::OssExecutionSettings::ADDRESSING_MODE_UNSPECIFIED) {
+  protocolV2::TaskRequest task;
   // All fixture splits that share one TaskObjectReadBudget are one task.
   static const auto admittedDeadline = std::chrono::duration_cast<std::chrono::milliseconds>(
       (std::chrono::system_clock::now() + 2min).time_since_epoch()).count();
@@ -63,7 +63,7 @@ pb::TaskRequest fixture(std::string endpoint, bool pathStyle, std::string name, 
   catalog->set_connector_provider("iceberg");
   catalog->set_catalog_incarnation_id("immutable-id");
   catalog->set_catalog_revision(7);
-  catalog->mutable_configuration_fingerprint()->set_algorithm(pb::Checksum::ALGORITHM_SHA256);
+  catalog->mutable_configuration_fingerprint()->set_algorithm(protocolV2::Checksum::ALGORITHM_SHA256);
   catalog->mutable_configuration_fingerprint()->set_digest(std::string(32, 'f'));
   const std::string key = "warehouse/" + name + ".parquet";
   const std::string uri = "oss://fixture-bucket/" + key;
@@ -74,16 +74,16 @@ pb::TaskRequest fixture(std::string endpoint, bool pathStyle, std::string name, 
   split.set_opaque_location(uri);
   split.set_length(size);
   auto* detail = split.mutable_file_detail();
-  detail->set_file_format(pb::FILE_FORMAT_PARQUET);
-  detail->mutable_iceberg()->set_read_mode(pb::ICEBERG_READ_MODE_SNAPSHOT);
+  detail->set_file_format(protocolV2::FILE_FORMAT_PARQUET);
+  detail->mutable_iceberg()->set_read_mode(protocolV2::ICEBERG_READ_MODE_SNAPSHOT);
   detail->mutable_iceberg()->set_snapshot_id(1);
   detail->mutable_iceberg()->set_data_file_size_bytes(size);
   auto* receipt = split.mutable_exact_source_revision();
-  const bool cname = mode == pb::OssExecutionSettings::ADDRESSING_MODE_CNAME;
+  const bool cname = mode == protocolV2::OssExecutionSettings::ADDRESSING_MODE_CNAME;
   const auto scope = framedSha({cname ? "pangrova-object-route-v2" : "pangrova-object-route-v1",
       "ordinary-source-file-v1", "OSS", "fixture-bucket", "warehouse", endpoint, "cn-hangzhou",
       "warehouse", cname ? "cname" : (pathStyle ? "true" : "false"), "", ""});
-  receipt->set_provider(pb::ExactObjectRevisionRef::PROVIDER_OSS);
+  receipt->set_provider(protocolV2::ExactObjectRevisionRef::PROVIDER_OSS);
   receipt->set_scope_sha256(scope);
   receipt->set_object_key(key);
   receipt->set_version_id(version);
@@ -98,7 +98,7 @@ pb::TaskRequest fixture(std::string endpoint, bool pathStyle, std::string name, 
   settings->set_endpoint(endpoint);
   settings->set_region("cn-hangzhou");
   settings->set_path_style_access(pathStyle);
-  if (mode != pb::OssExecutionSettings::ADDRESSING_MODE_UNSPECIFIED) settings->set_addressing_mode(mode);
+  if (mode != protocolV2::OssExecutionSettings::ADDRESSING_MODE_UNSPECIFIED) settings->set_addressing_mode(mode);
   settings->set_tls_enabled(true);
   settings->set_access_key("fixture-access");
   settings->set_secret_key("fixture-secret");
@@ -123,7 +123,7 @@ int main(int argc, char** argv) {
   const std::string cnameEndpoint = "https://fixture-bucket.localhost:" + std::to_string(port);
   auto budget = std::make_shared<TaskObjectReadBudget>(64ULL * 1024 * 1024);
   auto lease = std::make_shared<StorageReadLease>(budget, Clock::now() + 2min, 2, kLimit);
-  auto make = [&](const pb::TaskRequest& task, const std::shared_ptr<StorageReadLease>& owner,
+  auto make = [&](const protocolV2::TaskRequest& task, const std::shared_ptr<StorageReadLease>& owner,
       size_t splitIndex = 0, bool trust = true) {
     return ScopedVersionReadLease::open(task, splitIndex, owner,
         [&](const auto& split, const auto& storage, const auto& tenant) {
@@ -168,8 +168,8 @@ int main(int argc, char** argv) {
     const bool cname = operation.starts_with("cname-");
     auto lifecycleTask = [&](std::string name, std::string version, std::string token = "fixture-sts") {
       return fixture(cname ? cnameEndpoint : endpoint, !cname, std::move(name), std::move(version), 4,
-          std::move(token), cname ? pb::OssExecutionSettings::ADDRESSING_MODE_CNAME
-                                  : pb::OssExecutionSettings::ADDRESSING_MODE_UNSPECIFIED);
+          std::move(token), cname ? protocolV2::OssExecutionSettings::ADDRESSING_MODE_CNAME
+                                  : protocolV2::OssExecutionSettings::ADDRESSING_MODE_UNSPECIFIED);
     };
     auto common = std::make_shared<TaskObjectReadBudget>(12);
     // An existing Native metadata/payload path spends the same task grant.
@@ -275,7 +275,7 @@ int main(int argc, char** argv) {
   dst.fill(42);
   if (read("short") != RangeStatus::TRANSPORT || dst != std::array<uint8_t, 4>{0,0,0,42}) return 5;
   // A true bucket-bound CNAME must neither prepend the bucket to its host nor append it to the resource path.
-  using Mode = pb::OssExecutionSettings;
+  using Mode = protocolV2::OssExecutionSettings;
   auto cnameTask = [&](std::string version) {
     return fixture(cnameEndpoint, false, "cname-historical", std::move(version), 4,
         "fixture-sts", Mode::ADDRESSING_MODE_CNAME);
@@ -313,6 +313,44 @@ int main(int argc, char** argv) {
       || dst != std::array<uint8_t,4>{'n','e','w','!'}) return 32;
   if (historical.readAt(0, dst, deadline()) != RangeStatus::OK
       || dst != std::array<uint8_t,4>{'o','l','d','!'}) return 33;
+  // Metadata is an explicit joined HEAD through the same retained reader,
+  // with actual timestamp/ETag and no payload reservation (even large size).
+  const auto metadataBefore = budget->snapshot();
+  auto statStatus = [&](const ScopedVersionReadLease& reader, StorageReadLease::Deadline until) {
+    try {
+      (void)reader.statExact(until);
+      return RangeStatus::OK;
+    } catch (const ScopedRangeReadError& failure) {
+      return failure.status();
+    }
+  };
+  auto requireStat = [&](const ScopedVersionReadLease& reader, const std::string& version, uint64_t size,
+      std::optional<std::string> etag) {
+    const auto actual = reader.statExact(deadline());
+    return actual.version == version && actual.size == size && actual.etag == etag &&
+        actual.lastModified == std::chrono::sys_seconds{1445412480s};
+  };
+  auto large = make(original("valid"), lease);
+  if (!requireStat(large, "version+/=7", kSize, "\"version+/=7-etag\"") ||
+      !requireStat(historical, "old", 4, "\"old-etag\"") ||
+      !requireStat(newer, "new", 4, "\"new-etag\"") ||
+      !requireStat(historical, "old", 4, "\"old-etag\"") ||
+      !requireStat(cnameOld, "old", 4, "\"old-etag\"") ||
+      !requireStat(cnameNew, "new", 4, "\"new-etag\"") ||
+      !requireStat(cnameOld, "old", 4, "\"old-etag\"")) return 51;
+  auto absentEtag = make(original("stat-absent-etag"), lease);
+  if (!requireStat(absentEtag, "version+/=7", kSize, std::nullopt)) return 52;
+  for (auto key : {"stat-missing", "stat-denied", "stat-wrong-size", "stat-no-modified"}) {
+    auto object = make(original(key), lease);
+    const auto expected = std::string_view(key) == "stat-denied" ? RangeStatus::AUTHORIZATION : RangeStatus::RESPONSE;
+    if (statStatus(object, deadline()) != expected) return 53;
+  }
+  const auto metadataAfter = budget->snapshot();
+  if (metadataAfter.metadata_calls - metadataBefore.metadata_calls != 12 ||
+      metadataAfter.failed_calls - metadataBefore.failed_calls != 4 ||
+      metadataAfter.payload_calls != metadataBefore.payload_calls ||
+      metadataAfter.requested_bytes != metadataBefore.requested_bytes ||
+      metadataAfter.returned_bytes != metadataBefore.returned_bytes || budget->activeReads() != 0) return 54;
   auto expiring = fixture(endpoint, true, "expired-task", "old", 4);
   const auto expires = std::chrono::system_clock::now() + 1s;
   expiring.set_deadline_epoch_ms(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -323,7 +361,9 @@ int main(int argc, char** argv) {
   std::this_thread::sleep_until(expires);
   const auto before = budget->requestedBytes();
   if (expiredReader.readAt(0, dst, deadline()) != RangeStatus::DEADLINE
-      || expiringBudget->requestedBytes() != 0 || budget->requestedBytes() != before) return 16;
+      || statStatus(expiredReader, deadline()) != RangeStatus::DEADLINE
+      || expiringBudget->requestedBytes() != 0 || expiringBudget->snapshot().metadata_calls != 0
+      || budget->requestedBytes() != before) return 16;
   auto object = make(original("unused"), lease);
   if (object.readAt(kSize, {}, deadline()) != RangeStatus::OK
       || object.readAt(kSize-3, dst, deadline()) != RangeStatus::INVALID_RANGE
@@ -365,7 +405,7 @@ int main(int argc, char** argv) {
       || !receiptTweak([](auto& s) { s.mutable_exact_source_revision()->set_scope_sha256(std::string(32,0)); })
       || !receiptTweak([](auto& s) { s.clear_exact_source_revision(); })
       || !receiptTweak([](auto& s) { s.mutable_file_detail()->mutable_iceberg()->add_delete_files(); })
-      || !receiptTweak([](auto& s) { s.mutable_exact_source_revision()->set_provider(pb::ExactObjectRevisionRef::PROVIDER_S3); })) return 35;
+      || !receiptTweak([](auto& s) { s.mutable_exact_source_revision()->set_provider(protocolV2::ExactObjectRevisionRef::PROVIDER_S3); })) return 35;
   if (make(valid, lease, 0, false).readAt(0,dst,deadline()) != RangeStatus::TRANSPORT) return 11;
   {
     auto admitted = lease->admit(kLimit-1, deadline());
@@ -373,7 +413,8 @@ int main(int argc, char** argv) {
         || lease->admit(kLimit+1,deadline()).status() != RangeStatus::INVALID_RANGE) return 12;
   }
   lease->revokeAndDrain();
-  if (object.readAt(0,dst,deadline()) != RangeStatus::REVOKED) return 13;
+  if (object.readAt(0,dst,deadline()) != RangeStatus::REVOKED
+      || statStatus(object, deadline()) != RangeStatus::REVOKED) return 13;
   std::cout << "PASS shared exact OSS SPI, original receipt, budget admission, TLS, historical versions and bounded rejection.\n";
   return 0;
 }

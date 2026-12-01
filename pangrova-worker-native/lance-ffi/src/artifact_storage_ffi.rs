@@ -9,7 +9,8 @@ use std::{ffi::CStr, os::raw::c_char, ptr, sync::Arc};
 use tokio::runtime::Runtime;
 
 const MAX_PUT_BYTES: usize = 64 * 1024 * 1024;
-use crate::exact_version_range::{ExactVersionReader, MAX_RANGE_BYTES};
+use crate::exact_version_range::{ExactStatFailure, ExactVersionReader, MAX_RANGE_BYTES,
+    MAX_STAT_ETAG_BYTES, MAX_STAT_VERSION_BYTES};
 use crate::canonical::pangrova::protocol::v2::{CatalogExecutionBinding, checksum::Algorithm};
 use prost::Message;
 
@@ -162,6 +163,75 @@ pub extern "C" fn lance_ffi_version_reader_read(
         match reader.runtime.block_on(reader.reader.read(offset, destination)) {
             Ok(()) => 0,
             Err(error) => { set_last_error(&error); -1 }
+        }
+    })
+}
+
+// Fixed, bounded C ABI metadata. A zero ETag length means the provider did
+// not return an ETag; version and Last-Modified are required on success.
+#[repr(C)]
+pub struct LanceCObjectStat {
+    size: u64,
+    last_modified_seconds: i64,
+    version_len: u32,
+    etag_len: u32,
+    version: [u8; MAX_STAT_VERSION_BYTES],
+    etag: [u8; MAX_STAT_ETAG_BYTES],
+}
+
+impl LanceCObjectStat {
+    fn empty() -> Self {
+        Self { size: 0, last_modified_seconds: 0, version_len: 0, etag_len: 0,
+            version: [0; MAX_STAT_VERSION_BYTES], etag: [0; MAX_STAT_ETAG_BYTES] }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn lance_ffi_version_reader_stat(
+    reader: *const LanceCVersionReader, timeout_ms: u64, out: *mut LanceCObjectStat,
+) -> i32 {
+    ffi_guard!("version_reader_stat", -1, {
+        if out.is_null() {
+            set_last_error("Missing scoped exact object stat output");
+            return -1;
+        }
+        unsafe { out.write(LanceCObjectStat::empty()); }
+        if reader.is_null() {
+            set_last_error("Missing scoped exact object reader");
+            return -1;
+        }
+        if timeout_ms == 0 {
+            set_last_error("Scoped exact metadata deadline expired");
+            return -2;
+        }
+        let reader = unsafe { &*reader };
+        match reader.runtime.block_on(reader.reader.stat(std::time::Duration::from_millis(timeout_ms))) {
+            Ok(observed) => {
+                let mut result = LanceCObjectStat::empty();
+                result.size = observed.size;
+                result.last_modified_seconds = observed.last_modified_seconds;
+                let version = observed.version.as_bytes();
+                result.version[..version.len()].copy_from_slice(version);
+                result.version_len = version.len() as u32;
+                if let Some(etag) = observed.etag {
+                    let bytes = etag.as_bytes();
+                    result.etag[..bytes.len()].copy_from_slice(bytes);
+                    result.etag_len = bytes.len() as u32;
+                }
+                unsafe { out.write(result); }
+                0
+            }
+            Err(failure) => {
+                // These internal C ABI statuses carry no signed URL or provider diagnostic.
+                let (status, message) = match failure {
+                    ExactStatFailure::Transport => (-1, "Exact metadata transport unconfirmed"),
+                    ExactStatFailure::Deadline => (-2, "Exact metadata deadline expired"),
+                    ExactStatFailure::Authorization => (-3, "Exact metadata authorization denied"),
+                    ExactStatFailure::Response => (-4, "Exact metadata response unconfirmed"),
+                };
+                set_last_error(message);
+                status
+            }
         }
     })
 }
@@ -352,12 +422,27 @@ mod tests {
         assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
         listener.set_nonblocking(false).unwrap();
         let server = thread::spawn(move || {
+            let (mut head, _) = listener.accept().unwrap();
+            let (header, payload) = request(&mut head);
+            assert!(header.starts_with("HEAD /test-bucket/warehouse/data.parquet?versionId=old HTTP/1.1"));
+            assert!(!header.to_ascii_lowercase().contains("\r\nrange:"));
+            assert!(payload.is_empty());
+            write!(head, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nx-amz-version-id: old\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nETag: \"old-etag\"\r\nConnection: close\r\n\r\n").unwrap();
+            drop(head);
             let (mut stream, _) = listener.accept().unwrap();
             let (header, _) = request(&mut stream);
             assert!(header.starts_with("GET /test-bucket/warehouse/data.parquet?versionId=old HTTP/1.1"));
             assert!(header.to_ascii_lowercase().contains("range: bytes=1-2"));
             write!(stream, "HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\nContent-Range: bytes 1-2/4\r\nx-amz-version-id: old\r\nConnection: close\r\n\r\nbc").unwrap();
         });
+        assert_eq!(std::mem::size_of::<LanceCObjectStat>(), 5144);
+        let mut observed = LanceCObjectStat::empty();
+        assert_eq!(lance_ffi_version_reader_stat(reader, 0, &mut observed), -2);
+        assert_eq!(observed.version_len, 0);
+        assert_eq!(lance_ffi_version_reader_stat(reader, 3000, &mut observed), 0);
+        assert_eq!((observed.size, observed.last_modified_seconds), (4, 1445412480));
+        assert_eq!(&observed.version[..observed.version_len as usize], b"old");
+        assert_eq!(&observed.etag[..observed.etag_len as usize], b"\"old-etag\"");
         let mut bytes = [0u8; 2];
         assert_eq!(lance_ffi_version_reader_read(reader, 3, bytes.as_mut_ptr(), 2), -1);
         assert_eq!(lance_ffi_version_reader_read(reader, 1, bytes.as_mut_ptr(), 2), 0);

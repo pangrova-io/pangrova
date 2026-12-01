@@ -21,13 +21,18 @@ class ScopedVersionReadLease final {
       std::shared_ptr<StorageReadLease> lease, const Factory& factory);
   RangeStatus readAt(uint64_t offset, std::span<uint8_t> destination,
       StorageReadLease::Deadline until) const;
+  // Positive historical metadata is an explicit call, never an empty read.
+  ObservedObjectStat statExact(StorageReadLease::Deadline until) const;
 
  private:
   ScopedVersionReadLease(std::unique_ptr<ScopedObjectVersionReader> reader,
-      std::shared_ptr<StorageReadLease> lease, uint64_t size, std::shared_ptr<const ScopedTaskReadDeadline> deadline);
+      std::shared_ptr<StorageReadLease> lease, uint64_t size, std::string version,
+      uint64_t deadlineEpochMs, std::shared_ptr<const ScopedTaskReadDeadline> deadline);
   const std::unique_ptr<ScopedObjectVersionReader> reader_;
   const std::shared_ptr<StorageReadLease> lease_;
   const uint64_t size_;
+  const std::string version_;
+  const uint64_t deadlineEpochMs_;
   const std::shared_ptr<const ScopedTaskReadDeadline> deadline_;
 };
 

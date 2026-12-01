@@ -26,6 +26,15 @@ std::shared_ptr<const ScopedTaskReadDeadline> TaskObjectReadBudget::exactReadDea
   return exact_read_deadline_;
 }
 
+std::shared_ptr<const ScopedTaskReadDeadline> TaskObjectReadBudget::requireExactReadDeadline(
+    uint64_t deadlineEpochMs) const {
+  std::lock_guard lock(mutex_);
+  if (!exact_deadline_epoch_ms_ || *exact_deadline_epoch_ms_ != deadlineEpochMs) {
+    throw std::invalid_argument("Exact task read deadline was not originally admitted");
+  }
+  return exact_read_deadline_;
+}
+
 TaskObjectReadBudget::Attempt TaskObjectReadBudget::beginAttempt(uint64_t bytes, Operation operation, bool started) {
   auto owner = shared_from_this();
   std::lock_guard<std::mutex> lock(mutex_);

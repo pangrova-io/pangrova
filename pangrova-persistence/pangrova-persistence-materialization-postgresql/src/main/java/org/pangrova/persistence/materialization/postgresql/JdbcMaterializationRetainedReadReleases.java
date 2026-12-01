@@ -36,7 +36,8 @@ public final class JdbcMaterializationRetainedReadReleases implements Materializ
                 FROM materialization.retained_execution_drain_receipts d
                 JOIN materialization.attempts a ON a.attempt_id=d.attempt_id
                 JOIN materialization.retained_read_holds h ON h.attempt_id=d.attempt_id
-                WHERE a.state IN ('PUBLISHED','FAILED','ABANDONED','SUPERSEDED') AND h.state='HELD'
+                WHERE (a.state IN ('PUBLISHED','FAILED','ABANDONED','SUPERSEDED')
+                    OR (a.state='QUARANTINED' AND d.scope_kind='ALLOCATION_ONLY')) AND h.state='HELD'
                     AND NOT EXISTS (SELECT 1 FROM materialization.retained_read_release_completions c
                         WHERE c.attempt_id=d.attempt_id)
                     AND NOT EXISTS (SELECT 1 FROM materialization.retained_read_releases r

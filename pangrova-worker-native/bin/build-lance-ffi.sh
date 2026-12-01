@@ -138,6 +138,14 @@ build_target() {
     die "Lance compilation emitted warnings; diagnostics retained at ${build_log}"
   fi
   rm -- "$build_log"
+  # The exact Native S3 transport uses the same pinned SDK and production
+  # FFI sources. Execute its real loopback HTTP tests on the host build;
+  # cross-target archives cannot execute on this runner.
+  if [[ ("${CI:-}" == "true" || "${CI:-}" == "1") && "${target}" == "$(detect_host_target)" ]]; then
+    cargo --config "$SDK_CONFIG" test --color never --locked --release --target "$target" --lib exact_version_range::tests
+    cargo --config "$SDK_CONFIG" test --color never --locked --release --target "$target" --lib \
+      artifact_storage_ffi::tests::original_source_lease_fences_scope_and_tenant_then_reads_actual_original_version
+  fi
   local lib_path="target/${target}/release/liblance_c_ffi.a"
   if [ -f "${lib_path}" ]; then
     python3 "${SCRIPT_DIR}/lance-ffi-provenance.py" seal \

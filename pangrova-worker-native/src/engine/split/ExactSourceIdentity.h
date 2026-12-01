@@ -26,6 +26,11 @@ struct ExactSourceIdentity {
 // a separately qualified storage concern.
 ExactSourceIdentity requireExactSourceIdentity(const protocol::v2::DataSplit& split);
 
+// Pure identity/shape inspection of the retained Paimon whole append file.
+// Returns only its canonical split identifier, never a provider read grant.
+// The existing requireExactSourceIdentity reader admission remains Iceberg-only.
+std::string inspectPaimonExactSourceIdentity(const protocol::v2::DataSplit& split);
+
 // Non-secret literal route derived from the original receipt. This is not a
 // permission or the provider's transport endpoint validation.
 enum class ObjectAddressingMode { VirtualHosted, PathStyle, Cname };

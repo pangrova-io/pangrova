@@ -243,7 +243,7 @@ fn bound_stream(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use object_store::aws::AmazonS3Builder;
     use object_store::local::LocalFileSystem;
@@ -359,12 +359,25 @@ mod tests {
         String::from_utf8(bytes).unwrap().to_ascii_lowercase()
     }
 
-    fn s3_response(mismatch: bool) {
+    pub(crate) enum HistoricalS3Get {
+        Exact,
+        DifferentVersion,
+        ServiceUnavailable,
+    }
+
+    // The same ordinary synthetic endpoint serves the shared reader and the
+    // modern joined-owner adapter qualification. No real provider is accessed.
+    pub(crate) fn historical_s3_fixture(
+        head_count: usize,
+        size: u64,
+        get: Option<HistoricalS3Get>,
+        exercise: impl FnOnce(object_store::aws::AmazonS3),
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let server = std::thread::spawn(move || {
             listener.set_nonblocking(true).unwrap();
-            for head in [true, false] {
+            for head in (0..head_count).map(|_| true).chain(get.as_ref().map(|_| false)) {
                 let deadline = Instant::now() + Duration::from_secs(15);
                 let mut connection = loop {
                     match listener.accept() {
@@ -379,29 +392,49 @@ mod tests {
                 assert!(actual.lines().next().unwrap().contains("versionid=historical-7"));
                 if head {
                     assert!(actual.starts_with("head "));
-                    connection.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nETag: \"etag-seven\"\r\nLast-Modified: Sun, 27 Oct 2024 12:00:00 GMT\r\nx-amz-version-id: historical-7\r\nConnection: close\r\n\r\n").unwrap();
+                    write!(connection, "HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nETag: \"etag-seven\"\r\nLast-Modified: Sun, 27 Oct 2024 12:00:00 GMT\r\nx-amz-version-id: historical-7\r\nConnection: close\r\n\r\n").unwrap();
                 } else {
                     assert!(actual.starts_with("get "));
                     assert!(actual.contains("range: bytes=0-3"));
                     assert!(actual.contains("if-match: \"etag-seven\""));
-                    let version = if mismatch { "other-version" } else { "historical-7" };
-                    write!(connection, "HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nContent-Range: bytes 0-3/4\r\nETag: \"etag-seven\"\r\nLast-Modified: Sun, 27 Oct 2024 12:00:00 GMT\r\nx-amz-version-id: {version}\r\nConnection: close\r\n\r\nmeta").unwrap();
+                    match get.as_ref().unwrap() {
+                        HistoricalS3Get::ServiceUnavailable => {
+                            connection.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                        }
+                        reply => {
+                            let version = if matches!(reply, HistoricalS3Get::DifferentVersion) {
+                                "other-version"
+                            } else {
+                                "historical-7"
+                            };
+                            write!(connection, "HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nContent-Range: bytes 0-3/4\r\nETag: \"etag-seven\"\r\nLast-Modified: Sun, 27 Oct 2024 12:00:00 GMT\r\nx-amz-version-id: {version}\r\nConnection: close\r\n\r\nmeta").unwrap();
+                        }
+                    }
                 }
             }
         });
-        runtime().block_on(async {
-            let store = AmazonS3Builder::new().with_bucket_name("metadata")
-                .with_region("us-east-1").with_endpoint(endpoint)
-                .with_access_key_id("test-access").with_secret_access_key("test-secret")
-                .with_allow_http(true).build().unwrap();
-            let result = read(&store, &Path::from("accepted"), Some(4), 4, Some("historical-7")).await;
-            if mismatch {
-                assert!(result.is_err(), "A changed provider version must not be admitted");
-            } else {
-                assert_eq!(result.unwrap(), b"meta");
-            }
-        });
+        let store = AmazonS3Builder::new().with_bucket_name("metadata")
+            .with_region("us-east-1").with_endpoint(endpoint)
+            .with_access_key_id("test-access").with_secret_access_key("test-secret")
+            .with_allow_http(true)
+            .with_retry(object_store::RetryConfig { max_retries: 0, ..Default::default() })
+            .build().unwrap();
+        exercise(store);
         server.join().unwrap();
+    }
+
+    fn s3_response(mismatch: bool) {
+        let get = if mismatch { HistoricalS3Get::DifferentVersion } else { HistoricalS3Get::Exact };
+        historical_s3_fixture(1, 4, Some(get), |store| {
+            runtime().block_on(async {
+                let result = read(&store, &Path::from("accepted"), Some(4), 4, Some("historical-7")).await;
+                if mismatch {
+                    assert!(result.is_err(), "A changed provider version must not be admitted");
+                } else {
+                    assert_eq!(result.unwrap(), b"meta");
+                }
+            });
+        });
     }
 
     #[test]
@@ -409,4 +442,14 @@ mod tests {
 
     #[test]
     fn real_sdk_rejects_wrong_historical_response_even_for_same_length() { s3_response(true); }
+
+    #[test]
+    fn real_sdk_reports_unavailable_historical_range_without_retrying() {
+        historical_s3_fixture(1, 4, Some(HistoricalS3Get::ServiceUnavailable), |store| {
+            runtime().block_on(async {
+                assert!(read(&store, &Path::from("accepted"), Some(4), 4, Some("historical-7"))
+                    .await.is_err());
+            });
+        });
+    }
 }

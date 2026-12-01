@@ -18,6 +18,8 @@ mod blob_descriptor;
 #[cfg(feature = "catalog")]
 mod exact_object;
 #[cfg(feature = "catalog")]
+mod joined_owner;
+#[cfg(feature = "catalog")]
 mod physical_file;
 
 #[cfg(feature = "physical-fixtures")]

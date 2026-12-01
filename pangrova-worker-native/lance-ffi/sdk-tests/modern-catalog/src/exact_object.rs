@@ -20,6 +20,7 @@ use object_store::{
 use crate::control_metadata::{
     expected_range, observe, read_exact_range_observed, ObservedRevision,
 };
+use crate::joined_owner::{JoinedReadSource, JOINED_RANGE_BYTES};
 
 fn denied(message: &'static str) -> object_store::Error {
     object_store::Error::Generic {
@@ -32,8 +33,14 @@ fn denied(message: &'static str) -> object_store::Error {
 /// snapshot authority. An ETag-only local fixture is not a historical provider
 /// version claim; it is revalidated before every read.
 #[derive(Debug, Clone)]
+enum ExactReadSource {
+    Sdk(Arc<dyn ObjectStore>),
+    Joined(JoinedReadSource),
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct ExactObject {
-    store: Arc<dyn ObjectStore>,
+    source: ExactReadSource,
     receipt: ObjectMeta,
     bound: usize,
 }
@@ -49,10 +56,21 @@ impl ExactObject {
             return Err(denied("Physical range bound must be positive"));
         }
         Ok(Self {
-            store,
+            source: ExactReadSource::Sdk(store),
             receipt,
             bound,
         })
+    }
+
+    pub(crate) async fn from_joined(
+        source: JoinedReadSource,
+        bound: usize,
+    ) -> object_store::Result<Self> {
+        if bound == 0 || bound > JOINED_RANGE_BYTES {
+            return Err(denied("Joined physical range exceeds its admitted bound"));
+        }
+        let receipt = source.observe(None).await?;
+        Ok(Self { source: ExactReadSource::Joined(source), receipt, bound })
     }
 
     pub(crate) fn location(&self) -> &Path {
@@ -63,10 +81,15 @@ impl ExactObject {
     }
 
     pub(crate) async fn verify(&self) -> object_store::Result<ObjectMeta> {
-        let revision = ObservedRevision::new(&self.receipt)?;
-        let actual = observe(self.store.as_ref(), self.location(), revision.version()).await?;
-        revision.require_metadata(&actual)?;
-        Ok(actual)
+        match &self.source {
+            ExactReadSource::Sdk(store) => {
+                let revision = ObservedRevision::new(&self.receipt)?;
+                let actual = observe(store.as_ref(), self.location(), revision.version()).await?;
+                revision.require_metadata(&actual)?;
+                Ok(actual)
+            }
+            ExactReadSource::Joined(source) => source.observe(Some(&self.receipt)).await,
+        }
     }
 
     /// Bounded exact byte ranges. A logical Blob larger than one request is
@@ -94,14 +117,9 @@ impl ExactObject {
                     return Ok(None);
                 }
                 let limit = start.saturating_add(chunk_size as u64).min(end);
-                let result = read_exact_range_observed(
-                    object.store.as_ref(),
-                    &observed,
-                    start..limit,
-                    object.bound,
-                    GetOptions::default(),
-                )
-                .await?;
+                let result = object.read_observed_range(
+                    &observed, start..limit, GetOptions::default(),
+                ).await?;
                 // The exact-range operation enforces byte and EOF bounds; only one
                 // bounded chunk is collected here before advancing the cursor.
                 let bytes = result.bytes().await?;
@@ -124,22 +142,31 @@ impl ExactObject {
             ));
         }
         if options.head {
-            let response = self
-                .store
-                .get_opts(path, old.constrain_options(options))
-                .await?;
-            old.require_metadata(&response.meta)?;
-            return Ok(response);
+            return match &self.source {
+                ExactReadSource::Sdk(store) => {
+                    let response = store.get_opts(path, old.constrain_options(options)).await?;
+                    old.require_metadata(&response.meta)?;
+                    Ok(response)
+                }
+                ExactReadSource::Joined(source) => source.head(&self.receipt, options).await,
+            };
         }
         let range = expected_range(options.range.as_ref(), self.receipt.size)?;
-        read_exact_range_observed(
-            self.store.as_ref(),
-            &self.receipt,
-            range,
-            self.bound,
-            options,
-        )
-        .await
+        self.read_observed_range(&self.receipt, range, options).await
+    }
+
+    async fn read_observed_range(
+        &self,
+        observed: &ObjectMeta,
+        range: Range<u64>,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        match &self.source {
+            ExactReadSource::Sdk(store) => read_exact_range_observed(
+                store.as_ref(), observed, range, self.bound, options,
+            ).await,
+            ExactReadSource::Joined(source) => source.read(observed, range, self.bound, options).await,
+        }
     }
 }
 

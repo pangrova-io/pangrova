@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.materialization;
 
+import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.materialization.PinnedSource;
@@ -10,6 +11,9 @@ import org.pangrova.materialization.api.domain.Generation;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Role;
 import org.pangrova.materialization.api.domain.ReaderId;
 import org.pangrova.materialization.api.domain.ReaderPin;
+import org.pangrova.materialization.api.domain.RefreshAttempt;
+import org.pangrova.materialization.api.enums.AttemptState;
+import org.pangrova.materialization.api.enums.GenerationState;
 import org.pangrova.materialization.api.enums.MaterializationEventType;
 import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRetainedReadHoldStore;
 import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRetainedReadReleaseStore.Intent;
@@ -21,6 +25,7 @@ import javax.sql.DataSource;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -58,7 +63,11 @@ final class MaterializationRetainedReadReleaseFixture {
         var db = fixture.db();
         var originalGeneration = repository.findGeneration(published.id()).orElseThrow();
         var attempt = next.attempt().id();
-        if (!repository.findAttempt(attempt).orElseThrow().state().isTerminal()) {
+        var originalAttempt = repository.findAttempt(attempt).orElseThrow();
+        var quarantined = mode == MaterializationRuntimeQualification.ALLOCATION_AFFECTED_QUARANTINED_LOCAL
+                ? Optional.of(captureQuarantinedCandidate(fixture, repository, originalAttempt, published))
+                : Optional.<QuarantinedCandidate>empty();
+        if (quarantined.isEmpty() && !originalAttempt.state().isTerminal()) {
             requireNotReady(db, attempt, false);
             settle(repository, next, published);
         }
@@ -139,6 +148,39 @@ final class MaterializationRetainedReadReleaseFixture {
         assertThat(provider.resolveExactSnapshot(target).snapshotId()).isPresent();
         assertThat(provider.resolveExactSnapshot(base).snapshotId()).isPresent();
         assertThat(repository.findGeneration(published.id()).orElseThrow()).isEqualTo(originalGeneration);
+        quarantined.ifPresent(candidate -> requireQuarantinedCandidateUnchanged(fixture, repository, candidate));
+    }
+
+    private record QuarantinedCandidate(RefreshAttempt attempt, Generation generation,
+            String uuid, String location, String metadataLocation) {}
+
+    private static QuarantinedCandidate captureQuarantinedCandidate(
+            AffectedKeyInsertReadFenceIntegrationTest.Fixture fixture, JdbcMaterializationRepository repository,
+            RefreshAttempt attempt, Generation published) {
+        var generation = repository.findGenerationByAttempt(attempt.id()).orElseThrow();
+        assertThat(attempt.state()).isEqualTo(AttemptState.QUARANTINED);
+        assertThat(generation.state()).isEqualTo(GenerationState.QUARANTINED);
+        assertThat(generation.baseGeneration()).contains(published.id());
+        var physical = generation.physicalTable();
+        var table = fixture.sdk().loadTable(TableIdentifier.of(physical.schema(), physical.table()));
+        var metadata = ((HasTableOperations) table).operations().refresh();
+        return new QuarantinedCandidate(attempt, generation, metadata.uuid(), metadata.location(),
+                metadata.metadataFileLocation());
+    }
+
+    private static void requireQuarantinedCandidateUnchanged(AffectedKeyInsertReadFenceIntegrationTest.Fixture fixture,
+            JdbcMaterializationRepository repository, QuarantinedCandidate original) {
+        assertThat(repository.findAttempt(original.attempt().id())).contains(original.attempt());
+        assertThat(repository.findGenerationByAttempt(original.attempt().id())).contains(original.generation());
+        var physical = original.generation().physicalTable();
+        var table = fixture.sdk().loadTable(TableIdentifier.of(physical.schema(), physical.table()));
+        var metadata = ((HasTableOperations) table).operations().refresh();
+        assertThat(metadata.uuid()).isEqualTo(original.uuid());
+        assertThat(metadata.location()).isEqualTo(original.location());
+        assertThat(metadata.metadataFileLocation()).isEqualTo(original.metadataLocation());
+        var horizon = Instant.now().plusSeconds(86400);
+        assertThat(repository.findCollectableGenerations(horizon, horizon, 100))
+                .noneMatch(eligible -> eligible.id().equals(original.generation().id()));
     }
 
     private static Intent concurrentBegin(DataSource db, AttemptId attempt) throws Exception {

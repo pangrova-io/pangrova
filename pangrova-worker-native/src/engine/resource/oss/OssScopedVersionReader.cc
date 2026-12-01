@@ -8,6 +8,7 @@
 #include <curl/curl.h>
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstring>
 #include <ctime>
@@ -128,11 +129,21 @@ void requireActive(const ScopedRangeReadContext& context) {
   const auto status = readStatus(context);
   if (status != RangeStatus::OK) throw ScopedRangeReadError(status);
 }
+// Bounded metadata fields are captured only in HEAD mode, never allocated
+// in the range hot path or synthesized from the requested receipt.
+struct StatHeaders {
+  std::array<char, 1024> version{};
+  std::array<char, 4096> etag{};
+  std::array<char, 128> lastModified{};
+  size_t versionLength = 0, etagLength = 0;
+  uint64_t size = 0;
+};
 struct Transfer {
   const ScopedRangeReadContext& context;
   std::span<char> destination;
   std::string length, range;
   std::string_view version;
+  StatHeaders* metadata = nullptr;
   size_t headerBytes = 0, used = 0;
   RangeStatus failure = RangeStatus::TRANSPORT;
   unsigned matched = 0;
@@ -154,13 +165,14 @@ size_t responseHeader(char* data, size_t size, size_t count, void* context) noex
       transfer.failure = RangeStatus::AUTHORIZATION;
       return 0;
     }
-    if (status != "206") return 0;
+    if (status != (transfer.metadata ? "200" : "206")) return 0;
     transfer.status = true;
     return count;
   }
   if (!transfer.status || transfer.admitted) return 0;
   if (header.empty()) {
-    transfer.admitted = (transfer.matched & 7U) == 7U;
+    const unsigned required = transfer.metadata ? 21U : 7U;  // length, version, actual modified; or range.
+    transfer.admitted = (transfer.matched & required) == required;
     if (transfer.admitted) transfer.failure = RangeStatus::TRANSPORT;
     return transfer.admitted ? count : 0;
   }
@@ -171,13 +183,33 @@ size_t responseHeader(char* data, size_t size, size_t count, void* context) noex
   unsigned bit = 0;
   if (equalHeader(name, "content-length")) {
     if (value != transfer.length) return 0;
+    if (auto* metadata = transfer.metadata) {
+      const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), metadata->size);
+      if (error != std::errc{} || end != value.data() + value.size()) return 0;
+    }
     bit = 1;
   } else if (equalHeader(name, "content-range")) {
-    if (value != transfer.range) return 0;
+    if (transfer.metadata || value != transfer.range) return 0;
     bit = 2;
   } else if (equalHeader(name, "x-oss-version-id")) {
     if (value != transfer.version) return 0;
+    if (auto* metadata = transfer.metadata) {
+      if (value.empty() || value.size() > metadata->version.size()) return 0;
+      std::copy(value.begin(), value.end(), metadata->version.begin());
+      metadata->versionLength = value.size();
+    }
     bit = 4;
+  } else if (transfer.metadata && equalHeader(name, "last-modified")) {
+    auto& target = transfer.metadata->lastModified;
+    if (!clean(value, target.size() - 1)) return 0;
+    std::copy(value.begin(), value.end(), target.begin());
+    bit = 16;
+  } else if (transfer.metadata && equalHeader(name, "etag")) {
+    auto& metadata = *transfer.metadata;
+    if (!clean(value, metadata.etag.size()) || value == "*") return 0;
+    std::copy(value.begin(), value.end(), metadata.etag.begin());
+    metadata.etagLength = value.size();
+    bit = 32;
   } else if (equalHeader(name, "transfer-encoding")) {
     return 0;
   } else if (equalHeader(name, "content-encoding")) {
@@ -190,7 +222,7 @@ size_t responseHeader(char* data, size_t size, size_t count, void* context) noex
 }
 size_t responseBody(char* data, size_t size, size_t count, void* context) noexcept {
   auto& transfer = *static_cast<Transfer*>(context);
-  if (readStatus(transfer.context) != RangeStatus::OK || !transfer.admitted || size != 1
+  if (transfer.metadata || readStatus(transfer.context) != RangeStatus::OK || !transfer.admitted || size != 1
       || count > transfer.destination.size() - transfer.used) return 0;
   std::memcpy(transfer.destination.data() + transfer.used, data, count);
   transfer.used += count;
@@ -198,6 +230,24 @@ size_t responseBody(char* data, size_t size, size_t count, void* context) noexce
 }
 int progress(void* context, curl_off_t, curl_off_t, curl_off_t, curl_off_t) noexcept {
   return readStatus(static_cast<Transfer*>(context)->context) == RangeStatus::OK ? 0 : 1;
+}
+
+std::chrono::sys_seconds observedLastModified(const StatHeaders& metadata) {
+  // Require the provider's complete IMF-fixdate, never a missing/default or
+  // relative date. libcurl is the existing HTTP date decoder.
+  const std::string_view date(metadata.lastModified.data());
+  constexpr std::string_view shape = "aaa, dd aaa dddd dd:dd:dd GMT";
+  if (date.size() != shape.size()) throw ScopedRangeReadError(RangeStatus::RESPONSE);
+  for (size_t i = 0; i < shape.size(); ++i) {
+    const char symbol = shape[i];
+    const char actual = date[i];
+    const bool valid = symbol == 'a' ? ((actual >= 'A' && actual <= 'Z') || (actual >= 'a' && actual <= 'z'))
+        : symbol == 'd' ? (actual >= '0' && actual <= '9') : actual == symbol;
+    if (!valid) throw ScopedRangeReadError(RangeStatus::RESPONSE);
+  }
+  const auto seconds = curl_getdate(metadata.lastModified.data(), nullptr);
+  if (seconds == static_cast<time_t>(-1)) throw ScopedRangeReadError(RangeStatus::RESPONSE);
+  return std::chrono::sys_seconds{std::chrono::seconds{seconds}};
 }
 
 class OssScopedVersionReader final : public ScopedObjectVersionReader {
@@ -230,15 +280,41 @@ class OssScopedVersionReader final : public ScopedObjectVersionReader {
       throw ScopedRangeReadError(RangeStatus::INVALID_RANGE);
     }
     requireActive(context);
-    const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(context.deadline - Clock::now()).count();
-    if (seconds <= 0) throw ScopedRangeReadError(RangeStatus::DEADLINE);
     const auto interval = std::to_string(offset) + "-" + std::to_string(offset + count - 1);
     Transfer transfer{context, std::span<char>(destination, static_cast<size_t>(count)),
         std::to_string(count), "bytes " + interval + "/" + std::to_string(size_), version_};
-    sdk::GeneratePresignedUrlRequest request(bucket_, objectKey_, sdk::Http::Get);
+    perform(transfer, interval);
+  }
+
+  ObservedObjectStat statExact(const ScopedRangeReadContext& requested) const override {
+    using Clock = ScopedRangeReadContext::Clock;
+    if (!requested.stopped || !requested.beforeCall || requested.deadline == Clock::time_point::max()) {
+      throw ScopedRangeReadError(RangeStatus::UNSUPPORTED);
+    }
+    auto context = requested;
+    context.deadline = std::min(context.deadline, Clock::now() + std::chrono::seconds(30));
+    requireActive(context);
+    StatHeaders metadata;
+    Transfer transfer{context, {}, std::to_string(size_), {}, version_, &metadata};
+    perform(transfer, {});
+    std::optional<std::string> etag;
+    if (metadata.etagLength) etag.emplace(metadata.etag.data(), metadata.etagLength);
+    return ObservedObjectStat(std::string(metadata.version.data(), metadata.versionLength), metadata.size,
+        observedLastModified(metadata), std::move(etag));
+  }
+
+ private:
+  void perform(Transfer& transfer, const std::string& interval) const {
+    using Clock = ScopedRangeReadContext::Clock;
+    const auto& context = transfer.context;
+    requireActive(context);
+    const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(context.deadline - Clock::now()).count();
+    if (seconds <= 0) throw ScopedRangeReadError(RangeStatus::DEADLINE);
+    const bool metadata = transfer.metadata != nullptr;
+    sdk::GeneratePresignedUrlRequest request(bucket_, objectKey_, metadata ? sdk::Http::Head : sdk::Http::Get);
     request.setVersionId(version_);
     request.setExpires(std::time(nullptr) + seconds);
-    request.HttpMetaData()["x-oss-range-behavior"] = "standard";
+    if (!metadata) request.HttpMetaData()["x-oss-range-behavior"] = "standard";
     // Official SDK owns the signing algorithm. Presigned URL is an in-process
     // bearer for the original version; never log, return, or expose it.
     std::string signedUrl;
@@ -254,12 +330,15 @@ class OssScopedVersionReader final : public ScopedObjectVersionReader {
     using Headers = std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)>;
     Curl curl(curl_easy_init(), curl_easy_cleanup);
     if (!curl) throw ScopedRangeReadError(RangeStatus::TRANSPORT);
-    Headers headers(curl_slist_append(nullptr, "x-oss-range-behavior: standard"), curl_slist_free_all);
+    Headers headers(curl_slist_append(nullptr, metadata ? "Accept-Encoding: identity"
+        : "x-oss-range-behavior: standard"), curl_slist_free_all);
     if (!headers) throw std::bad_alloc();
-    auto* extended = curl_slist_append(headers.get(), "Accept-Encoding: identity");
-    if (!extended) throw std::bad_alloc();
-    (void)headers.release();
-    headers.reset(extended);
+    if (!metadata) {
+      auto* extended = curl_slist_append(headers.get(), "Accept-Encoding: identity");
+      if (!extended) throw std::bad_alloc();
+      (void)headers.release();
+      headers.reset(extended);
+    }
     auto opt = [&](CURLoption option, auto value) {
       if (curl_easy_setopt(curl.get(), option, value) != CURLE_OK) {
         throw ScopedRangeReadError(RangeStatus::TRANSPORT);
@@ -275,13 +354,8 @@ class OssScopedVersionReader final : public ScopedObjectVersionReader {
     opt(CURLOPT_SSLVERSION, static_cast<long>(CURL_SSLVERSION_TLSv1_2));
     if (!workerCaBundle_.empty()) opt(CURLOPT_CAINFO, workerCaBundle_.c_str());
     opt(CURLOPT_NOSIGNAL, 1L);
-    const auto milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(
-        context.deadline - Clock::now()).count();
-    if (milliseconds <= 0) throw ScopedRangeReadError(RangeStatus::DEADLINE);
-    opt(CURLOPT_CONNECTTIMEOUT_MS, static_cast<long>(std::min<int64_t>(5000, milliseconds)));
-    opt(CURLOPT_TIMEOUT_MS, static_cast<long>(milliseconds));
     // No hidden replay of a stale pooled connection or HTTP/2 stream.
-    // This first private cohort favors a provable single GET over pooling.
+    // This first private cohort favors a provable single provider call over pooling.
     opt(CURLOPT_HTTP_VERSION, static_cast<long>(CURL_HTTP_VERSION_1_1));
     opt(CURLOPT_FRESH_CONNECT, 1L);
     opt(CURLOPT_FORBID_REUSE, 1L);
@@ -289,26 +363,35 @@ class OssScopedVersionReader final : public ScopedObjectVersionReader {
     opt(CURLOPT_NOPROGRESS, 0L);
     opt(CURLOPT_XFERINFOFUNCTION, progress);
     opt(CURLOPT_XFERINFODATA, &transfer);
-    opt(CURLOPT_RANGE, interval.c_str());
+    if (metadata) {
+      opt(CURLOPT_NOBODY, 1L);
+    } else {
+      opt(CURLOPT_RANGE, interval.c_str());
+      opt(CURLOPT_MAXFILESIZE_LARGE, static_cast<curl_off_t>(transfer.destination.size()));
+    }
     opt(CURLOPT_HTTPHEADER, headers.get());
-    opt(CURLOPT_MAXFILESIZE_LARGE, static_cast<curl_off_t>(count));
     opt(CURLOPT_HEADERFUNCTION, responseHeader);
     opt(CURLOPT_HEADERDATA, &transfer);
     opt(CURLOPT_WRITEFUNCTION, responseBody);
     opt(CURLOPT_WRITEDATA, &transfer);
     requireActive(context);
     if (context.beforeCall) context.beforeCall();
+    const auto milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(
+        context.deadline - Clock::now()).count();
+    if (milliseconds <= 0) throw ScopedRangeReadError(RangeStatus::DEADLINE);
+    opt(CURLOPT_CONNECTTIMEOUT_MS, static_cast<long>(std::min<int64_t>(5000, milliseconds)));
+    opt(CURLOPT_TIMEOUT_MS, static_cast<long>(milliseconds));
     const auto result = curl_easy_perform(curl.get());
-    if (result == CURLE_OK && transfer.status && transfer.admitted && transfer.used == count) return;
+    if (result == CURLE_OK && transfer.status && transfer.admitted
+        && transfer.used == transfer.destination.size()) return;
     // A failed read cannot publish partially observed bytes. The transfer is
     // joined and the caller retains its memory until this function returns.
-    std::fill_n(destination, transfer.used, char{0});
+    if (transfer.used) std::fill_n(transfer.destination.data(), transfer.used, char{0});
     const auto status = readStatus(context);
     if (status != RangeStatus::OK) throw ScopedRangeReadError(status);
     throw ScopedRangeReadError(result == CURLE_OPERATION_TIMEDOUT ? RangeStatus::DEADLINE : transfer.failure);
   }
 
- private:
   const std::string bucket_, objectKey_, version_;
   const uint64_t size_;
   const std::string origin_, workerCaBundle_;

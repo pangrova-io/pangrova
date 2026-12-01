@@ -3,6 +3,11 @@
 #include "engine/split/ExactSourceIdentity.h"
 
 #include <gtest/gtest.h>
+#include <array>
+#include <charconv>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <limits>
 #include <string>
 #include <utility>
@@ -103,6 +108,68 @@ TEST(ExactSourceIdentityTest, RejectsStrippedOrChangedReceiptAndUnsupportedReadS
   changed = qualified();
   changed.GetReflection()->MutableUnknownFields(&changed)->AddVarint(1000, 1);
   EXPECT_THROW(split::requireExactSourceIdentity(changed), std::invalid_argument);
+}
+
+TEST(ExactSourceIdentityTest, InspectsActualPaimonRetainedSdkDescriptorsWithoutAdmittingReaders) {
+  const auto path = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path() /
+      "resources" / "paimon" / "exact-source-sdk-2.1.1.tsv";
+  std::ifstream fixture(path);
+  ASSERT_TRUE(fixture.is_open());
+  size_t s3 = 0;
+  size_t oss = 0;
+  for (std::string line; std::getline(fixture, line);) {
+    std::array<std::string, 9> fields;
+    std::istringstream row(line);
+    for (auto& field : fields) ASSERT_TRUE(static_cast<bool>(std::getline(row, field, '\t')));
+    SCOPED_TRACE(fields[0]);
+    ASSERT_EQ(fields[8].size() % 2, size_t{0});
+    std::string bytes;
+    bytes.reserve(fields[8].size() / 2);
+    for (size_t i = 0; i < fields[8].size(); i += 2) {
+      unsigned int value = 0;
+      const char* start = fields[8].data() + i;
+      const auto parsed = std::from_chars(start, start + 2, value, 16);
+      ASSERT_EQ(parsed.ec, std::errc{});
+      ASSERT_EQ(parsed.ptr, start + 2);
+      bytes.push_back(static_cast<char>(value));
+    }
+    DataSplit source;
+    ASSERT_TRUE(source.ParseFromString(bytes));
+    const auto& receipt = source.exact_source_revision();
+    if (fields[3] == "S3") {
+      EXPECT_EQ(receipt.provider(), ExactObjectRevisionRef::PROVIDER_S3);
+      ++s3;
+    } else {
+      ASSERT_EQ(fields[3], "OSS");
+      EXPECT_EQ(receipt.provider(), ExactObjectRevisionRef::PROVIDER_OSS);
+      ++oss;
+    }
+    EXPECT_EQ(source.opaque_location(), fields[4]);
+    EXPECT_EQ(receipt.version_id(), fields[5]);
+    EXPECT_EQ(receipt.size_bytes(), std::stoull(fields[6]));
+    EXPECT_EQ(source.file_detail().physical_file_scan().physical_rows(), std::stoull(fields[7]));
+    EXPECT_EQ(split::inspectPaimonExactSourceIdentity(source), fields[2]);
+    EXPECT_THROW(split::requireExactSourceIdentity(source), std::invalid_argument);
+
+    auto changed = source;
+    changed.mutable_file_detail()->mutable_paimon()->set_needs_merge(true);
+    EXPECT_THROW(split::inspectPaimonExactSourceIdentity(changed), std::invalid_argument);
+    changed = source;
+    changed.mutable_file_detail()->mutable_physical_file_scan()->mutable_deletion_vector();
+    EXPECT_THROW(split::inspectPaimonExactSourceIdentity(changed), std::invalid_argument);
+    changed = source;
+    changed.mutable_file_detail()->mutable_paimon()->mutable_lsm_levels(0)->add_files();
+    EXPECT_THROW(split::inspectPaimonExactSourceIdentity(changed), std::invalid_argument);
+    changed = source;
+    changed.mutable_exact_source_revision()->set_version_id("different-retained-version");
+    EXPECT_THROW(split::inspectPaimonExactSourceIdentity(changed), std::invalid_argument);
+    ASSERT_GT(source.partition_values_size(), 0);
+    changed = source;
+    changed.mutable_partition_values(0)->mutable_value()->set_int64_value(1);
+    EXPECT_THROW(split::inspectPaimonExactSourceIdentity(changed), std::invalid_argument);
+  }
+  EXPECT_EQ(s3, size_t{6});
+  EXPECT_EQ(oss, size_t{6});
 }
 
 TEST(ExactSourceIdentityTest, RangePlanningBoundsEachBackendCallWithoutOverflow) {

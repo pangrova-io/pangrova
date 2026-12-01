@@ -374,3 +374,9 @@ the positive V180 owner for qualification and private lease admission, and
 preserves the original V208 retirement checks. Ordinary scalar publication,
 public read leases, and all previous multi-member receipts remain unchanged.
 The singleton has no public data route or Native activation.
+
+V232 permits release of original retained read roles for a quarantined
+materialization only after the exact V230 original allocation-only drain,
+all original held roles and matching quarantined candidate are proven.
+Admitted or uncertain executions remain protected; no candidate settlement,
+garbage-collection eligibility or original evidence is changed.

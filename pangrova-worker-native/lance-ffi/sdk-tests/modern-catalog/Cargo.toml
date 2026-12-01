@@ -10,7 +10,7 @@ default = []
 physical-fixtures = ["catalog", "dep:serde_json", "dep:arrow-ipc", "dep:roaring", "dep:arrow-select"]
 lineage-fixtures = ["physical-fixtures"]
 schema-fixtures = ["lineage-fixtures"]
-catalog = ["dep:lance-table", "dep:lance-io", "dep:lance-core", "dep:lance-file", "dep:arrow-schema", "dep:arrow-array", "dep:lance-encoding", "dep:pangrova-lance-schema-fence", "dep:sha2", "dep:async-trait", "dep:url"]
+catalog = ["dep:lance-table", "dep:lance-io", "dep:lance-core", "dep:lance-file", "dep:arrow-schema", "dep:arrow-array", "dep:lance-encoding", "dep:pangrova-lance-schema-fence", "dep:sha2", "dep:async-trait", "dep:url", "dep:chrono"]
 
 [dependencies]
 object_store = { version = "=0.14.2", features = ["aws"] }
@@ -32,6 +32,7 @@ pangrova-lance-schema-fence = { path = "../../schema-fence", optional = true }
 sha2 = { version = "=0.10.9", optional = true }
 async-trait = { version = "0.1", optional = true }
 url = { version = "=2.5.8", optional = true }
+chrono = { version = "=0.4.45", default-features = false, optional = true }
 serde_json = { version = "1", optional = true }
 
 [profile.dev]

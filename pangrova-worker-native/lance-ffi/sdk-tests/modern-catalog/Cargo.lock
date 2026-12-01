@@ -2318,6 +2318,7 @@ dependencies = [
  "arrow-select",
  "async-trait",
  "bytes",
+ "chrono",
  "futures",
  "lance-core",
  "lance-encoding",

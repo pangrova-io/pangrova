@@ -528,12 +528,12 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
                         Optional.of(proof), new PartitionAlignment(PartitionAlignmentShape.AGGREGATE,
                                 List.of(new PartitionAlignment.Column("group_key", "g", true)))));
                 var retainedBase = new MaterializationAdmissionEvidence.BaseRead(published, basePin, before);
-                if (runtime == MaterializationRuntimeQualification.ALLOCATION_AFFECTED_RECOVERED) {
+                if (runtime == MaterializationRuntimeQualification.ALLOCATION_AFFECTED_RECOVERED
+                        || runtime == MaterializationRuntimeQualification.ALLOCATION_AFFECTED_QUARANTINED_LOCAL) {
                     var failure = RetainedMaterializationSchedulerFixture.rejectBeforeAdmission(
                             new RetainedMaterializationSchedulerFixture.Input(fixture, next, definition, plan, provider,
                                     target, store), Optional.of(retainedBase), fixture.authority(physical));
-                    repository.settleAttempt(next.attempt(), next.attempt().fail("validation", Instant.now()),
-                            next.generation(), event(MaterializationEventType.ATTEMPT_FAILED, published.object()));
+                    settleAffectedAllocationFailure(repository, next, published, runtime);
                     drain.finishAllocationFailure(failure);
                     MaterializationRetainedReadReleaseFixture.exerciseIfEnabled(
                             runtime, fixture, next, published, provider, repository, before, target, basePin);
@@ -580,6 +580,17 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
             old.metadata().cleanupQuery(lifetime.authority());
             lifetime.retire();
         }
+    }
+
+    private static void settleAffectedAllocationFailure(JdbcMaterializationRepository repository, Reserved next,
+            Generation published, MaterializationRuntimeQualification mode) {
+        Instant now = Instant.now();
+        boolean quarantined = mode == MaterializationRuntimeQualification.ALLOCATION_AFFECTED_QUARANTINED_LOCAL;
+        repository.settleAttempt(next.attempt(), quarantined ? next.attempt().quarantine("validation", now)
+                        : next.attempt().fail("validation", now),
+                quarantined ? next.generation().quarantine() : next.generation(),
+                event(quarantined ? MaterializationEventType.ATTEMPT_QUARANTINED
+                        : MaterializationEventType.ATTEMPT_FAILED, published.object()));
     }
 
     record Reserved(RefreshAttempt attempt, Generation generation, ExecutionAnchor anchor,

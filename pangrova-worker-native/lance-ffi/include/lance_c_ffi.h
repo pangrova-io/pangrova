@@ -38,7 +38,7 @@ typedef struct LanceCVersionReader LanceCVersionReader;
 typedef struct LanceCPhysicalWriter LanceCPhysicalWriter;
 
 /** ABI implemented by the pinned Rust crate and required by Native. */
-#define PANGROVA_LANCE_C_FFI_ABI_VERSION 14u
+#define PANGROVA_LANCE_C_FFI_ABI_VERSION 15u
 #define PANGROVA_LANCE_C_FFI_MAX_BATCH_ROWS 1048576u
 
 typedef enum LanceWriteOperation {
@@ -195,6 +195,28 @@ LanceCVersionReader* lance_ffi_source_version_reader_open(const LanceCStorage* s
     const uint8_t* canonical_catalog, size_t catalog_len, const char* tenant);
 int32_t lance_ffi_version_reader_read(const LanceCVersionReader* reader,
     uint64_t offset, uint8_t* destination, size_t count);
+// Actual positive version-bound HEAD, never inferred from an issued size.
+// Synchronous, no payload bytes or retained output allocation. On success
+// version_len > 0; etag_len == 0 means the provider supplied no ETag.
+#define PANGROVA_LANCE_STAT_MAX_VERSION_BYTES 1024u
+#define PANGROVA_LANCE_STAT_MAX_ETAG_BYTES 4096u
+typedef struct LanceCObjectStat {
+  uint64_t size;
+  int64_t last_modified_seconds;
+  uint32_t version_len;
+  uint32_t etag_len;
+  uint8_t version[PANGROVA_LANCE_STAT_MAX_VERSION_BYTES];
+  uint8_t etag[PANGROVA_LANCE_STAT_MAX_ETAG_BYTES];
+} LanceCObjectStat;
+typedef enum LanceCStatStatus {
+  LANCE_C_STAT_OK = 0,
+  LANCE_C_STAT_TRANSPORT = -1,
+  LANCE_C_STAT_DEADLINE = -2,
+  LANCE_C_STAT_AUTHORIZATION = -3,
+  LANCE_C_STAT_RESPONSE = -4
+} LanceCStatStatus;
+int32_t lance_ffi_version_reader_stat(const LanceCVersionReader* reader,
+    uint64_t timeout_ms, LanceCObjectStat* out);
 void lance_ffi_version_reader_close(LanceCVersionReader* reader);
 
 int32_t lance_ffi_storage_read_range(const LanceCStorage* storage, const char* uri,

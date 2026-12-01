@@ -3,6 +3,7 @@ package org.pangrova.coordinator.materialization;
 import org.pangrova.execution.api.stage.MaterializationReadScope;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.catalog.TableIdentifier;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.materialization.SourceSnapshotRef;
 import org.pangrova.connector.iceberg.IcebergMaterializationSourceProvider;
@@ -16,6 +17,8 @@ import org.pangrova.materialization.api.domain.PartitionAlignment;
 import org.pangrova.materialization.api.domain.PhysicalTableRef;
 import org.pangrova.materialization.api.refresh.RefreshContext;
 import org.pangrova.materialization.api.enums.MaterializationEventType;
+import org.pangrova.materialization.api.enums.AttemptState;
+import org.pangrova.materialization.api.enums.GenerationState;
 import org.pangrova.materialization.strategy.FullRefreshStrategyFactory;
 import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRetainedReadHoldStore;
 import org.pangrova.persistence.materialization.postgresql.JdbcMaterializationPlanAdmissions;
@@ -109,9 +112,10 @@ final class FullRetainedReadFixture {
                 var intent = AffectedKeyInsertReadFenceIntegrationTest.intent(full, allocated, List.of());
                 assertThat(journal.recordIntent(intent)).isEqualTo(WriteCommitState.PENDING);
                 assertThat(journal.abortBeforePublication(intent, full.anchor().fencingToken())).isTrue();
-                repository.settleAttempt(full.attempt(), full.attempt().fail("cancelled", Instant.now()), full.generation(),
-                        AffectedKeyInsertReadFenceIntegrationTest.event(MaterializationEventType.ATTEMPT_FAILED, header.id()));
-                drain.finish();
+                if (settleAfterAdmission(context, full, drain, mode)) {
+                    requireAdmittedQuarantineHeld(context, id, hold, sourceTable, originalTag);
+                    return;
+                }
             }
 
             // Lose the actual official JDBC-catalog CAS acknowledgement before confirmation.
@@ -141,6 +145,46 @@ final class FullRetainedReadFixture {
             assertThat(sourceTable.currentSnapshot()).isNotNull();
             assertThat(sourceTable.snapshot(snapshot)).isNotNull();
         }
+    }
+
+    private static boolean settleAfterAdmission(Context context, AffectedKeyInsertReadFenceIntegrationTest.Reserved full,
+            MaterializationRetainedExecutionDrainFixture drain, MaterializationRuntimeQualification mode) throws Exception {
+        boolean quarantined = mode == MaterializationRuntimeQualification.ADMITTED_QUARANTINED_HOLDS;
+        Instant now = Instant.now();
+        context.repository().settleAttempt(full.attempt(),
+                quarantined ? full.attempt().quarantine("cancelled", now) : full.attempt().fail("cancelled", now),
+                quarantined ? full.generation().quarantine() : full.generation(),
+                AffectedKeyInsertReadFenceIntegrationTest.event(quarantined ? MaterializationEventType.ATTEMPT_QUARANTINED
+                        : MaterializationEventType.ATTEMPT_FAILED, context.header().id()));
+        drain.finish();
+        return quarantined;
+    }
+
+    private static void requireAdmittedQuarantineHeld(Context context, AttemptId id,
+            MaterializationRetainedReadHoldStore.Recorded hold, Table source, String originalTag)
+            throws java.sql.SQLException {
+        var db = context.fixture().db();
+        var repository = context.repository();
+        var generation = repository.findGenerationByAttempt(id).orElseThrow();
+        assertThat(repository.findAttempt(id).orElseThrow().state()).isEqualTo(AttemptState.QUARANTINED);
+        assertThat(generation.state()).isEqualTo(GenerationState.QUARANTINED);
+        assertThat(count(db, id, "SELECT count(*) FROM materialization.retained_execution_enrollments WHERE attempt_id=?"))
+                .isOne();
+        assertThat(count(db, id, "SELECT count(*) FROM materialization.retained_execution_drain_receipts"
+                + " WHERE attempt_id=? AND scope_kind IS NULL AND task_count=0")).isOne();
+        var releases = new JdbcMaterializationRetainedReadReleases(db);
+        assertThat(releases.pendingAfter(Optional.empty(), 1)).isEmpty();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> releases.begin(id, Role.TARGET))
+                .hasMessageContaining("begin retained read release").rootCause()
+                .hasMessageContaining("original allocation-only drain");
+        assertThat(new JdbcMaterializationRetainedReadHolds(db).find(id).orElseThrow()).isEqualTo(hold);
+        source.refresh();
+        assertThat(source.refs()).containsKey(originalTag);
+        assertThat(context.fixture().sdk().tableExists(TableIdentifier.of(context.candidate().schema(),
+                context.candidate().table()))).isTrue();
+        var horizon = Instant.now().plusSeconds(86400);
+        assertThat(repository.findCollectableGenerations(horizon, horizon, 100))
+                .noneMatch(candidate -> candidate.id().equals(generation.id()));
     }
 
     private static void requireCanonicalScope(DataSource db, Selection original) throws java.sql.SQLException {

@@ -12,7 +12,7 @@ from signature_oracle import verify
 
 size = (1 << 37) + 5
 span = f"{size - 4}-{size - 1}"
-seen, bad = [], []
+seen, seen_stat, bad = [], [], []
 
 
 class Service(http.server.BaseHTTPRequestHandler):
@@ -110,6 +110,50 @@ class Service(http.server.BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
+    def do_HEAD(self):
+        # Real SDK presigned HEAD of an already-selected version. HEAD has
+        # no body even for the large retained object.
+        url = urllib.parse.urlsplit(self.path)
+        path = urllib.parse.unquote(url.path)
+        try:
+            if self.headers["Host"].split(":")[0] == "fixture-bucket.localhost":
+                assert path == "/warehouse/cname-historical.parquet"
+                key = "cname-historical"
+            else:
+                prefix = "/fixture-bucket/warehouse/"
+                assert path.startswith(prefix) and path.endswith(".parquet")
+                key = path[len(prefix) : -len(".parquet")]
+            version = dict(urllib.parse.parse_qsl(url.query))["versionId"]
+            historical = key in ("historical", "cname-historical")
+            assert key in (
+                "valid", "historical", "cname-historical", "stat-absent-etag",
+                "stat-missing", "stat-denied", "stat-wrong-size", "stat-no-modified",
+            )
+            expected = version if historical else "version+/=7"
+            assert not historical or version in ("old", "new")
+            verify(self.headers, self.path, "fixture-bucket",
+                   f"warehouse/{key}.parquet", expected, method="HEAD")
+            seen_stat.append((key, version))
+        except Exception as error:
+            bad.append((path, type(error).__name__))
+            self.send_error(400)
+            return
+        if key in ("stat-missing", "stat-denied"):
+            self.send_response(404 if key == "stat-missing" else 403)
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Length", str(4 if historical else size + (key == "stat-wrong-size")))
+        self.send_header("x-oss-version-id", version)
+        self.send_header("Connection", "close")
+        if key != "stat-no-modified":
+            self.send_header("Last-Modified", "Wed, 21 Oct 2015 07:28:00 GMT")
+        if key != "stat-absent-etag":
+            self.send_header("ETag", f'"{version}-etag"')
+        self.end_headers()
+
     def log_message(self, *args):
         pass
 
@@ -140,7 +184,15 @@ with server(Service) as (port, ca):
     ), "unsafe SDK log"
     assert result.returncode == 0, (result.returncode, bad, seen)
     print(result.stdout.decode().rstrip())
-assert not bad and len(seen) == 27, (bad, seen)
+assert not bad and len(seen) == 27, (bad, seen, seen_stat)
+assert seen_stat == [
+    ("valid", "version+/=7"),
+    ("historical", "old"), ("historical", "new"), ("historical", "old"),
+    ("cname-historical", "old"), ("cname-historical", "new"), ("cname-historical", "old"),
+    ("stat-absent-etag", "version+/=7"),
+    ("stat-missing", "version+/=7"), ("stat-denied", "version+/=7"),
+    ("stat-wrong-size", "version+/=7"), ("stat-no-modified", "version+/=7"),
+], seen_stat
 assert seen[-6:-3] == [
     ("cname-historical", "old"),
     ("cname-historical", "new"),
@@ -152,5 +204,5 @@ assert seen[-3:] == [
     ("historical", "old"),
 ]
 print(
-    "PASS 27 actual V4 HMAC-authenticated loopback requests including explicit CNAME historical reads, no retry/redirect/latest lookup."
+    "PASS 27 actual V4 GETs and 12 HEADs, including explicit CNAME historical reads and positive metadata, no retry/redirect/latest lookup."
 )

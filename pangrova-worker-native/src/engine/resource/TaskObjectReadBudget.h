@@ -77,6 +77,8 @@ class TaskObjectReadBudget final : public std::enable_shared_from_this<TaskObjec
   // One exact task deadline shared across readers, splits and credential rotations.
   // The first expired admission stays absent; a different epoch is not a new grant.
   std::shared_ptr<const ScopedTaskReadDeadline> exactReadDeadline(uint64_t deadlineEpochMs);
+  // Operations after reader open may only redeem the already anchored epoch.
+  std::shared_ptr<const ScopedTaskReadDeadline> requireExactReadDeadline(uint64_t deadlineEpochMs) const;
   Attempt begin(uint64_t requested_bytes, Operation operation = Operation::PAYLOAD) {
     return beginAttempt(requested_bytes, operation, false);
   }

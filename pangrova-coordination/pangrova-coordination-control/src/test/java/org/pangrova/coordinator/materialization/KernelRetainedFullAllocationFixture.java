@@ -1,10 +1,13 @@
 package org.pangrova.coordinator.materialization;
 
+import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.types.Types;
+import org.flywaydb.core.Flyway;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.ResultDisposition;
 import org.pangrova.common.lifecycle.ProcessIncarnationStore;
 import org.pangrova.connector.api.materialization.ChangeProof;
@@ -16,6 +19,8 @@ import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.materialization.api.domain.AttemptId;
 import org.pangrova.materialization.api.domain.CommandId;
 import org.pangrova.materialization.api.domain.ExecutionFence;
+import org.pangrova.materialization.api.domain.Generation;
+import org.pangrova.materialization.api.domain.RefreshAttempt;
 import org.pangrova.materialization.api.domain.MaterializationId;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Role;
 import org.pangrova.materialization.api.domain.Principal;
@@ -45,6 +50,7 @@ import org.pangrova.materialization.usecase.CreateMaterialization;
 import org.pangrova.materialization.usecase.KernelPorts;
 import org.pangrova.materialization.usecase.MaterializationService;
 import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRetainedReadHoldStore;
+import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRetainedReadReleaseStore.PendingMember;
 import org.pangrova.persistence.materialization.postgresql.JdbcMaterializationCatalog;
 import org.pangrova.persistence.materialization.postgresql.JdbcMaterializationPlanAdmissions;
 import org.pangrova.persistence.materialization.postgresql.JdbcMaterializationRepository;
@@ -67,9 +73,12 @@ import org.pangrova.security.policy.authorization.DynamicRbacAccessControl;
 
 import java.nio.file.Files;
 import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -108,6 +117,9 @@ final class KernelRetainedFullAllocationFixture {
                     epoch, mode, anchors, anchor, new JdbcMaterializationRetainedReadHolds(fixture.db()),
                     new AtomicReference<>());
             var result = runKernel(runtime);
+            if (runtime.mode() != MaterializationRuntimeQualification.KERNEL_RETAINED_PLAN_FAILURE) {
+                requireQuarantinedNotDrained(runtime, result.attempt());
+            }
             tracker.sealQueryIssuance(anchor.executionId());
             states.appendOwnedTerminalSync(event(anchor, "FAILED", new QueryTerminalOutcome(ResultDisposition.NONE,
                     new QueryFailure("VALIDATION", "EXECUTION", result.failure().getMessage()), null)), anchor);
@@ -296,28 +308,138 @@ final class KernelRetainedFullAllocationFixture {
         assertThat(runtime.anchors().isQueryRetired(runtime.anchor().executionId())).isTrue();
     }
 
+    private static void requireQuarantinedNotDrained(Runtime runtime, AttemptId id) {
+        var releases = new JdbcMaterializationRetainedReadReleases(runtime.fixture().db());
+        assertThat(releases.pendingAfter(Optional.empty(), 1)).isEmpty();
+        assertThatThrownBy(() -> releases.begin(id, Role.TARGET))
+                .hasMessageContaining("begin retained read release").rootCause()
+                .hasMessageContaining(runtime.mode() == MaterializationRuntimeQualification.KERNEL_RETAINED_EXECUTION_FAILURE_UPGRADE
+                        ? "settled original attempt" : "exact positive retirement");
+        var original = runtime.holds().find(id).orElseThrow().reservation();
+        runtime.provider().resolveExactSnapshot(original.selection(Role.TARGET).expectedPin(original.scope()));
+    }
+
     private static void verifyRelease(Runtime runtime, AttemptId id) throws Exception {
         var attempt = runtime.repository().findAttempt(id).orElseThrow();
         var generation = runtime.repository().findGenerationByAttempt(id).orElseThrow();
         var candidate = TableIdentifier.of(attempt.candidateTable().schema(), attempt.candidateTable().table());
+        if (runtime.mode() != MaterializationRuntimeQualification.KERNEL_RETAINED_PLAN_FAILURE) {
+            verifyQuarantinedSourceRelease(runtime, attempt, generation, candidate);
+            return;
+        }
         var releases = new CoordinatorRetainedReadRelease(runtime.fixture().registry(),
                 new JdbcMaterializationRetainedReadReleases(runtime.fixture().db()));
         var report = releases.sweep(1);
-        if (runtime.mode() == MaterializationRuntimeQualification.KERNEL_RETAINED_PLAN_FAILURE) {
-            assertThat(attempt.state()).isEqualTo(AttemptState.FAILED);
-            assertThat(generation.state()).isEqualTo(GenerationState.COLLECTED);
-            assertThat(runtime.fixture().sdk().tableExists(candidate)).isFalse();
-            assertThat(report.confirmed()).isOne();
-            assertThat(count(runtime, id, "SELECT count(*) FROM materialization.retained_read_release_completions WHERE attempt_id=?")).isOne();
-        } else {
-            assertThat(attempt.state()).isEqualTo(AttemptState.QUARANTINED);
-            assertThat(generation.state()).isEqualTo(GenerationState.QUARANTINED);
-            assertThat(runtime.fixture().sdk().tableExists(candidate)).isTrue();
-            assertThat(report.examined()).isZero();
-            assertThat(count(runtime, id, "SELECT count(*) FROM materialization.retained_read_releases WHERE attempt_id=?")).isZero();
-            var original = runtime.holds().find(id).orElseThrow().reservation();
-            runtime.provider().resolveExactSnapshot(original.selection(Role.TARGET).expectedPin(original.scope()));
+        assertThat(attempt.state()).isEqualTo(AttemptState.FAILED);
+        assertThat(generation.state()).isEqualTo(GenerationState.COLLECTED);
+        assertThat(runtime.fixture().sdk().tableExists(candidate)).isFalse();
+        assertThat(report.confirmed()).isOne();
+        assertThat(count(runtime, id, "SELECT count(*) FROM materialization.retained_read_release_completions WHERE attempt_id=?")).isOne();
+    }
+
+    private static void verifyQuarantinedSourceRelease(Runtime runtime, RefreshAttempt attempt,
+            Generation generation, TableIdentifier candidate) throws Exception {
+        var id = attempt.id();
+        assertThat(attempt.state()).isEqualTo(AttemptState.QUARANTINED);
+        assertThat(generation.state()).isEqualTo(GenerationState.QUARANTINED);
+        var physical = candidateIdentity(runtime, candidate);
+        var hold = runtime.holds().find(id).orElseThrow();
+        var original = hold.reservation();
+        var pin = original.selection(Role.TARGET).expectedPin(original.scope());
+        long snapshot = original.selection(Role.TARGET).selectedSnapshot();
+        runtime.provider().resolveExactSnapshot(pin);
+        runtime.source().refresh();
+        long sourceHead = runtime.source().currentSnapshot().snapshotId();
+        String tag = "pangrova_materialization_" + Sha256Digests.sha256Hex(pin.pinOwner()).substring(0, 32)
+                + '_' + snapshot;
+        Set<String> originalRefs = Set.copyOf(runtime.source().refs().keySet());
+        assertThat(originalRefs).contains(tag);
+        var store = new JdbcMaterializationRetainedReadReleases(runtime.fixture().db());
+        if (runtime.mode() == MaterializationRuntimeQualification.KERNEL_RETAINED_EXECUTION_FAILURE_UPGRADE) {
+            upgradeQuarantinedAllocation(runtime, id, store);
+            runtime.provider().resolveExactSnapshot(pin);
+            assertThat(candidateIdentity(runtime, candidate)).isEqualTo(physical);
         }
+        assertThat(store.pendingAfter(Optional.empty(), 1)).containsExactly(new PendingMember(id, Role.TARGET));
+        var intent = store.begin(id, Role.TARGET);
+        assertThat(intent.confirmed()).isFalse();
+        assertThat(runtime.provider().releaseRetainedRead(intent.request()).matches(intent.request())).isTrue();
+        // Actual SDK CAS succeeded; lose its acknowledgement before the durable confirmation.
+        assertThat(count(runtime, id, "SELECT count(*) FROM materialization.retained_read_release_completions WHERE attempt_id=?")).isZero();
+        var releases = new CoordinatorRetainedReadRelease(runtime.fixture().registry(), store);
+        var report = releases.sweep(1);
+        assertThat(report.examined()).isOne();
+        assertThat(report.confirmed()).isOne();
+        assertThat(report.failed()).isZero();
+        var confirmed = releases.release(id, Role.TARGET);
+        assertThat(confirmed.id()).isEqualTo(intent.id());
+        assertThat(confirmed.confirmed()).isTrue();
+        assertThat(releases.release(id, Role.TARGET)).isEqualTo(confirmed);
+        assertThat(store.pendingAfter(Optional.empty(), 1)).isEmpty();
+        assertThat(count(runtime, id, "SELECT count(*) FROM materialization.retained_read_release_completions WHERE attempt_id=?")).isOne();
+        assertThat(runtime.holds().find(id).orElseThrow()).isEqualTo(hold);
+        runtime.source().refresh();
+        var remaining = new java.util.HashSet<>(originalRefs);
+        remaining.remove(tag);
+        assertThat(runtime.source().refs().keySet()).containsExactlyInAnyOrderElementsOf(remaining);
+        assertThat(runtime.source().currentSnapshot().snapshotId()).isEqualTo(sourceHead);
+        assertThat(runtime.source().snapshot(snapshot)).isNotNull();
+        requireCandidateUnchanged(runtime, attempt, generation, candidate, physical);
+    }
+
+    private record CandidateIdentity(String uuid, String location, String metadataLocation) {}
+
+    private static CandidateIdentity candidateIdentity(Runtime runtime, TableIdentifier candidate) {
+        var table = runtime.fixture().sdk().loadTable(candidate);
+        var metadata = ((HasTableOperations) table).operations().refresh();
+        return new CandidateIdentity(metadata.uuid(), metadata.location(), metadata.metadataFileLocation());
+    }
+
+    private static void requireCandidateUnchanged(Runtime runtime, RefreshAttempt attempt, Generation generation,
+            TableIdentifier candidate, CandidateIdentity physical) {
+        assertThat(runtime.repository().findAttempt(attempt.id())).contains(attempt);
+        assertThat(runtime.repository().findGenerationByAttempt(attempt.id())).contains(generation);
+        assertThat(candidateIdentity(runtime, candidate)).isEqualTo(physical);
+        Instant horizon = Instant.now().plusSeconds(86400);
+        assertThat(runtime.repository().findCollectableGenerations(horizon, horizon, 100))
+                .noneMatch(eligible -> eligible.id().equals(generation.id()));
+    }
+
+    private static void upgradeQuarantinedAllocation(Runtime runtime, AttemptId id,
+            JdbcMaterializationRetainedReadReleases store) throws java.sql.SQLException {
+        // The new bounded scheduling hint is not authority: the old V230 function still refuses this role.
+        assertThat(store.pendingAfter(Optional.empty(), 1)).containsExactly(new PendingMember(id, Role.TARGET));
+        assertThatThrownBy(() -> store.begin(id, Role.TARGET))
+                .hasMessageContaining("begin retained read release").rootCause().hasMessageContaining("settled original attempt");
+        var previous = originalRows(runtime, id);
+        var flyway = Flyway.configure().dataSource(runtime.fixture().db()).locations("classpath:db/migration")
+                .target("232").load();
+        assertThat(flyway.migrate().migrationsExecuted).isOne();
+        flyway.validate();
+        assertThat(flyway.info().applied()).hasSize(218);
+        assertThat(flyway.migrate().migrationsExecuted).isZero();
+        assertThat(originalRows(runtime, id)).containsExactlyElementsOf(previous);
+    }
+
+    private static List<String> originalRows(Runtime runtime, AttemptId id) throws java.sql.SQLException {
+        List<String> rows = new ArrayList<>();
+        var tables = List.of("attempts", "generations", "write_capabilities", "source_pins", "commit_evidence",
+                "retained_read_holds", "retained_execution_enrollments", "retained_execution_tasks",
+                "retained_execution_terminals", "retained_execution_drain_receipts", "retained_read_releases",
+                "retained_read_release_completions");
+        try (var connection = runtime.fixture().db().getConnection()) {
+            for (String table : tables) {
+                String key = "generations".equals(table) ? "producing_attempt_id" : "attempt_id";
+                try (var statement = connection.prepareStatement("SELECT to_jsonb(r)::text FROM materialization."
+                        + table + " r WHERE r." + key + "=? ORDER BY 1")) {
+                    statement.setObject(1, id.value());
+                    try (var result = statement.executeQuery()) {
+                        while (result.next()) rows.add(table + '=' + result.getString(1));
+                    }
+                }
+            }
+        }
+        return List.copyOf(rows);
     }
 
     private static long count(Runtime runtime, AttemptId id, String sql) throws java.sql.SQLException {

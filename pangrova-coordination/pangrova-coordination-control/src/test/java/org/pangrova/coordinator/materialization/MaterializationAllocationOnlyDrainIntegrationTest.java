@@ -25,6 +25,11 @@ class MaterializationAllocationOnlyDrainIntegrationTest extends ContainerTestBas
     }
 
     @Test
+    void positivelyDrainedQuarantinedThreeRoleCandidateReleasesOnlyReadRoles() throws Exception {
+        exercise(MaterializationRuntimeQualification.ALLOCATION_AFFECTED_QUARANTINED_LOCAL);
+    }
+
+    @Test
     void lostOriginalSdkAcquisitionReceiptKeepsUnknownHoldAndExecution() throws Exception {
         exercise(MaterializationRuntimeQualification.ALLOCATION_UNKNOWN);
     }

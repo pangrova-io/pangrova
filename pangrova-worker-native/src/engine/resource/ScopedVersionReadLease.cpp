@@ -32,13 +32,19 @@ ScopedVersionReadLease ScopedVersionReadLease::open(const protocol::v2::TaskRequ
     if (!deadline->callDeadline()) throw ScopedRangeReadError(RangeStatus::DEADLINE);
     return opened;
   });
-  return ScopedVersionReadLease(std::move(reader), std::move(lease), source.size, std::move(deadline));
+  return ScopedVersionReadLease(std::move(reader), std::move(lease), source.size, source.provider_version,
+      task.deadline_epoch_ms(), std::move(deadline));
 }
 
 ScopedVersionReadLease::ScopedVersionReadLease(std::unique_ptr<ScopedObjectVersionReader> reader,
-    std::shared_ptr<StorageReadLease> lease, uint64_t size,
-    std::shared_ptr<const ScopedTaskReadDeadline> deadline)
-    : reader_(std::move(reader)), lease_(std::move(lease)), size_(size), deadline_(std::move(deadline)) {}
+    std::shared_ptr<StorageReadLease> lease, uint64_t size, std::string version,
+    uint64_t deadlineEpochMs, std::shared_ptr<const ScopedTaskReadDeadline> deadline)
+    : reader_(std::move(reader)), lease_(std::move(lease)), size_(size), version_(std::move(version)),
+      deadlineEpochMs_(deadlineEpochMs), deadline_(std::move(deadline)) {}
+
+ObservedObjectStat ScopedVersionReadLease::statExact(StorageReadLease::Deadline until) const {
+  return lease_->statExact(*reader_, version_, size_, deadlineEpochMs_, until);
+}
 
 RangeStatus ScopedVersionReadLease::readAt(uint64_t offset, std::span<uint8_t> destination,
     StorageReadLease::Deadline until) const {

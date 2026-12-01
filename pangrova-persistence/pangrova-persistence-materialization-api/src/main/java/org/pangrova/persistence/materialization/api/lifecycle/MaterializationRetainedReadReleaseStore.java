@@ -25,7 +25,7 @@ public interface MaterializationRetainedReadReleaseStore {
         }
     }
 
-    /** Original positively drained, settled, not-yet-confirmed members; begin still revalidates all evidence. */
+    /** Original positively drained, release-eligible and not-yet-confirmed members; begin revalidates all evidence. */
     List<PendingMember> pendingAfter(Optional<PendingMember> after, int limit);
 
     /** Immutable persisted role identity. A confirmed intent is historical, not permission for more I/O. */
@@ -47,7 +47,7 @@ public interface MaterializationRetainedReadReleaseStore {
         public boolean confirmed() { return confirmedMetadataLocation.isPresent(); }
     }
 
-    /** Commits intent before any connector mutation. Only positive retired, settled original attempts qualify. */
+    /** Commits intent before any connector mutation. Only exact positive retired original roles qualify. */
     Intent begin(AttemptId attempt, Role role);
 
     /** First observation is immutable; final confirmation releases the original base reader atomically when present. */
