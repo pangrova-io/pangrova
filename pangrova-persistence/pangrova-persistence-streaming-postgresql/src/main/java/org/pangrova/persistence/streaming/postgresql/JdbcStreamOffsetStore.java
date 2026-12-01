@@ -2,12 +2,15 @@ package org.pangrova.persistence.streaming.postgresql;
 
 import static org.pangrova.persistence.jdbc.operation.JdbcOperations.rollbackAfterFailure;
 
+import org.pangrova.common.cdc.CdcWatermarkPolicy;
 import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.common.exception.StaleEpochException;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.streaming.api.checkpoint.StreamState;
 import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
 import org.pangrova.streaming.api.checkpoint.StreamOffsetStore;
 import org.pangrova.streaming.api.exception.StreamingStoreException;
+import org.pangrova.streaming.api.watermark.CdcWatermarkSnapshot;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -21,6 +24,7 @@ import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 
 /**
  * JDBC-backed implementation of {@link StreamOffsetStore}.
@@ -62,6 +66,35 @@ public final class JdbcStreamOffsetStore implements StreamOffsetStore {
             SELECT EXISTS (SELECT 1 FROM current_revision)
             """;
 
+    private static final String READ_OFFSETS = "SELECT topic, partition_id, committed_offset "
+            + "FROM ingestion_stream_offsets WHERE stream_name = ? ORDER BY topic, partition_id";
+    private static final String LOCK_OFFSETS = READ_OFFSETS + " FOR UPDATE";
+    private static final String LOCK_CURRENT_CHECKPOINT = """
+            SELECT source_format FROM ingestion_stream_state
+            WHERE stream_name=? AND tenant_id=? AND checkpoint_id=? AND epoch=? AND lifecycle_state='RUNNING'
+                AND coordinator_id IS NOT DISTINCT FROM ?
+            FOR UPDATE
+            """;
+    private static final String READ_COMMITTED_RANGES = """
+            SELECT receipt.cdc_event_time_evidence->>'sourceFormat' AS observed_format,
+                part.value->>'topic' AS topic, part.value->>'partition' AS partition_id,
+                part.value->>'startOffset' AS start_offset, part.value->>'endOffset' AS end_offset,
+                (jsonb_typeof(part.value) = 'object'
+                    AND jsonb_exists_all(part.value, ARRAY['topic','partition','startOffset','endOffset'])
+                    AND part.value - 'topic' - 'partition' - 'startOffset' - 'endOffset' = '{}'::jsonb
+                    AND jsonb_typeof(part.value->'topic') = 'string'
+                    AND jsonb_typeof(part.value->'partition') = 'number'
+                    AND jsonb_typeof(part.value->'startOffset') = 'number'
+                    AND jsonb_typeof(part.value->'endOffset') = 'number') AS exact_range
+            FROM write_commit_receipts receipt
+            CROSS JOIN LATERAL jsonb_array_elements(receipt.cdc_offset_ranges)
+                WITH ORDINALITY AS part(value,ordinal)
+            WHERE receipt.commit_fingerprint=? AND receipt.tenant_id=? AND receipt.cdc_stream_id=?
+                AND receipt.cdc_source_epoch=? AND receipt.cdc_write AND receipt.state='COMMITTED'
+            ORDER BY part.ordinal
+            FOR SHARE OF receipt
+            """;
+
     private final DataSource dataSource;
 
     public JdbcStreamOffsetStore(DataSource dataSource) {
@@ -87,21 +120,179 @@ public final class JdbcStreamOffsetStore implements StreamOffsetStore {
         if (offsets.isEmpty()) {
             return;
         }
-        try (Connection conn = dataSource.getConnection();
-                PreparedStatement statement = conn.prepareStatement(ACKNOWLEDGE_OFFSETS)) {
-            statement.setString(1, expected.streamName());
+        try (Connection connection = dataSource.getConnection()) {
+            acknowledgeOffsets(connection, expected, offsets);
+        } catch (SQLException failure) {
+            throw new StreamingStoreException("Failed to acknowledge offsets for stream=" + expected.streamName(),
+                    failure);
+        }
+    }
+
+    /**
+     * Acknowledge only the exact compact committed receipt while holding the current stream checkpoint row.
+     * Returns the full authoritative offset snapshot, including progress already acknowledged by a peer.
+     */
+    public Map<TopicPartitionOffset, Long> acknowledgeCommitted(StreamState expected, String commitFingerprint) {
+        Objects.requireNonNull(expected, "expected must not be null");
+        if (!Sha256Digests.isSha256Hex(commitFingerprint)) {
+            throw new IllegalArgumentException("CDC acknowledgement requires an exact commit fingerprint");
+        }
+        try (Connection connection = dataSource.getConnection()) {
+            connection.setAutoCommit(false);
+            try {
+                lockCurrentCheckpoint(connection, expected);
+                var current = new LinkedHashMap<TopicPartitionOffset, Long>();
+                var before = new LinkedHashMap<TopicPartitionOffset, Long>();
+                var advances = observeCommittedRanges(connection, expected, commitFingerprint, current, before);
+                if (!advances.isEmpty()) {
+                    JdbcCdcWatermarkProgress.apply(connection, expected, commitFingerprint, before);
+                    acknowledgeOffsets(connection, expected, advances);
+                }
+                connection.commit();
+                return Map.copyOf(current);
+            } catch (SQLException | RuntimeException | Error failure) {
+                rollbackAfterFailure(connection, failure);
+                throw failure;
+            }
+        } catch (SQLException failure) {
+            throw new StreamingStoreException("Failed to acknowledge committed CDC receipt for stream="
+                    + expected.streamName(), failure);
+        }
+    }
+
+    /** Internal qualified enrollment only. No SQL/REST registration or default policy. */
+    public void enrollWatermarkPolicy(StreamState expected, CdcWatermarkPolicy policy) {
+        Objects.requireNonNull(expected, "expected");
+        Objects.requireNonNull(policy, "policy");
+        try (var connection = dataSource.getConnection()) {
+            connection.setAutoCommit(false);
+            try {
+                lockCurrentCheckpoint(connection, expected);
+                JdbcCdcWatermarkProgress.enroll(connection, expected, policy);
+                connection.commit();
+            } catch (SQLException | RuntimeException | Error failure) {
+                rollbackAfterFailure(connection, failure);
+                throw failure;
+            }
+        } catch (SQLException failure) {
+            throw new StreamingStoreException("Failed to enroll exact CDC watermark policy", failure);
+        }
+    }
+
+    /** Internal original source policy; absence never qualifies a watermark. */
+    public Optional<CdcWatermarkPolicy> watermarkEnrollment(StreamState stream) {
+        try (var connection = dataSource.getConnection()) {
+            return JdbcCdcWatermarkProgress.enrollment(connection, stream);
+        } catch (SQLException failure) {
+            throw new StreamingStoreException("Failed to read CDC watermark policy", failure);
+        }
+    }
+
+    /** Internal exact status, separating the historical frontier from current eligibility. */
+    public Optional<CdcWatermarkSnapshot> watermarkSnapshot(StreamState stream) {
+        try (var connection = dataSource.getConnection()) {
+            return JdbcCdcWatermarkProgress.snapshot(connection, stream);
+        } catch (SQLException failure) {
+            throw new StreamingStoreException("Failed to read CDC watermark progress", failure);
+        }
+    }
+
+    private static void lockCurrentCheckpoint(Connection connection, StreamState expected) throws SQLException {
+        try (var statement = connection.prepareStatement(LOCK_CURRENT_CHECKPOINT)) {
+            bindCurrentCheckpoint(statement, expected);
+            statement.setString(5, expected.coordinatorId());
+            try (var row = statement.executeQuery()) {
+                if (!row.next() || !expected.sourceFormat().equals(row.getString("source_format"))) {
+                    throw new StaleEpochException(expected.streamName(), expected.epoch());
+                }
+            }
+        }
+    }
+
+    private static Map<TopicPartitionOffset, Long> observeCommittedRanges(Connection connection, StreamState expected,
+            String fingerprint, Map<TopicPartitionOffset, Long> current, Map<TopicPartitionOffset, Long> before)
+            throws SQLException {
+        var advances = new LinkedHashMap<TopicPartitionOffset, Long>();
+        try (var statement = connection.prepareStatement(READ_COMMITTED_RANGES)) {
+            statement.setString(1, fingerprint);
             statement.setString(2, expected.tenantId());
-            statement.setString(3, expected.checkpointId());
-            statement.setLong(4, expected.epoch());
-            bindAcknowledgedOffsets(conn, statement, offsets);
-            try (ResultSet result = statement.executeQuery()) {
+            statement.setString(3, expected.streamName());
+            statement.setString(4, expected.checkpointId());
+            try (var ranges = statement.executeQuery()) {
+                if (!ranges.next()) {
+                    throw new IllegalStateException("No exact committed CDC receipt for the current checkpoint");
+                }
+                // Lock order: current checkpoint, committed receipt, then its offset inventory.
+                before.putAll(readOffsets(connection, expected.streamName(), true));
+                current.putAll(before);
+                TopicPartitionOffset previous = null;
+                long previousEnd = 0;
+                do {
+                    var format = ranges.getString("observed_format");
+                    if (!ranges.getBoolean("exact_range")
+                            || (format != null && !expected.sourceFormat().equals(format))) {
+                        throw new IllegalStateException("CDC receipt differs from its admitted source");
+                    }
+                    var partition = new TopicPartitionOffset(ranges.getString("topic"),
+                            Math.toIntExact(readOffset(ranges, "partition_id")));
+                    long start = readOffset(ranges, "start_offset");
+                    long end = readOffset(ranges, "end_offset");
+                    if (end <= start || (previous != null && partitionOrder(previous, partition) > 0)
+                            || (partition.equals(previous) && start < previousEnd)) {
+                        throw new IllegalStateException("CDC committed receipt has noncanonical ranges");
+                    }
+                    long saved = current.getOrDefault(partition, 0L);
+                    if (saved < start) {
+                        throw new IllegalStateException("CDC committed receipt has a gap before " + fingerprint);
+                    }
+                    if (saved < end) {
+                        current.put(partition, end);
+                        advances.put(partition, end);
+                    }
+                    previous = partition;
+                    previousEnd = end;
+                } while (ranges.next());
+            }
+        }
+        return advances;
+    }
+
+    private static int partitionOrder(TopicPartitionOffset left, TopicPartitionOffset right) {
+        int topic = left.topic().compareTo(right.topic());
+        return topic == 0 ? Integer.compare(left.partition(), right.partition()) : topic;
+    }
+
+    private static long readOffset(ResultSet row, String column) throws SQLException {
+        String text = row.getString(column);
+        try {
+            long value = Long.parseLong(text);
+            if (value < 0 || !Long.toString(value).equals(text)) {
+                throw new NumberFormatException("Not a canonical nonnegative integer");
+            }
+            return value;
+        } catch (NumberFormatException failure) {
+            throw new SQLException("Malformed committed CDC receipt " + column, failure);
+        }
+    }
+
+    private static void acknowledgeOffsets(Connection connection, StreamState expected,
+            Map<TopicPartitionOffset, Long> offsets) throws SQLException {
+        try (var statement = connection.prepareStatement(ACKNOWLEDGE_OFFSETS)) {
+            bindCurrentCheckpoint(statement, expected);
+            bindAcknowledgedOffsets(connection, statement, offsets);
+            try (var result = statement.executeQuery()) {
                 if (!result.next() || !result.getBoolean(1)) {
                     throw new StaleEpochException(expected.streamName(), expected.epoch());
                 }
             }
-        } catch (SQLException e) {
-            throw new StreamingStoreException("Failed to acknowledge offsets for stream=" + expected.streamName(), e);
         }
+    }
+
+    private static void bindCurrentCheckpoint(PreparedStatement statement, StreamState expected) throws SQLException {
+        statement.setString(1, expected.streamName());
+        statement.setString(2, expected.tenantId());
+        statement.setString(3, expected.checkpointId());
+        statement.setLong(4, expected.epoch());
     }
 
     private static void bindAcknowledgedOffsets(Connection conn, PreparedStatement statement,
@@ -154,25 +345,30 @@ public final class JdbcStreamOffsetStore implements StreamOffsetStore {
     @Override
     public Map<TopicPartitionOffset, Long> loadOffsets(String streamName) {
         Objects.requireNonNull(streamName, "streamName must not be null");
-        String sql = "SELECT topic, partition_id, committed_offset "
-                + "FROM ingestion_stream_offsets WHERE stream_name = ?";
+        try (Connection connection = dataSource.getConnection()) {
+            return Map.copyOf(readOffsets(connection, streamName, false));
+        } catch (SQLException failure) {
+            throw new StreamingStoreException("Failed to load offsets for stream=" + streamName, failure);
+        }
+    }
 
-        try (Connection conn = dataSource.getConnection();
-             PreparedStatement ps = conn.prepareStatement(sql)) {
-            ps.setString(1, streamName);
-            try (ResultSet rs = ps.executeQuery()) {
-                Map<TopicPartitionOffset, Long> result = new LinkedHashMap<>();
-                while (rs.next()) {
-                    TopicPartitionOffset tp = new TopicPartitionOffset(
-                            rs.getString("topic"),
-                            rs.getInt("partition_id"));
-                    result.put(tp, rs.getLong("committed_offset"));
+    private static Map<TopicPartitionOffset, Long> readOffsets(Connection connection, String streamName,
+            boolean lock) throws SQLException {
+        try (var statement = lock ? connection.prepareStatement(LOCK_OFFSETS)
+                : connection.prepareStatement(READ_OFFSETS)) {
+            statement.setString(1, streamName);
+            try (var rows = statement.executeQuery()) {
+                var result = new LinkedHashMap<TopicPartitionOffset, Long>();
+                while (rows.next()) {
+                    var partition = new TopicPartitionOffset(rows.getString("topic"), rows.getInt("partition_id"));
+                    long offset = rows.getLong("committed_offset");
+                    if (lock && offset < 0) {
+                        throw new IllegalStateException("CDC checkpoint has a negative persisted offset");
+                    }
+                    result.put(partition, offset);
                 }
-                return Map.copyOf(result);
+                return result;
             }
-        } catch (SQLException e) {
-            throw new StreamingStoreException(
-                    "Failed to load offsets for stream=" + streamName, e);
         }
     }
 

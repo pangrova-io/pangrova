@@ -25,6 +25,7 @@ import org.pangrova.security.api.authorization.AccessControl;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.file.api.space.FileSpace;
 import org.pangrova.file.api.space.FileSpaceDefinition;
+import org.pangrova.file.api.space.FileSpaceLayout;
 import org.pangrova.file.api.space.FileSpaceMutation;
 import org.pangrova.persistence.file.api.space.FileSpaceRegistry;
 import org.pangrova.file.api.enums.FileSpaceType;
@@ -156,7 +157,7 @@ public final class VolumeTasks {
                     row.putRaw("name", space.name());
                     row.putRaw("type", space.external() ? "EXTERNAL" : "MANAGED");
                     row.putRaw("storage_profile", space.storageProfile());
-                    row.putRaw("location", space.location());
+                    row.putRaw("location", FileSpaceLayout.metadataLocation(space));
                     row.putRaw("comment", space.comment());
                     row.putRaw("owner", space.owner());
                     return row.build();
@@ -177,7 +178,7 @@ public final class VolumeTasks {
         row.putRaw("name", space.name());
         row.putRaw("type", space.external() ? "EXTERNAL" : "MANAGED");
         row.putRaw("storage_profile", space.storageProfile());
-        row.putRaw("location", space.location());
+        row.putRaw("location", FileSpaceLayout.metadataLocation(space));
         row.putRaw("comment", space.comment());
         row.putRaw("owner", space.owner());
         row.putRaw("created_at", space.createdAt().toString());

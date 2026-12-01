@@ -22,17 +22,17 @@ class CdcSourceJsonTest {
                         Optional.empty(), Optional.empty()),
                 new CdcCommitEventTimeEvidence.RangeEvidence(first, 2, 0, 3, 1,
                         Optional.of(instant), Optional.of(instant.plusNanos(1)))));
-        var source = new CdcSourceCommitIdentity("orders", "checkpoint", List.of(second, first), Optional.of(evidence));
+        var source = new CdcSourceCommitIdentity("orders", "checkpoint", List.of(second, first), Optional.of(evidence), Optional.empty());
         String ranges = CdcSourceJson.encodeRanges(source);
         String encoded = CdcSourceJson.encodeEvidence(evidence);
-        assertThat(CdcSourceJson.decode(source.streamId(), source.sourceEpoch(), ranges, encoded)).isEqualTo(source);
-        assertThat(CdcSourceJson.decode(source.streamId(), source.sourceEpoch(), ranges, null).eventTimeEvidence())
+        assertThat(CdcSourceJson.decode(source.streamId(), source.sourceEpoch(), ranges, encoded, null)).isEqualTo(source);
+        assertThat(CdcSourceJson.decode(source.streamId(), source.sourceEpoch(), ranges, null, null).eventTimeEvidence())
                 .isEmpty();
         assertThatThrownBy(() -> CdcSourceJson.decode(source.streamId(), source.sourceEpoch(), ranges,
-                encoded.replace("\"version\":1", "\"version\":2")))
+                encoded.replace("\"version\":1", "\"version\":2"), null))
                 .isInstanceOf(java.sql.SQLException.class).hasMessageContaining("Invalid CDC event-time evidence");
         assertThatThrownBy(() -> CdcSourceJson.decode(source.streamId(), source.sourceEpoch(), ranges,
-                encoded.replace("\"nanos\":123456789", "\"nanos\":1000000000")))
+                encoded.replace("\"nanos\":123456789", "\"nanos\":1000000000"), null))
                 .isInstanceOf(java.sql.SQLException.class).hasMessageContaining("nanoseconds out of bounds");
     }
 }

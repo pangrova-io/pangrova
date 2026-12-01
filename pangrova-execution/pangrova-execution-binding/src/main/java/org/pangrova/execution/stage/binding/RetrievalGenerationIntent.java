@@ -20,6 +20,7 @@ public record RetrievalGenerationIntent(
         String generation,
         String sourceId,
         String sourceSnapshot,
+        String selectedSourceIdentity,
         CapabilityRef capability,
         List<NamedValue> invocationOptions,
         int candidateLimit) {
@@ -32,11 +33,14 @@ public record RetrievalGenerationIntent(
         requireText(generation, "generation");
         requireText(sourceId, "sourceId");
         requireText(sourceSnapshot, "sourceSnapshot");
+        requireText(selectedSourceIdentity, "selectedSourceIdentity");
         if (capability == null || capability.getCapabilityId().isBlank()
                 || capability.getSemanticVersion().isBlank()
                 || capability.getSignatureSha256().size() != 32) {
             throw new IllegalArgumentException("capability identity is incomplete");
         }
+        // Keep a canonical value owned by this intent; the wire message is immutable.
+        capability = capability.toBuilder().build();
         if (candidateLimit <= 0
                 || candidateLimit
                         > org.pangrova.protocol.retrieval.RetrievalMergeSpec

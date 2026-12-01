@@ -1,14 +1,19 @@
 package org.pangrova.filesystem.api.blob;
 
 import org.pangrova.common.api.annotation.Experimental;
+import org.pangrova.filesystem.api.object.ObjectLocation;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Optional;
 
 /** Creates one governed FILE backend for a Worker. Discovery must not allocate backend resources. */
 @Experimental
 public interface BlobStorageFactory {
     int API_VERSION = 1;
+
+    /** Stable logical scope of the dedicated process-owned exact FILE root. */
+    String EXACT_MANAGED_SCOPE = "pangrova-managed-file";
 
     /** Stable deployment ID selected by the host's storage-backend configuration. */
     String providerId();
@@ -36,6 +41,30 @@ public interface BlobStorageFactory {
             throw new IllegalArgumentException("Unsupported FILE storage backend: " + selected.trim());
         }
         return factory;
+    }
+
+    /**
+     * Resolves the configured exact versioned object root without allocating a provider client.
+     * Empty means this installed backend has no such route; it must not fall back to governed
+     * content addressing. A route is configuration identity, not proof of remote bucket qualification.
+     */
+    default Optional<ObjectLocation> exactManagedLocation(Map<String, String> configuration) {
+        return Optional.empty();
+    }
+
+    /** Uses the same installed provider selection for control and execution's typed exact FILE root. */
+    static ObjectLocation requireExactManagedLocation(Map<String, String> configuration,
+            Iterable<BlobStorageFactory> factories) {
+        var location = select(configuration, factories).exactManagedLocation(configuration)
+                .orElseThrow(() -> new IllegalArgumentException(
+                        "Configured FILE backend has no qualified exact managed location"));
+        if (!EXACT_MANAGED_SCOPE.equals(location.profile().name()) || location.baseKey().isEmpty()
+                || !location.profile().credentials().isEmpty()
+                || !location.profile().prefix().equals(location.baseKey())) {
+            throw new IllegalArgumentException("Exact FILE root must be dedicated and credential-free");
+        }
+        location.exactTarget("publication/validation", 0);
+        return location;
     }
 
     /** Validates the selected backend's settings and creates an instance owned by the caller. */

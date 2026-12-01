@@ -82,7 +82,7 @@ public final class StageExactPublication {
         Objects.requireNonNull(target);
         Objects.requireNonNull(kind);
         if (target.sizeBytes() != content.object().size()
-                || !target.scopeSha256().equals(content.backendSha256())
+                || !Sha256Digests.equalSha256(target.scopeSha256(), content.backendSha256())
                 || (kind == TransferKind.SINGLE && target.sizeBytes() > MAX_SINGLE_OBJECT_BYTES)
                 || (kind == TransferKind.MULTIPART && (target.sizeBytes() <= MAX_SINGLE_OBJECT_BYTES
                     || target.sizeBytes() > StageExactMultipartPublication.MAX_BYTES))) {
@@ -99,7 +99,8 @@ public final class StageExactPublication {
             Objects.requireNonNull(publicationId);
             Objects.requireNonNull(object);
             Objects.requireNonNull(revision);
-            if (object.size() != revision.sizeBytes() || !revision.scopeSha256().equals(backendSha256)) {
+            if (object.size() != revision.sizeBytes()
+                    || !Sha256Digests.equalSha256(revision.scopeSha256(), backendSha256)) {
                 throw new IllegalArgumentException("Selected Stage revision differs from content/backend");
             }
         }
@@ -173,7 +174,7 @@ public final class StageExactPublication {
         Objects.requireNonNull(admission);
         if (!accessor.supportsExactVersionReads() || accessor.storageType() != destination.profile().type()
                 || !accessor.supportsReservedPut(destination)
-                || !content.backendSha256().equals(destination.revisionScopeSha256())
+                || !Sha256Digests.equalSha256(content.backendSha256(), destination.revisionScopeSha256())
                 || content.object().size() > MAX_SINGLE_OBJECT_BYTES) {
             throw new IllegalArgumentException("Stage exact publication backend or single-object size is unqualified");
         }
@@ -246,7 +247,7 @@ public final class StageExactPublication {
             offset += length;
         }
         String actual = HexFormat.of().formatHex(digest.digest());
-        if (!actual.equals(acknowledged.reservation().content().object().checksum())) {
+        if (!Sha256Digests.equalSha256(actual, acknowledged.reservation().content().object().checksum())) {
             throw new IOException("Stage exact readback differs from prepared SHA-256");
         }
         return new VerifiedReadback(acknowledged, actual);
@@ -263,7 +264,7 @@ public final class StageExactPublication {
         var acknowledged = candidate.acknowledged();
         var reservation = acknowledged.reservation();
         if (!selected.object().equals(reservation.content().object())
-                || !selected.backendSha256().equals(reservation.content().backendSha256())) {
+                || !Sha256Digests.equalSha256(selected.backendSha256(), reservation.content().backendSha256())) {
             throw new IllegalStateException("Selected Stage content changed");
         }
         admission.checkpoint();

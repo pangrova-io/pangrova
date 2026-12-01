@@ -930,8 +930,10 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private String stageStorageYaml(String workerId) throws IOException {
         if (stageStorage == null) return "";
         var yaml = new StringBuilder("worker.copy.task-tls-port: " + availablePort() + "\n");
-        for (var setting : stageStorage.workerProperties(workspace.resolve(workerId + "-file-staging")).entrySet()) {
-            yaml.append("worker.ai.").append(setting.getKey()).append(": ")
+        var files = new org.pangrova.config.file.FileStorageConfig(
+                stageStorage.workerProperties(workspace.resolve(workerId + "-file-staging")));
+        for (var setting : files.properties().entrySet()) {
+            yaml.append("worker.").append(setting.getKey()).append(": ")
                     .append(JsonMapperFactory.shared().writeValueAsString(setting.getValue())).append('\n');
         }
         return yaml.toString();
@@ -940,8 +942,9 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private String aiWorkerYaml() throws IOException {
         var yaml = new StringBuilder();
         for (var setting : functions.configForPlugin("ai-inference").entrySet()) {
-            if (!setting.getKey().matches("[a-z0-9.-]+")) {
-                throw new IllegalArgumentException("Invalid AI deployment configuration key");
+            if (!setting.getKey().matches("[a-z0-9.-]+")
+                    || org.pangrova.config.file.FileStorageConfig.isStorageProperty(setting.getKey())) {
+                throw new IllegalArgumentException("AI deployment configuration cannot own FILE storage");
             }
             yaml.append("worker.ai.").append(setting.getKey()).append(": ")
                     .append(JsonMapperFactory.shared().writeValueAsString(setting.getValue())).append('\n');

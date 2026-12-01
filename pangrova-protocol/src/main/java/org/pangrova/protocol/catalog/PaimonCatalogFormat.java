@@ -44,6 +44,11 @@ public interface PaimonCatalogFormat {
     /** The original output must describe the SDK row declaration that the authoritative seed actually contains. */
     void requireSeedOutput(JournalIntent intent, PaimonInitialSchema seed);
 
+    /** Allocate the actual bound original NETWORK request against the selected authoritative parent and seed. */
+    PaimonIssuedWrite allocateWorker(org.pangrova.protocol.v2.TaskRequest request,
+            SourceCatalogDeclaration declaration, PaimonRetainedPublication.Root root, java.util.UUID revision,
+            long snapshot, PaimonInitialSchema seed);
+
     void verifyPlannedAppend(JournalIntent intent, SourceCatalogDeclaration declaration,
             PaimonRetainedPublication.Root root, long snapshot);
 

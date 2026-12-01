@@ -48,7 +48,8 @@ import org.pangrova.transport.http.tls.PemMutualTls;
 import org.pangrova.worker.copy.CopySourceReadClient;
 import org.pangrova.worker.copy.CopyStageLeases;
 import org.pangrova.worker.copy.SourceObjectAccess;
-import org.pangrova.worker.copy.StageExactImportSourceCommand;
+import org.pangrova.worker.copy.StagePreparationHost;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.worker.execution.NativeTaskExecutor;
 import org.pangrova.worker.http.WorkerHttpServer;
 import org.pangrova.worker.resource.ResourceManager;
@@ -81,6 +82,7 @@ import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 import javax.sql.DataSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -92,7 +94,6 @@ class StageExactWorkerAdmissionIntegrationTest {
     private static final UserIdentity USER = new UserIdentity("alice", Set.of(), Map.of("tenant_id", "tenant"),
             Instant.EPOCH);
     private static final long NODE_BYTES = 128L * 1024 * 1024;
-    private static final String MIME = "application/octet-stream";
     @TempDir Path directory;
 
     @Test
@@ -105,12 +106,25 @@ class StageExactWorkerAdmissionIntegrationTest {
         run(true);
     }
 
+    @Test
+    void installedExactOnlyHostUsesSharedStorageWithoutOpeningAnyProviderObject() throws Exception {
+        try (var http = new StageExactOssFixture(directory)) {
+            var file = StageExactJoinedTaskIntegrationTest.exactFile(http.location("managed").profile().endpoint(),
+                    directory.resolve("worker-drafts"), NODE_BYTES);
+            var client = new CopySourceReadClient("https://coordinator.example.test", "fixture-secret");
+            try (var leases = StagePreparationHost.openExact(file, client)) {
+                assertThat(leases.supportsNativeInputs()).isFalse();
+                assertThat(http.requestCount()).isZero();
+            }
+        }
+    }
+
     private void run(boolean cancel) throws Exception {
         var db = MigratedPostgres.create();
         try (var http = new StageExactOssFixture(directory); var uploader = http.provider();
                 var tls = new TestTlsAuthority(directory); var worker = new WorkerOwner(directory)) {
             var incoming = http.location("incoming");
-            var destination = http.location("managed");
+            var destination = StageExactJoinedTaskIntegrationTest.exactDestination(incoming.profile().endpoint());
             var accessor = uploader.accessor(incoming.profile());
             var bytes = new byte[]{11, 22, 33};
             String name = "media/source file.bin";
@@ -152,12 +166,16 @@ class StageExactWorkerAdmissionIntegrationTest {
                     coordinator.start();
                     var client = CopySourceReadClient.forLoopbackTest("http://127.0.0.1:"
                             + EmbeddedHttpServerFactory.getPort(coordinator), coordinatorSecret);
-                    var command = new StageExactImportSourceCommand(client, SourceObjectAccess.forLoopbackTest(type -> {
+                    Function<StorageType, ObjectStoreAccessorProvider> providers = type -> {
                         if (type != StorageType.OSS) throw new IllegalArgumentException("Fixture provider");
                         return provider(http);
-                    }), destination, () -> provider(http), directory.resolve("worker-drafts"),
-                            NODE_BYTES, Duration.ofSeconds(60), Set.of(MIME));
-                    exerciseLeased(db, http, tls, worker, issued, request, content, command, cancel);
+                    };
+                    var file = StageExactJoinedTaskIntegrationTest.exactFile(incoming.profile().endpoint(),
+                            directory.resolve("worker-drafts"), NODE_BYTES);
+                    var leases = StagePreparationHost.openExact(file, client,
+                            StageExactJoinedTaskIntegrationTest.exactFactories(),
+                            SourceObjectAccess.forLoopbackTest(providers), providers);
+                    exerciseLeased(db, http, tls, worker, issued, request, content, leases, cancel);
                 } finally {
                     coordinator.stop();
                 }
@@ -175,9 +193,10 @@ class StageExactWorkerAdmissionIntegrationTest {
 
     private static void exerciseLeased(DataSource db, StageExactOssFixture http, TestTlsAuthority tls,
             WorkerOwner worker, StageOriginalLateReceiptIntegrationTest.IssuedAttempt issued,
-            PrepareStageImportRequest request, BlobObjectId content, StageExactImportSourceCommand command,
+            PrepareStageImportRequest request, BlobObjectId content, CopyStageLeases leases,
             boolean cancel) throws Exception {
-        try (var leases = new CopyStageLeases(command, null)) {
+        try (leases) {
+            assertThat(leases.supportsNativeInputs()).isFalse();
             exercise(db, http, tls, worker, issued, request, content, leases, cancel);
         }
     }

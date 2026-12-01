@@ -18,15 +18,7 @@ import org.pangrova.generation.api.output.GenerationOutput;
 import org.pangrova.generation.api.page.GenerationPage;
 import org.pangrova.generation.api.page.GenerationPageCompletion;
 import org.pangrova.generation.api.page.GenerationSplit;
-import org.pangrova.generation.publication.read.PublishedGenerationBindingResolver;
 import org.pangrova.generation.submission.GenerationDispatchSpecFactory;
-import org.pangrova.coordinator.query.execution.dispatch.dag.retrieval.RetrievalGenerationResolver;
-import org.pangrova.coordinator.query.execution.split.QuerySplit;
-import org.pangrova.execution.stage.binding.RetrievalGenerationIntent;
-import org.pangrova.planner.api.enums.RetrievalKind;
-import org.pangrova.planner.api.enums.RetrievalScoreDirection;
-import org.pangrova.planner.api.fragment.SerializedPlanFragment;
-import org.pangrova.planner.api.retrieval.RetrievalTopKPlanHint;
 import org.pangrova.protocol.capability.BuiltInCapabilityCatalog;
 import org.pangrova.protocol.constants.BuiltInCapabilityIdentifiers;
 import org.pangrova.protocol.source.DataSplitProtoCodec;
@@ -100,6 +92,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
+import static org.pangrova.coordinator.indexing.lifecycle.NativeIndexCoverageRetrievalFixture.resolvePublishedVector;
+import static org.pangrova.coordinator.indexing.lifecycle.NativeIndexCoverageRetrievalFixture.fixtureDependencies;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.pangrova.metadata.testinfra.TableStoreFixtures.memoryTableStores;
@@ -114,7 +108,7 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
             + Sha256Digests.sha256Hex(TENANT).substring(0, 32) + ":" + INDEX + ":generation:0";
     static final String SNAPSHOT = "41";
     static final String NEXT_SNAPSHOT = "42";
-    private static final QualifiedTableName TABLE = new QualifiedTableName("catalog", "schema", "items");
+    static final QualifiedTableName TABLE = new QualifiedTableName("catalog", "schema", "items");
 
     @TempDir
     Path temporaryDirectory;
@@ -122,6 +116,22 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
     @Test
     void sameSnapshotNativeGenerationWithEmptyPartitionRemainsReadyAcrossCycles() throws Exception {
         verifyQualifiedDiskAnnCoverage(SharedPostgresContainer.migratedDataSource("native_coverage_lifecycle"));
+    }
+
+    @Test
+    void historicalSnapshotOnlyPublicationIsNotSelectedSourceProof() throws Exception {
+        var dataSource = SharedPostgresContainer.migratedDataSource("native_retrieval_snapshot_only");
+        var builds = GenerationAuthorityFixtures.artifacts().builds(dataSource);
+        var publications = GenerationAuthorityFixtures.artifacts().indexPublications(dataSource);
+        var indexes = new JdbcIndexMetadataStore(dataSource, TableWriteAuthorityFixture.create()::requireCurrent);
+        indexes.registerIndex(descriptor(IndexState.BUILDING));
+        GenerationAuthorityFixtures.provision(dataSource, TENANT, "native-builder", authority());
+        publishTwoPartitions(dataSource, builds, publications, indexes, BuiltInCapabilityCatalog.diskAnnArtifactFormat(),
+                GenerationDependencySet.sourceSnapshot(TABLE.toString(), SNAPSHOT));
+        assertThat(resolvePublishedVector(builds, false)).isEmpty();
+        assertThat(resolvePublishedVector(builds, true)).isEmpty();
+        assertThat(indexes.findIndex(INDEX).orElseThrow().state()).isEqualTo(IndexState.READY);
+        assertThat(indexes.findActiveIndexGeneration(INDEX)).isPresent();
     }
 
     void verifyQualifiedDiskAnnCoverage(DataSource dataSource) throws Exception {
@@ -137,6 +147,7 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
         NativeIndexPublicationCandidateAssertions.verify(indexes, descriptor, TABLE, START, SNAPSHOT);
         assertThat(resolvePublishedVector(builds, false)).containsKey("VECTOR:embedding");
         assertThat(resolvePublishedVector(builds, true)).containsKey("VECTOR:embedding");
+        assertThat(resolvePublishedVector(builds, false, 64, "DISK_ANN", "other-selected-source")).isEmpty();
         // The same actual published generation is optional when its task-wide work
         // is not admissible. Two immutable source objects at 50k each exactly fit.
         assertThat(resolvePublishedVector(builds, true, 50_000)).containsKey("VECTOR:embedding");
@@ -479,18 +490,24 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
             JdbcIndexGenerationPublicationStore publications,
             JdbcIndexMetadataStore indexes,
             ArtifactFormatRef format) {
+        publishTwoPartitions(dataSource, builds, publications, indexes, format, fixtureDependencies());
+    }
+
+    private void publishTwoPartitions(DataSource dataSource, PostgresGenerationJobStore builds,
+            JdbcIndexGenerationPublicationStore publications, JdbcIndexMetadataStore indexes,
+            ArtifactFormatRef format, GenerationDependencySet dependencySet) {
         var executions = new GenerationExecutionFixtures(dataSource);
         List<GenerationPage> pages = List.of(page("page-1", "data-object-1", 0), page("page-2", "data-object-2", 1));
         GenerationJob job = new GenerationJob(
                 TENANT, JOB, INDEX, GenerationOutputTypeIds.VECTOR_INDEX,
                 "0", TABLE.toString(), SNAPSHOT, GenerationExecutionKind.BUILD,
-                GenerationDependencySet.sourceSnapshot(TABLE.toString(), SNAPSHOT),
+                dependencySet,
                 GenerationEmptyPartitionPolicy.ALLOW_ZERO_ROWS,
                 "file://" + temporaryDirectory.resolve("staging"), format.getFormatId(),
                 format.getMajorVersion(), format.getMinorVersion(),
                 HexFormat.of().formatHex(format.getSchemaSha256().toByteArray()), format.getWriterBuildId(),
                 "", "native-coverage-request", pages.size(), 0, GenerationJobState.QUEUED, 0, START, START, START);
-        builds.createJob(job, dispatch(pages, format), pages);
+        builds.createJob(job, dispatch(pages, format, dependencySet), pages);
         String graphRole = BuiltInCapabilityIdentifiers.HNSW_ARTIFACT_FORMAT_ID.equals(format.getFormatId())
                 ? "HNSW_GRAPH" : "DISKANN_GRAPH";
         completePage(builds, executions, pages.get(0), 11, graphRole);
@@ -539,15 +556,15 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
                 List.of(), 5);
     }
 
-    private static DataSplit canonicalSplit(String sourceId, String snapshot) {
+    static DataSplit canonicalSplit(String sourceId, String snapshot) {
         return DataSplitProtoCodec.buildFileSplit(new DataSplitProtoCodec.FileSplitInput(
                 "fixture", TABLE.toString(), snapshot, sourceId,
                 "file:///source/" + sourceId + ".parquet", 0, 100, Map.of(),
                 FileSplitDetail.newBuilder().setFileFormat(FileFormat.FILE_FORMAT_PARQUET).build()));
     }
 
-    private static GenerationDispatchSpec dispatch(List<GenerationPage> pages, ArtifactFormatRef format) {
-        var dependency = GenerationDependencySet.sourceSnapshot(TABLE.toString(), SNAPSHOT);
+    private static GenerationDispatchSpec dispatch(List<GenerationPage> pages, ArtifactFormatRef format,
+            GenerationDependencySet dependency) {
         var output = ArtifactWriteBinding.newBuilder()
                 .setArtifactId(INDEX).setArtifactType(GenerationOutputTypeIds.VECTOR_INDEX)
                 .setGeneration("0").setSourceId(TABLE.toString()).setSourceSnapshot(SNAPSHOT)
@@ -555,8 +572,8 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
                 .setRowLocator(BuiltInCapabilityCatalog.physicalRowLocatorContract())
                 .setExecutionKind(ArtifactExecutionKind.ARTIFACT_EXECUTION_KIND_BUILD)
                 .setEmptyPartitionPolicy(ArtifactEmptyPartitionPolicy.ARTIFACT_EMPTY_PARTITION_POLICY_ALLOW_ZERO_ROWS)
-                .addDependencies(ArtifactDependency.newBuilder().setKind("SOURCE_SNAPSHOT")
-                        .setId(TABLE.toString()).setVersion(SNAPSHOT))
+                .addAllDependencies(dependency.dependencies().stream().map(item -> ArtifactDependency.newBuilder()
+                        .setKind(item.kind()).setId(item.id()).setVersion(item.version()).build()).toList())
                 .setDependencySetChecksum(Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
                         .setDigest(com.google.protobuf.ByteString.copyFrom(HexFormat.of().parseHex(dependency.sha256()))));
         byte[] bindings = OperatorBindingSet.newBuilder().addBindings(OperatorBinding.newBuilder()
@@ -570,35 +587,6 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
                         "plan".getBytes(StandardCharsets.UTF_8), bindings, pages, List.of()),
                 TENANT, "native-builder", authority(),
                 new GenerationDispatchSpec.ResourceGrant(4096, 1, 4096, 60_000));
-    }
-
-    private static Map<String, ?> resolvePublishedVector(PostgresGenerationJobStore builds, boolean filtered) {
-        return resolvePublishedVector(builds, filtered, 64);
-    }
-
-    private static Map<String, ?> resolvePublishedVector(
-            PostgresGenerationJobStore builds, boolean filtered, long budget) {
-        return resolvePublishedVector(builds, filtered, budget, "DISK_ANN");
-    }
-
-    private static Map<String, ?> resolvePublishedVector(
-            PostgresGenerationJobStore builds, boolean filtered, long budget, String algorithm) {
-        var resolver = new RetrievalGenerationResolver(new PublishedGenerationBindingResolver(builds));
-        var source = "VECTOR:embedding";
-        var fragment = new SerializedPlanFragment(new byte[0], List.of(new RetrievalTopKPlanHint(
-                RetrievalKind.VECTOR, source, 0, 10, RetrievalScoreDirection.LOWER_IS_BETTER,
-                List.of(1), new byte[0])));
-        var intent = new RetrievalGenerationIntent(TENANT, source, INDEX, GenerationOutputTypeIds.VECTOR_INDEX,
-                "0", TABLE.toString(), SNAPSHOT, filtered ? BuiltInCapabilityCatalog.filteredDiskAnnRetrievalPlanRef()
-                        : BuiltInCapabilityCatalog.vectorRetrievalPlanRef(algorithm),
-                List.of(org.pangrova.protocol.v2.NamedValue.newBuilder()
-                        .setName(algorithm.equals("HNSW") ? "ef_search" : "search_list_size")
-                        .setValue(org.pangrova.protocol.v2.TypedValue.newBuilder()
-                                .setType(org.pangrova.protocol.v2.LogicalType.newBuilder().setCanonicalSql("BIGINT"))
-                                .setInt64Value(budget)).build()), 10);
-        return resolver.resolve(fragment, List.of(intent), Optional.empty(), List.of(
-                new QuerySplit(canonicalSplit("data-object-1", SNAPSHOT), List.of()),
-                new QuerySplit(canonicalSplit("data-object-2", SNAPSHOT), List.of())));
     }
 
     static DeferredAuthorizationScope authority() {

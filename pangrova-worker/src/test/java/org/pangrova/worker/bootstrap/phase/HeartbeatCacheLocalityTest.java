@@ -1,5 +1,7 @@
 package org.pangrova.worker.bootstrap.phase;
 
+import org.pangrova.config.file.FileStorageConfig;
+
 import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;
 import org.pangrova.worker.bootstrap.ownership.WorkerComponentRefs;
 import org.pangrova.worker.cache.RecentFileAccessTracker;
@@ -68,7 +70,8 @@ class HeartbeatCacheLocalityTest {
                 new WorkerBootstrapConfig.RegistrationRetryConfig(3, 1000, 5000),
                 null, null, null,
                 null,
-                null, null, null, null, org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory());
+                null, null, null, null, org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory(),
+                FileStorageConfig.unconfigured());
 
         HeartbeatRequest payload = WorkerHeartbeatBootstrap.collectHeartbeatRequest(config, refs);
 
@@ -90,7 +93,8 @@ class HeartbeatCacheLocalityTest {
                 new WorkerBootstrapConfig.RegistrationRetryConfig(3, 1000, 5000),
                 null, null, null,
                 null,
-                null, null, null, null, org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory());
+                null, null, null, null, org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory(),
+                FileStorageConfig.unconfigured());
 
         HeartbeatRequest payload = WorkerHeartbeatBootstrap.collectHeartbeatRequest(config, refs);
 

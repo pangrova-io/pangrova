@@ -17,7 +17,9 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 
 import org.pangrova.common.concurrency.ThreadSafe;
+import org.pangrova.protocol.catalog.OriginalSdkWriteIssuance;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
+import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.protocol.rest.task.TaskAttemptDescriptor;
 import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
 import org.pangrova.scheduler.api.speculation.TaskDuration;
@@ -493,10 +495,27 @@ public class CoordinatorTaskTracker {
     /** Encodes the exact frozen attempt and Worker endpoint without any discovery or journal read. */
     public TaskStateEvent issuanceFact(SubmitTaskRequest request, WorkerInfo worker) {
         var seal = CanonicalTaskAdmissionSeals.create(request.taskRequest());
+        return issuanceFact(request, worker, seal, TaskPhysicalWriteInventory.projectNative(request.taskRequest()));
+    }
+
+    /** The trusted format's original SDK allocation is recorded under the same durable task authority. */
+    public TaskStateEvent issuanceFact(SubmitTaskRequest request, WorkerInfo worker,
+            OriginalSdkWriteIssuance original) {
+        var seal = CanonicalTaskAdmissionSeals.create(request.taskRequest());
+        if (!request.equals(getTaskRequest(seal.getAttempt().getTaskId()))
+                || !seal.getAttempt().getWorkerExecutionIdentity().equals(worker.workerExecutionIdentity().toProto())) {
+            throw new IllegalStateException("SDK allocation requires the actual prepared Worker request");
+        }
+        return issuanceFact(request, worker, seal,
+                TaskPhysicalWriteInventory.projectSdk(request.taskRequest(), seal, original));
+    }
+
+    private TaskStateEvent issuanceFact(SubmitTaskRequest request, WorkerInfo worker,
+            TaskAdmissionSealRequest seal, PhysicalWriteIssuance physical) {
         var owner = seal.getAttempt().getExecutionOwner();
         var fact = taskIdentityStore.scheduledEvent(seal.getAttempt().getTaskId());
         var issuance = new TaskIssuance(worker.host(), worker.httpPort(), owner.getOwnerIncarnation(),
-                owner.getFencingToken(), seal.toByteArray(), physicalWrite(request.taskRequest()),
+                owner.getFencingToken(), seal.toByteArray(), physical,
                 managedSourceReads(request.taskRequest()), canonicalDrainIdentity(request.taskRequest(), seal));
         return new TaskStateEvent(fact.context(), fact.queryId(), fact.taskId(), fact.workerId(),
                 fact.state(), fact.stageId(), fact.reportSequence(), issuance);
@@ -549,24 +568,6 @@ public class CoordinatorTaskTracker {
         if (previous != null && !previous.equals(membership)) {
             throw new IllegalArgumentException("Task contains conflicting managed source read evidence");
         }
-    }
-
-    private static PhysicalWriteIssuance physicalWrite(org.pangrova.protocol.v2.TaskRequest request) {
-        var write = request.getExecutionOptions().getWrite();
-        if (!write.getOutputBinding().hasPhysical()) return null;
-        var allocation = write.getOutputBinding().getPhysical();
-        if (allocation.getFilesCount() != 1 || !allocation.getFiles(0).getTaskAttempt().equals(request.getAttempt())) {
-            throw new IllegalArgumentException("Physical issuance requires the exact attempt-bound file");
-        }
-        var file = allocation.getFiles(0);
-        var catalog = allocation.getCatalog();
-        var hex = java.util.HexFormat.of();
-        return new PhysicalWriteIssuance(request.getSecurity().getTenantId(), catalog.getConnectorProvider(),
-                catalog.getCatalogName(), catalog.getCatalogIncarnationId(), catalog.getCatalogRevision(),
-                write.getTargetTable(), hex.formatHex(allocation.getOutputHandle().getPayloadChecksum()
-                        .getDigest().toByteArray()), allocation.getBaseSnapshotId(), allocation.getWriteId(),
-                allocation.getGeneration(), file.getOpaqueLocation(),
-                hex.formatHex(file.getAllocationChecksum().getDigest().toByteArray()));
     }
 
     /** Combines the Worker sample with locally assigned attempts held until exact release. */

@@ -1,10 +1,11 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.connector.api.commit.CdcCommitEventTimeEvidence.RangeEvidence;
+import org.pangrova.common.cdc.CdcWatermarkPolicy;
+import org.pangrova.common.cdc.CdcSourceInventory;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.coordinator.coordination.CoordinatorExecutionAuthority;
 import org.pangrova.coordinator.query.task.write.WriteCommitRecoveryService;
-import org.pangrova.coordinator.streaming.CdcStreamExecution;
 import org.pangrova.coordinator.streaming.CdcTaskPlanner.CdcTaskPlan;
 import org.pangrova.coordinator.streaming.CdcWriteAuthority;
 import org.pangrova.coordinator.streaming.CdcWriteCommitCoordinator;
@@ -28,6 +29,7 @@ import org.pangrova.streaming.cdc.CdcTaskRange;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Map;
+import java.util.Optional;
 import java.util.function.BooleanSupplier;
 
 /** Stages exact CDC ranges in a maintenance-only process and publishes through the durable write journal. */
@@ -55,7 +57,8 @@ final class LocalCdcBatchExecutor {
     void execute(StreamState stream, CatalogHandle catalog, ConnectorSession session,
             CdcSourceReader reader, CdcWriteAuthority.CdcWritePlan writePlan, CdcTaskPlan plan,
             ExecutionAnchor anchor, BooleanSupplier stagingCancelled, Runnable fence,
-            CdcWriteCommitCoordinator.Publisher publisher, CdcStreamExecution.OffsetCommitter acknowledge) {
+            CdcWriteCommitCoordinator.Publisher publisher, CdcWriteCommitCoordinator.OffsetAcker acknowledge,
+            Optional<CdcWatermarkPolicy> watermarkEnrollment) {
         plan.sourceIdentity(stream); // Validate the admitted stream revision before staging any private files.
         var converter = converters.get(stream.sourceFormat());
         var writer = new BoundCdcPageSinkWriter(catalog.getPageSinkProvider(), session, writePlan.outputHandle());
@@ -83,13 +86,28 @@ final class LocalCdcBatchExecutor {
             evidence.addAll(ingested.rangeEvidence());
         }
         fence.run();
-        CdcSourceCommitIdentity source = plan.sourceWithEventTime(stream, evidence);
+        Optional<CdcSourceInventory> after = watermarkEnrollment.isPresent()
+                ? observePolicyInventory(reader) : Optional.empty();
+        fence.run();
+        CdcSourceCommitIdentity source = plan.sourceWithEventTime(stream, evidence, watermarkEnrollment, after);
         var intent = CdcWriteIntentFactory.create(anchor.executionId(), stream, session, writePlan, source,
                 fragments, writePlan.outputHandle().writeBaseSnapshotId().orElse(-1L), System.currentTimeMillis(),
                 anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken());
         new CdcWriteCommitCoordinator(journal, publisher,
-                (actual, fingerprint) -> acknowledge.commit(actual, plan.acknowledgedOffsets(actual), fingerprint))
+                (actual, fingerprint) -> {
+                    plan.requireCommittedSource(actual);
+                    acknowledge.acknowledge(actual, fingerprint);
+                })
                 .commit(intent);
+    }
+
+    private static Optional<CdcSourceInventory> observePolicyInventory(CdcSourceReader reader) {
+        try {
+            return reader.exactInventory();
+        } catch (UnsupportedOperationException | org.pangrova.common.exception.SourceUnavailableException unavailable) {
+            // Attestation is absent: the accepted data remains valid but cannot advance a watermark.
+            return Optional.empty();
+        }
     }
 
     void recover(CdcWriteCheckpoint checkpoint, Runnable fence) {

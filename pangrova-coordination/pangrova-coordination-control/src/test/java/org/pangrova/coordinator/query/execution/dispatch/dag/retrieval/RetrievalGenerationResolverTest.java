@@ -60,7 +60,7 @@ class RetrievalGenerationResolverTest {
     }
 
     private static RetrievalGenerationIntent intent(String source, boolean fullText) {
-        return new RetrievalGenerationIntent("tenant", source, "artifact", "format", "1", "table", "snapshot",
+        return new RetrievalGenerationIntent("tenant", source, "artifact", "format", "1", "table", "snapshot", "selected-fixture-source",
                 fullText ? BuiltInCapabilityCatalog.bm25RetrievalPlanRef() : BuiltInCapabilityCatalog.hnswRetrievalPlanRef(),
                 List.of(), 10);
     }

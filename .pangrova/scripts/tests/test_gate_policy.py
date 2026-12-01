@@ -338,7 +338,63 @@ class StructuralPolicyTest(unittest.TestCase):
         sanitizer = SANITIZER_WORKFLOW.read_text()
         action_path = ROOT / '.github/actions/run-native-step/action.yml'
         action = action_path.read_text()
-        self.assertEqual(platform.count('uses: ./.github/actions/run-native-step'), 5)
+        # Every actual native diagnostic step is mandatory and remains individually identifiable.
+        # The pinned OSS component is additional coverage, not a replacement for any old stage.
+        expected = {
+            'Build canonical prerequisite packages': (
+                'macos-native-core', 'macOS Native prerequisite build failed',
+                'PANGROVA_NATIVE_BUILD_PHASE=dependencies bash pangrova-worker-native/bin/setup-native-build-env.sh'),
+            'Build Velox and Arrow Flight from verified prerequisites': (
+                'macos-native-sdk', 'macOS Native SDK build failed',
+                'SKIP_DEPS=1 PANGROVA_NATIVE_BUILD_PHASE=prepared-velox bash pangrova-worker-native/bin/setup-native-build-env.sh'),
+            'CMake configure': (
+                'native-configure', 'CMake configure failed',
+                'source ~/.pangrova/env.sh\ncmake --preset dev-release'),
+            'Qualify pinned Native OSS SDK component': (
+                'native-oss-sdk', 'Native OSS component qualification failed',
+                'cmake --build build --target pangrova_oss_range_qualification'),
+            'CMake build': (
+                'native-build', 'Native CMake build failed', 'cmake --build build --target all'),
+            'Run native tests (GTest via CTest)': (
+                'native-tests', 'Native tests failed',
+                'python3 bin/run-native-tests.py --prepared-java "$RUNNER_TEMP/native-java-fixture" '
+                '-- --output-junit test-results.xml'),
+        }
+        diagnostics = {}
+        for step in re.split(r'(?m)^      - name: ', platform)[1:]:
+            name, body = step.split('\n', 1)
+            if 'uses: ./.github/actions/run-native-step' in body:
+                self.assertNotIn(name, diagnostics)
+                diagnostics[name] = body
+        self.assertEqual(set(diagnostics), set(expected))
+        self.assertEqual(platform.count('uses: ./.github/actions/run-native-step'), len(expected))
+        for name, (log, title, command) in expected.items():
+            with self.subTest(step=name):
+                body = diagnostics[name]
+                self.assertIn(f'log: {log}\n', body)
+                self.assertIn(f'title: {title}\n', body)
+                declared = re.search(r'(?m)^          command: (?:\|\n((?:            .*\n)+)|([^\n]+)\n)', body)
+                self.assertIsNotNone(declared)
+                executed = (declared.group(1) or declared.group(2)).replace('\\' + '\n', ' ')
+                self.assertEqual('\n'.join(' '.join(line.split()) for line in executed.splitlines()), command)
+                self.assertNotRegex(body, r'(?m)^\s*continue-on-error:')
+        oss = diagnostics['Qualify pinned Native OSS SDK component']
+        self.assertRegex(oss, r"(?m)^        if: runner.os == 'Linux'$")
+        self.assertIn('working-directory: pangrova-worker-native', oss)
+        self.assertLess(platform.index('name: CMake configure'), platform.index(
+            'name: Qualify pinned Native OSS SDK component'))
+        self.assertLess(platform.index('name: Qualify pinned Native OSS SDK component'), platform.index(
+            'name: Seal actual Native OSS qualification artifacts'))
+        self.assertLess(platform.index('name: Upload same-run Native OSS qualification artifacts'), platform.index(
+            'name: CMake build'))
+        self.assertIn('cp "$RUNNER_TEMP/native-oss-sdk.log" "$artifact/qualification.log"', platform)
+        self.assertIn('sha256sum -c SHA256SUMS', platform)
+        oss_upload = platform.split('name: Upload same-run Native OSS qualification artifacts', 1)[1].split(
+            'name: CMake build', 1)[0]
+        self.assertRegex(oss_upload, r"(?m)^        if: runner.os == 'Linux'$")
+        self.assertNotRegex(oss_upload, r'(?m)^\s*continue-on-error:')
+        self.assertIn('if-no-files-found: error', oss_upload)
+        self.assertIn('path: pangrova-worker-native/build/oss-range-qualification/artifact/', oss_upload)
         for log in ('native-setup', 'native-asan-setup', 'native-asan-restore',
                     'native-lance', 'native-sanitizer-configure', 'native-sanitizer-build',
                     'native-sanitizer-tests'):
@@ -346,6 +402,11 @@ class StructuralPolicyTest(unittest.TestCase):
         self.assertIn('bash -e -o pipefail -c "$STEP_COMMAND"', action)
         self.assertIn("'--- error diagnostics ---'", action)
         self.assertIn('working-directory: ${{ inputs.working-directory }}', action)
+        self.assertIn('log="$RUNNER_TEMP/${LOG_NAME}.log"', action)
+        self.assertIn('tee "$log"', action)
+        self.assertIn('>> "$GITHUB_STEP_SUMMARY"', action)
+        self.assertIn("printf '::error::%s\\n'", action)
+        self.assertTrue(action.rstrip().endswith('exit 1'))
 
     def test_release_keeps_production_abi_and_reuses_tested_macos_artifacts(self):
         release = (ROOT / '.github/workflows/release.yml').read_text()

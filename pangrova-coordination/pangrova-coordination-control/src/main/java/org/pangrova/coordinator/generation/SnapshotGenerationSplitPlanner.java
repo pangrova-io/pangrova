@@ -98,7 +98,8 @@ public final class SnapshotGenerationSplitPlanner {
      */
     public List<GenerationSplit> enumerateSelected(QualifiedTableName table, String snapshotToken,
             ConnectorSession session, ConnectorReadSelection selected, RetainedCatalogDeployment deployment) {
-        var catalog = deployment.serving();
+        var owned = deployment.queryCatalog(session);
+        var catalog = owned.handle();
         var descriptor = catalog.getDescriptor();
         if (!table.catalog().equals(session.getCatalog().orElse(null))
                 || !table.schema().equals(session.getSchema().orElse(null))
@@ -111,7 +112,7 @@ public final class SnapshotGenerationSplitPlanner {
             throw validation("Protected artifact split selection differs from its exact source snapshot");
         }
         deployment.verifyCurrent();
-        var metadata = catalog.getMetadata(session);
+        var metadata = owned.metadata();
         metadata.validateReadBinding(session, selected);
         var authorizer = NativeSplitAuthorizer.prepare(catalog, session);
         var expectedCatalog = CatalogExecutionBindingFactory.from(descriptor);

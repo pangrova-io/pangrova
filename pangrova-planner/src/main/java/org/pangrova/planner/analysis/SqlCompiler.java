@@ -107,6 +107,9 @@ public class SqlCompiler {
     /** Captures the query-local planner and authenticated revision for the full compilation. */
     public SqlCompiler forSession(ConnectorSession session, OptionalLong publicationRevision) {
         if (sessionPlanner == null) {
+            if (PlanningSnapshotSelectors.hasExactSourceScope(session)) {
+                throw new IllegalStateException("Exact source compilation requires a query-local planner");
+            }
             if (sessionScope != null && !sessionScope.equals(CompilerSessionScope.of(session, publicationRevision))) {
                 throw new IllegalArgumentException("A query compiler cannot be rebound to another session");
             }

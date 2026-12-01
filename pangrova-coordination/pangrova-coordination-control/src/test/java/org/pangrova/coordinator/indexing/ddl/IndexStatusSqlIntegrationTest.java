@@ -40,6 +40,7 @@ import org.pangrova.generation.api.dependency.GenerationDependencySet;
 import org.pangrova.generation.api.enums.GenerationEmptyPartitionPolicy;
 import org.pangrova.generation.api.enums.GenerationExecutionKind;
 import org.pangrova.generation.api.enums.GenerationJobState;
+import org.pangrova.generation.api.exception.GenerationSourceUnqualifiedException;
 import org.pangrova.generation.api.job.GenerationDispatchSpec;
 import org.pangrova.generation.api.job.GenerationJob;
 import org.pangrova.generation.submission.GenerationDispatchSpecFactory;
@@ -72,6 +73,7 @@ import org.pangrova.parser.api.ast.statement.ShowIndexesStatement;
 import org.pangrova.parser.format.AstPrinter;
 import org.pangrova.parser.syntax.AntlrSqlParser;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
+import org.pangrova.persistence.generation.api.enums.SnapshotPinState;
 import org.pangrova.persistence.indexing.api.metadata.IndexFileMapping;
 import org.pangrova.persistence.indexing.api.metadata.IndexGenerationFormat;
 import org.pangrova.persistence.indexing.api.metadata.IndexGenerationManifest;
@@ -341,6 +343,9 @@ class IndexStatusSqlIntegrationTest {
                 var job = jobs.findJob(TENANT, key.jobId()).orElseThrow();
                 assertThat(job.expectedPages()).isZero();
                 assertThat(jobs.loadCompleteOutputs(TENANT, key.jobId())).isEmpty();
+                nativeService.validateSnapshotPin(job);
+                var pin = jobs.findSnapshotPinForJob(TENANT, job.jobId()).orElseThrow();
+                assertThat(pin.state()).isEqualTo(SnapshotPinState.PINNED);
                 var executions = new GenerationExecutionFixtures(db);
                 var claim = jobs.claimReadyForPublication(TENANT, key.jobId(),
                         executions.takeOwnership(TENANT, key.jobId(), "publisher", 7), 7,
@@ -353,6 +358,18 @@ class IndexStatusSqlIntegrationTest {
                         job.sourceSnapshot())).isPresent();
                 assertCoverage(published, "EMPTY", 0, 0, 1.0);
                 assertThat(published.getRaw("published_source_objects")).isEqualTo(0L);
+                var active = fixture.indexes.findActiveIndexGeneration(job.artifactId()).orElseThrow();
+                appendIceberg(table, 9L);
+                assertThatThrownBy(() -> nativeService.validateSnapshotPin(job))
+                        .isInstanceOf(GenerationSourceUnqualifiedException.class);
+                assertThat(jobs.findSnapshotPinForJob(TENANT, job.jobId())).contains(pin);
+                assertThat(fixture.indexes.findActiveIndexGeneration(job.artifactId())).contains(active);
+                var declaration = table.schema();
+                assertThat(catalog.dropTable(TableIdentifier.of("db", "items"), true)).isTrue();
+                catalog.createTable(TableIdentifier.of("db", "items"), declaration);
+                assertThatThrownBy(() -> nativeService.validateSnapshotPin(job))
+                        .isInstanceOf(GenerationSourceUnqualifiedException.class);
+                assertThat(jobs.findSnapshotPinForJob(TENANT, job.jobId())).contains(pin);
             }
         }
     }

@@ -67,7 +67,15 @@ public final class MetadataSchemaBuilder {
                 null, null, session.getProperties(), session.getProperties().get("tenant_id"), null,
                 session.getQueryAuthority().map(org.pangrova.connector.api.query.ConnectorQueryAuthority::queryId)
                         .orElseGet(() -> session.getProperties().get("queryId")), session.getQueryAuthority());
-        AbstractSchema root = new NamespaceSchema(session, () -> metadataService.listCatalogs(metadataSession),
+        var exactSelections = PlanningSnapshotSelectors.exactSelections(authenticatedSession);
+        var exactSources = exactSelections.keySet();
+        if (!exactSources.isEmpty()
+                && (readBindings == null || !readBindings.matchesExactSelections(exactSelections))) {
+            throw new IllegalStateException("Exact source compilation requires its query-local metadata owner");
+        }
+        AbstractSchema root = new NamespaceSchema(session, () -> exactSources.isEmpty()
+                        ? metadataService.listCatalogs(metadataSession)
+                        : exactSources.stream().map(QualifiedTableName::catalog).distinct().sorted().toList(),
                 catalog -> catalogSchema(session, metadataSession, catalog, readBindings), null, readBindings);
         return CalciteSchema.createRootSchema(false, false, "", root);
     }

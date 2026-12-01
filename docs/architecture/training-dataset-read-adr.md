@@ -431,3 +431,21 @@ source, with explicit materialized support. Add resumable splits only with
 separate execution evidence; neither an enum alone nor a renamed Arrow export
 is a functional direct snapshot read. A normal snapshot SQL stream is useful without a resumable-split
 contract; it must not advertise a training order or checkpoint guarantee.
+
+
+### Protected physical source compilation
+
+Private retained-source qualification uses the query pipeline's single protected
+compiler with an immutable vector of server-observed `ConnectorReadSelection`
+values. The selected source names, explicit snapshots and SDK schema evidence
+must cover exactly the requested physical vector; ordinary discovery, named
+reference overrides, metadata relations and materialization substitution are
+not part of that scope. The normal policy and optimizer passes still apply.
+The current query owner, current catalog deployment identity, table ownership
+when applicable, and table access checks continue to fence the compilation.
+The compiled scans must retain the original selections, not a later current
+version. An authoritative format observer must still verify its selected
+publication and retained owner before split or row access; compilation is not
+a publication or a pin. A selected vector is not a cross-provider atomic
+transaction cut, and this private compiler does not enable Native dispatch,
+public Paimon OSS discovery, or Flight result delivery.

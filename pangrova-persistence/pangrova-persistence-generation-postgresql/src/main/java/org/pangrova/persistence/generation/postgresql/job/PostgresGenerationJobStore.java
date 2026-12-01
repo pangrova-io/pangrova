@@ -300,6 +300,50 @@ public final class PostgresGenerationJobStore extends PostgresGenerationJobStore
     }
 
     @Override
+    public boolean deferUnqualifiedRunnableJob(
+            GenerationJob observed, Instant nextAvailableAt, String reason, Instant now) {
+        Objects.requireNonNull(observed, "observed job");
+        Objects.requireNonNull(nextAvailableAt, "next available at");
+        Objects.requireNonNull(now, "observation time");
+        if (!nextAvailableAt.isAfter(now)) {
+            throw new IllegalArgumentException("Unqualified source deferral requires a positive retry delay");
+        }
+        if (observed.state() != GenerationJobState.QUEUED && observed.state() != GenerationJobState.RUNNING) {
+            return false;
+        }
+        return inTransaction("defer unqualified artifact source", connection -> {
+            transactionAuthority.requireCurrent(connection, observed.tenantId(), observed.jobId());
+            var current = findJob(connection, observed.tenantId(), observed.jobId(), true);
+            if (current.filter(observed::equals).isEmpty()) return false;
+            // Same job-before-page lock order as normal claiming. Even an
+            // expired-leased-only job must move past the bounded queue prefix;
+            // its lease and attempt remain untouched for the exact owner.
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "UPDATE artifact_build_jobs SET updated_at=GREATEST(?,updated_at+INTERVAL '1 microsecond'), "
+                            + "failure_reason=? WHERE tenant_id=? AND job_id=?")) {
+                setInstant(statement, 1, now);
+                statement.setString(2, normalizeFailure(reason));
+                statement.setString(3, observed.tenantId());
+                statement.setString(4, observed.jobId());
+                if (statement.executeUpdate() != 1) return false;
+            }
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "UPDATE artifact_build_pages SET next_available_at=?,failure_reason=?,"
+                            + "updated_at=GREATEST(updated_at,?) WHERE tenant_id=? AND job_id=? "
+                            + "AND state='PENDING' AND next_available_at<?")) {
+                setInstant(statement, 1, nextAvailableAt);
+                statement.setString(2, normalizeFailure(reason));
+                setInstant(statement, 3, now);
+                statement.setString(4, observed.tenantId());
+                statement.setString(5, observed.jobId());
+                setInstant(statement, 6, nextAvailableAt);
+                statement.executeUpdate();
+            }
+            return true;
+        });
+    }
+
+    @Override
     public List<GenerationJobKey> listReadyForPublication(int limit, Instant now) {
         if (limit <= 0) throw new IllegalArgumentException("limit must be positive");
         Objects.requireNonNull(now, "now must not be null");

@@ -8,7 +8,10 @@ import org.apache.arrow.flight.NoOpFlightProducer;
 import org.apache.arrow.flight.Ticket;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.BigIntVector;
+import org.apache.arrow.vector.BitVector;
 import org.apache.arrow.vector.FieldVector;
+import org.apache.arrow.vector.IntVector;
+import org.apache.arrow.vector.VarBinaryVector;
 import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.junit.jupiter.api.Test;
@@ -24,7 +27,9 @@ import org.pangrova.common.json.JsonMapperFactory;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.sql.Types;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -80,6 +85,186 @@ class CatalogMetadataClientFlightTest {
             assertThat(fixture.cancellations).hasValue(0);
             assertThat(fixture.peakActive).hasValue(1);
             assertThat(fixture.active.get()).isNull();
+        }
+    }
+
+    @Test
+    void actualTypedViewStageAndVolumeMetadataPreservesDeclaredFileSpaceIdentity() throws Exception {
+        try (var fixture = new Fixture(); var client = fixture.client()) {
+            var metadata = client.catalogMetadata();
+            var namespace = List.of("lake", "raw");
+            assertThat(read(metadata.listViews(namespace, TIMEOUT))).containsExactly("summary");
+            var stage = new CatalogMetadataClient.StageInfo("media", CatalogMetadataClient.StageType.EXTERNAL,
+                    "s3://acme/media", "profile", true, "", "alice");
+            var internal = new CatalogMetadataClient.StageInfo("scratch", CatalogMetadataClient.StageType.INTERNAL,
+                    "", "", false, "", "alice");
+            assertThat(read(metadata.listStages(namespace, TIMEOUT))).containsExactly(stage, internal);
+            var volume = new CatalogMetadataClient.VolumeInfo("landing", CatalogMetadataClient.VolumeType.EXTERNAL,
+                    "profile", "oss://acme/media", "", "alice");
+            assertThat(read(metadata.listVolumes(namespace, TIMEOUT))).containsExactly(volume);
+            var created = Instant.parse("2026-11-30T00:00:00Z");
+            var updated = Instant.parse("2026-12-01T00:00:00Z");
+            assertThat(read(metadata.describeStage(namespace, "media", TIMEOUT))).containsExactly(
+                    new CatalogMetadataClient.FileSpaceDescription<>(stage, created, updated));
+            assertThat(read(metadata.describeVolume(namespace, "landing", TIMEOUT))).containsExactly(
+                    new CatalogMetadataClient.FileSpaceDescription<>(volume, created, updated));
+            assertThat(fixture.overlappingSubmissions).hasValue(0);
+            assertThat(fixture.cancellations).hasValue(0);
+        }
+    }
+
+    @Test
+    void actualEmptyFileSpaceArrowSchemaIsTheSameTypedContract() throws Exception {
+        try (var fixture = new Fixture(); var client = fixture.client()) {
+            fixture.emptyFileSpaces = true;
+            var namespace = List.of("lake", "raw");
+            assertThat(read(client.catalogMetadata().listStages(namespace, TIMEOUT))).isEmpty();
+            assertThat(read(client.catalogMetadata().listVolumes(namespace, TIMEOUT))).isEmpty();
+            assertThat(fixture.cancellations).hasValue(0);
+            assertThat(fixture.active.get()).isNull();
+        }
+    }
+
+    @Test
+    void connectorMetadataKeepsDifferentNativeSchemasAndDetachedNullableRows() throws Exception {
+        try (var fixture = new Fixture(); var client = fixture.client()) {
+            var metadata = client.catalogMetadata();
+            CatalogMetadataRow previous;
+            try (var snapshots = metadata.listSnapshots(TABLE, TIMEOUT)) {
+                assertThat(snapshots.columns()).extracting(column -> column.name())
+                        .containsExactly("snapshot_id", "parent_id", "operation");
+                assertThat(snapshots.columns()).extracting(column -> column.sqlType())
+                        .containsExactly(Types.BIGINT, Types.BIGINT, Types.VARCHAR);
+                assertThat(snapshots.next()).isTrue();
+                previous = snapshots.row();
+                assertThat(previous.value("snapshot_id")).isEqualTo(7L);
+                assertThat(previous.value("parent_id")).isNull();
+                assertThatThrownBy(() -> previous.value("not_in_schema")).isInstanceOf(IllegalArgumentException.class);
+                assertThat(snapshots.next()).isTrue();
+                assertThat(snapshots.row().values()).containsExactly(8L, 7L, "append");
+                assertThat(snapshots.next()).isFalse();
+                assertThat(snapshots.awaitDrained().drained()).isTrue();
+            }
+            assertThat(previous.values()).containsExactly(7L, null, "append");
+            var other = new MetadataTableIdentifier(List.of("lake", "raw"), "other_format");
+            var different = read(metadata.listSnapshots(other, TIMEOUT)).get(0);
+            assertThat(different.columns()).extracting(column -> column.name())
+                    .containsExactly("snapshot_id", "schema_id", "commit_user");
+            assertThat(different.values()).containsExactly(4L, 2L, "writer");
+
+            var data = read(metadata.listDataFiles(TABLE, TIMEOUT)).get(0);
+            assertThat(data.value("file_size_in_bytes")).isEqualTo(4096L);
+            assertThat((byte[]) data.value("lower_bound")).containsExactly((byte) 3, (byte) 5);
+            var manifest = read(metadata.listManifests(TABLE, TIMEOUT)).get(0);
+            assertThat(manifest.value("partition_spec_id")).isEqualTo(2);
+            assertThat(manifest.value("length")).isEqualTo(1024L);
+            try (var partitions = metadata.listPartitions(TABLE, TIMEOUT)) {
+                assertThat(partitions.columns()).extracting(column -> column.name())
+                        .containsExactly("partition", "record_count");
+                assertThat(partitions.columns().get(1).sqlType()).isEqualTo(Types.BIGINT);
+                assertThat(partitions.next()).isFalse();
+                assertThat(partitions.awaitDrained().drained()).isTrue();
+            }
+            assertThat(fixture.overlappingSubmissions).hasValue(0);
+            assertThat(fixture.cancellations).hasValue(0);
+        }
+    }
+
+    @Test
+    void tableControlsPreserveStableNumericSchemaAndNativeSentinels() throws Exception {
+        try (var fixture = new Fixture(); var client = fixture.client()) {
+            var metadata = client.catalogMetadata();
+            var namespace = List.of("lake", "raw");
+            try (var controls = metadata.listTableControls(namespace, TIMEOUT)) {
+                assertThat(controls.columns()).hasSize(16);
+                assertThat(controls.columns().stream().filter(column -> column.sqlType() == Types.BIGINT)
+                        .map(column -> column.name()).toList()).containsExactly(
+                                "metadata_revision", "stats_version", "stats_row_count", "stats_data_size");
+                assertThat(controls.next()).isTrue();
+                assertThat(controls.row().value("ownership_mode")).isEqualTo("OBSERVED");
+                assertThat(controls.row().value("table_id")).isNull();
+                assertThat(controls.row().value("stats_version")).isEqualTo(-1L);
+                assertThat(controls.row().value("stats_row_count")).isEqualTo(-1L);
+                assertThat(controls.next()).isTrue();
+                assertThat(controls.row().value("stats_row_count")).isEqualTo(7L);
+                assertThat(controls.row().value("stats_data_size")).isEqualTo(700L);
+                assertThat(controls.next()).isFalse();
+                assertThat(controls.awaitDrained().drained()).isTrue();
+            }
+            fixture.emptyTableControls = true;
+            try (var empty = metadata.listTableControls(namespace, TIMEOUT)) {
+                assertThat(empty.columns().get(9).sqlType()).isEqualTo(Types.BIGINT);
+                assertThat(empty.columns().get(12).sqlType()).isEqualTo(Types.BIGINT);
+                assertThat(empty.next()).isFalse();
+                assertThat(empty.awaitDrained().drained()).isTrue();
+            }
+            assertThat(fixture.cancellations).hasValue(0);
+        }
+    }
+
+    @Test
+    void nativeFormatUnsupportedRelationKeepsActualQueryFailure() throws Exception {
+        try (var fixture = new Fixture(); var client = fixture.client()) {
+            fixture.failNativeRelation = true;
+            assertThatThrownBy(() -> client.catalogMetadata().listManifests(TABLE, TIMEOUT))
+                    .isInstanceOfSatisfying(PangrovaClientException.class,
+                            failure -> assertThat(failure.errorCode()).isEqualTo("METADATA_RELATION_UNAVAILABLE"));
+            assertThat(fixture.sql).containsExactly("SHOW MANIFESTS FROM \"lake\".\"raw\".\"items\"");
+            assertThat(fixture.cancellations).hasValue(0);
+            assertThat(fixture.active.get()).isNull();
+        }
+    }
+
+    @Test
+    void actualPublicStreamMetadataAndEmptyDescriptionKeepTheirDeclaredSchema() throws Exception {
+        try (var fixture = new Fixture(); var client = fixture.client()) {
+            var metadata = client.catalogMetadata();
+            var streaming = read(metadata.listStreams(TIMEOUT)).get(0);
+            assertThat(streaming.columns()).extracting(column -> column.name()).containsExactly(
+                    "stream_name", "tenant_id", "state", "target_table", "source_format", "created_at");
+            assertThat(streaming.values()).containsExactly("orders-stream", "tenant-a", "SUSPENDED",
+                    "lake.raw.orders", "debezium-json", "2026-12-01T00:00:00Z");
+            var description = read(metadata.describeStream("orders-stream", TIMEOUT)).get(0);
+            assertThat(description.columns()).extracting(column -> column.name()).containsExactly(
+                    "stream_name", "tenant_id", "state", "target_table", "source_format", "created_at",
+                    "source_provider", "updated_at");
+            assertThat(description.value("source_provider")).isEqualTo("kafka");
+            assertThat(description.value("updated_at")).isEqualTo("2026-12-01T00:01:00Z");
+            fixture.emptyStreams = true;
+            try (var empty = metadata.describeStream("orders-stream", TIMEOUT)) {
+                assertThat(empty.columns()).hasSize(8);
+                assertThat(empty.next()).isFalse();
+                assertThat(empty.awaitDrained().drained()).isTrue();
+            }
+            assertThat(read(metadata.listStreams(TIMEOUT))).isEmpty();
+            assertThat(fixture.overlappingSubmissions).hasValue(0);
+            assertThat(fixture.cancellations).hasValue(0);
+        }
+    }
+
+    @Test
+    void actualIndexDescriptorsAndReferenceRelationsRetainNativeTypesAndSchema() throws Exception {
+        try (var fixture = new Fixture(); var client = fixture.client()) {
+            var metadata = client.catalogMetadata();
+            var index = read(metadata.listIndexes(TABLE, TIMEOUT)).get(0);
+            assertThat(index.value("index_name")).isEqualTo("orders_idx");
+            assertThat(index.value("generation")).isEqualTo(3);
+            assertThat(index.value("stale_reason")).isNull();
+            fixture.emptyIndexes = true;
+            try (var empty = metadata.listIndexes(TABLE, TIMEOUT)) {
+                assertThat(empty.columns().get(9).sqlType()).isEqualTo(Types.INTEGER);
+                assertThat(empty.next()).isFalse();
+                assertThat(empty.awaitDrained().drained()).isTrue();
+            }
+            var branch = read(metadata.listBranches(TABLE, TIMEOUT)).get(0);
+            assertThat(branch.columns()).extracting(column -> column.name())
+                    .containsExactly("name", "snapshot_id", "min_snapshots_to_keep");
+            assertThat(branch.values()).containsExactly("main", 7L, 2);
+            var tag = read(metadata.listTags(TABLE, TIMEOUT)).get(0);
+            assertThat(tag.columns()).extracting(column -> column.name()).containsExactly("name", "snapshot_id");
+            assertThat(tag.values()).containsExactly("stable", 7L);
+            assertThat(fixture.overlappingSubmissions).hasValue(0);
+            assertThat(fixture.cancellations).hasValue(0);
         }
     }
 
@@ -207,6 +392,11 @@ class CatalogMetadataClientFlightTest {
         private volatile boolean leaveOpen;
         private volatile boolean failAfterStream;
         private volatile boolean wrongSchema;
+        private volatile boolean emptyFileSpaces;
+        private volatile boolean emptyTableControls;
+        private volatile boolean failNativeRelation;
+        private volatile boolean emptyStreams;
+        private volatile boolean emptyIndexes;
 
         Fixture() throws Exception {
             flight = FlightServer.builder(allocator, Location.forGrpcInsecure("127.0.0.1", 0),
@@ -254,6 +444,13 @@ class CatalogMetadataClientFlightTest {
                     query.drained = true;
                     active.compareAndSet(query, null);
                 }
+                if (failNativeRelation) {
+                    active.compareAndSet(query, null);
+                    reply(exchange, 200, Map.of("query_id", query.id, "state", "FAILED", "result_disposition", "NONE",
+                            "version", 2, "drained", true, "error", Map.of("error_code", "METADATA_RELATION_UNAVAILABLE",
+                                    "message", "Native metadata relation is not supported by this fixture")));
+                    return;
+                }
                 if (query.sent && failAfterStream) {
                     reply(exchange, 200, Map.of("query_id", query.id, "state", "FAILED", "result_disposition", "NONE",
                             "version", 2, "drained", false, "error", Map.of("error_code", "METADATA_FIXTURE_FAILED",
@@ -283,10 +480,93 @@ class CatalogMetadataClientFlightTest {
                         new Data(List.of("column_name", "data_type", "file_storage"),
                                 List.of(java.util.Arrays.asList("id", "BIGINT", null),
                                         List.of("media", "STRUCT", "MANAGED")));
+                case "SHOW VIEWS FROM \"lake\".\"raw\"" -> names("view_name", "summary");
+                case "SHOW STAGES IN \"lake\".\"raw\"" -> stages(false);
+                case "SHOW VOLUMES FROM \"lake\".\"raw\"" -> volumes(false);
+                case "DESCRIBE STAGE \"lake\".\"raw\".\"media\"" -> stages(true);
+                case "DESCRIBE VOLUME \"lake\".\"raw\".\"landing\"" -> volumes(true);
+                case "SHOW SNAPSHOTS FROM \"lake\".\"raw\".\"items\"" ->
+                        new Data(List.of("snapshot_id", "parent_id", "operation"),
+                                List.of(java.util.Arrays.asList(7L, null, "append"), List.of(8L, 7L, "append")));
+                case "SHOW SNAPSHOTS FROM \"lake\".\"raw\".\"other_format\"" ->
+                        new Data(List.of("snapshot_id", "schema_id", "commit_user"),
+                                List.of(List.of(4L, 2L, "writer")));
+                case "SHOW FILES FROM \"lake\".\"raw\".\"items\"" ->
+                        new Data(List.of("file_path", "file_size_in_bytes", "lower_bound"),
+                                List.of(List.of("file.parquet", 4096L, new byte[]{3, 5})));
+                case "SHOW MANIFESTS FROM \"lake\".\"raw\".\"items\"" ->
+                        new Data(List.of("path", "length", "partition_spec_id"),
+                                List.of(List.of("manifest.avro", 1024L, 2)));
+                case "SHOW PARTITIONS FROM \"lake\".\"raw\".\"items\"" ->
+                        new Data(List.of("partition", "record_count"), List.of());
+                case "SHOW TABLE CONTROLS FROM \"lake\".\"raw\"" -> tableControls();
+                case "SHOW STREAMS" -> streams(false);
+                case "DESCRIBE STREAM \"orders-stream\"" -> streams(true);
+                case "SHOW INDEXES FROM \"lake\".\"raw\".\"items\"" -> indexes();
+                case "SHOW BRANCHES ON \"lake\".\"raw\".\"items\"" ->
+                        new Data(List.of("name", "snapshot_id", "min_snapshots_to_keep"), List.of(List.of("main", 7L, 2)));
+                case "SHOW TAGS ON \"lake\".\"raw\".\"items\"" ->
+                        new Data(List.of("name", "snapshot_id"), List.of(List.of("stable", 7L)));
                 case "DESCRIBE CATALOG \"lake\"" -> new Data(List.of("catalog_name", "catalog_type", "provider",
                         "catalog_state", "revision"), List.of(List.of("lake", "ICEBERG", "iceberg", "ACTIVE", 3L)));
                 default -> throw new IllegalArgumentException("Unexpected legitimate metadata statement");
             };
+        }
+
+        private Data streams(boolean describe) {
+            var columns = new ArrayList<>(List.of("stream_name", "tenant_id", "state", "target_table",
+                    "source_format", "created_at"));
+            var row = new ArrayList<Object>(List.of("orders-stream", "tenant-a", "SUSPENDED", "lake.raw.orders",
+                    "debezium-json", "2026-12-01T00:00:00Z"));
+            if (describe) {
+                columns.addAll(List.of("source_provider", "updated_at"));
+                row.addAll(List.of("kafka", "2026-12-01T00:01:00Z"));
+            }
+            return new Data(columns, emptyStreams ? List.of() : List.of(row));
+        }
+
+        private Data indexes() {
+            return new Data(List.of("index_name", "index_type", "columns", "state", "stale_reason", "created_at",
+                    "algorithm", "metric", "index_id", "generation", "build_snapshot_id", "last_indexed_snapshot_id",
+                    "updated_at"), emptyIndexes ? List.of() : List.of(java.util.Arrays.asList(
+                            "orders_idx", "BLOOM_FILTER", "id", "READY", null, "2026-12-01T00:00:00Z", "", "",
+                            "index-id", 3, "snapshot-current", "snapshot-current", "2026-12-01T00:01:00Z")));
+        }
+
+        private Data tableControls() {
+            return new Data(List.of("catalog_name", "schema_name", "table_name", "ownership_mode", "state",
+                    "table_id", "format", "format_table_uuid", "version_token", "metadata_revision", "provenance",
+                    "updated_at", "stats_version", "stats_row_count", "stats_data_size", "stats_computed_at"),
+                    emptyTableControls ? List.of() : List.of(
+                            java.util.Arrays.asList("lake", "raw", "observed", "OBSERVED", null, null, null, null,
+                                    null, 0L, "DISCOVERED", null, -1L, -1L, -1L, null),
+                            List.of("lake", "raw", "managed", "MANAGED", "ACTIVE", "table-id", "ICEBERG",
+                                    "table-uuid", "snapshot-version", 3L, "CREATED", "2026-12-01T00:00:00Z",
+                                    0L, 7L, 700L, "2026-12-01T00:00:00Z")));
+        }
+
+        private Data stages(boolean describe) {
+            var columns = new ArrayList<>(List.of("name", "type", "url", "storage_profile",
+                    "directory_enabled", "comment", "owner"));
+            var stage = new ArrayList<Object>(List.of("media", "EXTERNAL", "s3://acme/media", "profile",
+                    true, "", "alice"));
+            if (describe) {
+                columns.addAll(List.of("created_at", "updated_at"));
+                stage.addAll(List.of("2026-11-30T00:00:00Z", "2026-12-01T00:00:00Z"));
+                return new Data(columns, List.of(stage));
+            }
+            return new Data(columns, emptyFileSpaces ? List.of() : List.of(stage,
+                    List.of("scratch", "INTERNAL", "", "", false, "", "alice")));
+        }
+
+        private Data volumes(boolean describe) {
+            var columns = new ArrayList<>(List.of("name", "type", "storage_profile", "location", "comment", "owner"));
+            var volume = new ArrayList<Object>(List.of("landing", "EXTERNAL", "profile", "oss://acme/media", "", "alice"));
+            if (describe) {
+                columns.addAll(List.of("created_at", "updated_at"));
+                volume.addAll(List.of("2026-11-30T00:00:00Z", "2026-12-01T00:00:00Z"));
+            }
+            return new Data(columns, !describe && emptyFileSpaces ? List.of() : List.of(volume));
         }
 
         private static Data names(String column, String... names) {
@@ -303,22 +583,22 @@ class CatalogMetadataClientFlightTest {
             }
 
             private void write(Query query, ServerStreamListener listener) {
-                FieldVector[] vectors = query.data.columns().stream().map(name -> "revision".equals(name)
-                        ? new BigIntVector(name, allocator) : new VarCharVector(name, allocator)).toArray(FieldVector[]::new);
+                FieldVector[] vectors = query.data.columns().stream().map(name -> switch (name) {
+                    case "revision", "snapshot_id", "parent_id", "schema_id", "file_size_in_bytes", "length",
+                            "record_count", "metadata_revision", "stats_version", "stats_row_count", "stats_data_size"
+                            -> new BigIntVector(name, allocator);
+                    case "partition_spec_id", "generation", "min_snapshots_to_keep" -> new IntVector(name, allocator);
+                    case "lower_bound" -> new VarBinaryVector(name, allocator);
+                    case "directory_enabled" -> new BitVector(name, allocator);
+                    default -> new VarCharVector(name, allocator);
+                }).toArray(FieldVector[]::new);
                 try (var root = VectorSchemaRoot.of(vectors)) {
                     root.allocateNew();
                     listener.start(root);
                     for (int row = 0; row < query.data.rows().size(); row++) {
                         for (int column = 0; column < vectors.length; column++) {
                             Object value = query.data.rows().get(row).get(column);
-                            if (vectors[column] instanceof BigIntVector longs) {
-                                longs.setSafe(row, (Long) value);
-                            } else if (vectors[column] instanceof VarCharVector text) {
-                                if (value == null) text.setNull(row);
-                                else text.setSafe(row, ((String) value).getBytes(StandardCharsets.UTF_8));
-                            } else {
-                                throw new IllegalStateException("Unexpected test vector");
-                            }
+                            writeValue(vectors[column], row, value);
                         }
                     }
                     root.setRowCount(query.data.rows().size());
@@ -337,6 +617,24 @@ class CatalogMetadataClientFlightTest {
                 } catch (RuntimeException failure) {
                     listener.error(failure);
                 }
+            }
+        }
+
+        private static void writeValue(FieldVector vector, int row, Object value) {
+            if (vector instanceof BigIntVector longs) {
+                if (value == null) longs.setNull(row);
+                else longs.setSafe(row, (Long) value);
+            } else if (vector instanceof IntVector integers) {
+                integers.setSafe(row, (Integer) value);
+            } else if (vector instanceof VarBinaryVector binary) {
+                binary.setSafe(row, (byte[]) value);
+            } else if (vector instanceof BitVector bits) {
+                bits.setSafe(row, (Boolean) value ? 1 : 0);
+            } else if (vector instanceof VarCharVector text) {
+                if (value == null) text.setNull(row);
+                else text.setSafe(row, ((String) value).getBytes(StandardCharsets.UTF_8));
+            } else {
+                throw new IllegalStateException("Unexpected test vector");
             }
         }
 

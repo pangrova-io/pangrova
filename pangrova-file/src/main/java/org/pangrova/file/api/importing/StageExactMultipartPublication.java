@@ -18,6 +18,7 @@ import java.util.Optional;
 import java.util.UUID;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.file.api.importing.StageExactPublication.Admission;
 import org.pangrova.file.api.importing.StageExactPublication.OriginalAcknowledgement;
@@ -263,7 +264,7 @@ public final class StageExactMultipartPublication {
         Objects.requireNonNull(admission);
         var plan = Plan.of(content.object().size());
         if (!accessor.supportsExactVersionReads() || accessor.storageType() != destination.profile().type()
-                || !destination.revisionScopeSha256().equals(content.backendSha256())) {
+                || !Sha256Digests.equalSha256(destination.revisionScopeSha256(), content.backendSha256())) {
             throw new IllegalArgumentException("Stage reserved multipart backend is unqualified");
         }
         var attrs = Files.readAttributes(draft, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);

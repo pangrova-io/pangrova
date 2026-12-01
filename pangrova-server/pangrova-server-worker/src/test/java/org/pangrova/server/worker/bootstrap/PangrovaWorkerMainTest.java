@@ -190,7 +190,7 @@ class PangrovaWorkerMainTest {
         WorkerComponentRefs refs = new WorkerComponentRefs();
 
         org.pangrova.worker.bootstrap.phase.NativeFunctionBootstrap.initialize(
-                refs, defaults.nativeFunctionConfig());
+                refs, defaults.nativeFunctionConfigWithStorage());
 
         assertThat(refs.nativeFunctionCallbacks()).isNotNull();
         assertThat(refs.nativeFunctionCallbacks().scalarCount()).isZero();
@@ -220,45 +220,57 @@ class PangrovaWorkerMainTest {
     @Test
     void stageStoragePolicyDoesNotChangeModelMediaAuthority() {
         var source = PangrovaConfiguration.fromYaml(Map.of(
-                "worker.ai.file.stage-import.max-bytes", "21474836480",
-                "worker.ai.file.stage-import.allowed-mime-types", "application/octet-stream",
+                "worker.file.stage-import.max-bytes", "21474836480",
+                "worker.file.stage-import.allowed-mime-types", "application/octet-stream",
                 "worker.ai.file.max-bytes", "1024"));
-        var file = PangrovaWorkerMain.buildBootstrapConfig(source)
-                .nativeFunctionConfig().configForPlugin("ai-inference");
-        assertThat(file).containsEntry("authorization.mode", "deny")
-                .containsEntry("file.stage-import.max-bytes", "21474836480")
-                .containsEntry("file.stage-import.allowed-mime-types", "application/octet-stream")
-                .containsEntry("file.max-bytes", "1024");
+        var result = PangrovaWorkerMain.buildBootstrapConfig(source);
+        assertThat(result.fileStorageConfig().stageImportMaxBytes()).isEqualTo(21474836480L);
+        assertThat(result.fileStorageConfig().stageImportMimeTypes()).containsExactly("application/octet-stream");
+        assertThat(result.nativeFunctionConfigWithStorage().configForPlugin("ai-inference"))
+                .containsEntry("authorization.mode", "deny")
+                .containsEntry("file.max-bytes", "1024")
+                .doesNotContainKeys("file.stage-import.max-bytes", "file.stage-import.allowed-mime-types");
     }
 
     @Test
     void buildBootstrapConfigForwardsExplicitLocalFileRoot(@TempDir Path directory) {
         var source = PangrovaConfiguration.fromYaml(Map.of(
-                "worker.ai.file.storage-backend", "local",
-                "worker.ai.file.storage.local.root", directory.toString()));
-        assertThat(PangrovaWorkerMain.buildBootstrapConfig(source)
-                .nativeFunctionConfig().configForPlugin("ai-inference"))
+                "worker.file.storage-backend", "local",
+                "worker.file.storage.local.root", directory.toString()));
+        var result = PangrovaWorkerMain.buildBootstrapConfig(source);
+        assertThat(result.fileStorageConfig().providerProperties())
                 .containsEntry("file.storage-backend", "local")
                 .containsEntry("file.storage.local.root", directory.toString());
+        assertThat(result.nativeFunctionConfig().configForPlugin("ai-inference"))
+                .doesNotContainKeys("file.storage-backend", "file.storage.local.root");
+        assertThat(result.nativeFunctionConfigWithStorage().configForPlugin("ai-inference"))
+                .containsAllEntriesOf(result.fileStorageConfig().providerProperties());
     }
 
     @Test
     void buildBootstrapConfigForwardsIndependentOssStoragePolicy(@TempDir Path directory) {
         var source = PangrovaConfiguration.fromYaml(Map.ofEntries(
-                Map.entry("worker.ai.file.storage-backend", "oss"),
-                Map.entry("worker.ai.file.storage-staging-root", directory.toString()),
-                Map.entry("worker.ai.file.capability-secret-reference", "env://FILE_KEY"),
-                Map.entry("worker.ai.file.storage.oss.bucket", "governed-files"),
-                Map.entry("worker.ai.file.storage.oss.region", "cn-hangzhou"),
-                Map.entry("worker.ai.file.storage.oss.endpoint", "https://oss-cn-hangzhou.aliyuncs.com"),
-                Map.entry("worker.ai.file.storage.oss.prefix", "files"),
-                Map.entry("worker.ai.file.storage.oss.sse", "KMS"),
-                Map.entry("worker.ai.file.storage.oss.kms-key-id", "exact-key-id"),
-                Map.entry("worker.ai.file.storage.oss.path-style-access", "true"),
-                Map.entry("worker.ai.file.storage.oss.connect-timeout-ms", "1234"),
-                Map.entry("worker.ai.file.storage.oss.read-timeout-ms", "5678")));
-        assertThat(PangrovaWorkerMain.buildBootstrapConfig(source)
-                .nativeFunctionConfig().configForPlugin("ai-inference"))
+                Map.entry("worker.file.storage-backend", "oss"),
+                Map.entry("worker.file.storage-staging-root", directory.toString()),
+                Map.entry("worker.file.capability-secret-reference", "env://FILE_KEY"),
+                Map.entry("worker.file.storage.oss.bucket", "governed-files"),
+                Map.entry("worker.file.storage.oss.region", "cn-hangzhou"),
+                Map.entry("worker.file.storage.oss.endpoint", "https://oss-cn-hangzhou.aliyuncs.com"),
+                Map.entry("worker.file.storage.oss.prefix", "files"),
+                Map.entry("worker.file.storage.oss.sse", "KMS"),
+                Map.entry("worker.file.storage.oss.kms-key-id", "exact-key-id"),
+                Map.entry("worker.file.storage.oss.path-style-access", "true"),
+                Map.entry("worker.file.storage.oss.connect-timeout-ms", "1234"),
+                Map.entry("worker.file.storage.oss.read-timeout-ms", "5678"),
+                Map.entry("worker.file.stage-import.max-bytes", "123456789"),
+                Map.entry("worker.ai.file.max-bytes", "1234")));
+        var result = PangrovaWorkerMain.buildBootstrapConfig(source);
+        assertThat(result.fileStorageConfig().stageImportMaxBytes()).isEqualTo(123456789);
+        assertThat(result.fileStorageConfig().properties()).doesNotContainKey("file.max-bytes");
+        assertThat(result.nativeFunctionConfigWithStorage().configForPlugin("ai-inference"))
+                .containsAllEntriesOf(result.fileStorageConfig().providerProperties())
+                .containsEntry("file.max-bytes", "1234")
+                .doesNotContainKey("file.stage-import.max-bytes")
                 .containsEntry("file.storage-backend", "oss")
                 .containsEntry("file.storage-staging-root", directory.toString())
                 .containsEntry("file.capability-secret-reference", "env://FILE_KEY")
@@ -274,18 +286,18 @@ class PangrovaWorkerMainTest {
     }
 
     @Test
-    void buildBootstrapConfigWiresDistributedFileStorageWithoutSecrets() {
+    void buildBootstrapConfigMapsDistributedFileStorageWithoutSecrets() {
         PangrovaConfiguration source = PangrovaConfiguration.fromYaml(Map.ofEntries(
-                Map.entry("worker.ai.file.storage-backend", "s3"),
-                Map.entry("worker.ai.file.storage-staging-root", "/var/tmp/files"),
-                Map.entry("worker.ai.file.capability-secret-reference", "env://FILE_KEY"),
-                Map.entry("worker.ai.file.storage.s3.bucket", "governed-files"),
-                Map.entry("worker.ai.file.storage.s3.region", "us-east-1"),
-                Map.entry("worker.ai.file.storage.s3.sse", "AES256"),
+                Map.entry("worker.file.storage-backend", "s3"),
+                Map.entry("worker.file.storage-staging-root", "/var/tmp/files"),
+                Map.entry("worker.file.capability-secret-reference", "env://FILE_KEY"),
+                Map.entry("worker.file.storage.s3.bucket", "governed-files"),
+                Map.entry("worker.file.storage.s3.region", "us-east-1"),
+                Map.entry("worker.file.storage.s3.sse", "AES256"),
                 Map.entry("worker.ai.file.url.max-connections", "512")));
 
         Map<String, String> pluginConfig = PangrovaWorkerMain.buildBootstrapConfig(source)
-                .nativeFunctionConfig().configForPlugin("ai-inference");
+                .nativeFunctionConfigWithStorage().configForPlugin("ai-inference");
 
         assertThat(pluginConfig)
                 .containsEntry("file.storage-backend", "s3")

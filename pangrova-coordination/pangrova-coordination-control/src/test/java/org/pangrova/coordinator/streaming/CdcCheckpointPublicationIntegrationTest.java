@@ -18,6 +18,8 @@ import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.batch.api.page.Page;
+import org.pangrova.common.cdc.CdcSourceInventory;
+import org.pangrova.common.cdc.CdcWatermarkPolicy;
 import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
@@ -58,6 +60,7 @@ import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
 import org.pangrova.streaming.api.enums.StreamLifecycleState;
 import org.pangrova.streaming.api.source.CdcSourceReader;
 import org.pangrova.streaming.api.source.SourceRecord;
+import org.pangrova.streaming.api.watermark.CdcWatermarkSnapshot;
 import org.pangrova.streaming.cdc.BoundCdcPageSinkWriter;
 import org.pangrova.streaming.cdc.CdcRangeIngestSpec;
 import org.pangrova.streaming.cdc.CdcRangeIngestor;
@@ -108,7 +111,20 @@ class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
         verify((PGSimpleDataSource) MigratedPostgres.create(), warehouse);
     }
 
+    @Test
+    void actualAcceptedRangesAdvanceQualifiedWatermarkAndUnknownTimesBlockIt() throws Exception {
+        verifyQualifiedWatermark((PGSimpleDataSource) MigratedPostgres.create(), warehouse);
+    }
+
     static void verify(PGSimpleDataSource db, Path warehouse) throws Exception {
+        verify(db, warehouse, false);
+    }
+
+    static void verifyQualifiedWatermark(PGSimpleDataSource db, Path warehouse) throws Exception {
+        verify(db, warehouse, true);
+    }
+
+    private static void verify(PGSimpleDataSource db, Path warehouse, boolean qualified) throws Exception {
         var name = "cdc-checkpoint-" + UUID.randomUUID();
         try (var catalog = openCatalog(db, warehouse, name); var worker = openCatalog(db, warehouse, name)) {
             catalog.createNamespace(Namespace.of("raw"));
@@ -120,14 +136,18 @@ class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
             table.refresh();
             long original = table.currentSnapshot().snapshotId();
             var states = new JdbcStreamStateStore(db);
-            var stream = stream();
+            var stream = stream(qualified);
             assertThat(states.createState(stream)).isTrue();
             var offsetStore = new JdbcStreamOffsetStore(db);
+            Optional<CdcWatermarkPolicy> enrollment = qualified
+                    ? Optional.of(new CdcWatermarkPolicy(UUID.randomUUID(), Duration.ofSeconds(5),
+                            inventory(stream.sourceProvider(), 0))) : Optional.empty();
+            enrollment.ifPresent(policy -> offsetStore.enrollWatermarkPolicy(stream, policy));
             var journal = new JdbcWriteCommitJournal(db);
             assertThat(new JdbcDistributedLease(db).tryAcquire("coordinator_leader", OWNER, Duration.ofMinutes(15)))
                     .isPresent();
             var anchors = new JdbcExecutionAnchorStore(db);
-            var first = stage(metadata, sinks, stream, anchors, "first", 0, 3, List.of(
+            var first = stage(metadata, sinks, stream, anchors, "first", 0, 3, enrollment, List.of(
                     """
                     {"type":"UPDATE","database":"raw","table":"events","es":1700000000000,
                      "ts":1800000000000,
@@ -145,7 +165,11 @@ class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
                 assertThat(evidence.earliest()).contains(Instant.ofEpochMilli(1700000000000L));
                 assertThat(evidence.latest()).contains(Instant.ofEpochMilli(1700000001000L));
             });
+            assertThat(first.intent().cdcSource().watermarkPolicy().isPresent()).isEqualTo(qualified);
             assertThat(journal.recordIntent(first.intent())).isEqualTo(WriteCommitState.PENDING);
+            assertThatThrownBy(() -> offsetStore.acknowledgeCommitted(stream, first.intent().commitFingerprint()))
+                    .hasMessageContaining("No exact committed CDC receipt");
+            assertThat(offsetStore.loadOffsets(stream.streamName())).isEmpty();
             assertThat(journal.findCdcCheckpoint(TENANT, stream.streamName(), stream.checkpointId())
                     .orElseThrow().cdcSource()).isEqualTo(first.intent().cdcSource());
             // An independent replay cannot turn the original observed receipt into unknown evidence.
@@ -179,12 +203,15 @@ class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
                         throw new IllegalStateException("fixture acknowledgement unavailable");
                     }).commit(first.intent())).hasMessageContaining("fixture acknowledgement unavailable");
             assertThat(offsetStore.loadOffsets(stream.streamName())).isEmpty();
+            if (qualified) {
+                assertThat(offsetStore.watermarkSnapshot(stream).orElseThrow().currentFrontier()).isEmpty();
+            }
             var independentlyOpenedJournal = new JdbcWriteCommitJournal(db);
             assertThatThrownBy(() -> new CdcWriteCommitCoordinator(independentlyOpenedJournal,
                     intent -> { throw new AssertionError("Committed exact receipt must not republish"); },
                     (source, fingerprint) -> {
-                        assertThat(first.plan().acknowledgedOffsets(source))
-                                .containsExactlyEntriesOf(Map.of(PARTITION, 3L));
+                        first.plan().requireCommittedSource(source);
+                        assertThat(first.plan().endOffsets()).containsExactlyEntriesOf(Map.of(PARTITION, 3L));
                         throw new IllegalStateException("fixture acknowledgement still unavailable");
                     }).commit(first.intent())).hasMessageContaining("fixture acknowledgement still unavailable");
             assertThat(offsetStore.loadOffsets(stream.streamName())).isEmpty();
@@ -218,13 +245,19 @@ class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
                     });
             assertThat(checkpoint.cdcSource().ranges()).containsExactly(
                     new CdcSourceCommitIdentity.OffsetRange("orders", 0, 0, 3));
-            var saved = recoveredOffsets.loadOffsets(stream.streamName());
-            var advance = CdcCheckpointRecovery.advance(checkpoint, replacement, saved);
-            assertThat(advance).containsExactlyEntriesOf(Map.of(PARTITION, 3L));
-            recoveredOffsets.acknowledge(replacement, advance);
-            assertThat(CdcCheckpointRecovery.advance(checkpoint, replacement,
-                    recoveredOffsets.loadOffsets(stream.streamName()))).isEmpty();
-            var second = stage(metadata, sinks, replacement, anchors, "second", 3, 5, List.of(
+            assertThatThrownBy(() -> recoveredOffsets.acknowledgeCommitted(stream, checkpoint.commitFingerprint()))
+                    .isInstanceOf(org.pangrova.common.exception.StaleEpochException.class);
+            assertThat(recoveredOffsets.acknowledgeCommitted(replacement, checkpoint.commitFingerprint()))
+                    .containsExactlyEntriesOf(Map.of(PARTITION, 3L));
+            assertThat(new JdbcStreamOffsetStore(db).acknowledgeCommitted(replacement, checkpoint.commitFingerprint()))
+                    .containsExactlyEntriesOf(Map.of(PARTITION, 3L));
+            if (qualified) {
+                assertThat(recoveredOffsets.watermarkSnapshot(replacement).orElseThrow().currentFrontier())
+                        .contains(Instant.ofEpochMilli(1700000001000L).minusSeconds(5));
+            } else {
+                assertThat(recoveredOffsets.watermarkSnapshot(replacement)).isEmpty();
+            }
+            var second = stage(metadata, sinks, replacement, anchors, "second", 3, 5, enrollment, List.of(
                     """
                     {"type":"INSERT","database":"raw","table":"events","ts":1800000000000,
                      "data":[{"id":3,"region":"z","value":9},{"id":5,"region":"z","value":10}]}
@@ -238,8 +271,10 @@ class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
             });
             new CdcWriteCommitCoordinator(recoveredJournal,
                     intent -> publish(metadata, recoveredJournal, second, intent),
-                    (source, fingerprint) -> recoveredOffsets.acknowledge(replacement,
-                            second.plan().acknowledgedOffsets(source))).commit(second.intent());
+                    (source, fingerprint) -> {
+                        second.plan().requireCommittedSource(source);
+                        recoveredOffsets.acknowledgeCommitted(replacement, fingerprint);
+                    }).commit(second.intent());
             var secondCheckpoint = new JdbcWriteCommitJournal(db).findCdcCheckpoint(TENANT, stream.streamName(),
                     stream.checkpointId()).orElseThrow();
             assertThat(secondCheckpoint.cdcSource()).isEqualTo(second.intent().cdcSource());
@@ -250,8 +285,15 @@ class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
                         assertThat(evidence.latest()).isEmpty();
                     });
             assertThat(recoveredOffsets.loadOffsets(stream.streamName())).containsExactlyEntriesOf(Map.of(PARTITION, 5L));
-            assertThat(CdcCheckpointRecovery.advance(checkpoint, replacement,
-                    recoveredOffsets.loadOffsets(stream.streamName()))).isEmpty();
+            // Replaying an older exact compact receipt cannot regress the current offset snapshot.
+            assertThat(recoveredOffsets.acknowledgeCommitted(replacement, checkpoint.commitFingerprint()))
+                    .containsExactlyEntriesOf(Map.of(PARTITION, 5L));
+            if (qualified) {
+                var status = recoveredOffsets.watermarkSnapshot(replacement).orElseThrow();
+                assertThat(status.state()).isEqualTo(CdcWatermarkSnapshot.State.BLOCKED_UNKNOWN);
+                assertThat(status.currentFrontier()).isEmpty();
+                assertThat(status.historicalFrontier()).contains(Instant.ofEpochMilli(1700000001000L).minusSeconds(5));
+            }
             table.refresh();
             assertThat(read(table, table.currentSnapshot().snapshotId())).containsExactlyInAnyOrder("4:y:5", "2:q:9", "3:z:9", "5:z:10");
             assertThat(read(table, published)).containsExactlyInAnyOrder("4:y:5", "2:q:9");
@@ -318,7 +360,8 @@ class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
             org.pangrova.streaming.cdc.CdcRangeIngestResult ingest) {}
 
     private static Staged stage(IcebergMetadata metadata, IcebergPageSinkProvider sinks, StreamState stream,
-            JdbcExecutionAnchorStore anchors, String batch, long start, long end, List<String> payloads) {
+            JdbcExecutionAnchorStore anchors, String batch, long start, long end,
+            Optional<CdcWatermarkPolicy> enrollment, List<String> payloads) {
         var anchor = anchors.tryAcquire("cdc-" + batch, OWNER, UUID.randomUUID().toString(), Duration.ofMinutes(15))
                 .orElseThrow();
         var handle = metadata.getTableHandle(SESSION, TABLE);
@@ -333,7 +376,9 @@ class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
         var output = (IcebergOutputTableHandle) metadata.beginCdcMerge(SESSION, handle);
         var writePlan = new CdcWriteAuthority.CdcWritePlan(output, outputWire(output), receipt,
                 new WriteAllocationIntent("MERGE", Map.of()));
-        var plan = CdcTaskPlanner.plan(stream, new CdcTaskPlanner.SourceOffsets(Map.of(PARTITION, end)),
+        var reader = new FixtureReader(start, end, payloads, enrollment.map(policy ->
+                inventory(stream.sourceProvider(), end)));
+        var plan = CdcTaskPlanner.plan(stream, CdcTaskPlanner.SourceOffsets.observe(reader),
                 writePlan, Map.of(PARTITION, start), 100L, 100L, 1, attempt(anchor),
                 SecurityContext.newBuilder().setTenantId(TENANT).setPrincipal(SESSION.getUser()).build(),
                 StageResourceGrant.newBuilder().setGrantId("cdc-grant").setCpuSlots(1)
@@ -346,13 +391,14 @@ class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
                 10, Duration.ofMillis(1), Duration.ofSeconds(5));
         var workerOutput = new IcebergOutputHandleCodec();
         var actualOutput = workerOutput.deserialize(workerOutput.codecVersion(), workerOutput.serialize(output));
-        var actual = new CdcRangeIngestor(spec, new FixtureReader(start, end, payloads),
+        var actual = new CdcRangeIngestor(spec, reader,
                 org.pangrova.streaming.cdc.CdcRecordConverterRegistry.discover(
                         CdcCheckpointPublicationIntegrationTest.class.getClassLoader()).get(stream.sourceFormat()),
                 new BoundCdcPageSinkWriter(sinks, SESSION, actualOutput), () -> false).ingest();
         assertThat(actual.consumedRecordCount()).isEqualTo(payloads.size());
         var intent = CdcWriteIntentFactory.create(anchor.executionId(), stream, SESSION, writePlan,
-                plan.sourceWithEventTime(stream, actual.rangeEvidence()), actual.commitFragments(), output.baseSnapshotId(), System.currentTimeMillis(),
+                plan.sourceWithEventTime(stream, actual.rangeEvidence(), enrollment, reader.exactInventory()),
+                actual.commitFragments(), output.baseSnapshotId(), System.currentTimeMillis(),
                 anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken());
         return new Staged(plan, output, intent, actual);
     }
@@ -360,7 +406,7 @@ class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
     private static WriteCommitEntry withoutEventTime(WriteCommitEntry original) {
         var source = original.cdcSource();
         var unknown = new CdcSourceCommitIdentity(source.streamId(), source.sourceEpoch(), source.ranges(),
-                Optional.empty());
+                Optional.empty(), Optional.empty());
         var fingerprint = WriteCommitFingerprint.compute(new WriteCommitFingerprint.Intent(original.queryId(),
                 original.tenantId(), original.catalogName(), original.tableName(), original.writeMode(),
                 original.baseSnapshotId(), original.writeOutputBinding(), original.principal(),
@@ -398,11 +444,16 @@ class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
                         .setOwnerIncarnation(anchor.ownerIncarnation()).setFencingToken(anchor.fencingToken())).build();
     }
 
-    private static StreamState stream() {
+    private static StreamState stream(boolean qualified) {
         return new StreamState("stream", TENANT, "checkpoint-1", StreamLifecycleState.RUNNING,
-                CATALOG + ".raw.events", "kafka", Map.of("topic", "orders"), "canal-json",
+                CATALOG + ".raw.events", qualified ? "local_inventory_fixture" : "kafka", Map.of("topic", "orders"), "canal-json",
                 Map.of(CdcWriteAuthority.PRIVILEGES_PROPERTY, Privilege.INSERT + ",UPDATE,DELETE"),
                 SESSION.getUser(), OWNER, 1L, 1, null, 0L, 0L, 0L, null, Instant.EPOCH, Instant.EPOCH);
+    }
+
+    private static CdcSourceInventory inventory(String provider, long end) {
+        return new CdcSourceInventory(provider, "stable-local-source", List.of(
+                new CdcSourceInventory.PartitionExtent("orders", 0, 0, end)));
     }
 
     /** Local deterministic source fixture: a compacted record gap is not a gap in the admitted interval. */
@@ -410,14 +461,24 @@ class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
         private final long start;
         private final long end;
         private final List<String> payloads;
+        private final Optional<CdcSourceInventory> exact;
         private boolean sought;
         private boolean polled;
 
-        private FixtureReader(long start, long end, List<String> payloads) {
+        private FixtureReader(long start, long end, List<String> payloads, Optional<CdcSourceInventory> exact) {
             this.start = start;
             this.end = end;
             this.payloads = List.copyOf(payloads);
+            this.exact = exact;
         }
+
+        @Override public List<TopicPartitionOffset> partitions() { return List.of(PARTITION); }
+        @Override public Map<TopicPartitionOffset, Long> endOffsets(
+                java.util.Collection<TopicPartitionOffset> partitions) {
+            assertThat(partitions).containsExactly(PARTITION);
+            return Map.of(PARTITION, end);
+        }
+        @Override public Optional<CdcSourceInventory> exactInventory() { return exact; }
 
         @Override public void seekToOffsets(Map<TopicPartitionOffset, Long> offsets) {
             assertThat(offsets).containsExactlyEntriesOf(Map.of(PARTITION, start));

@@ -65,10 +65,8 @@ final class PaimonDatasetReferenceTests {
 
     static Held enroll(DataSource db, JdbcPaimonRetainedPublications retained, PaimonRetainedPublication proof) {
         var root = proof.root();
-        var catalog = new CatalogRegistry(new PostgresTableStoreFactory().create(Optional.of(db)),
-                new PostgresCatalogDeploymentRepository(db), DescriptorCatalog::new, null, null);
+        var catalog = openDescriptorRegistry(db);
         try {
-            catalog.initialize();
             var deployment = RetainedCatalogDeployment.open(catalog, root.deployment().catalog(), root.tenant());
             var name = new QualifiedTableName(root.deployment().catalog(), root.schema(), root.table());
             var source = new Source(name.toString(), Long.toString(proof.snapshot()), "PAIMON",
@@ -212,6 +210,19 @@ final class PaimonDatasetReferenceTests {
     }
 
     /** Only a descriptor handle; all data access must use the actual retained SDK fixture. */
+    /** Private selected sources must not ask the ordinary connector to list or resolve metadata. */
+    static CatalogRegistry openDescriptorRegistry(DataSource db) {
+        var registry = new CatalogRegistry(new PostgresTableStoreFactory().create(Optional.of(db)),
+                new PostgresCatalogDeploymentRepository(db), DescriptorCatalog::new, null, null);
+        try {
+            registry.initialize();
+            return registry;
+        } catch (RuntimeException | Error failure) {
+            registry.shutdown();
+            throw failure;
+        }
+    }
+
     private static final class DescriptorCatalog implements CatalogHandle {
         private final CatalogDescriptor descriptor;
         private CatalogState state;

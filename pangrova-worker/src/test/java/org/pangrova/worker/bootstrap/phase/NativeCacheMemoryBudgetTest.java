@@ -1,5 +1,7 @@
 package org.pangrova.worker.bootstrap.phase;
 
+import org.pangrova.config.file.FileStorageConfig;
+
 import static org.assertj.core.api.Assertions.assertThat;
 
 import org.pangrova.protocol.v2.RuntimeInitConfig;
@@ -126,7 +128,8 @@ class NativeCacheMemoryBudgetTest {
                 WorkerBootstrapConfig.DEFAULT_RESULT_RETENTION_SECONDS,
                 false, null, null, null,
                 null, null,
-                null, null, null, null, org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory());
+                null, null, null, null, org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory(),
+                FileStorageConfig.unconfigured());
 
         RuntimeInitConfig parsed = RuntimeInitConfig.parseFrom(
                 NativeRuntimeBootstrap.buildNativeInitConfigBytes(config, NativeCacheConfig.DISABLED));
@@ -145,7 +148,8 @@ class NativeCacheMemoryBudgetTest {
                 WorkerBootstrapConfig.DEFAULT_RESULT_RETENTION_SECONDS,
                 false, null, null, null,
                 null, null,
-                null, null, null, null, org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory());
+                null, null, null, null, org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory(),
+                FileStorageConfig.unconfigured());
 
         RuntimeInitConfig parsed = RuntimeInitConfig.parseFrom(
                 NativeRuntimeBootstrap.buildNativeInitConfigBytes(config, NativeCacheConfig.DISABLED));
@@ -163,7 +167,8 @@ class NativeCacheMemoryBudgetTest {
                 WorkerBootstrapConfig.DEFAULT_RESULT_RETENTION_SECONDS,
                 false, null, null, null,
                 null, null,
-                null, null, null, null, org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory());
+                null, null, null, null, org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory(),
+                FileStorageConfig.unconfigured());
 
         RuntimeInitConfig parsed = RuntimeInitConfig.parseFrom(
                 NativeRuntimeBootstrap.buildNativeInitConfigBytes(config, NativeCacheConfig.DISABLED));
@@ -186,7 +191,8 @@ class NativeCacheMemoryBudgetTest {
                 defaults.nativeFunctionConfig(),
                 new WorkerBootstrapConfig.TransportSecurityConfig(
                         true, "/secrets/worker.crt", "/secrets/worker.key",
-                        "/secrets/ca.crt", "worker-1.internal"), org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory());
+                        "/secrets/ca.crt", "worker-1.internal"), org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory(),
+                        defaults.fileStorageConfig());
 
         RuntimeInitConfig parsed = RuntimeInitConfig.parseFrom(
                 NativeRuntimeBootstrap.buildNativeInitConfigBytes(

@@ -16,6 +16,7 @@ import org.apache.paimon.types.DataTypes;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.connector.api.commit.WriteAuthorizationReceipt;
+import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
 import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
 import org.pangrova.connector.api.data.ConnectorCdcPageSink;
 import org.pangrova.connector.api.enums.CdcRowKind;
@@ -140,7 +141,7 @@ class LiveTwoWorkerCdcAcceptanceTest extends ContainerTestBase {
 
             InMemoryWriteCommitJournal journal = new InMemoryWriteCommitJournal();
             List<WriteCommitEntry> published = new ArrayList<>();
-            List<Map<TopicPartitionOffset, Long>> acknowledged = new ArrayList<>();
+            List<CdcSourceCommitIdentity> acknowledged = new ArrayList<>();
             AtomicBoolean crashWorkerB = new AtomicBoolean(true);
             WorkerFleet failingFleet = new WorkerFleet(
                     sources, converter, sinks, output, tasks, crashWorkerB, "attempt-a");
@@ -173,7 +174,7 @@ class LiveTwoWorkerCdcAcceptanceTest extends ContainerTestBase {
 
             assertThat(published).containsExactly(committed);
             assertThat(journal.isCommitted(committed.queryId())).isTrue();
-            assertThat(acknowledged).containsExactly(retryPlan.endOffsets());
+            assertThat(acknowledged).containsExactly(retryPlan.sourceIdentity(stream()));
             assertThat(retry.executedTasks()).isGreaterThan(0);
             assertThat(readRows(catalog)).hasSize(12)
                     .containsEntry(1L, "value-1")
@@ -194,7 +195,7 @@ class LiveTwoWorkerCdcAcceptanceTest extends ContainerTestBase {
             assertThat(retryFleet.lastFailure.get()).contains("source end 0", "admitted end 7");
             assertThat(journal.getEntry(nextPlan.tasks().get(0).getAttempt().getQueryOrJobId())).isEmpty();
             assertThat(published).containsExactly(committed);
-            assertThat(acknowledged).containsExactly(retryPlan.endOffsets());
+            assertThat(acknowledged).containsExactly(retryPlan.sourceIdentity(stream()));
             assertThat(readRows(catalog)).hasSize(12);
         } finally {
             if (firstAttempt != null) {
@@ -215,7 +216,7 @@ class LiveTwoWorkerCdcAcceptanceTest extends ContainerTestBase {
             PaimonOutputTableHandle output,
             InMemoryWriteCommitJournal journal,
             List<WriteCommitEntry> published,
-            List<Map<TopicPartitionOffset, Long>> acknowledged,
+            List<CdcSourceCommitIdentity> acknowledged,
             Duration timeout) {
         return new CdcStreamExecution(
                 fleet.dispatcher(),
@@ -227,7 +228,7 @@ class LiveTwoWorkerCdcAcceptanceTest extends ContainerTestBase {
                             journal.publicationContext(intent, intent.executionFencingToken()));
                     published.add(intent);
                 },
-                (source, offsets, fingerprint) -> acknowledged.add(Map.copyOf(offsets)),
+                (source, fingerprint) -> acknowledged.add(source),
                 timeout);
     }
 

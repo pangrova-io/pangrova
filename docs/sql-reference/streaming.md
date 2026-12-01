@@ -73,6 +73,9 @@ intent and compact commit receipt. This retains exact source format,
 record/control/row counts and observed source times through recovery.
 COMBINED Worker receipts currently retain offsets without event-time
 observations; missing event time remains unknown, not the processing clock.
+Both roles recover offsets from the exact committed journal receipt under the
+current stream checkpoint. A missing prior interval blocks advancement; replay
+of an already acknowledged receipt is idempotent.
 
 After a role upgrade, stream generations with unresolved
 legacy transactions require reconciliation before they can ingest new offsets.
@@ -146,6 +149,13 @@ SHOW STREAMS;
 DESCRIBE STREAM clickstream_ingest;
 ```
 
+Both commands report tenant-visible stream identity, target table, source
+format, lifecycle state and creation time. `DESCRIBE STREAM` also includes the
+source provider and last update time, with the same declared schema for an
+empty result. Provider configuration, stream configuration and runtime
+diagnostic details remain private; lifecycle `FAILED` is the public failure
+state.
+
 ---
 
 ## Dynamic Table
@@ -176,8 +186,11 @@ Dynamic Table; unsupported changes fail rather than trigger a hidden full refres
 `DESCRIBE DYNAMIC TABLE` and `SHOW DYNAMIC TABLES`. Scheduling is interval-driven,
 not watermark-driven; refreshed snapshots describe final state, not a CDC event log.
 The CDC ingestion path does not infer a watermark from offsets, processing
-time, or publication age. Event-time watermark advancement remains separately
-qualified and is not implied by a successfully committed source range.
+time, or publication age. Event-time watermark scheduling is not enabled.
+A private local qualification uses a complete source-incarnation inventory, explicit bounded lateness and
+atomic committed offset/partition-time progress, but this does not establish a
+public Kafka/Worker watermark contract. A successfully committed source range
+alone never implies eligible event-time progress.
 
 
 ### CREATE DYNAMIC TABLE

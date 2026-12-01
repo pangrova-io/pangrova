@@ -1,5 +1,7 @@
 package org.pangrova.worker.bootstrap.phase;
 
+import org.pangrova.config.file.FileStorageConfig;
+
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Set;
@@ -61,7 +63,8 @@ class WorkerTaskRetentionTest {
         return new WorkerBootstrapConfig("retention-worker", 0, 0, null,
                 WorkerBootstrapConfig.DEFAULT_HEARTBEAT_INTERVAL_MS,
                 false, null, null, seconds, false, null, null, null,
-                null, null, null, null, null, null, directory.toString());
+                null, null, null, null, null, null, directory.toString(),
+                FileStorageConfig.unconfigured());
     }
 
     private static Set<Long> cleanupThreads() {

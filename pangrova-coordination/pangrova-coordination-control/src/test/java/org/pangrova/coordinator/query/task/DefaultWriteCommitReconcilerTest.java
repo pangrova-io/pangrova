@@ -122,7 +122,7 @@ class DefaultWriteCommitReconcilerTest extends org.pangrova.testing.testkit.Cont
         var reconciler = new DefaultWriteCommitReconciler(
                 new InMemoryWriteCommitJournal(), ignored -> catalog(metadata));
         var source = new CdcSourceCommitIdentity("orders", "checkpoint-1",
-                List.of(new CdcSourceCommitIdentity.OffsetRange("orders", 0, 10, 11)), Optional.empty());
+                List.of(new CdcSourceCommitIdentity.OffsetRange("orders", 0, 10, 11)), Optional.empty(), Optional.empty());
 
         var outcome = reconciler.reconcile(pending(TABLE, List.of(new byte[]{1}), "MERGE", source), 0L);
 

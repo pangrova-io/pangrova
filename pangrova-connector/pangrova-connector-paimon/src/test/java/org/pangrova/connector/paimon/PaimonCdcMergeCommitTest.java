@@ -56,7 +56,7 @@ class PaimonCdcMergeCommitTest extends PaimonDeleteFixture {
         var evidence = new CdcCommitEventTimeEvidence("canal-json", List.of(
                 new CdcCommitEventTimeEvidence.RangeEvidence(range, 1, 0, 1, 0,
                         Optional.of(sourceTime), Optional.of(sourceTime))));
-        var source = new CdcSourceCommitIdentity("orders", "checkpoint", List.of(range), Optional.of(evidence));
+        var source = new CdcSourceCommitIdentity("orders", "checkpoint", List.of(range), Optional.of(evidence), Optional.empty());
         var context = PaimonCommitFixture.context(metadata, SESSION, output, List.of(fragment), source);
         metadata.finishDistributedWrite(SESSION, output, List.of(fragment), context);
 

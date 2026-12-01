@@ -908,3 +908,44 @@ with actual drain between them. No two query slots are required, no spill is
 hidden, and table rows are not buffered as a complete list. Exceeding the
 manifest bound fails explicitly; select an exact schema instead. This is live
 metadata traversal, not a cross-query snapshot.
+
+
+Native file-space discovery also supports typed `listViews`, `listStages`,
+`listVolumes`, `describeStage` and `describeVolume`. The Stage and Volume
+contracts retain their own declared INTERNAL/MANAGED/EXTERNAL types and
+Stage directory status. Native descriptions include observed creation and
+update times; they are not object versions. An external location is the
+declared structural storage URI, not a signed URL or a permission to access
+the provider. These metadata methods do not follow the location.
+
+Use `listSnapshots`, `listDataFiles`, `listManifests`, and `listPartitions` for
+connector-native metadata. The format determines whether a relation exists
+and the actual schema it exposes. A `CatalogMetadataRow` contains its real
+column descriptors and detached typed values, including SQL nulls. The
+cursor's `columns()` is available before reading rows, including an empty
+result; no fields are fabricated to make different formats look alike.
+
+```java
+try (var snapshots = client.catalogMetadata().listSnapshots(
+        new MetadataTableIdentifier(List.of("lake", "raw"), "items"),
+        Duration.ofSeconds(30))) {
+    System.out.println(snapshots.columns());
+    while (snapshots.next()) {
+        var row = snapshots.row();
+        System.out.println(row.values());
+    }
+    snapshots.awaitDrained();
+}
+```
+
+`listTableControls` returns the stable native table ownership, version and
+statistics schema, including nullable metadata and 64-bit revision/statistics
+values. An uncollected statistic remains the native `-1` sentinel.
+
+`listStreams` and `describeStream` expose only the declared public stream
+metadata and observed lifecycle state. Provider configuration and private
+runtime diagnostics do not cross this metadata boundary. `listIndexes`
+returns actual native index descriptors, including the 32-bit generation
+field. `listBranches` and `listTags` retain their connector-defined native
+schemas. Unavailable relations are reported by the actual query; the client
+does not emulate them.

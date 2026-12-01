@@ -4,8 +4,10 @@ import org.pangrova.common.client.enums.CancelOutcome;
 import org.pangrova.common.client.exception.PangrovaClientException;
 import org.pangrova.common.client.query.QueryStatusResponse;
 import org.pangrova.common.enums.QueryWaitTarget;
+import org.pangrova.transport.client.ColumnDescriptor;
 import org.pangrova.transport.client.ResultCursor;
 
+import java.util.List;
 import java.util.Optional;
 
 /** Single-consumer bounded native metadata rows owned by one actual query and Flight result. */
@@ -13,6 +15,7 @@ public final class CatalogMetadataCursor<T> implements AutoCloseable {
     private final QueryExecution query;
     private final QueryObservation observation;
     private final CatalogMetadataPlan<T> plan;
+    private final List<ColumnDescriptor> columns;
     private ResultCursor source;
     private T current;
     private QueryStatusResponse completion;
@@ -22,11 +25,17 @@ public final class CatalogMetadataCursor<T> implements AutoCloseable {
     private CancelOutcome cancellation;
 
     CatalogMetadataCursor(QueryExecution query, QueryObservation observation, ResultCursor source,
-            CatalogMetadataPlan<T> plan) {
+            CatalogMetadataPlan<T> plan, List<ColumnDescriptor> columns) {
         this.query = query;
         this.observation = observation;
         this.source = source;
         this.plan = plan;
+        this.columns = List.copyOf(columns);
+    }
+
+    /** Actual stream schema, available even for an empty listing and after close. */
+    public List<ColumnDescriptor> columns() {
+        return columns;
     }
 
     /** Advances one accepted row; false requires actual successful terminal evidence after Flight EOF. */
@@ -37,7 +46,7 @@ public final class CatalogMetadataCursor<T> implements AutoCloseable {
         try {
             observation.checkActive();
             while (source.next()) {
-                var row = plan.decoder().apply(source);
+                var row = plan.decoder().apply(source, columns);
                 if (plan.filter().test(row)) {
                     current = row;
                     return true;

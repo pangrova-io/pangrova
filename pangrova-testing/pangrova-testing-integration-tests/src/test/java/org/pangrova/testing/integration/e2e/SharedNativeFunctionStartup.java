@@ -26,7 +26,8 @@ final class SharedNativeFunctionStartup implements AutoCloseable {
                     provider = new SharedAiProvider();
                 }
                 var prepared = provider.prepare();
-                var fileConfiguration = files.prepareConfiguredDeployment();
+                var fileConfiguration = new org.pangrova.config.file.FileStorageConfig(
+                        files.prepareConfiguredDeployment()).providerProperties();
                 if (fileConfiguration.isEmpty()) {
                     config = prepared;
                 } else {

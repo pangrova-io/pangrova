@@ -292,7 +292,7 @@ class PaimonAuthoritativeCatalogFactoryIntegrationTest {
         var source = new QualifiedTableName(publication.root().deployment().catalog(),
                 publication.root().schema(), publication.root().table());
         // Compile the actual pure selected metadata before the new Dataset owner exists.
-        var protectedRelation = PaimonRetainedSelectionTests.compileSelected(db, source, metadata);
+        var protectedRelation = PaimonExactProtectedCompilationTests.verify(db, source, metadata);
         var retained = new JdbcPaimonRetainedPublications(db);
         try (var held = PaimonDatasetReferenceTests.enroll(db, retained, publication)) {
             var restored = held.restore();

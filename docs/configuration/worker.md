@@ -275,14 +275,15 @@ Use the HTTPS endpoint for your workspace and region, including the complete
 the model's `secret-reference`. The same task budgets and model-version checks
 apply to each HTTP request. [Model Studio HTTP reference](https://www.alibabacloud.com/help/en/model-studio/qwen-api-via-openai-chat-completions)
 
-### worker.ai.file
+### worker.file
 
-The governed FILE runtime is disabled when `storage-backend` is absent or blank,
+Shared FILE storage is configured once under `worker.file`, independently of AI
+function configuration. The governed FILE runtime is disabled when `storage-backend` is absent or blank,
 so ordinary and text-only AI Workers do not require object-storage configuration.
 Enabling FILE, or configuring a model with a multimodal capability that requires
 governed blob loading, requires complete configuration for the selected `s3`,
-`local` or `oss` backend. Missing or invalid required settings fail Worker
-function registration. Workers resolving the same FILE references must share
+`local` or `oss` backend. Missing or invalid required settings fail the corresponding Worker
+storage consumer initialization. Workers resolving the same FILE references must share
 the published namespace and capability secret. Local staging is per Worker and
 may be ephemeral; published objects must be persistent and content addressed.
 S3 credentials use the AWS SDK default chain. OSS uses `OSS_ACCESS_KEY_ID`,
@@ -294,40 +295,29 @@ a refreshing official OSS `CredentialsProvider` directly to the provider.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `worker.ai.file.storage-backend` | string | — | ID of the installed FILE `BlobStorageFactory`. The standard Worker includes `s3`, `local` and `oss`. Unknown IDs, duplicate factories and invalid backend settings fail function registration |
-| `worker.ai.file.storage.local.root` | path | — | Required for `local`: persistent administrator-controlled object root. Workers resolving the same FILE references must share this filesystem namespace. The COPY stage listener still requires managed S3 |
-| `worker.ai.file.storage-staging-root` | path | — | Required Worker-local bounded staging directory; incomplete writes are never published and abandoned files are age/count scavenged |
-| `worker.ai.file.capability-secret-reference` | string | — | Required external secret reference resolved at startup. The value must be canonical base64 decoding to at least 32 bytes and must be identical across Workers; it is never persisted locally |
-| `worker.ai.file.storage.s3.bucket` | string | — | Required durable bucket shared by the Worker fleet |
-| `worker.ai.file.storage.s3.region` | string | — | Required signing/service region |
-| `worker.ai.file.storage.s3.endpoint` | HTTPS origin | AWS regional endpoint | Optional S3-compatible endpoint. User-info, query, fragment and non-root paths are rejected |
-| `worker.ai.file.storage.s3.prefix` | string | `pangrova/ai-files` | Tenant-partitioned object prefix; `..` and absolute prefixes are rejected |
-| `worker.ai.file.storage.s3.sse` | string | — | Required `AES256` or `aws:kms`; publication fails when HEAD does not prove the selected encryption |
-| `worker.ai.file.storage.s3.kms-key-id` | string | — | Required for `aws:kms`; aliases are rejected because returned object metadata cannot prove alias identity |
-| `worker.ai.file.storage.s3.expected-bucket-owner` | string | empty | Optional AWS account owner guard applied to PUT, HEAD and GET |
-| `worker.ai.file.storage.s3.path-style-access` | bool | `false` | Enable only for an S3-compatible service that requires path-style addressing |
-| `worker.ai.file.storage.oss.bucket` | string | — | Required for OSS: dedicated bucket that has never enabled versioning; enabled and suspended versioning are rejected before PUT |
-| `worker.ai.file.storage.oss.region` | string | — | Required OSS signing region, for example `cn-hangzhou` |
-| `worker.ai.file.storage.oss.endpoint` | HTTPS origin | — | Required OSS origin; credentials, path, query and fragment are rejected |
-| `worker.ai.file.storage.oss.prefix` | string | `pangrova/ai-files` | Canonical relative object prefix; absolute paths, dot segments and repeated separators are rejected |
-| `worker.ai.file.storage.oss.sse` | string | — | Required `AES256` or `KMS`; HEAD/GET must prove the configured policy |
-| `worker.ai.file.storage.oss.kms-key-id` | string | empty | Exact key id required for `KMS`; must be empty for `AES256` |
-| `worker.ai.file.storage.oss.path-style-access` | bool | `false` | Select OSS path-style addressing when required by the configured deployment |
-| `worker.ai.file.storage.oss.connect-timeout-ms` | long | `5000` | Positive connect timeout, at most Integer.MAX_VALUE milliseconds |
-| `worker.ai.file.storage.oss.read-timeout-ms` | long | `20000` | Positive socket read timeout with the same limit; not a total operation deadline |
-| `worker.ai.file.max-bytes` | long | `67108864` | Worker media-function FILE ceiling; task/model media grants may lower it |
-| `worker.ai.file.stage-import.max-bytes` | long | `5368709120` | Independent Stage storage transfer ceiling, not a model input limit; actual Worker resource grants may lower the admitted size |
-| `worker.ai.file.allowed-mime-types` | CSV | images, PDF, text, audio, MP4 | Model-function media MIME allowlist |
-| `worker.ai.file.stage-import.allowed-mime-types` | CSV | binary, images, PDF, text, CSV, JSON, audio, MP4 | Storage import MIME policy; unknown extensions use `application/octet-stream` |
-| `worker.ai.file.url.allowed-hosts` | CSV | empty | Exact HTTPS import host allowlist; empty disables URL import |
-| `worker.ai.file.url.connect-timeout-ms` | long | `5000` | HTTPS import connect timeout |
-| `worker.ai.file.url.read-timeout-ms` | long | `30000` | HTTPS import read timeout |
-| `worker.ai.file.url.max-wire-bytes` | long | `67108864` | Maximum compressed/on-wire import bytes |
-| `worker.ai.file.url.max-decoded-bytes` | long | `67108864` | Maximum decoded import bytes |
-| `worker.ai.file.url.max-connections` | int | `256` | Hard maximum connections in the shared HTTPS import pool |
-| `worker.ai.file.url.max-connections-per-route` | int | `32` | Hard maximum concurrent connections to one allowlisted host |
-| `worker.ai.file.url.connection-ttl-ms` | long | `60000` | Maximum lifetime of a pooled connection before re-establishment |
-| `worker.ai.file.url.idle-eviction-ms` | long | `30000` | Idle time after which a pooled connection is evicted |
+| `worker.file.storage-backend` | string | — | ID of the installed FILE `BlobStorageFactory`. The standard Worker includes `s3`, `local` and `oss`. Unknown IDs, duplicate factories and invalid backend settings fail function registration |
+| `worker.file.storage.local.root` | path | — | Required for `local`: persistent administrator-controlled object root. Workers resolving the same FILE references must share this filesystem namespace. The COPY stage listener still requires managed S3 |
+| `worker.file.storage-staging-root` | path | — | Required Worker-local bounded staging directory; incomplete writes are never published and abandoned files are age/count scavenged |
+| `worker.file.capability-secret-reference` | string | — | Required external secret reference resolved at startup. The value must be canonical base64 decoding to at least 32 bytes and must be identical across Workers; it is never persisted locally |
+| `worker.file.storage.s3.bucket` | string | — | Required durable bucket shared by the Worker fleet |
+| `worker.file.storage.s3.region` | string | — | Required signing/service region |
+| `worker.file.storage.s3.endpoint` | HTTPS origin | AWS regional endpoint | Optional S3-compatible endpoint. User-info, query, fragment and non-root paths are rejected |
+| `worker.file.storage.s3.prefix` | string | `pangrova/ai-files` | Tenant-partitioned object prefix; `..` and absolute prefixes are rejected |
+| `worker.file.storage.s3.sse` | string | — | Required `AES256` or `aws:kms`; publication fails when HEAD does not prove the selected encryption |
+| `worker.file.storage.s3.kms-key-id` | string | — | Required for `aws:kms`; aliases are rejected because returned object metadata cannot prove alias identity |
+| `worker.file.storage.s3.expected-bucket-owner` | string | empty | Optional AWS account owner guard applied to PUT, HEAD and GET |
+| `worker.file.storage.s3.path-style-access` | bool | `false` | Enable only for an S3-compatible service that requires path-style addressing |
+| `worker.file.storage.oss.bucket` | string | — | Required for OSS: dedicated bucket that has never enabled versioning; enabled and suspended versioning are rejected before PUT |
+| `worker.file.storage.oss.region` | string | — | Required OSS signing region, for example `cn-hangzhou` |
+| `worker.file.storage.oss.endpoint` | HTTPS origin | — | Required OSS origin; credentials, path, query and fragment are rejected |
+| `worker.file.storage.oss.prefix` | string | `pangrova/ai-files` | Canonical relative object prefix; absolute paths, dot segments and repeated separators are rejected |
+| `worker.file.storage.oss.sse` | string | — | Required `AES256` or `KMS`; HEAD/GET must prove the configured policy |
+| `worker.file.storage.oss.kms-key-id` | string | empty | Exact key id required for `KMS`; must be empty for `AES256` |
+| `worker.file.storage.oss.path-style-access` | bool | `false` | Select OSS path-style addressing when required by the configured deployment |
+| `worker.file.storage.oss.connect-timeout-ms` | long | `5000` | Positive connect timeout, at most Integer.MAX_VALUE milliseconds |
+| `worker.file.storage.oss.read-timeout-ms` | long | `20000` | Positive socket read timeout with the same limit; not a total operation deadline |
+| `worker.file.stage-import.max-bytes` | long | `5368709120` | Independent Stage storage transfer ceiling, not a model input limit; actual Worker resource grants may lower the admitted size |
+| `worker.file.stage-import.allowed-mime-types` | CSV | binary, images, PDF, text, CSV, JSON, audio, MP4 | Storage import MIME policy; unknown extensions use `application/octet-stream` |
 
 Managed Stage imports do not invoke an inference provider. They pin each external
 source version and stream to a private, grant-accounted local draft. The Worker
@@ -363,9 +353,12 @@ responses, a still-present upload and an uncertain probe remain held. Closed
 upload evidence never proves absence or deletion of completed FILE content.
 
 SQL file spaces discover their own `ObjectStoreAccessorProvider` implementations.
-The standard Worker installs LOCAL and S3 file-space accessors. OSS currently
-implements governed FILE blob storage only. Duplicate file-space backend types
-fail initialization. A profile requesting an uninstalled type fails on access.
+The standard Worker installs LOCAL, S3 and OSS file-space accessors through the
+shared filesystem SPI. The current governed COPY stage listener still requires
+its managed S3 cohort; ordinary FILE access or an OSS Blob factory does not
+qualify the private exact Stage producer. Duplicate file-space backend types
+fail initialization; an uninstalled type fails on access. Real cloud and
+production format qualification remain separate.
 
 The S3 key is derived directly from tenant scope and SHA-256; reads issue an
 exact GET and never list a bucket or prefix. PUT uses `If-None-Match: *`, then
@@ -373,10 +366,42 @@ HEAD verifies size, SHA-256 metadata, SSE mode and KMS key. Bucket lifecycle
 policy owns durable retention; Worker cleanup applies only to unpublished local
 staging files.
 
+### worker.ai.file
+
+AI FILE function limits and HTTPS import policy are independent from shared
+storage. These options do not select a provider or change the Stage transfer
+ceiling.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `worker.ai.file.max-bytes` | long | `67108864` | Worker media-function FILE ceiling; task/model media grants may lower it |
+| `worker.ai.file.allowed-mime-types` | CSV | images, PDF, text, audio, MP4 | Model-function media MIME allowlist |
+| `worker.ai.file.url.allowed-hosts` | CSV | empty | Exact HTTPS import host allowlist; empty disables URL import |
+| `worker.ai.file.url.connect-timeout-ms` | long | `5000` | HTTPS import connect timeout |
+| `worker.ai.file.url.read-timeout-ms` | long | `30000` | HTTPS import read timeout |
+| `worker.ai.file.url.max-wire-bytes` | long | `67108864` | Maximum compressed/on-wire import bytes |
+| `worker.ai.file.url.max-decoded-bytes` | long | `67108864` | Maximum decoded import bytes |
+| `worker.ai.file.url.max-connections` | int | `256` | Hard maximum connections in the shared HTTPS import pool |
+| `worker.ai.file.url.max-connections-per-route` | int | `32` | Hard maximum concurrent connections to one allowlisted host |
+| `worker.ai.file.url.connection-ttl-ms` | long | `60000` | Maximum lifetime of a pooled connection before re-establishment |
+| `worker.ai.file.url.idle-eviction-ms` | long | `30000` | Idle time after which a pooled connection is evicted |
+
 Example:
 
 ```yaml
 worker:
+  file:
+    storage-backend: "s3"
+    storage-staging-root: "/var/lib/pangrova/ai-file-staging"
+    capability-secret-reference: "env://PANGROVA_FILE_CAPABILITY_KEY_BASE64"
+    storage:
+      s3:
+        bucket: "pangrova-governed-files"
+        region: "us-east-1"
+        prefix: "production/ai-files"
+        sse: "aws:kms"
+        kms-key-id: "arn:aws:kms:us-east-1:123456789012:key/uuid"
+        expected-bucket-owner: "123456789012"
   ai:
     authorization:
       mode: authenticated
@@ -384,18 +409,6 @@ worker:
       allowed-capabilities: "inference:gpt-4o-mini,embedding:text-embedding-3-small,multimodal:gpt-4o-transcribe"
       # AI_MEDIA_EGRESS is mandatory for every non-text modality.
       granted-permissions: "AI_MODEL_USAGE,AI_MEDIA_EGRESS"
-    file:
-      storage-backend: "s3"
-      storage-staging-root: "/var/lib/pangrova/ai-file-staging"
-      capability-secret-reference: "env://PANGROVA_FILE_CAPABILITY_KEY_BASE64"
-      storage:
-        s3:
-          bucket: "pangrova-governed-files"
-          region: "us-east-1"
-          prefix: "production/ai-files"
-          sse: "aws:kms"
-          kms-key-id: "arn:aws:kms:us-east-1:123456789012:key/uuid"
-          expected-bucket-owner: "123456789012"
     models:
       chat:
         name: "gpt-4o-mini"

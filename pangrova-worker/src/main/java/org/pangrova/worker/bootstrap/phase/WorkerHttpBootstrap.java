@@ -78,7 +78,8 @@ public final class WorkerHttpBootstrap {
             WorkerHttpServer server;
             try {
                 control = datasetControl(refs);
-                stageLeases = copyStageLeases(config);
+                stageLeases = copyStageLeases(config, ServiceLoader.load(BlobStorageFactory.class,
+                        WorkerHttpBootstrap.class.getClassLoader()));
                 fileSpace = buildFileSpaceResource(config, fileAudit);
                 server = new WorkerHttpServer(
                             httpConfig,
@@ -134,28 +135,25 @@ public final class WorkerHttpBootstrap {
         }
     }
 
-    private static CopyStageLeases copyStageLeases(WorkerBootstrapConfig config) {
+    static CopyStageLeases copyStageLeases(WorkerBootstrapConfig config, Iterable<BlobStorageFactory> factories) {
         if (config.transportSecurityConfig().copyTaskTlsPort() == 0) return null;
-        var file = config.nativeFunctionConfig().configForPlugin("ai-inference");
-        String stagingRoot = file.get("file.storage-staging-root");
-        if (stagingRoot == null || stagingRoot.isBlank()) {
-            throw new IllegalArgumentException("COPY stage listener requires a staging root");
-        }
-        var storage = copyStorage(file, ServiceLoader.load(BlobStorageFactory.class,
-                WorkerHttpBootstrap.class.getClassLoader()));
+        var file = config.fileStorageConfig();
+        String stagingRoot = file.stagingRoot().orElseThrow(() ->
+                new IllegalArgumentException("COPY stage listener requires a staging root"));
+        var storage = copyStorage(file.providerProperties(), factories);
         try {
             var admissions = new org.pangrova.worker.copy.CopySourceReadClient(
                     config.coordinatorUrl(), config.internalAuthSecret());
             var command = new org.pangrova.worker.copy.CopySourceStagingCommand(admissions,
                     storage, Path.of(stagingRoot).resolve("copy-source"), 1024L * 1024 * 1024);
-            String capabilityReference = file.get("file.capability-secret-reference");
-            if (capabilityReference == null || capabilityReference.isBlank()) {
+            var capabilityReference = file.capabilitySecretReference();
+            if (capabilityReference.isEmpty()) {
                 return new CopyStageLeases(command, storage);
             }
             var secrets = org.pangrova.security.secret.resolution.SecretResolverRegistry.discover(
                     WorkerHttpBootstrap.class.getClassLoader());
             byte[] key = org.pangrova.filesystem.api.blob.ManagedFileCapabilitySigner.decodeBase64Secret(
-                    secrets.resolve(capabilityReference));
+                    secrets.resolve(capabilityReference.orElseThrow()));
             org.pangrova.filesystem.api.blob.ManagedFileCapabilitySigner signer;
             try {
                 signer = new org.pangrova.filesystem.api.blob.ManagedFileCapabilitySigner(key);
@@ -163,11 +161,8 @@ public final class WorkerHttpBootstrap {
                 java.util.Arrays.fill(key, (byte) 0);
             }
             try {
-                var mimeTypes = java.util.Arrays.stream(file.getOrDefault("file.stage-import.allowed-mime-types",
-                        "application/octet-stream,image/jpeg,image/png,image/webp,application/pdf,text/plain,"
-                                + "text/csv,application/json,audio/mpeg,audio/wav,video/mp4")
-                        .split(",")).map(String::trim).collect(java.util.stream.Collectors.toUnmodifiableSet());
-                long maxFileBytes = Long.parseLong(file.getOrDefault("file.stage-import.max-bytes", "5368709120"));
+                var mimeTypes = file.stageImportMimeTypes();
+                long maxFileBytes = file.stageImportMaxBytes();
                 var stage = new org.pangrova.worker.copy.StageImportSourceCommand(admissions, command, storage,
                         signer, Path.of(stagingRoot).resolve("stage-import"), maxFileBytes, mimeTypes);
                 return new CopyStageLeases(command, stage, () -> {

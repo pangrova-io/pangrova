@@ -1,4 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
+
+import org.pangrova.config.file.FileStorageConfig;
 import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.query.runtime.QueryManagerContext;
 
@@ -350,7 +352,8 @@ class BootstrapAssemblyCompletenessTest extends org.pangrova.server.coordinator.
                         false, null, null, 0, false,
                         new org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig.RegistrationRetryConfig(1, 1, 1),
                         null, null, null, null, null, null, null, null,
-                        org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory()), shuffleDirectory);
+                        org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory(),
+                        FileStorageConfig.unconfigured()), shuffleDirectory);
         workerBootstrap.start();
 
         assertThat(workerBootstrap.getTaskManager()).isNotNull();
@@ -400,7 +403,8 @@ class BootstrapAssemblyCompletenessTest extends org.pangrova.server.coordinator.
                         false, null, null, 0, false,
                         new org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig.RegistrationRetryConfig(1, 1, 1),
                         null, null, null, null, null, null, null, null,
-                        org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory()), shuffleDirectory);
+                        org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory(),
+                        FileStorageConfig.unconfigured()), shuffleDirectory);
         workerBootstrap.start();
 
         assertThat(workerBootstrap.isStarted()).isTrue();
@@ -419,7 +423,8 @@ class BootstrapAssemblyCompletenessTest extends org.pangrova.server.coordinator.
                         false, null, null, 0, false,
                         new org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig.RegistrationRetryConfig(1, 1, 1),
                         null, null, null, null, null, null, null, null,
-                        org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory()), shuffleDirectory);
+                        org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory(),
+                        FileStorageConfig.unconfigured()), shuffleDirectory);
         workerBootstrap.start();
 
         assertThatCode(() -> workerBootstrap.shutdown()).doesNotThrowAnyException();

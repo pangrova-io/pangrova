@@ -185,6 +185,27 @@ class DurableGenerationPublisherTest {
     }
 
     @Test
+    void unqualifiedSourceDefersWithoutCancellingOrPublishingTheClaim() {
+        createReadyJob();
+        GenerationPublicationStore adapter = (claim, owner, epoch, now) -> {
+            throw new AssertionError("A source without exact evidence cannot publish");
+        };
+        try (var publisher = new DurableGenerationPublisher(store, adapter, executions.ownership("maintenance-a"),
+                ignored -> {
+                    throw new org.pangrova.generation.api.exception.GenerationSourceUnqualifiedException(
+                            "Selected source evidence absent; rebuild required");
+                }, new DurableGenerationPublisher.PollSettings(Duration.ofSeconds(30), Duration.ofSeconds(15),
+                        Duration.ofSeconds(1), 8, clock), Executors.newSingleThreadScheduledExecutor())) {
+            publisher.publishAvailable();
+        }
+        assertThat(store.findJob(TENANT, "job-1").orElseThrow().state())
+                .isEqualTo(GenerationJobState.READY_TO_PUBLISH);
+        assertThat(store.listReadyForPublication(10, START.plusSeconds(14))).isEmpty();
+        assertThat(store.listReadyForPublication(10, START.plusSeconds(15)))
+                .containsExactly(new org.pangrova.generation.api.identity.GenerationJobKey(TENANT, "job-1"));
+    }
+
+    @Test
     void permanentPublicationFenceCancelsTheClaim() {
         createReadyJob();
         GenerationPublicationStore adapter = (claim, owner, epoch, now) -> {

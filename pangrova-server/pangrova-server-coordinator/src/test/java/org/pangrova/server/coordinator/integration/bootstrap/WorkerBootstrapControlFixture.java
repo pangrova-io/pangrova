@@ -70,7 +70,8 @@ final class WorkerBootstrapControlFixture implements AutoCloseable {
                 original.observabilityBootstrapConfig(), original.resourceConfig(), original.resultRetentionSeconds(),
                 original.cdcEnabled(), original.registrationRetryConfig(), workerHost, secret,
                 original.shuffleMode(), original.cacheConfig(), workerHost, null, original.nativeFunctionConfig(),
-                original.transportSecurityConfig(), original.admissionStateDirectory());
+                original.transportSecurityConfig(), original.admissionStateDirectory(),
+                original.fileStorageConfig());
     }
 
     WorkerBootstrap bootstrap(String workerId) {

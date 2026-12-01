@@ -1,5 +1,7 @@
 package org.pangrova.worker.bootstrap;
 
+import org.pangrova.config.file.FileStorageConfig;
+
 import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;
 
 import org.pangrova.testing.nativefixture.TestShuffleServiceConfig;
@@ -174,7 +176,8 @@ class ResourceGovernanceTest {
                 WorkerBootstrapConfig.DEFAULT_RESULT_RETENTION_SECONDS,
                 false, new WorkerBootstrapConfig.RegistrationRetryConfig(1, 1, 1), null, null,
                 null, null,
-                null, null, null, null, org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory());
+                null, null, null, null, org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory(),
+                FileStorageConfig.unconfigured());
         workerBootstrap = new WorkerBootstrap(TestShuffleServiceConfig.config(config), event -> {});
         workerBootstrap.setCatalogResourceResolver(new TestCatalogResourceResolver(
                 (taskId) -> {

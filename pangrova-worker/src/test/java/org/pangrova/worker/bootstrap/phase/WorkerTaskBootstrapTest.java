@@ -1,5 +1,7 @@
 package org.pangrova.worker.bootstrap.phase;
 
+import org.pangrova.config.file.FileStorageConfig;
+
 import java.util.Arrays;
 
 import org.pangrova.common.exception.BootstrapFailedException;
@@ -42,7 +44,8 @@ class WorkerTaskBootstrapTest {
                 WorkerBootstrapConfig.DEFAULT_RESULT_RETENTION_SECONDS,
                 false, null, null, null,
                 null, null,
-                null, null, null, null, org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory());
+                null, null, null, null, org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory(),
+                FileStorageConfig.unconfigured());
 
         assertThatThrownBy(() -> WorkerTaskBootstrap.createStatusReporter(config, NOOP_OBSERVABILITY))
                 .isInstanceOf(BootstrapFailedException.class)
@@ -58,7 +61,8 @@ class WorkerTaskBootstrapTest {
                 WorkerBootstrapConfig.DEFAULT_RESULT_RETENTION_SECONDS,
                 false, null, null, null,
                 null, null,
-                null, null, null, null, org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory());
+                null, null, null, null, org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory(),
+                FileStorageConfig.unconfigured());
 
         try (var reporter = WorkerTaskBootstrap.createStatusReporter(config, NOOP_OBSERVABILITY)) {
             assertThat(reporter).isNotNull();
@@ -83,7 +87,8 @@ class WorkerTaskBootstrapTest {
                 WorkerBootstrapConfig.DEFAULT_RESULT_RETENTION_SECONDS,
                 false, null, null, null,
                 null, null,
-                null, null, null, null, org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory());
+                null, null, null, null, org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory(),
+                FileStorageConfig.unconfigured());
         WorkerComponentRefs refs = new WorkerComponentRefs();
         refs.setNativeAvailable(false);
 
@@ -123,7 +128,8 @@ class WorkerTaskBootstrapTest {
                 false, null, null, null,
                 null, null,
                 "host.testcontainers.internal", "worker-1",
-                null, null, org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory());
+                null, null, org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory(),
+                FileStorageConfig.unconfigured());
 
         assertThat(WorkerHttpBootstrap.resolveAdvertisedHost(config))
                 .isEqualTo("host.testcontainers.internal");
@@ -149,7 +155,8 @@ class WorkerTaskBootstrapTest {
                 false, null, null, null,
                 null, null,
                 "host.testcontainers.internal", "0.0.0.0",
-                null, null, org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory());
+                null, null, org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory(),
+                FileStorageConfig.unconfigured());
 
         assertThatThrownBy(() -> WorkerTaskBootstrap.resolveShuffleAdvertisedHost(
                 config, "host.testcontainers.internal"))

@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.streaming;
 
+import org.pangrova.common.cdc.CdcSourceInventory;
+import org.pangrova.common.cdc.CdcWatermarkPolicy;
 import org.pangrova.connector.api.commit.CdcCommitEventTimeEvidence.RangeEvidence;
 import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.commit.WriteAuthorizationReceipt;
@@ -88,18 +90,18 @@ class CdcTaskPlannerTest {
                 new CdcSourceCommitIdentity.OffsetRange("orders", 0, 8, 10),
                 new CdcSourceCommitIdentity.OffsetRange("orders", 1, 8, 10),
                 new CdcSourceCommitIdentity.OffsetRange("orders", 1, 10, 12));
-        assertThat(plan.acknowledgedOffsets(source)).isEqualTo(plan.endOffsets())
-                .containsExactlyInAnyOrderEntriesOf(Map.of(first, 10L, second, 12L));
+        plan.requireCommittedSource(source);
+        assertThat(plan.endOffsets()).containsExactlyInAnyOrderEntriesOf(Map.of(first, 10L, second, 12L));
         // Actual local observations may complete in any task order but must cover every original range.
         var observed = source.ranges().stream().map(range -> new RangeEvidence(
                 range, 0, 0, 0, 0, Optional.empty(), Optional.empty())).toList();
         var reordered = new java.util.ArrayList<>(observed);
         java.util.Collections.reverse(reordered);
-        var observedSource = plan.sourceWithEventTime(stream(), reordered);
+        var observedSource = plan.sourceWithEventTime(stream(), reordered, Optional.empty(), Optional.empty());
         assertThat(observedSource.ranges()).isEqualTo(source.ranges());
         assertThat(observedSource.eventTimeEvidence().orElseThrow().ranges()).hasSize(observed.size());
-        assertThat(plan.acknowledgedOffsets(observedSource)).isEqualTo(plan.endOffsets());
-        assertThatThrownBy(() -> plan.sourceWithEventTime(stream(), observed.subList(1, observed.size())))
+        plan.requireCommittedSource(observedSource);
+        assertThatThrownBy(() -> plan.sourceWithEventTime(stream(), observed.subList(1, observed.size()), Optional.empty(), Optional.empty()))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("range membership");
         var replacement = stream().withReacquisition("replacement");
         assertThat(replacement.checkpointId()).isEqualTo(source.sourceEpoch());
@@ -109,6 +111,42 @@ class CdcTaskPlannerTest {
                 starts, 2L, 6L, 2, attempt(), security(), grant(), 4_102_444_800_000L,
                 "00000000-0000-0000-0000-000000000001", 42L);
         assertThat(replanned.sourceIdentity(replacement)).isEqualTo(source);
+    }
+
+    @Test
+    void qualifiedPolicyRetainsOriginalCompleteInventoryOnlyAfterExactSourceReobservation() {
+        var before = new CdcSourceInventory(stream().sourceProvider(), "local-source-fixture", List.of(
+                new CdcSourceInventory.PartitionExtent("orders", 0, 0, 10),
+                new CdcSourceInventory.PartitionExtent("orders", 1, 0, 12)));
+        Reader reader = new Reader() {
+            @Override public Optional<CdcSourceInventory> exactInventory() {
+                return Optional.of(before);
+            }
+        };
+        var observed = CdcTaskPlanner.SourceOffsets.observe(reader);
+        assertThat(reader.partitionReads).isZero();
+        assertThat(reader.endOffsetReads).isZero();
+        var plan = CdcTaskPlanner.plan(stream(), observed, plan(), Map.of(),
+                100L, 100L, 2, attempt(), security(), grant(), 4_102_444_800_000L,
+                "00000000-0000-0000-0000-000000000001", 42L);
+        var evidence = plan.sourceIdentity(stream()).ranges().stream().map(range -> new RangeEvidence(
+                range, 1, 0, 1, 0, Optional.of(Instant.EPOCH), Optional.of(Instant.EPOCH))).toList();
+        var enrollment = new CdcWatermarkPolicy(java.util.UUID.randomUUID(), Duration.ofSeconds(5), before);
+        var after = new CdcSourceInventory(before.provider(), before.incarnation(), List.of(
+                new CdcSourceInventory.PartitionExtent("orders", 0, 0, 15),
+                new CdcSourceInventory.PartitionExtent("orders", 1, 0, 13)));
+        var qualified = plan.sourceWithEventTime(stream(), evidence, Optional.of(enrollment), Optional.of(after));
+        assertThat(qualified.watermarkPolicy()).contains(enrollment);
+        plan.requireCommittedSource(qualified);
+        var replaced = new CdcSourceInventory(before.provider(), "different-source", after.partitions());
+        var uncertain = plan.sourceWithEventTime(stream(), evidence, Optional.of(enrollment), Optional.of(replaced));
+        assertThat(uncertain.eventTimeEvidence()).isPresent();
+        assertThat(uncertain.watermarkPolicy()).isEmpty();
+        var expired = new CdcSourceInventory(before.provider(), before.incarnation(), List.of(
+                new CdcSourceInventory.PartitionExtent("orders", 0, 1, 15),
+                new CdcSourceInventory.PartitionExtent("orders", 1, 0, 13)));
+        assertThat(plan.sourceWithEventTime(stream(), evidence, Optional.of(enrollment),
+                Optional.of(expired)).watermarkPolicy()).isEmpty();
     }
 
     @Test

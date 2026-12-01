@@ -1,6 +1,7 @@
 package org.pangrova.coordinator.metadata;
 
 import java.util.Objects;
+import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.catalog.CatalogHandle;
@@ -43,6 +44,18 @@ public final class RetainedCatalogDeployment {
             throw new IllegalStateException("Retained source catalog deployment changed");
         }
         return handle;
+    }
+
+    /** Retains the same query-owned handle and metadata, fenced by this exact current deployment. */
+    public CatalogRegistry.QueryCatalog queryCatalog(ConnectorSession session) {
+        verifyCurrent();
+        var selected = registry.queryCatalog(name, session);
+        if (selected.handle().getState() != CatalogState.ACTIVE
+                || !fingerprint.equals(digest(selected.handle().getDescriptor()))) {
+            throw new IllegalStateException("Retained query catalog deployment changed");
+        }
+        verifyCurrent();
+        return selected;
     }
 
     public String fingerprint() { return fingerprint; }

@@ -5,7 +5,6 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.enums.StorageAddressingMode;
 
 import java.net.URI;
-import java.net.URISyntaxException;
 import java.util.Map;
 import java.util.Objects;
 
@@ -54,17 +53,14 @@ public record StorageProfile(
     public boolean matchesUrl(String url) {
         if (url == null || type == StorageType.LOCAL) return false;
         try {
-            URI uri = new URI(url);
-            if (!matchesScheme(uri.getScheme()) || uri.isOpaque()
-                    || uri.getRawUserInfo() != null || uri.getPort() != -1
-                    || uri.getRawQuery() != null || uri.getRawFragment() != null
-                    || !bucket.equals(uri.getRawAuthority())) {
+            URI uri = StorageLocationUri.parse(url);
+            if (!matchesScheme(uri.getScheme()) || !bucket.equals(uri.getRawAuthority())) {
                 return false;
             }
             String path = uri.getRawPath();
             return path != null && path.startsWith("/")
                     && isKeyWithinPrefix(path.substring(1));
-        } catch (URISyntaxException | IllegalArgumentException ignored) {
+        } catch (IllegalArgumentException ignored) {
             return false;
         }
     }

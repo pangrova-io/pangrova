@@ -4,6 +4,8 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.pangrova.common.cdc.CdcWatermarkPolicy;
+import org.pangrova.common.cdc.CdcWatermarkPolicyJson;
 import org.pangrova.connector.api.commit.CdcCommitEventTimeEvidence;
 import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
 
@@ -21,7 +23,8 @@ final class CdcSourceJson {
 
     private CdcSourceJson() {}
 
-    static CdcSourceCommitIdentity decode(String streamId, String sourceEpoch, String rangesJson, String evidenceJson)
+    static CdcSourceCommitIdentity decode(String streamId, String sourceEpoch, String rangesJson, String evidenceJson,
+            String policyJson)
             throws SQLException {
         try {
             var root = JSON.readTree(rangesJson);
@@ -34,7 +37,9 @@ final class CdcSourceJson {
             }
             var evidence = evidenceJson == null ? Optional.<CdcCommitEventTimeEvidence>empty()
                     : Optional.of(readEvidence(JSON.readTree(evidenceJson)));
-            var source = new CdcSourceCommitIdentity(streamId, sourceEpoch, ranges, evidence);
+            var policy = policyJson == null ? Optional.<CdcWatermarkPolicy>empty()
+                    : Optional.of(CdcWatermarkPolicyJson.decode(policyJson));
+            var source = new CdcSourceCommitIdentity(streamId, sourceEpoch, ranges, evidence, policy);
             if (evidence.isPresent() && !source.ranges().equals(ranges)) {
                 throw new SQLException("CDC event-time evidence has noncanonical original ranges");
             }

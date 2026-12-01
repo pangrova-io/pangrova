@@ -251,7 +251,7 @@ class JdbcWriteCommitJournalPostgresTest extends ContainerTestBase {
     @Test
     void cdcCheckpointPrefersPendingAndIsScopedToTheExactStreamGeneration() {
         var source = new CdcSourceCommitIdentity("orders", "stream:orders-v1",
-                List.of(new CdcSourceCommitIdentity.OffsetRange("source", 0, 0, 10)), Optional.empty());
+                List.of(new CdcSourceCommitIdentity.OffsetRange("source", 0, 0, 10)), Optional.empty(), Optional.empty());
         var olderPending = pending("cdc-pending", 1_000L, source);
         var confirmed = pending("cdc-confirmed", 2_000L, source);
         journal.recordIntent(olderPending);
@@ -274,7 +274,7 @@ class JdbcWriteCommitJournalPostgresTest extends ContainerTestBase {
     void compactCdcReceiptRestoresOnlyItsExactAttributedRangesAfterPurge() {
         var source = new CdcSourceCommitIdentity("orders", "orders-v1", List.of(
                 new CdcSourceCommitIdentity.OffsetRange("source", 1, 4, 8),
-                new CdcSourceCommitIdentity.OffsetRange("source", 0, 1, 3)), Optional.empty());
+                new CdcSourceCommitIdentity.OffsetRange("source", 0, 1, 3)), Optional.empty(), Optional.empty());
         var intent = pending("cdc-compact", 1_000, source);
         journal.recordIntent(intent);
         journal.markCommitted(intent.queryId());
@@ -290,14 +290,14 @@ class JdbcWriteCommitJournalPostgresTest extends ContainerTestBase {
         assertThat(reopened.findCdcCheckpoint("tenant-a", "orders", "orders-v1")).contains(expected);
         assertThat(reopened.findCdcCheckpoint("other", "orders", "orders-v1")).isEmpty();
         assertThat(reopened.findCdcCheckpoint("tenant-a", "other", "orders-v1")).isEmpty();
-        var aborted = pending("cdc-aborted", 2_000, new CdcSourceCommitIdentity("orders", "orders-v2", source.ranges(), Optional.empty()));
+        var aborted = pending("cdc-aborted", 2_000, new CdcSourceCommitIdentity("orders", "orders-v2", source.ranges(), Optional.empty(), Optional.empty()));
         reopened.recordIntent(aborted);
         reopened.markAborted(aborted.queryId(), aborted.commitFingerprint());
         assertThat(reopened.findCdcCheckpoint("tenant-a", "orders", "orders-v2")).isEmpty();
         assertThat(reopened.recordIntent(intent)).isEqualTo(WriteCommitState.COMMITTED);
         assertThat(reopened.getEntry(intent.queryId())).isEmpty();
         var differentRange = new CdcSourceCommitIdentity("orders", "orders-v1",
-                List.of(new CdcSourceCommitIdentity.OffsetRange("source", 0, 1, 4)), Optional.empty());
+                List.of(new CdcSourceCommitIdentity.OffsetRange("source", 0, 1, 4)), Optional.empty(), Optional.empty());
         assertThatThrownBy(() -> reopened.recordIntent(pending(intent.queryId(), 2_000, differentRange)))
                 .isInstanceOf(JournalWriteException.class).hasMessageContaining("Conflicting write commit intent");
     }
@@ -312,8 +312,8 @@ class JdbcWriteCommitJournalPostgresTest extends ContainerTestBase {
 
     private static void verifyLegacyReceiptUpgrade(javax.sql.DataSource database, String location) throws Exception {
         var ranges = List.of(new CdcSourceCommitIdentity.OffsetRange("source", 0, 3, 7));
-        var retained = pending("retained", 100, new CdcSourceCommitIdentity("stream", "current", ranges, Optional.empty()));
-        var retired = pending("retired", 200, new CdcSourceCommitIdentity("stream", "previous", ranges, Optional.empty()));
+        var retained = pending("retained", 100, new CdcSourceCommitIdentity("stream", "current", ranges, Optional.empty(), Optional.empty()));
+        var retired = pending("retired", 200, new CdcSourceCommitIdentity("stream", "previous", ranges, Optional.empty(), Optional.empty()));
         for (var intent : List.of(retained, retired)) {
             insertCommittedLegacyCdc(database, intent);
         }
@@ -351,7 +351,7 @@ class JdbcWriteCommitJournalPostgresTest extends ContainerTestBase {
 
     private static void verifyLegacyEventTimeUpgrade(javax.sql.DataSource database, String location) throws Exception {
         var source = new CdcSourceCommitIdentity("stream", "original-checkpoint",
-                List.of(new CdcSourceCommitIdentity.OffsetRange("source", 0, 3, 7)), Optional.empty());
+                List.of(new CdcSourceCommitIdentity.OffsetRange("source", 0, 3, 7)), Optional.empty(), Optional.empty());
         var original = pending("original-v5-cdc", 100, source);
         insertCommittedLegacyCdc(database, original);
         String preserved;

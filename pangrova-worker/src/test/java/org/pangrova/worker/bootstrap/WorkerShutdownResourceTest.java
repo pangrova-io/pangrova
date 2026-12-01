@@ -1,5 +1,7 @@
 package org.pangrova.worker.bootstrap;
 
+import org.pangrova.config.file.FileStorageConfig;
+
 import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;
 
 import org.pangrova.worker.resource.memory.MemoryArbitrator;
@@ -69,7 +71,8 @@ class WorkerShutdownResourceTest {
                 WorkerBootstrapConfig.DEFAULT_RESULT_RETENTION_SECONDS,
                 false, new WorkerBootstrapConfig.RegistrationRetryConfig(1, 1, 1), null, null,
                 null, null,
-                null, null, null, null, org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory());
+                null, null, null, null, org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory(),
+                FileStorageConfig.unconfigured());
         WorkerBootstrap bootstrap = TestWorkerBootstrap.create(config);
         bootstrap.start();
         assertThat(bootstrap.isStarted()).isTrue();
@@ -88,7 +91,8 @@ class WorkerShutdownResourceTest {
                 WorkerBootstrapConfig.DEFAULT_RESULT_RETENTION_SECONDS,
                 false, new WorkerBootstrapConfig.RegistrationRetryConfig(1, 1, 1), null, null,
                 null, null,
-                null, null, null, null, org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory());
+                null, null, null, null, org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory(),
+                FileStorageConfig.unconfigured());
         WorkerBootstrap bootstrap = TestWorkerBootstrap.create(config);
         bootstrap.start();
 

@@ -27,7 +27,10 @@ import org.pangrova.filesystem.api.blob.ExactManagedFileReference;
 import org.pangrova.filesystem.api.blob.ExactManagedFileReader;
 import org.pangrova.filesystem.api.blob.ManagedFileCapabilityKeyring;
 import org.pangrova.filesystem.api.object.ObjectLocation;
-import org.pangrova.filesystem.api.profile.StorageProfile;
+import org.pangrova.config.file.FileStorageConfig;
+import org.pangrova.filesystem.api.blob.BlobStorageFactory;
+import org.pangrova.filesystem.oss.blob.OssBlobStorageFactory;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.filesystem.oss.blob.OssObjectStoreAccessorProvider;
 import org.pangrova.metadata.file.StageExactOssFixture;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
@@ -49,9 +52,8 @@ import org.pangrova.testing.testkit.postgres.SharedPostgres;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
 import org.pangrova.transport.http.EmbeddedHttpServerFactory;
 import org.pangrova.worker.copy.CopySourceReadClient;
-import org.pangrova.worker.copy.CopyStageLeases;
 import org.pangrova.worker.copy.SourceObjectAccess;
-import org.pangrova.worker.copy.StageExactImportSourceCommand;
+import org.pangrova.worker.copy.StagePreparationHost;
 import org.slf4j.LoggerFactory;
 
 import java.io.ByteArrayInputStream;
@@ -78,7 +80,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.function.Supplier;
+import java.util.function.Function;
 import javax.sql.DataSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -138,7 +140,7 @@ class StageExactJoinedTaskIntegrationTest {
         DataSource db = observed == null ? actual : observed.dataSource();
         try (var http = new StageExactOssFixture(directory); var uploader = http.provider()) {
             var incoming = http.location("incoming");
-            var destination = http.location("managed");
+            var destination = exactDestination(http.location("incoming").profile().endpoint());
             var accessor = uploader.accessor(incoming.profile());
             String name = "media/source file.bin";
             var revision = accessor.putReservedRevision(incoming, name, new ByteArrayInputStream(bytes),
@@ -315,13 +317,18 @@ class StageExactJoinedTaskIntegrationTest {
         var attempt = issued.attempt();
         assertThat(attempt.store().read(attempt.manifest().importId(), attempt.manifest().sha256(),
                 USER, attempt.owner()).prepared()).hasSize(content.size() > 0 ? 2 : 1);
-        var destination = http.location("managed");
+        var destination = exactDestination(http.location("incoming").profile().endpoint());
         if (content.size() > 0) {
             // Original successful joined rows existed under the actual preceding V215 before freeze.
-            var migration = Flyway.configure().dataSource(db).locations("classpath:db/migration").load();
-            assertThat(migration.migrate().migrationsExecuted).isOne();
-            migration.validate();
-            assertThat(migration.migrate().migrationsExecuted).isZero();
+            var freeze = Flyway.configure().dataSource(db).locations("classpath:db/migration")
+                    .target("216").load();
+            assertThat(freeze.migrate().migrationsExecuted).isOne();
+            freeze.validate();
+            assertThat(freeze.migrate().migrationsExecuted).isZero();
+            var current = Flyway.configure().dataSource(db).locations("classpath:db/migration").load();
+            current.migrate();
+            current.validate();
+            assertThat(current.migrate().migrationsExecuted).isZero();
         }
         var generations = StageExactIntentFixture.generations(sdkPath.resolveSibling("keys-" + UUID.randomUUID()));
         try (var provider = http.provider(); var keys = generations.first()) {
@@ -562,15 +569,13 @@ class StageExactJoinedTaskIntegrationTest {
             var output = java.nio.file.Path.of(input.readUTF());
             var request = JsonMapperFactory.create().readValue(input.readUTF(), PrepareStageImportRequest.class);
             Action action = Action.valueOf(input.readUTF());
-            var destination = new ObjectLocation(new StorageProfile("managed", StorageType.OSS, "test-bucket",
-                    "managed", endpoint, "cn-hangzhou", Map.of(),
-                    Map.of("path-style-access", "true", "sse-type", "AES256")), "managed");
-            Supplier<OssObjectStoreAccessorProvider> providers = () -> provider(trust);
-            var command = new StageExactImportSourceCommand(client, SourceObjectAccess.forLoopbackTest(type -> {
+            Function<StorageType, ObjectStoreAccessorProvider> providers = type -> {
                 if (type != StorageType.OSS) throw new IllegalArgumentException("Fixture provider");
-                return providers.get();
-            }), destination, providers::get, staging, 2L * PART_BYTES, Duration.ofSeconds(60), Set.of(MIME));
-            try (var leases = new CopyStageLeases(command, null)) {
+                return provider(trust);
+            };
+            try (var leases = StagePreparationHost.openExact(exactFile(endpoint, staging, 2L * PART_BYTES),
+                    client, exactFactories(), SourceObjectAccess.forLoopbackTest(providers), providers)) {
+                assertThat(leases.supportsNativeInputs()).isFalse();
                 SourcePreparationResult result;
                 if (action == Action.REPLAY) {
                     var prior = SourcePreparationResult.parseFrom(input.readNBytes(input.readInt()));
@@ -585,6 +590,29 @@ class StageExactJoinedTaskIntegrationTest {
                 Files.write(output, result.toByteArray());
             }
         }
+    }
+
+    static List<BlobStorageFactory> exactFactories() {
+        return List.of(new OssBlobStorageFactory());
+    }
+
+    private static Map<String, String> exactRoute(String endpoint) {
+        return Map.of("file.storage-backend", "oss", "file.storage.oss.bucket", "test-bucket",
+                "file.storage.oss.region", "cn-hangzhou", "file.storage.oss.endpoint", endpoint,
+                "file.storage.oss.prefix", "managed", "file.storage.oss.sse", "AES256",
+                "file.storage.oss.path-style-access", "true");
+    }
+
+    static ObjectLocation exactDestination(String endpoint) {
+        return BlobStorageFactory.requireExactManagedLocation(exactRoute(endpoint), exactFactories());
+    }
+
+    static FileStorageConfig exactFile(String endpoint, java.nio.file.Path staging, long maxBytes) {
+        var properties = new java.util.HashMap<>(exactRoute(endpoint));
+        properties.put("file.storage-staging-root", staging.toString());
+        properties.put("file.stage-import.max-bytes", Long.toString(maxBytes));
+        properties.put("file.stage-import.allowed-mime-types", MIME);
+        return new FileStorageConfig(properties);
     }
 
     private static OssObjectStoreAccessorProvider provider(java.nio.file.Path root) {

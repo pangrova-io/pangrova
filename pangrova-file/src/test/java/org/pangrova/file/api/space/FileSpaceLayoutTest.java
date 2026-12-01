@@ -64,6 +64,23 @@ class FileSpaceLayoutTest {
         }
     }
 
+    @Test
+    void canonicalDeclarationsAndMetadataPreserveLegitimateRoots() {
+        assertThat(FileSpaceLayout.normalizeLocation("s3://acme/landing/")).isEqualTo("s3://acme/landing");
+        assertThat(FileSpaceLayout.normalizeLocation("oss://acme/landing//")).isEqualTo("oss://acme/landing");
+        assertThat(FileSpaceLayout.normalizeLocation("s3://acme/")).isEqualTo("s3://acme");
+        assertThat(FileSpaceLayout.normalizeLocation("file:///")).isEqualTo("file:///");
+        String local = root.resolve("tenant-a/stage space").toUri().toString();
+        assertThat(FileSpaceLayout.normalizeLocation(local)).isEqualTo(local);
+        assertThat(FileSpaceLayout.metadataLocation(external(local))).isEqualTo(local);
+        assertThat(FileSpaceLayout.metadataLocation(external("oss://acme/landing"))).isEqualTo("oss://acme/landing");
+        assertThatThrownBy(() -> FileSpaceLayout.metadataLocation(external("s3://acme/landing?format=parquet")))
+                .isInstanceOfSatisfying(PangrovaException.class, failure -> {
+                    assertThat(failure.getErrorCode()).isEqualTo(PangrovaErrorCode.FILE_STORAGE_NOT_CONFIGURED);
+                    assertThat(failure.getMessage()).doesNotContain("format=parquet");
+                });
+    }
+
     private static FileSpace external(String location) {
         return new FileSpace(UUID.randomUUID(), FileSpaceType.STAGE, "media", "raw", "landing", true,
                 "profile", location, "", true, "", "alice", Instant.EPOCH, Instant.EPOCH);

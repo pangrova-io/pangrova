@@ -96,6 +96,14 @@ public final class DispatchCanceller {
         return taskTracker.issuanceFact(request, worker);
     }
 
+    /** Records the actual bound SDK write allocation in the ordinary task journal. */
+    public org.pangrova.query.api.journal.TaskStateEvent issuanceFact(
+            org.pangrova.protocol.rest.task.SubmitTaskRequest request,
+            org.pangrova.coordinator.worker.WorkerInfo worker,
+            org.pangrova.protocol.catalog.OriginalSdkWriteIssuance original) {
+        return taskTracker.issuanceFact(request, worker, original);
+    }
+
     /** Rolls back a prepared task only when dispatch did not start. */
     public void discardPreparedTask(
             org.pangrova.protocol.rest.task.SubmitTaskRequest request) {

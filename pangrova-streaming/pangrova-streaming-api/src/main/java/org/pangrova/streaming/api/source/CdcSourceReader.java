@@ -1,12 +1,14 @@
 package org.pangrova.streaming.api.source;
 
 import org.pangrova.common.api.annotation.Experimental;
+import org.pangrova.common.cdc.CdcSourceInventory;
 import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
 
 import java.time.Duration;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.OptionalLong;
 
 /**
@@ -88,6 +90,14 @@ public interface CdcSourceReader extends AutoCloseable {
     default List<TopicPartitionOffset> partitions() {
         throw new UnsupportedOperationException(
                 "Source does not expose its partition inventory");
+    }
+
+    /**
+     * Positive provider-attested physical source incarnation and complete partition extents.
+     * Absence never qualifies an event-time watermark; ordinary offset ingestion remains independent.
+     */
+    default Optional<CdcSourceInventory> exactInventory() {
+        return Optional.empty();
     }
 
     @Override

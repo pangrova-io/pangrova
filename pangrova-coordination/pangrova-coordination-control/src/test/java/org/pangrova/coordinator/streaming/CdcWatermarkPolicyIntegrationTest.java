@@ -1,0 +1,284 @@
+package org.pangrova.coordinator.streaming;
+
+import org.junit.jupiter.api.Test;
+import org.pangrova.common.cdc.CdcSourceInventory;
+import org.pangrova.common.cdc.CdcWatermarkPolicy;
+import org.pangrova.connector.api.commit.CdcCommitEventTimeEvidence;
+import org.pangrova.connector.api.commit.CdcCommitEventTimeEvidence.RangeEvidence;
+import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
+import org.pangrova.connector.api.commit.CdcSourceCommitIdentity.OffsetRange;
+import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
+import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
+import org.pangrova.persistence.streaming.postgresql.JdbcStreamOffsetStore;
+import org.pangrova.persistence.streaming.postgresql.JdbcStreamStateStore;
+import org.pangrova.streaming.api.checkpoint.StreamState;
+import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
+import org.pangrova.streaming.api.enums.StreamLifecycleState;
+import org.pangrova.streaming.api.watermark.CdcWatermarkSnapshot.State;
+import org.pangrova.testing.testkit.ContainerTestBase;
+import org.pangrova.testing.testkit.postgres.MigratedPostgres;
+
+import javax.sql.DataSource;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/** Actual PostgreSQL progression/receipt transaction qualification with an explicit local inventory fixture. */
+class CdcWatermarkPolicyIntegrationTest extends ContainerTestBase {
+
+    private static final String PROVIDER = "local_inventory_fixture";
+    private static final String INCARNATION = "stable-local-source";
+    private static final TopicPartitionOffset FIRST = new TopicPartitionOffset("orders", 0);
+    private static final TopicPartitionOffset SECOND = new TopicPartitionOffset("orders", 1);
+
+    @Test
+    void allPartitionFrontierAndLateBlock() throws Exception {
+        verify(MigratedPostgres.create());
+    }
+
+    static void verify(DataSource db) throws Exception {
+        var f = new Fixture(db);
+        var first = f.commit(INCARNATION, 0, 2, 0, 0, known(0, 0, 2, 10, 20));
+        assertThat(f.store.acknowledgeCommitted(f.stream, first.commitFingerprint()))
+                .containsExactlyEntriesOf(Map.of(FIRST, 2L));
+        assertStatus(f, State.INITIALIZING, Optional.empty());
+        var second = f.commit(INCARNATION, 0, 2, 0, 1, known(1, 0, 1, 12, 12));
+        assertThat(f.store.acknowledgeCommitted(f.stream, second.commitFingerprint()))
+                .containsExactlyInAnyOrderEntriesOf(Map.of(FIRST, 2L, SECOND, 1L));
+        assertStatus(f, State.ACTIVE, Optional.of(Instant.ofEpochSecond(7)));
+
+        var next = f.commit(INCARNATION, 0, 3, 0, 2,
+                known(0, 2, 3, 25, 25), known(1, 1, 2, 18, 18));
+        // An actual accepted receipt is not a watermark until its same-transaction offset acknowledgement.
+        assertStatus(f, State.ACTIVE, Optional.of(Instant.ofEpochSecond(7)));
+        concurrentAcknowledge(db, f, next, Map.of(FIRST, 3L, SECOND, 2L));
+        assertStatus(f, State.ACTIVE, Optional.of(Instant.ofEpochSecond(13)));
+        assertThat(f.store.acknowledgeCommitted(f.stream, first.commitFingerprint()))
+                .containsExactlyInAnyOrderEntriesOf(Map.of(FIRST, 3L, SECOND, 2L));
+        assertStatus(f, State.ACTIVE, Optional.of(Instant.ofEpochSecond(13)));
+
+        f.journal.acknowledgeNoDeferredWork(next.commitFingerprint());
+        f.journal.purge(next.queryId());
+        assertThat(f.journal.getEntry(next.queryId())).isEmpty();
+        var replacement = f.stream.withReacquisition("new-owner");
+        new JdbcStreamStateStore(db).saveStateIfEpoch(replacement, f.stream.epoch());
+        f.stream = replacement;
+        assertThat(new JdbcStreamOffsetStore(db).acknowledgeCommitted(replacement, next.commitFingerprint()))
+                .containsExactlyInAnyOrderEntriesOf(Map.of(FIRST, 3L, SECOND, 2L));
+        assertStatus(f, State.ACTIVE, Optional.of(Instant.ofEpochSecond(13)));
+
+        var late = f.commit(INCARNATION, 0, 3, 0, 3, known(1, 2, 3, 10, 10));
+        assertThat(f.store.acknowledgeCommitted(f.stream, late.commitFingerprint()))
+                .containsExactlyInAnyOrderEntriesOf(Map.of(FIRST, 3L, SECOND, 3L));
+        assertStatus(f, State.BLOCKED_LATE, Optional.of(Instant.ofEpochSecond(13)));
+        assertThat(f.store.watermarkEnrollment(f.stream)).isEmpty();
+        var valid = f.commit(INCARNATION, 0, 3, 0, 4, known(1, 3, 4, 100, 100));
+        assertThat(f.store.acknowledgeCommitted(f.stream, valid.commitFingerprint()))
+                .containsExactlyInAnyOrderEntriesOf(Map.of(FIRST, 3L, SECOND, 4L));
+        assertStatus(f, State.BLOCKED_LATE, Optional.of(Instant.ofEpochSecond(13)));
+    }
+
+    @Test
+    void unknownTimeAndChangedInventoryAndCoverageBlockWithoutLosingOffsets() throws Exception {
+        verifyBlocked(MigratedPostgres.create());
+    }
+
+    static void verifyBlocked(DataSource db) throws Exception {
+        var unknown = new Fixture(db);
+        var missing = new RangeEvidence(new OffsetRange("orders", 0, 0, 1), 1, 0, 1, 1,
+                Optional.empty(), Optional.empty());
+        var missingReceipt = unknown.commit(INCARNATION, 0, 1, 0, 0, missing);
+        assertThat(unknown.store.acknowledgeCommitted(unknown.stream, missingReceipt.commitFingerprint()))
+                .containsExactlyEntriesOf(Map.of(FIRST, 1L));
+        assertStatus(unknown, State.BLOCKED_UNKNOWN, Optional.empty());
+
+        var changed = new Fixture(db);
+        var changedReceipt = changed.commit("replaced-local-source", 0, 1, 0, 0, known(0, 0, 1, 20, 20));
+        assertThat(changed.store.acknowledgeCommitted(changed.stream, changedReceipt.commitFingerprint()))
+                .containsExactlyEntriesOf(Map.of(FIRST, 1L));
+        assertStatus(changed, State.BLOCKED_SOURCE_CHANGED, Optional.empty());
+
+        var coverage = new Fixture(db);
+        // The original idle partition's earliest available position moved beyond any verified progress.
+        var gap = coverage.commit(INCARNATION, 0, 1, 1, 1, known(0, 0, 1, 20, 20));
+        assertThat(coverage.store.acknowledgeCommitted(coverage.stream, gap.commitFingerprint()))
+                .containsExactlyEntriesOf(Map.of(FIRST, 1L));
+        assertStatus(coverage, State.BLOCKED_COVERAGE, Optional.empty());
+
+        var control = new Fixture(db);
+        var controlOnly = new RangeEvidence(new OffsetRange("orders", 1, 0, 1), 1, 1, 0, 0,
+                Optional.empty(), Optional.empty());
+        var observedControl = control.commit(INCARNATION, 0, 1, 0, 1, known(0, 0, 1, 20, 20), controlOnly);
+        assertThat(control.store.acknowledgeCommitted(control.stream, observedControl.commitFingerprint()))
+                .containsExactlyInAnyOrderEntriesOf(Map.of(FIRST, 1L, SECOND, 1L));
+        assertStatus(control, State.INITIALIZING, Optional.empty());
+        var nowKnown = control.commit(INCARNATION, 0, 1, 0, 2, known(1, 1, 2, 12, 12));
+        control.store.acknowledgeCommitted(control.stream, nowKnown.commitFingerprint());
+        assertStatus(control, State.ACTIVE, Optional.of(Instant.ofEpochSecond(7)));
+
+        var worker = new Fixture(db);
+        var original = new CdcSourceCommitIdentity(worker.stream.streamName(), worker.stream.checkpointId(),
+                List.of(new OffsetRange("orders", 0, 0, 1)), Optional.empty(), Optional.empty());
+        var receipt = CdcCommittedOffsetReceiptIntegrationTest.intent(worker.stream, original);
+        worker.journal.recordIntent(receipt);
+        worker.journal.markCommitted(receipt.queryId());
+        assertThat(worker.store.acknowledgeCommitted(worker.stream, receipt.commitFingerprint()))
+                .containsExactlyEntriesOf(Map.of(FIRST, 1L));
+        assertStatus(worker, State.BLOCKED_UNKNOWN, Optional.empty());
+    }
+
+    @Test
+    void progressWithoutSameOffsetTransactionCannotEscape() throws Exception {
+        verifyAtomic(MigratedPostgres.create());
+    }
+
+    static void verifyAtomic(DataSource db) throws Exception {
+        var f = new Fixture(db);
+        var accepted = f.commit(INCARNATION, 0, 1, 0, 0, known(0, 0, 1, 20, 20));
+        // Model an interrupted transaction that updated a candidate partition but never acknowledged offsets.
+        try (var connection = db.getConnection(); var update = connection.prepareStatement("""
+                UPDATE cdc_watermark_partition_progress SET covered_offset=1,max_event_ns=20000000000,
+                    last_receipt_fingerprint=? WHERE policy_id=? AND topic='orders' AND partition_id=0
+                """)) {
+            connection.setAutoCommit(false);
+            update.setString(1, accepted.commitFingerprint());
+            update.setObject(2, f.policy.policyId());
+            assertThat(update.executeUpdate()).isEqualTo(1);
+            assertThatThrownBy(connection::commit).isInstanceOf(java.sql.SQLException.class)
+                    .hasMessageContaining("exact atomic offset acknowledgement");
+            connection.rollback();
+        }
+        assertThat(f.store.loadOffsets(f.stream.streamName())).isEmpty();
+        assertStatus(f, State.INITIALIZING, Optional.empty());
+        assertThat(f.store.acknowledgeCommitted(f.stream, accepted.commitFingerprint()))
+                .containsExactlyEntriesOf(Map.of(FIRST, 1L));
+        assertStatus(f, State.INITIALIZING, Optional.empty());
+    }
+
+    @Test
+    void completeInventoryScaleAndNanosecondFrontier() throws Exception {
+        verifyScale(MigratedPostgres.create());
+    }
+
+    static void verifyScale(DataSource db) {
+        int partitions = 128;
+        var stream = new StreamState("scale-" + UUID.randomUUID(), "tenant", "checkpoint-" + UUID.randomUUID(),
+                StreamLifecycleState.RUNNING, "fixture.schema.table", PROVIDER, Map.of(), "debezium-json", Map.of(),
+                "creator", "owner", 1L, 1, null, 0L, 0L, 0L, null, Instant.EPOCH, Instant.EPOCH);
+        assertThat(new JdbcStreamStateStore(db).createState(stream)).isTrue();
+        var store = new JdbcStreamOffsetStore(db);
+        var journal = new JdbcWriteCommitJournal(db);
+        var initial = java.util.stream.IntStream.range(0, partitions)
+                .mapToObj(part -> new CdcSourceInventory.PartitionExtent("orders", part, 0, 0)).toList();
+        var policy = new CdcWatermarkPolicy(UUID.randomUUID(), Duration.ofSeconds(5, 123456789),
+                new CdcSourceInventory(PROVIDER, INCARNATION, initial));
+        store.enrollWatermarkPolicy(stream, policy);
+        var timestamp = Instant.ofEpochSecond(-1, 123456789);
+        var observedExtents = java.util.stream.IntStream.range(0, partitions)
+                .mapToObj(part -> new CdcSourceInventory.PartitionExtent("orders", part, 0, 1)).toList();
+        var evidence = java.util.stream.IntStream.range(0, partitions).mapToObj(part -> new RangeEvidence(
+                new OffsetRange("orders", part, 0, 1), 1, 0, 1, 0,
+                Optional.of(timestamp.plusSeconds(part)), Optional.of(timestamp.plusSeconds(part)))).toList();
+        var observed = new CdcWatermarkPolicy(policy.policyId(), policy.allowedLateness(),
+                new CdcSourceInventory(PROVIDER, INCARNATION, observedExtents));
+        var source = new CdcSourceCommitIdentity(stream.streamName(), stream.checkpointId(),
+                evidence.stream().map(RangeEvidence::range).toList(),
+                Optional.of(new CdcCommitEventTimeEvidence(stream.sourceFormat(), evidence)), Optional.of(observed));
+        var intent = CdcCommittedOffsetReceiptIntegrationTest.intent(stream, source);
+        journal.recordIntent(intent);
+        journal.markCommitted(intent.queryId());
+        var offsets = store.acknowledgeCommitted(stream, intent.commitFingerprint());
+        assertThat(offsets).hasSize(partitions);
+        assertThat(offsets.values()).containsOnly(1L);
+        assertThat(store.watermarkSnapshot(stream).orElseThrow().currentFrontier())
+                .contains(timestamp.minus(policy.allowedLateness()));
+    }
+
+    private static void concurrentAcknowledge(DataSource db, Fixture f, WriteCommitEntry accepted,
+            Map<TopicPartitionOffset, Long> expected) throws Exception {
+        var ready = new CountDownLatch(2);
+        var peers = Executors.newFixedThreadPool(2);
+        try {
+            var first = peers.submit(() -> acknowledgeTogether(db, f.stream, accepted.commitFingerprint(), ready));
+            var second = peers.submit(() -> acknowledgeTogether(db, f.stream, accepted.commitFingerprint(), ready));
+            assertThat(first.get(10, TimeUnit.SECONDS)).containsExactlyInAnyOrderEntriesOf(expected);
+            assertThat(second.get(10, TimeUnit.SECONDS)).containsExactlyInAnyOrderEntriesOf(expected);
+        } finally {
+            peers.shutdownNow();
+            assertThat(peers.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    private static Map<TopicPartitionOffset, Long> acknowledgeTogether(DataSource db, StreamState stream,
+            String fingerprint, CountDownLatch ready) throws InterruptedException {
+        ready.countDown();
+        if (!ready.await(5, TimeUnit.SECONDS)) {
+            throw new IllegalStateException("Concurrent policy ACK fixture did not start");
+        }
+        return new JdbcStreamOffsetStore(db).acknowledgeCommitted(stream, fingerprint);
+    }
+
+    private static void assertStatus(Fixture f, State state, Optional<Instant> frontier) {
+        var observed = f.store.watermarkSnapshot(f.stream).orElseThrow();
+        assertThat(observed.state()).isEqualTo(state);
+        assertThat(observed.historicalFrontier()).isEqualTo(frontier);
+        assertThat(observed.currentFrontier()).isEqualTo(state == State.ACTIVE ? frontier : Optional.empty());
+    }
+
+    private static RangeEvidence known(int partition, long start, long end, long earliest, long latest) {
+        return new RangeEvidence(new OffsetRange("orders", partition, start, end), end - start, 0, end - start,
+                0, Optional.of(Instant.ofEpochSecond(earliest)), Optional.of(Instant.ofEpochSecond(latest)));
+    }
+
+    private static CdcSourceInventory inventory(String incarnation, long firstBegin, long firstEnd,
+            long secondBegin, long secondEnd) {
+        return new CdcSourceInventory(PROVIDER, incarnation, List.of(
+                new CdcSourceInventory.PartitionExtent("orders", 0, firstBegin, firstEnd),
+                new CdcSourceInventory.PartitionExtent("orders", 1, secondBegin, secondEnd)));
+    }
+
+    private static final class Fixture {
+        private StreamState stream;
+        private final JdbcStreamOffsetStore store;
+        private final JdbcWriteCommitJournal journal;
+        private final CdcWatermarkPolicy policy;
+
+        private Fixture(DataSource db) {
+            this.stream = new StreamState("policy-" + UUID.randomUUID(), "tenant", "checkpoint-" + UUID.randomUUID(),
+                    StreamLifecycleState.RUNNING, "fixture.schema.table", PROVIDER, Map.of(), "debezium-json",
+                    Map.of(), "creator", "owner", 1L, 1, null, 0L, 0L, 0L, null, Instant.EPOCH, Instant.EPOCH);
+            assertThat(new JdbcStreamStateStore(db).createState(stream)).isTrue();
+            this.store = new JdbcStreamOffsetStore(db);
+            this.journal = new JdbcWriteCommitJournal(db);
+            this.policy = new CdcWatermarkPolicy(UUID.randomUUID(), Duration.ofSeconds(5),
+                    inventory(INCARNATION, 0, 0, 0, 0));
+            store.enrollWatermarkPolicy(stream, policy);
+            store.enrollWatermarkPolicy(stream, policy);
+            assertThat(store.watermarkEnrollment(stream)).contains(policy);
+        }
+
+        private WriteCommitEntry commit(String incarnation, long firstBegin, long firstEnd, long secondBegin,
+                long secondEnd, RangeEvidence... evidence) {
+            var observed = new CdcWatermarkPolicy(policy.policyId(), policy.allowedLateness(),
+                    inventory(incarnation, firstBegin, firstEnd, secondBegin, secondEnd));
+            var observations = new CdcCommitEventTimeEvidence(stream.sourceFormat(), List.of(evidence));
+            var source = new CdcSourceCommitIdentity(stream.streamName(), stream.checkpointId(),
+                    observations.ranges().stream().map(RangeEvidence::range).toList(),
+                    Optional.of(observations), Optional.of(observed));
+            var intent = CdcCommittedOffsetReceiptIntegrationTest.intent(stream, source);
+            journal.recordIntent(intent);
+            journal.markCommitted(intent.queryId());
+            assertThat(journal.getReceipt(intent.queryId()).orElseThrow().cdcSource()).isEqualTo(source);
+            return intent;
+        }
+    }
+}

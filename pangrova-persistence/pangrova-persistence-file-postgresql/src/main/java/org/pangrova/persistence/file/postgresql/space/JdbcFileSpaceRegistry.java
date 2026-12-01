@@ -21,6 +21,7 @@ import org.pangrova.persistence.jdbc.operation.JdbcOperations;
 import org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate;
 import org.pangrova.file.api.space.FileSpace;
 import org.pangrova.file.api.space.FileSpaceDefinition;
+import org.pangrova.file.api.space.FileSpaceLayout;
 import org.pangrova.file.api.space.FileSpaceMutation;
 import org.pangrova.persistence.file.api.space.FileSpaceRegistry;
 import org.pangrova.file.api.enums.FileSpaceType;
@@ -275,23 +276,11 @@ public final class JdbcFileSpaceRegistry implements FileSpaceRegistry {
     }
 
     static String normalizeLocation(String raw) {
-        String value = raw == null ? "" : raw.trim();
-        if (value.isEmpty()) {
-            return "";
+        try {
+            return FileSpaceLayout.normalizeLocation(raw);
+        } catch (IllegalArgumentException failure) {
+            throw new FileStorageException("Location requires an absolute, credential-free storage URI");
         }
-        if (value.indexOf('\\') >= 0 || value.chars().anyMatch(Character::isWhitespace)) {
-            throw new FileStorageException("Location contains invalid characters: " + raw);
-        }
-        if (value.contains("/../") || value.endsWith("/..") || value.endsWith("/.")) {
-            throw new FileStorageException("Location must not contain path traversal: " + raw);
-        }
-        while (value.endsWith("/")) {
-            value = value.substring(0, value.length() - 1);
-        }
-        if (value.indexOf("://") <= 0) {
-            throw new FileStorageException("Location must be an absolute URI: " + raw);
-        }
-        return value;
     }
 
     private static FileSpace apply(FileSpace current, FileSpaceMutation mutation) {

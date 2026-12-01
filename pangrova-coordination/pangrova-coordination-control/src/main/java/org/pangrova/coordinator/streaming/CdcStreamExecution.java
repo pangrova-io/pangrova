@@ -7,12 +7,10 @@ import org.pangrova.persistence.query.api.commit.WriteCommitJournal;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.streaming.api.checkpoint.StreamState;
-import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
 
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -24,20 +22,11 @@ import java.util.concurrent.TimeoutException;
  */
 public final class CdcStreamExecution {
 
-    /** Persists the exact source end offsets only after the journal records publication. */
-    @FunctionalInterface
-    public interface OffsetCommitter {
-        void commit(
-                CdcSourceCommitIdentity source,
-                Map<TopicPartitionOffset, Long> endOffsets,
-                String commitFingerprint);
-    }
-
     private final CdcTaskDispatchPort dispatcher;
     private final CdcTaskCompletionRegistry completions;
     private final WriteCommitJournal journal;
     private final CdcWriteCommitCoordinator.Publisher publisher;
-    private final OffsetCommitter offsetCommitter;
+    private final CdcWriteCommitCoordinator.OffsetAcker offsetAcker;
     private final Duration taskTimeout;
 
     /** Creates one bounded execution with explicit publish and offset-ack ports. */
@@ -46,13 +35,13 @@ public final class CdcStreamExecution {
             CdcTaskCompletionRegistry completions,
             WriteCommitJournal journal,
             CdcWriteCommitCoordinator.Publisher publisher,
-            OffsetCommitter offsetCommitter,
+            CdcWriteCommitCoordinator.OffsetAcker offsetAcker,
             Duration taskTimeout) {
         this.dispatcher = Objects.requireNonNull(dispatcher, "dispatcher");
         this.completions = Objects.requireNonNull(completions, "completions");
         this.journal = Objects.requireNonNull(journal, "journal");
         this.publisher = Objects.requireNonNull(publisher, "publisher");
-        this.offsetCommitter = Objects.requireNonNull(offsetCommitter, "offsetCommitter");
+        this.offsetAcker = Objects.requireNonNull(offsetAcker, "offsetAcker");
         if (taskTimeout == null || taskTimeout.isNegative() || taskTimeout.isZero()) {
             throw new IllegalArgumentException("CDC task timeout must be positive");
         }
@@ -95,8 +84,10 @@ public final class CdcStreamExecution {
                 writePlan, source, fragments, baseSnapshotId, timestampMs,
                 ownerId, ownerIncarnation, executionFencingToken);
         new CdcWriteCommitCoordinator(journal, publisher,
-                (actualSource, fingerprint) -> offsetCommitter.commit(
-                        actualSource, plan.acknowledgedOffsets(actualSource), fingerprint))
+                (actualSource, fingerprint) -> {
+                    plan.requireCommittedSource(actualSource);
+                    offsetAcker.acknowledge(actualSource, fingerprint);
+                })
                 .commit(intent);
         return intent;
     }

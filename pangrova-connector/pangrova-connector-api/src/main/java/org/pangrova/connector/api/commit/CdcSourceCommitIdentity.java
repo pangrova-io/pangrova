@@ -1,5 +1,7 @@
 package org.pangrova.connector.api.commit;
 
+import org.pangrova.common.cdc.CdcWatermarkPolicy;
+
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -11,7 +13,8 @@ public record CdcSourceCommitIdentity(
         String streamId,
         String sourceEpoch,
         List<OffsetRange> ranges,
-        Optional<CdcCommitEventTimeEvidence> eventTimeEvidence) {
+        Optional<CdcCommitEventTimeEvidence> eventTimeEvidence,
+        Optional<CdcWatermarkPolicy> watermarkPolicy) {
 
     public CdcSourceCommitIdentity {
         if (streamId == null || streamId.isBlank()) {
@@ -40,6 +43,24 @@ public record CdcSourceCommitIdentity(
         if (eventTimeEvidence.isPresent() && !ranges.equals(eventTimeEvidence.orElseThrow().ranges()
                 .stream().map(CdcCommitEventTimeEvidence.RangeEvidence::range).toList())) {
             throw new IllegalArgumentException("CDC event-time evidence differs from admitted range membership");
+        }
+        requirePolicyRanges(ranges, eventTimeEvidence, watermarkPolicy);
+    }
+
+    private static void requirePolicyRanges(List<OffsetRange> ranges,
+            Optional<CdcCommitEventTimeEvidence> eventTimeEvidence, Optional<CdcWatermarkPolicy> watermarkPolicy) {
+        Objects.requireNonNull(watermarkPolicy, "watermarkPolicy");
+        if (watermarkPolicy.isEmpty()) {
+            return;
+        }
+        if (eventTimeEvidence.isEmpty()) {
+            throw new IllegalArgumentException("CDC watermark policy requires observed range evidence");
+        }
+        var inventory = watermarkPolicy.orElseThrow().inventory();
+        for (var range : ranges) {
+            if (!inventory.containsRange(range.topic(), range.partition(), range.startOffset(), range.endOffset())) {
+                throw new IllegalArgumentException("CDC watermark inventory does not cover every admitted range");
+            }
         }
     }
 

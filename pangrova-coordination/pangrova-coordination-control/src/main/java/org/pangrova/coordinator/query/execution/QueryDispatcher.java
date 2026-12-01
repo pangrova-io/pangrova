@@ -167,6 +167,14 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
         return pipelineExecutor.compileAuthorizedRelation(sql, session);
     }
 
+    /** Internal retained-source compilation; no public dispatch admission is created. */
+    public AuthorizedRelation compileSelectedAuthorizedRelation(String sql, QuerySession session,
+            java.util.Map<org.pangrova.connector.api.metadata.table.QualifiedTableName,
+                    org.pangrova.connector.api.metadata.table.ConnectorReadSelection> selections) {
+        return pipelineExecutor.compileSelectedAuthorizedRelation(checkNotNull(sql, "sql must not be null"),
+                session, selections);
+    }
+
     /** Compiles and schedules a parsed DML statement under the admitted authority. */
     public CompletionStage<DispatchResult> startDmlStatement(
             QueryStateMachine sm, org.pangrova.parser.api.ast.Statement stmt, QuerySession session) {

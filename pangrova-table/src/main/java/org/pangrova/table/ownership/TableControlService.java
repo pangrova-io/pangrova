@@ -249,6 +249,16 @@ public final class TableControlService implements TableReadAuthority {
         requireMatchingFormatIdentity(current, operation, identity);
     }
 
+    /** A retained identity is historical evidence, not a report of the current physical table. */
+    @Override
+    public void requireRetainedReadIdentity(TableControlRecord expected, TableIdentity identity, String operation) {
+        if (!hasFormatUuid(expected) || !identity.hasFormatUuid() || !sameIdentity(expected, identity)) {
+            throw new AccessDeniedException(operation + " rejected: retained format identity differs from "
+                    + expected.qualifiedName());
+        }
+        requireReadOwner(expected, operation);
+    }
+
     /** Revalidates a cached binding's captured owner without treating old evidence as a new observation. */
     @Override
     public void requireReadOwner(TableControlRecord expected, String operation) {

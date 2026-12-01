@@ -428,7 +428,7 @@ final class QuerySchedulingEngine {
             PlannedQuery plannedQuery,
             DispatchQueryContext ctx, Optional<MaterializationScanScope> materialization) {
         var artifactIntents = retrievalIntents.collectRetrievalArtifactIntents(ctx.vectorSearchNode(),
-                ctx.rerankerPlan(), session.tenantId());
+                ctx.rerankerPlan(), session.tenantId(), plannedQuery.splitSources());
         int workerCount = deps.workerSelector().activeWorkerCount();
         int tasksPerWorker = org.pangrova.coordinator.scheduler.placement.WorkerSelector
                 .MAX_TASKS_PER_WORKER;

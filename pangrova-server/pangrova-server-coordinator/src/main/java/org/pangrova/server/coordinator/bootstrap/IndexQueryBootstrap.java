@@ -29,13 +29,14 @@ public final class IndexQueryBootstrap implements AutoCloseable {
     private final IndexSplitFilter splitFilter;
     private final IndexMetadataStore metadataStore;
     private final Consumer<GenerationJob> snapshotValidator;
+    private final Runnable closeSnapshotCompilation;
 
     IndexQueryBootstrap(IndexMetadataStore metadataStore,
                         MetricsProvider metricsProvider,
                         long evalTimeoutMs,
                         int evalParallelism,
                         CatalogRegistry catalogs,
-                        Consumer<GenerationJob> snapshotValidator) {
+                        Consumer<GenerationJob> snapshotValidator, Runnable closeSnapshotCompilation) {
         if (metadataStore == null) {
             throw new IllegalStateException(
                     "IndexQueryBootstrap requires metadataStore but received null");
@@ -44,6 +45,8 @@ public final class IndexQueryBootstrap implements AutoCloseable {
         java.util.Objects.requireNonNull(catalogs, "catalogs");
         this.snapshotValidator = java.util.Objects.requireNonNull(
                 snapshotValidator, "snapshotValidator");
+        this.closeSnapshotCompilation = java.util.Objects.requireNonNull(
+                closeSnapshotCompilation, "closeSnapshotCompilation");
         IndexEvalMetrics evalMetrics = metricsProvider != null
                 ? new IndexEvalMetrics(metricsProvider) : null;
         var evalConfig = new IndexEvalConfig(evalMetrics, evalTimeoutMs, evalParallelism);
@@ -71,11 +74,8 @@ public final class IndexQueryBootstrap implements AutoCloseable {
 
     @Override
     public void close() {
-        try {
-            splitFilter.close();
-        } catch (Exception e) {
-            LOG.warn("event=index_query_bootstrap_close_failed error={}", e.getMessage());
-        }
+        org.pangrova.common.lifecycle.ResourceCloser.closeAll(null, splitFilter::close, closeSnapshotCompilation);
         LOG.info("event=index_query_bootstrap_closed");
     }
+
 }

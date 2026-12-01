@@ -25,6 +25,7 @@ import org.pangrova.protocol.catalog.PaimonCatalogCommit;
 import org.pangrova.protocol.catalog.PaimonCatalogFormat;
 import org.pangrova.protocol.catalog.PaimonCatalogProposal;
 import org.pangrova.protocol.catalog.PaimonInitialSchema;
+import org.pangrova.protocol.catalog.PaimonIssuedWrite;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonRetainedFileRead;
 import org.pangrova.protocol.catalog.PaimonStagedObject;
@@ -132,6 +133,24 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
                 || handle.nativePhysicalWriteAllocation().isPresent() || !handle.overwritePartition().isEmpty()) {
             throw new IllegalArgumentException("Paimon journal differs from the original ordinary schema plan");
         }
+    }
+
+    @Override public PaimonIssuedWrite allocateWorker(org.pangrova.protocol.v2.TaskRequest request,
+            SourceCatalogDeclaration declaration, PaimonRetainedPublication.Root root, java.util.UUID revision,
+            long snapshot, PaimonInitialSchema seed) {
+        var output = request.getExecutionOptions().getWrite().getOutputBinding();
+        if (!output.hasConnector() || snapshot < 0 || !root.schemaFingerprint().equals(seed.fingerprint())) {
+            throw new IllegalArgumentException("Expected an authoritative planned Paimon SDK append");
+        }
+        var encoded = output.getConnector().getOutputHandle();
+        var codec = new org.pangrova.connector.paimon.handle.PaimonOutputHandleCodec();
+        var handle = (org.pangrova.connector.paimon.handle.PaimonOutputTableHandle) codec.deserialize(
+                encoded.getCodecVersion(), encoded.getPayload().toByteArray());
+        long base = snapshot == 0 ? -1 : snapshot;
+        if (handle.baseSnapshotId() != base) {
+            throw new IllegalArgumentException("Paimon issued Worker base differs from its planned parent");
+        }
+        return PaimonIssuedPageSink.allocate(request, declaration, root, revision, handle);
     }
 
     @Override public void verifyPlannedAppend(JournalIntent intent, SourceCatalogDeclaration declaration,

@@ -29,7 +29,10 @@ import org.pangrova.coordinator.query.execution.security.SecurityPolicyApplier;
 import org.pangrova.coordinator.query.execution.dispatch.StatementDispatcher;
 import org.pangrova.coordinator.query.audit.QueryLineageCapture;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
+import org.pangrova.metadata.api.catalog.CatalogDeploymentIdentity;
+import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.connector.api.metadata.ConnectorReadDiscovery;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.observability.sdk.tracing.QueryTracer;
@@ -45,6 +48,7 @@ import org.pangrova.planner.api.exception.PlannerException;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.observability.api.tracing.Span;
 import org.pangrova.planner.analysis.PlannedQuery;
+import org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -164,8 +168,53 @@ final class QueryPipelineExecutor {
     /** Compiles reusable read intent through the current authenticated query authority. */
     AuthorizedRelation compileAuthorizedRelation(String sql, QuerySession session) {
         requireAuthorizedSession(session);
-        SqlCompiler compiler = securityPolicyApplier.getCompiler().forSession(
-                org.pangrova.coordinator.query.session.SessionContextConverter.toConnectorSession(session),
+        return compileAuthorizedRelation(sql, session, Map.of());
+    }
+
+    /** Server-owned exact metadata selections use the ordinary protected compiler without catalog fallback. */
+    AuthorizedRelation compileSelectedAuthorizedRelation(String sql, QuerySession session,
+            Map<QualifiedTableName, ConnectorReadSelection> selections) {
+        requireAuthorizedSession(session);
+        var exact = Map.copyOf(selections);
+        if (exact.isEmpty() || catalogRegistry == null || !session.sourceIncrementalRanges().isEmpty()) {
+            throw new IllegalArgumentException("Selected compilation requires complete physical source snapshots");
+        }
+        var owner = session.queryAuthority().orElseThrow(() ->
+                new IllegalStateException("Selected compilation requires its live query owner"));
+        try (var operation = owner.enterOperation()) {
+            var deployments = selectedDeployments(session, exact.keySet());
+            var relation = compileAuthorizedRelation(sql, session, exact);
+            if (!deployments.equals(selectedDeployments(session, exact.keySet())) || owner.isClosed()) {
+                throw new IllegalStateException("Selected compilation lost its current owner or catalog deployment");
+            }
+            return relation;
+        }
+    }
+
+    private Map<String, CatalogDeploymentIdentity> selectedDeployments(QuerySession session,
+            java.util.Set<QualifiedTableName> sources) {
+        var deployments = new java.util.HashMap<String, CatalogDeploymentIdentity>();
+        for (var table : sources) {
+            securityPolicyApplier.requireBranchRead(table.catalog(), table.schema(), table.table(), session);
+            deployments.computeIfAbsent(table.catalog(), catalog -> {
+                var descriptor = catalogRegistry.requireVisibleDescriptor(catalog, session.tenantId());
+                if (descriptor.state() != CatalogState.ACTIVE) {
+                    throw new IllegalStateException("Exact selected catalog is not active: " + catalog);
+                }
+                return descriptor.identity();
+            });
+        }
+        return deployments;
+    }
+
+    private AuthorizedRelation compileAuthorizedRelation(String sql, QuerySession session,
+            Map<QualifiedTableName, ConnectorReadSelection> selections) {
+        var connectorSession = SessionContextConverter.toConnectorSession(session);
+        if (!selections.isEmpty()) {
+            connectorSession = PlanningSnapshotSelectors.bindExactSources(connectorSession,
+                    session.sourceSnapshots(), selections);
+        }
+        SqlCompiler compiler = securityPolicyApplier.getCompiler().forSession(connectorSession,
                 session.publicationRevision());
         var parsed = TimeTravelSqlClauses.extract(sql);
         var statement = parsed.statement();
@@ -174,7 +223,8 @@ final class QueryPipelineExecutor {
             throw new PlannerException(PangrovaErrorCode.PLANNER_VALIDATION_FAILURE,
                     "Reusable relational intent must be a read-only query");
         }
-        var normalized = extractTimeTravelFromSql(parsed, session);
+        var normalized = selections.isEmpty() ? extractTimeTravelFromSql(parsed, session)
+                : TimeTravelExtractor.extract(parsed, session, null);
         if (!normalized.snapshotOverrides().isEmpty()) {
             throw new PlannerException(PangrovaErrorCode.PLANNER_VALIDATION_FAILURE,
                     "Reusable relational intent cannot override its explicit source snapshot");
@@ -186,11 +236,29 @@ final class QueryPipelineExecutor {
         }
         var protectedResult = securityPolicyApplier.applyPoliciesObserved(result.toPlannedQuery(), session);
         PlannedQuery plan = compiler.optimizeProtectedQuery(protectedResult.plan());
+        if (!selections.isEmpty()) requireExactSources(plan, selections);
         byte[] bytes = plan.serializeValidated(compiler);
         return new AuthorizedRelation(bytes, plan.splitSources(), plan.columnNames(),
                 plan.queryOutputColumnTypeNames(), plan.effectivePlanDigest(),
                 plan.isSplitIndependent(), CompiledScanSchemas.extract(bytes), protectedResult.policies(),
                 plan.serializeAuthorizedStageGraph(compiler, 0));
+    }
+
+    private static void requireExactSources(PlannedQuery plan,
+            Map<QualifiedTableName, ConnectorReadSelection> declared) {
+        var found = new java.util.HashSet<QualifiedTableName>();
+        for (var scan : plan.splitSources()) {
+            var source = scan.relationAuthority().base();
+            var expected = declared.get(source);
+            if (scan.relationAuthority().relation().metadataKind().isPresent() || expected == null
+                    || scan.readBinding().filter(expected::equals).isEmpty()) {
+                throw new IllegalArgumentException("Compiled scan differs from the exact source vector");
+            }
+            found.add(source);
+        }
+        if (!found.equals(declared.keySet())) {
+            throw new IllegalArgumentException("Compiled relation differs from the exact authenticated source set");
+        }
     }
 
     private static void requireAuthorizedSession(QuerySession session) {

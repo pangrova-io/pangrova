@@ -4,6 +4,7 @@ import org.pangrova.planner.api.enums.RetrievalKind;
 import org.pangrova.protocol.constants.BuiltInCapabilityIdentifiers;
 import org.pangrova.protocol.capability.BuiltInCapabilityCatalog;
 import org.pangrova.generation.publication.enums.GenerationSourceCoverage;
+import org.pangrova.generation.api.dependency.GenerationDependencySet;
 import org.pangrova.execution.stage.binding.RetrievalGenerationIntent;
 import org.pangrova.execution.stage.binding.RetrievalMergeIntent;
 import org.pangrova.coordinator.query.execution.split.QuerySplit;
@@ -169,7 +170,9 @@ public final class RetrievalGenerationResolver {
                 new PublishedGenerationBindingResolver.GenerationResolutionIntent(
                         intent.tenantId(), intent.artifactId(), intent.artifactType(), intent.generation(),
                         intent.sourceId(), intent.sourceSnapshot(),
-                        GenerationSourceCoverage.COMPLETE_GENERATION), sourceSplits)
+                        GenerationSourceCoverage.COMPLETE_GENERATION, Optional.of(
+                                GenerationDependencySet.selectedSourceSnapshot(intent.sourceId(),
+                                        intent.sourceSnapshot(), intent.selectedSourceIdentity()))), sourceSplits)
                 // A graph produced before the connectivity proof is optional.
                 // Reject its format before dispatch, preserving ordinary exact SQL.
                 .filter(resolved -> {

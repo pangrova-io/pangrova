@@ -67,11 +67,32 @@ The MAINTENANCE role binds its complete staged range evidence to the original
 write intent. The same canonical connector identity carries the exact source
 range membership, source format, cardinalities and event-time extrema through
 publication and recovery. The journal and its compact receipt preserve this
-evidence atomically, including after the redo files are retired. Worker
-terminal receipts do not yet carry these observations; absent evidence remains
-unknown. An accepted range is still not a partition-complete watermark:
-bounded-lateness policy, complete partition inventory and atomic progress
-advancement remain separate qualification.
+evidence atomically, including after the redo files are retired.
+Both execution roles acknowledge offsets by the exact committed receipt fingerprint.
+The PostgreSQL offset transaction locks the current stream checkpoint revision,
+reads the immutable terminal receipt, validates all original ranges against the
+current persisted offsets, and acknowledges them atomically. Recovery returns
+the complete current offset inventory; an older receipt replay cannot rewind
+progress or skip a missing earlier interval.
+
+Worker terminal receipts do not yet carry these observations; absent evidence remains
+unknown. An accepted range alone is not a partition-complete watermark. A private
+qualified policy enrolls an empty stream checkpoint with an explicit finite
+lateness bound and a provider-attested physical source incarnation, complete
+partition membership and original offset extents. The original typed policy
+observation is retained with the write receipt only after matching source
+re-observation around staging. Exact accepted offsets and per-partition
+event-time progress are applied in the same PostgreSQL transaction. The
+exclusive frontier is the minimum of every partition's observed maximum
+source time minus the configured bound. A partition without any known data
+time cannot be inferred idle for this purpose. Missing time, late data,
+unqualified Worker receipts, changed source membership/incarnation or
+unproved coverage block policy eligibility without discarding valid accepted
+data or rewinding offsets. A blocked policy preserves its historical frontier
+but does not publish it as new eligible progress. This private path has local
+provider-fixture and real SDK/PostgreSQL qualification, not a public enrollment,
+Kafka broker, distributed Worker event-time receipt or watermark scheduling
+contract.
 
 
 ## 0. Product Positioning
@@ -516,10 +537,11 @@ and [DML](../sql-reference/dml.md).
 
 ### 5.2 Table-Level Watermark (design only)
 
-The following is illustrative until complete partition/late-data policy
-and accepted-range progress qualification are available in both roles. The CDC pipeline does
-not advance table watermarks from a batch maximum. Existing persisted
-watermark state is restored but not guessed or advanced by that pipeline.
+The following remains illustrative. Private accepted-range policy progress
+does not establish public watermark scheduling: Kafka must prove the original
+source incarnation and complete extents, and Worker receipts need their own
+qualified evidence. The CDC pipeline does not advance table watermarks from a
+batch maximum. Existing persisted watermark state is restored but not guessed or advanced by that pipeline.
 
 ```sql
 -- Set the table's Watermark column

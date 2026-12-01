@@ -15,6 +15,7 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import org.pangrova.common.cdc.CdcWatermarkPolicy;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
@@ -27,6 +28,7 @@ public final class WriteCommitFingerprint {
     private static final String CONTRACT_VERSION = "pangrova-distributed-write-v4";
     private static final String CDC_CONTRACT_VERSION = "pangrova-distributed-write-v5-cdc";
     private static final String CDC_EVENT_TIME_VERSION = "pangrova-distributed-write-v6-cdc-event-time";
+    private static final String CDC_WATERMARK_VERSION = "pangrova-distributed-write-v7-cdc-watermark";
 
     private WriteCommitFingerprint() {
     }
@@ -92,6 +94,9 @@ public final class WriteCommitFingerprint {
                     if (cdcSource.eventTimeEvidence().isPresent()) {
                         writeCdcEventTime(out, cdcSource.eventTimeEvidence().orElseThrow());
                     }
+                    if (cdcSource.watermarkPolicy().isPresent()) {
+                        writeCdcWatermarkPolicy(out, cdcSource.watermarkPolicy().orElseThrow());
+                    }
                 }
                 out.writeInt(fragmentDigests.size());
                 for (byte[] fragmentDigest : fragmentDigests) {
@@ -136,6 +141,9 @@ public final class WriteCommitFingerprint {
         if (source == null) {
             return CONTRACT_VERSION;
         }
+        if (source.watermarkPolicy().isPresent()) {
+            return CDC_WATERMARK_VERSION;
+        }
         return source.eventTimeEvidence().isPresent() ? CDC_EVENT_TIME_VERSION : CDC_CONTRACT_VERSION;
     }
 
@@ -153,6 +161,23 @@ public final class WriteCommitFingerprint {
                 writeInstant(output, range.earliest().orElseThrow());
                 writeInstant(output, range.latest().orElseThrow());
             }
+        }
+    }
+
+    private static void writeCdcWatermarkPolicy(DataOutputStream output, CdcWatermarkPolicy policy)
+            throws IOException {
+        writeString(output, policy.policyId().toString());
+        output.writeLong(policy.allowedLateness().getSeconds());
+        output.writeInt(policy.allowedLateness().getNano());
+        var inventory = policy.inventory();
+        writeString(output, inventory.provider());
+        writeString(output, inventory.incarnation());
+        output.writeInt(inventory.partitions().size());
+        for (var extent : inventory.partitions()) {
+            writeString(output, extent.topic());
+            output.writeInt(extent.partition());
+            output.writeLong(extent.beginOffset());
+            output.writeLong(extent.endOffset());
         }
     }
 

@@ -80,6 +80,14 @@ public interface GenerationJobStore {
     /** Returns runnable jobs in stable age order; page claiming remains fenced and atomic. */
     List<GenerationJobKey> listRunnableJobs(int limit, Instant now);
 
+    /**
+     * Nonterminal pre-claim source deferral of one exact observed runnable job.
+     * Move the queue order and delay only still-pending pages; never claim,
+     * increment attempts, revoke a lease or release a source pin.
+     */
+    boolean deferUnqualifiedRunnableJob(
+            GenerationJob observed, Instant nextAvailableAt, String reason, Instant now);
+
     /** Returns complete jobs with an available/expired publication lease in stable order. */
     List<GenerationJobKey> listReadyForPublication(int limit, Instant now);
 

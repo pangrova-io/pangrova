@@ -40,6 +40,10 @@ public final class CdcWriteIntentFactory {
                 && !source.eventTimeEvidence().orElseThrow().sourceFormat().equals(stream.sourceFormat())) {
             throw new IllegalStateException("CDC event-time evidence differs from its admitted source format");
         }
+        if (source.watermarkPolicy().filter(policy ->
+                !policy.inventory().provider().equals(stream.sourceProvider())).isPresent()) {
+            throw new IllegalStateException("CDC watermark evidence differs from its admitted provider");
+        }
         QualifiedTableName target = QualifiedTableName.resolve(
                 List.of(stream.targetTable().split("\\.")));
         String tableName = target.schema() + "." + target.table();

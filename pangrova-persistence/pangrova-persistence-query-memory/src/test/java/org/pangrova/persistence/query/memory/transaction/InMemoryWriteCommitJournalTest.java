@@ -54,7 +54,7 @@ class InMemoryWriteCommitJournalTest {
     void cdcSourceIdentitySurvivesTheJournalLifecycle() {
         var journal = new InMemoryWriteCommitJournal();
         var cdc = new CdcSourceCommitIdentity("stream-orders", "epoch-1",
-                List.of(new CdcSourceCommitIdentity.OffsetRange("orders", 0, 10, 20)), Optional.empty());
+                List.of(new CdcSourceCommitIdentity.OffsetRange("orders", 0, 10, 20)), Optional.empty(), Optional.empty());
         var intent = intent(cdc);
         journal.recordIntent(intent);
 

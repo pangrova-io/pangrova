@@ -410,6 +410,7 @@ artifacts:
       - org.pangrova.common.annotation
       - org.pangrova.common.api.annotation
       - org.pangrova.common.bloom
+      - org.pangrova.common.cdc
       - org.pangrova.common.client.constants
       - org.pangrova.common.client.enums
       - org.pangrova.common.client.error
@@ -449,6 +450,7 @@ artifacts:
       - org.pangrova.common.annotation
       - org.pangrova.common.api.annotation
       - org.pangrova.common.bloom
+      - org.pangrova.common.cdc
       - org.pangrova.common.client.constants
       - org.pangrova.common.client.enums
       - org.pangrova.common.client.error
@@ -485,6 +487,7 @@ artifacts:
       - org.pangrova.config.constants
       - org.pangrova.config.enums
       - org.pangrova.config.exception
+      - org.pangrova.config.file
     pomDependencies:
       pangrova-common: compile
     imports:
@@ -494,6 +497,7 @@ artifacts:
       - org.pangrova.config
       - org.pangrova.config.constants
       - org.pangrova.config.enums
+      - org.pangrova.config.file
     providers:
       {}
   pangrova-connector-api:
@@ -1043,6 +1047,7 @@ artifacts:
         - pangrova-ai-control
         - pangrova-batch
         - pangrova-common
+        - pangrova-config
         - pangrova-connector-api
         - pangrova-connector-iceberg
         - pangrova-connector-lance
@@ -1153,6 +1158,8 @@ artifacts:
       - org.pangrova.coordinator.query.execution.dispatch
       - org.pangrova.coordinator.query.execution.dispatch.dag
       - org.pangrova.coordinator.query.execution.dispatch.dag.binding
+      - org.pangrova.coordinator.query.execution.dispatch.dag.handler
+      - org.pangrova.coordinator.query.execution.dispatch.dag.runtime
       - org.pangrova.coordinator.query.execution.dispatch.listener
       - org.pangrova.coordinator.query.execution.dispatch.shuffle
       - org.pangrova.coordinator.query.execution.dispatch.task
@@ -5049,6 +5056,7 @@ artifacts:
       pangrova-coordination-api: test
       pangrova-coordination-control: test
       pangrova-execution-api: test
+      pangrova-execution-binding: test
       pangrova-file: compile
       pangrova-filesystem-api: test
       pangrova-filesystem-local: test
@@ -5161,6 +5169,7 @@ artifacts:
         - pangrova-coordination-api
         - pangrova-coordination-control
         - pangrova-execution-api
+        - pangrova-execution-binding
         - pangrova-file
         - pangrova-filesystem-api
         - pangrova-filesystem-local

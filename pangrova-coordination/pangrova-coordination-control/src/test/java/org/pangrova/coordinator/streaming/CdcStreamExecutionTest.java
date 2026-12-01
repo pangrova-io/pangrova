@@ -43,10 +43,11 @@ class CdcStreamExecutionTest {
         var completions = new CdcTaskCompletionRegistry(tracker);
         var journal = new InMemoryWriteCommitJournal();
         var source = new CdcSourceCommitIdentity("stream", "checkpoint-1", List.of(
-                new CdcSourceCommitIdentity.OffsetRange("orders", 0, 0, 10)), Optional.empty());
+                new CdcSourceCommitIdentity.OffsetRange("orders", 0, 0, 10)), Optional.empty(), Optional.empty());
         var publisher = new java.util.ArrayList<WriteCommitEntry>();
-        var acked = new java.util.ArrayList<Map<TopicPartitionOffset, Long>>();
-        var observed = new CdcTaskPlanner.SourceOffsets(Map.of(new TopicPartitionOffset("orders", 0), 10L));
+        var acked = new java.util.ArrayList<CdcSourceCommitIdentity>();
+        var acknowledgements = new java.util.ArrayList<String>();
+        var observed = new CdcTaskPlanner.SourceOffsets(Map.of(new TopicPartitionOffset("orders", 0), 10L), Optional.empty());
         var plan = CdcTaskPlanner.plan(stream(), observed, writePlan(),
                 Map.of(), 100L, 100L, 1, attempt(), security(), grant(),
                 4_102_444_800_000L, "uuid", 42L);
@@ -61,7 +62,11 @@ class CdcStreamExecutionTest {
             assertThat(completions.accept(submitted, report, canonical(task))).isTrue();
         };
         var execution = new CdcStreamExecution(dispatcher, completions, journal,
-                publisher::add, (s, offsets, fingerprint) -> acked.add(offsets),
+                publisher::add, (s, fingerprint) -> {
+                    assertThat(journal.isCommitted("query")).isTrue();
+                    acked.add(s);
+                    acknowledgements.add(fingerprint);
+                },
                 Duration.ofSeconds(2));
 
         WriteCommitEntry intent = execution.execute(plan, writePlan(), stream(),
@@ -69,7 +74,8 @@ class CdcStreamExecutionTest {
 
         assertThat(publisher).containsExactly(intent);
         assertThat(journal.isCommitted(intent.queryId())).isTrue();
-        assertThat(acked).containsExactly(Map.of(new TopicPartitionOffset("orders", 0), 10L));
+        assertThat(acked).containsExactly(source);
+        assertThat(acknowledgements).containsExactly(intent.commitFingerprint());
         assertThat(intent.cdcSource()).isEqualTo(source);
     }
 

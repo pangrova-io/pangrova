@@ -104,7 +104,7 @@ class RetrievalWorkBudgetTest {
     }
 
     private static RetrievalGenerationIntent intent(CapabilityRef capability, int candidates, NamedValue... options) {
-        return new RetrievalGenerationIntent("tenant", VECTOR, "artifact", "VECTOR_INDEX", "1", "table", "snapshot",
+        return new RetrievalGenerationIntent("tenant", VECTOR, "artifact", "VECTOR_INDEX", "1", "table", "snapshot", "selected-fixture-source",
                 capability, List.of(options), candidates);
     }
 

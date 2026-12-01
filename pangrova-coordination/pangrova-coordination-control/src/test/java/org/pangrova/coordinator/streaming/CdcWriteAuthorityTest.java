@@ -41,7 +41,7 @@ class CdcWriteAuthorityTest {
         var source = new org.pangrova.connector.api.commit.CdcSourceCommitIdentity(
                 "stream", "epoch", java.util.List.of(
                         new org.pangrova.connector.api.commit.CdcSourceCommitIdentity.OffsetRange(
-                                "orders", 0, 10, 20)), java.util.Optional.empty());
+                                "orders", 0, 10, 20)), java.util.Optional.empty(), java.util.Optional.empty());
         var receipt = new org.pangrova.connector.api.commit.WriteAuthorizationReceipt(
                 new byte[]{1},
                 new org.pangrova.connector.api.commit.WriteDeclarationSnapshot(

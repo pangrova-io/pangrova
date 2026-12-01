@@ -16,6 +16,7 @@ import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.filesystem.api.profile.StorageProfile;
+import org.pangrova.filesystem.api.profile.StorageLocationUri;
 
 /**
  * Resolved rooting of a Volume or Stage inside one storage profile.
@@ -37,11 +38,10 @@ public record ObjectLocation(StorageProfile profile, String baseKey) {
     /** One canonical object-root route for independently resolved control and execution scopes. */
     public static ObjectLocation forRoot(String scopeName, StorageType provider, String rootUri,
             String endpoint, String region, Map<String, String> credentials, Map<String, String> options) {
-        URI root = URI.create(rootUri);
+        URI root = StorageLocationUri.parse(rootUri);
         String path = root.getRawPath();
         if ((provider != StorageType.S3 && provider != StorageType.OSS)
-                || root.getHost() == null || root.getRawUserInfo() != null || root.getPort() != -1
-                || root.getRawQuery() != null || root.getRawFragment() != null || path == null
+                || root.getHost() == null || path == null
                 || !path.startsWith("/") || !root.normalize().equals(root) || path.contains("//")) {
             throw invalid("Exact object root requires a canonical remote URI");
         }

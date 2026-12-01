@@ -7,10 +7,13 @@ import org.pangrova.common.client.metadata.MetadataTableIdentifier;
 import org.pangrova.common.enums.QueryWaitTarget;
 import org.pangrova.common.enums.ResultDisposition;
 import org.pangrova.transport.client.ResultCursor;
+import org.pangrova.filesystem.api.profile.StorageLocationUri;
 
 import java.nio.charset.StandardCharsets;
 import java.sql.Types;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.format.DateTimeParseException;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -33,6 +36,34 @@ public final class CatalogMetadataClient {
     private static final List<CatalogMetadataPlan.Field> CATALOG_DESCRIPTION =
             List.of(textField("catalog_name"), textField("catalog_type"), textField("provider"),
                     textField("catalog_state"), new CatalogMetadataPlan.Field("revision", Types.BIGINT));
+
+    private static final List<CatalogMetadataPlan.Field> VIEW = List.of(textField("view_name"));
+    private static final List<CatalogMetadataPlan.Field> STAGE = List.of(textField("name"), textField("type"),
+            textField("url"), textField("storage_profile"), new CatalogMetadataPlan.Field("directory_enabled",
+                    Types.BOOLEAN), textField("comment"), textField("owner"));
+    private static final List<CatalogMetadataPlan.Field> VOLUME = List.of(textField("name"), textField("type"),
+            textField("storage_profile"), textField("location"), textField("comment"), textField("owner"));
+    private static final List<CatalogMetadataPlan.Field> TABLE_CONTROL = List.of(
+            textField("catalog_name"), textField("schema_name"), textField("table_name"), textField("ownership_mode"),
+            textField("state"), textField("table_id"), textField("format"), textField("format_table_uuid"),
+            textField("version_token"), bigintField("metadata_revision"), textField("provenance"),
+            textField("updated_at"), bigintField("stats_version"), bigintField("stats_row_count"),
+            bigintField("stats_data_size"), textField("stats_computed_at"));
+
+    private static final List<CatalogMetadataPlan.Field> STREAM = List.of(
+            textField("stream_name"), textField("tenant_id"), textField("state"), textField("target_table"),
+            textField("source_format"), textField("created_at"));
+    private static final List<CatalogMetadataPlan.Field> STREAM_DESCRIPTION = java.util.stream.Stream.concat(
+            STREAM.stream(), java.util.stream.Stream.of(textField("source_provider"), textField("updated_at")))
+            .toList();
+    private static final List<CatalogMetadataPlan.Field> INDEX = List.of(
+            textField("index_name"), textField("index_type"), textField("columns"), textField("state"),
+            textField("stale_reason"), textField("created_at"), textField("algorithm"), textField("metric"),
+            textField("index_id"), new CatalogMetadataPlan.Field("generation", Types.INTEGER),
+            textField("build_snapshot_id"), textField("last_indexed_snapshot_id"), textField("updated_at"));
+
+    private static final List<CatalogMetadataPlan.Field> STAGE_DESCRIPTION = withTimestamps(STAGE);
+    private static final List<CatalogMetadataPlan.Field> VOLUME_DESCRIPTION = withTimestamps(VOLUME);
 
     private final QueryClient client;
 
@@ -140,6 +171,178 @@ public final class CatalogMetadataClient {
                 ignored -> true), new QueryObservation(timeout));
     }
 
+    public CatalogMetadataCursor<String> listViews(List<String> namespace, Duration timeout) {
+        return open(plan("SHOW VIEWS FROM " + schemaName(namespace), VIEW, row -> text(row, 0), ignored -> true),
+                new QueryObservation(timeout));
+    }
+
+    public CatalogMetadataCursor<StageInfo> listStages(List<String> namespace, Duration timeout) {
+        return open(plan("SHOW STAGES IN " + schemaName(namespace), STAGE,
+                CatalogMetadataClient::stageInfo, ignored -> true), new QueryObservation(timeout));
+    }
+
+    public CatalogMetadataCursor<VolumeInfo> listVolumes(List<String> namespace, Duration timeout) {
+        return open(plan("SHOW VOLUMES FROM " + schemaName(namespace), VOLUME,
+                CatalogMetadataClient::volumeInfo, ignored -> true), new QueryObservation(timeout));
+    }
+
+    public CatalogMetadataCursor<FileSpaceDescription<StageInfo>> describeStage(List<String> namespace,
+            String name, Duration timeout) {
+        return open(plan("DESCRIBE STAGE " + schemaName(namespace) + "." + identifier(name), STAGE_DESCRIPTION,
+                row -> describeFileSpace(name, stageInfo(row), row, STAGE.size()), ignored -> true),
+                new QueryObservation(timeout));
+    }
+
+    public CatalogMetadataCursor<FileSpaceDescription<VolumeInfo>> describeVolume(List<String> namespace,
+            String name, Duration timeout) {
+        return open(plan("DESCRIBE VOLUME " + schemaName(namespace) + "." + identifier(name), VOLUME_DESCRIPTION,
+                row -> describeFileSpace(name, volumeInfo(row), row, VOLUME.size()), ignored -> true),
+                new QueryObservation(timeout));
+    }
+
+    /** Actual connector-native snapshots; the format may reject an unsupported metadata relation. */
+    public CatalogMetadataCursor<CatalogMetadataRow> listSnapshots(MetadataTableIdentifier table, Duration timeout) {
+        return connectorMetadata("SHOW SNAPSHOTS FROM ", table, timeout);
+    }
+
+    public CatalogMetadataCursor<CatalogMetadataRow> listDataFiles(MetadataTableIdentifier table, Duration timeout) {
+        return connectorMetadata("SHOW FILES FROM ", table, timeout);
+    }
+
+    public CatalogMetadataCursor<CatalogMetadataRow> listManifests(MetadataTableIdentifier table, Duration timeout) {
+        return connectorMetadata("SHOW MANIFESTS FROM ", table, timeout);
+    }
+
+    public CatalogMetadataCursor<CatalogMetadataRow> listPartitions(MetadataTableIdentifier table, Duration timeout) {
+        return connectorMetadata("SHOW PARTITIONS FROM ", table, timeout);
+    }
+
+    /** The stable Pangrova table control schema, retaining native nulls and numeric statistics sentinels. */
+    public CatalogMetadataCursor<CatalogMetadataRow> listTableControls(List<String> namespace, Duration timeout) {
+        var scope = List.copyOf(namespace);
+        String sql = "SHOW TABLE CONTROLS FROM " + schemaName(scope);
+        return fixedMetadata(sql, TABLE_CONTROL,
+                row -> scope.get(0).equals(row.value(0)) && scope.get(1).equals(row.value(1))
+                        && row.value(2) instanceof String table && !table.isEmpty(), timeout);
+    }
+
+    /** Tenant-visible public stream metadata, not provider configuration or private runtime diagnostics. */
+    public CatalogMetadataCursor<CatalogMetadataRow> listStreams(Duration timeout) {
+        return fixedMetadata("SHOW STREAMS", STREAM, ignored -> true, timeout);
+    }
+
+    public CatalogMetadataCursor<CatalogMetadataRow> describeStream(String name, Duration timeout) {
+        return fixedMetadata("DESCRIBE STREAM " + identifier(name), STREAM_DESCRIPTION,
+                row -> name.equals(row.value(0)), timeout);
+    }
+
+    /** Native index descriptors; the generation remains an INTEGER, even for an empty result. */
+    public CatalogMetadataCursor<CatalogMetadataRow> listIndexes(MetadataTableIdentifier table, Duration timeout) {
+        return fixedMetadata("SHOW INDEXES FROM " + tableName(table), INDEX, ignored -> true, timeout);
+    }
+
+    public CatalogMetadataCursor<CatalogMetadataRow> listBranches(MetadataTableIdentifier table, Duration timeout) {
+        return connectorMetadata("SHOW BRANCHES ON ", table, timeout);
+    }
+
+    public CatalogMetadataCursor<CatalogMetadataRow> listTags(MetadataTableIdentifier table, Duration timeout) {
+        return connectorMetadata("SHOW TAGS ON ", table, timeout);
+    }
+
+    private CatalogMetadataCursor<CatalogMetadataRow> fixedMetadata(String sql,
+            List<CatalogMetadataPlan.Field> schema, Predicate<CatalogMetadataRow> valid, Duration timeout) {
+        return open(new CatalogMetadataPlan<>(sql, new CatalogMetadataPlan.FixedSchema(schema),
+                (row, columns) -> {
+                    var decoded = CatalogMetadataRow.read(row, columns);
+                    if (!valid.test(decoded)) throw CatalogMetadataPlan.invalid();
+                    return decoded;
+                }, ignored -> true), new QueryObservation(timeout));
+    }
+
+    private CatalogMetadataCursor<CatalogMetadataRow> connectorMetadata(String command, MetadataTableIdentifier table,
+            Duration timeout) {
+        return open(new CatalogMetadataPlan<>(command + tableName(table), CatalogMetadataPlan.ConnectorSchema.INSTANCE,
+                CatalogMetadataRow::read, ignored -> true), new QueryObservation(timeout));
+    }
+
+    public enum StageType { INTERNAL, EXTERNAL }
+
+    public enum VolumeType { MANAGED, EXTERNAL }
+
+    public sealed interface FileSpaceInfo permits StageInfo, VolumeInfo {
+        String name();
+    }
+
+    public record StageInfo(String name, StageType type, String url, String storageProfile,
+            boolean directoryEnabled, String comment, String owner) implements FileSpaceInfo {}
+
+    public record VolumeInfo(String name, VolumeType type, String storageProfile, String location,
+            String comment, String owner) implements FileSpaceInfo {}
+
+    /** The actual native metadata timestamps, not a FILE object version or provider credential. */
+    public record FileSpaceDescription<T extends FileSpaceInfo>(T definition, Instant createdAt, Instant updatedAt) {}
+
+    private static List<CatalogMetadataPlan.Field> withTimestamps(List<CatalogMetadataPlan.Field> schema) {
+        var result = new java.util.ArrayList<>(schema);
+        result.add(textField("created_at"));
+        result.add(textField("updated_at"));
+        return List.copyOf(result);
+    }
+
+    private static StageInfo stageInfo(ResultCursor row) {
+        StageType type = switch (text(row, 1)) {
+            case "INTERNAL" -> StageType.INTERNAL;
+            case "EXTERNAL" -> StageType.EXTERNAL;
+            default -> throw CatalogMetadataPlan.invalid();
+        };
+        if (!(row.value(4) instanceof Boolean directory)) throw CatalogMetadataPlan.invalid();
+        return new StageInfo(text(row, 0), type, location(row, 2, type == StageType.EXTERNAL),
+                string(row, 3), directory, string(row, 5), text(row, 6));
+    }
+
+    private static VolumeInfo volumeInfo(ResultCursor row) {
+        VolumeType type = switch (text(row, 1)) {
+            case "MANAGED" -> VolumeType.MANAGED;
+            case "EXTERNAL" -> VolumeType.EXTERNAL;
+            default -> throw CatalogMetadataPlan.invalid();
+        };
+        return new VolumeInfo(text(row, 0), type, string(row, 2),
+                location(row, 3, type == VolumeType.EXTERNAL), string(row, 4), text(row, 5));
+    }
+
+    private static <T extends FileSpaceInfo> FileSpaceDescription<T> describeFileSpace(String expected, T definition,
+            ResultCursor row, int offset) {
+        if (!expected.equals(definition.name())) throw CatalogMetadataPlan.invalid();
+        return new FileSpaceDescription<>(definition, instant(row, offset), instant(row, offset + 1));
+    }
+
+    private static Instant instant(ResultCursor row, int index) {
+        try {
+            return Instant.parse(text(row, index));
+        } catch (DateTimeParseException failure) {
+            throw CatalogMetadataPlan.invalid();
+        }
+    }
+
+    private static String location(ResultCursor row, int index, boolean external) {
+        String value = string(row, index);
+        if (external == value.isEmpty()) throw CatalogMetadataPlan.invalid();
+        if (!value.isEmpty()) {
+            try {
+                StorageLocationUri.parse(value);
+            } catch (IllegalArgumentException failure) {
+                throw CatalogMetadataPlan.invalid();
+            }
+        }
+        return value;
+    }
+
+    private static String schemaName(List<String> namespace) {
+        var names = List.copyOf(namespace);
+        if (names.size() != 2) throw new IllegalArgumentException("Expected catalog and schema");
+        return qualified(names);
+    }
+
     public record ColumnDescription(String columnName, String dataType) {}
 
     public record ExtendedColumnDescription(String columnName, String dataType, FileStorage fileStorage) {}
@@ -163,7 +366,13 @@ public final class CatalogMetadataClient {
     }
 
     private static String text(ResultCursor row, int index) {
-        if (!(row.value(index) instanceof String value) || value.isEmpty()) throw CatalogMetadataPlan.invalid();
+        String value = string(row, index);
+        if (value.isEmpty()) throw CatalogMetadataPlan.invalid();
+        return value;
+    }
+
+    private static String string(ResultCursor row, int index) {
+        if (!(row.value(index) instanceof String value)) throw CatalogMetadataPlan.invalid();
         return value;
     }
 
@@ -179,9 +388,14 @@ public final class CatalogMetadataClient {
         return new CatalogMetadataPlan.Field(name, Types.VARCHAR);
     }
 
+    private static CatalogMetadataPlan.Field bigintField(String name) {
+        return new CatalogMetadataPlan.Field(name, Types.BIGINT);
+    }
+
     private static <T> CatalogMetadataPlan<T> plan(String sql, List<CatalogMetadataPlan.Field> schema,
             Function<ResultCursor, T> decoder, Predicate<T> filter) {
-        return new CatalogMetadataPlan<>(sql, schema, decoder, filter);
+        return new CatalogMetadataPlan<>(sql, new CatalogMetadataPlan.FixedSchema(schema),
+                (row, columns) -> decoder.apply(row), filter);
     }
 
     private static String tableName(MetadataTableIdentifier table) {
@@ -215,8 +429,9 @@ public final class CatalogMetadataClient {
                 throw CatalogMetadataPlan.invalid();
             }
             result = client.openResult(status.resultEndpoint(), observation.deadlineEpochMillis());
-            plan.validate(result.columns());
-            return new CatalogMetadataCursor<>(query, observation, result, plan);
+            var columns = List.copyOf(result.columns());
+            plan.schema().validate(columns);
+            return new CatalogMetadataCursor<>(query, observation, result, plan, columns);
         } catch (RuntimeException | Error failure) {
             if (result != null) {
                 try {

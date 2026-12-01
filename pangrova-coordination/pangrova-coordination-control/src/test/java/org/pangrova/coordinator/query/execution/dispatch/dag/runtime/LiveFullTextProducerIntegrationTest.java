@@ -10,6 +10,17 @@ import org.apache.calcite.schema.impl.AbstractSchema;
 import org.apache.calcite.schema.impl.AbstractTable;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.apache.paimon.catalog.CatalogFactory;
+import org.apache.paimon.catalog.CatalogContext;
+import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.options.Options;
+import org.apache.paimon.types.DataTypes;
+import org.pangrova.connector.paimon.PaimonConnectorFactory;
+import org.pangrova.coordinator.query.session.SessionContextConverter;
+import java.nio.file.Path;
 import org.pangrova.connector.api.enums.FieldIdStability;
 import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.connector.api.enums.TableDeclarationEvidence;
@@ -77,6 +88,69 @@ class LiveFullTextProducerIntegrationTest {
             ORDER BY BM25_SCORE(content, 'distributed') DESC LIMIT 5
             """;
 
+    @TempDir
+    Path directory;
+
+    @Test
+    void officialPaimonSnapshotSelectionSurvivesActualAppendInTheCompiledRetrievalIntent() throws Exception {
+        String warehouse = directory.resolve("warehouse").toUri().toString();
+        var options = new Options();
+        options.setString("warehouse", warehouse);
+        var name = Identifier.create("schema", "docs");
+        try (var sdk = CatalogFactory.createCatalog(CatalogContext.create(options))) {
+            sdk.createDatabase("schema", false);
+            sdk.createTable(name, org.apache.paimon.schema.Schema.newBuilder()
+                    .column("id", DataTypes.BIGINT()).column("content", DataTypes.STRING())
+                    .option("bucket", "-1").option("file.format", "parquet")
+                    .option("compaction.min.file-num", "50").build(), false);
+            append(sdk.getTable(name), 1);
+            var connector = new PaimonConnectorFactory().create("catalog", Map.of("warehouse", warehouse,
+                    "temp-dir", directory.resolve("spill").toString()), Optional::empty);
+            var actor = new QuerySession("sdk-selected-reader", Map.of(),
+                    new UserIdentity("reader", Set.of(), Map.of(), Instant.EPOCH), "tenant-a", Optional.empty(),
+                    new OtelExecutionTraceContextFactory().capture());
+            var session = SessionContextConverter.toConnectorSession(actor, "catalog", "schema");
+            var table = new SchemaTableName("schema", "docs");
+            try {
+                var metadata = connector.getMetadata(session);
+                var original = metadata.bindRead(session, metadata.getPhysicalTableHandle(session, table));
+                metadata.validateReadBinding(session, original);
+                assertThat(original.snapshotId()).hasValue(1L);
+                var originalPlan = compiler(original).compileToPlannedQuery(TEXT_SQL);
+                var oldIntent = intent("1", "content", "distributed", originalPlan.splitSources());
+                assertThat(oldIntent.selectedSourceIdentity()).isEqualTo(original.sourceIdentity());
+
+                append(sdk.getTable(name), 2);
+                var visible = metadata.bindRead(session, metadata.getPhysicalTableHandle(session, table));
+                metadata.validateReadBinding(session, visible);
+                assertThat(visible.snapshotId()).hasValue(2L);
+                assertThat(visible.sourceIdentity()).isNotEqualTo(original.sourceIdentity());
+                var currentPlan = compiler(visible).compileToPlannedQuery(TEXT_SQL);
+                assertThat(intent("2", "content", "distributed", currentPlan.splitSources()).selectedSourceIdentity())
+                        .isEqualTo(visible.sourceIdentity());
+                assertThatThrownBy(() -> intent("1", "content", "distributed", currentPlan.splitSources()))
+                        .hasMessageContaining("requires an exact selected source");
+
+                var historical = metadata.bindRead(session,
+                        metadata.getPhysicalTableHandle(session, table).withTimeTravelSnapshot("1"));
+                metadata.validateReadBinding(session, historical);
+                var historicalPlan = compiler(historical).compileToPlannedQuery(TEXT_SQL);
+                assertThat(intent("1", "content", "distributed", historicalPlan.splitSources()))
+                        .isEqualTo(oldIntent);
+            } finally {
+                connector.shutdown();
+            }
+        }
+    }
+
+    private static void append(org.apache.paimon.table.Table table, long id) throws Exception {
+        var builder = table.newBatchWriteBuilder();
+        try (var writer = builder.newWrite(); var commit = builder.newCommit()) {
+            writer.write(GenericRow.of(id, BinaryString.fromString("distributed text " + id)));
+            commit.commit(writer.prepareCommit());
+        }
+    }
+
     @Test
     void actualHybridProducerCompilesOnlyWithExactIntentAndCannotShipUnresolvedMarkers() throws Exception {
         var fixture = fixture(HYBRID_SQL, true);
@@ -126,6 +200,10 @@ class LiveFullTextProducerIntegrationTest {
             assertThatThrownBy(() -> fixture.state().compilePlan(fixture.producer(), List.of(), context))
                     .hasMessageContaining("unsupported operators");
         }
+        var anotherSource = fixture(HYBRID_SQL, true, "another-selected-source");
+        assertThatThrownBy(() -> anotherSource.state().compilePlan(anotherSource.producer(), List.of(),
+                anotherSource.context(intent("11", "content", "distributed"), Map.of())))
+                .hasMessageContaining("unsupported operators");
         for (var intent : List.of(intent("11", "other", "distributed"), intent("11", "content", "other"))) {
             assertThatThrownBy(() -> fixture.state().compilePlan(
                     fixture.producer(), List.of(), fixture.context(intent, Map.of())))
@@ -257,12 +335,18 @@ class LiveFullTextProducerIntegrationTest {
     }
 
     private static RetrievalGenerationIntent intent(String snapshot, String column, String query) {
+        return intent(snapshot, column, query,
+                compiler(Long.parseLong(snapshot), "source-1").compileToPlannedQuery(TEXT_SQL).splitSources());
+    }
+
+    private static RetrievalGenerationIntent intent(String snapshot, String column, String query,
+            List<org.pangrova.planner.analysis.SplitSourceDescriptor> selectedSources) {
         var node = new FullTextScoringNode(TABLE, column, query, List.of())
                 .withIndexBinding("text-index", 7, snapshot, snapshot, 1);
         var reranker = new RerankerPlanNode(new RerankerPlanNode.RrfStrategy(60),
                 List.of(new RerankerPlanNode.FullTextSource(node)), 20, query, List.of());
         var intents = new RetrievalIntentCollector(null).collectRetrievalArtifactIntents(
-                Optional.empty(), Optional.of(reranker), "tenant-a");
+                Optional.empty(), Optional.of(reranker), "tenant-a", selectedSources);
         assertThat(intents).hasSize(1);
         assertThat(intents.get(0).artifactType()).isEqualTo(GenerationOutputTypeIds.TEXT_INDEX);
         assertThat(intents.get(0).invocationOptions()).hasSize(4);
@@ -270,7 +354,11 @@ class LiveFullTextProducerIntegrationTest {
     }
 
     private static Fixture fixture(String sql, boolean hybrid) {
-        var compiler = compiler();
+        return fixture(sql, hybrid, "source-1");
+    }
+
+    private static Fixture fixture(String sql, boolean hybrid, String sourceIdentity) {
+        var compiler = compiler(11, sourceIdentity);
         var plan = compiler.compileToPlannedQuery(sql);
         var dag = StageDAG.fromFragmentedPlan(plan.fragmentWithPhysicalRetrievalIdentity(2, hybrid));
         var producer = dag.stages().stream().filter(stage ->
@@ -283,7 +371,7 @@ class LiveFullTextProducerIntegrationTest {
         return new Fixture(state, producer, session, hybrid);
     }
 
-    private static SqlCompiler compiler() {
+    private static SqlCompiler compiler(long snapshot, String sourceIdentity) {
         var columns = List.of(new ConnectorTableMetadata.Column("id", PangrovaType.BIGINT, OptionalInt.of(1), null),
                 new ConnectorTableMetadata.Column("content", PangrovaType.VARCHAR, OptionalInt.of(2), null),
                 new ConnectorTableMetadata.Column("embedding", PangrovaType.VECTOR, OptionalInt.of(3), null));
@@ -295,16 +383,23 @@ class LiveFullTextProducerIntegrationTest {
         var binding = new ConnectorReadSelection(new ConnectorTableHandle() {},
                 new ConnectorTableReadMetadata(metadata, TableDeclarationEvidence.EXACT),
                 new TableStatistics(1000, 100000, 2, Map.of()), ReadSnapshotState.SNAPSHOT,
-                OptionalLong.of(11), "source-1", Optional.of(identity), Optional.empty());
+                OptionalLong.of(snapshot), sourceIdentity, Optional.of(identity), Optional.empty());
+        return compiler(binding);
+    }
+
+    private static SqlCompiler compiler(ConnectorReadSelection binding) {
         var root = CalciteSchema.createRootSchema(false);
         root.plus().add("catalog", new AbstractSchema()).add("schema", new AbstractSchema())
                 .add("docs", new AbstractTable() {
                     @Override
                     public RelDataType getRowType(RelDataTypeFactory factory) {
-                        return factory.builder().add("id", SqlTypeName.BIGINT).add("content", SqlTypeName.VARCHAR)
-                                .add("embedding", factory.createTypeWithNullability(
-                                        factory.createArrayType(factory.createSqlType(SqlTypeName.REAL), -1), true))
-                                .build();
+                        var builder = factory.builder().add("id", SqlTypeName.BIGINT)
+                                .add("content", SqlTypeName.VARCHAR);
+                        if (binding.declaration().metadata().columns().contains("embedding")) {
+                            builder.add("embedding", factory.createTypeWithNullability(
+                                    factory.createArrayType(factory.createSqlType(SqlTypeName.REAL), -1), true));
+                        }
+                        return builder.build();
                     }
 
                     @Override

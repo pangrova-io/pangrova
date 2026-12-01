@@ -41,7 +41,7 @@ class StagePartitionAcknowledgementTest {
             journal.appendQueryEventSync(new org.pangrova.query.api.journal.QueryStateEvent(
                     context, QUERY, "SELECT 1", "{}", "RUNNING"));
             var committed = new AtomicReference<List<TaskStateEvent>>();
-            TaskDispatcher transport = new TaskDispatcher() {
+            TaskDispatcher probeTransport = new TaskDispatcher() {
                 @Override public DispatchResult dispatch(SubmitTaskRequest request, WorkerInfo target) {
                     throw new AssertionError("Expected asynchronous dispatch");
                 }
@@ -58,13 +58,38 @@ class StagePartitionAcknowledgementTest {
                     return CompletableFuture.completedFuture(result(TASK));
                 }
             };
-            var dispatcher = new StagePartitionDispatcher(transport, new DispatchCanceller(transport, tracker),
+            var dispatcher = new StagePartitionDispatcher(probeTransport, new DispatchCanceller(probeTransport, tracker),
                     java.util.function.UnaryOperator.identity(), facts -> {
                         journal.appendTaskIssuancesSync(facts);
                         committed.set(facts);
                     });
             assertThat(dispatcher.dispatch(request(5_000), worker).acknowledgement().join().taskId()).isEqualTo(TASK);
         }
+    }
+
+    @Test
+    void sdkIssuanceWithoutDurableJournalCannotAllocateOrDispatch() {
+        assertThatThrownBy(() -> partitions.dispatchSdkWrite(request(5_000), worker, ignored -> {
+            throw new AssertionError("An unjournalled SDK writer cannot allocate");
+        })).hasMessageContaining("durable task journal");
+        assertThat(tracker.getTaskRequest(TASK)).isNull();
+        assertThat(transport.dispatched).isFalse();
+    }
+
+    @Test
+    void sdkAllocationFailureDiscardsPreparedTaskBeforeJournalAndTransport() {
+        var dispatcher = new StagePartitionDispatcher(transport, new DispatchCanceller(transport, tracker),
+                java.util.function.UnaryOperator.identity(), ignored -> {
+                    throw new AssertionError("An unallocated SDK writer cannot be journaled");
+                });
+        assertThatThrownBy(() -> dispatcher.dispatchSdkWrite(request(5_000), worker, bound -> {
+            assertThat(bound.taskRequest().getAttempt().getWorkerExecutionIdentity())
+                    .isEqualTo(worker.workerExecutionIdentity().toProto());
+            assertThat(tracker.getTaskRequest(TASK)).isEqualTo(bound);
+            throw new IllegalStateException("Original planning authority no longer available");
+        })).hasMessageContaining("Original planning authority");
+        assertThat(tracker.getTaskRequest(TASK)).isNull();
+        assertThat(transport.dispatched).isFalse();
     }
 
     @Test

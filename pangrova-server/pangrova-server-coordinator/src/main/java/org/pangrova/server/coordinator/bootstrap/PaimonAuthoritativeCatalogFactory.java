@@ -18,6 +18,7 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.protocol.catalog.PaimonCatalogFormat;
 import org.pangrova.protocol.catalog.PaimonInitialSchema;
+import org.pangrova.protocol.catalog.PaimonIssuedWrite;
 import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
 import org.pangrova.protocol.catalog.PaimonRetainedFileRead;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
@@ -106,17 +107,30 @@ public final class PaimonAuthoritativeCatalogFactory {
     /** Metadata-only observation; not a retained owner, read grant, result ticket or dispatch authority. */
     public record ObservedMetadata(PaimonRetainedPublication publication, ConnectorReadSelection selection) {}
 
-    public record Planned(PaimonRetainedPublication.Root root, UUID revision, long snapshot, byte[] outputWire,
-            PaimonInitialSchema seed) {
-        public Planned {
-            outputWire = outputWire.clone();
-            Objects.requireNonNull(seed);
+    /** The immutable planner result is issued only by the actual authoritative catalog. */
+    public static final class Planned {
+        private final PaimonRetainedPublication.Root root;
+        private final UUID revision;
+        private final long snapshot;
+        private final byte[] outputWire;
+        private final PaimonInitialSchema seed;
+
+        private Planned(JdbcPaimonCatalogAuthority.PlanningInput input, byte[] outputWire) {
+            this.root = Objects.requireNonNull(input.root());
+            this.revision = Objects.requireNonNull(input.revision());
+            this.snapshot = input.snapshot();
+            this.outputWire = outputWire.clone();
+            this.seed = Objects.requireNonNull(input.seed());
             if (!seed.fingerprint().equals(root.schemaFingerprint())) {
                 throw new IllegalArgumentException("Planned Paimon output differs from the enrolled SDK schema");
             }
         }
 
-        @Override public byte[] outputWire() { return outputWire.clone(); }
+        public PaimonRetainedPublication.Root root() { return root; }
+        public UUID revision() { return revision; }
+        public long snapshot() { return snapshot; }
+        public byte[] outputWire() { return outputWire.clone(); }
+        public PaimonInitialSchema seed() { return seed; }
     }
 
     /** Bound to the exact deployment; borrowed by its trusted metadata owner. */
@@ -161,7 +175,25 @@ public final class PaimonAuthoritativeCatalogFactory {
                 throw new SecurityException("Paimon planned source differs from its immutable route");
             }
             byte[] wire = format.planOutput(input.declaration(), input.root(), input.snapshot(), input.seed());
-            return new Planned(input.root(), input.revision(), input.snapshot(), wire, input.seed());
+            return new Planned(input, wire);
+        }
+
+        /** Private original allocation for the shared durable dispatcher, never a second latest-table selection. */
+        public PaimonIssuedWrite allocateWorker(Planned planned, org.pangrova.protocol.v2.TaskRequest request) {
+            requireDeployment(planned.root().deployment());
+            var descriptor = current(deployment);
+            var declaration = new SourceCatalogDeclaration(deployment, descriptor.provider(), descriptor.properties(),
+                    descriptor.allowedTenants());
+            if (!planned.root().tenant().equals(request.getSecurity().getTenantId())
+                    || (!declaration.allowedTenants().isEmpty()
+                            && !declaration.allowedTenants().contains(planned.root().tenant()))
+                    || !java.util.Arrays.equals(planned.outputWire(),
+                            request.getExecutionOptions().getWrite().getOutputBinding().toByteArray())) {
+                throw new IllegalArgumentException(
+                        "Paimon Worker request differs from the authoritative planned output");
+            }
+            return format.allocateWorker(request, declaration, planned.root(), planned.revision(), planned.snapshot(),
+                    planned.seed());
         }
 
         /** Actual SDK writer with original journal authority; cannot choose its own schema or parent. */

@@ -6,6 +6,7 @@ import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.filesystem.api.profile.StorageProfile;
+import org.pangrova.filesystem.api.profile.StorageLocationUri;
 import org.pangrova.common.enums.StorageType;
 
 /**
@@ -43,15 +44,15 @@ public final class FileSpaceLayout {
         }
         if (!profile.matchesUrl(location)) {
             throw new PangrovaException(PangrovaErrorCode.FILE_STORAGE_NOT_CONFIGURED,
-                    "Location '" + location + "' is outside profile '" + profile.name() + "'");
+                    "External FILE location is outside profile '" + profile.name() + "'");
         }
-        URI uri = URI.create(location);
+        URI uri = StorageLocationUri.parse(location);
         return uri.getRawPath().substring(1);
     }
 
     private static String localExternalKey(String location, StorageProfile profile) {
         try {
-            URI uri = URI.create(location);
+            URI uri = StorageLocationUri.parse(location);
             if (!"file".equalsIgnoreCase(uri.getScheme())) {
                 throw new IllegalArgumentException("LOCAL external spaces require a file URI");
             }
@@ -64,7 +65,66 @@ public final class FileSpaceLayout {
             return root.relativize(target).toString().replace(java.io.File.separatorChar, '/');
         } catch (IllegalArgumentException failure) {
             throw new PangrovaException(PangrovaErrorCode.FILE_STORAGE_NOT_CONFIGURED,
-                    "Invalid LOCAL external location for profile '" + profile.name() + "'", failure);
+                    "Invalid LOCAL external location for profile '" + profile.name() + "'");
+        }
+    }
+
+    /**
+     * Canonicalizes an external declaration without changing provider scope authority.
+     * The existing profile still proves the exact bucket, prefix and local root before I/O.
+     */
+    public static String normalizeLocation(String raw) {
+        String value = raw == null ? "" : raw.trim();
+        if (value.isEmpty()) return "";
+        if (value.indexOf('\\') >= 0 || value.chars().anyMatch(Character::isWhitespace)
+                || value.contains("/../") || value.endsWith("/..") || value.endsWith("/.")) {
+            throw new IllegalArgumentException("Invalid external FILE location structure");
+        }
+        URI uri = StorageLocationUri.parse(value);
+        boolean local = "file".equalsIgnoreCase(uri.getScheme());
+        String path = uri.getRawPath();
+        requireAbsolutePath(path, local);
+        requireLocationAuthority(uri, local);
+        return withoutDirectorySuffix(value, path, local);
+    }
+
+    private static void requireAbsolutePath(String path, boolean local) {
+        if (path == null || (!path.isEmpty() && !path.startsWith("/")) || (local && path.isEmpty())) {
+            throw new IllegalArgumentException("External FILE location requires an absolute storage path");
+        }
+    }
+
+    private static void requireLocationAuthority(URI uri, boolean local) {
+        if (local) {
+            try {
+                java.nio.file.Path.of(uri);
+            } catch (IllegalArgumentException failure) {
+                throw new IllegalArgumentException("Invalid LOCAL external FILE location");
+            }
+        } else if (uri.getHost() == null) {
+            throw new IllegalArgumentException("External FILE location requires a provider host");
+        }
+    }
+
+    private static String withoutDirectorySuffix(String value, String path, boolean local) {
+        // Preserve the local filesystem root and existing remote bucket-reservation identity.
+        int end = value.length();
+        int minimumPathLength = local ? 1 : 0;
+        for (int index = path.length(); index > minimumPathLength && path.charAt(index - 1) == '/'; index--) end--;
+        return value.substring(0, end);
+    }
+
+    /** Exposes only an exact structurally canonical location, never an invalid stored URI or its diagnostic text. */
+    public static String metadataLocation(FileSpace space) {
+        try {
+            String value = normalizeLocation(space.location());
+            if (!value.equals(space.location()) || space.external() == value.isEmpty()) {
+                throw new IllegalArgumentException("Invalid FILE location declaration");
+            }
+            return value;
+        } catch (IllegalArgumentException failure) {
+            throw new PangrovaException(PangrovaErrorCode.FILE_STORAGE_NOT_CONFIGURED,
+                    "FILE location declaration is not canonical");
         }
     }
 

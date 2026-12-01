@@ -279,3 +279,10 @@ write journal and compact outcome. It preserves immutable source format,
 exact range membership, record/control/row counts and nanosecond extrema;
 absent evidence is unknown, with no backfill. These observations do not
 establish a watermark.
+
+V219 enrolls a private immutable source-time policy only with a complete
+positive source incarnation and inventory and explicit lateness. The original
+write and compact receipt binds its exact policy observation; partition
+progression and global minimum frontier commit with exact offset acknowledgement.
+Unknown, changed, late or incomplete observations block eligibility without
+dropping valid data; existing receipts remain unqualified.

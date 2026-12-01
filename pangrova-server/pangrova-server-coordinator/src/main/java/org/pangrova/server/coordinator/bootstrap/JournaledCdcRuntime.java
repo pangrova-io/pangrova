@@ -8,7 +8,7 @@ import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
 import org.pangrova.coordinator.query.task.TaskStatusReceiver;
 import org.pangrova.coordinator.streaming.CdcStreamExecution;
-import org.pangrova.coordinator.streaming.CdcCheckpointRecovery;
+import org.pangrova.coordinator.streaming.CdcWriteCommitCoordinator;
 import org.pangrova.coordinator.streaming.CdcTaskCompletionRegistry;
 import org.pangrova.coordinator.streaming.CdcTaskPlanner;
 import org.pangrova.coordinator.streaming.CdcWriteAuthority;
@@ -338,22 +338,23 @@ final class JournaledCdcRuntime implements AutoCloseable {
                 baseAttempt, security, grant, System.currentTimeMillis() + TASK_TIMEOUT.toMillis(),
                 targetTableUuid, baseSnapshotId);
         if (plan.tasks().isEmpty()) return;
-        var publisher = (org.pangrova.coordinator.streaming.CdcWriteCommitCoordinator.Publisher) intent -> {
+        var publisher = (CdcWriteCommitCoordinator.Publisher) intent -> {
             requireCurrentOwner(state, owner);
             var context = metadata.requiresPublicationClaim()
                     ? journal.publicationContext(intent, anchor.fencingToken())
                     : intent.commitContext();
             metadata.finishDistributedWrite(session, writePlan.outputHandle(), intent.fragments(), context);
         };
-        var acknowledger = (CdcStreamExecution.OffsetCommitter) (actualSource, endOffsets, fingerprint) -> {
+        var acknowledger = (CdcWriteCommitCoordinator.OffsetAcker) (actualSource, fingerprint) -> {
             requireMaintenanceTerm(state, owner.maintenanceEpoch());
             requireExecutionOwner(owner);
-            offsetStore.acknowledge(state, endOffsets);
+            offsetStore.acknowledgeCommitted(state, fingerprint);
         };
         if (local != null) {
             local.execute(state, catalog, session, reader, writePlan, plan, anchor,
                     () -> !leaderActive.get() || maintenanceLeadership.activeEpoch() != owner.maintenanceEpoch(),
-                    () -> requireCurrentOwner(state, owner), publisher, acknowledger);
+                    () -> requireCurrentOwner(state, owner), publisher, acknowledger,
+                    offsetStore.watermarkEnrollment(state));
             return;
         }
         CdcStreamExecution execution = new CdcStreamExecution(
@@ -386,10 +387,10 @@ final class JournaledCdcRuntime implements AutoCloseable {
             throw new IllegalStateException("CDC publication must be reconciled before admitting another batch: "
                     + checkpoint.queryId());
         }
-        var recovered = CdcCheckpointRecovery.advance(checkpoint, state, offsets);
-        if (!recovered.isEmpty()) {
-            requireMaintenanceTerm(state, maintenanceTerm);
-            offsetStore.acknowledge(state, recovered);
+        requireMaintenanceTerm(state, maintenanceTerm);
+        var recovered = offsetStore.acknowledgeCommitted(state, checkpoint.commitFingerprint());
+        if (!recovered.equals(offsets)) {
+            offsets.clear();
             offsets.putAll(recovered);
             LOG.info("event=cdc_worker_checkpoint_restored stream={} queryId={}",
                     state.streamName(), checkpoint.queryId());

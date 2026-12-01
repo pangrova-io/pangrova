@@ -41,6 +41,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -438,7 +439,7 @@ class GeneratedValuePublicationIntegrationTest {
         assertThat(new PublishedGenerationBindingResolver(buildStore).resolveTemplate(
                 new PublishedGenerationBindingResolver.GenerationResolutionIntent(TENANT, ARTIFACT_ID,
                         GenerationOutputTypeIds.GENERATED_COLUMN_VALUES, GENERATION, SOURCE_ID, SNAPSHOT,
-                        GenerationSourceCoverage.COMPLETE_GENERATION),
+                        GenerationSourceCoverage.COMPLETE_GENERATION, Optional.empty()),
                 List.of(split))).isEmpty();
         DataSplit changedSource = split.toBuilder()
                 .setOpaqueLocation("s3://warehouse/replaced-object.parquet")

@@ -25,7 +25,7 @@ class CdcWriteIntentFactoryTest {
     @Test
     void bindsFragmentsAndSourceIntoTheDurableIntent() {
         var source = new CdcSourceCommitIdentity("stream", "checkpoint-1", List.of(
-                new CdcSourceCommitIdentity.OffsetRange("orders", 0, 10, 20)), Optional.empty());
+                new CdcSourceCommitIdentity.OffsetRange("orders", 0, 10, 20)), Optional.empty(), Optional.empty());
         var intent = CdcWriteIntentFactory.create(
                 "q-cdc", stream(), new Session(), plan(), source,
                 List.of(new byte[]{3}, new byte[]{4}), 42L, 1_000L,

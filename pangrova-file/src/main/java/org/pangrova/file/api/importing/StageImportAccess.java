@@ -69,7 +69,7 @@ public final class StageImportAccess {
             Objects.requireNonNull(content);
             Objects.requireNonNull(selected);
             if (!content.object().equals(selected.object())
-                    || !content.backendSha256().equals(selected.backendSha256())) {
+                    || !Sha256Digests.equalSha256(content.backendSha256(), selected.backendSha256())) {
                 throw new IllegalArgumentException("Joined Stage exact selection differs from its content");
             }
         }
@@ -93,7 +93,7 @@ public final class StageImportAccess {
 
         @Override public boolean equals(Object other) {
             return other instanceof OriginalIssuance value && eventId.equals(value.eventId)
-                    && admissionSha256.equals(value.admissionSha256)
+                    && Sha256Digests.equalSha256(admissionSha256, value.admissionSha256)
                     && java.util.Arrays.equals(admissionSeal, value.admissionSeal);
         }
 

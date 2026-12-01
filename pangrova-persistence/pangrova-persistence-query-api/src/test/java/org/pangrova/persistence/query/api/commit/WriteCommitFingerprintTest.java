@@ -1,13 +1,17 @@
 package org.pangrova.persistence.query.api.commit;
 
 import org.pangrova.connector.api.commit.CdcCommitEventTimeEvidence;
+import org.pangrova.common.cdc.CdcSourceInventory;
+import org.pangrova.common.cdc.CdcWatermarkPolicy;
 
 import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 
 import org.junit.jupiter.api.Test;
 
+import java.time.Duration;
 import java.time.Instant;
+import java.util.UUID;
 import java.util.List;
 import java.util.Optional;
 
@@ -195,20 +199,20 @@ class WriteCommitFingerprintTest {
         CdcSourceCommitIdentity.OffsetRange first = new CdcSourceCommitIdentity.OffsetRange("orders", 0, 10, 20);
         CdcSourceCommitIdentity.OffsetRange second = new CdcSourceCommitIdentity.OffsetRange("orders", 1, 30, 40);
         CdcSourceCommitIdentity reordered = new CdcSourceCommitIdentity("stream-1", "epoch-1",
-                List.of(second, first), Optional.empty());
+                List.of(second, first), Optional.empty(), Optional.empty());
         CdcSourceCommitIdentity canonical = new CdcSourceCommitIdentity("stream-1", "epoch-1",
-                List.of(first, second), Optional.empty());
+                List.of(first, second), Optional.empty(), Optional.empty());
 
         String baseline = cdcFingerprint(canonical, fragments);
         assertThat(baseline).isEqualTo("0c6d6be5bf129bc88fcc71edbc415c12ab78be12da8dd49b9789e8fac25ff9cb")
                 .isEqualTo(cdcFingerprint(reordered, fragments))
                 .isNotEqualTo(fingerprint(fragments));
         assertThat(cdcFingerprint(new CdcSourceCommitIdentity("stream-2", "epoch-1",
-                List.of(first), Optional.empty()), fragments)).isNotEqualTo(baseline);
+                List.of(first), Optional.empty(), Optional.empty()), fragments)).isNotEqualTo(baseline);
         assertThat(cdcFingerprint(new CdcSourceCommitIdentity("stream-1", "epoch-2",
-                List.of(first), Optional.empty()), fragments)).isNotEqualTo(baseline);
+                List.of(first), Optional.empty(), Optional.empty()), fragments)).isNotEqualTo(baseline);
         assertThat(cdcFingerprint(new CdcSourceCommitIdentity("stream-1", "epoch-1",
-                List.of(new CdcSourceCommitIdentity.OffsetRange("orders", 0, 10, 21)), Optional.empty()), fragments))
+                List.of(new CdcSourceCommitIdentity.OffsetRange("orders", 0, 10, 21)), Optional.empty(), Optional.empty()), fragments))
                 .isNotEqualTo(baseline);
         assertThat(reordered.ranges()).containsExactly(first, second);
     }
@@ -220,9 +224,9 @@ class WriteCommitFingerprintTest {
         CdcSourceCommitIdentity.OffsetRange adjacent = new CdcSourceCommitIdentity.OffsetRange("orders", 0, 20, 30);
 
         assertThatThrownBy(() -> new CdcSourceCommitIdentity("stream-1", "epoch-1",
-                List.of(first, overlapping), Optional.empty())).isInstanceOf(IllegalArgumentException.class);
+                List.of(first, overlapping), Optional.empty(), Optional.empty())).isInstanceOf(IllegalArgumentException.class);
         assertThatCode(() -> new CdcSourceCommitIdentity("stream-1", "epoch-1",
-                List.of(first, adjacent), Optional.empty())).doesNotThrowAnyException();
+                List.of(first, adjacent), Optional.empty(), Optional.empty())).doesNotThrowAnyException();
     }
 
     @Test
@@ -236,28 +240,59 @@ class WriteCommitFingerprintTest {
                 Optional.empty(), Optional.empty());
         var observations = new CdcCommitEventTimeEvidence("canal-json", List.of(unknown, known));
         var source = new CdcSourceCommitIdentity("stream-1", "epoch-1", List.of(second, first),
-                Optional.of(observations));
+                Optional.of(observations), Optional.empty());
         List<byte[]> fragments = List.of(new byte[]{1});
         String actual = cdcFingerprint(source, fragments);
+        assertThat(actual).isEqualTo("091b14d0863751eca23acc056bdf40851706793c07c4a56a44e88388cf2097b0");
         assertThat(actual).isNotEqualTo(cdcFingerprint(new CdcSourceCommitIdentity(source.streamId(),
-                source.sourceEpoch(), source.ranges(), Optional.empty()), fragments));
+                source.sourceEpoch(), source.ranges(), Optional.empty(), Optional.empty()), fragments));
         assertThat(actual).isEqualTo(cdcFingerprint(new CdcSourceCommitIdentity(source.streamId(), source.sourceEpoch(),
                 List.of(first, second), Optional.of(new CdcCommitEventTimeEvidence("canal-json",
-                        List.of(known, unknown)))), fragments));
+                        List.of(known, unknown))), Optional.empty()), fragments));
         assertThat(actual).isNotEqualTo(cdcFingerprint(new CdcSourceCommitIdentity(source.streamId(),
                 source.sourceEpoch(), source.ranges(),
-                Optional.of(new CdcCommitEventTimeEvidence("maxwell-json", observations.ranges()))), fragments));
+                Optional.of(new CdcCommitEventTimeEvidence("maxwell-json", observations.ranges())), Optional.empty()), fragments));
         var changed = new CdcCommitEventTimeEvidence.RangeEvidence(first, 2, 0, 3, 1,
                 Optional.of(at), Optional.of(at.plusNanos(1)));
         assertThat(actual).isNotEqualTo(cdcFingerprint(new CdcSourceCommitIdentity(source.streamId(),
                 source.sourceEpoch(), source.ranges(), Optional.of(new CdcCommitEventTimeEvidence("canal-json",
-                        List.of(unknown, changed)))), fragments));
+                        List.of(unknown, changed))), Optional.empty()), fragments));
         assertThatThrownBy(() -> new CdcSourceCommitIdentity(source.streamId(), source.sourceEpoch(),
-                List.of(first), Optional.of(observations))).isInstanceOf(IllegalArgumentException.class);
+                List.of(first), Optional.of(observations), Optional.empty())).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new CdcCommitEventTimeEvidence("canal-json", List.of(known, known)))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new CdcCommitEventTimeEvidence.RangeEvidence(first, 0, 0, 1, 1,
                 Optional.empty(), Optional.empty())).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void watermarkFingerprintBindsCompleteInventoryAndExplicitLateness() {
+        var range = new CdcSourceCommitIdentity.OffsetRange("orders", 0, 0, 1);
+        var evidence = new CdcCommitEventTimeEvidence("canal-json", List.of(
+                new CdcCommitEventTimeEvidence.RangeEvidence(range, 1, 0, 1, 0,
+                        Optional.of(Instant.EPOCH), Optional.of(Instant.EPOCH))));
+        var first = new CdcSourceInventory.PartitionExtent("orders", 0, 0, 1);
+        var idle = new CdcSourceInventory.PartitionExtent("orders", 1, 0, 0);
+        var id = UUID.fromString("00000000-0000-0000-0000-000000000001");
+        var inventory = new CdcSourceInventory("fixture", "instance", List.of(first, idle));
+        var policy = new CdcWatermarkPolicy(id, Duration.ofSeconds(5), inventory);
+        var source = new CdcSourceCommitIdentity("stream-1", "epoch-1", List.of(range), Optional.of(evidence),
+                Optional.of(policy));
+        List<byte[]> fragments = List.of(new byte[]{1});
+        String actual = cdcFingerprint(source, fragments);
+        assertThat(actual).isNotEqualTo(cdcFingerprint(new CdcSourceCommitIdentity(source.streamId(),
+                source.sourceEpoch(), source.ranges(), source.eventTimeEvidence(), Optional.empty()), fragments));
+        var reordered = new CdcSourceInventory("fixture", "instance", List.of(idle, first));
+        assertThat(actual).isEqualTo(cdcFingerprint(new CdcSourceCommitIdentity(source.streamId(),
+                source.sourceEpoch(), source.ranges(), source.eventTimeEvidence(),
+                Optional.of(new CdcWatermarkPolicy(id, Duration.ofSeconds(5), reordered))), fragments));
+        assertThat(actual).isNotEqualTo(cdcFingerprint(new CdcSourceCommitIdentity(source.streamId(),
+                source.sourceEpoch(), source.ranges(), source.eventTimeEvidence(),
+                Optional.of(new CdcWatermarkPolicy(id, Duration.ofSeconds(6), inventory))), fragments));
+        assertThat(actual).isNotEqualTo(cdcFingerprint(new CdcSourceCommitIdentity(source.streamId(),
+                source.sourceEpoch(), source.ranges(), source.eventTimeEvidence(),
+                Optional.of(new CdcWatermarkPolicy(id, Duration.ofSeconds(5),
+                        new CdcSourceInventory("fixture", "instance", List.of(first))))), fragments));
     }
 
     private static String cdcFingerprint(CdcSourceCommitIdentity cdcSource, List<byte[]> fragments) {
