@@ -390,6 +390,57 @@ TEST(Bm25SegmentTest, PreparedQueryRetainsCorpusAndRechecksEverySegment) {
   EXPECT_TRUE(lease.expired());
 }
 
+TEST(Bm25SegmentTest, QualifiedEligibilityPrecedesTopKAndPreservesGlobalScoreBits) {
+  TestFile leftFile, rightFile, leftStats, rightStats, corpusFile;
+  Bm25SegmentBuilder left, right;
+  for (const auto* text : {"alpha alpha alpha alpha alpha", "alpha beta", "alpha beta", ""}) {
+    left.addDocument(text);
+  }
+  for (const auto* text : {"alpha beta", "beta gamma", "alpha gamma", "delta"}) {
+    right.addDocument(text);
+  }
+  left.write(leftFile.path()); left.writeStatistics(leftStats.path());
+  right.write(rightFile.path()); right.writeStatistics(rightStats.path());
+  Bm25CorpusStats::mergeSortedShards({leftStats.path(), rightStats.path()}, corpusFile.path());
+  auto corpus = std::make_shared<Bm25CorpusStats>(Bm25CorpusStats::load(
+      corpusFile.path(), std::numeric_limits<uint64_t>::max()));
+  auto segment = Bm25Segment::load(leftFile.path(), std::numeric_limits<uint64_t>::max());
+  const std::vector<uint64_t> positions{90, 20, 10, 40};
+  const std::vector<uint8_t> eligible{0, 1, 1, 0}, all{1, 1, 1, 1}, none{0, 0, 0, 0};
+  for (const auto& tokens : std::vector<std::vector<std::string>>{{"alpha"}, {"alpha", "beta", "beta"}}) {
+    auto prepared = Bm25PreparedQuery::prepare(tokens, 1.2, 0.75, corpus);
+    auto unfiltered = segment.searchPhysicalRows(prepared, 4, positions);
+    if (tokens.size() == 1) {
+      ASSERT_FALSE(unfiltered.empty());
+      EXPECT_EQ(unfiltered.front().document, 0); // Unfiltered K=1 would discard both eligible matches.
+    }
+    auto allEligible = segment.searchEligiblePhysicalRows(prepared, 4, positions, all);
+    ASSERT_EQ(allEligible.size(), unfiltered.size());
+    for (size_t i = 0; i < unfiltered.size(); ++i) {
+      EXPECT_EQ(allEligible[i].document, unfiltered[i].document);
+      EXPECT_EQ(std::bit_cast<uint64_t>(allEligible[i].score), std::bit_cast<uint64_t>(unfiltered[i].score));
+    }
+    auto expected = unfiltered;
+    std::erase_if(expected, [&](const auto& result) { return !eligible[result.document]; });
+    ASSERT_EQ(expected.size(), 2);
+    auto filtered = segment.searchEligiblePhysicalRows(prepared, 1, positions, eligible);
+    ASSERT_EQ(filtered.size(), 1);
+    EXPECT_EQ(filtered[0].document, expected[0].document);
+    EXPECT_EQ(positions[filtered[0].document], 10);
+    EXPECT_EQ(std::bit_cast<uint64_t>(filtered[0].score), std::bit_cast<uint64_t>(expected[0].score));
+    EXPECT_TRUE(segment.searchEligiblePhysicalRows(prepared, 4, positions, none).empty());
+  }
+  auto prepared = Bm25PreparedQuery::prepare({"alpha"}, 1.2, 0.75, corpus);
+  EXPECT_THROW(segment.searchEligiblePhysicalRows(prepared, 2, positions, {}), std::invalid_argument);
+  EXPECT_THROW(segment.searchEligiblePhysicalRows(prepared, 2, positions,
+      std::vector<uint8_t>{0, 1, 2, 0}), std::invalid_argument);
+  EXPECT_THROW(segment.searchEligiblePhysicalRows(prepared, 2,
+      std::vector<uint64_t>{90, 20, 20, 40}, eligible), std::runtime_error);
+  auto emptyQuery = Bm25PreparedQuery::prepare({}, 1.2, 0.75, corpus);
+  EXPECT_THROW(segment.searchEligiblePhysicalRows(emptyQuery, 2, positions,
+      std::vector<uint8_t>{0, 1}), std::invalid_argument);
+}
+
 TEST(Bm25SegmentTest, RejectsLoadBeforeExceedingResidentQuota) {
   Bm25SegmentBuilder builder;
   builder.addDocument("bounded immutable segment");

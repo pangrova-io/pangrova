@@ -45,13 +45,28 @@ final class MaterializationStatusReader {
         return MaterializationStatusRows.result(nameColumn(kind), statuses, StatementCategory.DYNAMIC_TABLE);
     }
 
-    StatementResult describe(StatementExecutionContext context, MaterializationKind kind, MaterializationId object) {
+    StatementResult describe(StatementExecutionContext context, MaterializationKind kind, MaterializationId object,
+            java.util.function.Supplier<CoordinatorMaterializationPlanner> planner) {
         authorizer(context).requireRead(object, MaterializationKernelFactory.principal(context));
-        var status = repository.findStatus(object)
+        var status = readableStatus(kind, object);
+        var head = status.published().orElseThrow();
+        var actor = context.session().userIdentity();
+        var observed = repository.findDefinition(object, head.definitionRevision())
+                .filter(definition -> actor != null && actor.principal().equals(definition.definer().name())
+                        && actor.groups().equals(definition.definerGroups()))
+                .flatMap(definition -> planner.get().observeExactCurrent(definition, kind, head.sources()));
+        authorizer(context).requireRead(object, MaterializationKernelFactory.principal(context));
+        var current = readableStatus(kind, object);
+        var freshness = MaterializationSourceFreshness.resolve(status, current, observed);
+        return MaterializationStatusRows.result(nameColumn(kind), List.of(current),
+                StatementCategory.DYNAMIC_TABLE, freshness);
+    }
+
+    private MaterializationStatus readableStatus(MaterializationKind kind, MaterializationId object) {
+        return repository.findStatus(object)
                 .filter(value -> value.object().kind() == kind)
                 .filter(MaterializationStatus::readablePublication)
                 .orElseThrow(() -> MaterializationException.notFound(object.canonicalName()));
-        return MaterializationStatusRows.result(nameColumn(kind), List.of(status), StatementCategory.DYNAMIC_TABLE);
     }
 
     private CoordinatorMaterializationAuthorizer authorizer(StatementExecutionContext context) {

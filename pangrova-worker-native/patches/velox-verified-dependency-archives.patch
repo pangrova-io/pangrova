@@ -1,0 +1,79 @@
+diff --git a/scripts/setup-helper-functions.sh b/scripts/setup-helper-functions.sh
+--- a/scripts/setup-helper-functions.sh
++++ b/scripts/setup-helper-functions.sh
+@@ -228,22 +228,62 @@
+   fi
+   mkdir -p "${DEPENDENCY_DIR}"
+   pushd "${DEPENDENCY_DIR}" || exit
++  local destination="$PWD/${DIR}"
++  local archive="${DIR}.tar.gz"
++  local staging attempt request_url downloaded=false
+   SUDO="${SUDO:-""}"
+-  if [ -d "${DIR}" ]; then
+-    if prompt "${DIR} already exists. Delete?"; then
+-      ${SUDO} rm -rf "${DIR}"
+-    else
+-      popd || exit
+-      return
++  if [ -d "$destination" ]; then
++    if ! prompt "${DIR} already exists. Delete?"; then
++      # Older failed downloads can leave an empty/incomplete source directory.
++      if [[ -f "$destination/.pangrova-archive-complete" ]] &&
++          (cd "$destination" && sha256sum --status -c .pangrova-archive-complete); then
++        popd || exit
++        return 0
++      fi
++      echo "Discarding incomplete dependency cache: ${DIR}" >&2
+     fi
+   fi
+-  mkdir -p "${DIR}"
+-  pushd "${DIR}" || exit
+-  # Use ${VAR:+"$VAR"} pattern to only include CURL_OPTIONS if it's not empty
+-  # as curl >=8.6.0 rejects empty arguments
+-  curl ${CURL_OPTIONS:+${CURL_OPTIONS}} -L "${URL}" -o "$2".tar.gz
+-  tar -xz --strip-components=1 --no-same-owner -f "$2".tar.gz
+-  popd || exit
++  staging=$(mktemp -d "$PWD/.${DIR}.XXXXXX") || { popd || exit; return 1; }
++  for attempt in 1 2 3; do
++    request_url="$URL"
++    # Release assets are delivered through expiring signed redirects. Request a
++    # fresh redirect on each attempt, not a cached redirect or a different tag archive.
++    if [[ "$URL" == https://github.com/*/releases/download/* ]]; then
++      request_url="${URL}?pangrova_download=$(date +%s)-$$-${attempt}"
++    fi
++    rm -f "$staging/$archive"
++    if curl ${CURL_OPTIONS:+${CURL_OPTIONS}} --fail --location --connect-timeout 30 \
++        --max-time 600 --proto '=https' --proto-redir '=https' \
++        -H 'Cache-Control: no-cache' "$request_url" -o "$staging/$archive" &&
++        gzip -t "$staging/$archive" &&
++        tar -tzf "$staging/$archive" > "$staging/.pangrova-archive-list" &&
++        [[ -s "$staging/.pangrova-archive-list" ]]; then
++      downloaded=true
++      break
++    fi
++    echo "Dependency archive download or validation failed: ${DIR}, attempt ${attempt}" >&2
++    if [[ "$attempt" != 3 ]]; then
++      sleep "$attempt"
++    fi
++  done
++  if [[ "$downloaded" != true ]] ||
++      ! tar -xz --strip-components=1 --no-same-owner -f "$staging/$archive" -C "$staging"; then
++    rm -rf "$staging"
++    popd || exit
++    return 1
++  fi
++  rm -f "$staging/.pangrova-archive-list"
++  if [[ -z "$(find "$staging" -type f ! -path "$staging/$archive" -print -quit)" ]] ||
++      ! (cd "$staging" && sha256sum "$archive" > .pangrova-archive-complete); then
++    rm -rf "$staging"
++    popd || exit
++    return 1
++  fi
++  # Publish only a successfully downloaded and extracted source tree.
++  if [[ -e "$destination" ]]; then
++    ${SUDO} rm -rf "$destination" || { rm -rf "$staging"; popd || exit; return 1; }
++  fi
++  mv "$staging" "$destination" || { rm -rf "$staging"; popd || exit; return 1; }
+   popd || exit
+ }
+ 

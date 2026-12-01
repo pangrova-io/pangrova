@@ -14,7 +14,7 @@ import java.util.Set;
 public record MultipartReceipt(FileLocation location, String uploadId, long totalBytes, long partSize,
         long expiresAtEpochMillis, String contentType, List<MultipartPart> parts,
         boolean completionAttempted, Integer partAttempted, MultipartSourceManifest sourceManifest) {
-    private static final int MAX_JSON_BYTES = 32 * 1024 * 1024;
+    public static final int MAX_JSON_BYTES = 32 * 1024 * 1024;
     private static final Set<String> FIELDS = Set.of("location", "uploadId", "totalBytes", "partSize",
             "expiresAtEpochMillis", "contentType", "parts", "completionAttempted", "partAttempted", "sourceManifest");
 

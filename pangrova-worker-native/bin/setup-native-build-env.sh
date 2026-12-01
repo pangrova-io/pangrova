@@ -723,6 +723,11 @@ prepare_velox_dependencies() {
       git apply --check "$archive_patch"
       git apply "$archive_patch"
     fi
+    local verified_archive_patch="$PANGROVA_BOOTSTRAP_SCRIPT_DIR/../patches/velox-verified-dependency-archives.patch"
+    if ! git apply --reverse --check "$verified_archive_patch" >/dev/null 2>&1; then
+      git apply --check "$verified_archive_patch"
+      git apply "$verified_archive_patch"
+    fi
     if [[ "$PANGROVA_PRODUCTION_BUILD" == "ON" ]]; then
       local boost_patch="$PANGROVA_BOOTSTRAP_SCRIPT_DIR/../patches/velox-linux-production-pic-boost.patch"
       if ! git apply --reverse --check "$boost_patch" >/dev/null 2>&1; then

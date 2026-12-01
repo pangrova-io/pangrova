@@ -256,3 +256,7 @@ V214 records the exact joined Stage task witness atomically with the original
 result close. It retains the current candidate's original issuance, verified
 immutable revision and the selected retained CAS winner, without marking a
 governed FILE receipt joined or enabling child writes or physical GC.
+
+V215 atomically enrolls the exclusive empty Paimon root and exact SDK-authored
+immutable initial schema URI, bytes and digest. Accepted membership must retain
+that declaration.

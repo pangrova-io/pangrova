@@ -206,7 +206,8 @@ public final class InMemoryMaterializationRepository implements MaterializationR
                         value.trigger(), value.definitionRevision(), value.baseObjectRevision()));
         var published = findPublishedGeneration(object.id()).map(value -> new MaterializationStatus.PublishedHead(
                 value.id(), value.definitionRevision(), value.refreshKind(), value.physicalTable(),
-                value.publishedAt().orElseThrow(), findDefinition(object.id(), value.definitionRevision()).isPresent()));
+                value.publishedAt().orElseThrow(), findDefinition(object.id(), value.definitionRevision()).isPresent(),
+                value.sourceVector()));
         return new MaterializationStatus(object, findSchedule(object.id()).orElseThrow(), attempt, published);
     }
 

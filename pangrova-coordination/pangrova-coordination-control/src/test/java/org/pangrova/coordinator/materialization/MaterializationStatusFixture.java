@@ -66,7 +66,7 @@ final class MaterializationStatusFixture {
         var reader = new MaterializationStatusReader(repository, access);
         var header = repository.findObject(head.object()).orElseThrow();
         var ctx = context(fixture);
-        TypedRow row = describe(reader, ctx, header);
+        TypedRow row = describe(fixture, access, reader, ctx, header);
         assertThat(row.getString("requested_refresh_mode")).isEqualTo("INCREMENTAL");
         assertThat(row.getString("requested_incremental_strategy")).isEqualTo("AFFECTED_KEY");
         assertThat(row.getString("effective_refresh_kind")).isNull();
@@ -80,7 +80,7 @@ final class MaterializationStatusFixture {
         repository.updateSchedule(schedule.changeTargetLag(new TargetLag(Duration.ofMinutes(15)), Instant.now()),
                 schedule.version());
         assertThat(catalog.registryEpoch(head.object().tenant())).isEqualTo(epoch);
-        TypedRow fresh = describe(reader, ctx, header);
+        TypedRow fresh = describe(fixture, access, reader, ctx, header);
         assertThat(fresh.getLong("schedule_version")).isEqualTo(schedule.version() + 1);
         assertThat(fresh.getString("target_lag")).isEqualTo("PT15M");
         assertThat(fresh.getLong("object_revision")).isEqualTo(row.getLong("object_revision"));
@@ -92,7 +92,7 @@ final class MaterializationStatusFixture {
         var repository = new JdbcMaterializationRepository(fixture.db());
         var header = repository.findObject(head.object()).orElseThrow();
         var reader = new MaterializationStatusReader(repository, access);
-        var row = describe(reader, context(fixture), header);
+        var row = describe(fixture, access, reader, context(fixture), header);
         assertThat(row.getString("requested_refresh_mode")).isEqualTo(RefreshMode.FULL.name());
         assertThat(row.getString("requested_incremental_strategy")).isNull();
         assertThat(row.getLong("definition_revision")).isEqualTo(2L);
@@ -155,7 +155,7 @@ final class MaterializationStatusFixture {
         var reader = new MaterializationStatusReader(repository, access);
         var header = repository.findObject(head.object()).orElseThrow();
         var ctx = context(fixture);
-        TypedRow row = describe(reader, ctx, header);
+        TypedRow row = describe(fixture, access, reader, ctx, header);
         assertThat(row.getString("state")).isEqualTo(suspended ? "SUSPENDED" : "ACTIVE");
         assertThat(row.getString("schedule_state")).isEqualTo(suspended ? "SUSPENDED" : "ACTIVE");
         assertThat(row.getBoolean("published_readable")).isTrue();
@@ -170,13 +170,17 @@ final class MaterializationStatusFixture {
         return new StatementExecutionContext(null, fixture.actor().queryId(), fixture.actor());
     }
 
-    private static TypedRow describe(MaterializationStatusReader reader, StatementExecutionContext context,
+    private static TypedRow describe(AffectedKeyInsertReadFenceIntegrationTest.Fixture fixture,
+            DynamicRbacAccessControl access, MaterializationStatusReader reader, StatementExecutionContext context,
             MaterializationObject header) {
         var shown = reader.published(context, header.kind(), Optional.empty());
-        var described = reader.describe(context, header.kind(), header.id());
+        var described = reader.describe(context, header.kind(), header.id(), () -> new CoordinatorMaterializationPlanner(
+                fixture.compiler(context.session()), context.session(), fixture.registry(),
+                new JdbcMaterializationCatalog(fixture.db()), header.id().tenant(), access));
         assertThat(shown.columnNames()).containsExactlyElementsOf(described.columnNames());
         assertThat(shown.columnTypes()).isEqualTo(described.columnTypes());
         assertThat(shown.rows()).hasSize(1);
+        assertThat(shown.rows().get(0).getString("source_freshness")).isEqualTo("NOT_OBSERVED");
         assertThat(described.rows()).hasSize(1);
         return described.rows().get(0);
     }

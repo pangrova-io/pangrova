@@ -82,8 +82,16 @@ final class LocalFileReceiptStore implements AutoCloseable {
     }
 
     static FileLock acquire(FileChannel channel) throws IOException {
+        return acquire(channel, false);
+    }
+
+    static FileLock acquireShared(FileChannel channel) throws IOException {
+        return acquire(channel, true);
+    }
+
+    private static FileLock acquire(FileChannel channel, boolean shared) throws IOException {
         try {
-            FileLock lock = channel.tryLock();
+            FileLock lock = channel.tryLock(0, Long.MAX_VALUE, shared);
             if (lock == null) throw new IOException("FILE local data or receipt is already owned");
             return lock;
         } catch (OverlappingFileLockException busy) {
@@ -97,6 +105,12 @@ final class LocalFileReceiptStore implements AutoCloseable {
     }
 
     private String read() throws IOException {
+        return readExact(path, maxBytes);
+    }
+
+    /** Read an immutable caller-supplied receipt without creating or mutating any local file. */
+    static String readExact(Path path, int maxBytes) throws IOException {
+        if (maxBytes < 1 || maxBytes == Integer.MAX_VALUE) throw new IllegalArgumentException("Invalid receipt bound");
         if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
             throw new IOException("FILE receipt must be an existing regular file");
         }

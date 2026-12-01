@@ -11,7 +11,7 @@ import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.connector.paimon.handle.PaimonOutputTableHandle;
-import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
+import org.pangrova.protocol.catalog.PaimonCatalogFormat.JournalIntent;
 
 import java.io.IOException;
 import java.io.OutputStream;
@@ -190,7 +190,7 @@ public final class PaimonSnapshotCommitPolicy {
     }
 
     /** Bind metadata access by the prospective writer to the original typed handle, before any prepare exists. */
-    public static void verifyPlannedAppend(WriteCommitEntry intent, SourceCatalogDeclaration declaration,
+    public static void verifyPlannedAppend(JournalIntent intent, SourceCatalogDeclaration declaration,
             org.pangrova.protocol.catalog.PaimonRetainedPublication.Root root, long snapshot) {
         var handle = journalHandle(intent, declaration);
         if (!supportsJournal(intent, root.branch()) || !matchesHandle(handle, intent, root.tableUuid(),
@@ -201,7 +201,7 @@ public final class PaimonSnapshotCommitPolicy {
     }
 
     /** Revalidates authoritative journal bytes and catalog-held schema, not a caller's reconstructed handle. */
-    public static void verifyJournalTarget(WriteCommitEntry intent, PaimonCatalogProposal proposal,
+    public static void verifyJournalTarget(JournalIntent intent, PaimonCatalogProposal proposal,
             SourceCatalogDeclaration expected, long schemaId, String schemaFingerprint) {
         var handle = journalHandle(intent, expected);
         var request = JsonSerdeUtil.fromJson(new String(proposal.requestWire(), StandardCharsets.UTF_8),
@@ -217,8 +217,8 @@ public final class PaimonSnapshotCommitPolicy {
         }
     }
 
-    private static PaimonOutputTableHandle journalHandle(WriteCommitEntry intent, SourceCatalogDeclaration expected) {
-        var wire = PaimonWriteLifecycle.parseWriteBinding(intent.writeOutputBinding());
+    private static PaimonOutputTableHandle journalHandle(JournalIntent intent, SourceCatalogDeclaration expected) {
+        var wire = PaimonWriteLifecycle.parseWriteBinding(intent.outputWire());
         var bound = wire.getConnector();
         var catalog = bound.getCatalog();
         var output = bound.getOutputHandle();
@@ -234,12 +234,11 @@ public final class PaimonSnapshotCommitPolicy {
         return PaimonWriteLifecycle.boundHandle(wire);
     }
 
-    private static boolean supportsJournal(WriteCommitEntry intent, String branch) {
-        return "main".equals(branch) && "INSERT".equals(intent.writeMode()) && intent.copyFile() == null
-                && intent.cdcSource() == null;
+    private static boolean supportsJournal(JournalIntent intent, String branch) {
+        return "main".equals(branch) && "INSERT".equals(intent.writeMode()) && intent.ordinary();
     }
 
-    private static boolean matchesHandle(PaimonOutputTableHandle handle, WriteCommitEntry intent,
+    private static boolean matchesHandle(PaimonOutputTableHandle handle, JournalIntent intent,
             UUID tableId, String location, String schemaFingerprint) {
         return handle.tableUuid().equals(tableId.toString()) && handle.tableLocation().equals(location)
                 && handle.targetTable().orElseThrow().toString().equals(intent.tableName())
@@ -247,7 +246,7 @@ public final class PaimonSnapshotCommitPolicy {
                 && handle.baseSnapshotId() == intent.baseSnapshotId();
     }
 
-    private static boolean matchesSnapshot(WriteCommitEntry intent, Head target, PaimonCatalogProposal proposal,
+    private static boolean matchesSnapshot(JournalIntent intent, Head target, PaimonCatalogProposal proposal,
             Snapshot snapshot) {
         return snapshot.version() == 3 && snapshot.id() == target.snapshotId() + 1
                 && intent.commitFingerprint().equals(snapshot.commitUser()) && attests(target, proposal, snapshot);

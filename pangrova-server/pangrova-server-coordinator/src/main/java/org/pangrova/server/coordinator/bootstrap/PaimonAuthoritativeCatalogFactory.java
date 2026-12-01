@@ -1,0 +1,234 @@
+package org.pangrova.server.coordinator.bootstrap;
+
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.connector.api.index.SnapshotPinOwner;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.metadata.api.catalog.CatalogDescriptor;
+import org.pangrova.metadata.api.enums.CatalogState;
+import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
+import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonCatalogAuthority;
+import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonRetainedPublications;
+import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
+import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
+import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
+import org.pangrova.protocol.catalog.PaimonCatalogFormat;
+import org.pangrova.protocol.catalog.PaimonRetainedPublication;
+import org.pangrova.security.api.secret.SecretResolver;
+import org.pangrova.security.secret.resolution.SecretTemplates;
+import org.pangrova.types.value.TypedRow;
+
+import javax.sql.DataSource;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Iterator;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.ServiceLoader;
+import java.util.UUID;
+import java.util.function.Consumer;
+
+/**
+ * Trusted bundled coordinator composition for the sole Paimon catalog authority. Its private calls
+ * are not registered as public DDL, query or Worker routes. The database and credential resolver
+ * are borrowed from the metadata owner; every SDK session owns its own scoped filesystem providers.
+ */
+@Internal
+public final class PaimonAuthoritativeCatalogFactory {
+    private final DataSource data;
+    private final SecretResolver secrets;
+    private final PaimonCatalogFormat format;
+    private final JdbcPaimonCatalogAuthority.Security security;
+    private final JdbcPaimonRetainedPublications retained;
+    private final PostgresCatalogDeploymentRepository catalogs;
+
+    private PaimonAuthoritativeCatalogFactory(DataSource data, SecretResolver secrets,
+            CurrentModelAuthority models, PaimonCatalogFormat format) {
+        this.data = Objects.requireNonNull(data);
+        this.secrets = Objects.requireNonNull(secrets);
+        this.format = Objects.requireNonNull(format);
+        security = new JdbcPaimonCatalogAuthority.Security(new JdbcExecutionTransactionFence(), models,
+                CoordinatorTableWriteAuthority.create(), format::verifyTarget, format::verifyPlannedAppend);
+        retained = new JdbcPaimonRetainedPublications(data);
+        catalogs = new PostgresCatalogDeploymentRepository(data);
+    }
+
+    /** Select the actual bundled format service; no required dependency for a deployment without that plugin. */
+    public static Optional<PaimonAuthoritativeCatalogFactory> discover(DataSource data, SecretResolver secrets,
+            CurrentModelAuthority models, ClassLoader loader) {
+        var installed = ServiceLoader.load(PaimonCatalogFormat.class, loader).stream().toList();
+        if (installed.size() > 1) throw new IllegalStateException("Duplicate authoritative Paimon format services");
+        return installed.isEmpty() ? Optional.empty()
+                : Optional.of(new PaimonAuthoritativeCatalogFactory(data, secrets, models, installed.get(0).get()));
+    }
+
+    /** Select one current descriptor only; no mutable external catalog is opened. */
+    public Catalog open(SourceCatalogDeployment deployment) {
+        var descriptor = current(deployment);
+        CatalogStorageRoutingContract.validateRaw(descriptor.provider(), descriptor.properties());
+        var root = descriptor.properties().getOrDefault("warehouse", "");
+        if (!root.startsWith("s3://") && !root.startsWith("oss://")) {
+            throw new IllegalArgumentException("Expected an exclusive Paimon object-storage warehouse");
+        }
+        return new Catalog(deployment);
+    }
+
+    private CatalogDescriptor current(SourceCatalogDeployment deployment) {
+        var descriptor = catalogs.getCatalogDescriptor(deployment.catalog()).orElseThrow(
+                () -> new IllegalStateException("Authoritative Paimon catalog is unavailable"));
+        if (!"paimon".equals(descriptor.provider()) || descriptor.state() != CatalogState.ACTIVE
+                || !descriptor.incarnationId().equals(deployment.incarnation())
+                || descriptor.revision() != deployment.revision()) {
+            throw new IllegalStateException("Authoritative Paimon catalog deployment changed");
+        }
+        return descriptor;
+    }
+
+    private Map<String, String> resolved(CatalogDescriptor descriptor, String tenant) {
+        var properties = new java.util.HashMap<String, String>();
+        descriptor.properties().forEach((key, value) ->
+                properties.put(key, SecretTemplates.resolve(secrets, value, tenant)));
+        CatalogStorageRoutingContract.validateResolved(descriptor.provider(), descriptor.properties(), properties);
+        return Map.copyOf(properties);
+    }
+
+    public record Created(PaimonRetainedPublication.Root root, UUID revision) {}
+
+    public record Planned(PaimonRetainedPublication.Root root, UUID revision, long snapshot, byte[] outputWire) {
+        public Planned {
+            outputWire = outputWire.clone();
+        }
+
+        @Override public byte[] outputWire() { return outputWire.clone(); }
+    }
+
+    /** Bound to the exact deployment; borrowed by its trusted metadata owner. */
+    public final class Catalog {
+        private final SourceCatalogDeployment deployment;
+        private final JdbcPaimonCatalogAuthority jdbc;
+
+        private Catalog(SourceCatalogDeployment deployment) {
+            this.deployment = deployment;
+            jdbc = new JdbcPaimonCatalogAuthority(data, deployment, security);
+        }
+
+        /**
+         * Post-admission metadata operation, like the managed-source create port. No external object
+         * is registered or adopted. The owner reserves a new physical table root and immutable SDK declaration.
+         */
+        public Created create(String tenant, ConnectorTableMetadata definition) {
+            var descriptor = current(deployment);
+            var name = definition.table();
+            if (!canonicalName(name.schema()) || !canonicalName(name.table())) {
+                throw new IllegalArgumentException("Expected canonical private Paimon table names");
+            }
+            UUID table = UUID.randomUUID();
+            String root = descriptor.properties().get("warehouse").replaceAll("/+$", "") + "/pg-" + table;
+            var seed = format.initialSchema(definition, root);
+            var catalog = resolved(descriptor, tenant);
+            var source = new PaimonRetainedPublication.Root(deployment, tenant, table, "main", name.schema(),
+                    name.table(), format.scope(catalog, root), 0, seed.fingerprint());
+            UUID revision = jdbc.createInitial(source, seed, (declaration, expected) -> {
+                if (!expected.scope().equals(format.scope(declaration.properties(), expected.scope().tableRoot()))) {
+                    throw new SecurityException("Paimon table registration differs from the current catalog route");
+                }
+            });
+            return new Created(source, revision);
+        }
+
+        /** Planning after ordinary metadata authorization; the existing journal seals these exact output bytes. */
+        public Planned planAppend(String tenant, UUID table) {
+            var input = jdbc.planningInput(tenant, table);
+            if (!input.root().scope().equals(format.scope(input.declaration().properties(),
+                    input.root().scope().tableRoot()))) {
+                throw new SecurityException("Paimon planned source differs from its immutable route");
+            }
+            byte[] wire = format.planOutput(input.declaration(), input.root(), input.snapshot(), input.seed());
+            return new Planned(input.root(), input.revision(), input.snapshot(), wire);
+        }
+
+        /** Actual SDK writer with original journal authority; cannot choose its own schema or parent. */
+        public PaimonRetainedPublication append(ExecutionAnchor owner, UUID table, Iterator<TypedRow> rows,
+                Path drafts) throws Exception {
+            var input = jdbc.appendInput(owner, table);
+            if (input.replay()) throw new IllegalStateException("Paimon append is already prepared; replay it");
+            format.requireSeedOutput(input.intent(), input.seed());
+            var authority = jdbc.session(owner);
+            var plan = input.plan();
+            format.append(plan, input.seed(), rows, authority, resolved(current(deployment),
+                    plan.root().tenant()), drafts, request -> jdbc.publishPrepared(owner, request));
+            return jdbc.committedPublication(owner, plan);
+        }
+
+        /** Uncertain replies replay the original sealed bytes; no schema, rows, provider or fresh write. */
+        public PaimonRetainedPublication replay(ExecutionAnchor owner, UUID table) throws Exception {
+            var input = jdbc.appendInput(owner, table);
+            if (!input.replay()) throw new IllegalStateException("No Paimon prepared append to replay");
+            format.requireSeedOutput(input.intent(), input.seed());
+            var authority = jdbc.session(owner);
+            if (!format.retry(input.plan(), authority.preparations(),
+                    request -> jdbc.publishPrepared(owner, request))) {
+                throw new IllegalStateException("Paimon original catalog parent changed");
+            }
+            return jdbc.committedPublication(owner, input.plan());
+        }
+
+        /** Explicit durable owner admission. It grants no GC or Native execution authority. */
+        public void pin(PaimonRetainedPublication publication, SnapshotPinOwner owner) {
+            requireDeployment(publication.root().deployment());
+            requireEnrolled(publication.root());
+            retained.pin(publication, owner);
+        }
+
+        public void revoke(PaimonRetainedPublication publication, SnapshotPinOwner owner) {
+            requireDeployment(publication.root().deployment());
+            retained.revoke(publication, owner);
+        }
+
+        /** Reopen by the exact durable reference and existing owner, never the current same-name table. */
+        public void read(PaimonRetainedPublication.Reference reference, SnapshotPinOwner owner,
+                Consumer<TypedRow> consumer) throws Exception {
+            requireDeployment(reference.deployment());
+            var publication = retained.restore(reference, owner);
+            requireEnrolled(publication.root());
+            if (publication.memberCount() > PaimonRetainedPublication.MAX_SDK_INVENTORY_OBJECTS) {
+                throw new IllegalStateException("Paimon retained membership exceeds SDK limits");
+            }
+            var accepted = retained.acceptedRequest(publication, owner);
+            var members = new ArrayList<CatalogObjectMembership.Receipt>();
+            long bytes = 0;
+            while (members.size() < publication.memberCount()) {
+                var page = retained.members(publication, owner, members.size(), 256);
+                if (page.isEmpty()) throw new IllegalStateException("Paimon retained membership is incomplete");
+                for (var receipt : page) {
+                    bytes += PaimonRetainedPublication.sdkIdentityBytes(receipt);
+                    if (bytes > PaimonRetainedPublication.MAX_SDK_IDENTITY_BYTES) {
+                        throw new IllegalStateException("Paimon retained membership exceeds its identity budget");
+                    }
+                    members.add(receipt);
+                }
+            }
+            format.read(accepted, members.iterator(), resolved(current(deployment), publication.root().tenant()),
+                    proof -> retained.validate(proof, owner), consumer);
+        }
+
+        private void requireEnrolled(PaimonRetainedPublication.Root expected) {
+            // The head lookup proves immutable enrollment only, not which snapshot to read.
+            var enrolled = jdbc.planningInput(expected.tenant(), expected.tableUuid());
+            if (!expected.equals(enrolled.root())) {
+                throw new IllegalStateException("Paimon retained root has no exact authoritative enrollment");
+            }
+        }
+
+        private void requireDeployment(SourceCatalogDeployment expected) {
+            if (!deployment.equals(expected)) throw new SecurityException("Paimon retained deployment differs");
+        }
+    }
+
+    private static boolean canonicalName(String value) {
+        return value != null && value.matches("[A-Za-z_][A-Za-z0-9_]{0,127}");
+    }
+}

@@ -1,12 +1,7 @@
-package org.pangrova.connector.paimon;
+package org.pangrova.protocol.catalog;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.file.ExactObjectRevision;
-import org.pangrova.protocol.catalog.CatalogObjectMembership;
-import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
-import org.pangrova.protocol.catalog.PaimonCatalogProposal;
-import org.pangrova.protocol.catalog.PaimonRetainedPublication;
-import org.pangrova.protocol.catalog.PaimonStagedObject;
 
 import java.util.List;
 import java.util.Objects;

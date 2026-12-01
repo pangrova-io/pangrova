@@ -132,7 +132,7 @@ class CliFileDownloadTest {
         try (var fixture = new RangeFixture(confirmed + tailLength, tail)) {
             var observed = process(fixture, directory, "--file-action", "stat", "--file-path", OBJECT);
             assertThat(observed.status()).isZero();
-            var version = JsonMapperFactory.create().readValue(observed.stdout(), FileVersion.class);
+            var version = FileVersion.fromJson(observed.stdout());
             assertThat(version.size()).isEqualTo(confirmed + tailLength);
             try (var output = FileChannel.open(target, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
                 output.position(confirmed - 1).write(ByteBuffer.wrap(new byte[]{0}));

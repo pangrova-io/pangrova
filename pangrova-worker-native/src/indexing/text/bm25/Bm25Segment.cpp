@@ -139,15 +139,20 @@ void addPostingContribution(double& score, const Bm25Posting& posting,
   }
 }
 
+template <bool Filtered>
 std::vector<Bm25SearchResult> searchSinglePosting(
     const PostingCursor& cursor, const std::vector<Bm25Posting>& postings,
     const std::vector<uint32_t>& lengths, uint64_t limit,
-    double k1, double b, double average_length, std::span<const uint64_t> row_positions) {
+    double k1, double b, double average_length, std::span<const uint64_t> row_positions,
+    std::span<const uint8_t> document_eligibility) {
   PostingTopK top(limit, row_positions);
   // Each document appears once in this sorted term stream. No window scratch
   // or second pass over touched rows is required before bounded Top-K.
   for (uint64_t offset = cursor.offset; offset < cursor.end; ++offset) {
     const auto& posting = postings.at(offset);
+    if constexpr (Filtered) {
+      if (!document_eligibility[posting.document]) continue;
+    }
     double score = 0.0;
     addPostingContribution(score, posting, cursor.idf, k1,
         normalizedLength(lengths.at(posting.document), b, average_length));
@@ -156,11 +161,12 @@ std::vector<Bm25SearchResult> searchSinglePosting(
   return top.finish();
 }
 
-template <bool ReuseNormalization>
+template <bool ReuseNormalization, bool Filtered>
 std::vector<Bm25SearchResult> searchPostingWindows(
     std::vector<PostingCursor> cursors, const std::vector<Bm25Posting>& postings,
     const std::vector<uint32_t>& lengths, uint64_t limit,
-    double k1, double b, double average_length, std::span<const uint64_t> row_positions) {
+    double k1, double b, double average_length, std::span<const uint64_t> row_positions,
+    std::span<const uint8_t> document_eligibility) {
   constexpr size_t kDocumentWindow = 4096;
   const size_t window_size = std::min(kDocumentWindow, lengths.size());
   std::vector<double> scores(window_size);
@@ -184,6 +190,9 @@ std::vector<Bm25SearchResult> searchPostingWindows(
       for (; cursor.offset < cursor.end; ++cursor.offset) {
         const auto& posting = postings.at(cursor.offset);
         if (posting.document >= end) break;
+        if constexpr (Filtered) {
+          if (!document_eligibility[posting.document]) continue;
+        }
         const uint32_t index = posting.document - begin;
         if (!present[index]) {
           present[index] = 1;
@@ -280,7 +289,7 @@ std::span<const uint64_t> physicalRankKeys(
   return increasing ? std::span<const uint64_t>{} : row_positions;
 }
 
-template <typename VisitTerms>
+template <bool Filtered, typename VisitTerms>
 std::vector<Bm25SearchResult> searchWithWeights(
     const std::vector<Bm25Segment::TermEntry>& dictionary,
     const std::vector<Bm25Posting>& postings,
@@ -290,6 +299,7 @@ std::vector<Bm25SearchResult> searchWithWeights(
     bool query_empty,
     uint64_t limit,
     std::span<const uint64_t> row_positions,
+    std::span<const uint8_t> document_eligibility,
     VisitTerms visit_terms) {
   if (limit == 0) {
     throw std::invalid_argument("BM25 search parameters are outside safe bounds");
@@ -329,20 +339,19 @@ std::vector<Bm25SearchResult> searchWithWeights(
   });
   if (cursors.empty()) return {};
   if (cursors.size() == 1) {
-    return searchSinglePosting(cursors.front(), postings, lengths,
-        limit, scoring.k1, scoring.b, scoring.average_length, row_positions);
+    return searchSinglePosting<Filtered>(cursors.front(), postings, lengths,
+        limit, scoring.k1, scoring.b, scoring.average_length, row_positions, document_eligibility);
   }
   uint64_t matching_postings = 0;
   for (const auto& cursor : cursors) matching_postings += cursor.end - cursor.offset;
-  // At least four contributions per possible document prove high overlap
-  // independently of distribution; only then reuse <=32 KiB normalization.
+  // Preserve the existing bounded normalization decision and arithmetic order.
   constexpr uint64_t kNormalizationReuseMultiplicity = 4;
   if (matching_postings / lengths.size() >= kNormalizationReuseMultiplicity) {
-    return searchPostingWindows<true>(std::move(cursors), postings, lengths,
-        limit, scoring.k1, scoring.b, scoring.average_length, row_positions);
+    return searchPostingWindows<true, Filtered>(std::move(cursors), postings, lengths,
+        limit, scoring.k1, scoring.b, scoring.average_length, row_positions, document_eligibility);
   }
-  return searchPostingWindows<false>(std::move(cursors), postings, lengths,
-      limit, scoring.k1, scoring.b, scoring.average_length, row_positions);
+  return searchPostingWindows<false, Filtered>(std::move(cursors), postings, lengths,
+      limit, scoring.k1, scoring.b, scoring.average_length, row_positions, document_eligibility);
 }
 
 struct Header final {
@@ -640,14 +649,40 @@ std::vector<Bm25SearchResult> Bm25Segment::searchPhysicalRows(
     Bm25PreparedQuery& query,
     uint64_t limit,
     std::span<const uint64_t> row_positions) const {
+  return searchPrepared<false>(query, limit, row_positions, {});
+}
+
+std::vector<Bm25SearchResult> Bm25Segment::searchEligiblePhysicalRows(
+    Bm25PreparedQuery& query,
+    uint64_t limit,
+    std::span<const uint64_t> row_positions,
+    std::span<const uint8_t> document_eligibility) const {
+  if (document_eligibility.size() != document_lengths_.size()) {
+    throw std::invalid_argument("BM25 eligibility count differs from document count");
+  }
+  bool all_eligible = true;
+  for (auto membership : document_eligibility) {
+    if (membership > 1) throw std::invalid_argument("BM25 eligibility must contain only 0 or 1");
+    all_eligible &= membership != 0;
+  }
+  if (all_eligible) return searchPrepared<false>(query, limit, row_positions, {});
+  return searchPrepared<true>(query, limit, row_positions, document_eligibility);
+}
+
+template <bool Filtered>
+std::vector<Bm25SearchResult> Bm25Segment::searchPrepared(
+    Bm25PreparedQuery& query,
+    uint64_t limit,
+    std::span<const uint64_t> row_positions,
+    std::span<const uint8_t> document_eligibility) const {
   if (!query.corpus_) {
     throw std::invalid_argument("BM25 prepared query has no retained corpus statistics");
   }
   const auto keys = physicalRankKeys(document_lengths_.size(), row_positions);
-  return searchWithWeights(terms_, postings_, document_lengths_, total_document_length_,
+  return searchWithWeights<Filtered>(terms_, postings_, document_lengths_, total_document_length_,
       CorpusScoring{query.document_count_, query.total_document_length_,
           query.average_length_, query.k1_, query.b_},
-      query.terms_.empty(), limit, keys,
+      query.terms_.empty(), limit, keys, document_eligibility,
       [&](auto append, auto reserve) {
         reserve(query.terms_.size());
         for (auto& term : query.terms_) {
@@ -672,10 +707,10 @@ std::vector<Bm25SearchResult> Bm25Segment::searchRanked(
     const Bm25CorpusStats& corpus_stats,
     std::span<const uint64_t> row_positions) const {
   // Retain lazy corpus lookup for one source object (including absent terms).
-  return searchWithWeights(terms_, postings_, document_lengths_, total_document_length_,
+  return searchWithWeights<false>(terms_, postings_, document_lengths_, total_document_length_,
       CorpusScoring{corpus_stats.documentCount(), corpus_stats.totalDocumentLength(),
           corpus_stats.documentCount() == 0 ? 0.0 : corpus_stats.averageDocumentLength(), k1, b},
-      query_tokens.empty(), limit, row_positions,
+      query_tokens.empty(), limit, row_positions, {},
       [&](auto append, auto reserve) {
         visitUniqueQueryTerms(query_tokens, [&](const std::string& term) {
           append(term, [&] { return corpusTermWeight(corpus_stats, term); });

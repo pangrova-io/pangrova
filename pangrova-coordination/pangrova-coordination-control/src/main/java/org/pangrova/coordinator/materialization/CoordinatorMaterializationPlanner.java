@@ -16,6 +16,9 @@ import java.util.stream.IntStream;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.materialization.api.domain.DefinitionFingerprint;
+import org.pangrova.materialization.api.domain.DefinitionRevision;
+import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
+import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.materialization.api.domain.ColumnDefinition;
 import org.pangrova.materialization.api.domain.Dependency;
 import org.pangrova.materialization.api.enums.DependencyKind;
@@ -116,6 +119,89 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
                 policies,
                 supportedRefreshKinds(planned, snapshots.keySet(), fullOnlySources, alignment),
                 alignment);
+    }
+
+    /**
+     * Observes one current complete source under the original definition's authenticated context.
+     * This is metadata observation only, not a new execution or a substitute for an exact pin.
+     */
+    Optional<SourceVector> observeExactCurrent(DefinitionRevision definition,
+            org.pangrova.materialization.api.enums.MaterializationKind kind, SourceVector published) {
+        var actor = session.userIdentity();
+        if (actor == null || !actor.principal().equals(definition.definer().name())
+                || !actor.groups().equals(definition.definerGroups())
+                || !session.sessionProperties().equals(definition.sessionProperties())
+                || !definition.object().tenant().equals(tenant) || session.internalMaterializationExecution()
+                || !session.sourceSnapshots().isEmpty() || !session.sourceIncrementalRanges().isEmpty()
+                || session.snapshotReadFence().isPresent() || !definition.dependencies().isEmpty()
+                || published.canonicalVersion() != VECTOR_VERSION || published.snapshots().size() != 1
+                || !definition.sources().equals(published.snapshots().keySet())) {
+            return Optional.empty();
+        }
+        SourceRef source = definition.sources().iterator().next();
+        SourceSnapshotRef previous = published.snapshotOf(source).orElseThrow();
+        try {
+            return observeCurrentSource(definition, kind, source, previous, actor);
+        } catch (MaterializationSourceException | PangrovaException | IllegalStateException unavailable) {
+            return Optional.empty();
+        }
+    }
+
+    private Optional<SourceVector> observeCurrentSource(DefinitionRevision definition,
+            org.pangrova.materialization.api.enums.MaterializationKind kind, SourceRef source,
+            SourceSnapshotRef previous, UserIdentity actor) {
+        accessControl.checkCanSelectFromTable(actor, source.catalog(), source.schema(), source.table());
+        accessControl.checkCanReadTableMetadata(actor, source.catalog(), source.schema(), source.table());
+        var deployment = RetainedCatalogDeployment.open(catalogs, source.catalog(), tenant.value());
+        var provider = provider(source, source.connectorId());
+        if (!provider.recognizesExactReadToken(previous)) {
+            return Optional.empty();
+        }
+        var connectorSession = SessionContextConverter.toConnectorSession(session);
+        var planned = compiler.forSession(connectorSession).compileDefinitionQuery(definition.sql());
+        var selected = exactCurrentSelection(definition, source, planned);
+        if (selected.isEmpty()) {
+            return Optional.empty();
+        }
+        var read = selected.orElseThrow();
+        var request = new PlanningRequest(definition.object(), kind, definition.sql(), definition.definer(),
+                definition.definerGroups(), definition.revision(), definition.sessionProperties());
+        String policy = policyFingerprint(source, request, planned);
+        if (!policy.equals(previous.policyFingerprint())
+                || !policy.equals(definition.policySnapshot().fingerprints().get(source))) {
+            return Optional.empty();
+        }
+        var prior = provider.describe(source, tenant.value(), previous.snapshotToken(), policy);
+        var current = provider.describeExactSelected(source, tenant.value(), read, policy);
+        if (!prior.snapshotToken().equals(previous.snapshotToken()) || !prior.hasSameShape(previous)
+                || !current.hasSameShape(previous) || !provider.recognizesExactReadToken(current)) {
+            return Optional.empty();
+        }
+        var metadata = catalogs.metadataForQuery(source.catalog(), connectorSession);
+        if (!read.statisticsVersion().equals(metadata.observeVersion(connectorSession, read.handle()))
+                || !policy.equals(policyFingerprint(source, request, planned))) {
+            return Optional.empty();
+        }
+        accessControl.checkCanReadTableMetadata(actor, source.catalog(), source.schema(), source.table());
+        deployment.verifyCurrent();
+        return Optional.of(new SourceVector(Map.of(source, current), VECTOR_VERSION));
+    }
+
+    private Optional<org.pangrova.connector.api.metadata.table.ConnectorReadSelection> exactCurrentSelection(
+            DefinitionRevision definition, SourceRef source, PlannedQuery planned) {
+        if (!planned.isResultCacheSafe() || !outputSchema(planned).equals(definition.outputSchema())
+                || !planned.effectivePlanDigest().equals(definition.binding().planFingerprint())
+                || planned.splitSources().size() != 1) {
+            return Optional.empty();
+        }
+        var descriptor = planned.splitSources().get(0);
+        if (!source.catalog().equals(descriptor.catalogName()) || !source.schema().equals(descriptor.schemaName())
+                || !source.table().equals(descriptor.tableName())) {
+            return Optional.empty();
+        }
+        // Statistics version is present only for a complete unqualified current table selection.
+        return descriptor.readBinding().filter(read -> read.state() == ReadSnapshotState.SNAPSHOT
+                && read.statisticsVersion().isPresent() && read.schemaIdentity().isPresent());
     }
 
     /**

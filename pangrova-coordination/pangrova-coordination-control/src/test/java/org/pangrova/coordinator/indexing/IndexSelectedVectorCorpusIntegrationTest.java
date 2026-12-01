@@ -17,14 +17,8 @@ import org.apache.iceberg.parquet.Parquet;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.pangrova.connector.api.metadata.Constraint;
-import org.pangrova.connector.api.metadata.DynamicFilter;
-import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
-import org.pangrova.connector.api.transaction.ConnectorTransactionHandle;
 import org.pangrova.connector.iceberg.IcebergConnector;
-import org.pangrova.coordinator.task.TestConnectorQuery;
-import org.pangrova.protocol.source.CanonicalConnectorSplit;
 import org.pangrova.protocol.v2.DataSplit;
 
 import java.io.BufferedWriter;
@@ -32,7 +26,6 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
@@ -69,10 +62,10 @@ class IndexSelectedVectorCorpusIntegrationTest {
                 append(table, object, OBJECT_ROWS[object], expected);
             }
             var connector = new IcebergConnector("cat", catalog, new HadoopFileIO(conf), Set.of());
-            var selected = select(connector, "retained-corpus");
+            var selected = SelectedIcebergCorpus.capture(connector, TABLE, "retained-corpus");
             assertThat(selected.objects()).hasSize(OBJECT_ROWS.length);
             append(table, OBJECT_ROWS.length, 80, expected);
-            var current = select(connector, "later-corpus");
+            var current = SelectedIcebergCorpus.capture(connector, TABLE, "later-corpus");
             assertThat(current.snapshot()).isNotEqualTo(selected.snapshot());
             assertThat(current.objects()).hasSize(selected.objects().size() + 1);
             assertThat(current.objects().stream().map(DataSplit::getDataObjectId).toList())
@@ -116,49 +109,11 @@ class IndexSelectedVectorCorpusIntegrationTest {
                 .withRecordCount(rows).withFileSizeInBytes(table.io().newInputFile(path).getLength()).build()).commit();
     }
 
-    private record Selected(String identity, long snapshot, List<DataSplit> objects) {}
-
-    private static Selected select(IcebergConnector connector, String queryId) throws Exception {
-        var query = new TestConnectorQuery(queryId, "quality-review", "quality-review", Map.of());
-        var session = query.session("cat", "db");
-        var metadata = connector.getMetadata(session);
-        metadata.beginQuery(query.authority());
-        try {
-            var selection = metadata.bindRead(session, metadata.getPhysicalTableHandle(session, TABLE));
-            assertThat(selection.sourceIdentity()).isNotBlank();
-            long snapshot = selection.snapshotId().orElseThrow();
-            List<DataSplit> objects = new ArrayList<>();
-            var planned = connector.getSplitManager().getBoundSplits(ConnectorTransactionHandle.empty(),
-                    session, metadata, selection, DynamicFilter.ALL, Constraint.EMPTY, SplitPlanningBudget.standard());
-            try {
-                while (!planned.isFinished()) {
-                    for (var split : planned.getNextBatch(100)) {
-                        var canonical = CanonicalConnectorSplit.from(split);
-                        assertThat(canonical.getSourceSnapshot()).isEqualTo(Long.toString(snapshot));
-                        assertThat(canonical.getDataObjectId()).isNotBlank();
-                        assertThat(canonical.getStartOffset()).isZero();
-                        assertThat(canonical.getFileDetail().getIceberg().getDeleteFilesCount()).isZero();
-                        objects.add(canonical);
-                    }
-                }
-            } finally {
-                planned.close();
-            }
-            objects.sort(Comparator.comparing(DataSplit::getDataObjectId));
-            assertThat(objects.stream().map(DataSplit::getDataObjectId)).doesNotHaveDuplicates();
-            return new Selected(selection.sourceIdentity(), snapshot, List.copyOf(objects));
-        } finally {
-            query.seal();
-            metadata.cleanupQuery(query.authority());
-            query.retire();
-        }
-    }
-
     private record Row(long position, List<Float> coordinates) {}
 
     private record ObjectRows(String object, long physicalRows, List<Row> eligible) {}
 
-    private static List<ObjectRows> readSelected(Table table, Selected selected,
+    private static List<ObjectRows> readSelected(Table table, SelectedIcebergCorpus selected,
                                                  Map<String, List<Row>> expected) throws Exception {
         List<ObjectRows> result = new ArrayList<>();
         Set<String> seen = new HashSet<>();
@@ -185,7 +140,7 @@ class IndexSelectedVectorCorpusIntegrationTest {
         return List.copyOf(result);
     }
 
-    private static void writeCorpus(Path path, Selected selected, List<ObjectRows> corpus) throws Exception {
+    private static void writeCorpus(Path path, SelectedIcebergCorpus selected, List<ObjectRows> corpus) throws Exception {
         try (BufferedWriter out = Files.newBufferedWriter(path, StandardCharsets.UTF_8)) {
             out.write("selected " + hex(selected.identity()) + " " + selected.snapshot() + " " + DIMENSION
                     + " " + corpus.size() + "\n");

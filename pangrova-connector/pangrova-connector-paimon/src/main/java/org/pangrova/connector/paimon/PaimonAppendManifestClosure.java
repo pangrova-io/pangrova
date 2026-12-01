@@ -96,7 +96,7 @@ final class PaimonAppendManifestClosure {
         if (s.version() != 3 || s.commitKind() != Snapshot.CommitKind.APPEND || !table.primaryKeys().isEmpty()
                 || s.changelogManifestList() != null || s.changelogManifestListSize() != null
                 || s.indexManifest() != null || s.statistics() != null
-                || table.schema().id() != s.schemaId() || !ordinarySchema()
+                || table.schema().id() != s.schemaId() || !ordinarySchema(table.rowType())
                 || !table.schemaManager().toSchemaPath(s.schemaId()).equals(new org.apache.paimon.schema.SchemaManager(
                         reader, table.location(), "main").toSchemaPath(s.schemaId()))) {
             throw unsupported();
@@ -109,8 +109,8 @@ final class PaimonAppendManifestClosure {
         readList(s.deltaManifestList(), s.deltaManifestListSize());
     }
 
-    private boolean ordinarySchema() {
-        return table.rowType().getFields().stream().allMatch(f -> switch (f.type().getTypeRoot()) {
+    static boolean ordinarySchema(org.apache.paimon.types.RowType rowType) {
+        return rowType.getFields().stream().allMatch(f -> switch (f.type().getTypeRoot()) {
             case CHAR, VARCHAR, BOOLEAN, BINARY, VARBINARY, DECIMAL, TINYINT, SMALLINT, INTEGER, BIGINT, FLOAT,
                     DOUBLE, DATE, TIME_WITHOUT_TIME_ZONE, TIMESTAMP_WITHOUT_TIME_ZONE,
                     TIMESTAMP_WITH_LOCAL_TIME_ZONE -> true;

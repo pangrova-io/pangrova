@@ -124,10 +124,26 @@ class Bm25Segment final {
       uint64_t limit,
       std::span<const uint64_t> row_positions) const;
 
+  // Qualified filter-before-Top-K: one explicit 0/1 membership byte for
+  // every indexed document ordinal from the exact source eligibility owner.
+  // Corpus weights remain those of the retained full snapshot (not the mask).
+  std::vector<Bm25SearchResult> searchEligiblePhysicalRows(
+      Bm25PreparedQuery& query,
+      uint64_t limit,
+      std::span<const uint64_t> row_positions,
+      std::span<const uint8_t> document_eligibility) const;
+
   uint64_t documentCount() const;
   uint64_t residentBytes() const;
 
  private:
+  template <bool Filtered>
+  std::vector<Bm25SearchResult> searchPrepared(
+      Bm25PreparedQuery& query,
+      uint64_t limit,
+      std::span<const uint64_t> row_positions,
+      std::span<const uint8_t> document_eligibility) const;
+
   std::vector<Bm25SearchResult> searchRanked(
       const std::vector<std::string>& query_tokens,
       uint64_t limit,

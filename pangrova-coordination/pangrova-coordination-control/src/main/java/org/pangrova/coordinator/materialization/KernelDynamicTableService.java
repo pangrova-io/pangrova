@@ -194,7 +194,7 @@ public final class KernelDynamicTableService {
     public StatementResult describe(DescribeDynamicTableStatement statement,
             StatementExecutionContext context) {
         MaterializationId object = object(statement.name(), context);
-        return kernels.statusReader().describe(context, MaterializationKind.DYNAMIC_TABLE, object);
+        return kernels.describeStatus(context, MaterializationKind.DYNAMIC_TABLE, object);
     }
 
     static RefreshMode refreshMode(CreateDynamicTableStatement statement) {

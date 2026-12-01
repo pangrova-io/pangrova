@@ -1,0 +1,223 @@
+package org.pangrova.connector.paimon;
+
+import org.apache.paimon.Snapshot;
+import org.apache.paimon.catalog.SnapshotCommit;
+import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.partition.PartitionStatistics;
+import org.apache.paimon.rest.requests.CommitTableRequest;
+import org.apache.paimon.schema.SchemaValidation;
+import org.apache.paimon.schema.TableSchema;
+import org.apache.paimon.utils.JsonSerdeUtil;
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
+import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
+import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
+import org.pangrova.connector.paimon.read.PaimonRowExtractor;
+import org.pangrova.connector.paimon.schema.PaimonSchemaBuilder;
+import org.pangrova.connector.paimon.write.PaimonRowConverter;
+import org.pangrova.filesystem.api.object.ObjectStoreProviders;
+import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
+import org.pangrova.protocol.catalog.PaimonAppendAuthority;
+import org.pangrova.protocol.catalog.PaimonCatalogCommit;
+import org.pangrova.protocol.catalog.PaimonCatalogFormat;
+import org.pangrova.protocol.catalog.PaimonCatalogProposal;
+import org.pangrova.protocol.catalog.PaimonInitialSchema;
+import org.pangrova.protocol.catalog.PaimonRetainedPublication;
+import org.pangrova.protocol.catalog.PaimonStagedObject;
+import org.pangrova.types.value.TypedRow;
+
+import java.nio.file.Path;
+import java.util.HashMap;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.function.Consumer;
+
+/** Private bundled format service. Does not open the mutable public SDK catalog or qualify a Native route. */
+@Internal
+public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
+    private static final Set<String> OPTIONS = Set.of("partition-by", "bucket", "file.format",
+            "manifest.merge-min-count");
+    private static final PaimonCatalogAppendSession.Limits LIMITS = new PaimonCatalogAppendSession.Limits(
+            256L * 1024 * 1024, PaimonWriteStage.MAX_SPOOL_BYTES, 64L * 1024 * 1024,
+            4096, PaimonRetainedPublication.MAX_SDK_INVENTORY_OBJECTS,
+            PaimonRetainedPublication.MAX_SDK_INVENTORY_OBJECTS, PaimonRetainedPublication.MAX_SDK_IDENTITY_BYTES);
+
+    @Override public PaimonInitialSchema initialSchema(ConnectorTableMetadata definition, String tableRoot) {
+        if (definition.typedColumns().isEmpty() || !definition.columns().equals(
+                definition.typedColumns().stream().map(ConnectorTableMetadata.Column::name).toList())
+                || !definition.fileColumns().isEmpty() || !OPTIONS.containsAll(definition.properties().keySet())) {
+            throw new IllegalArgumentException("Authoritative Paimon supports only ordinary append table declarations");
+        }
+        var options = new HashMap<>(definition.properties());
+        options.putIfAbsent("bucket", "-1");
+        options.putIfAbsent("file.format", "parquet");
+        // Keep the private qualification to the actually proved append-only Parquet layout.
+        if (!"-1".equals(options.get("bucket")) || !"parquet".equals(options.get("file.format"))) {
+            throw new IllegalArgumentException("Expected the qualified ordinary Paimon Parquet layout");
+        }
+        var declaration = new ConnectorTableMetadata(definition.table(), definition.columns(),
+                definition.typedColumns(), options);
+        var schema = TableSchema.create(0, PaimonSchemaBuilder.buildPaimonSchema(declaration));
+        requireInitial(schema);
+        String json = JsonSerdeUtil.toJson(schema);
+        String objectUri = new org.apache.paimon.schema.SchemaManager(null,
+                new org.apache.paimon.fs.Path(tableRoot), "main").toSchemaPath(schema.id()).toString();
+        return new PaimonInitialSchema(PaimonTableIdentity.schemaFingerprint(schema), objectUri, json,
+                Sha256Digests.sha256Hex(json));
+    }
+
+    private static void requireInitial(TableSchema schema) {
+        SchemaValidation.validateTableSchema(schema);
+        if (schema.id() != 0 || schema.fields().isEmpty() || !schema.primaryKeys().isEmpty()
+                || !"parquet".equals(schema.options().get("file.format"))
+                || !"-1".equals(schema.options().get("bucket"))
+                || !PaimonAppendManifestClosure.ordinarySchema(schema.logicalRowType())) {
+            throw new IllegalArgumentException("Initial Paimon declaration is outside the qualified append cohort");
+        }
+    }
+
+    @Override public CatalogObjectMembership.Scope scope(Map<String, String> catalog, String tableRoot) {
+        var location = PaimonObjectStoreCatalog.retainedRoute(catalog, tableRoot);
+        return new CatalogObjectMembership.Scope(location.revisionScopeSha256(), tableRoot);
+    }
+
+    @Override public byte[] planOutput(SourceCatalogDeclaration declaration, PaimonRetainedPublication.Root root,
+            long snapshot, PaimonInitialSchema seed) {
+        var schema = TableSchema.fromJson(seed.json());
+        requireInitial(schema);
+        var options = new org.apache.paimon.CoreOptions(org.apache.paimon.options.Options.fromMap(schema.options()));
+        var allocation = java.util.UUID.randomUUID();
+        String suffix = "pg-" + allocation + "-";
+        var handle = new org.pangrova.connector.paimon.handle.PaimonOutputTableHandle(root.schema(), root.table(),
+                root.scope().tableRoot(), root.tableUuid().toString(), root.schemaFingerprint(),
+                JsonSerdeUtil.toFlatJson(schema.logicalRowType()),
+                new org.pangrova.connector.paimon.handle.PaimonOutputTableHandle.Layout(schema.primaryKeys(),
+                        schema.partitionKeys()),
+                new org.pangrova.connector.paimon.handle.PaimonOutputTableHandle.WriteSemantics(Map.of(), "INSERT",
+                        snapshot == 0 ? -1 : snapshot,
+                        new org.pangrova.connector.paimon.handle.PaimonOutputTableHandle.StagedFileNames(allocation,
+                                options.dataFilePrefix() + suffix, options.changelogFilePrefix() + suffix),
+                        java.util.Optional.empty()));
+        var codec = new org.pangrova.connector.paimon.handle.PaimonOutputHandleCodec();
+        byte[] payload = codec.serialize(handle);
+        var deployment = declaration.deployment();
+        var catalog = org.pangrova.protocol.v2.CatalogExecutionBinding.newBuilder()
+                .setCatalogName(deployment.catalog()).setCatalogIncarnationId(deployment.incarnation())
+                .setCatalogRevision(deployment.revision()).setConnectorProvider("paimon")
+                .setConfigurationFingerprint(org.pangrova.protocol.catalog.CatalogDeploymentFingerprint.checksum(
+                        declaration));
+        return org.pangrova.protocol.v2.WriteOutputBinding.newBuilder()
+                .setConnector(org.pangrova.protocol.v2.ConnectorWriteBinding.newBuilder().setCatalog(catalog)
+                        .setOutputHandle(org.pangrova.protocol.v2.SerializedConnectorOutputHandle.newBuilder()
+                                .setTypeUrl(codec.typeUrl()).setCodecVersion(codec.codecVersion())
+                                .setPayload(com.google.protobuf.ByteString.copyFrom(payload))
+                                .setPayloadChecksum(org.pangrova.protocol.checksum.ProtocolChecksums.sha256(payload))))
+                .build().toByteArray();
+    }
+
+    @Override public void requireSeedOutput(JournalIntent intent, PaimonInitialSchema seed) {
+        var schema = TableSchema.fromJson(seed.json());
+        requireInitial(schema);
+        var handle = PaimonWriteLifecycle.boundHandle(PaimonWriteLifecycle.parseWriteBinding(intent.outputWire()));
+        if (!JsonSerdeUtil.toFlatJson(schema.logicalRowType()).equals(handle.rowTypeJson())
+                || !schema.primaryKeys().equals(handle.primaryKeys())
+                || !schema.partitionKeys().equals(handle.partitionKeys())
+                || handle.nativePhysicalWriteAllocation().isPresent() || !handle.overwritePartition().isEmpty()) {
+            throw new IllegalArgumentException("Paimon journal differs from the original ordinary schema plan");
+        }
+    }
+
+    @Override public void verifyPlannedAppend(JournalIntent intent, SourceCatalogDeclaration declaration,
+            PaimonRetainedPublication.Root root, long snapshot) {
+        if (!root.scope().equals(scope(declaration.properties(), root.scope().tableRoot()))) {
+            throw new SecurityException("Paimon original plan differs from its immutable catalog route");
+        }
+        PaimonSnapshotCommitPolicy.verifyPlannedAppend(intent, declaration, root, snapshot);
+    }
+
+    @Override public void verifyTarget(JournalIntent intent, PaimonCatalogProposal proposal,
+            SourceCatalogDeclaration declaration, long schemaId, String schemaFingerprint) {
+        if (!proposal.scope().equals(scope(declaration.properties(), proposal.scope().tableRoot()))) {
+            throw new SecurityException("Paimon publication differs from its immutable catalog route");
+        }
+        PaimonSnapshotCommitPolicy.verifyJournalTarget(intent, proposal, declaration, schemaId, schemaFingerprint);
+    }
+
+    @Override public void append(PaimonStagedObject.Plan plan, PaimonInitialSchema seed, Iterator<TypedRow> rows,
+            PaimonAppendAuthority authority, Map<String, String> resolvedCatalog, Path drafts, Publisher publisher)
+            throws Exception {
+        var schema = TableSchema.fromJson(seed.json());
+        requireInitial(schema);
+        if (!Sha256Digests.equalSha256(seed.fingerprint(), plan.root().schemaFingerprint())
+                || !Sha256Digests.equalSha256(seed.fingerprint(), PaimonTableIdentity.schemaFingerprint(schema))) {
+            throw new IllegalArgumentException("Paimon initial schema differs from its catalog declaration");
+        }
+        if (!seed.json().equals(JsonSerdeUtil.toJson(schema))) {
+            throw new IllegalArgumentException("Paimon schema decoder did not preserve original SDK bytes");
+        }
+        var location = PaimonObjectStoreCatalog.retainedRoute(resolvedCatalog, plan.root().scope().tableRoot());
+        var converter = new PaimonRowConverter(schema.logicalRowType());
+        var names = Set.copyOf(schema.fieldNames());
+        Iterator<InternalRow> sdkRows = new Iterator<>() {
+            @Override public boolean hasNext() {
+                return rows.hasNext();
+            }
+
+            @Override public InternalRow next() {
+                var row = rows.next();
+                if (!names.equals(row.columnNames())) {
+                    throw new IllegalArgumentException("Paimon input rows must match the exact table declaration");
+                }
+                return converter.convert(row);
+            }
+        };
+        PaimonCatalogAppendSession.append(plan, schema, sdkRows, authority, location,
+                () -> ObjectStoreProviders.open(location.profile().type(), getClass().getClassLoader()),
+                drafts, LIMITS, () -> new EmbeddedCommit(plan, publisher));
+    }
+
+    @Override public boolean retry(PaimonStagedObject.Plan plan, PaimonAppendAuthority.Preparations authority,
+            Publisher publisher) throws Exception {
+        return PaimonCatalogAppendSession.retry(plan, authority, LIMITS, () -> new EmbeddedCommit(plan, publisher));
+    }
+
+    @Override public void read(PaimonAcceptedRequest accepted, Iterator<CatalogObjectMembership.Receipt> members,
+            Map<String, String> resolvedCatalog, Consumer<PaimonRetainedPublication> requireOwner,
+            Consumer<TypedRow> consumer) throws Exception {
+        var location = PaimonObjectStoreCatalog.retainedRoute(resolvedCatalog,
+                accepted.accepted().root().scope().tableRoot());
+        try (var scan = PaimonRetainedFileScan.open(accepted, members, location,
+                () -> ObjectStoreProviders.open(location.profile().type(), getClass().getClassLoader()),
+                requireOwner)) {
+            var fields = scan.rowType().getFields();
+            for (var split : scan.splits()) {
+                scan.read(split, row -> {
+                    var result = TypedRow.builder();
+                    for (int i = 0; i < fields.size(); i++) {
+                        var field = fields.get(i);
+                        result.putRaw(field.name(), PaimonRowExtractor.getValue(row, i, field.type()));
+                    }
+                    consumer.accept(result.build());
+                });
+            }
+        }
+    }
+
+    /** Same official typed SDK request as the REST callback, direct to its local owning transaction. */
+    private record EmbeddedCommit(PaimonStagedObject.Plan plan, Publisher publisher) implements SnapshotCommit {
+        @Override public boolean commit(Snapshot snapshot, String branch, List<PartitionStatistics> statistics) {
+            var root = plan.root();
+            var request = new CommitTableRequest(root.tableUuid().toString(), snapshot, statistics);
+            return publisher.publish(new PaimonCatalogCommit(root.schema(), root.table(), branch, root.tableUuid(),
+                    snapshot.commitUser(), PaimonSnapshotCommitPolicy.requestDigest(request)));
+        }
+
+        @Override public void close() {
+            // This borrowed, stateless local callback owns neither the host nor a provider.
+        }
+    }
+}

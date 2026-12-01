@@ -65,19 +65,33 @@ Stage Import Options:
                            Await-only explicit deadline; no implicit cancellation
 
 FILE Operation Options:
-  --file-action <metadata|stat|list|download>
+  --file-action <metadata|stat|list|download|upload|abort-upload|delete|presign|stage-url>
                            One authorized FILE operation (JSON stdout), no SQL execution
   --file-kind <stages|volumes>
   --file-catalog <name> --file-schema <name> --file-space <name>
                            Exact logical FILE space identity
-  --file-path <relative>   Object path for metadata/stat
+  --file-path <relative>   Exact relative FILE object path
   --file-prefix <relative> Listing prefix (default: root)
   --file-page-size <n>     One bounded page, 1 through 1000 (default: 1000)
   --file-page-token <token> Exact continuation from the prior page
   --file-destination <path> Dedicated local download file (new by default)
   --file-checkpoint <path> Canonical durable download progress receipt
-  --file-resume <true|false> Explicit download resume (default: false)
+  --file-resume <true|false> Explicit download/multipart resume (default: false)
   --file-window-bytes <n> Confirmed download window, at most 64 MiB
+  --file-source <path>    Existing stable local upload file
+  --file-upload-mode <single|multipart>
+                           Explicit upload protocol (single: binary, no resume)
+  --file-content-type <mime>
+                           Explicit multipart MIME; single is application/octet-stream
+  --file-upload-receipt <path>
+                           Required private multipart receipt; explicit abort also uses it
+  --file-result-receipt <path>
+                           Optional new durable actual FileVersion after upload completion
+  --file-version-receipt <path>
+                           Required observed FileVersion for exact delete (no fresh stat)
+  --file-url-mode <read|write>
+                           Explicit provider bearer URL mode
+  --file-url-ttl <seconds> Requested provider URL lifetime (1–604800, default: 120)
   --file-worker-origins <uri[,uri...]>
                            Explicit reachable Worker HTTPS origins
   --file-worker-ca <path> Independent Worker PEM trust roots

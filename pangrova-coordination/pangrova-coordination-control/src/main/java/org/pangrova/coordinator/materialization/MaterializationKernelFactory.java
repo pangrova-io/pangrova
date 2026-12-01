@@ -135,6 +135,13 @@ public final class MaterializationKernelFactory {
         return new MaterializationStatusReader(repository, accessControl);
     }
 
+    org.pangrova.query.dispatch.StatementResult describeStatus(StatementExecutionContext context,
+            org.pangrova.materialization.api.enums.MaterializationKind kind,
+            org.pangrova.materialization.api.domain.MaterializationId object) {
+        return statusReader().describe(context, kind, object, () -> new CoordinatorMaterializationPlanner(
+                compiler.get(), context.session(), catalogs, catalog, tenant(context), accessControl));
+    }
+
     /**
      * Returns the authenticated tenant, falling back to {@code default}.
      *

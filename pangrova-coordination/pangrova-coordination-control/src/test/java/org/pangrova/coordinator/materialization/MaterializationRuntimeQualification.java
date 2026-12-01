@@ -5,9 +5,9 @@ enum MaterializationRuntimeQualification {
     NONE, FULL, AFFECTED_KEYS, BASE_ONLY, DURABLE_HOLDS,
     DRAIN_LOCAL, DRAIN_RECOVERED, DRAIN_ZERO, DRAIN_REMOTE_ZERO,
     DRAIN_JOURNAL_LOCAL, DRAIN_JOURNAL_RECOVERED, RELEASE_ZERO, RELEASE_JOURNAL_RECOVERED, SUSPENDED_DYNAMIC_READ, SUSPENDED_MV_READ,
-    PAUSED_REPLACEMENT_DIRECT, PAUSED_REPLACEMENT_RECOVERY, PAUSED_REPLACEMENT_STALE, SCHEDULE_CLAIM, SCHEDULE_CLAIM_RECOVERY, MODE_CHANGE_COMPLETION;
+    PAUSED_REPLACEMENT_DIRECT, PAUSED_REPLACEMENT_RECOVERY, PAUSED_REPLACEMENT_STALE, SCHEDULE_CLAIM, SCHEDULE_CLAIM_RECOVERY, MODE_CHANGE_COMPLETION, SOURCE_FRESHNESS;
 
-    boolean fullRuntime() { return this != NONE && !scheduledClaim() && !suspendedRead() && !pausedReplacement() && !modeChange(); }
+    boolean fullRuntime() { return this != NONE && !scheduledClaim() && !suspendedRead() && !pausedReplacement() && !modeChange() && this != SOURCE_FRESHNESS; }
 
     boolean affectedRuntime() { return this == AFFECTED_KEYS || this == BASE_ONLY || drainRuntime(); }
 

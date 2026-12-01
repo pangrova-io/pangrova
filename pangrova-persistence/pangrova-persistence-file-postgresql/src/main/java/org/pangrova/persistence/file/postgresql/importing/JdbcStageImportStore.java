@@ -12,6 +12,7 @@ import org.pangrova.file.api.importing.StageExactPublication;
 import org.pangrova.file.api.importing.StageImportAccess;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.filesystem.api.blob.ManagedBlobStorage;
+import org.pangrova.filesystem.api.blob.ManagedFileRevision;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.persistence.file.api.importing.StageImportStore;
 import org.pangrova.persistence.jdbc.api.JdbcConnectionSource;
@@ -485,6 +486,29 @@ public final class JdbcStageImportStore implements StageImportStore {
         });
     }
 
+    @Override
+    public ManagedFileRevision requireJoinedExactFile(StageImportAccess.Request request, UserIdentity identity,
+            ExecutionAnchor anchor) {
+        requirePublicationMode(request, StagePublicationMode.EXACT_VERSIONED);
+        return transaction(anchor, connection -> {
+            // This read-only resolver needs one immutable source's evidence, not the entire job ledger.
+            var state = lockedState(connection, request.importId(), request.manifestSha256(), identity, anchor,
+                    request.sourceSha256());
+            var admission = admission(connection, request, state, anchor, false);
+            requireOpen(admission.state());
+            if (!Boolean.TRUE.equals(admission.closedSuccess()) || admission.closedDigest() == null) throw denied();
+            var candidate = currentExactSelection(connection, request, admission)
+                    .orElseThrow(JdbcStageImportStore::denied);
+            JdbcStageExactPublicationRows.requireJoined(connection, admission.nonceHash(), candidate,
+                    admission.closedDigest());
+            var prepared = JdbcStageCopyEvidence.prepared(admission.state(), request.sourceSha256())
+                    .orElseThrow(JdbcStageImportStore::denied);
+            var selected = candidate.selected();
+            return new ManagedFileRevision(selected.publicationId(), selected.object(), prepared.mimeType(),
+                    selected.revision());
+        });
+    }
+
     private void joinExact(Connection connection, StageImportAccess.Request request, Admission admission,
             StageImportAccess.JoinedExactPublication joined, String resultSha256) throws SQLException {
         var candidate = currentExactSelection(connection, request, admission).orElseThrow(JdbcStageImportStore::denied);
@@ -723,6 +747,12 @@ public final class JdbcStageImportStore implements StageImportStore {
 
     private State lockedState(Connection connection, UUID id, String digest,
             UserIdentity identity, ExecutionAnchor anchor) throws SQLException {
+        return lockedState(connection, id, digest, identity, anchor, null);
+    }
+
+    /** A non-null source is used only by the private read-only exact FILE evidence resolver. */
+    private State lockedState(Connection connection, UUID id, String digest,
+            UserIdentity identity, ExecutionAnchor anchor, String sourceSha256) throws SQLException {
         StageImportManifest manifest;
         Optional<SnapshotPublication> publication;
         boolean aborted;
@@ -743,7 +773,8 @@ public final class JdbcStageImportStore implements StageImportStore {
             }
         }
         requireIdentity(connection, manifest, identity, anchor);
-        var copies = JdbcStageCopyEvidence.read(connection, manifest, digest);
+        var copies = sourceSha256 == null ? JdbcStageCopyEvidence.read(connection, manifest, digest)
+                : JdbcStageCopyEvidence.readPage(connection, manifest, digest, java.util.List.of(sourceSha256));
         Optional<StageWriteIntent> binding;
         try (var query = connection.prepareStatement("""
                 SELECT binding_json::text FROM stage_import_write_bindings WHERE import_id=?
@@ -764,6 +795,11 @@ public final class JdbcStageImportStore implements StageImportStore {
     private Admission admission(Connection connection, StageImportAccess.Request request,
             UserIdentity identity, ExecutionAnchor anchor, boolean requireLive) throws SQLException {
         var state = lockedState(connection, request.importId(), request.manifestSha256(), identity, anchor);
+        return admission(connection, request, state, anchor, requireLive);
+    }
+
+    private Admission admission(Connection connection, StageImportAccess.Request request, State state,
+            ExecutionAnchor anchor, boolean requireLive) throws SQLException {
         if (requireLive) requireOpen(state);
         state.manifest().requireSource(request.sourceSha256());
         requireAttempt(connection, state.manifest(), request.attempt(), anchor, requireLive);

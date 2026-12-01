@@ -734,6 +734,8 @@ artifacts:
     providers:
       "org.pangrova.connector.api.plugin.ConnectorFactory":
         - org.pangrova.connector.paimon.PaimonConnectorFactory
+      "org.pangrova.protocol.catalog.PaimonCatalogFormat":
+        - org.pangrova.connector.paimon.PaimonSdkCatalogFormat
   pangrova-connector-runtime:
     path: pangrova-connector/pangrova-connector-runtime
     mainPackages:

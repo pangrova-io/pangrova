@@ -239,6 +239,26 @@ final class JdbcStageExactPublicationRows {
         }
     }
 
+    /** Reads the exact immutable V214 task close, never substitutes an unjoined current selection. */
+    static void requireJoined(Connection connection, String nonce, JoinedCandidate candidate, String digest)
+            throws SQLException {
+        try (var query = connection.prepareStatement("""
+                SELECT 1 FROM stage_import_exact_joined_selections
+                WHERE nonce_sha256=? AND candidate_publication_id=? AND selected_publication_id=?
+                    AND closed_result_sha256=?
+                    AND stage_exact_joined_selection_matches(nonce_sha256,candidate_publication_id,
+                        selected_publication_id)
+                """)) {
+            query.setString(1, nonce);
+            query.setObject(2, candidate.candidatePublicationId());
+            query.setObject(3, candidate.selected().publicationId());
+            query.setString(4, digest);
+            try (var rows = query.executeQuery()) {
+                if (!rows.next()) throw denied();
+            }
+        }
+    }
+
     // The original prepared root is permanent under V187 and excluded from retirement by V200.
     // Retain that positive witness explicitly; this private selection is not a future GC reader lease.
     private static StageExactPublication.Selection selected(Connection connection, StageImportManifest manifest,

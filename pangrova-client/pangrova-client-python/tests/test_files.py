@@ -10,7 +10,7 @@ import unittest
 from urllib.parse import parse_qs, urlsplit
 
 from pangrova import Client, ProtocolError, RequestError
-from pangrova.files import FileClient, FileLocation, FileSpace
+from pangrova.files import FileClient, FileLocation, FileRangeCheckpoint, FileSpace, FileVersion
 from test_client import CoordinatorFixture, coordinator
 
 
@@ -131,6 +131,23 @@ class FileFixture:
 
 class FileClientTest(unittest.TestCase):
     location = FileLocation("stages", "lake", "data", "incoming", "images/item.png")
+
+    def test_canonical_file_version_is_shared_with_checkpoint_and_rejects_old_shape(self):
+        import json
+        version = FileVersion(self.location, "observed-version", 100 * 1024**3, None, "image/png")
+        payload = json.loads(json.dumps(version.to_dict()))
+        self.assertEqual(payload, FileRangeCheckpoint.begin(version).to_dict()["file"])
+        self.assertEqual(FileVersion.from_dict(payload), version)
+        self.assertEqual(FileRangeCheckpoint.from_dict(FileRangeCheckpoint.begin(version).to_dict()).version,
+                         version)
+        for malformed in (
+                {**payload, "contentType": payload["content_type"]},
+                {key: value for key, value in payload.items() if key != "etag"},
+                {**payload, "location": {"space": {"kind": "STAGE"}, "path": self.location.path}},
+                {**payload, "size": True},
+                {**payload, "version": "null"}):
+            with self.subTest(malformed=malformed), self.assertRaises(ValueError):
+                FileVersion.from_dict(malformed)
 
     def test_bounded_listing_metadata_single_put_and_conditional_delete(self):
         import io

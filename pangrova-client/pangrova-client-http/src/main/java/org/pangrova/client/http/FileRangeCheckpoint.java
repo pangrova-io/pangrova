@@ -13,7 +13,6 @@ public record FileRangeCheckpoint(FileVersion version, long start, long stop, lo
     private static final int CHECKPOINT_VERSION = 1;
     public static final int MAX_JSON_BYTES = 64 * 1024;
     private static final Set<String> TOP_FIELDS = Set.of("checkpoint_version", "file", "range", "next_offset");
-    private static final Set<String> FILE_FIELDS = Set.of("location", "version", "size", "etag", "content_type");
     private static final Set<String> RANGE_FIELDS = Set.of("start", "stop");
 
     public FileRangeCheckpoint {
@@ -60,16 +59,9 @@ public record FileRangeCheckpoint(FileVersion version, long start, long stop, lo
 
     /** Same versioned metadata checkpoint shape as the Python SDK; contains no URL, grant or credentials. */
     public String toJson() {
-        var logical = FileReceiptJson.location(version.location());
-        var file = new LinkedHashMap<String, Object>();
-        file.put("location", logical);
-        file.put("version", version.version());
-        file.put("size", version.size());
-        file.put("etag", version.etag());
-        file.put("content_type", version.contentType());
         var payload = new LinkedHashMap<String, Object>();
         payload.put("checkpoint_version", CHECKPOINT_VERSION);
-        payload.put("file", file);
+        payload.put("file", FileReceiptJson.version(version));
         var range = new LinkedHashMap<String, Object>();
         range.put("start", start);
         range.put("stop", stop);
@@ -84,13 +76,9 @@ public record FileRangeCheckpoint(FileVersion version, long start, long stop, lo
             var root = FileReceiptJson.decode(json, MAX_JSON_BYTES);
             FileReceiptJson.requireFields(root, TOP_FIELDS);
             if (FileReceiptJson.integer(root, "checkpoint_version") != CHECKPOINT_VERSION) throw invalid();
-            JsonNode file = root.get("file");
-            FileReceiptJson.requireFields(file, FILE_FIELDS);
             JsonNode range = root.get("range");
             FileReceiptJson.requireFields(range, RANGE_FIELDS);
-            var version = new FileVersion(FileReceiptJson.location(file.get("location")),
-                    FileReceiptJson.text(file, "version"), FileReceiptJson.integer(file, "size"),
-                    FileReceiptJson.optionalText(file, "etag"), FileReceiptJson.optionalText(file, "content_type"));
+            var version = FileReceiptJson.version(root.get("file"));
             return new FileRangeCheckpoint(version, FileReceiptJson.integer(range, "start"),
                     FileReceiptJson.integer(range, "stop"), FileReceiptJson.integer(root, "next_offset"));
         } catch (IllegalArgumentException malformed) {

@@ -210,7 +210,7 @@ public final class KernelMaterializedViewService {
     public StatementResult describe(DescribeMaterializedViewStatement statement,
             StatementExecutionContext context) {
         MaterializationId object = object(statement.name(), context);
-        return kernels.statusReader().describe(context, MaterializationKind.MATERIALIZED_VIEW, object);
+        return kernels.describeStatus(context, MaterializationKind.MATERIALIZED_VIEW, object);
     }
 
     private static MaterializationId object(Identifier name, StatementExecutionContext context) {

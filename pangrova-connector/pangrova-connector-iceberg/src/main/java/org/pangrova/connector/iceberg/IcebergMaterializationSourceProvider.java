@@ -124,14 +124,18 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
         requireText(snapshotToken, "snapshotToken");
         requireText(policyFingerprint, "policyFingerprint");
         Table table = load(source);
-        long snapshotId = parseSnapshotToken(snapshotToken, source);
+        long snapshotId = IcebergMaterializationSnapshotIdentity.exact(snapshotToken)
+                ? IcebergMaterializationSnapshotIdentity.requireToken(table, snapshotToken)
+                : parseSnapshotToken(snapshotToken, source);
         if (table.snapshot(snapshotId) == null) {
             throw new MaterializationSourceException(
                     MaterializationSourceFailureReason.SNAPSHOT_UNAVAILABLE,
                     "Iceberg snapshot " + snapshotId + " of " + source.canonicalName()
                             + " is not available");
         }
-        return new SourceSnapshotRef(CONNECTOR_ID, Long.toString(snapshotId),
+        String token = IcebergMaterializationSnapshotIdentity.exact(snapshotToken)
+                ? snapshotToken : Long.toString(snapshotId);
+        return new SourceSnapshotRef(CONNECTOR_ID, token,
                 schemaFingerprint(table), policyFingerprint, Instant.now(), true);
     }
 

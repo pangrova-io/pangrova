@@ -1,7 +1,8 @@
 package org.pangrova.connector.paimon;
 
+import org.pangrova.protocol.catalog.PaimonAppendAuthority;
+
 import org.apache.paimon.Snapshot;
-import org.apache.paimon.catalog.CatalogSnapshotCommit;
 import org.apache.paimon.catalog.SnapshotCommit;
 import org.apache.paimon.partition.PartitionStatistics;
 import org.apache.paimon.rest.requests.CommitTableRequest;
@@ -40,13 +41,13 @@ final class PaimonPreparedAppendCommit implements SnapshotCommit {
     private final Plan plan;
     private final Staging staging;
     private final PaimonAppendAuthority.Preparations journal;
-    private final CatalogSnapshotCommit transport;
+    private final SnapshotCommit transport;
     private volatile boolean closeRequested;
     private boolean closed;
     private Throwable closeFailure;
 
     PaimonPreparedAppendCommit(Plan plan, Staging staging, PaimonAppendAuthority.Preparations journal,
-            CatalogSnapshotCommit transport) {
+            SnapshotCommit transport) {
         this.plan = Objects.requireNonNull(plan);
         this.staging = Objects.requireNonNull(staging);
         this.journal = Objects.requireNonNull(journal);
@@ -75,7 +76,7 @@ final class PaimonPreparedAppendCommit implements SnapshotCommit {
                     PaimonSnapshotCommitPolicy.requestDigest(remote))) {
                 throw new IllegalStateException("A different SDK append is already prepared; do not replan it");
             }
-            return send(sealed);
+            return publishSdk(sealed);
         }
         CommitTableRequest sealed;
         try (var input = staging.open(snapshot)) {
@@ -89,7 +90,7 @@ final class PaimonPreparedAppendCommit implements SnapshotCommit {
             journal.retain(PaimonSnapshotCommitPolicy.proposal(parent, claim, selected.membership(), sealed),
                     selected.receipts());
         }
-        return send(sealed);
+        return publishSdk(sealed);
     }
 
     /** Resolve an uncertain reply from the durable original, not a new SDK candidate, parent, or current object. */
@@ -116,6 +117,14 @@ final class PaimonPreparedAppendCommit implements SnapshotCommit {
     private CommitTableRequest request(Snapshot snapshot, List<PartitionStatistics> stats) {
         return new CommitTableRequest(plan.parent().tableId().toString(), snapshot,
                 stats == null ? null : List.copyOf(stats));
+    }
+
+    /** The SDK retries false returns by rebasing; this private exact-parent authority never permits that. */
+    private boolean publishSdk(CommitTableRequest sealed) throws Exception {
+        if (!send(sealed)) {
+            throw new IllegalStateException("Paimon original catalog parent changed");
+        }
+        return true;
     }
 
     private boolean send(CommitTableRequest sealed) throws Exception {

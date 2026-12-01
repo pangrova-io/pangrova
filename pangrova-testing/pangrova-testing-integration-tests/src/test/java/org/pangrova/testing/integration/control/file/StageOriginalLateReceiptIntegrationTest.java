@@ -499,6 +499,20 @@ class StageOriginalLateReceiptIntegrationTest {
     static IssuedAttempt openIssuedOriginal(DataSource db, ObjectLocation destination, String sourceProfile,
             StageImportManifest.Source original, BlobObjectId content, long deadlineWindow, boolean redeem,
             WorkerExecutionIdentity actualWorker) {
+        return openIssuedSources(db, destination, sourceProfile, List.of(original), original, content,
+                deadlineWindow, redeem, actualWorker);
+    }
+
+    static IssuedAttempt openIssuedSources(DataSource db, ObjectLocation destination, String sourceProfile,
+            List<StageImportManifest.Source> originals, StageImportManifest.Source selected,
+            BlobObjectId content, long deadlineWindow) {
+        return openIssuedSources(db, destination, sourceProfile, originals, selected, content,
+                deadlineWindow, false, fixtureWorkerIdentity());
+    }
+
+    private static IssuedAttempt openIssuedSources(DataSource db, ObjectLocation destination, String sourceProfile,
+            List<StageImportManifest.Source> originals, StageImportManifest.Source selected,
+            BlobObjectId content, long deadlineWindow, boolean redeem, WorkerExecutionIdentity actualWorker) {
         var fence = new JdbcExecutionTransactionFence();
         var jobs = new JdbcStageImportJobStore(db, fence);
         // Actual production issuance check; the unrelated subject/catalog fixture is never exercised.
@@ -510,14 +524,14 @@ class StageOriginalLateReceiptIntegrationTest {
                 "physical", "catalog-incarnation", 1, 0);
         var submission = new StageImportJobStore.Submission(UUID.randomUUID(), "tenant", "alice", STAGE,
                 Instant.EPOCH, sourceProfile, PROFILE, 1, target, destination.revisionScopeSha256(),
-                StageSourceSelection.discoverCurrent(List.of(original.relativePath())));
+                StageSourceSelection.discoverCurrent(originals.stream().map(StageImportManifest.Source::relativePath).toList()));
         jobs.submit(submission, USER);
         var owner = new JdbcExecutionAnchorStore(db).tryAcquire(submission.executionId(), "owner", "incarnation",
                 Duration.ofMinutes(5)).orElseThrow();
-        jobs.discover(submission.importId(), original, owner);
+        originals.forEach(source -> jobs.discover(submission.importId(), source, owner));
         var manifest = jobs.sealDiscovery(submission.importId(), owner).manifest().orElseThrow();
         store.seal(manifest, USER, owner);
-        return issueExistingSource(db, store, jobs, manifest, owner, original, content, deadlineWindow, redeem,
+        return issueExistingSource(db, store, jobs, manifest, owner, selected, content, deadlineWindow, redeem,
                 actualWorker);
     }
 

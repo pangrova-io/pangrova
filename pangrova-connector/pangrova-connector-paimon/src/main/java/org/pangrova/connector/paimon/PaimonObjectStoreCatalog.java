@@ -107,6 +107,16 @@ final class PaimonObjectStoreCatalog {
                 credentials, options);
     }
 
+    static ObjectLocation retainedRoute(Map<String, String> config, String tableRoot) {
+        var warehouse = route(config);
+        String root = require(config, "warehouse").replaceAll("/+$", "");
+        CatalogObjectScope.object(URI.create(root).getScheme(), root, tableRoot);
+        var profile = warehouse.profile();
+        return ObjectLocation.forRoot(org.pangrova.protocol.catalog.PaimonRetainedPublication.REVISION_PROFILE,
+                profile.type(), tableRoot, profile.endpoint(), profile.region(), profile.credentials(),
+                profile.options());
+    }
+
     private static boolean alternateStorage(String key) {
         return key.startsWith("s3.") || key.startsWith("s3a.") || key.startsWith("oss.")
                 || key.startsWith("fs.") || key.startsWith("hadoop.") || key.startsWith("hadoop-conf")

@@ -1,12 +1,15 @@
 package org.pangrova.client.http;
 
+import com.fasterxml.jackson.annotation.JsonValue;
 import org.pangrova.filesystem.api.object.FileStat;
 
 import java.nio.charset.StandardCharsets;
+import java.util.Map;
 import java.util.Objects;
 
 /** Observed current-object precondition, not a historical-read capability or retention promise. */
 public record FileVersion(FileLocation location, String version, long size, String etag, String contentType) {
+    public static final int MAX_JSON_BYTES = 64 * 1024;
     private static final int MAX_IDENTITY_BYTES = 4096;
 
     public FileVersion {
@@ -16,6 +19,22 @@ public record FileVersion(FileLocation location, String version, long size, Stri
                 || (contentType != null && !validIdentity(contentType))) {
             throw new IllegalArgumentException("FILE requires an observed current object version");
         }
+    }
+
+    /** The canonical observed identity used by both Java and Python FILE receipts and checkpoints. */
+    @JsonValue
+    Map<String, Object> receipt() {
+        return FileReceiptJson.version(this);
+    }
+
+    /** Serialize one bounded observed identity, without any grant, endpoint or credential. */
+    public String toJson() {
+        return FileReceiptJson.encode(receipt(), MAX_JSON_BYTES);
+    }
+
+    /** Restore the exact canonical observed identity; this does not acquire a grant. */
+    public static FileVersion fromJson(String json) {
+        return FileReceiptJson.version(FileReceiptJson.decode(json, MAX_JSON_BYTES));
     }
 
     static FileVersion fromStat(FileLocation location, FileStat stat) {

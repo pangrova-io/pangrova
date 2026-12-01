@@ -7,6 +7,7 @@ import org.pangrova.materialization.api.domain.GenerationId;
 import org.pangrova.materialization.api.domain.MaterializationObject;
 import org.pangrova.materialization.api.domain.PhysicalTableRef;
 import org.pangrova.materialization.api.domain.Schedule;
+import org.pangrova.materialization.api.domain.SourceVector;
 import org.pangrova.materialization.api.enums.AttemptState;
 import org.pangrova.materialization.api.enums.ObjectState;
 import org.pangrova.materialization.api.enums.RefreshKind;
@@ -84,13 +85,15 @@ public record MaterializationStatus(
             RefreshKind kind,
             PhysicalTableRef table,
             Instant publishedAt,
-            boolean definitionResolved) {
+            boolean definitionResolved,
+            SourceVector sources) {
 
         public PublishedHead {
             requireNonNullField(generation, "generation");
             requireNonNullField(kind, "kind");
             requireNonNullField(table, "table");
             requireNonNullField(publishedAt, "publishedAt");
+            requireNonNullField(sources, "sources");
             if (definitionRevision < 1) {
                 throw new IllegalArgumentException("Invalid published definition revision");
             }

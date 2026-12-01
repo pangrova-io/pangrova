@@ -10,6 +10,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.enums.StorageAddressingMode;
 import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.filesystem.api.object.ObjectStoreProviders;
 import org.pangrova.filesystem.oss.blob.OssObjectStoreAccessorProvider;
@@ -190,13 +191,22 @@ class ExactSourceFileReaderTest {
 
     @Test
     void cancellationAfterReservationOrDuringActualRangeCannotPublishPartialBytes() throws Exception {
-        try (var fixture = new Fixture(StorageType.S3, directory)) {
+        cancellationAfterReservationOrDuringRange(StorageType.S3);
+    }
+
+    @Test
+    void ossCancellationAfterReservationOrDuringActualRangeCannotPublishPartialBytes() throws Exception {
+        cancellationAfterReservationOrDuringRange(StorageType.OSS);
+    }
+
+    private void cancellationAfterReservationOrDuringRange(StorageType type) throws Exception {
+        try (var fixture = new Fixture(type, directory)) {
             var cancelled = new java.util.concurrent.atomic.AtomicBoolean();
             Runnable checkpoint = () -> {
                 if (cancelled.get()) throw new IllegalStateException("owner cancelled");
             };
             try (var first = ExactSourceFileReader.open(fixture.task(), 0,
-                    count -> cancelled.set(true), checkpoint)) {
+                    count -> cancelled.set(true), checkpoint, fixture.providers(), System::currentTimeMillis)) {
                 var output = ByteBuffer.allocate(10);
                 assertThatThrownBy(() -> first.readAt(0, 10, output)).hasMessageContaining("owner cancelled");
                 assertThat(output.position()).isZero();
@@ -210,7 +220,7 @@ class ExactSourceFileReaderTest {
                         if (fixture.calls.size() > afterFirst + 1) {
                             throw new IllegalStateException("owner cancelled");
                         }
-                    })) {
+                    }, fixture.providers(), System::currentTimeMillis)) {
                 var output = ByteBuffer.allocateDirect(32);
                 assertThatThrownBy(() -> second.readAt(100, 32, output)).hasMessageContaining("owner cancelled");
                 assertThat(output.position()).isZero();
@@ -384,7 +394,7 @@ class ExactSourceFileReaderTest {
             int before = fixture.calls.size();
             assertThatThrownBy(() -> reader.readAt(SIZE - 1, 2, ByteBuffer.allocate(2)))
                     .isInstanceOf(IllegalArgumentException.class);
-            assertThatThrownBy(() -> reader.readAt(0, ExactSourceFileReader.MAX_RANGE_BYTES + 1,
+            assertThatThrownBy(() -> reader.readAt(0, ExactObjectRangeTransfer.MAX_RANGE_BYTES + 1,
                     ByteBuffer.allocate(1))).isInstanceOf(IllegalArgumentException.class);
             assertThatThrownBy(() -> reader.readAt(0, 26, ByteBuffer.allocate(26)))
                     .hasMessageContaining("grant exhausted");

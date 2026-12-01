@@ -4,6 +4,7 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.filesystem.api.object.ObjectStoreProviders;
@@ -29,9 +30,6 @@ import java.util.function.LongSupplier;
  * Every range is synchronous, bounded, charged before entering the provider, and version-specific.
  */
 final class ExactSourceFileReader implements AutoCloseable {
-    static final int MAX_RANGE_BYTES = 8 * 1024 * 1024;
-    private static final int COPY_BUFFER_BYTES = 64 * 1024;
-
     private final ObjectLocation location;
     private final ExactObjectRevision revision;
     private final ObjectStoreAccessorProvider provider;
@@ -160,34 +158,13 @@ final class ExactSourceFileReader implements AutoCloseable {
      */
     synchronized void readAt(long offset, int length, ByteBuffer destination) throws IOException {
         if (closed) throw new IllegalStateException("Exact source-file reader is closed");
-        Objects.requireNonNull(destination, "destination");
-        if (offset < 0 || length <= 0 || length > MAX_RANGE_BYTES
-                || offset > revision.sizeBytes() || length > revision.sizeBytes() - offset
-                || destination.isReadOnly() || destination.remaining() < length) {
-            throw new IllegalArgumentException("Source-file range exceeds its admitted object or buffer");
-        }
+        ExactObjectRangeTransfer.requireRange(revision, offset, length, destination);
         checkpoint.run();
         reserve.accept(length);
+        int position = ExactObjectRangeTransfer.copy(accessor, location, revision, offset, length, destination,
+                checkpoint);
         checkpoint.run();
-        ByteBuffer target = destination.duplicate();
-        byte[] buffer = new byte[Math.min(COPY_BUFFER_BYTES, length)];
-        int remaining = length;
-        try (var input = accessor.openRevisionRange(location, revision, offset, length)) {
-            while (remaining > 0) {
-                checkpoint.run();
-                int read = input.read(buffer, 0, Math.min(buffer.length, remaining));
-                if (read <= 0 || read > remaining) {
-                    throw new IOException("Exact source-file range body is truncated or invalid");
-                }
-                target.put(buffer, 0, read);
-                remaining -= read;
-            }
-            if (input.read() != -1) {
-                throw new IOException("Exact source-file range body exceeds its admitted window");
-            }
-        }
-        checkpoint.run();
-        destination.position(target.position());
+        destination.position(position);
     }
 
     @Override

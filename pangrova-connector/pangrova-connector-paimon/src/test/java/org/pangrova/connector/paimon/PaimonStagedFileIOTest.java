@@ -1,5 +1,7 @@
 package org.pangrova.connector.paimon;
 
+import org.pangrova.protocol.catalog.PaimonAppendAuthority;
+
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.CatalogLoader;
 import org.apache.paimon.catalog.CatalogSnapshotCommit;

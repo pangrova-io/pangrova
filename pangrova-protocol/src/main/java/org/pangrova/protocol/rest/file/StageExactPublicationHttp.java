@@ -35,7 +35,8 @@ public final class StageExactPublicationHttp {
             Objects.requireNonNull(publicationId);
             Objects.requireNonNull(content);
             Objects.requireNonNull(target);
-            if (target.sizeBytes() != content.sizeBytes() || !target.scopeSha256().equals(content.backendSha256())) {
+            if (target.sizeBytes() != content.sizeBytes()
+                    || !Sha256Digests.equalSha256(target.scopeSha256(), content.backendSha256())) {
                 throw new IllegalArgumentException("Stage exact target differs from content");
             }
         }
@@ -91,7 +92,8 @@ public final class StageExactPublicationHttp {
             Objects.requireNonNull(publicationId);
             Objects.requireNonNull(revision);
             if (!Sha256Digests.isSha256Hex(tenantScope) || !Sha256Digests.isSha256Hex(contentSha256)
-                    || revision.sizeBytes() != sizeBytes || !revision.scopeSha256().equals(backendSha256)) {
+                    || revision.sizeBytes() != sizeBytes
+                    || !Sha256Digests.equalSha256(revision.scopeSha256(), backendSha256)) {
                 throw new IllegalArgumentException("Selected Stage exact identity differs from receipt");
             }
         }

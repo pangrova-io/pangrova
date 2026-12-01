@@ -148,6 +148,102 @@ class PaimonMaterializationSourceProviderTest {
     }
 
     @Test
+    void exactSelectedIdentityRetainsThePhysicalSnapshotAndCanVerifyAppend() throws Exception {
+        try (Catalog catalog = catalog()) {
+            createTable(catalog, false);
+            commit(catalog, 1);
+            var provider = new PaimonMaterializationSourceProvider("lake", catalog);
+            var beforeRead = exactSelection(catalog);
+            var before = provider.describeExactSelected(SOURCE, "t1", beforeRead, POLICY);
+            assertThat(provider.recognizesExactReadToken(before)).isTrue();
+            assertThat(provider.recognizesExactReadToken(describe(provider, catalog))).isFalse();
+            assertThat(provider.describe(SOURCE, "t1", before.snapshotToken(), POLICY).snapshotToken())
+                    .isEqualTo(before.snapshotToken());
+            var from = provider.pin(SOURCE, "t1", before, "exact-before");
+            var peer = provider.pin(SOURCE, "t1", before, "exact-peer");
+            commit(catalog, 2);
+            var target = provider.describeExactSelected(SOURCE, "t1", exactSelection(catalog), POLICY);
+            assertThat(target.snapshotToken()).isNotEqualTo(before.snapshotToken());
+            assertThat(target.hasSameShape(before)).isTrue();
+            var to = provider.pin(SOURCE, "t1", target, "exact-target");
+            try (Catalog reopened = catalog()) {
+                var recovered = new PaimonMaterializationSourceProvider("lake", reopened);
+                var retained = recovered.resolveExactSnapshot(from);
+                assertThat(retained.snapshotId()).isEqualTo(beforeRead.snapshotId());
+                assertThat(retained.sourceIdentity()).isEqualTo(beforeRead.sourceIdentity());
+                var table = (FileStoreTable) org.pangrova.connector.paimon.handle.PaimonTableIdentity
+                        .loadPhysical(reopened, "db", "items");
+                assertThat(holds(reopened)).hasSize(3);
+                for (String tag : holds(reopened)) {
+                    assertThat(table.tagManager().get(tag)).isPresent().get()
+                            .extracting(org.apache.paimon.tag.Tag::getTagTimeRetained).isNull();
+                }
+            }
+            var plan = provider.changeSet(from, to, ChangeSetMode.APPEND_ONLY);
+            assertThat(provider.verify(from, to, plan).complete()).isTrue();
+            provider.unpin(from);
+            provider.unpin(to);
+            // Physical current source identity remains readable without claiming the removed hold exists.
+            assertThat(provider.describe(SOURCE, "t1", before.snapshotToken(), POLICY).snapshotToken())
+                    .isEqualTo(before.snapshotToken());
+            assertThatThrownBy(() -> provider.verify(from, to, plan))
+                    .isInstanceOf(MaterializationSourceException.class);
+            assertThatThrownBy(() -> provider.resolveExactSnapshot(from))
+                    .isInstanceOf(MaterializationSourceException.class);
+            assertThat(provider.resolveExactSnapshot(peer).sourceIdentity()).isEqualTo(beforeRead.sourceIdentity());
+            provider.unpin(peer);
+            assertThat(holds(catalog)).isEmpty();
+        }
+    }
+
+    @Test
+    void exactRetainedReadRejectsSchemaAdvance() throws Exception {
+        try (Catalog catalog = catalog()) {
+            createTable(catalog, false);
+            commit(catalog, 1);
+            var provider = new PaimonMaterializationSourceProvider("lake", catalog);
+            var observed = provider.describeExactSelected(SOURCE, "t1", exactSelection(catalog), POLICY);
+            var held = provider.pin(SOURCE, "t1", observed, "schema-test");
+            catalog.alterTable(Identifier.create("db", "items"), List.of(SchemaChange.addColumn("later",
+                    DataTypes.STRING())), false);
+            assertThatThrownBy(() -> provider.resolveExactSnapshot(held))
+                    .isInstanceOf(MaterializationSourceException.class);
+            provider.unpin(held);
+            assertThat(holds(catalog)).isEmpty();
+        }
+    }
+
+    @Test
+    void finiteRetentionTagCannotServeAnExactLongLivedRead() throws Exception {
+        try (Catalog catalog = catalog()) {
+            createTable(catalog, false);
+            commit(catalog, 1);
+            var provider = new PaimonMaterializationSourceProvider("lake", catalog);
+            var selected = exactSelection(catalog);
+            var observed = provider.describeExactSelected(SOURCE, "t1", selected, POLICY);
+            var held = provider.pin(SOURCE, "t1", observed, "finite-test");
+            var table = (FileStoreTable) org.pangrova.connector.paimon.handle.PaimonTableIdentity
+                    .loadPhysical(catalog, "db", "items");
+            String tag = holds(catalog).get(0);
+            // This fixture owns the tag and deliberately requests an ordinary finite retention duration.
+            table.replaceTag(tag, selected.snapshotId().orElseThrow(), java.time.Duration.ofDays(1));
+            assertThatThrownBy(() -> provider.resolveExactSnapshot(held))
+                    .isInstanceOf(MaterializationSourceException.class)
+                    .extracting(failure -> ((MaterializationSourceException) failure).reason())
+                    .isEqualTo(MaterializationSourceFailureReason.PIN_UNSUPPORTED);
+            provider.unpin(held);
+            assertThat(holds(catalog)).isEmpty();
+        }
+    }
+
+    private static org.pangrova.connector.api.metadata.table.ConnectorReadSelection exactSelection(Catalog catalog)
+            throws Catalog.TableNotExistException {
+        var table = org.pangrova.connector.paimon.handle.PaimonTableIdentity.loadPhysical(catalog, "db", "items");
+        return PaimonReadBinder.bind(catalog,
+                org.pangrova.connector.paimon.handle.PaimonTableHandleFactory.fromTable("db", "items", table));
+    }
+
+    @Test
     void shapeEvolutionRequiresNewPlanEvenWhenSnapshotsRemainRetained() throws Exception {
         try (Catalog catalog = catalog()) {
             createTable(catalog, false);

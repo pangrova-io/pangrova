@@ -110,6 +110,11 @@ public final class PaimonRetainedFileScan implements AutoCloseable {
         return selection;
     }
 
+    synchronized org.apache.paimon.types.RowType rowType() {
+        requireActiveOwner();
+        return prepared.table().rowType();
+    }
+
     /** Whole files in canonical URI order for deterministic file checkpointing, not SQL row order. */
     public synchronized List<Split> splits() {
         requireActiveOwner();

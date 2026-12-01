@@ -26,7 +26,7 @@ final class JdbcMaterializationStatusRows {
                 a.definition_revision AS active_definition_revision, a.base_object_revision AS active_base_revision,
                 g.generation_id, g.definition_revision AS published_definition_revision,
                 g.refresh_kind AS published_refresh_kind, g.physical_catalog, g.physical_schema, g.physical_table,
-                g.published_at, d.resolved AS published_definition_resolved
+                g.published_at, g.source_vector, g.source_vector_hash, d.resolved AS published_definition_resolved
             FROM materialization.objects o
             LEFT JOIN materialization.schedules s
                 ON s.tenant_id=o.tenant_id AND s.object_name=o.object_name
@@ -65,7 +65,8 @@ final class JdbcMaterializationStatusRows {
                         JdbcMaterializationRows.refreshKind(result.getString("published_refresh_kind")),
                         new PhysicalTableRef(result.getString("physical_catalog"),
                                 result.getString("physical_schema"), result.getString("physical_table")),
-                        getInstant(result, "published_at"), result.getBoolean("published_definition_resolved")));
+                        getInstant(result, "published_at"), result.getBoolean("published_definition_resolved"),
+                        JdbcMaterializationRows.mapSourceVector(result)));
         return new MaterializationStatus(object, JdbcMaterializationRows.mapSchedule(result, "schedule_state"),
                 active, published);
     }

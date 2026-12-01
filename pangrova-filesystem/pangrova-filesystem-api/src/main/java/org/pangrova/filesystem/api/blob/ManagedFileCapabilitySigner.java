@@ -5,6 +5,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 
 import javax.crypto.Mac;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.HexFormat;
@@ -15,6 +16,8 @@ public final class ManagedFileCapabilitySigner implements AutoCloseable {
     private static final int MINIMUM_KEY_BYTES = 32;
     private static final byte[] DERIVATION_CONTEXT =
             "pangrova-file-capability-v2".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] EXACT_DERIVATION_CONTEXT =
+            "pangrova-file-capability-exact-v1".getBytes(StandardCharsets.US_ASCII);
     private final byte[] masterKey;
     private boolean destroyed;
 
@@ -51,10 +54,7 @@ public final class ManagedFileCapabilitySigner implements AutoCloseable {
         if (mimeType == null || !mimeType.matches("[a-z0-9][a-z0-9!#$&^_.+-]*/[a-z0-9][a-z0-9!#$&^_.+-]*")) {
             throw new IllegalArgumentException("FILE capability requires a canonical MIME type");
         }
-        Mac derivation = Sha256Digests.hmacSha256(masterKey);
-        derivation.update(DERIVATION_CONTEXT);
-        derivation.update((byte) 0);
-        byte[] tenantKey = derivation.doFinal(object.tenantScope().getBytes(StandardCharsets.US_ASCII));
+        byte[] tenantKey = tenantKey(DERIVATION_CONTEXT, object.tenantScope());
         try {
             Mac mac = Sha256Digests.hmacSha256(tenantKey);
             update(mac, object.tenantScope());
@@ -70,6 +70,48 @@ public final class ManagedFileCapabilitySigner implements AutoCloseable {
     /** Constructs the shared AI/Stage governed identity from exact immutable content. */
     public String governedUri(BlobObjectId object, String mimeType) {
         return "pangrova-blob://v2/" + object.tenantScope() + "/" + sign(object, mimeType) + "/" + object.checksum();
+    }
+
+    /** Mints a distinct logical exact reference only after the caller proves the selected retained publication. */
+    public synchronized ExactManagedFileReference exactReference(ManagedFileRevision selected) {
+        if (destroyed) throw new IllegalStateException("FILE capability signer is closed");
+        var object = selected.object();
+        var revision = selected.revision();
+        byte[] tenantKey = tenantKey(EXACT_DERIVATION_CONTEXT, object.tenantScope());
+        try {
+            Mac mac = Sha256Digests.hmacSha256(tenantKey);
+            update(mac, object.tenantScope());
+            update(mac, selected.publicationId().toString());
+            update(mac, selected.mimeType());
+            update(mac, Long.toString(object.size()));
+            update(mac, object.checksum());
+            update(mac, revision.provider().name());
+            update(mac, revision.scopeSha256());
+            update(mac, revision.objectKey());
+            update(mac, revision.versionId());
+            return new ExactManagedFileReference(selected.publicationId(), object, selected.mimeType(),
+                    HexFormat.of().formatHex(mac.doFinal()));
+        } finally {
+            Arrays.fill(tenantKey, (byte) 0);
+        }
+    }
+
+    /** Checks that the opaque reference denotes exactly the currently authorized selected FILE revision. */
+    public synchronized void requireExactReference(ExactManagedFileReference reference, ManagedFileRevision selected) {
+        var expected = exactReference(selected);
+        if (!expected.publicationId().equals(reference.publicationId()) || !expected.object().equals(reference.object())
+                || !expected.mimeType().equals(reference.mimeType())
+                || !MessageDigest.isEqual(expected.capability().getBytes(StandardCharsets.US_ASCII),
+                        reference.capability().getBytes(StandardCharsets.US_ASCII))) {
+            throw new IllegalArgumentException("Managed FILE reference differs from its selected immutable revision");
+        }
+    }
+
+    private byte[] tenantKey(byte[] context, String tenantScope) {
+        Mac derivation = Sha256Digests.hmacSha256(masterKey);
+        derivation.update(context);
+        derivation.update((byte) 0);
+        return derivation.doFinal(tenantScope.getBytes(StandardCharsets.US_ASCII));
     }
 
     @Override

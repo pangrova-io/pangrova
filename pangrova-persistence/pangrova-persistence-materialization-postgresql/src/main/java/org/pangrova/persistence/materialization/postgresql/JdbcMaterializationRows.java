@@ -173,9 +173,7 @@ final class JdbcMaterializationRows {
                 getInstant(result, "created_at"));
     }
 
-    static Generation mapGeneration(ResultSet result) throws SQLException {
-        UUID base = result.getObject("base_generation_id", UUID.class);
-        Instant publishedAt = getInstant(result, "published_at");
+    static SourceVector mapSourceVector(ResultSet result) throws SQLException {
         SourceVector sourceVector = MaterializationJson.sourceVector(
                 MaterializationJson.tree(result.getString("source_vector")));
         String storedHash = result.getString("source_vector_hash");
@@ -183,6 +181,13 @@ final class JdbcMaterializationRows {
             throw MaterializationJson.corrupt(
                     "persisted source vector hash does not match its content");
         }
+        return sourceVector;
+    }
+
+    static Generation mapGeneration(ResultSet result) throws SQLException {
+        UUID base = result.getObject("base_generation_id", UUID.class);
+        Instant publishedAt = getInstant(result, "published_at");
+        SourceVector sourceVector = mapSourceVector(result);
         return new Generation(
                 new GenerationId(result.getObject("generation_id", UUID.class)),
                 objectId(result),

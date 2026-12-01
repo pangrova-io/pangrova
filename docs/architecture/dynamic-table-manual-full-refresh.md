@@ -188,6 +188,27 @@ with base plus interval append (Iceberg and Paimon), and with an Iceberg
 partition replacement assembled from the proven affected partition membership.
 They preserve duplicates, removed partitions and unchanged partitions. The
 private proofs do not qualify Native dispatch or add another public strategy.
+The publication status query now reads its exact canonical source vector and
+checks its stored hash in the same PostgreSQL snapshot as the visible head.
+An explicit authenticated definer-only observation reuses the same
+definition compiler and connector-selected complete current table/version,
+verifies the original exact endpoint is still available, and rechecks
+catalog deployment, schema, policy and published head. Paimon uses the
+existing connector physical source digest (table UUID, location and actual
+snapshot JSON) rather than a numeric snapshot ID as freshness evidence.
+The Paimon connector also reopens an exact retained read through its existing
+selected-snapshot SDK path. Owner tags are looked up by their exact name,
+not by enumerating the table's tags. Exact reads validate the embedded
+snapshot identity and absence of finite tag retention before and after
+selection, and reject expired snapshot metadata or changed schema. Independent
+owners of the same snapshot retain independent holds. The V203/V205 durable
+retention/release cohort and Native execution qualification remain Iceberg-only;
+a Paimon connector read receipt alone does not enable them.
+
+Listings never enumerate source metadata. Unknown evidence, expired history,
+and historical selectors remain UNKNOWN; publication time alone is not a
+source freshness measurement.
+
 
 The candidate now carries distinct typed affected-key membership in the
 shared change-set SPI; partition membership cannot stand in for grouping

@@ -14,6 +14,7 @@ import java.util.Set;
 
 /** Strict local persisted receipt codec shared by FILE checkpoints and multipart state. */
 final class FileReceiptJson {
+    private static final Set<String> VERSION_FIELDS = Set.of("location", "version", "size", "etag", "content_type");
     private static final Set<String> LOCATION_FIELDS = Set.of("kind", "catalog", "schema", "space", "path");
 
     private FileReceiptJson() {}
@@ -54,6 +55,22 @@ final class FileReceiptJson {
         requireFields(value, LOCATION_FIELDS);
         return new FileLocation(new FileSpace(FileSpace.Kind.fromWire(text(value, "kind")),
                 text(value, "catalog"), text(value, "schema"), text(value, "space")), text(value, "path"));
+    }
+
+    static Map<String, Object> version(FileVersion version) {
+        var payload = new LinkedHashMap<String, Object>();
+        payload.put("location", location(version.location()));
+        payload.put("version", version.version());
+        payload.put("size", version.size());
+        payload.put("etag", version.etag());
+        payload.put("content_type", version.contentType());
+        return payload;
+    }
+
+    static FileVersion version(JsonNode value) {
+        requireFields(value, VERSION_FIELDS);
+        return new FileVersion(location(value.get("location")), text(value, "version"), integer(value, "size"),
+                optionalText(value, "etag"), optionalText(value, "content_type"));
     }
 
     static void requireFields(JsonNode node, Set<String> expected) {

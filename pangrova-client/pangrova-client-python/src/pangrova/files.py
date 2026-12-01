@@ -165,7 +165,7 @@ def iter_managed_file_references(values) -> Iterator[ManagedFileReference | None
 
 @dataclass(frozen=True, slots=True)
 class FileVersion:
-    """Observed current object identity for a conditional exact-version read."""
+    """Observed current object identity for a conditional exact-version operation."""
 
     location: FileLocation
     version: str
@@ -183,6 +183,28 @@ class FileVersion:
         if any(value is not None and not bounded_identity_text(value)
                for value in (self.etag, self.content_type)):
             raise ValueError("Invalid FILE metadata representation")
+
+    def to_dict(self) -> dict:
+        """Canonical observed FILE identity shared with Java and the CLI; no access grant."""
+        location = self.location
+        return {
+            "location": {"kind": location.kind, "catalog": location.catalog, "schema": location.schema,
+                         "space": location.space, "path": location.path},
+            "version": self.version, "size": self.size, "etag": self.etag, "content_type": self.content_type,
+        }
+
+    @classmethod
+    def from_dict(cls, payload: dict) -> FileVersion:
+        """Restore the exact canonical observed identity without acquiring any access grant."""
+        if (type(payload) is not dict or set(payload) != {"location", "version", "size", "etag", "content_type"}
+                or type(payload["location"]) is not dict
+                or set(payload["location"]) != {"kind", "catalog", "schema", "space", "path"}):
+            raise ValueError("Malformed FILE version receipt")
+        try:
+            return cls(FileLocation(**payload["location"]), payload["version"], payload["size"],
+                       payload["etag"], payload["content_type"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Malformed FILE version receipt") from exc
 
     @property
     def strong_etag(self) -> str | None:
@@ -244,15 +266,9 @@ class FileRangeCheckpoint:
 
     def to_dict(self) -> dict:
         """Versioned JSON-compatible metadata, without URLs, grants or credentials."""
-        location = self.version.location
         return {
             "checkpoint_version": 1,
-            "file": {
-                "location": {"kind": location.kind, "catalog": location.catalog, "schema": location.schema,
-                             "space": location.space, "path": location.path},
-                "version": self.version.version, "size": self.version.size, "etag": self.version.etag,
-                "content_type": self.version.content_type,
-            },
+            "file": self.version.to_dict(),
             "range": {"start": self.start, "stop": self.stop},
             "next_offset": self.next_offset,
         }
@@ -263,15 +279,11 @@ class FileRangeCheckpoint:
         if (type(payload) is not dict or set(payload) != {"checkpoint_version", "file", "range", "next_offset"}
                 or type(payload["checkpoint_version"]) is not int or payload["checkpoint_version"] != 1):
             raise ValueError("Unsupported FILE checkpoint encoding")
-        file, logical = payload["file"], payload["range"]
-        if (type(file) is not dict or set(file) != {"location", "version", "size", "etag", "content_type"}
-                or type(file["location"]) is not dict
-                or set(file["location"]) != {"kind", "catalog", "schema", "space", "path"}
-                or type(logical) is not dict or set(logical) != {"start", "stop"}):
+        logical = payload["range"]
+        if type(logical) is not dict or set(logical) != {"start", "stop"}:
             raise ValueError("Malformed FILE checkpoint identity or range")
         try:
-            version = FileVersion(FileLocation(**file["location"]), file["version"], file["size"],
-                                  file["etag"], file["content_type"])
+            version = FileVersion.from_dict(payload["file"])
             return cls(version, logical["start"], logical["stop"], payload["next_offset"])
         except (TypeError, ValueError) as exc:
             raise ValueError("Malformed FILE checkpoint") from exc

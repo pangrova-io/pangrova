@@ -15,14 +15,12 @@ import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
-import org.pangrova.connector.paimon.PaimonAppendAuthority;
 import org.pangrova.connector.paimon.PaimonCatalogAppendSession;
 import org.pangrova.connector.paimon.PaimonCatalogSystemTables;
 import org.pangrova.connector.paimon.PaimonRetainedFileScan;
 import org.pangrova.connector.paimon.PaimonCatalogSystemTables.View;
 import org.pangrova.connector.paimon.PaimonSnapshotCommitPolicy;
 import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
-import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
@@ -42,7 +40,6 @@ import org.pangrova.persistence.security.postgresql.policy.JdbcCurrentDirectRole
 import org.pangrova.persistence.workflow.postgresql.security.PostgresTableControlWriteAuthority;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
-import org.pangrova.protocol.catalog.PaimonCatalogProposal;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonStagedObject;
 import org.pangrova.protocol.source.DataSplitProtoCodec;
@@ -217,8 +214,7 @@ final class PaimonSdkSessionTests {
         var intent = PaimonCatalogAuthorityIntegrationTest.originalIntent(db, root.deployment(), parent,
                 root.schemaFingerprint(), schema.partitionKeys());
         var plan = new PaimonStagedObject.Plan(root, parent.revision(), parent.snapshotId(), intent.fingerprint());
-        var bound = new Bound(jdbc, intent.owner());
-        var port = new PaimonAppendAuthority(bound, bound, bound);
+        var port = jdbc.session(intent.owner());
         try (var http = new PaimonCatalogWireHarness(jdbc, intent.owner())) {
             if (parent.snapshotId() == 0) {
                 int priorPuts = objects.puts();
@@ -232,16 +228,14 @@ final class PaimonSdkSessionTests {
             }
             if (parent.snapshotId() == 0 && objects.storageType() == StorageType.OSS) {
                 int putsBefore = objects.puts();
+                var before = reservations(db, plan.fingerprint());
+                assertThat(before.original()).isZero();
                 assertThatThrownBy(() -> PaimonCatalogAppendSession.append(plan, schema,
                         List.<InternalRow>of(GenericRow.of(value, BinaryString.fromString("west"))).iterator(),
                         port, location, () -> org.pangrova.testing.testkit.file.ReadOnlyObjectStoreAccessor.provider(
                                 objects.provider()), drafts, LIMITS, () -> http.transport(root.tableUuid())))
                         .hasStackTraceContaining("Reservation-addressed PUT target validation is unavailable");
-                try (var c = db.getConnection(); var query = c.prepareStatement(
-                        "SELECT count(*) FROM paimon_reserved_append_objects"); var rows = query.executeQuery()) {
-                    assertThat(rows.next()).isTrue();
-                    assertThat(rows.getLong(1)).isZero();
-                }
+                assertThat(reservations(db, plan.fingerprint())).isEqualTo(before);
                 assertThat(objects.puts()).isEqualTo(putsBefore);
                 assertThat(jdbc.preparedForReplay(intent.owner())).isEmpty();
             }
@@ -258,7 +252,7 @@ final class PaimonSdkSessionTests {
             var frozen = jdbc.preparedForReplay(intent.owner()).orElseThrow();
             int puts = objects.puts();
             int ranges = objects.ranges();
-            assertThat(PaimonCatalogAppendSession.retry(plan, bound, LIMITS, () -> http.transport(root.tableUuid())))
+            assertThat(PaimonCatalogAppendSession.retry(plan, port.preparations(), LIMITS, () -> http.transport(root.tableUuid())))
                     .isTrue();
             assertThatThrownBy(() -> PaimonCatalogAppendSession.append(plan, schema,
                     List.<InternalRow>of(GenericRow.of(-1L, BinaryString.fromString("foreign"))).iterator(), port, location, objects::provider,
@@ -279,6 +273,19 @@ final class PaimonSdkSessionTests {
             }
         }
         return new JdbcPaimonRetainedPublications(db).observe(root, revision, parent.snapshotId() + 1);
+    }
+
+    private record ReservationCounts(long total, long original) {}
+
+    private static ReservationCounts reservations(DataSource db, String fingerprint) throws Exception {
+        try (var c = db.getConnection(); var query = c.prepareStatement(
+                "SELECT count(*),count(*) FILTER (WHERE fingerprint=?) FROM paimon_reserved_append_objects")) {
+            query.setString(1, fingerprint);
+            try (var rows = query.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                return new ReservationCounts(rows.getLong(1), rows.getLong(2));
+            }
+        }
     }
 
     private record ScanProof(List<Long> rows, List<PaimonRetainedFileScan.Split> splits) {
@@ -678,31 +685,4 @@ final class PaimonSdkSessionTests {
         PaimonCatalogSystemTables.read(view, accepted, members.iterator(), location, storage::provider, row);
     }
 
-    private record Bound(JdbcPaimonCatalogAuthority jdbc, ExecutionAnchor owner)
-            implements PaimonAppendAuthority.Parent, PaimonAppendAuthority.Reservations,
-            PaimonAppendAuthority.Preparations {
-        @Override public Optional<PaimonAcceptedRequest> load(PaimonStagedObject.Plan plan) {
-            return jdbc.originalAppendParent(owner, plan.root(), plan.parentRevision(), plan.parentSnapshot());
-        }
-        @Override public List<CatalogObjectMembership.Receipt> members(PaimonStagedObject.Plan plan,
-                PaimonRetainedPublication accepted) {
-            return jdbc.originalAppendMembers(owner, plan, accepted);
-        }
-        @Override public PaimonStagedObject reserve(PaimonStagedObject.Plan plan, String uri, long bytes, String sha) {
-            return jdbc.reserveStage(owner, plan, uri, bytes, sha);
-        }
-        @Override public void start(PaimonStagedObject slot) { jdbc.beginStage(owner, slot); }
-        @Override public void acknowledge(PaimonStagedObject slot, ExactObjectRevision version) {
-            jdbc.acknowledgeStage(owner, slot, version);
-        }
-        @Override public ExactObjectRevision observed(PaimonStagedObject slot) { return jdbc.observedStage(owner, slot); }
-        @Override public CatalogObjectMembership.Receipt confirm(PaimonStagedObject slot, ExactObjectRevision version,
-                String hash) {
-            return jdbc.confirmStage(owner, slot, version, hash);
-        }
-        @Override public Optional<PaimonCatalogProposal> restore() { return jdbc.preparedForReplay(owner); }
-        @Override public void retain(PaimonCatalogProposal proposal, List<CatalogObjectMembership.Receipt> members) {
-            jdbc.prepare(owner, proposal, members.iterator());
-        }
-    }
 }

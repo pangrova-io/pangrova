@@ -1,5 +1,7 @@
 package org.pangrova.connector.paimon;
 
+import org.pangrova.protocol.catalog.PaimonAppendAuthority;
+
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.CatalogLoader;
 import org.apache.paimon.catalog.CatalogSnapshotCommit;
@@ -53,6 +55,7 @@ class PaimonPreparedAppendCommitTest {
                     Sha256Digests.sha256Hex("original-authorized-execution"), budget);
             var journal = new Journal();
             var requests = new ArrayList<String>();
+            var conflict = new java.util.concurrent.atomic.AtomicBoolean();
             var statistics = new AtomicReference<List<PartitionStatistics>>();
             var endpoint = new DelegateCatalog(local) {
                 @Override public boolean commitSnapshot(Identifier id, String uuid, Snapshot snapshot,
@@ -64,7 +67,7 @@ class PaimonPreparedAppendCommitTest {
                     statistics.set(stats);
                     requests.add(digest);
                     if (requests.size() == 2) throw new IllegalStateException("unknown response");
-                    return true;
+                    return !conflict.get();
                 }
                 @Override public CatalogLoader catalogLoader() { return local.catalogLoader(); }
                 @Override public void close() { }
@@ -121,6 +124,13 @@ class PaimonPreparedAppendCommitTest {
                 assertThat(sourceOpens).hasValue(1);
                 assertThat(journal.prepares).isOne();
                 verifySecondGeneration(table, io, local, parent, budget, plan, journal);
+                conflict.set(true);
+                assertThatThrownBy(() -> callback.commit(raw.get(), "main", statistics.get()))
+                        .hasMessageContaining("Paimon original catalog parent changed");
+                assertThat(callback.retryPrepared()).isFalse();
+                assertThat(requests).hasSize(6).containsOnly(journal.prepared.requestDigest());
+                assertThat(sourceOpens).hasValue(1);
+                assertThat(journal.prepares).isOne();
             }
         }
     }

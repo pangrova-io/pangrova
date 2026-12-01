@@ -6,6 +6,7 @@ import org.pangrova.client.http.FileRangeCheckpoint;
 import org.pangrova.client.http.FileSpace;
 import org.pangrova.client.http.FileTransportConfig;
 import org.pangrova.client.http.FileVersion;
+import org.pangrova.client.http.ProviderUrl;
 import org.pangrova.common.file.RelativeObjectPath;
 import org.pangrova.filesystem.api.object.FileListing;
 import org.pangrova.filesystem.api.object.FileStat;
@@ -19,9 +20,10 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 
-/** A standalone FILE observation on the existing authorized Java SDK, never a second transport. */
+/** A standalone FILE operation on the existing authorized Java SDK, never a second transport. */
 sealed interface FileOperationCommand permits FileOperationCommand.Metadata, FileOperationCommand.Stat,
-        FileOperationCommand.ListPage, FileDownloadCommand {
+        FileOperationCommand.ListPage, FileOperationCommand.Delete, FileOperationCommand.Presign,
+        FileOperationCommand.StageUrl, FileDownloadCommand, FileUploadCommand, FileAbortUploadCommand {
     String ACTION = "--file-action";
     String KIND = "--file-kind";
     String CATALOG = "--file-catalog";
@@ -40,8 +42,17 @@ sealed interface FileOperationCommand permits FileOperationCommand.Metadata, Fil
     String CHECKPOINT = "--file-checkpoint";
     String RESUME = "--file-resume";
     String WINDOW = "--file-window-bytes";
+    String SOURCE = "--file-source";
+    String UPLOAD_MODE = "--file-upload-mode";
+    String CONTENT_TYPE = "--file-content-type";
+    String UPLOAD_RECEIPT = "--file-upload-receipt";
+    String RESULT_RECEIPT = "--file-result-receipt";
+    String VERSION_RECEIPT = "--file-version-receipt";
+    String URL_MODE = "--file-url-mode";
+    String URL_TTL = "--file-url-ttl";
     Set<String> OPTIONS = Set.of(ACTION, KIND, CATALOG, SCHEMA, SPACE, PATH, PREFIX, TOKEN, PAGE_SIZE,
-            ORIGINS, CA, PLAINTEXT, TIMEOUT, CHUNK, DESTINATION, CHECKPOINT, RESUME, WINDOW);
+            ORIGINS, CA, PLAINTEXT, TIMEOUT, CHUNK, DESTINATION, CHECKPOINT, RESUME, WINDOW,
+            SOURCE, UPLOAD_MODE, CONTENT_TYPE, UPLOAD_RECEIPT, RESULT_RECEIPT, VERSION_RECEIPT, URL_MODE, URL_TTL);
     Set<String> COMMON = Set.of(ACTION, KIND, CATALOG, SCHEMA, SPACE, ORIGINS, CA, PLAINTEXT, TIMEOUT, CHUNK);
 
     Object execute(FileClient files) throws IOException;
@@ -84,9 +95,56 @@ sealed interface FileOperationCommand permits FileOperationCommand.Metadata, Fil
                         bool(params, RESUME), positiveInt(params, WINDOW, (int) FileRangeCheckpoint.MAX_WINDOW_BYTES,
                         (int) FileRangeCheckpoint.MAX_WINDOW_BYTES));
             }
+            case "upload" -> upload(params, space);
+            case "abort-upload" -> {
+                requireOnly(params, PATH, UPLOAD_RECEIPT);
+                yield new FileAbortUploadCommand(new FileLocation(space, required(params, PATH)),
+                        Path.of(required(params, UPLOAD_RECEIPT)));
+            }
+            case "delete" -> {
+                requireOnly(params, PATH, VERSION_RECEIPT);
+                yield new Delete(new FileLocation(space, required(params, PATH)),
+                        LocalFileReceiptStore.absoluteFile(Path.of(required(params, VERSION_RECEIPT))));
+            }
+            case "presign" -> {
+                requireOnly(params, PATH, URL_MODE, URL_TTL);
+                var mode = switch (required(params, URL_MODE)) {
+                    case "read" -> ProviderUrl.Mode.READ;
+                    case "write" -> ProviderUrl.Mode.WRITE;
+                    default -> throw new IllegalArgumentException("FILE URL mode must be read or write");
+                };
+                yield new Presign(new FileLocation(space, required(params, PATH)), mode,
+                        positiveInt(params, URL_TTL, ProviderUrl.DEFAULT_TTL_SECONDS, ProviderUrl.MAX_TTL_SECONDS));
+            }
+            case "stage-url" -> {
+                requireOnly(params, PATH);
+                if (space.kind() != FileSpace.Kind.STAGE) {
+                    throw new IllegalArgumentException("Stable FILE link requires a Stage object");
+                }
+                yield new StageUrl(new FileLocation(space, required(params, PATH)));
+            }
             default -> throw new IllegalArgumentException("Unknown FILE action");
         };
         return new Invocation(transport(params), command);
+    }
+
+    private static FileUploadCommand upload(Map<String, String> params, FileSpace space) {
+        var mode = switch (required(params, UPLOAD_MODE)) {
+            case "single" -> FileUploadCommand.Mode.SINGLE;
+            case "multipart" -> FileUploadCommand.Mode.MULTIPART;
+            default -> throw new IllegalArgumentException("FILE upload mode must be single or multipart");
+        };
+        if (mode == FileUploadCommand.Mode.SINGLE) {
+            requireOnly(params, PATH, SOURCE, UPLOAD_MODE, CONTENT_TYPE, RESULT_RECEIPT);
+        } else {
+            requireOnly(params, PATH, SOURCE, UPLOAD_MODE, CONTENT_TYPE, UPLOAD_RECEIPT, RESULT_RECEIPT, RESUME);
+        }
+        String mime = mode == FileUploadCommand.Mode.SINGLE
+                ? params.getOrDefault(CONTENT_TYPE, FileUploadCommand.BINARY_MIME) : required(params, CONTENT_TYPE);
+        Path receipt = mode == FileUploadCommand.Mode.MULTIPART ? Path.of(required(params, UPLOAD_RECEIPT)) : null;
+        Path result = params.containsKey(RESULT_RECEIPT) ? Path.of(required(params, RESULT_RECEIPT)) : null;
+        return new FileUploadCommand(new FileLocation(space, required(params, PATH)),
+                Path.of(required(params, SOURCE)), mode, mime, receipt, result, bool(params, RESUME));
     }
 
     private static FileSpace space(Map<String, String> params) {
@@ -163,6 +221,28 @@ sealed interface FileOperationCommand permits FileOperationCommand.Metadata, Fil
 
     record Stat(FileLocation location) implements FileOperationCommand {
         @Override public FileVersion execute(FileClient files) { return files.stat(location); }
+    }
+
+    record Delete(FileLocation location, Path receipt) implements FileOperationCommand {
+        @Override
+        public Map<String, Object> execute(FileClient files) throws IOException {
+            var version = FileVersion.fromJson(LocalFileReceiptStore.readExact(receipt, FileVersion.MAX_JSON_BYTES));
+            if (!location.equals(version.location())) {
+                throw new IllegalArgumentException("FILE deletion receipt differs from the requested logical object");
+            }
+            files.delete(version);
+            return Map.of("deleted", true, "file", version);
+        }
+    }
+
+    record Presign(FileLocation location, ProviderUrl.Mode mode, int ttlSeconds) implements FileOperationCommand {
+        @Override public ProviderUrl execute(FileClient files) { return files.presign(location, mode, ttlSeconds); }
+    }
+
+    record StageUrl(FileLocation location) implements FileOperationCommand {
+        @Override public Map<String, String> execute(FileClient files) {
+            return Map.of("url", files.stageUrl(location).toASCIIString());
+        }
     }
 
     record ListPage(FileSpace space, String prefix, String token, int pageSize) implements FileOperationCommand {

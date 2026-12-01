@@ -166,6 +166,26 @@ authority, and an isolated HTTPS object fixture. It verifies three partitioned
 Parquet publications, original version/readback receipts, same-key later
 provider writes, exact historical row and private Worker range reads, and
 replay of an already accepted catalog request without another physical PUT.
+V215 also enrolls the actual SDK-authored initial schema bytes, physical schema
+URI and digest in the same transaction as an empty exclusive catalog head.
+The coordinator metadata bootstrap discovers a bundled SDK-free format port,
+uses the existing fenced journal to derive the original plan, and calls the
+same prepared-publication CAS through the SDK's embedded snapshot callback.
+The format connector alone constructs the SDK schema object, canonical
+output handle and shared filesystem route. Paimon 1.4.1 retries both a
+negative snapshot CAS and callback exceptions by preparing another
+manifest. The private exact-parent writer uses the SDK's operational
+zero-retry setting without changing the durable schema declaration;
+only the original host journal may replay its sealed request.
+The provider receipt for the
+initial schema must match the durable declaration in every accepted closure.
+The private factory can reopen an enrolled, owner-pinned historical publication
+after the host is recreated, without reading a movable metadata pointer or
+recreating a revoked owner. The actual OSS TLS/PG regression covers creation,
+planning, replay, a competing parent, and retained reads after same-key later
+versions. This is internal post-admission coordinator execution, not a public
+DDL/query, external catalog adoption, distributed Worker write, Native OSS
+route or production cloud qualification.
 Iceberg's private issued Worker receipt path uses the same isolated OSS protocol
 fixture, including an unacknowledged PUT held without publication or deletion.
 Its private append and retained-closure metadata parser also supports Iceberg's
@@ -412,6 +432,34 @@ publication resource is not registered in the production control plane;
 normal active transport does not expose a remote late-receipt operation.
 No new public managed-provider route or physical GC is admitted by these
 private proofs.
+
+### Retained exact managed FILE reads
+
+The private exact Stage selection has a distinct typed managed FILE revision:
+its logical publication, content identity, MIME type and immutable filesystem
+revision. A separate opaque locator signs that identity in its own tenant
+domain and never carries a provider URI, key, version or credentials. It is
+not the governed-content URI, nor is a valid signature sufficient authority
+to read it.
+
+The Stage authority resolves the selected revision from the actual successful
+joined task, exact retained winner and current owner/target identity. A single
+source lookup retains the same transaction/manifest validation and restricts
+copy receipt and successful admission queries to that source. The read host
+must supply current authority and an independent read budget. It checks the
+selection before and after every bounded range, and at admission validates
+the exact historical provider metadata using the shared filesystem SPI. Range
+transfer uses at most 64 KiB scratch, at most 8 MiB per admitted window and
+does not commit buffer progress before the response joins and the current
+authority is confirmed.
+
+The isolated PostgreSQL and official OSS SDK/TLS fixture verifies historical
+bytes when the current object changes, canonical empty content, owner yield,
+and a real multi-source Stage selection without loading other source receipts.
+This is a private Stage proof reader, not a row-serving route. A production
+managed FILE reader must still have positive accepted table/snapshot
+membership, current query authorization and a retained reader lifecycle.
+No public managed-provider eligibility, Native or physical GC is enabled.
 
 ### Semantic FILE declarations across formats
 

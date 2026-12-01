@@ -22,6 +22,9 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.filesystem.api.blob.BlobObjectId;
+import org.pangrova.filesystem.api.blob.ExactManagedFileReference;
+import org.pangrova.filesystem.api.blob.ExactManagedFileReader;
+import org.pangrova.filesystem.api.blob.ManagedFileCapabilitySigner;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.filesystem.oss.blob.OssObjectStoreAccessorProvider;
@@ -53,8 +56,15 @@ import org.slf4j.LoggerFactory;
 import java.io.ByteArrayInputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Arrays;
@@ -63,10 +73,15 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 import javax.sql.DataSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Private typed Worker task, original issued journal, actual PostgreSQL and official OSS TLS. */
 class StageExactJoinedTaskIntegrationTest {
@@ -98,8 +113,28 @@ class StageExactJoinedTaskIntegrationTest {
         run(new byte[]{19, 21, 36}, 1, true, false);
     }
 
+    @Test
+    void joinedOpaqueReferenceStreamsOriginalHistoricalBytesAfterOrdinaryCurrentReplacement() throws Exception {
+        byte[] bytes = new byte[PART_BYTES + 137];
+        Arrays.fill(bytes, 0, PART_BYTES, (byte) 31);
+        Arrays.fill(bytes, PART_BYTES, bytes.length, (byte) 47);
+        run(bytes, 1, false, false, true);
+    }
+
+    @Test
+    void joinedCanonicalEmptyReferenceHasExactMetadataAndNoPayloadRead() throws Exception {
+        run(new byte[0], 1, false, false, true);
+    }
+
     private void run(byte[] bytes, int jobs, boolean cancelFirst, boolean upgradePending) throws Exception {
-        var db = upgradePending ? SharedPostgres.isolatedDataSource() : MigratedPostgres.create();
+        run(bytes, jobs, cancelFirst, upgradePending, false);
+    }
+
+    private void run(byte[] bytes, int jobs, boolean cancelFirst, boolean upgradePending,
+            boolean qualifyReader) throws Exception {
+        DataSource actual = upgradePending ? SharedPostgres.isolatedDataSource() : MigratedPostgres.create();
+        var observed = qualifyReader ? new SelectedReceiptQueries(actual) : null;
+        DataSource db = observed == null ? actual : observed.dataSource();
         if (upgradePending) {
             var predecessor = Flyway.configure().dataSource(db).locations("classpath:db/migration")
                     .target("213").load();
@@ -121,8 +156,10 @@ class StageExactJoinedTaskIntegrationTest {
                     bytes.length);
             UUID priorWinner = null;
             for (int index = 0; index < jobs; index++) {
-                var issued = StageOriginalLateReceiptIntegrationTest.openIssuedOriginal(db, destination,
-                        incoming.profile().name(), source, content, 120_000, false);
+                var issued = qualifyReader && bytes.length > 0
+                        ? prepareOtherSource(db, http, incoming, destination, source, content, accessor)
+                        : StageOriginalLateReceiptIntegrationTest.openIssuedOriginal(db, destination,
+                                incoming.profile().name(), source, content, 120_000, false);
                 if (cancelFirst) {
                     assertCancelled(db, http, incoming, issued);
                     // Reopen the same immutable source after the real unsuccessful Worker has joined.
@@ -131,13 +168,32 @@ class StageExactJoinedTaskIntegrationTest {
                             old.manifest(), old.owner(), source, content, 120_000, false);
                 }
                 UUID winner = runIssued(db, http, incoming, issued, bytes.length, content, priorWinner,
-                        upgradePending && index == 0);
+                        upgradePending && index == 0, qualifyReader, observed);
                 if (priorWinner != null) assertThat(winner).isEqualTo(priorWinner);
                 priorWinner = winner;
             }
-            assertThat(http.writes()).isEqualTo(bytes.length > PART_BYTES ? 2 : 2 + jobs);
+            assertThat(http.writes()).isEqualTo((bytes.length > PART_BYTES ? 2 : 2 + jobs)
+                    + (qualifyReader ? jobs : 0) + (qualifyReader && bytes.length > 0 ? 2 * jobs : 0));
             assertThat(http.multipartCompletions()).isEqualTo(bytes.length > PART_BYTES ? jobs : 0);
         }
+    }
+
+    private StageOriginalLateReceiptIntegrationTest.IssuedAttempt prepareOtherSource(DataSource db,
+            StageExactOssFixture http, ObjectLocation incoming, ObjectLocation destination,
+            StageImportManifest.Source selected, BlobObjectId selectedContent,
+            org.pangrova.filesystem.api.object.ObjectStoreAccessor accessor) throws Exception {
+        byte[] bytes = {87, 12, 34};
+        String path = "media/auxiliary file.bin";
+        var original = accessor.putReservedRevision(incoming, path, new ByteArrayInputStream(bytes), bytes.length, null);
+        var auxiliary = new StageImportManifest.Source(path, original.versionId(),
+                accessor.statRevision(incoming, original).etag(), bytes.length);
+        var content = new BlobObjectId(selectedContent.tenantScope(), Sha256Digests.sha256Hex(bytes), bytes.length);
+        var issued = StageOriginalLateReceiptIntegrationTest.openIssuedSources(db, destination,
+                incoming.profile().name(), List.of(selected, auxiliary), auxiliary, content, 120_000);
+        runIssued(db, http, incoming, issued, bytes.length, content, null, false, false, null);
+        var prior = issued.attempt();
+        return StageOriginalLateReceiptIntegrationTest.issueExistingSource(db, prior.store(), prior.jobs(),
+                prior.manifest(), prior.owner(), selected, selectedContent, 120_000, false);
     }
 
     private void assertCancelled(DataSource db, StageExactOssFixture http, ObjectLocation incoming,
@@ -174,7 +230,8 @@ class StageExactJoinedTaskIntegrationTest {
 
     private UUID runIssued(DataSource db, StageExactOssFixture http, ObjectLocation incoming,
             StageOriginalLateReceiptIntegrationTest.IssuedAttempt issued, int bytes,
-            BlobObjectId content, UUID priorWinner, boolean upgradePending) throws Exception {
+            BlobObjectId content, UUID priorWinner, boolean upgradePending, boolean qualifyReader,
+            SelectedReceiptQueries observed) throws Exception {
         var request = request(issued);
         String secret = UUID.randomUUID().toString();
         try (var auth = new AuthenticationManager(List.of())) {
@@ -211,6 +268,13 @@ class StageExactJoinedTaskIntegrationTest {
                     current.validate();
                     assertThat(current.migrate().migrationsExecuted).isZero();
                 }
+                if (qualifyReader) {
+                    var attempt = issued.attempt();
+                    int before = http.requestCount();
+                    assertThatThrownBy(() -> attempt.store().requireJoinedExactFile(
+                            attempt.request(), USER, attempt.owner())).isInstanceOf(AccessDeniedException.class);
+                    assertThat(http.requestCount()).isEqualTo(before);
+                }
                 UUID winner = requireJoined(db, issued, request, result, content, priorWinner);
                 assertThat(result.getUsage().getObjectStoreReadBytes()).isEqualTo(2L * bytes);
                 assertThat(result.getUsage().getObjectStoreWriteBytes()).isEqualTo(bytes);
@@ -220,11 +284,90 @@ class StageExactJoinedTaskIntegrationTest {
                 assertThat(replay).isEqualTo(result);
                 assertThat(requireJoined(db, issued, request, replay, content, priorWinner)).isEqualTo(winner);
                 assertThat(http.requestCount()).isEqualTo(requests);
+                if (qualifyReader) verifyManagedRead(db, http, issued, content, observed);
                 return winner;
             } finally {
                 server.stop();
             }
         }
+    }
+
+    private static void verifyManagedRead(DataSource db, StageExactOssFixture http,
+            StageOriginalLateReceiptIntegrationTest.IssuedAttempt issued, BlobObjectId content,
+            SelectedReceiptQueries observed) throws Exception {
+        var attempt = issued.attempt();
+        assertThat(attempt.store().read(attempt.manifest().importId(), attempt.manifest().sha256(),
+                USER, attempt.owner()).prepared()).hasSize(content.size() > 0 ? 2 : 1);
+        observed.begin(attempt.request().sourceSha256());
+        var selected = attempt.store().requireJoinedExactFile(attempt.request(), USER, attempt.owner());
+        assertThat(selected.object()).isEqualTo(content);
+        var destination = http.location("managed");
+        try (var provider = http.provider(); var signer = new ManagedFileCapabilitySigner(new byte[32])) {
+            var accessor = provider.accessor(destination.profile());
+            var reference = signer.exactReference(selected);
+            var decoded = ExactManagedFileReference.parse(reference.uri(), reference.mimeType(),
+                    content.size(), content.checksum());
+            assertThat(decoded).isEqualTo(reference);
+            String path = destination.requireRevisionPath(selected.revision().provider(), selected.revision());
+            // Ordinary isolated current-object replacement, not a modification of the immutable selected version.
+            var replacement = accessor.putReservedRevision(destination, path,
+                    new ByteArrayInputStream(new byte[Math.toIntExact(content.size())]),
+                    content.size(), MIME);
+            assertThat(replacement.versionId()).isNotEqualTo(selected.revision().versionId());
+            var readBytes = new AtomicLong();
+            var reauthorizations = new AtomicInteger();
+            long readerDeadline = System.nanoTime() + Duration.ofSeconds(60).toNanos();
+            Runnable checkpoint = () -> {
+                if (System.nanoTime() >= readerDeadline) throw new IllegalStateException("Private reader deadline");
+            };
+            java.util.function.Supplier<org.pangrova.filesystem.api.blob.ManagedFileRevision> current = () -> {
+                reauthorizations.incrementAndGet();
+                return attempt.store().requireJoinedExactFile(attempt.request(), USER, attempt.owner());
+            };
+            java.util.function.LongConsumer reserve = size -> {
+                if (readBytes.addAndGet(size) > content.size()) throw new IllegalStateException("Private read budget");
+            };
+            int before = http.managedReads();
+            var reader = ExactManagedFileReader.open(decoded, signer, current, destination, accessor,
+                    reserve, checkpoint);
+            assertThat(reader.sizeBytes()).isEqualTo(content.size());
+            assertThat(http.managedReads()).isEqualTo(before + 1); // exact immutable metadata only
+            verifyRanges(reader, content, readBytes, reauthorizations, http, before);
+            int observedQueries = 1 + reauthorizations.get();
+            assertThat(observed.queries()).isEqualTo(observedQueries);
+            int requests = http.requestCount();
+            assertThat(new JdbcExecutionAnchorStore(db).yield(attempt.owner())).isTrue();
+            assertThatThrownBy(() -> ExactManagedFileReader.open(decoded, signer, current, destination, accessor,
+                    reserve, checkpoint)).isInstanceOf(ExecutionOwnerLostException.class);
+            if (content.size() > 0) {
+                var untouched = ByteBuffer.allocate(1);
+                assertThatThrownBy(() -> reader.readAt(0, 1, untouched))
+                        .isInstanceOf(ExecutionOwnerLostException.class);
+                assertThat(untouched.position()).isZero();
+            }
+            assertThat(http.requestCount()).isEqualTo(requests);
+            assertThat(readBytes).hasValue(content.size());
+            assertThat(observed.queries()).isEqualTo(observedQueries);
+        }
+    }
+
+    private static void verifyRanges(ExactManagedFileReader reader, BlobObjectId content, AtomicLong readBytes,
+            AtomicInteger reauthorizations, StageExactOssFixture http, int before) throws Exception {
+        var digest = Sha256Digests.sha256();
+        ByteBuffer buffer = ByteBuffer.allocate(1024 * 1024);
+        int ranges = 0;
+        for (long offset = 0; offset < content.size();) {
+            buffer.clear();
+            int length = (int) Math.min(buffer.remaining(), content.size() - offset);
+            reader.readAt(offset, length, buffer);
+            digest.update(buffer.flip());
+            ranges++;
+            offset += length;
+        }
+        assertThat(java.util.HexFormat.of().formatHex(digest.digest())).isEqualTo(content.checksum());
+        assertThat(readBytes).hasValue(content.size());
+        assertThat(reauthorizations).hasValue(2 + 2 * ranges);
+        assertThat(http.managedReads()).isEqualTo(before + 1 + ranges);
     }
 
     static PrepareStageImportRequest request(StageOriginalLateReceiptIntegrationTest.IssuedAttempt issued) {
@@ -254,7 +397,8 @@ class StageExactJoinedTaskIntegrationTest {
         assertThat(result.getSource().getGovernedFileUri()).isEmpty();
         attempt.store().join(attempt.request(), result.toByteArray(), true, USER, attempt.owner());
         var state = attempt.store().current(attempt.request(), USER, attempt.owner());
-        assertThat(state.prepared()).containsExactly(attempt.receipt());
+        assertThat(state.prepared()).filteredOn(value -> value.sourceSha256().equals(attempt.request().sourceSha256()))
+                .containsExactly(attempt.receipt());
         assertThat(state.verified()).isEmpty();
         assertThat(state.joinedSources()).isEmpty();
         assertThat(state.writeBinding()).isEmpty();
@@ -363,6 +507,86 @@ class StageExactJoinedTaskIntegrationTest {
                     TestHttpsEndpoint.trustContext(root));
         } catch (Exception failure) {
             throw new IllegalStateException("Cannot create isolated SDK provider", failure);
+        }
+    }
+
+    /** Observes actual PostgreSQL receipt queries and their returned row counts without changing the SQL. */
+    private static final class SelectedReceiptQueries {
+        private final DataSource actual;
+        private final AtomicReference<String> source = new AtomicReference<>();
+        private final AtomicInteger queries = new AtomicInteger();
+
+        SelectedReceiptQueries(DataSource actual) { this.actual = actual; }
+
+        void begin(String selectedSource) {
+            source.set(selectedSource);
+            queries.set(0);
+        }
+
+        int queries() { return queries.get(); }
+
+        DataSource dataSource() {
+            return (DataSource) Proxy.newProxyInstance(getClass().getClassLoader(),
+                    new Class<?>[]{DataSource.class}, (proxy, method, args) -> {
+                        Object result = invoke(actual, method, args);
+                        return result instanceof Connection connection ? connection(connection) : result;
+                    });
+        }
+
+        private Connection connection(Connection actualConnection) {
+            return (Connection) Proxy.newProxyInstance(getClass().getClassLoader(),
+                    new Class<?>[]{Connection.class}, (proxy, method, args) -> {
+                        Object result = invoke(actualConnection, method, args);
+                        if (source.get() != null && method.getName().equals("prepareStatement")
+                                && args[0] instanceof String sql) {
+                            boolean receipt = sql.startsWith("SELECT r.source_sha256");
+                            boolean admission = sql.startsWith("SELECT a.attempt_json->>'publicationMode'");
+                            if (receipt || admission) {
+                                assertThat(sql).contains(receipt ? "r.source_sha256=ANY(?)" : "a.source_sha256=ANY(?)");
+                                return selected((PreparedStatement) result, receipt);
+                            }
+                        }
+                        return result;
+                    });
+        }
+
+        private PreparedStatement selected(PreparedStatement actualStatement, boolean receipt) {
+            var bound = new AtomicBoolean();
+            return (PreparedStatement) Proxy.newProxyInstance(getClass().getClassLoader(),
+                    new Class<?>[]{PreparedStatement.class}, (proxy, method, args) -> {
+                        if (method.getName().equals("setArray")) {
+                            var values = (java.sql.Array) args[1];
+                            assertThat((Object[]) values.getArray()).containsExactly(source.get());
+                            bound.set(true);
+                        }
+                        Object result = invoke(actualStatement, method, args);
+                        if (method.getName().equals("executeQuery")) {
+                            assertThat(bound).isTrue();
+                            if (receipt) queries.incrementAndGet();
+                            return rows((ResultSet) result);
+                        }
+                        return result;
+                    });
+        }
+
+        private ResultSet rows(ResultSet actualRows) {
+            var count = new AtomicInteger();
+            return (ResultSet) Proxy.newProxyInstance(getClass().getClassLoader(),
+                    new Class<?>[]{ResultSet.class}, (proxy, method, args) -> {
+                        Object result = invoke(actualRows, method, args);
+                        if (method.getName().equals("next") && Boolean.TRUE.equals(result)) {
+                            assertThat(count.incrementAndGet()).isOne();
+                        }
+                        return result;
+                    });
+        }
+
+        private static Object invoke(Object target, Method method, Object[] args) throws Throwable {
+            try {
+                return method.invoke(target, args);
+            } catch (InvocationTargetException failure) {
+                throw failure.getCause();
+            }
         }
     }
 

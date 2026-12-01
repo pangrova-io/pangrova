@@ -9,6 +9,7 @@ import org.pangrova.file.api.importing.StageImportAccess;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.filesystem.api.blob.ManagedBlobStorage;
+import org.pangrova.filesystem.api.blob.ManagedFileRevision;
 
 import java.util.List;
 import java.util.Objects;
@@ -42,6 +43,9 @@ public interface StageImportStore {
             UserIdentity identity, ExecutionAnchor anchor);
     /** Read-only positive exact selection under the current originally issued attempt, including joined replay. */
     Optional<StageExactPublication.Selection> exactSelection(StageImportAccess.Request request, UserIdentity identity,
+            ExecutionAnchor anchor);
+    /** Current private evidence resolver: only an actual closed joined exact result and its retained winner. */
+    ManagedFileRevision requireJoinedExactFile(StageImportAccess.Request request, UserIdentity identity,
             ExecutionAnchor anchor);
     /** Records actual managed readback and governed FILE mint proof. */
     StageImportManifest.VerifiedCopy verify(StageImportAccess.Request request, StageImportManifest.VerifiedCopy receipt,

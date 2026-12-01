@@ -90,7 +90,10 @@ bin/pangrova-cli.sh --host coordinator.example.test --port 8443 --ssl true \
 
 - `metadata` prints actual provider metadata, including nullable version or
   digest fields. `stat` requires a real current version and prints the exact
-  observed FILE version receipt.
+  observed FILE version receipt, in the same canonical JSON shape as the
+  `file` member of a download checkpoint and the Python `FileVersion.to_dict()`.
+  Save this metadata in a private application-owned file when needed for a
+  later exact conditional operation.
 - `list` prints exactly one live bounded page. Use `--file-prefix` (default root),
   `--file-page-size` (1–1000, default 1000), and the returned `nextPageToken`
   as `--file-page-token` for the next page. There is no implicit full listing
@@ -147,6 +150,77 @@ Unsupported local atomic/durability semantics fail rather than weakening the
 checkpoint. Successful stdout is the canonical complete checkpoint JSON;
 failures exit nonzero without a success receipt. A zero-byte object completes
 without a range request.
+
+### Bounded FILE upload and multipart recovery
+
+Select the protocol explicitly. `--file-upload-mode single` sends exactly one
+binary object request (including zero bytes, up to 5 GiB), with no resume or
+hidden retry. Multipart supports a known positive length and an explicit
+content type through the existing SDK; the Worker advertises 64 MiB parts
+and at most 10,000 parts. Both modes stream in configured bounded chunks.
+
+```bash
+bin/pangrova-cli.sh --host coordinator.example.test --port 8443 --ssl true \
+  --token-env PANGROVA_TOKEN --file-worker-origins https://worker.example.test:8443 \
+  --file-worker-ca /approved/worker-ca.pem --file-action upload \
+  --file-kind stages --file-catalog lake --file-schema raw --file-space media \
+  --file-path audio/sample.wav --file-source /private/sample.wav \
+  --file-upload-mode multipart --file-content-type audio/wav \
+  --file-upload-receipt /private/upload.json --file-result-receipt /private/result.json
+```
+
+Multipart stores the sensitive session token and the full source/part
+SHA-256 commitment in the canonical SDK upload receipt before any part is
+sent. Each part and completion attempt is durably recorded before sending;
+validated part acknowledgements are forced before moving to the next part.
+The CLI acquires a shared file lock on each actual source-read channel and
+an exclusive receipt-sidecar lock for the session. Keep the source unchanged
+between operations and preserve the private receipt. The optional result
+receipt is a separate new file containing the actual completed `FileVersion`,
+forced before a success receipt is printed to stdout.
+
+Restore a clean acknowledged multipart state with the same command and
+`--file-resume true`. The logical location, source length and content type
+must match the retained receipt. The SDK verifies the actual streamed bytes
+against the source part digest. An uncertain part or completion does not
+resume or replay automatically. Explicit abort uses
+`--file-action abort-upload --file-upload-receipt /private/upload.json`
+with the same logical FILE identity, before completion was attempted.
+Do not abort an uncertain completion: reconcile actual provider/object
+proof first. A failed begin without a returned/persisted token or a failed
+final result publication may leave an unknown outcome; the CLI never
+fabricates a completion receipt or automatically creates another upload.
+
+The upload receipt contains an opaque token, so keep it in a private
+application-owned directory and do not log/share it. The CLI does not print
+that token on success or failure. A successful single or multipart upload
+prints the actual `FileVersion`; an explicit successful abort prints an
+acknowledgement, not a claim that every historical object was deleted.
+
+### Exact FILE deletion and explicit delivery links
+
+`delete` requires the observed canonical `FileVersion` receipt from `stat`
+or a successful upload. With the same logical FILE identity and deployment,
+supply `--file-path` and `--file-version-receipt /private/result.json`.
+The CLI verifies the receipt matches the requested location before sending
+the existing exact-version delete request. It does not acquire a fresh
+version, retry an uncertain outcome, or imply that historical versions
+and physical storage have been reclaimed. Only the actual successful
+acknowledgement produces a JSON receipt containing `deleted: true` and
+the original canonical `file` identity.
+
+`presign` requires `--file-path` and `--file-url-mode read|write`; optionally
+specify `--file-url-ttl` (seconds, 1–604800; default 120). It prints the actual
+provider URL receipt only when the configured provider supports that request.
+The returned bearer URL is sensitive: capture stdout privately and do not log
+or share it unintentionally. The CLI never visits this URL.
+
+`stage-url` requires a Stage, not a Volume, and an explicit `--file-path`.
+It returns the existing authenticated stable Stage link to the source object.
+It is not a bearer grant or a historical-version receipt. The CLI does not
+visit the link. As with other FILE actions, supply the exact logical identity,
+Coordinator authentication and explicit Worker configuration; incompatible
+arguments or a failed service request produce nonzero exit status.
 
 ### Interactive Mode
 

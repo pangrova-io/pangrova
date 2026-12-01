@@ -21,7 +21,8 @@ final class MaterializationStatusRows {
             "active_attempt_definition_revision", "active_attempt_base_object_revision",
             "active_attempt_matches_current_revision",
             "published_generation", "published_definition_revision", "published_refresh_kind", "published_table",
-            "published_at", "published_readable", "schedule_state", "schedule_version", "target_lag",
+            "published_at", "published_readable", "source_freshness", "source_observed_at",
+            "schedule_state", "schedule_version", "target_lag",
             "next_due_at", "last_success_at", "consecutive_failures", "created_at", "updated_at");
 
     private static final Map<String, PangrovaType> TYPED_COLUMNS = Map.of(
@@ -38,6 +39,14 @@ final class MaterializationStatusRows {
     private MaterializationStatusRows() { }
 
     static StatementResult result(String nameColumn, List<MaterializationStatus> statuses, StatementCategory category) {
+        return result(nameColumn, statuses, category, MaterializationSourceFreshness.notObserved());
+    }
+
+    static StatementResult result(String nameColumn, List<MaterializationStatus> statuses, StatementCategory category,
+            MaterializationSourceFreshness freshness) {
+        if (freshness.state() != MaterializationSourceFreshness.State.NOT_OBSERVED && statuses.size() != 1) {
+            throw new IllegalArgumentException("Source observation belongs to one explicit materialization");
+        }
         List<String> columns = new ArrayList<>(COLUMNS.size() + 1);
         columns.add(nameColumn);
         columns.addAll(COLUMNS);
@@ -45,11 +54,12 @@ final class MaterializationStatusRows {
         for (String column : columns) {
             types.put(column, TYPED_COLUMNS.getOrDefault(column, PangrovaType.VARCHAR));
         }
-        return new StatementResult(statuses.stream().map(status -> row(nameColumn, status)).toList(),
+        return new StatementResult(statuses.stream().map(status -> row(nameColumn, status, freshness)).toList(),
                 columns, null, category, types);
     }
 
-    private static TypedRow row(String nameColumn, MaterializationStatus status) {
+    private static TypedRow row(String nameColumn, MaterializationStatus status,
+            MaterializationSourceFreshness freshness) {
         var object = status.object();
         var schedule = status.schedule();
         var active = status.activeRefresh();
@@ -83,6 +93,8 @@ final class MaterializationStatusRows {
                 .putString("published_table", published.map(head -> head.table().qualifiedName()).orElse(null))
                 .putString("published_at", published.map(head -> head.publishedAt().toString()).orElse(null))
                 .putRaw("published_readable", status.readablePublication())
+                .putString("source_freshness", freshness.state().name())
+                .putString("source_observed_at", freshness.observedAt().map(Object::toString).orElse(null))
                 .putString("schedule_state", schedule.state().name())
                 .putLong("schedule_version", schedule.version())
                 .putString("target_lag", schedule.targetLag().map(lag -> lag.value().toString()).orElse(null))

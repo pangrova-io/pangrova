@@ -1,7 +1,9 @@
 package org.pangrova.connector.paimon;
 
+import org.pangrova.protocol.catalog.PaimonAppendAuthority;
+
 import org.apache.paimon.Snapshot;
-import org.apache.paimon.catalog.CatalogSnapshotCommit;
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.catalog.SnapshotCommit;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.Path;
@@ -64,7 +66,7 @@ public final class PaimonCatalogAppendSession {
     /** Create new physical SDK objects only for the original pending plan; consume the supplied rows incrementally. */
     public static void append(PaimonStagedObject.Plan plan, TableSchema schema, Iterator<InternalRow> rows,
             PaimonAppendAuthority authority, ObjectLocation location, Supplier<ObjectStoreAccessorProvider> stores,
-            java.nio.file.Path drafts, Limits limits, Supplier<CatalogSnapshotCommit> endpoint) throws Exception {
+            java.nio.file.Path drafts, Limits limits, Supplier<SnapshotCommit> endpoint) throws Exception {
         Objects.requireNonNull(rows);
         Objects.requireNonNull(authority);
         Objects.requireNonNull(stores);
@@ -93,8 +95,15 @@ public final class PaimonCatalogAppendSession {
                     sdk -> owned(stores, provider -> PaimonSharedObjectFileIO.retained(head.tableRoot(), location,
                             provider, io.freezeStagedMembers())), authority.preparations(), endpoint.get())) {
                 if (head.snapshotId() == 0) seedOriginalSchema(io, decoder, head);
+                // Official SDK 1.4.1 retries both false CAS and callback exceptions. The original
+                // journal alone owns replay; an SDK rebase would create another candidate.
+                // The runtime copy never changes the retained schema bytes or ordinary connector options.
                 var table = FileStoreTableFactory.create(io, new Path(head.tableRoot()), decoder,
-                        environment(parent, commit));
+                        environment(parent, commit)).copyWithoutTimeTravel(
+                                java.util.Map.of(CoreOptions.COMMIT_MAX_RETRIES.key(), "0"));
+                if (table.coreOptions().commitMaxRetries() != 0) {
+                    throw new IllegalStateException("Paimon SDK exact-parent writer must not retry commits");
+                }
                 try (var writer = table.newWrite(plan.fingerprint());
                      var publish = table.newCommit(plan.fingerprint())) {
                     while (rows.hasNext()) writer.write(rows.next());
@@ -106,7 +115,7 @@ public final class PaimonCatalogAppendSession {
 
     /** A lost commit response retries the exact sealed wire only, with no physical storage input or new SDK write. */
     public static boolean retry(PaimonStagedObject.Plan plan, PaimonAppendAuthority.Preparations authority,
-            Limits limits, Supplier<CatalogSnapshotCommit> endpoint) throws Exception {
+            Limits limits, Supplier<SnapshotCommit> endpoint) throws Exception {
         var frozen = new PaimonPreparedAppendCommit.Plan(
                 head(plan.root(), plan.parentRevision(), plan.parentSnapshot()),
                 plan.root().schemaFingerprint(), plan.fingerprint(), limits.closure());

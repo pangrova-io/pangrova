@@ -27,18 +27,19 @@ import java.util.Map;
  * Handles scalar coercion and recursive ARRAY, MAP, and ROW conversion.
  * Supports RowKind assignment for DELETE/UPDATE operations on primary key tables.
  */
-final class PaimonRowConverter {
+@org.pangrova.common.api.annotation.Internal
+public final class PaimonRowConverter {
 
     /** Nanoseconds in one millisecond, for nano-of-day to millis-of-day conversion. */
     private static final long NANOS_PER_MILLI = 1_000_000L;
 
     private final List<DataField> fields;
 
-    PaimonRowConverter(RowType rowType) {
+    public PaimonRowConverter(RowType rowType) {
         this.fields = rowType.getFields();
     }
 
-    GenericRow convert(TypedRow row) {
+    public GenericRow convert(TypedRow row) {
         return convert(row, RowKind.INSERT);
     }
 

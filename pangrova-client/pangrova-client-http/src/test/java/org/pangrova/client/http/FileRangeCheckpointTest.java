@@ -50,6 +50,27 @@ class FileRangeCheckpointTest {
     }
 
     @Test
+    void standaloneFileVersionUsesTheSameExactCodecAndRejectsOldShape() throws Exception {
+        var version = new FileVersion(LOCATION, "v1", LARGE_OFFSET, null, "audio/wav");
+        var mapper = JsonMapperFactory.create();
+        var wire = mapper.readTree(version.toJson());
+        assertThat(wire).isEqualTo(mapper.readTree(FileRangeCheckpoint.begin(version).toJson()).get("file"));
+        assertThat(mapper.readTree(mapper.writeValueAsString(version))).isEqualTo(wire);
+        assertThat(FileVersion.fromJson(version.toJson())).isEqualTo(version);
+        for (String malformed : List.of(
+                "{\"location\":{\"space\":{\"kind\":\"STAGE\",\"catalog\":\"lake\",\"schema\":\"media\","
+                        + "\"name\":\"incoming\"},\"path\":\"file\"},\"version\":\"v1\",\"size\":0,\"etag\":null,"
+                        + "\"contentType\":null}",
+                version.toJson().replace("\"content_type\"", "\"contentType\""),
+                version.toJson().replace("\"etag\":null", "\"etag\":null,\"etag\":null"),
+                version.toJson().replace("\"etag\":null,", ""),
+                version.toJson() + "{}",
+                " ".repeat(FileVersion.MAX_JSON_BYTES + 1))) {
+            assertThatThrownBy(() -> FileVersion.fromJson(malformed)).isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    @Test
     void malformedApplicationStateAndNoncontiguousProgressAreRejected() {
         var version = new FileVersion(LOCATION, "v1", 10, null, null);
         var checkpoint = FileRangeCheckpoint.begin(version, 1, 9);

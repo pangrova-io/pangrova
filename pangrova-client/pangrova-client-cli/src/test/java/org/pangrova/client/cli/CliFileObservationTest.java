@@ -6,7 +6,9 @@ import com.sun.net.httpserver.HttpsConfigurator;
 import com.sun.net.httpserver.HttpsServer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.client.http.FileVersion;
 import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.common.net.UriComponents;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 
@@ -37,6 +39,8 @@ class CliFileObservationTest {
     private static final String PATH = "--file-path";
     private static final String OBJECT = "images/a.png";
     private static final String VERSION = "observed-version";
+    private static final String STABLE_ID = "00000000-0000-0000-0000-000000000001";
+    private static final String SYNTHETIC_URL = "https://store.example.test/object?signature=opaque-fixture";
     private static final String PAGE_TOKEN = "--opaque+token";
 
     @Test
@@ -65,6 +69,76 @@ class CliFileObservationTest {
     }
 
     @Test
+    void actualProcessDeletesOnlyObservedReceiptAndRejectsUnknownOutcome(@TempDir Path directory) throws Exception {
+        try (var fixture = new Fixture()) {
+            var stat = process(fixture, directory, ACTION, "stat", PATH, OBJECT);
+            assertThat(stat.exit()).isZero();
+            var observed = FileVersion.fromJson(stat.stdout());
+            Path receipt = directory.resolve("observed.json");
+            Files.writeString(receipt, stat.stdout());
+            var success = process(fixture, directory, ACTION, "delete", PATH, OBJECT,
+                    "--file-version-receipt", receipt.toString());
+            assertThat(success.exit()).isZero();
+            var result = parse(success.stdout());
+            assertThat(result.get("deleted").booleanValue()).isTrue();
+            assertThat(FileVersion.fromJson(result.get("file").toString())).isEqualTo(observed);
+            var missing = process(fixture, directory, ACTION, "delete", PATH, OBJECT,
+                    "--file-version-receipt", receipt.toString());
+            assertThat(missing.exit()).isNotZero();
+            assertThat(missing.stdout()).isEmpty();
+            assertThat(fixture.operations).containsExactly("head", "delete", "delete");
+            assertThat(fixture.workerCalls).hasValue(3);
+            assertThat(Files.readString(receipt)).isEqualTo(stat.stdout());
+            assertThat(Files.exists(directory.resolve("observed.json.lock"))).isFalse();
+        }
+    }
+
+    @Test
+    void invalidExactReceiptCannotIssueARequest(@TempDir Path directory) throws Exception {
+        try (var fixture = new Fixture()) {
+            var observed = FileVersion.fromJson(run(fixture, ACTION, "stat", PATH, OBJECT));
+            Path receipt = directory.resolve("observed.json");
+            Files.writeString(receipt, observed.toJson());
+            assertThatThrownBy(() -> run(fixture, ACTION, "delete", PATH, "images/other.png",
+                    "--file-version-receipt", receipt.toString())).isInstanceOf(IllegalArgumentException.class);
+            for (String malformed : List.of(observed.toJson().replace("\"content_type\"", "\"contentType\""),
+                    " ".repeat(FileVersion.MAX_JSON_BYTES + 1))) {
+                Files.writeString(receipt, malformed);
+                assertThatThrownBy(() -> run(fixture, ACTION, "delete", PATH, OBJECT,
+                        "--file-version-receipt", receipt.toString())).isInstanceOf(RuntimeException.class);
+            }
+            assertThat(fixture.operations).containsExactly("head");
+            assertThat(fixture.workerCalls).hasValue(1);
+        }
+    }
+
+    @Test
+    void actualProcessReturnsOnlyExplicitDeliveryLinksAndNeverFollowsThem(@TempDir Path directory) throws Exception {
+        try (var fixture = new Fixture()) {
+            var read = process(fixture, directory, ACTION, "presign", PATH, OBJECT,
+                    "--file-url-mode", "read", "--file-url-ttl", "30");
+            assertThat(read.exit()).isZero();
+            assertThat(parse(read.stdout()).get("uri").textValue()).isEqualTo(SYNTHETIC_URL);
+            assertThat(parse(read.stdout()).get("mode").textValue()).isEqualTo("READ");
+            var write = process(fixture, directory, ACTION, "presign", PATH, OBJECT,
+                    "--file-url-mode", "write", "--file-url-ttl", "30");
+            assertThat(write.exit()).isZero();
+            assertThat(parse(write.stdout()).get("mode").textValue()).isEqualTo("WRITE");
+            String path = "音频/a+b & c.wav";
+            var stable = process(fixture, directory, ACTION, "stage-url", PATH, path);
+            assertThat(stable.exit()).isZero();
+            assertThat(parse(stable.stdout()).get("url").textValue()).isEqualTo(fixture.stageUrl(path));
+            var unsupported = process(fixture, directory, ACTION, "presign", PATH, "unsupported.wav",
+                    "--file-url-mode", "read");
+            assertThat(unsupported.exit()).isNotZero();
+            assertThat(unsupported.stdout()).isEmpty();
+            assertThat(fixture.operations).containsExactly("presigned-read:30", "presigned-write:30",
+                    "stage-url", "presigned-read:120");
+            assertThat(fixture.workerCalls).hasValue(0);
+        }
+    }
+
+    @Test
     void invalidArgumentsFailBeforeAnyCoordinatorOrWorkerRequest() throws Exception {
         try (var fixture = new Fixture()) {
             for (String[] flags : List.of(new String[]{PATH, OBJECT},
@@ -76,7 +150,11 @@ class CliFileObservationTest {
                     new String[]{ACTION, "list", "--file-chunk-bytes", "999999999"},
                     new String[]{ACTION, "list", "--query-timeout", "2s"},
                     new String[]{ACTION, "list", "--stage-import-action", "status"},
-                    new String[]{ACTION, "list", "--file", "q.sql"})) {
+                    new String[]{ACTION, "list", "--file", "q.sql"},
+                    new String[]{ACTION, "delete", PATH, OBJECT},
+                    new String[]{ACTION, "presign", PATH, OBJECT, "--file-url-mode", "unknown"},
+                    new String[]{ACTION, "presign", PATH, OBJECT, "--file-url-mode", "read", "--file-url-ttl", "604801"},
+                    new String[]{ACTION, "stage-url", PATH, OBJECT, "--file-url-mode", "read"})) {
                 assertThatThrownBy(() -> run(fixture, flags)).isInstanceOf(IllegalArgumentException.class);
             }
             assertThat(fixture.operations).isEmpty();
@@ -167,6 +245,7 @@ class CliFileObservationTest {
         private final Path ca;
         private final List<String> operations = new CopyOnWriteArrayList<>();
         private final AtomicInteger workerCalls = new AtomicInteger();
+        private final AtomicInteger deletes = new AtomicInteger();
         private final Map<String, String> descriptors = new java.util.concurrent.ConcurrentHashMap<>();
 
         Fixture() throws IOException {
@@ -193,13 +272,49 @@ class CliFileObservationTest {
                         "descriptor", descriptor, "signature", "fixture-signature",
                         "expiresAtEpochMillis", Instant.now().plusSeconds(60).toEpochMilli()));
             });
+            coordinator.createContext("/v1/stages/lake/raw/media/files/presign", this::presign);
+            coordinator.createContext("/v1/stages/lake/raw/media/files/stage-url", exchange -> {
+                assertThat(exchange.getRequestHeaders().getFirst("Authorization")).isEqualTo("Bearer file-fixture");
+                var body = JsonMapperFactory.reader().readTree(exchange.getRequestBody());
+                operations.add("stage-url");
+                json(exchange, Map.of("url", stageUrl(body.get("path").textValue())));
+            });
             coordinator.start();
+        }
+
+        private String stageUrl(String path) {
+            return "http://127.0.0.1:" + coordinator.getAddress().getPort()
+                    + "/v1/stage-files/" + STABLE_ID + "?path=" + UriComponents.encode(path);
+        }
+
+        private void presign(HttpExchange exchange) throws IOException {
+            assertThat(exchange.getRequestHeaders().getFirst("Authorization")).isEqualTo("Bearer file-fixture");
+            var body = JsonMapperFactory.reader().readTree(exchange.getRequestBody());
+            String mode = body.get("read").booleanValue() ? "presigned-read" : "presigned-write";
+            String path = body.get("path").textValue();
+            operations.add(mode + ":" + body.get("ttlSeconds").longValue());
+            if ("unsupported.wav".equals(path)) {
+                json(exchange, 503, Map.of("error", "provider URL unsupported"));
+            } else {
+                json(exchange, Map.of("url", SYNTHETIC_URL, "path", path, "mode", mode,
+                        "expiresAtEpochMillis", Instant.now().plusSeconds(20).toEpochMilli()));
+            }
         }
 
         private void worker(HttpExchange exchange) throws IOException {
             workerCalls.incrementAndGet();
             assertThat(exchange.getRequestHeaders().getFirst("Authorization")).isNull();
-            if (exchange.getRequestURI().getPath().endsWith("/head")) {
+            if ("DELETE".equals(exchange.getRequestMethod())) {
+                var body = JsonMapperFactory.reader().readTree(exchange.getRequestBody());
+                assertThat(body.size()).isEqualTo(1);
+                assertThat(body.get("expectedVersion").textValue()).isEqualTo(VERSION);
+                if (deletes.incrementAndGet() == 1) {
+                    exchange.sendResponseHeaders(204, -1);
+                    exchange.close();
+                } else {
+                    json(exchange, 404, Map.of("error", "not found"));
+                }
+            } else if (exchange.getRequestURI().getPath().endsWith("/head")) {
                 String query = exchange.getRequestURI().getRawQuery();
                 String descriptor = query.substring("descriptor=".length(), query.indexOf('&'));
                 json(exchange, metadata(descriptors.get(descriptor)));
@@ -234,9 +349,13 @@ class CliFileObservationTest {
     }
 
     private static void json(HttpExchange exchange, Object value) throws IOException {
+        json(exchange, 200, value);
+    }
+
+    private static void json(HttpExchange exchange, int status, Object value) throws IOException {
         byte[] bytes = JsonMapperFactory.writer().writeValueAsBytes(value);
         exchange.getResponseHeaders().set("Content-Type", "application/json");
-        exchange.sendResponseHeaders(200, bytes.length);
+        exchange.sendResponseHeaders(status, bytes.length);
         try (exchange) {
             exchange.getResponseBody().write(bytes);
         }

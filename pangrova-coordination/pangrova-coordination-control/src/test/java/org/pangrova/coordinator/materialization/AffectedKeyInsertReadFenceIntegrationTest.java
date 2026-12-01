@@ -296,12 +296,16 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
                 runtime.scheduledClaim()
                         ? Optional.empty() : Optional.of(StrategyId.AFFECTED_KEY), Instant.now());
         var validated = fixture.compile(sql(), fixture.actor(), access);
-        var definition = new DefinitionRevision(object, 1, sql(), new DefinitionFingerprint(sql(),
-                org.pangrova.common.crypto.Sha256Digests.sha256Hex(validated.plan().serializeValidated(validated.compiler()))),
-                new OutputSchema(List.of(new ColumnDefinition("g", "VARCHAR", true, 0),
-                        new ColumnDefinition("n", "BIGINT", false, 1), new ColumnDefinition("total", "BIGINT", true, 2))),
-                Set.of(SOURCE), Set.of(), new PolicySnapshot(Map.of(SOURCE, POLICY)), SecurityMode.DEFINER,
-                principal, Map.of(), Instant.now());
+        var definition = runtime == MaterializationRuntimeQualification.SOURCE_FRESHNESS
+                ? MaterializationFreshnessFixture.definition(fixture, object, header.kind(), sql(), access)
+                : new DefinitionRevision(object, 1, sql(), new DefinitionFingerprint(sql(),
+                        org.pangrova.common.crypto.Sha256Digests.sha256Hex(
+                                validated.plan().serializeValidated(validated.compiler()))),
+                        new OutputSchema(List.of(new ColumnDefinition("g", "VARCHAR", true, 0),
+                                new ColumnDefinition("n", "BIGINT", false, 1),
+                                new ColumnDefinition("total", "BIGINT", true, 2))),
+                        Set.of(SOURCE), Set.of(), new PolicySnapshot(Map.of(SOURCE, POLICY)), SecurityMode.DEFINER,
+                        principal, Map.of(), Instant.now());
         var command = CommandId.random();
         repository.createObject(header, definition, Schedule.scheduled(object, new TargetLag(Duration.ofMinutes(5)),
                 Instant.now()), command, definitionIntent(header, definition, Optional.of(new TargetLag(Duration.ofMinutes(5))),
@@ -310,7 +314,8 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
             MaterializationStatusFixture.creating(fixture, header, access);
         }
         var initialId = AttemptId.random();
-        var observed = provider.describeExactSelected(SOURCE, TENANT, fixture.selected("raw", "events"), POLICY);
+        var observed = provider.describeExactSelected(SOURCE, TENANT, fixture.selected("raw", "events"),
+                definition.policySnapshot().fingerprints().get(SOURCE));
         var initial = provider.pin(SOURCE, TENANT, observed, initialId.value().toString());
         var full = reserve(repository, fixture, header, definition, initialId, initial, Optional.empty(), base,
                 new ReservationFence(lease.epoch(), UUID.randomUUID().toString(), Optional.empty(), command), List.of(initial));
@@ -363,6 +368,10 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
             assertThatThrownBy(() -> store.admit(allocated.admission())).hasMessageContaining("admit materialization plan");
         }
         provider.unpin(initial);
+        if (runtime == MaterializationRuntimeQualification.SOURCE_FRESHNESS) {
+            MaterializationFreshnessFixture.verify(fixture, repository, published.generation(), sourceTable, access);
+            return;
+        }
         if (runtime.modeChange()) {
             ModeChangeCompletionFixture.verify(fixture, repository, provider, definition, published.generation(),
                     destination, lease.epoch(), access);

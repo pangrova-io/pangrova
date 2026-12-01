@@ -576,6 +576,7 @@ is valid.
 | Requested configuration | `requested_refresh_mode`, `requested_incremental_strategy` |
 | Reserved execution | `active_attempt_id`, `active_attempt_state`, `active_attempt_trigger`, `effective_refresh_kind`, `active_attempt_definition_revision`, `active_attempt_base_object_revision`, `active_attempt_matches_current_revision` |
 | Published generation | `published_generation`, `published_definition_revision`, `published_refresh_kind`, `published_table`, `published_at`, `published_readable` |
+| Source observation | `source_freshness`, `source_observed_at` |
 | Schedule | `schedule_state`, `schedule_version`, `target_lag`, `next_due_at`, `last_success_at`, `consecutive_failures` |
 
 The requested mode is the canonical configured `FULL` or `INCREMENTAL`.
@@ -589,6 +590,26 @@ revision describe only the committed generation currently referenced by the
 head. The first or repair refresh can be `FULL` while the requested mode
 is `INCREMENTAL`. The publication timestamp and schedule deadline do not
 by themselves establish that source snapshots are current.
+
+Listings do not open every source: they report `NOT_OBSERVED` with a null
+observation time. An explicit `DESCRIBE DYNAMIC TABLE` or
+`DESCRIBE MATERIALIZED VIEW` can report `CURRENT` (the original exact
+published source is still the current selected source) or `CHANGED` (a
+different exact current source was observed with the same definition, schema
+and policy). The timestamp records the source observation, not publication
+age. This is evidence at the observed instant, not a promise about a later
+query or a measurement of event-time lag.
+
+The observation is intentionally bounded to one complete current source with
+connector-verified physical identity, the authenticated original definer,
+current source metadata permission, and the same durable definition context.
+The original publication must still be the head when the result is returned.
+Readers of the output alone, numeric-only or historical selectors, empty or
+multiple sources, an expired prior snapshot, missing source identity, or
+changed schema/policy/context report `UNKNOWN`, not a guessed freshness
+value. This status does not enable a new incremental execution strategy or
+relax the existing Native execution gates.
+
 
 The four commands require materialization authorization to be configured. Listings show objects the current principal can read. A dependency is visible when the principal can read both endpoints. A scoped request checks access to the named object before reading its history. Refresh and GC history examine the most recent 1000 rows per tenant or scoped object and return the visible rows from that window.
 

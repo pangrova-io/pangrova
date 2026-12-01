@@ -69,6 +69,7 @@ public final class CoordinatorBootstrap {
     private MetadataBootstrap metadataBootstrap;
     private PluginConnectorHandleFactory connectorHandleFactory;
     private NativeDatasetControlBootstrap nativeDatasetControl;
+    private java.util.Optional<PaimonAuthoritativeCatalogFactory> paimonCatalogFactory = java.util.Optional.empty();
     private DataSource metadataDataSource;
     private org.pangrova.persistence.coordination.api.membership.CoordinatorRegistry coordinatorRegistry;
     private org.pangrova.persistence.coordination.api.lease.DistributedLease distributedLease;
@@ -84,6 +85,12 @@ public final class CoordinatorBootstrap {
     private MaintenanceLeadershipBootstrap maintenanceLeadership;
     private BranchTtlCleanupTask branchTtlCleanupTask;
     private org.pangrova.coordinator.coordination.CoordinatorExecutionAuthority executionAuthority;
+
+    /** Trusted metadata-owner factory only; no public SQL or Worker admission is installed. */
+    @org.pangrova.common.api.annotation.Internal
+    public java.util.Optional<PaimonAuthoritativeCatalogFactory> paimonCatalogFactory() {
+        return lifecycle.isRunning() ? paimonCatalogFactory : java.util.Optional.empty();
+    }
 
     public CoordinatorBootstrap(CoordinatorBootstrapConfig config) {
         this(config, null);
@@ -354,6 +361,8 @@ public final class CoordinatorBootstrap {
             var tables = new PostgresTableProjectionRepository(metadataDataSource);
             var projections = new PostgresMetadataProjectionTransactions(metadataDataSource);
             ClassLoader cl = getClass().getClassLoader();
+            paimonCatalogFactory = PaimonAuthoritativeCatalogFactory.discover(metadataDataSource, secretResolver,
+                    modelAuthority, cl);
             nativeDatasetControl = new NativeDatasetControlBootstrap(config.internalAuthSecret(),
                     () -> query, () -> ha == null ? null : ha.haService(), metadataDataSource, modelAuthority);
             connectorHandleFactory = new PluginConnectorHandleFactory(
