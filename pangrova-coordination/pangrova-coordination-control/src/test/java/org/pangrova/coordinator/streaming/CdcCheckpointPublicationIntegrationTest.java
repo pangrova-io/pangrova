@@ -179,6 +179,108 @@ public class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
         }
     }
 
+    @Test
+    void persistedBatchWidthPublishesOnlyAdmittedRangesAndRecoversBeforeTheNextWidth() throws Exception {
+        verifyConfiguredBatchWidth((PGSimpleDataSource) MigratedPostgres.create(), warehouse);
+    }
+
+    static void verifyConfiguredBatchWidth(PGSimpleDataSource db, Path warehouse) throws Exception {
+        var name = "cdc-bounded-" + UUID.randomUUID();
+        try (var catalog = openCatalog(db, warehouse, name); var worker = openCatalog(db, warehouse, name)) {
+            catalog.createNamespace(Namespace.of("raw"));
+            var table = catalog.createTable(TableIdentifier.of("raw", "events"), SCHEMA,
+                    PartitionSpec.builderFor(SCHEMA).identity("region").build(), Map.of("format-version", "2"));
+            var metadata = new IcebergMetadata(catalog, CATALOG);
+            var sinks = new IcebergPageSinkProvider(worker);
+            appendInitial(metadata, sinks);
+            var states = new JdbcStreamStateStore(db);
+            var original = stream(false).toBuilder().streamName(name).checkpointId(name)
+                    .streamProperties(Map.of(CdcWriteAuthority.PRIVILEGES_PROPERTY, "INSERT,UPDATE,DELETE",
+                            "batch_size", "2")).build();
+            assertThat(states.createState(original)).isTrue();
+            var stream = states.loadState(name).orElseThrow();
+            var offsets = new JdbcStreamOffsetStore(db);
+            var observed = inventory(stream.sourceProvider(), 5, 9);
+            assertThat(offsets.freezeObservedPositions(stream, observed, Map.of(PARTITION,
+                    new CdcInitialPosition(CdcInitialPosition.Origin.EARLIEST, 5, 9, 5))))
+                    .containsExactlyEntriesOf(Map.of(PARTITION, 5L));
+            assertThat(new JdbcDistributedLease(db).tryAcquire("coordinator_leader", OWNER, Duration.ofMinutes(15)))
+                    .isPresent();
+            var anchors = new JdbcExecutionAnchorStore(db);
+            var journal = new JdbcWriteCommitJournal(db);
+            var first = stageBounded(metadata, sinks, stream, anchors, "bounded-first", 5, observed, 2,
+                    List.of(boundedInsert(4), boundedInsert(5), boundedInsert(6)));
+            assertThat(first.intent().cdcSource().ranges()).containsExactly(
+                    new CdcSourceCommitIdentity.OffsetRange("orders", 0, 5, 7));
+            assertThatThrownBy(() -> new CdcWriteCommitCoordinator(journal,
+                    intent -> publish(metadata, journal, first, intent), (source, fingerprint) -> {
+                        throw new IllegalStateException("fixture acknowledgement unavailable");
+                    }).commit(first.intent())).hasMessageContaining("fixture acknowledgement unavailable");
+            assertThat(offsets.loadOffsets(name)).containsExactlyEntriesOf(Map.of(PARTITION, 5L));
+            table.refresh();
+            assertThat(read(table, table.currentSnapshot().snapshotId()))
+                    .containsExactlyInAnyOrder("1:x:4", "2:x:8", "3:x:6", "4:z:4", "5:z:5");
+
+            var next = stream.toBuilder().epoch(stream.epoch() + 1)
+                    .streamProperties(Map.of(CdcWriteAuthority.PRIVILEGES_PROPERTY, "INSERT,UPDATE,DELETE",
+                            "batch_size", "1")).build();
+            states.saveStateIfEpoch(next, stream.epoch());
+            var changed = states.loadState(name).orElseThrow();
+            var recoveredOffsets = new JdbcStreamOffsetStore(db);
+            var recovered = new JdbcWriteCommitJournal(db).findCdcCheckpoint(TENANT, name, name).orElseThrow();
+            assertThat(recovered.cdcSource()).isEqualTo(first.intent().cdcSource());
+            assertThat(recoveredOffsets.acknowledgeCommitted(changed, recovered.commitFingerprint()))
+                    .containsExactlyEntriesOf(Map.of(PARTITION, 7L));
+
+            // Offset 7 is invisible: the next positive connector commit advances only the admitted empty range.
+            var empty = stageBounded(metadata, sinks, changed, anchors, "bounded-empty", 7, observed, 0,
+                    List.of(boundedInsert(6)));
+            assertThat(empty.intent().cdcSource().ranges()).containsExactly(
+                    new CdcSourceCommitIdentity.OffsetRange("orders", 0, 7, 8));
+            commitBounded(metadata, journal, empty, recoveredOffsets, changed, 8L);
+            table.refresh();
+            assertThat(read(table, table.currentSnapshot().snapshotId()))
+                    .containsExactlyInAnyOrder("1:x:4", "2:x:8", "3:x:6", "4:z:4", "5:z:5");
+
+            var last = stageBounded(metadata, sinks, changed, anchors, "bounded-last", 8, observed, 1,
+                    List.of(boundedInsert(6)));
+            assertThat(last.intent().cdcSource().ranges()).containsExactly(
+                    new CdcSourceCommitIdentity.OffsetRange("orders", 0, 8, 9));
+            commitBounded(metadata, journal, last, recoveredOffsets, changed, 9L);
+            assertThat(recoveredOffsets.acknowledgeCommitted(changed, recovered.commitFingerprint()))
+                    .containsExactlyEntriesOf(Map.of(PARTITION, 9L));
+            table.refresh();
+            assertThat(read(table, table.currentSnapshot().snapshotId()))
+                    .containsExactlyInAnyOrder("1:x:4", "2:x:8", "3:x:6", "4:z:4", "5:z:5", "6:z:6");
+        }
+    }
+
+    private static Staged stageBounded(IcebergMetadata metadata, IcebergPageSinkProvider sinks, StreamState stream,
+            JdbcExecutionAnchorStore anchors, String batch, long start, CdcSourceInventory observed,
+            long expectedRecords, List<String> payloads) {
+        try (var reader = new FixtureReader(start, 9, payloads, Optional.of(observed))) {
+            return stageObserved(metadata, sinks, stream, anchors, batch, Map.of(PARTITION, start),
+                    Optional.empty(), reader, expectedRecords);
+        }
+    }
+
+    private static String boundedInsert(int id) {
+        return """
+                {"type":"INSERT","database":"raw","table":"events","es":1700000000000,
+                 "data":[{"id":%d,"region":"z","value":%d}]}
+                """.formatted(id, id);
+    }
+
+    private static void commitBounded(IcebergMetadata metadata, JdbcWriteCommitJournal journal, Staged staged,
+            JdbcStreamOffsetStore offsets, StreamState stream, long expectedEnd) {
+        new CdcWriteCommitCoordinator(journal, intent -> publish(metadata, journal, staged, intent),
+                (source, fingerprint) -> {
+                    staged.plan().requireCommittedSource(source);
+                    assertThat(offsets.acknowledgeCommitted(stream, fingerprint))
+                            .containsExactlyEntriesOf(Map.of(PARTITION, expectedEnd));
+                }).commit(staged.intent());
+    }
+
     @ParameterizedTest
     @CsvSource({"ICEBERG,INSERT,false", "ICEBERG,MERGE,false", "PAIMON,INSERT,false", "PAIMON,MERGE,false",
             "ICEBERG,INSERT,true", "PAIMON,INSERT,true"})

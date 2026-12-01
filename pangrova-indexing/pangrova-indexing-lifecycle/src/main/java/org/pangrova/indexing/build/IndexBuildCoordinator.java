@@ -346,6 +346,7 @@ public final class IndexBuildCoordinator implements AutoCloseable {
     private IndexBuildResult runBuild(BuildAttempt attempt, long startedAt) {
         BuildRequest request = attempt.request;
         IndexDescriptor descriptor = request.descriptor();
+        var readDrain = new IndexFileBuilder.ReadDrain();
         if (attempt.stopped()) {
             return IndexBuildResult.cancelled();
         }
@@ -359,7 +360,6 @@ public final class IndexBuildCoordinator implements AutoCloseable {
         }
         SnapshotPinOwner pinOwner = null;
         boolean pinned = false;
-        boolean sourceReadsStarted = false;
         IndexBuildResult result = null;
         Throwable failure = null;
         try {
@@ -379,13 +379,12 @@ public final class IndexBuildCoordinator implements AutoCloseable {
                 pinBuildSnapshot(attempt, pinOwner);
                 pinned = true;
             }
-            sourceReadsStarted = true;
-            result = buildFiles(attempt);
+            result = buildFiles(attempt, readDrain);
         } catch (RuntimeException | Error buildFailure) {
             failure = buildFailure;
         } finally {
             try {
-                finishSnapshotPinAttempt(attempt, pinOwner, pinned, sourceReadsStarted, result, failure);
+                finishSnapshotPinAttempt(attempt, pinOwner, pinned, readDrain, result, failure);
             } catch (RuntimeException releaseFailure) {
                 if (failure == null) {
                     failure = releaseFailure;
@@ -413,15 +412,16 @@ public final class IndexBuildCoordinator implements AutoCloseable {
     }
 
     private void finishSnapshotPinAttempt(BuildAttempt attempt, SnapshotPinOwner owner,
-            boolean pinned, boolean sourceReadsStarted, IndexBuildResult result, Throwable failure) {
+            boolean pinned, IndexFileBuilder.ReadDrain readDrain, IndexBuildResult result, Throwable failure) {
         if (owner == null) {
             return;
         }
         boolean successful = failure == null && result != null && result.isFullySuccessful();
         if (context.snapshotPinProvider() instanceof ScalarSnapshotPinLifecycle lifecycle) {
-            // A failed/partial read may leave connector iterators open. Never infer
-            // drain from claim expiry or an exceptional reading stack.
-            if (!sourceReadsStarted || successful) {
+            // Source drain is independent of publication. Only this settled,
+            // exact attempt may attest no admitted read or every positive
+            // cursor close. An unknown acquisition/read/close stays protected.
+            if (readDrain.proven()) {
                 lifecycle.markBuildDrained(owner, attempt.request.descriptor().buildSnapshotId());
             }
         } else if (pinned && !successful) {
@@ -444,7 +444,7 @@ public final class IndexBuildCoordinator implements AutoCloseable {
                 result.outcome());
     }
 
-    private IndexBuildResult buildFiles(BuildAttempt attempt) {
+    private IndexBuildResult buildFiles(BuildAttempt attempt, IndexFileBuilder.ReadDrain readDrain) {
         BuildRequest request = attempt.request;
         if (attempt.stopped()) {
             return IndexBuildResult.cancelled();
@@ -467,7 +467,7 @@ public final class IndexBuildCoordinator implements AutoCloseable {
                 LOG.info("event=index_build_stopped indexId={} reason=cancelled", request.descriptor().indexId());
                 return IndexBuildResult.cancelled();
             }
-            buildOneFile(attempt, file, batch, tally);
+            buildOneFile(attempt, file, batch, tally, readDrain);
             if (attempt.stopped()) {
                 return IndexBuildResult.cancelled();
             }
@@ -482,13 +482,14 @@ public final class IndexBuildCoordinator implements AutoCloseable {
     }
 
     private void buildOneFile(
-            BuildAttempt attempt, DataFileInfo file, List<BuildFileMapping> batch, BuildTally tally) {
+            BuildAttempt attempt, DataFileInfo file, List<BuildFileMapping> batch, BuildTally tally,
+            IndexFileBuilder.ReadDrain readDrain) {
         BuildRequest request = attempt.request;
         BuildFileMapping mapping;
         try {
             mapping = fileBuilder.build(
                     request.descriptor(), attempt.attemptId, file, request.fileSystemAccessor(),
-                    request.reader(), attempt::stopped);
+                    request.reader(), attempt::stopped, readDrain);
         } catch (Exception exception) {
             tally.failed++;
             LOG.warn(

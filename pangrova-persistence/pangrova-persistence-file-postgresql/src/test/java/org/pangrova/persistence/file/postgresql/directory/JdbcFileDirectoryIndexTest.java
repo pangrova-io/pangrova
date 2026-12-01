@@ -1,11 +1,14 @@
 package org.pangrova.persistence.file.postgresql.directory;
 
+import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.List;
+import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.pangrova.file.api.exception.FileStorageException;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
+import org.pangrova.testing.testkit.postgres.SharedPostgres;
 import org.pangrova.filesystem.api.object.FileListing;
 import org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceRegistry;
 import org.pangrova.file.api.space.FileSpace;
@@ -33,6 +36,7 @@ class JdbcFileDirectoryIndexTest {
     @Test
     void incompleteAndAbandonedScansDoNotReplacePublishedFacts() {
         publish("old.txt");
+        var generation = index.reference(stage);
         var token = index.begin(stage, "");
         index.append(token, null, new FileListing(List.of(file("new.txt")), "next"));
         assertPaths("old.txt");
@@ -40,6 +44,7 @@ class JdbcFileDirectoryIndexTest {
         assertPaths("old.txt");
         index.abort(token);
         assertPaths("old.txt");
+        assertThat(index.reference(stage)).isEqualTo(generation);
     }
 
     @Test
@@ -67,14 +72,18 @@ class JdbcFileDirectoryIndexTest {
     @Test
     void subpathRefreshReplacesOnlyItsDirectoryBoundary() {
         publish("images/old.txt", "images-extra/keep.txt", "root.txt");
+        var original = index.reference(stage);
         var token = index.begin(stage, "images/");
         index.append(token, null, new FileListing(List.of(file("images/new.txt")), null));
         index.publish(token);
         assertPaths("images-extra/keep.txt", "images/new.txt", "root.txt");
+        assertThat(index.reference(stage).generationId()).isEqualTo(token.refreshId())
+                .isNotEqualTo(original.generationId());
         token = index.begin(stage, "images");
         index.append(token, null, new FileListing(List.of(), null));
         index.publish(token);
         assertPaths("images-extra/keep.txt", "root.txt");
+        assertThat(index.reference(stage).generationId()).isEqualTo(token.refreshId());
     }
 
     @Test
@@ -112,18 +121,23 @@ class JdbcFileDirectoryIndexTest {
         stage = spaces.mutate(FileSpaceType.STAGE, "media", "raw", "landing",
                 new FileSpaceMutation.SetStorageProfile("other"));
         assertPaths();
+        assertThatThrownBy(() -> index.reference(stage)).hasMessageContaining("no qualified");
         assertThatThrownBy(() -> index.publish(token)).isInstanceOf(FileStorageException.class);
     }
 
     @Test
     void renamePreservesPublishedMetadataButDropAndRecreateDoNot() {
         publish("old.txt");
+        var original = index.reference(stage);
         stage = spaces.rename(FileSpaceType.STAGE, "media", "raw", "landing", "renamed");
         assertPaths("old.txt");
+        assertThat(index.reference(stage).generationId()).isEqualTo(original.generationId());
+        assertThat(index.reference(stage).definitionRevision()).isNotEqualTo(original.definitionRevision());
         spaces.drop(FileSpaceType.STAGE, "media", "raw", "renamed", false);
         stage = spaces.create(new FileSpaceDefinition(FileSpaceType.STAGE, "media", "raw", "renamed",
                 false, "local", "", true, "", "alice"), false);
         assertPaths();
+        assertThatThrownBy(() -> index.reference(stage)).hasMessageContaining("no qualified");
     }
 
     @Test
@@ -148,6 +162,70 @@ class JdbcFileDirectoryIndexTest {
         assertThatThrownBy(() -> index.page(previous, null, 100)).hasMessageContaining("definition changed");
         assertThat(index.reference(stage).spaceId()).isEqualTo(stage.id());
         assertPaths("new-root.txt");
+    }
+
+    @Test
+    void firstScopedRefreshCannotQualifyUnknownWholeDirectoryAndFullEmptyRefreshCan() {
+        assertThatThrownBy(() -> index.reference(stage)).hasMessageContaining("no qualified");
+        var partial = index.begin(stage, "images");
+        index.append(partial, null, new FileListing(List.of(file("images/one.txt")), null));
+        assertThat(index.publish(partial)).isOne();
+        assertPaths("images/one.txt");
+        assertThatThrownBy(() -> index.reference(stage)).hasMessageContaining("no qualified");
+
+        var full = index.begin(stage, "");
+        index.append(full, null, new FileListing(List.of(), null));
+        assertThat(index.publish(full)).isZero();
+        assertPaths();
+        assertThat(index.reference(stage).generationId()).isEqualTo(full.refreshId());
+    }
+
+    @Test
+    void migrationPreservesHistoricalObservationsWithoutQualifyingTheirGeneration() throws Exception {
+        var dataSource = SharedPostgres.isolatedDataSource();
+        var previous = Flyway.configure().dataSource(dataSource).locations("classpath:db/migration")
+                .target("237").load();
+        assertThat(previous.migrate().migrationsExecuted).isEqualTo(223);
+        var registry = new JdbcFileSpaceRegistry(dataSource);
+        var old = registry.create(new FileSpaceDefinition(FileSpaceType.STAGE, "media", "raw", "historical",
+                false, "local", "", true, "", "alice"), false);
+        var observed = file("historical.txt");
+        // This metadata was recorded by the original V95 projection, before any generation existed.
+        try (var connection = dataSource.getConnection(); var insert = connection.prepareStatement("""
+                INSERT INTO file_directory_index(file_space_id, relative_path, size_bytes,
+                    last_modified, etag, content_type, provider_version, md5)
+                VALUES(?,?,?,?,?,?,?,?)
+                """)) {
+            insert.setObject(1, old.id());
+            insert.setString(2, observed.path());
+            insert.setLong(3, observed.size());
+            insert.setTimestamp(4, Timestamp.from(observed.lastModified()));
+            insert.setString(5, observed.etag());
+            insert.setString(6, observed.contentType());
+            insert.setString(7, observed.providerVersion());
+            insert.setString(8, observed.md5());
+            assertThat(insert.executeUpdate()).isOne();
+        }
+        var current = Flyway.configure().dataSource(dataSource).locations("classpath:db/migration")
+                .target("238").load();
+        assertThat(current.migrate().migrationsExecuted).isOne();
+        current.validate();
+        assertThat(current.migrate().migrationsExecuted).isZero();
+        var observedIndex = new JdbcFileDirectoryIndex(dataSource);
+        assertThat(observedIndex.page(old, null, 100)).containsExactly(observed);
+        assertThatThrownBy(() -> observedIndex.reference(old)).hasMessageContaining("no qualified");
+
+        var partial = observedIndex.begin(old, "images");
+        observedIndex.append(partial, null, new FileListing(List.of(file("images/new.txt")), null));
+        observedIndex.publish(partial);
+        assertThat(observedIndex.page(old, null, 100)).containsExactly(observed, file("images/new.txt"));
+        assertThatThrownBy(() -> observedIndex.reference(old)).hasMessageContaining("no qualified");
+
+        var full = observedIndex.begin(old, "");
+        observedIndex.append(full, null, new FileListing(List.of(observed, file("images/new.txt")), null));
+        observedIndex.publish(full);
+        assertThat(observedIndex.reference(old).generationId()).isEqualTo(full.refreshId());
+        assertThat(observedIndex.page(old, null, 100)).containsExactly(observed, file("images/new.txt"));
     }
 
     private void publish(String... paths) {

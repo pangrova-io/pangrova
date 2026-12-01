@@ -62,7 +62,6 @@ final class JournaledCdcRuntime implements AutoCloseable {
 
     private static final Logger LOG = LoggerFactory.getLogger(JournaledCdcRuntime.class);
     private static final Duration TASK_TIMEOUT = Duration.ofMinutes(5);
-    private static final long MAX_RECORDS_PER_RANGE = 1_000L;
     private static final int RANGES_PER_TASK = 8;
     private static final long RECONCILE_INTERVAL_SECONDS = 5L;
     private static final long SHUTDOWN_TIMEOUT_MS = 30_000L;
@@ -201,6 +200,8 @@ final class JournaledCdcRuntime implements AutoCloseable {
         try {
             // A cold or invalidated stream reconciles its journal even when the broker is unavailable.
             var starts = idle == null ? loadStartOffsets(state, maintenanceTerm) : Map.<TopicPartitionOffset, Long>of();
+            // Reconcile earlier accepted receipts first, but never stage new ranges with invalid saved policy.
+            state.batchOffsetsPerPartition();
             try (var reader = sources.open(state.sourceProvider(), state.checkpointId(), state.sourceProperties())) {
                 var observed = CdcTaskPlanner.SourceOffsets.observe(reader);
                 if (idle != null) {
@@ -373,7 +374,8 @@ final class JournaledCdcRuntime implements AutoCloseable {
                 .setJvmHeapBytes(256L * 1024 * 1024)
                 .build();
         CdcTaskPlanner.CdcTaskPlan plan = CdcTaskPlanner.plan(
-                state, observed, writePlan, starts, MAX_RECORDS_PER_RANGE, MAX_RECORDS_PER_RANGE, RANGES_PER_TASK,
+                state, observed, writePlan, starts, StreamState.MAX_BATCH_OFFSETS_PER_PARTITION,
+                StreamState.MAX_BATCH_OFFSETS_PER_PARTITION, RANGES_PER_TASK,
                 baseAttempt, security, grant, System.currentTimeMillis() + TASK_TIMEOUT.toMillis(),
                 targetTableUuid, baseSnapshotId);
         if (plan.tasks().isEmpty()) return;

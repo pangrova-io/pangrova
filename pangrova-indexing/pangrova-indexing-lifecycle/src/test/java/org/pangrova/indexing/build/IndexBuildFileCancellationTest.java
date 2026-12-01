@@ -65,6 +65,7 @@ class IndexBuildFileCancellationTest {
                     var rows = List.<List<Comparable<?>>>of(List.of(1L), List.of(2L)).iterator();
                     return new RowCursor() {
                         private boolean closed;
+                        private boolean drained;
                         @Override public boolean hasNext() { return rows.hasNext(); }
                         @Override public List<Comparable<?>> next() {
                             rowsRead.incrementAndGet();
@@ -72,11 +73,13 @@ class IndexBuildFileCancellationTest {
                             if (point == Point.ROW_FAILURE) throw new IllegalStateException("cursor read failed");
                             return rows.next();
                         }
+                        @Override public boolean isDrained() { return drained; }
                         @Override public void close() throws IOException {
                             assertThat(closed).isFalse();
                             closed = true;
                             closedCursors.incrementAndGet();
                             if (point == Point.CLOSE_FAILURE) throw new IOException("cursor close failed");
+                            drained = true;
                         }
                     };
                 }

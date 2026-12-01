@@ -237,7 +237,9 @@ class IcebergSelectedColumnValueReaderTest {
                     // while retaining the iterable/decoder. Observe real I/O,
                     // not a required file-descriptor implementation detail.
                     assertThat(io.open.get()).isPositive();
+                    assertThat(rows.isDrained()).isFalse();
                     rows.close();
+                    assertThat(rows.isDrained()).isTrue();
                     assertThat(io.closed.get()).isEqualTo(io.open.get());
                     assertThat(rows.hasNext()).isFalse();
                     assertThatThrownBy(rows::next).isInstanceOf(java.util.NoSuchElementException.class);

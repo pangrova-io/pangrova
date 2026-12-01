@@ -38,8 +38,7 @@ FROM KAFKA (
 FORMAT 'debezium-json'
 INTO prod.analytics.events
 WITH (
-  'batch_size' = '10000',
-  'max_consecutive_failures' = '10',
+  'batch_size' = '1000',
   'cdc.write.privileges' = 'INSERT,UPDATE,DELETE'
 );
 ```
@@ -132,14 +131,19 @@ An existing active stream can still be configured when capacity is full.
 
 ```sql
 ALTER STREAM clickstream_ingest SET (
-  'batch_size' = '50000',
-  'max_consecutive_failures' = '5'
+  'batch_size' = '500'
 );
 ```
 
-The current pipeline reads `batch_size` and `max_consecutive_failures` from
-stream properties. A RUNNING stream restarts with a new ownership epoch when
-properties change. Each source batch has its own durable checkpoint; the former
+`batch_size` is an integer from 1 to 1,000 (default 1,000). It is the
+maximum admitted exclusive offset width per source partition in one publication
+cycle, not the number of visible source records or decoded rows. Compacted
+ranges and control records can therefore contribute fewer rows. Both execution
+roles use the same admitted interval; a smaller bound changes only later ranges,
+not earlier committed receipts. CREATE and SET reject an invalid bound before
+persisting the definition. The former `max_consecutive_failures` setting does
+not implement an automatic failure policy and should not be configured.
+A RUNNING stream restarts with a new ownership epoch when properties change. Each source batch has its own durable checkpoint; the former
 `checkpoint.interval` example did not configure a timer. The Coordinator discovers `CdcFormatFactory` implementations through Java
 `ServiceLoader`. The distribution provides `debezium-json`, `canal-json`, and
 `maxwell-json`. SQL `FORMAT` matches the installed identifier exactly. An unknown

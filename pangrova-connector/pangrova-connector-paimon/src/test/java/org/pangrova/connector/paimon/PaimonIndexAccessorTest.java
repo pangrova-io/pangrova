@@ -284,7 +284,9 @@ class PaimonIndexAccessorTest extends PaimonDeleteFixture {
                 try (var rows = reader.readColumns(path, List.of("id"))) {
                     assertThat(rows.next()).hasSize(1);
                     assertThat(io.open.get()).isGreaterThan(io.closed.get());
+                    assertThat(rows.isDrained()).isFalse();
                     rows.close();
+                    assertThat(rows.isDrained()).isTrue();
                     assertThat(io.closed.get()).isEqualTo(io.open.get());
                     assertThat(rows.hasNext()).isFalse();
                     assertThatThrownBy(rows::next).isInstanceOf(java.util.NoSuchElementException.class);
@@ -294,6 +296,7 @@ class PaimonIndexAccessorTest extends PaimonDeleteFixture {
                 try (var rows = reader.readColumns(path, List.of("id"))) {
                     var ids = new ArrayList<Long>();
                     rows.forEachRemaining(row -> ids.add((Long) row.get(0)));
+                    assertThat(rows.isDrained()).isTrue();
                     assertThat(ids).containsExactlyInAnyOrderElementsOf(LongStream.range(0, 128).boxed().toList());
                 }
                 assertThat(io.open.get()).isGreaterThan(firstRead);

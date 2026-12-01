@@ -125,6 +125,42 @@ class StreamDdlLifecycleIntegrationTest extends ContainerTestBase {
     }
 
     @Test
+    void batchSizeIsValidatedBeforeCreateSetAndResumeWithoutChangingTheCheckpoint() {
+        var ddl = ddl();
+        String tenant = state.tenantId();
+        for (String invalid : List.of("0", "-1", "1001", "1.5", "wrong", "999999999999999999999")) {
+            var settings = Map.of("batch_size", invalid);
+            assertThatThrownBy(() -> ddl.create(create("invalid-batch", false, settings), tenant, "creator"))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("batch_size");
+            assertThat(states.loadState("invalid-batch")).isEmpty();
+            assertThatThrownBy(() -> ddl.alter(alter(state.streamName(), new AlterStreamAction.SetProperties(settings)),
+                    tenant)).isInstanceOf(IllegalArgumentException.class).hasMessageContaining("batch_size");
+            assertThat(states.loadState(state.streamName())).contains(state);
+        }
+        ddl.create(create("bounded-batch", false, Map.of("batch_size", "3")), tenant, "creator");
+        var original = states.loadState("bounded-batch").orElseThrow();
+        assertThat(original.batchOffsetsPerPartition()).isEqualTo(3);
+        ddl.alter(alter("bounded-batch", new AlterStreamAction.SetProperties(Map.of("batch_size", "1"))), tenant);
+        var changed = states.loadState("bounded-batch").orElseThrow();
+        assertThat(changed.batchOffsetsPerPartition()).isOne();
+        assertThat(changed.checkpointId()).isEqualTo(original.checkpointId());
+        assertThat(changed.epoch()).isEqualTo(original.epoch() + 1);
+
+        var legacy = state.toBuilder().streamName("old-invalid").checkpointId("old-invalid-checkpoint")
+                .lifecycleState(StreamLifecycleState.SUSPENDED).streamProperties(Map.of("batch_size", "10000")).build();
+        assertThat(states.createState(legacy)).isTrue();
+        assertThatThrownBy(() -> ddl.alter(alter("old-invalid", new AlterStreamAction.Resume()), tenant))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("batch_size");
+        assertThat(states.loadState("old-invalid")).contains(legacy);
+        ddl.alter(alter("old-invalid", new AlterStreamAction.SetProperties(Map.of("batch_size", "1000"))), tenant);
+        ddl.alter(alter("old-invalid", new AlterStreamAction.Resume()), tenant);
+        var repaired = states.loadState("old-invalid").orElseThrow();
+        assertThat(repaired.lifecycleState()).isEqualTo(StreamLifecycleState.RUNNING);
+        assertThat(repaired.batchOffsetsPerPartition()).isEqualTo(1_000);
+        assertThat(repaired.checkpointId()).isEqualTo(legacy.checkpointId());
+    }
+
+    @Test
     void activeCapacityIsSharedByCreateAndResumeWithoutChangingExistingDefinitions() {
         var bounded = new JdbcStreamStateStore(dataSource, 1);
         var ddl = ddl(bounded);
@@ -237,9 +273,14 @@ class StreamDdlLifecycleIntegrationTest extends ContainerTestBase {
     }
 
     private static CreateStreamStatement create(String streamName, boolean ifNotExists) {
+        return create(streamName, ifNotExists, Map.of());
+    }
+
+    private static CreateStreamStatement create(String streamName, boolean ifNotExists,
+            Map<String, String> properties) {
         return new CreateStreamStatement(Identifier.of(streamName), ifNotExists, "kafka",
                 Map.of("bootstrap.servers", "unused:9092", "topic", "orders"), "debezium-json",
-                Identifier.of("orders"), Map.of());
+                Identifier.of("orders"), properties);
     }
 
     private static AlterStreamStatement alter(String streamName, AlterStreamAction action) {

@@ -186,6 +186,7 @@ public final class PaimonColumnValueReader implements ColumnValueReader {
         private RecordReader.RecordIterator<InternalRow> currentBatch;
         private InternalRow nextRow;
         private boolean closed;
+        private boolean drained;
 
         PaimonRowIterator(RecordReader<InternalRow> reader, int columnCount,
                           DataType[] columnTypes) {
@@ -260,6 +261,11 @@ public final class PaimonColumnValueReader implements ColumnValueReader {
         }
 
         @Override
+        public boolean isDrained() {
+            return drained;
+        }
+
+        @Override
         public void close() throws IOException {
             if (closed) return;
             closed = true;
@@ -271,6 +277,7 @@ public final class PaimonColumnValueReader implements ColumnValueReader {
                 throw failure;
             }
             reader.close();
+            drained = true;
         }
     }
 }

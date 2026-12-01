@@ -57,6 +57,7 @@ class IcebergColumnCursorOwnershipTest {
         try (var cursor = IcebergColumnProjection.createRecordIterator(observed, List.of(new int[] {0}))) {
             assertThat(cursor.next()).containsExactly(11L);
             assertThat(closed.get()).isZero();
+            assertThat(cursor.isDrained()).isFalse();
             if (completion == Completion.EARLY) {
                 cursor.close();
             } else if (completion == Completion.EXHAUSTED) {
@@ -70,7 +71,10 @@ class IcebergColumnCursorOwnershipTest {
                         .hasCauseInstanceOf(IOException.class);
             }
             assertThat(closed.get()).isOne();
+            assertThat(cursor.isDrained()).isEqualTo(completion != Completion.CLOSE_FAILURE);
             assertThat(cursor.hasNext()).isFalse();
+            cursor.close();
+            assertThat(cursor.isDrained()).isEqualTo(completion != Completion.CLOSE_FAILURE);
             assertThatThrownBy(cursor::next).isInstanceOf(java.util.NoSuchElementException.class);
         }
         assertThat(closed.get()).isOne();

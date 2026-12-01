@@ -22,7 +22,7 @@ import java.util.UUID;
  * @param sourceProvider      SQL-selected source factory identifier
  * @param sourceProperties    settings interpreted by that provider
  * @param sourceFormat        CDC format identifier (debezium-json, canal-json, maxwell-json)
- * @param streamProperties    stream-level WITH properties (batch_size, flush_interval, etc.)
+ * @param streamProperties    stream-level WITH properties (including batch_size)
  * @param creatorIdentity     identity of the user who created the stream
  * @param coordinatorId       owning coordinator for HA fencing
  * @param epoch               HA epoch number for optimistic concurrency control
@@ -58,6 +58,10 @@ public record StreamState(
         Instant updatedAt
 ) {
 
+    /** Hard upper bound and default for the admitted offset width of one partition per publication. */
+    public static final int MAX_BATCH_OFFSETS_PER_PARTITION = 1_000;
+    private static final String BATCH_SIZE_PROPERTY = "batch_size";
+
     public StreamState {
         Objects.requireNonNull(streamName, "streamName must not be null");
         Objects.requireNonNull(tenantId, "tenantId must not be null");
@@ -75,6 +79,32 @@ public record StreamState(
         Objects.requireNonNull(updatedAt, "updatedAt must not be null");
         sourceProperties = Map.copyOf(sourceProperties);
         streamProperties = streamProperties != null ? Map.copyOf(streamProperties) : Map.of();
+    }
+
+    /**
+     * Resolves the persisted batch_size as one partition's maximum exclusive offset width.
+     * A compacted or control-only range may contain fewer decoded records than this width.
+     */
+    public int batchOffsetsPerPartition() {
+        String configured = streamProperties.get(BATCH_SIZE_PROPERTY);
+        if (configured == null) {
+            return MAX_BATCH_OFFSETS_PER_PARTITION;
+        }
+        int value;
+        try {
+            value = Integer.parseInt(configured);
+        } catch (NumberFormatException invalid) {
+            throw invalidBatchSize();
+        }
+        if (value <= 0 || value > MAX_BATCH_OFFSETS_PER_PARTITION) {
+            throw invalidBatchSize();
+        }
+        return value;
+    }
+
+    private static IllegalArgumentException invalidBatchSize() {
+        return new IllegalArgumentException(BATCH_SIZE_PROPERTY + " must be an integer between 1 and "
+                + MAX_BATCH_OFFSETS_PER_PARTITION);
     }
 
     /** Return a new state with the given lifecycle state and updated timestamp. */

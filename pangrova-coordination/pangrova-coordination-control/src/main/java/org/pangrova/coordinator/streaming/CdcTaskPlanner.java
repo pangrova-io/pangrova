@@ -64,7 +64,7 @@ public final class CdcTaskPlanner {
             throw new IllegalArgumentException("CDC batch offset bound must be positive");
         }
         var observedEnds = source.endOffsets();
-        long batchLimit = maxOffsetsPerPartitionPerBatch;
+        long batchLimit = Math.min(maxOffsetsPerPartitionPerBatch, stream.batchOffsetsPerPartition());
         if (writePlan.outputHandle().requiresSingleCdcRange()) {
             if (observedEnds.size() != 1) {
                 throw new UnsupportedOperationException("CDC mutation target requires a single source partition");

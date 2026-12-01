@@ -431,9 +431,11 @@ class PaimonDecimalScalarIndexUpgradeIntegrationTest {
                 var rows = Collections.nCopies(Math.toIntExact(file.rowCount()),
                         Collections.<Comparable<?>>singletonList(null)).iterator();
                 return new RowCursor() {
+                    private boolean drained;
                     @Override public boolean hasNext() { return rows.hasNext(); }
                     @Override public List<Comparable<?>> next() { return rows.next(); }
-                    @Override public void close() {}
+                    @Override public boolean isDrained() { return drained; }
+                    @Override public void close() { drained = true; }
                 };
             }
             @Override public void close() {}

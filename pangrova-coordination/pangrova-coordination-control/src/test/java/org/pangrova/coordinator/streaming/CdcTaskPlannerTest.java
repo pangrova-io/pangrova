@@ -76,6 +76,38 @@ class CdcTaskPlannerTest {
     }
 
     @Test
+    void persistedBatchSizeCapsEachPartitionAndExactReceiptWithoutWideningANarrowerCallerBound() {
+        var first = new TopicPartitionOffset("orders", 0);
+        var second = new TopicPartitionOffset("orders", 1);
+        var starts = Map.of(first, 4L, second, 8L);
+        var configured = stream().toBuilder().streamProperties(Map.of(CdcWriteAuthority.PRIVILEGES_PROPERTY,
+                "INSERT,UPDATE,DELETE", "batch_size", "3")).build();
+        assertThat(stream().batchOffsetsPerPartition()).isEqualTo(1_000);
+        var plan = CdcTaskPlanner.plan(configured, CdcTaskPlanner.SourceOffsets.observe(new Reader()), plan(), starts,
+                2L, 1_000L, 2, attempt(), security(), grant(), 4_102_444_800_000L,
+                "00000000-0000-0000-0000-000000000001", 42L);
+        assertThat(plan.endOffsets()).containsExactlyInAnyOrderEntriesOf(Map.of(first, 7L, second, 11L));
+        assertThat(plan.sourceIdentity(configured).ranges()).containsExactly(
+                new CdcSourceCommitIdentity.OffsetRange("orders", 0, 4, 6),
+                new CdcSourceCommitIdentity.OffsetRange("orders", 0, 6, 7),
+                new CdcSourceCommitIdentity.OffsetRange("orders", 1, 8, 10),
+                new CdcSourceCommitIdentity.OffsetRange("orders", 1, 10, 11));
+        plan.requireCommittedSource(plan.sourceIdentity(configured));
+
+        var narrower = CdcTaskPlanner.plan(configured, CdcTaskPlanner.SourceOffsets.observe(new Reader()), plan(),
+                starts, 2L, 1L, 2, attempt(), security(), grant(), 4_102_444_800_000L,
+                "00000000-0000-0000-0000-000000000001", 42L);
+        assertThat(narrower.endOffsets()).containsExactlyInAnyOrderEntriesOf(Map.of(first, 5L, second, 9L));
+
+        var invalid = stream().toBuilder().streamProperties(Map.of(CdcWriteAuthority.PRIVILEGES_PROPERTY,
+                "INSERT,UPDATE,DELETE", "batch_size", "1001")).build();
+        assertThatThrownBy(() -> CdcTaskPlanner.plan(invalid, CdcTaskPlanner.SourceOffsets.observe(new Reader()),
+                plan(), starts, 100L, 100L, 2, attempt(), security(), grant(), 4_102_444_800_000L,
+                "00000000-0000-0000-0000-000000000001", 42L))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("batch_size");
+    }
+
+    @Test
     void oneCanonicalCheckpointCoversEveryTaskAndRetainsItsStreamLifetimeAcrossOwnershipChanges() {
         var first = new TopicPartitionOffset("orders", 0);
         var second = new TopicPartitionOffset("orders", 1);

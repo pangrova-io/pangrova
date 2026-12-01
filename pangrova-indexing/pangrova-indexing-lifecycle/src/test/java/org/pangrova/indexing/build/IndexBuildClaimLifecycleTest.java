@@ -280,9 +280,11 @@ class IndexBuildClaimLifecycleTest {
             reads++;
             var rows = List.<List<Comparable<?>>>of(List.of(firstValue), List.of(2L)).iterator();
             return new RowCursor() {
+                private boolean drained;
                 @Override public boolean hasNext() { return rows.hasNext(); }
                 @Override public List<Comparable<?>> next() { return rows.next(); }
-                @Override public void close() {}
+                @Override public boolean isDrained() { return drained; }
+                @Override public void close() { drained = true; }
             };
         }
         @Override public void close() { throw new AssertionError("Borrowed reader was closed"); }

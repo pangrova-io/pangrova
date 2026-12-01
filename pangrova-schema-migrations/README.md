@@ -411,3 +411,9 @@ V237 records installed Stage Worker maximum source bytes and canonical MIME
 set in the existing immutable incarnation capability; historical unknown
 policy remains unqualified, and no cleanup or publication authority is
 inferred.
+
+V238 identifies each qualified current directory observation publication by
+the existing refresh UUID. A complete full-scope refresh establishes the
+first generation; later scoped publications rotate it. Unknown historical
+observations remain diagnostic, and reader binding requires the exact current
+definition and generation.

@@ -97,6 +97,7 @@ public final class StreamDdlExecutor {
                 .createdAt(now)
                 .updatedAt(now)
                 .build();
+        running.batchOffsetsPerPartition();
         if (!stateStore().createState(running)) {
             // Another CREATE may have won after the initial lookup. Never upsert over it.
             loadOrThrow(streamName, tenantId);
@@ -162,6 +163,7 @@ public final class StreamDdlExecutor {
                 .errorMessage(null)
                 .updatedAt(Instant.now())
                 .build();
+        running.batchOffsetsPerPartition();
         stateStore().saveStateIfEpoch(running, state.epoch());
         LOG.info("event=stream_resumed stream={}", streamName);
     }
@@ -179,6 +181,7 @@ public final class StreamDdlExecutor {
                 .epoch(Math.incrementExact(state.epoch()))
                 .updatedAt(Instant.now())
                 .build();
+        updated.batchOffsetsPerPartition();
         stateStore().saveStateIfEpoch(updated, state.epoch());
         LOG.info("event=stream_properties_updated stream={} keys={}", streamName, sp.properties().keySet());
     }

@@ -37,6 +37,9 @@ public interface ColumnValueReader extends AutoCloseable {
      * idempotent close returns without error.
      */
     interface RowCursor extends Iterator<List<Comparable<?>>>, Closeable {
+        /** True only after successful release of all cursor-owned resources; a pure observation. */
+        boolean isDrained();
+
         @Override
         void close() throws IOException;
     }

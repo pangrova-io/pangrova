@@ -54,6 +54,7 @@ final class IcebergColumnProjection {
         private final Iterator<Record> recordIterator;
         private final List<int[]> slots;
         private boolean closed;
+        private boolean drained;
 
         private IcebergRowCursor(CloseableIterable<Record> records,
                 Iterator<Record> recordIterator, List<int[]> slots) {
@@ -96,10 +97,16 @@ final class IcebergColumnProjection {
         }
 
         @Override
+        public boolean isDrained() {
+            return drained;
+        }
+
+        @Override
         public void close() throws IOException {
             if (closed) return;
             closed = true;
             records.close();
+            drained = true;
         }
     }
 
