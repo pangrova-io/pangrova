@@ -30,6 +30,7 @@ import org.pangrova.indexing.api.enums.IndexType;
 import org.pangrova.indexing.build.DataFileInfo;
 import org.pangrova.indexing.build.IndexBuildContext;
 import org.pangrova.indexing.build.IndexBuildCoordinator;
+import org.pangrova.indexing.api.codec.ScalarIndexArtifactFormat;
 import org.pangrova.indexing.codec.data.IndexSerializer;
 import org.pangrova.indexing.codec.data.TypeSerializerRegistry;
 import org.pangrova.indexing.config.ConsistencyConfig;
@@ -287,8 +288,9 @@ class IndexCommitHistoryReconciliationIntegrationTest {
         indexes.registerIndexFile("legacy-writer", new IndexFileMapping(INDEX, data.location(), "legacy:" + INDEX,
                 data.recordCount(), 1, "a".repeat(64), 0, snapshot, 0, created, 0));
         indexes.publishIndexGeneration(new IndexPublicationRequest(INDEX, INDEX, 0, snapshot, "BTREE",
-                new IndexGenerationFormat("pangrova.index-file", 1, 0, IndexSerializer.ARTIFACT_FORMAT_SCHEMA_SHA256,
-                        IndexSerializer.WRITER_BUILD_ID), 1, created, created.plusSeconds(1)));
+                new IndexGenerationFormat(ScalarIndexArtifactFormat.ID, ScalarIndexArtifactFormat.MAJOR,
+                        ScalarIndexArtifactFormat.MINOR, ScalarIndexArtifactFormat.SCHEMA_SHA256,
+                        "unqualified-scalar-writer"), 1, created, created.plusSeconds(1)));
     }
 
     private static Map<String, String> physicalPaths(JdbcIndexMetadataStore indexes, int generation) {

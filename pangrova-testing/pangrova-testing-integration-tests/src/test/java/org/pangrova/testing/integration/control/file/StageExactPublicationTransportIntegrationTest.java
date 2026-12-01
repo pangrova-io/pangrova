@@ -295,7 +295,7 @@ class StageExactPublicationTransportIntegrationTest {
                 request.importId(), request.manifestSha256(), request.sourceSha256(), attempt.executionId(),
                 attempt.taskId(), attempt.workerId(), attempt.workerAdmissionDomain(), attempt.workerIncarnation(),
                 attempt.ownerId(), attempt.ownerIncarnation(), attempt.fencingToken(), attempt.controlEpoch(),
-                attempt.deadlineEpochMs(), attempt.cleanupOnly());
+                attempt.deadlineEpochMs(), attempt.publicationMode(), attempt.cleanupOnly());
         var task = new StageImportSourceHttp.Request(request.ticket().bearer(), scope, attempt.admissionSha256());
         var java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
         String cp = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));

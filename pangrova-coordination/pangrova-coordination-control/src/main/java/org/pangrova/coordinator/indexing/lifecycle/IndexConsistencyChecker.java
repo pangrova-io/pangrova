@@ -7,6 +7,7 @@ import org.pangrova.indexing.build.DataFileInfo;
 import org.pangrova.indexing.config.ConsistencyConfig;
 import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
 import org.pangrova.persistence.indexing.api.metadata.IndexGenerationManifest;
+import org.pangrova.persistence.indexing.api.metadata.ScalarGenerationCoverage;
 import org.pangrova.persistence.indexing.api.metadata.NativeIndexCoverageInvalidException;
 import org.pangrova.connector.api.index.SnapshotAwareMetadata;
 import org.pangrova.connector.api.index.SnapshotDataFile;
@@ -211,9 +212,10 @@ public final class IndexConsistencyChecker implements AutoCloseable {
                 .filter(current -> ScalarPublicationSource.sameSelection(selected, current)).isPresent()) {
             return; // The exact empty observation changed while validating its inventory.
         }
-        boolean complete = completeEmptyCoverage(descriptor, config, active);
+        var complete = completeScalarCoverage(descriptor, config, "", active, List.of());
+        if (complete.isEmpty()) return;
         if (descriptor.state() == IndexState.READY) {
-            if (!complete) markIndexStale(descriptor, CURRENT_COVERAGE_MISMATCH);
+            if (!complete.orElseThrow()) markIndexStale(descriptor, CURRENT_COVERAGE_MISMATCH);
             return;
         }
         if (config.autoRebuildEnabled()
@@ -223,16 +225,25 @@ public final class IndexConsistencyChecker implements AutoCloseable {
         }
     }
 
-    private boolean completeEmptyCoverage(IndexDescriptor descriptor, ConsistencyConfig config,
-            IndexGenerationManifest active) {
-        var coverage = new IndexSnapshotCoverage(List.of(), coverageReader.read(descriptor, active));
-        if (active.objectCount() != 0 || active.rowCount() != 0 || active.totalBytes() != 0) {
-            LOG.warn("action=empty_index_aggregate_mismatch indexId={} generation={}",
+    private Optional<Boolean> completeScalarCoverage(IndexDescriptor descriptor, ConsistencyConfig config,
+            String snapshot, IndexGenerationManifest active, List<SnapshotDataFile> target) {
+        var proof = deps.metadataStore().inspectScalarGeneration(active);
+        if (proof.state() == ScalarGenerationCoverage.State.OBSERVATION_CHANGED) return Optional.empty();
+        if (proof.state() != ScalarGenerationCoverage.State.VERIFIED) {
+            LOG.warn("action=scalar_publication_metadata_inconsistent indexId={} generation={}",
                     descriptor.indexId(), active.generation());
-            return false;
+            return Optional.of(false);
         }
-        recordCoverage(descriptor, config, "", coverage);
-        return coverage.exact();
+        var selectedRows = target.stream().collect(java.util.stream.Collectors.toUnmodifiableMap(
+                SnapshotDataFile::path, SnapshotDataFile::rowCount));
+        var coverage = new IndexSnapshotCoverage(target, proof.indexedRows().orElseThrow().keySet());
+        if (!proof.verifiesSelectedMembers(selectedRows)) {
+            LOG.warn("action=scalar_publication_source_members_inconsistent indexId={} generation={}",
+                    descriptor.indexId(), active.generation());
+            return Optional.of(false);
+        }
+        recordCoverage(descriptor, config, snapshot, coverage);
+        return Optional.of(coverage.exact());
     }
 
     private static SnapshotAwareMetadata.SnapshotAdvance observeAdvance(IndexDescriptor descriptor,
@@ -289,9 +300,8 @@ public final class IndexConsistencyChecker implements AutoCloseable {
         if (selected.isEmpty()) return false;
         var target = accessors.selectedScalarFiles(descriptor.catalogName(), selected.orElseThrow()).stream()
                 .map(IndexConsistencyChecker::toSnapshotDataFile).toList();
-        var coverage = new IndexSnapshotCoverage(target, coverageReader.read(descriptor, active));
-        recordCoverage(descriptor, config, currentSnapshot, coverage);
-        if (!coverage.exact()) {
+        var complete = completeScalarCoverage(descriptor, config, currentSnapshot, active, target);
+        if (complete.isPresent() && !complete.orElseThrow()) {
             // Proved incomplete coverage cannot remain READY while waiting for
             // replacement. Existing generations, references and pins stay
             // intact; the STALE phase rebuilds the full inventory if enabled.

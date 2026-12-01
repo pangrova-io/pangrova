@@ -176,6 +176,16 @@ public final class StageExactPublicationResource {
                 command.verifiedSha256()));
     }
 
+    /** Read only the current attempt's verified retained winner; no provider I/O or authority revival. */
+    @POST
+    @Path("/current-selection")
+    public StageExactPublicationHttp.SelectionState currentSelection(StageImportSourceHttp.Request task,
+            @Context ContainerRequestContext context) {
+        var active = activeTask(task, context);
+        return new StageExactPublicationHttp.SelectionState(store.exactSelection(active.request(),
+                active.identity(), active.anchor()).map(StageExactPublicationWire::write).orElse(null));
+    }
+
     private record ActiveTask(StageImportAccess.Request request, UserIdentity identity, ExecutionAnchor anchor) {}
 
     private ActiveTask activeTask(StageImportSourceHttp.Request task, ContainerRequestContext context) {

@@ -39,6 +39,7 @@ import org.pangrova.indexing.build.BuildMappingPersister;
 import org.pangrova.indexing.build.DataFileInfo;
 import org.pangrova.indexing.build.IndexBuildContext;
 import org.pangrova.indexing.build.IndexBuildCoordinator;
+import org.pangrova.indexing.api.codec.ScalarIndexArtifactFormat;
 import org.pangrova.indexing.codec.data.IndexSerializer;
 import org.pangrova.indexing.codec.data.TypeSerializerRegistry;
 import org.pangrova.indexing.config.ConsistencyConfig;
@@ -436,9 +437,9 @@ class PaimonDecimalScalarIndexUpgradeIntegrationTest {
                 batch -> BuildMappingPersister.persist(fixture.indexes(), batch, 0, snapshot)).join();
         assertThat(result.isFullySuccessful()).isTrue();
         fixture.indexes().publishIndexGeneration(new IndexPublicationRequest(id, id, 0, snapshot,
-                IndexType.BLOOM_FILTER.name(), new IndexGenerationFormat(IndexSerializer.ARTIFACT_FORMAT_ID,
-                        IndexSerializer.ARTIFACT_FORMAT_MAJOR_VERSION, IndexSerializer.ARTIFACT_FORMAT_MINOR_VERSION,
-                        IndexSerializer.ARTIFACT_FORMAT_SCHEMA_SHA256, IndexSerializer.WRITER_BUILD_ID),
+                IndexType.BLOOM_FILTER.name(), new IndexGenerationFormat(ScalarIndexArtifactFormat.ID,
+                        ScalarIndexArtifactFormat.MAJOR, ScalarIndexArtifactFormat.MINOR,
+                        ScalarIndexArtifactFormat.SCHEMA_SHA256, "unqualified-scalar-writer"),
                 1, descriptor.updatedAt(), Instant.now()));
     }
 

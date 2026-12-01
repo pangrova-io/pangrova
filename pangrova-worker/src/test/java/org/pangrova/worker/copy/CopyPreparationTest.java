@@ -80,6 +80,28 @@ class CopyPreparationTest {
         assertThat(budget.resourcesReleased()).isTrue();
     }
 
+    @Test
+    void destinationOwnerFailureCannotBeReportedAsJoinedAndDoesNotPreventOtherCleanup() throws Exception {
+        var budget = budget(10, 5, 5);
+        Path draft = Files.createFile(directory.resolve("destination-cleanup"));
+        var sourceCloses = new AtomicInteger();
+        var destinationCloses = new AtomicInteger();
+        budget.ownDraft(draft);
+        budget.ownSourceClient(sourceCloses::incrementAndGet);
+        budget.ownDestinationClient(() -> {
+            if (destinationCloses.incrementAndGet() == 1) throw new IOException("destination close failed");
+        });
+        assertThatThrownBy(budget::cleanupResources).isInstanceOf(IOException.class)
+                .hasMessageContaining("destination client cleanup");
+        assertThat(sourceCloses).hasValue(1);
+        assertThat(draft).doesNotExist();
+        assertThat(budget.resourcesReleased()).isFalse();
+        assertThat(budget.cleanupResources()).isTrue();
+        assertThat(destinationCloses).hasValue(2);
+        assertThat(sourceCloses).hasValue(1);
+        assertThat(budget.resourcesReleased()).isTrue();
+    }
+
     private static CopyPreparation budget(long reads, long writes, long spill) {
         return new CopyPreparation(StageResourceGrant.newBuilder().setJvmHeapBytes(1024 * 1024)
                 .setObjectStoreReadBytes(reads).setObjectStoreWriteBytes(writes).setSpillBytes(spill).build(),

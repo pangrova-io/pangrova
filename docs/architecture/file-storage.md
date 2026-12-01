@@ -176,6 +176,22 @@ physical compressed bytes retain their own size, digest and version receipt.
 The gzip integration exercises the original journal/CAS, two publications,
 historical rows and replay without a second metadata PUT on the official OSS
 SDK and isolated TLS fixture.
+The same private SDK coordinator also stages and accepts a nonempty whole-table
+replacement of a previously accepted, unpartitioned Iceberg v2 Parquet snapshot.
+Its original overwrite handle, parent and SDK winner fragments determine the
+new live closure; the existing PostgreSQL pointer CAS and journal decision
+preserve all earlier accepted receipts and history. The regression reads the
+replacement and both preceding snapshots, recovers the original stage after a
+rolled-back database transaction, and refuses a concurrent stale predecessor.
+The private issued Worker JVM write adapter uses the same canonical task and
+output-handle identity for append and whole-table overwrite, with the original
+V156 allocation and opaque receipt bytes unchanged for append. Actual Arrow IPC
+batches exercise both SDK Parquet writers and the V196 original ACK adoption
+before the same catalog CAS. Only the elected version is published; cancelled
+or empty tasks contribute no file, and an unknown PUT acknowledgement remains
+unadopted. The nonempty whole-table replacement requirement still applies to
+all original winners together. This grants no physical reclamation or public
+Native Worker admission.
 These are small-scale SDK/protocol and database integration tests, not real OSS
 cloud, Native DWIO, distributed runtime, production throughput or GC acceptance.
 S3 remains separately qualified by its own provider tests; the file-backed
@@ -368,13 +384,30 @@ entries and a conservative 48 KiB wire budget below the existing 64 KiB HTTP
 response ceiling. The Worker holds only the bounded SDK-required receipt
 manifest, not the media payload, in memory.
 
+V214 completes the private task-close evidence, not a public FILE publication.
+The issued Stage preparation explicitly selects governed-content or exact
+versioned publication. Its canonical task digest includes that mode. An exact
+Worker result carries the selected publication ID and an immutable typed
+filesystem revision, never a governed URI or a relational managed-object URI.
+The Worker must join both provider owners and its bounded draft before returning
+success. The Coordinator verifies the original issued task and current exact
+candidate's ACK/readback, then atomically closes that task with an append-only
+witness of its candidate, retained CAS winner and exact result digest. The
+witness does not mark the governed receipt joined or dispatch a child table
+write. A joined unsuccessful attempt cannot invent a successful selection;
+an independent Worker replay of the closed successful task uses the retained
+proof without reading or writing media.
+
 Independent local Worker processes, the authenticated Coordinator HTTP
 resource, PostgreSQL and the official OSS SDK over verified fixture TLS
 qualify the private ordinary single, multipart and drained multipart-resume
 contracts. They also verify that maximum-size receipt metadata remains
-bounded without allocating the media payload. This does not qualify real
-cloud deployments, Native execution, real large-file workloads, joined
-scheduler/child acceptance or all managed-reference readers. The exact
+bounded without allocating the media payload. The typed task-close qualification
+uses actual original task issuance, the existing Stage PostgreSQL authority and
+the private exact resource; its isolated OSS source projection is not a change
+to public Stage provider eligibility. This does not qualify real cloud
+deployments, Native execution, real large-file workloads, production scheduler
+registration, child acceptance or all managed-reference readers. The exact
 publication resource is not registered in the production control plane;
 normal active transport does not expose a remote late-receipt operation.
 No new public managed-provider route or physical GC is admitted by these

@@ -1,6 +1,9 @@
 package org.pangrova.testing.integration.catalog;
 
 import org.apache.iceberg.TableMetadataParser;
+import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.DataOperations;
+import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.data.parquet.GenericParquetReaders;
@@ -11,7 +14,7 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.batch.api.page.Page;
 import org.pangrova.common.enums.StorageType;
-import org.pangrova.connector.iceberg.IcebergAppendCandidate;
+import org.pangrova.connector.iceberg.IcebergWriteCandidate;
 import org.pangrova.connector.iceberg.IcebergIssuedPageSink;
 import org.pangrova.connector.iceberg.IcebergReservedFileIO;
 import org.pangrova.connector.iceberg.handle.IcebergOutputHandleCodec;
@@ -22,8 +25,9 @@ import org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal;
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
-import org.pangrova.protocol.catalog.IcebergIssuedAppend;
-import org.pangrova.protocol.catalog.IcebergWorkerAppendReceipt;
+import org.pangrova.protocol.catalog.IcebergIssuedWrite;
+import org.pangrova.protocol.catalog.IcebergCatalogPublication.Operation;
+import org.pangrova.protocol.catalog.IcebergWorkerWriteReceipt;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
 import org.pangrova.protocol.v2.FileFormat;
 import org.pangrova.protocol.v2.SecurityContext;
@@ -89,6 +93,35 @@ public class IcebergIssuedWorkerIntegrationTest {
         });
     }
 
+    @Test
+    @Timeout(120)
+    void issuedWorkerWholeOverwriteOssWire() throws Exception {
+        exerciseOfficialOssOverwrite(MigratedPostgres.create(), directory);
+    }
+
+    public static void exerciseOfficialOssOverwrite(DataSource db, Path directory) throws Exception {
+        OssSdkWireFixture.exercise(directory, "issued-overwrite", fixture -> {
+            exerciseOverwrite(db, StorageType.OSS, fixture.wire().endpoint(), fixture::provider,
+                    Files.createDirectory(directory.resolve("spool")), fixture.wire()::omitPutVersion);
+            var puts = fixture.wire().requests().stream().filter(req -> "PUT".equals(req.method())).toList();
+            assertThat(puts.stream().filter(req -> req.path().contains("/data/attempt-")))
+                    .hasSize(5).extracting(req -> req.path()).doesNotHaveDuplicates();
+            assertThat(puts.stream().filter(req -> req.path().endsWith(".metadata.json"))).hasSize(3);
+            assertThat(fixture.wire().requests()).noneMatch(req -> "DELETE".equals(req.method()));
+        });
+    }
+
+    @Test
+    void issuedWorkerWholeOverwriteFileBackedS3() throws Exception {
+        exerciseFileBackedOverwrite(MigratedPostgres.create(), directory);
+    }
+
+    public static void exerciseFileBackedOverwrite(DataSource db, Path directory) throws Exception {
+        var store = new PaimonSdkObjectStoreFixture(StorageType.S3, Files.createDirectory(directory.resolve("objects")));
+        exerciseOverwrite(db, StorageType.S3, "https://storage.example.invalid", store::provider,
+                Files.createDirectory(directory.resolve("spool")), null);
+    }
+
     private void fixture(StorageType provider) throws Exception {
         var store = new PaimonSdkObjectStoreFixture(provider, Files.createDirectory(directory.resolve("objects")));
         exercise(MigratedPostgres.create(), provider, "https://storage.example.invalid", store::provider,
@@ -104,6 +137,11 @@ public class IcebergIssuedWorkerIntegrationTest {
 
     /** Optional actual provider fixture can omit the original PUT version for one otherwise valid attempt. */
     public static void exercise(DataSource db, StorageType provider, String endpoint,
+            Supplier<ObjectStoreAccessorProvider> stores, Path spool, Consumer<Boolean> missingAck) throws Exception {
+        appendParent(db, provider, endpoint, stores, spool, missingAck);
+    }
+
+    private static Accepted appendParent(DataSource db, StorageType provider, String endpoint,
             Supplier<ObjectStoreAccessorProvider> stores, Path spool, Consumer<Boolean> missingAck) throws Exception {
         PaimonCatalogAuthorityIntegrationTest.installSecurity(db);
         var planned = IcebergWriteObjectAuthorityIntegrationTest.prepareInitial(db, provider, endpoint, stores);
@@ -127,7 +165,7 @@ public class IcebergIssuedWorkerIntegrationTest {
             empty = issue(taskJournal, planned, binding, handle, 3);
             selected = produce(planned, handle, winner, stores, spool, 7L);
             byte[] losing = produce(planned, handle, loser, stores, spool, 11L);
-            assertThat(IcebergWorkerAppendReceipt.decode(losing).object().uri()).isEqualTo(loser.allocation().uri());
+            assertThat(IcebergWorkerWriteReceipt.decode(losing).object().uri()).isEqualTo(loser.allocation().uri());
             finish(taskJournal, planned, winner, "FINISHED");
             finish(taskJournal, planned, loser, "FINISHED");
             cancel(planned, handle, cancelled, stores, spool);
@@ -155,10 +193,10 @@ public class IcebergIssuedWorkerIntegrationTest {
         assertThat(adoptedCount(db, planned.owner().executionId())).isZero();
 
         // Only the elected original envelope becomes the durable winning fragment.
-        var receipt = IcebergWorkerAppendReceipt.decode(selected);
+        var receipt = IcebergWorkerWriteReceipt.decode(selected);
         assertThat(receipt.object().uri()).isEqualTo(winner.allocation().uri());
         var fixture = planned.record(db, List.of(selected));
-        String digest = IcebergIssuedAppend.originalOutputHandleSha256(planned.binding());
+        String digest = IcebergIssuedWrite.originalOutputHandleSha256(planned.binding());
         var restored = receipt.restoreAllocation(fixture.plan(), digest);
         assertThat(restored).isEqualTo(winner.allocation());
         assertThat(restored.matchesOriginalOwner(planned.owner().ownerId(), planned.owner().ownerIncarnation(),
@@ -167,20 +205,20 @@ public class IcebergIssuedWorkerIntegrationTest {
         assertThat(restored.matchesCanonicalSeal(loser.allocation().canonicalSeal())).isFalse();
         assertThat(receipt.encode()).containsExactly(selected);
         String base = initialize(fixture, stores, spool);
-        assertThatThrownBy(() -> fixture.authority().appendIceberg(fixture.owner(), fixture.plan(), base,
+        assertThatThrownBy(() -> fixture.authority().writeIceberg(fixture.owner(), fixture.plan(), base,
                 (intent, declaration, authority, originalBase, admitted) -> {
                     throw new AssertionError("Unadopted original Worker ACK must not reach SDK staging");
                 })).hasMessageContaining("no independently verified original adopted ACK");
         installJournalFailure(db);
         try {
-            assertThatThrownBy(() -> append(fixture, base, stores, spool))
+            assertThatThrownBy(() -> write(fixture, base, stores, spool))
                     .hasMessageContaining("transaction is unconfirmed");
             assertAdopted(db, winner.eventId(), receipt);
             assertThat(journal.getReceipt(planned.owner().executionId())).isEmpty();
         } finally {
             removeJournalFailure(db);
         }
-        var outcome = append(fixture, base, stores, spool);
+        var outcome = write(fixture, base, stores, spool);
         assertThat(adoptedCount(db, planned.owner().executionId())).isEqualTo(1);
         assertAdopted(db, winner.eventId(), receipt);
         assertThat(journal.getReceipt(planned.owner().executionId()).orElseThrow().publication()).isEqualTo(outcome);
@@ -189,23 +227,120 @@ public class IcebergIssuedWorkerIntegrationTest {
                 .doesNotContainKeys(loser.allocation().uri(), cancelled.allocation().uri(), empty.allocation().uri());
         if (uncertain != null) assertThat(inventory).doesNotContainKey(uncertain.allocation().uri());
         assertThat(issuedCount(db, planned.owner().executionId())).isEqualTo(originalAttempts);
-        assertRows(fixture, stores, spool, inventory);
+        var metadata = assertRows(fixture, stores, spool, inventory, null, 7L);
         // Reconcile the exact actual winner again; neither provider PUT nor SDK candidate creation is repeated.
-        assertThat(fixture.authority().appendIssuedIceberg(fixture.owner(), fixture.plan(), base,
+        assertThat(fixture.authority().writeIssuedIceberg(fixture.owner(), fixture.plan(), base,
                 (authority, slot) -> { throw new AssertionError("Verified original ACK was reread"); },
                 (intent, declaration, authority, originalBase, admitted) -> {
                     throw new AssertionError("Accepted Worker append was restaged");
                 })).isEqualTo(outcome);
+        return new Accepted(fixture, metadata, inventory, outcome, base);
     }
 
-    private static org.pangrova.connector.api.commit.NativeWriteFinalization append(
+    private record Accepted(IcebergWriteObjectAuthorityIntegrationTest.Fixture fixture, TableMetadata metadata,
+            Map<String, CatalogObjectMembership.Receipt> members,
+            org.pangrova.connector.api.commit.NativeWriteFinalization outcome, String initialBase) {}
+
+    private static void exerciseOverwrite(DataSource db, StorageType provider, String endpoint,
+            Supplier<ObjectStoreAccessorProvider> stores, Path spool, Consumer<Boolean> missingAck) throws Exception {
+        var parent = appendParent(db, provider, endpoint, stores, spool, null);
+        var planned = IcebergWriteObjectAuthorityIntegrationTest.planOverwrite(db, parent.fixture(),
+                parent.metadata(), stores);
+        var journal = new JdbcWriteCommitJournal(db);
+        var binding = WriteOutputBinding.parseFrom(planned.binding());
+        var output = binding.getConnector().getOutputHandle();
+        var handle = (IcebergOutputTableHandle) new IcebergOutputHandleCodec().deserialize(output.getCodecVersion(),
+                output.getPayload().toByteArray());
+        Issued winner;
+        Issued loser;
+        Issued cancelled;
+        Issued empty;
+        Issued uncertain = null;
+        byte[] selected;
+        try (var taskJournal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 100, 16, 24, 1024))) {
+            winner = issue(taskJournal, planned, binding, handle, 0);
+            loser = issue(taskJournal, planned, binding, handle, 1);
+            cancelled = issue(taskJournal, planned, binding, handle, 2);
+            empty = issue(taskJournal, planned, binding, handle, 3);
+            selected = produce(planned, handle, winner, stores, spool, 77L);
+            byte[] losing = produce(planned, handle, loser, stores, spool, 88L);
+            IcebergWorkerWriteReceipt.decode(losing).requireOperation(Operation.WHOLE_TABLE_OVERWRITE);
+            finish(taskJournal, planned, winner, "FINISHED");
+            finish(taskJournal, planned, loser, "FINISHED");
+            cancel(planned, handle, cancelled, stores, spool);
+            finish(taskJournal, planned, cancelled, "CANCELLED");
+            try (var sink = sink(planned, handle, empty, stores, spool)) {
+                assertThat(sink.finishWithMetadata()).isEmpty();
+            }
+            finish(taskJournal, planned, empty, "FINISHED");
+            if (missingAck != null) {
+                uncertain = issue(taskJournal, planned, binding, handle, 4);
+                var unknown = uncertain;
+                missingAck.accept(true);
+                try {
+                    assertThatThrownBy(() -> produce(planned, handle, unknown, stores, spool, 101L))
+                            .isInstanceOf(RuntimeException.class);
+                } finally {
+                    missingAck.accept(false);
+                }
+            }
+        }
+        int attempts = uncertain == null ? 4 : 5;
+        assertThat(issuedCount(db, planned.owner().executionId())).isEqualTo(attempts);
+        assertThat(adoptedCount(db, planned.owner().executionId())).isZero();
+        assertThat(journal.getEntry(planned.owner().executionId())).isEmpty();
+        var receipt = IcebergWorkerWriteReceipt.decode(selected);
+        receipt.requireOperation(Operation.WHOLE_TABLE_OVERWRITE);
+        assertThatThrownBy(() -> receipt.requireOperation(Operation.APPEND)).hasMessageContaining("original write operation");
+        assertThat(receipt.object().uri()).isEqualTo(winner.allocation().uri());
+        assertThat(receipt.encode()).containsExactly(selected);
+        var fixture = planned.record(db, List.of(selected));
+        assertThat(receipt.restoreAllocation(fixture.plan(), IcebergIssuedWrite.originalOutputHandleSha256(planned.binding())))
+                .isEqualTo(winner.allocation());
+        String base = parent.metadata().metadataFileLocation();
+        assertThatThrownBy(() -> fixture.authority().writeIceberg(fixture.owner(), fixture.plan(), base,
+                (intent, declaration, authority, originalBase, admitted) -> {
+                    throw new AssertionError("Unadopted overwrite ACK reached SDK staging");
+                })).hasMessageContaining("no independently verified original adopted ACK");
+        installJournalFailure(db);
+        try {
+            assertThatThrownBy(() -> write(fixture, base, stores, spool)).hasMessageContaining("transaction is unconfirmed");
+            assertAdopted(db, winner.eventId(), receipt);
+            assertThat(journal.getReceipt(planned.owner().executionId())).isEmpty();
+        } finally {
+            removeJournalFailure(db);
+        }
+        var outcome = write(fixture, base, stores, spool);
+        assertAdopted(db, winner.eventId(), receipt);
+        assertThat(adoptedCount(db, planned.owner().executionId())).isEqualTo(1);
+        assertThat(issuedCount(db, planned.owner().executionId())).isEqualTo(attempts);
+        assertThat(journal.getReceipt(planned.owner().executionId()).orElseThrow().publication()).isEqualTo(outcome);
+        var current = inventory(fixture);
+        assertThat(current).containsKey(winner.allocation().uri())
+                .doesNotContainKeys(loser.allocation().uri(), cancelled.allocation().uri(), empty.allocation().uri());
+        if (uncertain != null) assertThat(current).doesNotContainKey(uncertain.allocation().uri());
+        var admitted = new HashMap<>(parent.members());
+        admitted.putAll(current);
+        var metadata = assertRows(fixture, stores, spool, admitted, null, 77L);
+        assertThat(metadata.currentSnapshot().operation()).isEqualTo(DataOperations.OVERWRITE);
+        assertThat(metadata.currentSnapshot().parentId()).isEqualTo(parent.metadata().currentSnapshot().snapshotId());
+        assertRows(fixture, stores, spool, admitted, parent.metadata().currentSnapshot().snapshotId(), 7L);
+        assertThat(fixture.authority().writeIssuedIceberg(fixture.owner(), fixture.plan(), base,
+                (authority, slot) -> { throw new AssertionError("Verified overwrite ACK reread"); },
+                (intent, declaration, authority, originalBase, retained) -> {
+                    throw new AssertionError("Accepted Worker overwrite restaged");
+                })).isEqualTo(outcome);
+        assertThat(write(parent.fixture(), parent.initialBase(), stores, spool)).isEqualTo(parent.outcome());
+    }
+
+    private static org.pangrova.connector.api.commit.NativeWriteFinalization write(
             IcebergWriteObjectAuthorityIntegrationTest.Fixture fixture, String base,
             Supplier<ObjectStoreAccessorProvider> stores, Path spool) throws IOException {
-        return fixture.authority().appendIssuedIceberg(fixture.owner(), fixture.plan(), base,
+        return fixture.authority().writeIssuedIceberg(fixture.owner(), fixture.plan(), base,
                 (authority, slot) -> IcebergReservedFileIO.recoverAcknowledged(authority, slot,
                         fixture.location(), stores.get()),
                 (intent, declaration, authority, originalBase, admitted) ->
-                        IcebergAppendCandidate.prepare(intent, declaration, authority, originalBase, admitted,
+                        IcebergWriteCandidate.prepare(intent, declaration, authority, originalBase, admitted,
                                 stores.get(), spool, limits()));
     }
 
@@ -233,7 +368,7 @@ public class IcebergIssuedWorkerIntegrationTest {
         }
     }
 
-    private record Issued(UUID eventId, TaskRequest request, IcebergIssuedAppend allocation,
+    private record Issued(UUID eventId, TaskRequest request, IcebergIssuedWrite allocation,
             IcebergIssuedPageSink.Permit permit) {}
 
     private static Issued issue(JdbcQueryStateJournal journal, IcebergWriteObjectAuthorityIntegrationTest.Planned p,
@@ -249,7 +384,7 @@ public class IcebergIssuedWorkerIntegrationTest {
                         .setAdmissionDomainId(WORKER_DOMAIN).setIncarnationId(WORKER_INCARNATION)));
         builder.setSecurity(SecurityContext.newBuilder().setTenantId("tenant").setPrincipal("alice"));
         builder.setExecutionOptions(TaskExecutionOptions.newBuilder().setWrite(WriteTaskOptions.newBuilder()
-                .setTargetTable("lake.db.docs").setWriteMode("INSERT").setFileFormat(FileFormat.FILE_FORMAT_PARQUET)
+                .setTargetTable("lake.db.docs").setWriteMode(handle.writeMode()).setFileFormat(FileFormat.FILE_FORMAT_PARQUET)
                 .setOutputBinding(binding)));
         var request = builder.build();
         var allocation = IcebergIssuedPageSink.allocate(request, p.declaration(), handle);
@@ -346,13 +481,15 @@ public class IcebergIssuedWorkerIntegrationTest {
         }
     }
 
-    private static void assertRows(IcebergWriteObjectAuthorityIntegrationTest.Fixture fixture,
+    private static TableMetadata assertRows(IcebergWriteObjectAuthorityIntegrationTest.Fixture fixture,
             Supplier<ObjectStoreAccessorProvider> stores, Path spool,
-            Map<String, CatalogObjectMembership.Receipt> members) throws IOException {
+            Map<String, CatalogObjectMembership.Receipt> members, Long snapshot, Long... expected) throws IOException {
         try (var io = fileIo(fixture, stores, spool, members); var catalog = catalog(fixture, io)) {
             var table = catalog.loadTable(TABLE);
             var found = new ArrayList<Long>();
-            try (var tasks = table.newScan().planFiles()) {
+            var scan = table.newScan();
+            if (snapshot != null) scan = scan.useSnapshot(snapshot);
+            try (var tasks = scan.planFiles()) {
                 for (var task : tasks) {
                     try (var records = Parquet.read(io.newInputFile(task.file().location()))
                             .project(table.schema())
@@ -362,7 +499,8 @@ public class IcebergIssuedWorkerIntegrationTest {
                     }
                 }
             }
-            assertThat(found).containsExactly(7L);
+            assertThat(found).containsExactly(expected);
+            return ((HasTableOperations) table).operations().current();
         }
     }
 
@@ -385,7 +523,7 @@ public class IcebergIssuedWorkerIntegrationTest {
         }
     }
 
-    private static void assertAdopted(DataSource db, UUID event, IcebergWorkerAppendReceipt receipt)
+    private static void assertAdopted(DataSource db, UUID event, IcebergWorkerWriteReceipt receipt)
             throws SQLException {
         try (var c = db.getConnection(); var query = c.prepareStatement("""
                 SELECT reservation,object_version,bytes,state FROM write_commit_reserved_objects WHERE issued_event=?

@@ -1,5 +1,7 @@
 package org.pangrova.testing.integration.control.file;
 
+import org.pangrova.common.file.StagePublicationMode;
+
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -475,7 +477,8 @@ class StageOriginalLateReceiptIntegrationTest {
         }
     }
 
-    record IssuedAttempt(Attempt attempt, UUID eventId, TaskAdmissionSealRequest seal, StageResourceGrant grant) {}
+    record IssuedAttempt(Attempt attempt, UUID eventId, TaskAdmissionSealRequest seal, StageResourceGrant grant,
+                         SourcePreparationRequest command) {}
 
     private static IssuedAttempt openIssued(DataSource db, ObjectLocation destination, Draft draft,
             long deadlineWindow) {
@@ -484,6 +487,11 @@ class StageOriginalLateReceiptIntegrationTest {
 
     static IssuedAttempt openIssuedOriginal(DataSource db, ObjectLocation destination, String sourceProfile,
             StageImportManifest.Source original, BlobObjectId content, long deadlineWindow) {
+        return openIssuedOriginal(db, destination, sourceProfile, original, content, deadlineWindow, true);
+    }
+
+    static IssuedAttempt openIssuedOriginal(DataSource db, ObjectLocation destination, String sourceProfile,
+            StageImportManifest.Source original, BlobObjectId content, long deadlineWindow, boolean redeem) {
         var fence = new JdbcExecutionTransactionFence();
         var jobs = new JdbcStageImportJobStore(db, fence);
         // Actual production issuance check; the unrelated subject/catalog fixture is never exercised.
@@ -502,7 +510,7 @@ class StageOriginalLateReceiptIntegrationTest {
         jobs.discover(submission.importId(), original, owner);
         var manifest = jobs.sealDiscovery(submission.importId(), owner).manifest().orElseThrow();
         store.seal(manifest, USER, owner);
-        return issueExistingSource(db, store, jobs, manifest, owner, original, content, deadlineWindow);
+        return issueExistingSource(db, store, jobs, manifest, owner, original, content, deadlineWindow, redeem);
     }
 
     private static IssuedAttempt issueExisting(DataSource db, JdbcStageImportStore store,
@@ -514,6 +522,12 @@ class StageOriginalLateReceiptIntegrationTest {
     static IssuedAttempt issueExistingSource(DataSource db, JdbcStageImportStore store,
             JdbcStageImportJobStore jobs, StageImportManifest manifest, ExecutionAnchor owner,
             StageImportManifest.Source original, BlobObjectId content, long deadlineWindow) {
+        return issueExistingSource(db, store, jobs, manifest, owner, original, content, deadlineWindow, true);
+    }
+
+    static IssuedAttempt issueExistingSource(DataSource db, JdbcStageImportStore store,
+            JdbcStageImportJobStore jobs, StageImportManifest manifest, ExecutionAnchor owner,
+            StageImportManifest.Source original, BlobObjectId content, long deadlineWindow, boolean redeem) {
         long deadline = System.currentTimeMillis() + deadlineWindow;
         String task = "stage-oracle-" + UUID.randomUUID();
         String domain = UUID.randomUUID().toString();
@@ -521,7 +535,7 @@ class StageOriginalLateReceiptIntegrationTest {
         String source = original.sha256();
         var scope = new StageImportSourceHttp.Scope("tenant", "alice", manifest.importId(), manifest.sha256(),
                 source, manifest.executionId(), task, "worker", domain, incarnation, owner.ownerId(),
-                owner.ownerIncarnation(), owner.fencingToken(), 1, deadline, false);
+                owner.ownerIncarnation(), owner.fencingToken(), 1, deadline, StagePublicationMode.EXACT_VERSIONED, false);
         var attempt = TaskAttemptId.newBuilder().setQueryOrJobId(manifest.executionId()).setTaskId(task)
                 .setPlanEpoch(1).setFencingToken((1L << 32) | 1L).setControlEpoch(1)
                 .setWorkerExecutionIdentity(WorkerExecutionIdentity.newBuilder()
@@ -549,14 +563,14 @@ class StageOriginalLateReceiptIntegrationTest {
         }
         var stageAttempt = new StageImportAccess.Attempt(manifest.executionId(), task, "worker", domain, incarnation,
                 owner.ownerId(), owner.ownerIncarnation(), owner.fencingToken(), 1, deadline,
-                HexFormat.of().formatHex(checksum.getDigest().toByteArray()));
+                HexFormat.of().formatHex(checksum.getDigest().toByteArray()), StagePublicationMode.EXACT_VERSIONED);
         var request = new StageImportAccess.Request(manifest.importId(), manifest.sha256(), source, stageAttempt,
                 store.issue(manifest.importId(), manifest.sha256(), source, stageAttempt, USER, owner));
-        store.redeem(request, USER, owner);
+        if (redeem) store.redeem(request, USER, owner);
         var receipt = new StageImportManifest.CopyReceipt(source, content, manifest.backendSha256(),
                 "application/octet-stream");
         return new IssuedAttempt(new Attempt(jobs, store, manifest, owner, request, receipt),
-                context.eventId(), seal, command.getResourceGrant());
+                context.eventId(), seal, command.getResourceGrant(), command);
     }
 
     private static CatalogReadAccess unusedCatalogs() {
@@ -622,7 +636,7 @@ class StageOriginalLateReceiptIntegrationTest {
             ExecutionAnchor owner) {
         var attempt = new StageImportAccess.Attempt(owner.executionId(), "task-" + UUID.randomUUID(),
                 "worker", "worker-domain", "worker-i", owner.ownerId(), owner.ownerIncarnation(),
-                owner.fencingToken(), 1, System.currentTimeMillis() + 120_000, "a".repeat(64));
+                owner.fencingToken(), 1, System.currentTimeMillis() + 120_000, "a".repeat(64), StagePublicationMode.EXACT_VERSIONED);
         String source = manifest.sources().get(0).sha256();
         var request = new StageImportAccess.Request(manifest.importId(), manifest.sha256(), source, attempt,
                 store.issue(manifest.importId(), manifest.sha256(), source, attempt, USER, owner));
@@ -696,9 +710,12 @@ class StageOriginalLateReceiptIntegrationTest {
         }
         @Override public void requireVerified(Connection c, StageImportManifest m, StageImportAccess.Attempt a,
                 StageImportManifest.VerifiedCopy receipt) {}
-        @Override public void requireJoined(Connection c, StageImportManifest m, StageImportAccess.Attempt a,
-                byte[] result, boolean succeeded) {
+        @Override public java.util.Optional<StageImportAccess.JoinedExactPublication> requireJoined(
+                Connection c, StageImportManifest m, StageImportAccess.Attempt a, String sourceSha256,
+                byte[] result, boolean succeeded) throws java.sql.SQLException {
+            if (issuance != null) return issuance.requireJoined(c, m, a, sourceSha256, result, succeeded);
             if (succeeded || !Arrays.equals(result, DRAIN)) throw new AccessDeniedException("fixture");
+            return java.util.Optional.empty();
         }
         @Override public void requirePredecessorDrained(Connection c, StageImportManifest m,
                 StageImportAccess.Attempt a, byte[] drain) throws java.sql.SQLException {

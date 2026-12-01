@@ -31,6 +31,8 @@ public final class PangrovaCli {
     static final String DEFAULT_HOST = "localhost";
     static final int DEFAULT_PORT = 8080;
     static final Duration DEFAULT_QUERY_TIMEOUT = Duration.ofMinutes(30);
+    static final java.util.Set<String> CONNECTION_OPTIONS = java.util.Set.of("--host", "--port", "--token",
+            "--token-env", "--user", "--password", "--ssl", "--ssl-trust-store", "--ssl-trust-store-password");
 
     /** Seconds in one hour, for structured timeout parsing. */
     private static final long SECONDS_PER_HOUR = 3600;
@@ -58,6 +60,10 @@ public final class PangrovaCli {
 
     private static void run(String[] args, BufferedReader reader, java.io.PrintStream out, TerminalStyle style) {
         CliArgs parsed = parseArgs(args);
+        if (parsed.execution instanceof FileRun file) {
+            runFileOperation(parsed, file.invocation(), out);
+            return;
+        }
         if (parsed.execution instanceof StageRun stage) {
             runStageCommand(parsed, stage.command(), out);
             return;
@@ -74,6 +80,16 @@ public final class PangrovaCli {
             new SqlShell(client, reader, out, parsed.queryTimeout,
                     parsed.catalog, parsed.schema, style).run();
         }
+    }
+
+    private static void runFileOperation(CliArgs parsed, FileOperationCommand.Invocation invocation,
+            java.io.PrintStream out) {
+        Object receipt;
+        try (PangrovaRestClient client = createClient(parsed);
+                var files = client.files(invocation.transport())) {
+            receipt = invocation.command().execute(files);
+        }
+        writeReceipt(receipt, "FILE operation", out);
     }
 
     private static void runSessionCommand(CliArgs parsed, SqlSessionCommand command, java.io.PrintStream out) {
@@ -187,6 +203,8 @@ public final class PangrovaCli {
     }
 
     private static CliRun parseExecution(java.util.Map<String, String> params) {
+        var file = FileOperationCommand.parse(params);
+        if (file != null) return new FileRun(file);
         var stage = StageImportCommand.parse(params);
         if (stage != null) return new StageRun(stage);
         var session = SqlSessionCommand.parse(params);
@@ -346,13 +364,22 @@ public final class PangrovaCli {
                 "--idempotency-key", "--sql-session-action", "--sql-session-lifetime-ms", "--query-id",
                 "--timezone", "--locale"));
         allowed.addAll(StageImportCommand.OPTIONS);
+        allowed.addAll(FileOperationCommand.OPTIONS);
         for (int i = 0; i < args.length; i++) {
             String option = args[i];
-            if (!allowed.contains(option)) throw new IllegalArgumentException("Unknown CLI option: " + option);
-            if (i + 1 >= args.length || args[i + 1].startsWith("--")) {
-                throw new IllegalArgumentException("Missing value for CLI option " + option);
+            String value;
+            int separator = option.indexOf('=');
+            if (separator > 0 && FileOperationCommand.OPTIONS.contains(option.substring(0, separator))) {
+                value = option.substring(separator + 1);
+                option = option.substring(0, separator);
+            } else {
+                if (!allowed.contains(option)) throw new IllegalArgumentException("Unknown CLI option: " + option);
+                if (i + 1 >= args.length || args[i + 1].startsWith("--")) {
+                    throw new IllegalArgumentException("Missing value for CLI option " + option);
+                }
+                value = args[++i];
             }
-            if (params.putIfAbsent(option, args[++i]) != null) {
+            if (params.putIfAbsent(option, value) != null) {
                 throw new IllegalArgumentException("Duplicate CLI option: " + option);
             }
         }
@@ -411,7 +438,7 @@ public final class PangrovaCli {
     }
 
     /** Each invocation owns exactly one execution mode. */
-    sealed interface CliRun permits InteractiveRun, BatchRun, SessionRun, StageRun {}
+    sealed interface CliRun permits InteractiveRun, BatchRun, SessionRun, StageRun, FileRun {}
 
     record InteractiveRun() implements CliRun {}
 
@@ -430,6 +457,12 @@ public final class PangrovaCli {
     record StageRun(StageImportCommand command) implements CliRun {
         StageRun {
             java.util.Objects.requireNonNull(command, "Stage import command");
+        }
+    }
+
+    record FileRun(FileOperationCommand.Invocation invocation) implements CliRun {
+        FileRun {
+            java.util.Objects.requireNonNull(invocation, "FILE command");
         }
     }
 

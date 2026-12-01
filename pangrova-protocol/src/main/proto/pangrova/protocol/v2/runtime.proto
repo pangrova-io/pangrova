@@ -350,6 +350,12 @@ message SourcePreparationRequest {
   Checksum source_command_sha256 = 7;
 }
 
+// A genuinely selected immutable managed publication; not a governed FILE URI or public reader capability.
+message ExactManagedPublication {
+  string publication_id = 1;
+  ExactObjectRevisionRef revision = 2;
+}
+
 message PreparedFileSource {
   string source_version_id = 1;
   string managed_object_uri = 2;
@@ -359,6 +365,9 @@ message PreparedFileSource {
   // Only managed FILE import qualifies these fields; relational COPY leaves them absent.
   string governed_file_uri = 6;
   string mime_type = 7;
+  // Only an explicitly issued exact Stage preparation may return this typed private selection.
+  // managed_object_uri and governed_file_uri are empty in that mode.
+  ExactManagedPublication exact_managed_publication = 8;
 }
 
 // Both success and failure retain the usage of the exact issued preparation.

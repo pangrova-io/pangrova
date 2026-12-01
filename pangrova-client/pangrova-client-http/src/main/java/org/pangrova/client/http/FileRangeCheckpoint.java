@@ -1,13 +1,7 @@
 package org.pangrova.client.http;
 
-import com.fasterxml.jackson.core.JsonParser;
-import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
-import org.pangrova.common.json.JsonMapperFactory;
 
-import java.io.IOException;
-import java.nio.charset.StandardCharsets;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Objects;
 import java.util.Optional;
@@ -20,7 +14,6 @@ public record FileRangeCheckpoint(FileVersion version, long start, long stop, lo
     private static final int MAX_JSON_BYTES = 64 * 1024;
     private static final Set<String> TOP_FIELDS = Set.of("checkpoint_version", "file", "range", "next_offset");
     private static final Set<String> FILE_FIELDS = Set.of("location", "version", "size", "etag", "content_type");
-    private static final Set<String> LOCATION_FIELDS = Set.of("kind", "catalog", "schema", "space", "path");
     private static final Set<String> RANGE_FIELDS = Set.of("start", "stop");
 
     public FileRangeCheckpoint {
@@ -67,14 +60,7 @@ public record FileRangeCheckpoint(FileVersion version, long start, long stop, lo
 
     /** Same versioned metadata checkpoint shape as the Python SDK; contains no URL, grant or credentials. */
     public String toJson() {
-        var location = version.location();
-        var space = location.space();
-        var logical = new LinkedHashMap<String, Object>();
-        logical.put("kind", space.kind().wireName());
-        logical.put("catalog", space.catalog());
-        logical.put("schema", space.schema());
-        logical.put("space", space.name());
-        logical.put("path", location.path());
+        var logical = FileReceiptJson.location(version.location());
         var file = new LinkedHashMap<String, Object>();
         file.put("location", logical);
         file.put("version", version.version());
@@ -89,64 +75,27 @@ public record FileRangeCheckpoint(FileVersion version, long start, long stop, lo
         range.put("stop", stop);
         payload.put("range", range);
         payload.put("next_offset", nextOffset);
-        byte[] bytes = FileWire.json(payload);
-        if (bytes.length > MAX_JSON_BYTES) throw invalid();
-        return new String(bytes, StandardCharsets.UTF_8);
+        return FileReceiptJson.encode(payload, MAX_JSON_BYTES);
     }
 
     /** Restores trusted application state from the single exact cross-client encoding. */
     public static FileRangeCheckpoint fromJson(String json) {
-        if (json == null || json.length() > MAX_JSON_BYTES
-                || json.codePoints().anyMatch(point ->
-                point >= Character.MIN_SURROGATE && point <= Character.MAX_SURROGATE)) {
-            throw invalid();
-        }
-        byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
-        if (bytes.length > MAX_JSON_BYTES) throw invalid();
         try {
-            var root = JsonMapperFactory.create().enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION).reader()
-                    .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(bytes);
-            requireFields(root, TOP_FIELDS);
-            if (integer(root, "checkpoint_version") != CHECKPOINT_VERSION) throw invalid();
+            var root = FileReceiptJson.decode(json, MAX_JSON_BYTES);
+            FileReceiptJson.requireFields(root, TOP_FIELDS);
+            if (FileReceiptJson.integer(root, "checkpoint_version") != CHECKPOINT_VERSION) throw invalid();
             JsonNode file = root.get("file");
-            requireFields(file, FILE_FIELDS);
-            JsonNode location = file.get("location");
-            requireFields(location, LOCATION_FIELDS);
+            FileReceiptJson.requireFields(file, FILE_FIELDS);
             JsonNode range = root.get("range");
-            requireFields(range, RANGE_FIELDS);
-            var space = new FileSpace(FileSpace.Kind.fromWire(text(location, "kind")),
-                    text(location, "catalog"), text(location, "schema"), text(location, "space"));
-            var version = new FileVersion(new FileLocation(space, text(location, "path")),
-                    text(file, "version"), integer(file, "size"), optionalText(file, "etag"),
-                    optionalText(file, "content_type"));
-            return new FileRangeCheckpoint(version, integer(range, "start"), integer(range, "stop"),
-                    integer(root, "next_offset"));
-        } catch (IOException | IllegalArgumentException malformed) {
+            FileReceiptJson.requireFields(range, RANGE_FIELDS);
+            var version = new FileVersion(FileReceiptJson.location(file.get("location")),
+                    FileReceiptJson.text(file, "version"), FileReceiptJson.integer(file, "size"),
+                    FileReceiptJson.optionalText(file, "etag"), FileReceiptJson.optionalText(file, "content_type"));
+            return new FileRangeCheckpoint(version, FileReceiptJson.integer(range, "start"),
+                    FileReceiptJson.integer(range, "stop"), FileReceiptJson.integer(root, "next_offset"));
+        } catch (IllegalArgumentException malformed) {
             throw invalid();
         }
-    }
-
-    private static void requireFields(JsonNode node, Set<String> expected) {
-        if (node == null || !node.isObject()) throw invalid();
-        var actual = new HashSet<String>();
-        node.fieldNames().forEachRemaining(actual::add);
-        if (!expected.equals(actual)) throw invalid();
-    }
-
-    private static String optionalText(JsonNode object, String key) {
-        return object.get(key).isNull() ? null : text(object, key);
-    }
-
-    private static String text(JsonNode object, String key) {
-        JsonNode value = object.get(key);
-        if (!value.isTextual()) throw invalid();
-        return value.textValue();
-    }
-
-    private static long integer(JsonNode object, String key) {
-        JsonNode value = object.get(key);
-        if (!value.isIntegralNumber() || !value.canConvertToLong()) throw invalid();
-        return value.longValue();
     }
 
     private static IllegalArgumentException invalid() {

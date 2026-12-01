@@ -1,5 +1,7 @@
 package org.pangrova.protocol.rest.copy;
 
+import org.pangrova.common.file.StagePublicationMode;
+
 import org.pangrova.protocol.rest.copy.preparation.PrepareCopySourceRequest;
 import org.pangrova.protocol.rest.copy.preparation.PrepareCopySourceResponse;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
@@ -122,7 +124,8 @@ class PrepareCopySourceRequestTest {
         String incarnation = java.util.UUID.randomUUID().toString();
         var scope = new org.pangrova.protocol.rest.file.StageImportSourceHttp.Scope("tenant", "test-user",
                 java.util.UUID.randomUUID(), "a".repeat(64), "b".repeat(64), "query-7", "prepare-42",
-                "worker", domain, incarnation, "coordinator", "test", 1, 1, 4_102_444_800_000L);
+                "worker", domain, incarnation, "coordinator", "test", 1, 1, 4_102_444_800_000L,
+                StagePublicationMode.GOVERNED_CONTENT);
         var canonical = original.preparation().toBuilder().setAttempt(original.preparation().getAttempt().toBuilder()
                 .setWorkerExecutionIdentity(org.pangrova.protocol.v2.WorkerExecutionIdentity.newBuilder()
                         .setAdmissionDomainId(domain).setIncarnationId(incarnation)))
@@ -152,6 +155,30 @@ class PrepareCopySourceRequestTest {
         assertThatThrownBy(() -> PrepareCopySourceResponse.from(result.toBuilder()
                 .setSource(content.toBuilder().clearGovernedFileUri()).build()).resultFor(stage))
                 .isInstanceOf(IllegalArgumentException.class);
+        var exactScope = new org.pangrova.protocol.rest.file.StageImportSourceHttp.Scope(
+                scope.tenantId(), scope.principal(), scope.importId(), scope.manifestSha256(), scope.sourceSha256(),
+                scope.executionId(), scope.taskId(), scope.workerId(), scope.workerAdmissionDomain(), scope.workerIncarnation(),
+                scope.ownerId(), scope.ownerIncarnation(), scope.ownerFencingToken(), scope.controlEpoch(),
+                scope.deadlineEpochMs(), StagePublicationMode.EXACT_VERSIONED);
+        assertThat(exactScope.commandSha256()).isNotEqualTo(scope.commandSha256());
+        var exactCommand = canonical.toBuilder().setSourceCommandSha256(Checksum.newBuilder()
+                .setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                .setDigest(ByteString.copyFrom(HexFormat.of().parseHex(exactScope.commandSha256())))).build();
+        var exactRequest = org.pangrova.protocol.rest.copy.preparation.PrepareStageImportRequest.from(exactCommand,
+                new org.pangrova.protocol.rest.file.StageImportSourceHttp.Request("n".repeat(43), exactScope,
+                        HexFormat.of().formatHex(ProtocolChecksums.sha256(exactCommand.toByteArray())
+                                .getDigest().toByteArray())));
+        var publication = java.util.UUID.randomUUID();
+        var revision = new org.pangrova.common.file.ExactObjectRevision(org.pangrova.common.enums.StorageType.OSS,
+                "c".repeat(64), "managed/object", "version-managed", 5);
+        var selected = content.toBuilder().clearManagedObjectUri().clearGovernedFileUri()
+                .setExactManagedPublication(org.pangrova.protocol.storage.ExactManagedPublicationCodec.encode(
+                        publication, revision)).build();
+        var joined = result.toBuilder().setRequestSha256(exactRequest.admissionSeal().getCanonicalRequestChecksum())
+                .setSource(selected).build();
+        assertThat(PrepareCopySourceResponse.from(joined).resultFor(exactRequest)).isEqualTo(joined);
+        assertThat(org.pangrova.protocol.storage.ExactManagedPublicationCodec.decode(joined.getSource()))
+                .isEqualTo(new org.pangrova.protocol.storage.ExactManagedPublicationCodec.Identity(publication, revision));
     }
 
     private static PrepareCopySourceRequest request() {

@@ -2,9 +2,13 @@ package org.pangrova.persistence.materialization.api.lifecycle;
 
 import org.pangrova.materialization.api.enums.GcState;
 import org.pangrova.common.api.annotation.Experimental;
+import org.pangrova.materialization.api.port.AttemptCommandIntent;
 import org.pangrova.materialization.api.port.AttemptCommandReceipt;
+import org.pangrova.materialization.api.port.MaterializationCommandReceipt;
+import org.pangrova.materialization.api.port.UnchangedCommandReceipt;
+import org.pangrova.materialization.api.exception.MaterializationException;
 import org.pangrova.materialization.api.port.CommandRecord;
-import org.pangrova.materialization.api.enums.DefinitionChange;
+import org.pangrova.materialization.api.port.DefinitionChange;
 import org.pangrova.materialization.api.port.GcHistoryEntry;
 import org.pangrova.materialization.api.port.MaterializationEvent;
 import org.pangrova.materialization.api.port.MaterializationStatus;
@@ -27,6 +31,7 @@ import org.pangrova.materialization.api.domain.Generation;
 import org.pangrova.materialization.api.domain.GenerationId;
 import org.pangrova.materialization.api.domain.MaterializationId;
 import org.pangrova.materialization.api.domain.MaterializationObject;
+import org.pangrova.materialization.api.domain.Principal;
 import org.pangrova.materialization.api.domain.MaterializationWriteCapability;
 import org.pangrova.materialization.api.domain.ReaderId;
 import org.pangrova.materialization.api.domain.ReaderPin;
@@ -212,8 +217,22 @@ public interface MaterializationRepository {
      */
     Optional<CommandRecord> findCommand(TenantId tenant, CommandId commandId);
 
-    /** Reads a command's exact attempt-related admission or positive published result. */
-    Optional<AttemptCommandReceipt> findAttemptCommand(TenantId tenant, CommandId commandId);
+    /** Reads one exact typed generation-producing admission/publication or no-work completion. */
+    Optional<MaterializationCommandReceipt> findMaterializationCommand(TenantId tenant, CommandId commandId);
+
+    /** The attempt-only projection never treats a completed no-work command as absent. */
+    default Optional<AttemptCommandReceipt> findAttemptCommand(TenantId tenant, CommandId commandId) {
+        return findMaterializationCommand(tenant, commandId).map(receipt -> {
+            if (!(receipt instanceof AttemptCommandReceipt attempt)) {
+                throw MaterializationException.requestRejected("command completed without an attempt");
+            }
+            return attempt;
+        });
+    }
+
+    /** Atomically observes the same already published head and records an exact no-work completion. */
+    UnchangedCommandReceipt observeUnchanged(MaterializationObject expected, CommandId commandId,
+            Principal requester, AttemptCommandIntent intent);
 
     /**
      * Creates an object header, its first definition, its schedule, and the
@@ -223,10 +242,11 @@ public interface MaterializationRepository {
      * @param definition first definition revision
      * @param schedule initial schedule
      * @param commandId idempotency key of the create command
+     * @param intent exact original canonical definition and options
      * @param event creation event
      */
     void createObject(MaterializationObject object, DefinitionRevision definition,
-            Schedule schedule, CommandId commandId, MaterializationEvent event);
+            Schedule schedule, CommandId commandId, AttemptCommandIntent.Definition intent, MaterializationEvent event);
 
     /**
      * Creates an object only when its logical name is free.
@@ -238,11 +258,12 @@ public interface MaterializationRepository {
      * @param definition first definition revision
      * @param schedule initial schedule
      * @param commandId idempotency key of the create command
+     * @param intent exact original canonical definition and options
      * @param event creation event
      * @return true when this call created the object
      */
     boolean createObjectIfAbsent(MaterializationObject object, DefinitionRevision definition,
-            Schedule schedule, CommandId commandId, MaterializationEvent event);
+            Schedule schedule, CommandId commandId, AttemptCommandIntent.Definition intent, MaterializationEvent event);
 
     /**
      * Reclaims the logical name of a dropped object for a new incarnation.
@@ -259,12 +280,13 @@ public interface MaterializationRepository {
      * @param definition first definition revision of the new incarnation
      * @param schedule initial schedule of the new incarnation
      * @param commandId idempotency key of the create command
+     * @param intent exact original canonical definition and options
      * @param event creation event
      * @return true when this call reclaimed the name
      */
     boolean reclaimDroppedObject(MaterializationObject expectedDropped,
             MaterializationObject replacement, DefinitionRevision definition, Schedule schedule,
-            CommandId commandId, MaterializationEvent event);
+            CommandId commandId, AttemptCommandIntent.Definition intent, MaterializationEvent event);
 
     /**
      * Renames an object and cascades its logical name through dependent rows.
@@ -305,7 +327,8 @@ public interface MaterializationRepository {
      * @param object header advanced to the new definition revision
      * @param expectedRevision head revision the caller observed
      * @param commandId idempotency key of the alter command
-     * @param change whether the mutation admits an immediate replacement publication
+     * @param change definition-only alteration or the exact original replacement intent.
+     *     A specified replacement target lag is applied in this transaction.
      * @param event change event
      */
     void replaceDefinition(DefinitionRevision definition, MaterializationObject object,
@@ -334,11 +357,13 @@ public interface MaterializationRepository {
      * @param candidate candidate generation
      * @param sourcePins acquired source pins
      * @param capability internal write capability
+     * @param intent exact requested command intent, independent of observed source snapshots
      * @param scheduleClaim exact still-live scheduler claim for SCHEDULED triggers only
      * @param event reservation event
      */
     void reserveAttempt(RefreshAttempt attempt, Generation candidate, List<SourcePin> sourcePins,
-            MaterializationWriteCapability capability, Optional<ScheduleClaim> scheduleClaim,
+            MaterializationWriteCapability capability, AttemptCommandIntent intent,
+            Optional<ScheduleClaim> scheduleClaim,
             MaterializationEvent event);
 
     /**

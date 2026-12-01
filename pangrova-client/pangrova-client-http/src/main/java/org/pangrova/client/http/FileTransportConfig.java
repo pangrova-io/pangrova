@@ -13,8 +13,8 @@ import java.util.stream.Collectors;
 public record FileTransportConfig(
         Set<URI> workerOrigins, Duration timeout, int chunkBytes, Path rootCaPath, boolean allowPlainHttp) {
     private static final int MAX_CHUNK_BYTES = 8 * 1024 * 1024;
-    private static final int DEFAULT_CHUNK_BYTES = 1024 * 1024;
-    private static final long DEFAULT_TIMEOUT_SECONDS = 30;
+    public static final int DEFAULT_CHUNK_BYTES = 1024 * 1024;
+    public static final Duration DEFAULT_TIMEOUT = Duration.ofSeconds(30);
     private static final int HTTPS_PORT = 443;
     private static final int HTTP_PORT = 80;
     private static final int MAX_PORT = 65_535;
@@ -38,7 +38,7 @@ public record FileTransportConfig(
 
     /** HTTPS using system trust and the default bounded control/read budget. */
     public static FileTransportConfig secure(Set<URI> workerOrigins) {
-        return new FileTransportConfig(workerOrigins, Duration.ofSeconds(DEFAULT_TIMEOUT_SECONDS),
+        return new FileTransportConfig(workerOrigins, DEFAULT_TIMEOUT,
                 DEFAULT_CHUNK_BYTES, null, false);
     }
 

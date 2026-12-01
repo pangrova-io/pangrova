@@ -53,6 +53,12 @@ message ComparableValue {
 }
 
 message EqualToPredicate { ComparableValue value = 1; }
+// Complete ordered non-null composite scalar equality. Only the qualified
+// int32/int64/string component contract may authorize B-tree absence.
+message CompositeEqualPredicate {
+  repeated string columns = 1;
+  repeated ComparableValue values = 2;
+}
 message RangeQueryPredicate {
   ComparableValue lower = 1;
   ComparableValue upper = 2;
@@ -91,6 +97,7 @@ message IndexPredicate {
     IsNotNullPredicate is_not_null = 8;
     SpatialQueryPredicate spatial_query = 9;
     ContainsElementPredicate contains_element = 10;
+    CompositeEqualPredicate composite_equal = 11;
   }
 }
 

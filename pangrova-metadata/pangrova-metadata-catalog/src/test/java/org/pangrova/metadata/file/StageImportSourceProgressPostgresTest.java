@@ -1,5 +1,7 @@
 package org.pangrova.metadata.file;
 
+import org.pangrova.common.file.StagePublicationMode;
+
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.StageSourceSelection;
@@ -167,7 +169,7 @@ class StageImportSourceProgressPostgresTest {
             ExecutionAnchor owner, String task, String source) {
         var attempt = new StageImportAccess.Attempt(owner.executionId(), task, "worker", "worker-domain", "worker-i",
                 owner.ownerId(), owner.ownerIncarnation(), owner.fencingToken(), 1, System.currentTimeMillis() + 60_000,
-                "a".repeat(64));
+                "a".repeat(64), StagePublicationMode.GOVERNED_CONTENT);
         var request = new StageImportAccess.Request(manifest.importId(), manifest.sha256(), source, attempt,
                 store.issue(manifest.importId(), manifest.sha256(), source, attempt, USER, owner));
         store.redeem(request, USER, owner);
@@ -188,9 +190,11 @@ class StageImportSourceProgressPostgresTest {
                 StageImportManifest.VerifiedCopy receipt) {
             if (!verified) throw new IllegalStateException("no fixture readback proof");
         }
-        @Override public void requireJoined(Connection c, StageImportManifest m, StageImportAccess.Attempt a,
+        @Override public java.util.Optional<StageImportAccess.JoinedExactPublication> requireJoined(
+                Connection c, StageImportManifest m, StageImportAccess.Attempt a, String sourceSha256,
                 byte[] result, boolean succeeded) {
             if (!joined || !succeeded) throw new IllegalStateException("no fixture joined result");
+            return java.util.Optional.empty();
         }
         @Override public void requirePredecessorDrained(Connection c, StageImportManifest m,
                 StageImportAccess.Attempt a, byte[] drain) {

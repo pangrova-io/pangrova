@@ -1,7 +1,10 @@
 package org.pangrova.protocol.rest.file;
 
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageAddressingMode;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.RelativeObjectPath;
+import org.pangrova.common.file.StagePublicationMode;
 
 import java.util.List;
 import java.util.Objects;
@@ -15,17 +18,22 @@ public final class StageImportSourceHttp {
                         String sourceSha256, String executionId, String taskId, String workerId,
                         String workerAdmissionDomain, String workerIncarnation,
                         String ownerId, String ownerIncarnation, long ownerFencingToken,
-                        long controlEpoch, long deadlineEpochMs, boolean cleanupOnly) {
+                        long controlEpoch, long deadlineEpochMs, StagePublicationMode publicationMode,
+                        boolean cleanupOnly) {
         public Scope(String tenantId, String principal, UUID importId, String manifestSha256,
                 String sourceSha256, String executionId, String taskId, String workerId,
                 String workerAdmissionDomain, String workerIncarnation, String ownerId, String ownerIncarnation,
-                long ownerFencingToken, long controlEpoch, long deadlineEpochMs) {
+                long ownerFencingToken, long controlEpoch, long deadlineEpochMs, StagePublicationMode publicationMode) {
             this(tenantId, principal, importId, manifestSha256, sourceSha256, executionId, taskId, workerId,
                     workerAdmissionDomain, workerIncarnation, ownerId, ownerIncarnation, ownerFencingToken,
-                    controlEpoch, deadlineEpochMs, false);
+                    controlEpoch, deadlineEpochMs, publicationMode, false);
         }
         public Scope {
             Objects.requireNonNull(importId);
+            Objects.requireNonNull(publicationMode);
+            if (cleanupOnly && publicationMode != StagePublicationMode.GOVERNED_CONTENT) {
+                throw new IllegalArgumentException("Stage cleanup-only scope requires governed content mode");
+            }
             for (String value : List.of(tenantId, principal, executionId, taskId, workerId,
                     workerAdmissionDomain, workerIncarnation, ownerId, ownerIncarnation)) {
                 if (value.isBlank() || value.length() > 1024 || value.codePoints().anyMatch(Character::isISOControl)) {
@@ -40,11 +48,11 @@ public final class StageImportSourceHttp {
 
         /** Domain-separated identity of the exact admitted source command, including cleanup mode. */
         public String commandSha256() {
-            return Sha256Digests.sha256Hex(String.join("\0", "pangrova-stage-import-v1", tenantId, principal,
+            return Sha256Digests.sha256Hex(String.join("\0", "pangrova-stage-import-v2", tenantId, principal,
                     importId.toString(), manifestSha256, sourceSha256, executionId, taskId, workerId,
                     workerAdmissionDomain, workerIncarnation, ownerId, ownerIncarnation,
                     Long.toString(ownerFencingToken), Long.toString(controlEpoch), Long.toString(deadlineEpochMs),
-                    Boolean.toString(cleanupOnly)));
+                    publicationMode.name(), Boolean.toString(cleanupOnly)));
         }
     }
 
@@ -59,11 +67,27 @@ public final class StageImportSourceHttp {
         @Override public String toString() { return "StageImportSourceRequest[redacted]"; }
     }
 
+    /** Secret-free current profile projection with one explicit canonical addressing mode. */
     public record Profile(String name, StorageType type, String bucket, String prefix, String endpoint,
-                          String region, boolean pathStyleAccess, String incarnationId, long revision) {}
+                          String region, StorageAddressingMode addressingMode, String incarnationId, long revision) {
+        public Profile {
+            Objects.requireNonNull(type);
+            Objects.requireNonNull(addressingMode);
+        }
 
-    public record Source(String relativePath, String immutableVersion, String etag, long sizeBytes,
-                         String canonicalSourceUrl, String mimeType) {}
+        @Override public String toString() { return "StageSourceProfile[redacted]"; }
+    }
+
+    /** The resolved bucket-relative Stage root and literal sealed source path are independent identities. */
+    public record Source(String baseKey, String relativePath, String immutableVersion, String etag, long sizeBytes,
+                         String mimeType) {
+        public Source {
+            Objects.requireNonNull(baseKey);
+            RelativeObjectPath.require(relativePath);
+        }
+
+        @Override public String toString() { return "StageSource[redacted]"; }
+    }
 
     public record Receipt(String sourceSha256, String tenantScope, String contentSha256, long sizeBytes,
                           String backendSha256, String mimeType, String governedFileUri) {}

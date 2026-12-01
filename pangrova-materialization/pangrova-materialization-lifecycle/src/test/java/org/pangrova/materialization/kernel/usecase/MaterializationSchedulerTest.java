@@ -14,6 +14,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.pangrova.materialization.kernel.InMemoryMaterializationRepository;
 import org.pangrova.materialization.kernel.MaterializationTestFixtures;
+import org.pangrova.materialization.api.port.AttemptCommandIntent;
 import org.pangrova.materialization.api.domain.CommandId;
 import org.pangrova.materialization.api.exception.MaterializationException;
 import org.pangrova.materialization.api.domain.MaterializationId;
@@ -230,7 +231,8 @@ class MaterializationSchedulerTest {
             var capability = new MaterializationWriteCapability(header.id(), header.incarnation(),
                     definition.revision(), id, table, generation.id(), vector.canonicalHash(), definition.definer(),
                     fence.controlEpoch(), clock.now(), fence.leaseExpiresAt());
-            repository.reserveAttempt(attempt, generation, List.of(), capability, Optional.of(claim),
+            repository.reserveAttempt(attempt, generation, List.of(), capability,
+                    new AttemptCommandIntent.Refresh(TriggerKind.SCHEDULED, claim.schedule().nextDueAt()), Optional.of(claim),
                     event(attempt, generation, MaterializationEventType.ATTEMPT_RESERVED));
             var evidence = MaterializationTestFixtures.evidence("scheduled-" + id.value());
             repository.recordCommitEvidence(id, evidence, clock.now());

@@ -9,6 +9,7 @@ import org.pangrova.indexing.api.enums.IndexState;
 import org.pangrova.indexing.build.DataFileInfo;
 import org.pangrova.persistence.indexing.api.metadata.IndexGenerationManifest;
 import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
+import org.pangrova.persistence.indexing.api.metadata.ScalarGenerationCoverage;
 
 import java.util.HashMap;
 import java.util.HashSet;
@@ -52,7 +53,7 @@ record ScalarGenerationRefreshPlan(ConnectorReadSelection source, List<DataFileI
             if (metadata.relation(active.sourceSnapshot(), input.sourceSnapshot()) != SnapshotRelation.LEFT_ANCESTOR) {
                 return replacement;
             }
-            return compareInventories(store, descriptor, input, accessors, prior, replacement);
+            return compareInventories(store, descriptor, active, input, accessors, prior, replacement);
         } catch (SnapshotExpiredException expired) {
             return replacement;
         }
@@ -74,14 +75,20 @@ record ScalarGenerationRefreshPlan(ConnectorReadSelection source, List<DataFileI
     }
 
     private static ScalarGenerationRefreshPlan compareInventories(IndexMetadataStore store,
-            IndexDescriptor descriptor, IndexRefreshInput input, ConnectorAccessorResolver accessors,
-            ConnectorReadSelection prior, ScalarGenerationRefreshPlan replacement) {
+            IndexDescriptor descriptor, IndexGenerationManifest active, IndexRefreshInput input,
+            ConnectorAccessorResolver accessors, ConnectorReadSelection prior,
+            ScalarGenerationRefreshPlan replacement) {
         var files = replacement.buildFiles();
         var oldFiles = byPath(accessors.selectedScalarFiles(descriptor.catalogName(), prior));
         var newFiles = byPath(files);
-        if (!oldFiles.keySet().equals(Set.copyOf(
-                store.getIndexedDataFilePaths(descriptor.indexId(), descriptor.generation())))) {
-            return replacement;
+        var proof = store.inspectScalarGeneration(active);
+        if (proof.state() == ScalarGenerationCoverage.State.OBSERVATION_CHANGED) {
+            throw new IllegalStateException("Scalar base publication changed during refresh");
+        }
+        var priorRows = oldFiles.values().stream().collect(java.util.stream.Collectors.toUnmodifiableMap(
+                DataFileInfo::filePath, DataFileInfo::rowCount));
+        if (!proof.verifiesExactCoverage(priorRows)) {
+            throw new ScalarPublicationMetadataInvalidException();
         }
         var added = files.stream().filter(file -> !file.equals(oldFiles.get(file.filePath()))).toList();
         var removed = oldFiles.keySet().stream()

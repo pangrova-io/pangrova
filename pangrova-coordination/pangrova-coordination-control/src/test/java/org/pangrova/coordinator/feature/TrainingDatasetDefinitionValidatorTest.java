@@ -72,8 +72,37 @@ class TrainingDatasetDefinitionValidatorTest {
         var second = validator.validate(DEFINITION.replace("\"id\":\"BIGINT\",\"label\":\"VARCHAR\"",
                 "\"label\":\"VARCHAR\",\"id\":\"BIGINT\"").replace("\n", ""));
         assertThat(first).isEqualTo(second);
-        assertThat(first.source().toString()).isEqualTo("lake.raw.source");
-        assertThat(first.snapshot()).isEqualTo("42");
+        assertThat(first.primary().name().toString()).isEqualTo("lake.raw.source");
+        assertThat(first.primary().snapshot()).isEqualTo("42");
+    }
+
+    @Test
+    void sourceVectorIsCanonicalBoundedAndHasNoImplicitSelectors() {
+        String multi = DEFINITION.replace("\"lake.raw.source\":\"42\"",
+                "\"other.raw.second\":\"7\",\"lake.raw.source\":\"42\"")
+                .replace("[\"lake.raw.source\"]", "[\"lake.raw.source\",\"other.raw.second\"]")
+                .replace("MATERIALIZED", "SNAPSHOT");
+        var definition = validator.validate(multi);
+        assertThat(definition.sources()).extracting(source -> source.name().toString())
+                .containsExactly("lake.raw.source", "other.raw.second");
+        assertThat(definition.sourceSnapshots()).containsEntry("lake.raw.source", "42")
+                .containsEntry("other.raw.second", "7");
+        assertThat(validator.validate(multi.replace(
+                "\"other.raw.second\":\"7\",\"lake.raw.source\":\"42\"",
+                "\"lake.raw.source\":\"42\",\"other.raw.second\":\"7\""))).isEqualTo(definition);
+        assertThatThrownBy(() -> validator.validate(multi.replace("other.raw.second", "LAKE.RAW.SOURCE")))
+                .hasMessageContaining("collide");
+        assertThatThrownBy(() -> validator.validate(multi.replace(",\"other.raw.second\"", "")))
+                .hasMessageContaining("every exact declared source");
+        assertThatThrownBy(() -> validator.validate(multi.replace("SNAPSHOT", "MATERIALIZED")))
+                .hasMessageContaining("Multi-source materialized");
+        assertThatThrownBy(() -> validator.validate(DEFINITION.replace("\"42\"", "\"042\"")))
+                .hasMessageContaining("canonical positive decimal");
+        var tooMany = new java.util.LinkedHashMap<String, String>();
+        for (int i = 0; i < 17; i++) tooMany.put("lake.raw.table_" + i, "1");
+        String encoded = org.pangrova.common.json.CanonicalJsonMapper.writeValueAsStringUnchecked(tooMany);
+        assertThatThrownBy(() -> validator.validate(DEFINITION.replace(
+                "{\"lake.raw.source\":\"42\"}", encoded))).hasMessageContaining("bounded nonempty");
     }
 
     @Test

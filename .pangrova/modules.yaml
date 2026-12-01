@@ -658,7 +658,7 @@ artifacts:
     moduleName: org.pangrova.client.cli
     packageRoots: [org.pangrova.client.cli]
     exports: []
-    allowedImports: [pangrova-client-http, pangrova-common, pangrova-transport-http, pangrova-protocol, pangrova-transport-client]
+    allowedImports: [pangrova-client-http, pangrova-common, pangrova-transport-http, pangrova-protocol, pangrova-transport-client, pangrova-filesystem-api]
     forbiddenImports: [pangrova-coordination-control, pangrova-worker]
     providers: {}
 

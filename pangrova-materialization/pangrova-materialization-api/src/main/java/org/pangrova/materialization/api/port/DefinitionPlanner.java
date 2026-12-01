@@ -13,6 +13,13 @@ import org.pangrova.common.api.annotation.Experimental;
 public interface DefinitionPlanner {
 
     /**
+     * Canonicalizes a parsed definition query without planning or accessing mutable catalog state.
+     * @param sql submitted definition
+     * @return canonical parser AST representation
+     */
+    String canonicalDefinitionSql(String sql);
+
+    /**
      * Plans a definition revision.
      *
      * @param request planning request

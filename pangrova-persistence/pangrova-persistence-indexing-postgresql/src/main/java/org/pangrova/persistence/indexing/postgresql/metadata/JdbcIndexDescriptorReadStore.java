@@ -79,7 +79,8 @@ final class JdbcIndexDescriptorReadStore extends JdbcIndexMetadataStoreBase {
                 var candidates = new ArrayList<PublishedIndexCandidate>();
                 while (rows.next()) {
                     var index = mapDescriptor(rows);
-                    if (IndexGenerationFormat.permitsScalarSource(index, rows.getString("writer_build_id"))
+                    if ((index.indexType().requiresNativeArtifact()
+                            || IndexMetadataMapper.qualifiesScalarFormat(rows, index.indexType()))
                             && index.columnNames().stream().anyMatch(columns::contains)) {
                         var format = new IndexGenerationFormat(rows.getString("format_id"),
                                 rows.getInt("format_major"), rows.getInt("format_minor"),

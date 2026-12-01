@@ -154,7 +154,7 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
                 || httpOwner.client().followRedirects() != HttpClient.Redirect.NEVER) {
             throw new IllegalArgumentException("FILE transport must preserve explicit TLS and redirect policy");
         }
-        return new FileClient(fileConfig, new FileGrantTransport(routing, executor, config.requestTimeout(),
+        return new FileClient(fileConfig, new FileCoordinatorTransport(routing, executor, config.requestTimeout(),
                 this::addRequestHeaders, fileConfig));
     }
 

@@ -37,7 +37,7 @@ final class JdbcMaterializationScheduling {
             var current = lockObject(connection, command.object())
                     .orElseThrow(() -> MaterializationException.notFound(command.object().canonicalName()));
             command.requireIdentity(current);
-            lockRegistryEpoch(connection, command);
+            lockRegistryEpoch(connection, command.object().tenant());
             var schedule = lockSchedule(connection, command.object()).orElseThrow(() ->
                     MaterializationException.requestRejected("materialization has no durable schedule"));
             Optional<String> prior = receipt(connection, command);
@@ -81,13 +81,13 @@ final class JdbcMaterializationScheduling {
         }
     }
 
-    private static void lockRegistryEpoch(Connection connection, SchedulingPauseCommand command)
+    static void lockRegistryEpoch(Connection connection, org.pangrova.materialization.api.domain.TenantId tenant)
             throws SQLException {
         // Publication advances the epoch before touching dependent schedule rows.
         // Lock the existing row in that same order, without advancing it for a schedule-only change.
         try (PreparedStatement statement = connection.prepareStatement(
                 "SELECT epoch FROM materialization.registry_epochs WHERE tenant_id=? FOR UPDATE")) {
-            statement.setString(1, command.object().tenant().value());
+            statement.setString(1, tenant.value());
             try (ResultSet result = statement.executeQuery()) {
                 if (!result.next()) {
                     throw MaterializationJson.corrupt("materialization registry epoch is missing");
@@ -96,7 +96,7 @@ final class JdbcMaterializationScheduling {
         }
     }
 
-    private static Optional<Schedule> lockSchedule(Connection connection, MaterializationId object)
+    static Optional<Schedule> lockSchedule(Connection connection, MaterializationId object)
             throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(
                 "SELECT " + JdbcMaterializationRows.SCHEDULE_COLUMNS + " FROM materialization.schedules "
@@ -188,7 +188,7 @@ final class JdbcMaterializationScheduling {
         }
     }
 
-    private static Instant databaseNow(Connection connection) throws SQLException {
+    static Instant databaseNow(Connection connection) throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement("SELECT clock_timestamp() AS observed_at");
                 ResultSet result = statement.executeQuery()) {
             if (!result.next()) {

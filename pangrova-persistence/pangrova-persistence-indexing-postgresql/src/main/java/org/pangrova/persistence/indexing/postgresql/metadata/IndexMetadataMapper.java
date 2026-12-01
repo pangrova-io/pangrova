@@ -5,6 +5,7 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import org.pangrova.persistence.catalog.api.exception.MetastoreException;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.persistence.indexing.api.metadata.IndexFileMapping;
+import org.pangrova.persistence.indexing.api.metadata.IndexGenerationFormat;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.indexing.api.enums.IndexState;
 import org.pangrova.indexing.api.enums.IndexType;
@@ -87,6 +88,12 @@ public final class IndexMetadataMapper {
     }
 
     // --- Map helpers ---
+
+    static boolean qualifiesScalarFormat(ResultSet row, IndexType expectedType) throws SQLException {
+        return IndexGenerationFormat.matchesCurrentScalar(expectedType, row.getString("artifact_type"),
+                row.getString("format_id"), row.getInt("format_major"), row.getInt("format_minor"),
+                row.getString("schema_sha256"), row.getString("writer_build_id"));
+    }
 
     /** Maps the current row of the result set to an {@link IndexDescriptor}. */
     public static IndexDescriptor mapDescriptor(ResultSet rs) throws SQLException {

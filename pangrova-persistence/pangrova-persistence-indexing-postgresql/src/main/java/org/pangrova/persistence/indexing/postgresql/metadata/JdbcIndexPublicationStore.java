@@ -2,18 +2,12 @@ package org.pangrova.persistence.indexing.postgresql.metadata;
 
 import static org.pangrova.persistence.jdbc.operation.JdbcOperations.rollbackAfterFailure;
 
-import org.pangrova.common.crypto.Sha256Digests;
-
-import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.util.Comparator;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
 
@@ -24,6 +18,7 @@ import org.pangrova.persistence.indexing.api.metadata.IndexGenerationFormat;
 import org.pangrova.persistence.indexing.api.metadata.IndexFileMapping;
 import org.pangrova.persistence.indexing.api.metadata.IndexGenerationManifest;
 import org.pangrova.persistence.indexing.api.metadata.IndexPublicationRequest;
+import org.pangrova.persistence.indexing.api.metadata.ScalarGenerationCoverage;
 import org.pangrova.indexing.api.enums.IndexPublicationMode;
 import org.pangrova.indexing.api.enums.IndexState;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
@@ -182,6 +177,25 @@ final class JdbcIndexPublicationStore extends JdbcIndexMetadataStoreBase {
                         : Optional.empty());
     }
 
+    ScalarGenerationCoverage inspectScalarGeneration(IndexGenerationManifest expected) {
+        try (Connection connection = dataSource().getConnection()) {
+            connection.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
+            connection.setAutoCommit(false);
+            try {
+                var active = loadGeneration(connection, expected.indexId(), expected.generation());
+                var coverage = active.filter(expected::equals).isPresent()
+                        ? JdbcScalarManifestCoverage.read(connection, expected) : ScalarGenerationCoverage.changed();
+                connection.commit();
+                return coverage;
+            } catch (SQLException | RuntimeException failure) {
+                rollbackAfterFailure(connection, failure);
+                throw failure;
+            }
+        } catch (SQLException failure) {
+            throw new MetastoreException("Failed to inspect scalar generation metadata", failure);
+        }
+    }
+
     private static DescriptorFence lockDescriptor(
             Connection connection, String indexId) throws SQLException {
         String sql = "SELECT state, generation, updated_at FROM index_descriptors "
@@ -265,18 +279,15 @@ final class JdbcIndexPublicationStore extends JdbcIndexMetadataStoreBase {
             IndexPublicationRequest request,
             List<IndexFileMapping> mappings,
             long publicationEpoch) {
-        long rowCount = mappings.stream()
-                .mapToLong(IndexFileMapping::rowCount)
-                .reduce(0L, Math::addExact);
-        long totalBytes = mappings.stream()
-                .mapToLong(IndexFileMapping::indexSizeBytes)
-                .reduce(0L, Math::addExact);
-        String digest = manifestDigest(request, mappings);
+        var transcript = ScalarManifestTranscript.forPublication(request);
+        mappings.stream().sorted(Comparator.comparing(IndexFileMapping::dataFilePath))
+                .forEach(transcript::append);
+        var summary = transcript.finish();
         return new IndexGenerationManifest(
                 request.indexId(), request.sourceId(), request.generation(),
                 request.sourceSnapshot(),
-                request.artifactType(), request.format(), mappings.size(),
-                rowCount, totalBytes, digest,
+                request.artifactType(), request.format(), summary.objectCount(),
+                summary.rowCount(), summary.totalBytes(), summary.sha256(),
                 publicationEpoch, canonicalInstant(request.publishedAt()));
     }
 
@@ -291,39 +302,6 @@ final class JdbcIndexPublicationStore extends JdbcIndexMetadataStoreBase {
                 return Math.addExact(result.getLong(1), 1L);
             }
         }
-    }
-
-    private static String manifestDigest(
-            IndexPublicationRequest request, List<IndexFileMapping> mappings) {
-        MessageDigest digest = Sha256Digests.sha256();
-        update(digest, request.indexId());
-        update(digest, request.sourceId());
-        update(digest, Integer.toString(request.generation()));
-        update(digest, request.sourceSnapshot());
-        update(digest, request.artifactType());
-        update(digest, request.format().formatId());
-        update(digest, Integer.toString(request.format().majorVersion()));
-        update(digest, Integer.toString(request.format().minorVersion()));
-        update(digest, request.format().schemaSha256());
-        mappings.stream().sorted(Comparator.comparing(IndexFileMapping::dataFilePath))
-                .forEach(mapping -> updateMapping(digest, mapping));
-        return HexFormat.of().formatHex(digest.digest());
-    }
-
-    private static void updateMapping(MessageDigest digest, IndexFileMapping mapping) {
-        update(digest, mapping.dataFilePath());
-        update(digest, mapping.indexFilePath());
-        update(digest, mapping.checksum());
-        update(digest, Long.toString(mapping.rowCount()));
-        update(digest, Long.toString(mapping.indexSizeBytes()));
-        update(digest, mapping.snapshotToken());
-        update(digest, Long.toString(mapping.sequenceNum()));
-    }
-
-    private static void update(MessageDigest digest, String value) {
-        byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
-        digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(bytes.length).array());
-        digest.update(bytes);
     }
 
     private static void retireActiveGeneration(

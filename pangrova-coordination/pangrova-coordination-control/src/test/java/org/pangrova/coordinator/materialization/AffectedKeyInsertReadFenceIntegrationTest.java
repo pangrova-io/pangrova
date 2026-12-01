@@ -30,6 +30,7 @@ import org.pangrova.coordinator.query.execution.split.SplitFetcher;
 import org.pangrova.coordinator.query.security.AccessControlEnforcer;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.coordinator.task.TestConnectorQuery;
+import org.pangrova.materialization.api.port.AttemptCommandIntent;
 import org.pangrova.materialization.api.domain.AttemptId;
 import org.pangrova.materialization.api.domain.ColumnDefinition;
 import org.pangrova.materialization.api.domain.DefinitionFingerprint;
@@ -210,6 +211,13 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
         exercise(db, warehouse, Optional.of(true), MaterializationRuntimeQualification.DURABLE_HOLDS);
     }
 
+    static AttemptCommandIntent.Definition definitionIntent(MaterializationObject header, DefinitionRevision definition,
+            Optional<TargetLag> targetLag, AttemptCommandIntent.DefinitionOperation operation) {
+        return new AttemptCommandIntent.Definition(operation, header.kind(), definition.binding().canonicalSql(),
+                definition.definer(), definition.definerGroups(), definition.securityMode(), header.refreshMode(),
+                header.incrementalStrategy(), targetLag, definition.sessionProperties(), false);
+    }
+
     static void exercise(DataSource db, Path warehouse, Optional<Boolean> admissions,
             MaterializationRuntimeQualification runtime) throws Exception {
         var properties = RetainedMaterializationCatalogFixture.properties(db, warehouse, runtime);
@@ -266,6 +274,13 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
                 List.of(), List.of(), null, Map.of(), Instant.EPOCH, USER));
         tenants.addUserToTenant(TENANT, USER, TenantRole.MEMBER);
         var access = fixture.authority(base);
+        var parser = new CoordinatorMaterializationPlanner(fixture.compiler(fixture.actor()), fixture.actor(),
+                fixture.registry(), new org.pangrova.persistence.materialization.postgresql.JdbcMaterializationCatalog(fixture.db()),
+                new TenantId(TENANT), access);
+        assertThat(parser.canonicalDefinitionSql("select id,  ' x ' from raw.events"))
+                .isEqualTo(parser.canonicalDefinitionSql("SELECT id,' x ' FROM raw.events"));
+        assertThat(parser.canonicalDefinitionSql("SELECT id,' x ' FROM raw.events"))
+                .isNotEqualTo(parser.canonicalDefinitionSql("SELECT id,'x' FROM raw.events"));
         var provider = new IcebergMaterializationSourceProvider(LAKE, fixture.sdk());
         var repository = new JdbcMaterializationRepository(fixture.db());
         var store = new JdbcMaterializationPlanAdmissions(fixture.db());
@@ -289,7 +304,8 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
                 principal, Map.of(), Instant.now());
         var command = CommandId.random();
         repository.createObject(header, definition, Schedule.scheduled(object, new TargetLag(Duration.ofMinutes(5)),
-                Instant.now()), command, event(MaterializationEventType.OBJECT_CREATED, object));
+                Instant.now()), command, definitionIntent(header, definition, Optional.of(new TargetLag(Duration.ofMinutes(5))),
+                        AttemptCommandIntent.DefinitionOperation.CREATE), event(MaterializationEventType.OBJECT_CREATED, object));
         if (runtime.pausedReplacement()) {
             MaterializationStatusFixture.creating(fixture, header, access);
         }
@@ -347,6 +363,11 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
             assertThatThrownBy(() -> store.admit(allocated.admission())).hasMessageContaining("admit materialization plan");
         }
         provider.unpin(initial);
+        if (runtime.modeChange()) {
+            ModeChangeCompletionFixture.verify(fixture, repository, provider, definition, published.generation(),
+                    destination, lease.epoch(), access);
+            return;
+        }
         if (runtime.scheduledClaim()) {
             ScheduleClaimFixture.verify(fixture, repository, provider, definition, published.generation(),
                     destination, lease.epoch(), access, runtime == MaterializationRuntimeQualification.SCHEDULE_CLAIM_RECOVERY);
@@ -478,7 +499,12 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
     record Reserved(RefreshAttempt attempt, Generation generation, ExecutionAnchor anchor,
             MaterializationWriteCapability capability) {}
 
-    record ReservationFence(long epoch, String incarnation, Optional<ScheduleClaim> scheduleClaim, CommandId command) {}
+    record ReservationFence(long epoch, String incarnation, Optional<ScheduleClaim> scheduleClaim,
+            CommandId command, Optional<AttemptCommandIntent> requestedIntent) {
+        ReservationFence(long epoch, String incarnation, Optional<ScheduleClaim> scheduleClaim, CommandId command) {
+            this(epoch, incarnation, scheduleClaim, command, Optional.empty());
+        }
+    }
 
     static Reserved reserve(JdbcMaterializationRepository repository, Fixture fixture, MaterializationObject header,
             DefinitionRevision definition, AttemptId id, PinnedSource target, Optional<Generation> base,
@@ -499,7 +525,11 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
         var capability = new MaterializationWriteCapability(header.id(), header.incarnation(), definition.revision(), id, destination,
                 generation.id(), vector.canonicalHash(), new Principal(USER), owner.epoch(), now, now.plusSeconds(600));
         repository.reserveAttempt(attempt, generation, pins.stream().map(pin -> SourcePin.acquired(id, pin.source(),
-                pin.snapshot(), now.plusSeconds(900))).toList(), capability, owner.scheduleClaim(),
+                pin.snapshot(), now.plusSeconds(900))).toList(), capability,
+                owner.requestedIntent().or(() -> repository.findAttemptCommand(attempt.object().tenant(), attempt.commandId())
+                        .flatMap(org.pangrova.materialization.api.port.AttemptCommandReceipt::intent))
+                        .orElseGet(() -> new AttemptCommandIntent.Refresh(attempt.trigger(),
+                                owner.scheduleClaim().flatMap(claim -> claim.schedule().nextDueAt()))), owner.scheduleClaim(),
                 new MaterializationEvent(UUID.randomUUID().toString(), MaterializationEventType.ATTEMPT_RESERVED,
                         header.id(), Optional.of(attempt.commandId()), Optional.of(attempt.id()), Optional.of(generation.id()),
                         Optional.empty(), attempt.requesting(), attempt.definer(), "reserved", attempt.createdAt()));

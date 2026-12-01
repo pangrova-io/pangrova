@@ -119,27 +119,19 @@ final class VersionedCopyStager {
 
     /** Stage copies share bounded physical I/O, but never COPY's relational staging namespace or claim. */
     StageImportManifest.VerifiedCopy stageManagedFile(Supplier<ObjectStoreAccessor> sourceOwner,
-            StorageProfile profile, String sourceUrl,
-            StageImportManifest.CopyScope scope,
+            ObjectLocation location, StageImportManifest.CopyScope scope,
             StageImportManifest.CopyReceipt prepared, String mimeType,
             ManagedFileCapabilitySigner signer, StageReceiptSink sink, CopyPreparation budget) throws IOException {
         var entry = scope.source();
-        requireRetrySource(profile, sourceUrl, scope.tenantId());
-        if (!profile.name().equals(scope.profileName())) {
+        if (!location.profile().name().equals(scope.profileName())) {
             throw new AccessDeniedException("Managed Stage source differs from its exact manifest");
         }
         long deadline = beginStage(scope, managedStorage.backendIdentitySha256(),
                 maxSourceBytes, maxStageNanos, budget);
-        var resumed = resumePreparedStage(scope, prepared, mimeType, signer, sink, deadline, budget);
-        if (resumed.isPresent()) return resumed.orElseThrow();
-        URI uri = URI.create(sourceUrl);
-        String key = uri.getRawPath().substring(1);
-        if (!(key.equals(entry.relativePath()) || key.endsWith("/" + entry.relativePath()))) {
-            throw new AccessDeniedException("Managed Stage source path differs from sealed relative path");
-        }
         try {
-            var location = new ObjectLocation(profile, "");
-            var revision = location.exactRevision(key, entry.immutableVersion(), entry.sizeBytes());
+            var revision = location.exactRevision(entry.relativePath(), entry.immutableVersion(), entry.sizeBytes());
+            var resumed = resumePreparedStage(scope, prepared, mimeType, signer, sink, deadline, budget);
+            if (resumed.isPresent()) return resumed.orElseThrow();
             return withStageDraft(sourceOwner, new DraftSource(location, revision, scope, prepared, mimeType),
                     stagingRoot, deadline, budget, (receipt, draft) -> {
                         sink.prepared(receipt);
@@ -191,7 +183,7 @@ final class VersionedCopyStager {
         }
         // The caller supplies the validated exact object location under the original Stage route.
         String providerPath = location.requireRevisionPath(location.profile().type(), revision);
-        if (!(providerPath.equals(entry.relativePath()) || providerPath.endsWith("/" + entry.relativePath()))) {
+        if (!providerPath.equals(entry.relativePath())) {
             throw new AccessDeniedException("Stage draft differs from sealed relative source path");
         }
         if (prepared != null) {

@@ -170,8 +170,11 @@ local scan, rewinds the source and persists its SHA-256 and one digest per
 part alongside the original upload token. Each subsequent PUT checks the
 digest of the actual bytes it streams before acknowledging that part.
 The manifest is a client-side source commitment, not an independently
-verified provider content digest. A bound receipt must be preserved unchanged;
-unbound receipts establish length only, not content identity.
+verified provider content digest. The new session is unbound only before the
+local source scan; a source commitment is mandatory before any part request.
+Preserve the exact bound receipt and each acknowledged part digest unchanged.
+One application owns the session and serializes its mutations; the local receipt
+is not a cross-process concurrency lock or a server status endpoint.
 
 An explicitly interrupted upload may resume from its last acknowledged part
 if the original server session is still available and no part or completion

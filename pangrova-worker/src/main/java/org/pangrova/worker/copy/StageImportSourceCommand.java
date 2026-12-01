@@ -1,10 +1,10 @@
 package org.pangrova.worker.copy;
 
+import org.pangrova.common.file.StagePublicationMode;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.filesystem.api.blob.BlobObjectId;
 import org.pangrova.filesystem.api.blob.ManagedBlobStorage;
 import org.pangrova.filesystem.api.blob.ManagedFileCapabilitySigner;
-import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.protocol.rest.copy.preparation.PrepareStageImportRequest;
 import org.pangrova.protocol.rest.file.StageImportSourceHttp;
 import org.pangrova.protocol.v2.PreparedFileSource;
@@ -12,7 +12,6 @@ import org.pangrova.security.api.exception.AccessDeniedException;
 
 import java.io.IOException;
 import java.nio.file.Path;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 
@@ -20,7 +19,7 @@ import java.util.Set;
 public final class StageImportSourceCommand implements CopyStageLeases.ManagedStageStager, AutoCloseable {
     private static final long MAX_S3_OBJECT_BYTES = 5L * 1024 * 1024 * 1024 * 1024;
     private final CopySourceReadClient coordinator;
-    private final CopySourceStagingCommand sourceClients;
+    private final SourceObjectAccess sourceAccess;
     private final ManagedBlobStorage storage;
     private final ManagedFileCapabilitySigner signer;
     private final Path stagingRoot;
@@ -32,7 +31,7 @@ public final class StageImportSourceCommand implements CopyStageLeases.ManagedSt
             ManagedBlobStorage storage, ManagedFileCapabilitySigner signer, Path stagingRoot,
             long maxBytes, Set<String> allowedMimeTypes) {
         this.coordinator = Objects.requireNonNull(coordinator);
-        this.sourceClients = Objects.requireNonNull(sourceClients);
+        this.sourceAccess = Objects.requireNonNull(sourceClients).sourceAccess();
         this.storage = Objects.requireNonNull(storage);
         this.signer = Objects.requireNonNull(signer);
         this.stagingRoot = Objects.requireNonNull(stagingRoot);
@@ -43,15 +42,21 @@ public final class StageImportSourceCommand implements CopyStageLeases.ManagedSt
         this.maxBytes = maxBytes;
     }
 
+    @Override public StagePublicationMode publicationMode() { return StagePublicationMode.GOVERNED_CONTENT; }
+
     @Override
     public PreparedFileSource stage(PrepareStageImportRequest request, CopyPreparation budget) throws IOException {
+        requireGovernedContent(request);
         budget.checkpoint();
         var source = coordinator.stage("redeem", request.source(), StageImportSourceHttp.Redemption.class);
-        var scope = copyScope(request, source);
+        var admitted = StageSourceAdmission.resolve(request, source, sourceAccess,
+                storage.backendIdentitySha256(), maxBytes, allowedMimeTypes);
+        var scope = admitted.scope();
         for (var pending : source.pendingMultipart()) {
             budget.checkpoint();
             var handle = multipart(pending);
-            if (source.prepared() == null || !receipt(source.prepared()).object().equals(handle.object())
+            if (source.prepared() == null
+                    || !StageSourceAdmission.receipt(source.prepared()).object().equals(handle.object())
                     || !scope.backendSha256().equals(handle.backendSha256())) {
                 throw new AccessDeniedException("Pending managed multipart differs from its exact source");
             }
@@ -64,13 +69,13 @@ public final class StageImportSourceCommand implements CopyStageLeases.ManagedSt
                     org.pangrova.protocol.v2.ErrorClass.ERROR_CLASS_CANCELLED,
                     "Managed Stage cleanup-only preparation completed");
         }
-        var profile = sourceClients.authorizedProfile(profile(source.profile()));
+        var location = admitted.location();
         try {
             var stager = new VersionedCopyStager(storage, stagingRoot, maxBytes);
             var verified = stager.stageManagedFile(
-                    () -> sourceClients.sourceAccessor(profile, budget), profile,
-                    source.source().canonicalSourceUrl(), scope,
-                    source.prepared() == null ? null : receipt(source.prepared()), source.source().mimeType(),
+                    () -> sourceAccess.acquire(location.profile(), budget), location, scope,
+                    source.prepared() == null ? null : StageSourceAdmission.receipt(source.prepared()),
+                    source.source().mimeType(),
                     signer, new VersionedCopyStager.StageReceiptSink() {
                         @Override public void prepared(StageImportManifest.CopyReceipt receipt) {
                             record(request, "prepare", wire(receipt, null));
@@ -93,31 +98,25 @@ public final class StageImportSourceCommand implements CopyStageLeases.ManagedSt
 
     @Override
     public PreparedFileSource verify(PrepareStageImportRequest request) {
+        requireGovernedContent(request);
         var response = coordinator.stage("current", request.source(), StageImportSourceHttp.Redemption.class);
-        var scope = copyScope(request, response);
+        var scope = StageSourceAdmission.resolve(request, response, sourceAccess,
+                storage.backendIdentitySha256(), maxBytes, allowedMimeTypes).scope();
         var current = response.prepared();
         if (request.source().scope().cleanupOnly() || !response.pendingMultipart().isEmpty()
                 || current == null || current.governedFileUri() == null) return null;
-        var proof = new StageImportManifest.VerifiedCopy(receipt(current), current.governedFileUri());
+        var proof = new StageImportManifest.VerifiedCopy(
+                StageSourceAdmission.receipt(current), current.governedFileUri());
         scope.requireReceipt(proof.receipt());
         String expected = signer.governedUri(proof.receipt().object(), proof.receipt().mimeType());
         if (!expected.equals(proof.governedFileUri())) throw new AccessDeniedException("Stage FILE capability changed");
         return result(scope.source(), proof);
     }
 
-    private StageImportManifest.CopyScope copyScope(PrepareStageImportRequest request,
-            StageImportSourceHttp.Redemption response) {
-        var source = response.source();
-        var entry = new StageImportManifest.Source(source.relativePath(), source.immutableVersion(),
-                source.etag(), source.sizeBytes());
-        if (!request.source().scope().sourceSha256().equals(entry.sha256())
-                || !storage.backendIdentitySha256().equals(response.backendSha256())
-                || !request.source().scope().cleanupOnly()
-                        && (!allowedMimeTypes.contains(source.mimeType()) || entry.sizeBytes() > maxBytes)) {
-            throw new AccessDeniedException("Stage source differs from current immutable Worker policy");
+    private static void requireGovernedContent(PrepareStageImportRequest request) {
+        if (request.source().scope().publicationMode() != StagePublicationMode.GOVERNED_CONTENT) {
+            throw new AccessDeniedException("Stage governed-content publisher differs from issued mode");
         }
-        return new StageImportManifest.CopyScope(request.source().scope().tenantId(), response.profile().name(),
-                response.backendSha256(), entry);
     }
 
     private void multipartOpened(PrepareStageImportRequest request, ManagedBlobStorage.MultipartHandle handle) {
@@ -166,20 +165,9 @@ public final class StageImportSourceCommand implements CopyStageLeases.ManagedSt
                 .setGovernedFileUri(proof.governedFileUri()).setMimeType(proof.receipt().mimeType()).build();
     }
 
-    private static StageImportManifest.CopyReceipt receipt(StageImportSourceHttp.Receipt value) {
-        return new StageImportManifest.CopyReceipt(value.sourceSha256(),
-                new BlobObjectId(value.tenantScope(), value.contentSha256(), value.sizeBytes()),
-                value.backendSha256(), value.mimeType());
-    }
-
     private static StageImportSourceHttp.Receipt wire(StageImportManifest.CopyReceipt value, String uri) {
         return new StageImportSourceHttp.Receipt(value.sourceSha256(), value.object().tenantScope(),
                 value.object().checksum(), value.object().size(), value.backendSha256(), value.mimeType(), uri);
-    }
-
-    private static StorageProfile profile(StageImportSourceHttp.Profile value) {
-        return new StorageProfile(value.name(), value.type(), value.bucket(), value.prefix(), value.endpoint(),
-                value.region(), Map.of(), Map.of("path-style-access", Boolean.toString(value.pathStyleAccess())));
     }
 
     @Override public void close() { signer.close(); }

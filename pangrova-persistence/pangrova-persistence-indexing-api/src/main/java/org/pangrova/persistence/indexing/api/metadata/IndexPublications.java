@@ -13,8 +13,8 @@ import java.util.Optional;
 public interface IndexPublications {
     /**
      * Reads mappings and their ACTIVE manifests from one consistent database snapshot.
-     * A selection matches its exact generation, selected source identity, opaque snapshot
-     * and current scalar writer. An immutable artifact may have been reused from an
+     * A selection matches its exact generation, selected source identity, opaque snapshot,
+     * scalar index type and the complete current scalar format. An immutable artifact may have been reused from an
      * earlier generation under the publication's proven value contract.
      * Missing or superseded selections return no mappings. This read grants no retention lease.
      */
@@ -39,4 +39,12 @@ public interface IndexPublications {
 
     /** Finds the active immutable generation manifest for an index. */
     Optional<IndexGenerationManifest> findActiveIndexGeneration(String indexId);
+
+    /**
+     * Observes complete scalar mapping metadata and the exact expected ACTIVE manifest
+     * in one repeatable-read snapshot. Unsupported stores cannot prove coverage.
+     */
+    default ScalarGenerationCoverage inspectScalarGeneration(IndexGenerationManifest expected) {
+        throw new UnsupportedOperationException("Exact scalar publication metadata proof is required");
+    }
 }

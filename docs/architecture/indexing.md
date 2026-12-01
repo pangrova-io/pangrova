@@ -355,6 +355,17 @@ The existing generation, references and pins remain intact. When enabled, the
 STALE phase reserves a complete replacement without copying untrusted mappings.
 An unknown source observation is not proof of a coverage deficit.
 
+Periodic scalar checks, status reporting and admission of incremental reuse
+validate the exact ACTIVE generation and its complete mapping metadata in one
+repeatable-read snapshot. The verifier uses the same canonical digest transcript
+as publication, checks aggregate member/row/byte counts, and compares known
+physical row counts with the selected connector inventory. A changed publication
+is a deferred observation, not an inconsistency. A proved inconsistency fences
+the base without releasing retained ownership. Common metadata reads stream the
+ordered mappings; a Unicode ordering difference requires the original Java
+ordering. Ordinary hot-path query artifact lookup does not scan the whole
+manifest. This metadata proof is not verification of physical object bytes.
+
 A missing current snapshot ID does not itself establish an empty source.
 Scalar maintenance admits EMPTY only from an exact connector-selected read,
 matching declaration and incarnation, and a proven complete zero-file
@@ -481,11 +492,13 @@ source ID. An unavailable or mismatched publication leaves the ordinary scan
 intact. Native retrieval continues to use its typed qualified-table source ID
 and its existing artifact contracts.
 
-A manifest without the current selected-source writer and identity is
-unqualified. Maintenance must create a fresh generation from the complete
+A manifest without the current scalar envelope identity (format ID, version
+and schema digest), semantic selected-source writer and typed artifact identity
+is unqualified. Maintenance must create a fresh generation from the complete
 connector-validated selected inventory rather than relabel or copy its mappings.
-The query artifact lookup accepts only exact generation, snapshot and selected
-source identity. There is no path-only mapping/coverage query or optional
+The candidate lookup and repeatable-read artifact selection require the same
+canonical format, exact generation, snapshot, selected source identity and
+scalar index type. There is no path-only mapping/coverage query or optional
 snapshot selection; unavailable evidence leaves the ordinary scan intact. The old generation and
 artifact references remain under the established retention lifecycle. A
 compatible READY forward refresh may reuse immutable scalar file mappings only

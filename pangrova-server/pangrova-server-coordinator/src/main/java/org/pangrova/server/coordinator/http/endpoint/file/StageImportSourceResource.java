@@ -12,6 +12,8 @@ import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.file.api.importing.StageImportAccess;
 import org.pangrova.file.api.importing.StageImportManifest;
+import org.pangrova.file.api.profile.StorageProfileRevision;
+import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.blob.BlobObjectId;
 import org.pangrova.filesystem.api.blob.ManagedBlobStorage;
 import org.pangrova.persistence.file.api.importing.StageImportStore;
@@ -137,21 +139,29 @@ public final class StageImportSourceResource {
         var entry = manifest.requireSource(sourceSha);
         var resolved = authority.resolveStage(manifest, identity);
         var revision = resolved.profile();
-        var profile = revision.profile();
-        var source = new StageImportSourceHttp.Source(entry.relativePath(), entry.immutableVersion(), entry.etag(),
-                entry.sizeBytes(), authority.sourceUrl(resolved, entry), StageImportCurrentAuthority.mimeType(
-                        entry.relativePath()));
+        var source = wireSource(authority.sourceLocation(resolved, entry), entry);
         var prepared = state.prepared().stream()
                 .filter(value -> Sha256Digests.equalSha256(value.sourceSha256(), sourceSha))
                 .findFirst().map(value -> wire(value, state.verified().stream()
                         .filter(verified -> verified.receipt().equals(value)).findFirst()
                         .map(StageImportManifest.VerifiedCopy::governedFileUri).orElse(null))).orElse(null);
-        return new StageImportSourceHttp.Redemption(new StageImportSourceHttp.Profile(profile.name(), profile.type(),
-                profile.bucket(), profile.prefix(), profile.endpoint(), profile.region(), profile.isPathStyleAccess(),
-                revision.incarnationId(), revision.revision()), source, manifest.backendSha256(), prepared,
+        return new StageImportSourceHttp.Redemption(wireProfile(revision), source, manifest.backendSha256(), prepared,
                 store.pendingMultipart(manifest.importId(), manifest.sha256(), identity, anchor).stream()
                         .filter(value -> Sha256Digests.equalSha256(value.sourceSha256(), sourceSha))
                         .map(value -> wire(value.handle())).toList());
+    }
+
+    static StageImportSourceHttp.Profile wireProfile(StorageProfileRevision revision) {
+        var profile = revision.profile();
+        return new StageImportSourceHttp.Profile(profile.name(), profile.type(), profile.bucket(), profile.prefix(),
+                profile.endpoint(), profile.region(), profile.addressingMode(), revision.incarnationId(),
+                revision.revision());
+    }
+
+    static StageImportSourceHttp.Source wireSource(ObjectLocation location, StageImportManifest.Source entry) {
+        location.key(entry.relativePath());
+        return new StageImportSourceHttp.Source(location.baseKey(), entry.relativePath(), entry.immutableVersion(),
+                entry.etag(), entry.sizeBytes(), StageImportCurrentAuthority.mimeType(entry.relativePath()));
     }
 
     static UserIdentity identity(StageImportSourceHttp.Request request) {
@@ -166,7 +176,7 @@ public final class StageImportSourceResource {
                 new StageImportAccess.Attempt(scope.executionId(), scope.taskId(), scope.workerId(),
                         scope.workerAdmissionDomain(), scope.workerIncarnation(), scope.ownerId(),
                         scope.ownerIncarnation(), scope.ownerFencingToken(), scope.controlEpoch(),
-                        scope.deadlineEpochMs(), value.admissionSha256(), scope.cleanupOnly()),
+                        scope.deadlineEpochMs(), value.admissionSha256(), scope.publicationMode(), scope.cleanupOnly()),
                 new StageImportAccess.Ticket(value.nonce()));
     }
 

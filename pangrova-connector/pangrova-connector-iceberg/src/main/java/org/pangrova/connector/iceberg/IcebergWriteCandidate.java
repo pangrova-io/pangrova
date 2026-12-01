@@ -17,6 +17,7 @@ import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
 import org.pangrova.protocol.catalog.IcebergCatalogPublication;
+import org.pangrova.protocol.catalog.IcebergCatalogPublication.Operation;
 
 import java.io.IOException;
 import java.nio.file.Path;
@@ -24,10 +25,10 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 
-/** Private coordinator-side SDK append stage. Never commits the external catalog or deletes another physical object. */
+/** Private coordinator-side SDK write stage. Never commits the external catalog or deletes another physical object. */
 @Internal
-public final class IcebergAppendCandidate {
-    private IcebergAppendCandidate() {}
+public final class IcebergWriteCandidate {
+    private IcebergWriteCandidate() {}
 
     /**
      * Receives the original authority, actual journal winners and their independently verified receipts.
@@ -41,10 +42,12 @@ public final class IcebergAppendCandidate {
         IcebergOutputTableHandle handle;
         ObjectLocation location;
         CatalogWriteObjectReservation.Plan plan;
+        Operation operation;
         try {
             plan = Objects.requireNonNull(authority).plan();
             IcebergReservedWritePlan.verify(intent, declaration, plan, baseUri);
             handle = IcebergReservedWritePlan.verifiedHandle(intent, declaration, plan);
+            operation = Operation.require(intent.writeMode(), plan.baseSnapshot());
             location = IcebergReservedWritePlan.location(declaration, plan.scope().tableRoot());
         } catch (RuntimeException | Error failure) {
             ResourceCloser.closeOnFailure(failure, owner);
@@ -61,7 +64,7 @@ public final class IcebergAppendCandidate {
             if (snapshot != plan.baseSnapshot() || !baseUri.equals(base.metadataFileLocation())) {
                 throw new IllegalArgumentException("Iceberg candidate differs from the original exact base");
             }
-            var winners = IcebergAppendFiles.original(intent, handle, table);
+            var winners = IcebergWriteFiles.original(intent, handle, table, operation);
             requireReceipts(winners, admitted, io);
             var request = new IcebergCatalogPublication.Request(baseUri, operations.uri);
             if (admitted.containsKey(operations.uri)) {
@@ -69,7 +72,13 @@ public final class IcebergAppendCandidate {
                 io.freeze();
                 return request;
             }
-            IcebergWriteCommitter.appendFiles(table, handle, winners, intent.commitContext());
+            if (operation == Operation.APPEND) {
+                IcebergWriteCommitter.appendFiles(table, handle, winners, intent.commitContext());
+            } else if (operation == Operation.WHOLE_TABLE_OVERWRITE) {
+                IcebergWriteCommitter.overwriteFiles(table, handle, winners, intent.commitContext());
+            } else {
+                throw new IllegalStateException("Unqualified exact Iceberg SDK write operation");
+            }
             if (!operations.committed) throw new IllegalStateException("Iceberg SDK did not stage its metadata");
             io.freeze();
             return request;

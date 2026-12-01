@@ -1,5 +1,7 @@
 package org.pangrova.metadata.file;
 
+import org.pangrova.common.file.StagePublicationMode;
+
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -454,7 +456,7 @@ class StageExactPublicationAuthorityTest {
             var incoming = http.location("incoming");
             var destination = http.location("managed");
             var draft = sourceDraft(sourceOwner.accessor(incoming.profile()), incoming, new byte[]{1, 2});
-            var fixture = open(db, destination, draft);
+            var fixture = open(db, destination, draft, StagePublicationMode.GOVERNED_CONTENT);
             fixture.store().prepare(fixture.request(), fixture.receipt(), USER, fixture.owner());
             var upgraded = Flyway.configure().dataSource(db).locations("classpath:db/migration")
                     .target("200").load();
@@ -653,7 +655,7 @@ class StageExactPublicationAuthorityTest {
             var single = open(db, destination, singleDraft);
             var selected = publish(single, accessor, destination, singleDraft, new Budget());
             var legacyDraft = sourceDraft(sourceOwner.accessor(incoming.profile()), incoming, multipartContent());
-            var legacy = open(db, destination, legacyDraft);
+            var legacy = open(db, destination, legacyDraft, StagePublicationMode.GOVERNED_CONTENT);
             legacy.store().prepare(legacy.request(), legacy.receipt(), USER, legacy.owner());
             var v201 = Flyway.configure().dataSource(db).locations("classpath:db/migration").target("201").load();
             assertThat(v201.migrate().migrationsExecuted).isOne();
@@ -733,6 +735,10 @@ class StageExactPublicationAuthorityTest {
     }
 
     private static Attempt open(DataSource db, ObjectLocation destination, Draft draft) {
+        return open(db, destination, draft, StagePublicationMode.EXACT_VERSIONED);
+    }
+
+    private static Attempt open(DataSource db, ObjectLocation destination, Draft draft, StagePublicationMode mode) {
         var fence = new JdbcExecutionTransactionFence();
         var jobs = new JdbcStageImportJobStore(db, fence);
         var store = new JdbcStageImportStore(db, fence, new FixtureAuthority(), destination);
@@ -748,7 +754,7 @@ class StageExactPublicationAuthorityTest {
         jobs.discover(submission.importId(), draft.source(), owner);
         var manifest = jobs.sealDiscovery(submission.importId(), owner).manifest().orElseThrow();
         store.seal(manifest, USER, owner);
-        var request = request(store, manifest, owner);
+        var request = request(store, manifest, owner, mode);
         var receipt = new StageImportManifest.CopyReceipt(request.sourceSha256(), draft.object(),
                 manifest.backendSha256(), "application/octet-stream");
         return new Attempt(jobs, store, manifest, owner, request, receipt);
@@ -756,9 +762,14 @@ class StageExactPublicationAuthorityTest {
 
     private static StageImportAccess.Request request(JdbcStageImportStore store, StageImportManifest manifest,
             ExecutionAnchor owner) {
+        return request(store, manifest, owner, StagePublicationMode.EXACT_VERSIONED);
+    }
+
+    private static StageImportAccess.Request request(JdbcStageImportStore store, StageImportManifest manifest,
+            ExecutionAnchor owner, StagePublicationMode mode) {
         var attempt = new StageImportAccess.Attempt(owner.executionId(), "task-" + UUID.randomUUID(),
                 "worker", "worker-domain", "worker-i", owner.ownerId(), owner.ownerIncarnation(),
-                owner.fencingToken(), 1, System.currentTimeMillis() + 120_000, "a".repeat(64));
+                owner.fencingToken(), 1, System.currentTimeMillis() + 120_000, "a".repeat(64), mode);
         String source = manifest.sources().get(0).sha256();
         var request = new StageImportAccess.Request(manifest.importId(), manifest.sha256(), source, attempt,
                 store.issue(manifest.importId(), manifest.sha256(), source, attempt, USER, owner));
@@ -833,9 +844,11 @@ class StageExactPublicationAuthorityTest {
         }
         @Override public void requireVerified(Connection c, StageImportManifest m, StageImportAccess.Attempt a,
                 StageImportManifest.VerifiedCopy receipt) {}
-        @Override public void requireJoined(Connection c, StageImportManifest m, StageImportAccess.Attempt a,
+        @Override public java.util.Optional<StageImportAccess.JoinedExactPublication> requireJoined(
+                Connection c, StageImportManifest m, StageImportAccess.Attempt a, String sourceSha256,
                 byte[] result, boolean succeeded) {
             if (succeeded || !Arrays.equals(result, DRAIN)) throw new AccessDeniedException("fixture");
+            return java.util.Optional.empty();
         }
         @Override public void requirePredecessorDrained(Connection c, StageImportManifest m,
                 StageImportAccess.Attempt a, byte[] drain) {

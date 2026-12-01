@@ -53,8 +53,6 @@ import org.pangrova.materialization.api.port.PublishedMaterialization;
 import org.pangrova.connector.api.exception.MaterializationSourceException;
 import org.pangrova.connector.api.materialization.PinnedSource;
 import org.pangrova.connector.api.materialization.SourceRef;
-import org.pangrova.materialization.api.enums.AttemptState;
-import org.pangrova.materialization.api.domain.PartitionAlignment;
 import org.pangrova.materialization.usecase.CreateMaterialization;
 import org.pangrova.materialization.usecase.KernelPorts;
 import org.pangrova.materialization.usecase.MaterializationOutcome;
@@ -212,14 +210,14 @@ class MaterializationServicePinningTest {
     }
 
     private MaterializationService service(SourceVector vector) {
-        DefinitionPlanner planner = request -> new PlannedDefinition(
+        DefinitionPlanner planner = MaterializationTestFixtures.testPlanner(request -> new PlannedDefinition(
                 MaterializationTestFixtures.binding(request.definitionSql()),
                 MaterializationTestFixtures.outputSchema(),
                 vector,
                 Set.of(),
                 MaterializationTestFixtures.policies(vector.snapshots().keySet()),
                 Set.of(RefreshKind.FULL),
-                org.pangrova.materialization.api.domain.PartitionAlignment.NONE);
+                org.pangrova.materialization.api.domain.PartitionAlignment.NONE));
         return new MaterializationService(new KernelPorts(
                 repository, new EmptyCatalog(), planner, execution, pins, authorizer,
                 runtime, runtime, verification -> {

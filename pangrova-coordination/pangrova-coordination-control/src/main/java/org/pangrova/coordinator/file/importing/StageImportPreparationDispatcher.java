@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.file.importing;
 
+import org.pangrova.common.file.StagePublicationMode;
+
 import org.pangrova.coordinator.scheduler.ManagedFilePreparationTransport;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.coordinator.worker.WorkerManager;
@@ -113,7 +115,7 @@ public final class StageImportPreparationDispatcher implements StageImportJobSer
                 worker.workerExecutionIdentity().admissionDomainId(),
                 worker.workerExecutionIdentity().incarnationId(),
                 anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken(),
-                epoch.getAsLong(), deadline, cleanupOnly);
+                epoch.getAsLong(), deadline, StagePublicationMode.GOVERNED_CONTENT, cleanupOnly);
         var command = command(scope, worker, cleanupOnly ? 0 : source.sizeBytes());
         var checksum = ProtocolChecksums.sha256(command.toByteArray());
         var seal = TaskAdmissionSealRequest.newBuilder().setProtocol(command.getProtocol())
@@ -122,7 +124,7 @@ public final class StageImportPreparationDispatcher implements StageImportJobSer
         var attempt = new StageImportAccess.Attempt(manifest.executionId(), taskId, worker.workerId(),
                 scope.workerAdmissionDomain(), scope.workerIncarnation(), anchor.ownerId(), anchor.ownerIncarnation(),
                 anchor.fencingToken(), scope.controlEpoch(), deadline,
-                HexFormat.of().formatHex(checksum.getDigest().toByteArray()), cleanupOnly);
+                HexFormat.of().formatHex(checksum.getDigest().toByteArray()), scope.publicationMode(), cleanupOnly);
         var event = new TaskStateEvent(
                 JournalEventContext.create(System.currentTimeMillis(), anchor.ownerId()),
                 manifest.executionId(), taskId, worker.workerId(), "SCHEDULED", 0, 0,

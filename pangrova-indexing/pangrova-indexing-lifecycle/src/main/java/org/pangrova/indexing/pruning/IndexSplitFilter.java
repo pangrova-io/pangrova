@@ -17,6 +17,7 @@ import org.pangrova.indexing.api.enums.IndexType;
 import org.pangrova.indexing.api.evaluation.IndexEvalHint;
 import org.pangrova.indexing.api.evaluation.IndexEvaluatedSplit;
 import org.pangrova.indexing.api.evaluation.SplitIndexEvalResult;
+import org.pangrova.connector.api.index.predicate.CompositeEqual;
 import org.pangrova.connector.api.index.predicate.EqualTo;
 import org.pangrova.connector.api.index.predicate.IndexPredicate;
 import org.pangrova.connector.api.index.predicate.InList;
@@ -86,6 +87,7 @@ public final class IndexSplitFilter implements AutoCloseable {
             Map<String, List<FileColumnStatistics>> fileStatistics,
             long limitK) {
         IndexEvaluationFailures.checkInterrupted();
+        indexHints = indexHints.stream().filter(hint -> !hint.indexType().requiresNativeArtifact()).toList();
         // This must precede L0 as well as L1/L2: no unbound or mismatched
         // physical split may enter index-based evaluation.
         if (!qualifiesSource(splits, indexHints, querySnapshotToken, sourceIdentity)) return splits;
@@ -96,7 +98,8 @@ public final class IndexSplitFilter implements AutoCloseable {
         long metadataStart = System.nanoTime();
         Map<String, IndexFileSelection> selections = new HashMap<>();
         for (IndexHint hint : indexHints) {
-            var selection = new IndexFileSelection(hint.generation(), querySnapshotToken, sourceIdentity);
+            var selection = new IndexFileSelection(
+                    hint.generation(), querySnapshotToken, sourceIdentity, hint.indexType());
             var previous = selections.putIfAbsent(hint.indexId(), selection);
             if (previous != null && !previous.equals(selection)) {
                 throw new IllegalArgumentException("Conflicting generation selections for " + hint.indexId());
@@ -453,6 +456,9 @@ public final class IndexSplitFilter implements AutoCloseable {
     }
 
     static boolean hasNativeBTreeContract(IndexHint hint) {
+        if (hint.predicate() instanceof CompositeEqual composite) {
+            return hint.descriptor().columnNames().equals(composite.columns());
+        }
         if (hint.descriptor().columnNames().size() != 1) {
             return false;
         }

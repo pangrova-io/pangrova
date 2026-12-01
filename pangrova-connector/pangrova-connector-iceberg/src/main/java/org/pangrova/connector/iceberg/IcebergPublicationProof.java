@@ -3,6 +3,7 @@ package org.pangrova.connector.iceberg;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.DataOperations;
+import org.apache.iceberg.FileContent;
 import org.apache.iceberg.StaticTableOperations;
 import org.apache.iceberg.PartitionSpecParser;
 import org.apache.iceberg.SchemaParser;
@@ -25,6 +26,7 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership.Receipt;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
 import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
 import org.pangrova.protocol.catalog.IcebergCatalogPublication;
+import org.pangrova.protocol.catalog.IcebergCatalogPublication.Operation;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -34,7 +36,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.TreeMap;
 
-/** SDK-derived append closure over only durably admitted exact versions. No SDK catalog commit or current read. */
+/** SDK-derived write closure over only durably admitted exact versions. No SDK catalog commit or current read. */
 @Internal
 public final class IcebergPublicationProof {
     private static final int RANGE_BYTES = 8 * 1024 * 1024;
@@ -52,15 +54,14 @@ public final class IcebergPublicationProof {
             ObjectStoreAccessorProvider owner) throws IOException {
         Objects.requireNonNull(owner);
         IcebergOutputTableHandle handle;
+        Operation operation;
         ObjectLocation location;
         Map<String, ExactObjectRevision> members;
         try {
             IcebergReservedWritePlan.verify(intent, declaration, plan, request.baseMetadataUri());
             IcebergReservedWritePlan.verify(intent, declaration, plan, request.metadataUri());
             handle = IcebergReservedWritePlan.verifiedHandle(intent, declaration, plan);
-            if (!IcebergOutputTableHandle.MODE_INSERT.equals(handle.writeMode())) {
-                throw new IllegalArgumentException("Exact Iceberg publication currently qualifies append only");
-            }
+            operation = Operation.require(handle.writeMode(), plan.baseSnapshot());
             location = IcebergReservedWritePlan.location(declaration, plan.scope().tableRoot());
             members = revisions(plan, admitted);
         } catch (RuntimeException | Error failure) {
@@ -69,7 +70,7 @@ public final class IcebergPublicationProof {
         }
         try (var io = IcebergRetainedFileIO.open(plan.scope().tableRoot(), location,
                 owner, members, RANGE_BYTES, STREAMS)) {
-            return inspect(intent, handle, plan, request, admitted, io);
+            return inspect(intent, handle, plan, request, admitted, io, operation);
         }
     }
 
@@ -93,24 +94,31 @@ public final class IcebergPublicationProof {
 
     private static IcebergCatalogPublication.Evidence inspect(WriteCommitEntry intent,
             IcebergOutputTableHandle handle, CatalogWriteObjectReservation.Plan plan,
-            IcebergCatalogPublication.Request request, Map<String, Receipt> admitted, IcebergRetainedFileIO io)
-            throws IOException {
+            IcebergCatalogPublication.Request request, Map<String, Receipt> admitted, IcebergRetainedFileIO io,
+            Operation operation) throws IOException {
         var base = IcebergPublicationMetadata.read(io, request.baseMetadataUri());
         var next = IcebergPublicationMetadata.read(io, request.metadataUri());
-        requireTransition(handle, plan, request, base, next);
+        requireTransition(handle, plan, request, base, next, operation);
         var original = new BaseTable(new StaticTableOperations(base, io), plan.qualifiedTable());
-        var expected = IcebergAppendFiles.original(intent, handle, original);
+        var expected = IcebergWriteFiles.original(intent, handle, original, operation);
         requireMarker(intent, handle, plan, next, io);
 
         var inherited = new HashMap<String, String>();
         if (base.currentSnapshot() != null) {
-            verifyClosure(base, io, ignored -> {}, file -> addDescriptor(base, inherited, file));
+            verifyClosure(base, io, ignored -> {}, file -> {
+                if (operation == Operation.WHOLE_TABLE_OVERWRITE
+                        && (file.content() != FileContent.DATA || file.specId() != base.spec().specId())) {
+                    throw new IllegalArgumentException(
+                            "Exact Iceberg overwrite parent requires plain current-spec Parquet data");
+                }
+                addDescriptor(base, inherited, file);
+            });
         }
         var selected = new TreeMap<String, Required>((a, b) -> Arrays.compareUnsigned(
                 a.getBytes(StandardCharsets.UTF_8), b.getBytes(StandardCharsets.UTF_8)));
         var live = new HashMap<String, String>();
         verifyClosure(next, io, member -> add(selected, member), file -> addDescriptor(next, live, file));
-        requireExactWinners(base, expected, inherited, live);
+        requireExactWinners(base, expected, inherited, live, operation);
 
         var required = java.util.List.copyOf(selected.values());
         var membership = CatalogObjectMembership.verify(plan.scope(), required.iterator(),
@@ -130,16 +138,20 @@ public final class IcebergPublicationProof {
     }
 
     private static void requireExactWinners(TableMetadata base, java.util.List<org.apache.iceberg.DataFile> expected,
-            Map<String, String> inherited, Map<String, String> live) {
-        if (live.size() != Math.addExact(inherited.size(), expected.size())) {
-            throw new IllegalArgumentException("Iceberg append live closure differs from original winners");
+            Map<String, String> inherited, Map<String, String> live, Operation operation) {
+        int oldFiles = operation == Operation.APPEND ? inherited.size() : 0;
+        if (operation == Operation.WHOLE_TABLE_OVERWRITE && inherited.isEmpty()) {
+            throw new IllegalArgumentException("Exact Iceberg overwrite requires a nonempty original parent");
         }
-        inherited.forEach((uri, digest) -> requireDescriptor(live, uri, digest));
+        if (live.size() != Math.addExact(oldFiles, expected.size())) {
+            throw new IllegalArgumentException("Iceberg write live closure differs from original winners");
+        }
+        if (operation == Operation.APPEND) inherited.forEach((uri, digest) -> requireDescriptor(live, uri, digest));
         for (var file : expected) {
             if (inherited.containsKey(file.location())) {
-                throw new IllegalArgumentException("Iceberg append repeats an original parent file");
+                throw new IllegalArgumentException("Iceberg write repeats an original parent file");
             }
-            requireDescriptor(live, file.location(), IcebergAppendFiles.descriptor(file, base.spec()));
+            requireDescriptor(live, file.location(), IcebergWriteFiles.descriptor(file, base.spec()));
         }
     }
 
@@ -160,7 +172,7 @@ public final class IcebergPublicationProof {
     }
 
     private static void addDescriptor(TableMetadata metadata, Map<String, String> map, ContentFile<?> file) {
-        String descriptor = IcebergAppendFiles.descriptor(file, metadata.spec(file.specId()));
+        String descriptor = IcebergWriteFiles.descriptor(file, metadata.spec(file.specId()));
         if (map.putIfAbsent(file.location(), descriptor) != null) {
             throw new IllegalArgumentException("Iceberg snapshot repeats a live object");
         }
@@ -172,30 +184,31 @@ public final class IcebergPublicationProof {
     }
 
     private static void requireTransition(IcebergOutputTableHandle handle, CatalogWriteObjectReservation.Plan plan,
-            IcebergCatalogPublication.Request r, TableMetadata base, TableMetadata next) {
+            IcebergCatalogPublication.Request r, TableMetadata base, TableMetadata next, Operation operation) {
         requireDeclaration(handle, base);
         requireDeclaration(handle, next);
-        requireAppendParent(plan, r, base, next);
+        requireSnapshotParent(plan, r, base, next, operation);
         if (!sameHistoricalMetadata(base, next) || !sameMainBranch(base, next)) {
-            throw new IllegalArgumentException("Iceberg append changed its original metadata history");
+            throw new IllegalArgumentException("Iceberg write changed its original metadata history");
         }
     }
 
-    private static void requireAppendParent(CatalogWriteObjectReservation.Plan plan,
-            IcebergCatalogPublication.Request r, TableMetadata base, TableMetadata next) {
+    private static void requireSnapshotParent(CatalogWriteObjectReservation.Plan plan,
+            IcebergCatalogPublication.Request r, TableMetadata base, TableMetadata next, Operation operation) {
         var parent = base.currentSnapshot();
         var snapshot = next.currentSnapshot();
         var prior = next.previousFiles();
+        String expected = operation == Operation.APPEND ? DataOperations.APPEND : DataOperations.OVERWRITE;
         if (!base.metadataFileLocation().equals(r.baseMetadataUri())
                 || !next.metadataFileLocation().equals(r.metadataUri())
                 || (parent == null ? -1 : parent.snapshotId()) != plan.baseSnapshot()
-                || snapshot == null || !DataOperations.APPEND.equals(snapshot.operation())
+                || snapshot == null || !expected.equals(snapshot.operation())
                 || !Objects.equals(parent == null ? null : parent.snapshotId(), snapshot.parentId())
                 || snapshot.sequenceNumber() != Math.addExact(base.lastSequenceNumber(), 1)
                 || snapshot.sequenceNumber() != next.lastSequenceNumber()
                 || prior.isEmpty() || !prior.get(prior.size() - 1).file().equals(r.baseMetadataUri())
                 || prior.get(prior.size() - 1).timestampMillis() != base.lastUpdatedMillis()) {
-            throw new IllegalArgumentException("Iceberg SDK append is not based on the exact original metadata");
+            throw new IllegalArgumentException("Iceberg SDK write is not based on the exact original metadata");
         }
     }
 

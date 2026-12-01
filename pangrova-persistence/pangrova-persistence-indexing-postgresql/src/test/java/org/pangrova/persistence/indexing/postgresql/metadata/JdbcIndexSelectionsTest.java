@@ -30,6 +30,8 @@ import org.pangrova.testing.testkit.postgres.SharedPostgresContainer;
 import org.pangrova.persistence.catalog.api.exception.MetastoreException;
 import org.pangrova.persistence.indexing.api.metadata.IndexFileMapping;
 import org.pangrova.persistence.indexing.api.metadata.IndexGenerationFormat;
+import org.pangrova.persistence.indexing.api.metadata.IndexGenerationManifest;
+import org.pangrova.persistence.indexing.api.metadata.ScalarGenerationCoverage;
 import org.pangrova.persistence.indexing.api.metadata.IndexPublicationRequest;
 import org.pangrova.persistence.indexing.api.metadata.IndexFileSelection;
 
@@ -37,6 +39,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowableOfType;
 
 class JdbcIndexSelectionsTest {
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(JdbcIndexSelectionsTest.class);
     private static final String OWNER = "mapping-test-owner";
     private static final String BUILDER = "mapping-builder";
     private static final String SPECIAL = "x'); DROP TABLE index_descriptors; -- ,{}\\\"中文";
@@ -87,27 +90,26 @@ class JdbcIndexSelectionsTest {
         assertThat(new JdbcIndexBuildClaimRepository(dataSource).tryClaim("first", 1, OWNER, Instant.now())).isTrue();
         store.registerIndexFile(OWNER, mapping("first", SPECIAL, 1, "snap'1"));
         assertThat(store.batchGetIndexArtifacts(
-                Map.of("first", new IndexFileSelection(1, "snapshot", "first-source-1")), List.of(SPECIAL))).isEmpty();
+                Map.of("first", new IndexFileSelection(1, "snapshot", "first-source-1", IndexType.BTREE)), List.of(SPECIAL))).isEmpty();
         store.publishIndexGeneration(new IndexPublicationRequest("first", "first-source-1", 1, "snapshot",
-                "BTREE", new IndexGenerationFormat("pangrova.index-file", 1, 0, "b".repeat(64),
-                IndexGenerationFormat.EXACT_SCALAR_SELECTED_SOURCE_WRITER), 1, stagingAt, stagingAt.plusSeconds(1)));
+                "BTREE", IndexGenerationFormat.currentScalar(), 1, stagingAt, stagingAt.plusSeconds(1)));
         var artifacts = store.batchGetIndexArtifacts(
-                Map.of("first", new IndexFileSelection(1, "snapshot", "first-source-1"),
-                        "second", new IndexFileSelection(0, "snapshot", "second-source-0")), List.of(SPECIAL, SPECIAL));
+                Map.of("first", new IndexFileSelection(1, "snapshot", "first-source-1", IndexType.BTREE),
+                        "second", new IndexFileSelection(0, "snapshot", "second-source-0", IndexType.BTREE)), List.of(SPECIAL, SPECIAL));
         assertThat(store.batchGetIndexArtifacts(
-                Map.of("first", new IndexFileSelection(0, "snapshot", "first-source-0")), List.of(SPECIAL))).isEmpty();
+                Map.of("first", new IndexFileSelection(0, "snapshot", "first-source-0", IndexType.BTREE)), List.of(SPECIAL))).isEmpty();
         assertThat(store.batchGetIndexArtifacts(
-                Map.of("first", new IndexFileSelection(1, "wrong-snapshot", "first-source-1")), List.of(SPECIAL))).isEmpty();
+                Map.of("first", new IndexFileSelection(1, "wrong-snapshot", "first-source-1", IndexType.BTREE)), List.of(SPECIAL))).isEmpty();
         assertThat(artifacts.get("first").get(SPECIAL).generation()).isEqualTo(1);
         assertThat(artifacts.get("first").get(SPECIAL).snapshotToken()).isEqualTo("snap'1");
         assertThat(artifacts.get("second").get(SPECIAL).generation()).isZero();
         assertThat(store.batchGetIndexArtifacts(Map.of("first",
-                new IndexFileSelection(1, "snap'1", "first-source-1")), List.of(SPECIAL))).isEmpty();
+                new IndexFileSelection(1, "snap'1", "first-source-1", IndexType.BTREE)), List.of(SPECIAL))).isEmpty();
         assertThat(store.batchGetIndexArtifacts(Map.of("first",
-                new IndexFileSelection(1, "snapshot", "wrong-source")), List.of(SPECIAL))).isEmpty();
+                new IndexFileSelection(1, "snapshot", "wrong-source", IndexType.BTREE)), List.of(SPECIAL))).isEmpty();
         assertThat(store.batchGetIndexArtifacts(Map.of(), List.of(SPECIAL))).isEmpty();
         assertThat(store.batchGetIndexArtifacts(
-                Map.of("first", new IndexFileSelection(0, "snapshot", "first-source-0")), List.of())).isEmpty();
+                Map.of("first", new IndexFileSelection(0, "snapshot", "first-source-0", IndexType.BTREE)), List.of())).isEmpty();
     }
 
     @Test
@@ -125,9 +127,9 @@ class JdbcIndexSelectionsTest {
         var seeded = store.findIndex("first").orElseThrow();
         store.publishIndexGeneration(new IndexPublicationRequest("first", "first-source-0", 0,
                 seeded.buildSnapshotId(), seeded.indexType().name(),
-                new IndexGenerationFormat("pangrova.index-file", 1, 0, "b".repeat(64), IndexGenerationFormat.EXACT_SCALAR_SELECTED_SOURCE_WRITER),
+                IndexGenerationFormat.currentScalar(),
                 1005, seeded.updatedAt(), seeded.updatedAt().plusSeconds(1)));
-        var exactSelection = new IndexFileSelection(0, "snapshot", "first-source-0");
+        var exactSelection = new IndexFileSelection(0, "snapshot", "first-source-0", IndexType.BTREE);
         assertThat(store.batchGetIndexArtifacts(Map.of("first", exactSelection), paths).get("first"))
                 .hasSize(1005);
         var ready = store.findIndex("first").orElseThrow();
@@ -159,10 +161,203 @@ class JdbcIndexSelectionsTest {
         var format = new IndexGenerationFormat("pangrova.index-file", 1, 0, "b".repeat(64), "unqualified-writer");
         store.publishIndexGeneration(new IndexPublicationRequest(id, "selected", 0, "snapshot", "BTREE",
                 format, 1, Instant.EPOCH, Instant.EPOCH.plusSeconds(1)));
-        var selection = new IndexFileSelection(0, "snapshot", "selected");
+        var selection = new IndexFileSelection(0, "snapshot", "selected", IndexType.BTREE);
         assertThat(store.batchGetIndexArtifacts(Map.of(id, selection), List.of(SPECIAL))).isEmpty();
         assertThat(store.getIndexedDataFilePaths(id, 0)).containsExactly(SPECIAL);
         assertThat(store.findActiveIndexGeneration(id)).isPresent();
+    }
+
+    @Test
+    void sameWriterDoesNotQualifyAnotherEnvelopeOrArtifactType() {
+        var current = IndexGenerationFormat.currentScalar();
+        var formats = List.of(
+                new IndexGenerationFormat("unknown-format", current.majorVersion(), current.minorVersion(),
+                        current.schemaSha256(), current.writerBuildId()),
+                new IndexGenerationFormat(current.formatId(), current.majorVersion() + 1, current.minorVersion(),
+                        current.schemaSha256(), current.writerBuildId()),
+                new IndexGenerationFormat(current.formatId(), current.majorVersion(), current.minorVersion() + 1,
+                        current.schemaSha256(), current.writerBuildId()),
+                new IndexGenerationFormat(current.formatId(), current.majorVersion(), current.minorVersion(),
+                        "b".repeat(64), current.writerBuildId()),
+                current);
+        for (int i = 0; i < formats.size(); i++) {
+            String id = "other-envelope-" + i;
+            var descriptor = descriptor(id, "tenant", IndexState.BUILDING);
+            store.registerIndexWithBuildAuthority(descriptor, BUILDER);
+            assertThat(new JdbcIndexBuildClaimRepository(dataSource).tryClaim(id, 0, OWNER, Instant.now())).isTrue();
+            store.registerIndexFile(OWNER, mapping(id, "actual-data", 0, "original-object"));
+            String artifact = i == formats.size() - 1 ? "HASH" : "BTREE";
+            var publication = store.publishIndexGeneration(new IndexPublicationRequest(id, "selected", 0,
+                    "snapshot", artifact, formats.get(i), 1, Instant.EPOCH, Instant.EPOCH.plusSeconds(1)));
+            assertThat(store.batchGetIndexArtifacts(Map.of(id,
+                    new IndexFileSelection(0, "snapshot", "selected", IndexType.BTREE)), List.of("actual-data")))
+                    .isEmpty();
+            assertThat(store.findPublishedIndexCandidates("tenant", "catalog", "schema", "table",
+                    "snapshot", List.of(SPECIAL))).isEmpty();
+            assertThat(store.findReadyIndexesForColumns("tenant", "catalog", "schema", "table",
+                    List.of(SPECIAL), false)).isEmpty();
+            // Rejected query eligibility does not remove any prior publication or mapping.
+            assertThat(store.findActiveIndexGeneration(id)).contains(publication);
+            assertThat(store.getIndexedDataFilePaths(id, 0)).containsExactly("actual-data");
+        }
+    }
+
+    @Test
+    void scalarMetadataProofStreamsCanonicalOrderAndPreservesJavaUnicodeTranscript() throws Exception {
+        var paths = IntStream.range(0, 4097).mapToObj(i -> "data-" + i).toList();
+        var ordinary = publishCoverageFixture("metadata-common", paths);
+        var queries = new AtomicInteger();
+        var reader = new JdbcIndexMetadataStore(beforeArtifactQuery(queries::incrementAndGet),
+                TableWriteAuthorityFixture.create()::requireCurrent);
+        var proof = reader.inspectScalarGeneration(ordinary);
+        assertThat(queries).hasValue(2); // exact ACTIVE + streaming mapping cursor
+        assertThat(proof.state()).isEqualTo(ScalarGenerationCoverage.State.VERIFIED);
+        assertThat(proof.indexedRows().orElseThrow()).hasSize(paths.size());
+        assertThat(proof.indexedRows().orElseThrow().keySet()).containsExactlyInAnyOrderElementsOf(paths);
+        assertThat(proof.verifiesExactCoverage(proof.indexedRows().orElseThrow())).isTrue();
+        var differentRows = new java.util.HashMap<>(proof.indexedRows().orElseThrow());
+        differentRows.put(paths.get(0), 11L);
+        assertThat(proof.verifiesExactCoverage(differentRows)).isFalse();
+        assertThat(ordinary.manifestSha256()).isEqualTo(previousDigest(ordinary,
+                store.getIndexFileMappings(ordinary.indexId())));
+
+        var unicode = publishCoverageFixture("metadata-unicode", List.of("data-\uE000", "data-\uD835\uDC00"));
+        queries.set(0);
+        var unicodeProof = reader.inspectScalarGeneration(unicode);
+        assertThat(queries).hasValue(3); // C order inversion takes exact Java sorted fallback
+        assertThat(unicodeProof.state()).isEqualTo(ScalarGenerationCoverage.State.VERIFIED);
+        assertThat(unicode.manifestSha256()).isEqualTo(previousDigest(unicode,
+                store.getIndexFileMappings(unicode.indexId())));
+        measureMetadataRead(ordinary, paths);
+        verifyInconsistentMetadata(ordinary, paths.get(0));
+    }
+
+    private IndexGenerationManifest publishCoverageFixture(String id, List<String> paths) {
+        var descriptor = descriptor(id, "tenant", IndexState.BUILDING);
+        store.registerIndexWithBuildAuthority(descriptor, BUILDER);
+        assertThat(new JdbcIndexBuildClaimRepository(dataSource).tryClaim(id, 0, OWNER, Instant.now())).isTrue();
+        store.batchRegisterIndexFiles(OWNER, paths.stream()
+                .map(path -> mapping(id, path, 0, "original-object")).toList());
+        return store.publishIndexGeneration(new IndexPublicationRequest(id, id + "-source", 0, "snapshot",
+                "BTREE", IndexGenerationFormat.currentScalar(), paths.size(), Instant.EPOCH,
+                Instant.EPOCH.plusSeconds(1)));
+    }
+
+    private static String previousDigest(IndexGenerationManifest manifest, List<IndexFileMapping> mappings)
+            throws Exception {
+        // Independent original transcript byte oracle; no new accumulator calls.
+        var digest = java.security.MessageDigest.getInstance("SHA-256");
+        java.util.function.Consumer<String> frame = value -> {
+            byte[] bytes = value.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            digest.update(java.nio.ByteBuffer.allocate(4).putInt(bytes.length).array());
+            digest.update(bytes);
+        };
+        for (String value : List.of(manifest.indexId(), manifest.sourceId(), Integer.toString(manifest.generation()),
+                manifest.sourceSnapshot(), manifest.artifactType(), manifest.format().formatId(),
+                Integer.toString(manifest.format().majorVersion()), Integer.toString(manifest.format().minorVersion()),
+                manifest.format().schemaSha256())) {
+            frame.accept(value);
+        }
+        mappings.stream().sorted(java.util.Comparator.comparing(IndexFileMapping::dataFilePath)).forEach(mapping -> {
+            for (String value : List.of(mapping.dataFilePath(), mapping.indexFilePath(), mapping.checksum(),
+                    Long.toString(mapping.rowCount()), Long.toString(mapping.indexSizeBytes()),
+                    mapping.snapshotToken(), Long.toString(mapping.sequenceNum()))) {
+                frame.accept(value);
+            }
+        });
+        return java.util.HexFormat.of().formatHex(digest.digest());
+    }
+
+    private void measureMetadataRead(IndexGenerationManifest manifest, List<String> paths) {
+        // Same real database and memberships; report cost without a timing assertion.
+        var clock = java.lang.management.ManagementFactory.getThreadMXBean();
+        long oldCpu = 0;
+        long proofCpu = 0;
+        long oldWall = 0;
+        long proofWall = 0;
+        for (int round = 0; round < 6; round++) {
+            long cpu = clock.getCurrentThreadCpuTime();
+            long wall = System.nanoTime();
+            var old = store.getIndexedDataFilePaths(manifest.indexId(), manifest.generation());
+            long elapsed = System.nanoTime() - wall;
+            long cpuElapsed = clock.getCurrentThreadCpuTime() - cpu;
+            assertThat(old).hasSize(paths.size());
+            if (round > 0) {
+                oldWall += elapsed;
+                oldCpu += cpuElapsed;
+            }
+            cpu = clock.getCurrentThreadCpuTime();
+            wall = System.nanoTime();
+            var proof = store.inspectScalarGeneration(manifest);
+            elapsed = System.nanoTime() - wall;
+            cpuElapsed = clock.getCurrentThreadCpuTime() - cpu;
+            assertThat(proof.state()).isEqualTo(ScalarGenerationCoverage.State.VERIFIED);
+            assertThat(proof.indexedRows().orElseThrow()).hasSize(paths.size());
+            if (round > 0) {
+                proofWall += elapsed;
+                proofCpu += cpuElapsed;
+            }
+        }
+        LOG.info("event=scalar_metadata_read paths={} rounds=5 pathOnlyWallNs={} pathOnlyCpuNs={} "
+                        + "proofWallNs={} proofCpuNs={}",
+                paths.size(), oldWall, oldCpu, proofWall, proofCpu);
+    }
+
+    private void verifyInconsistentMetadata(IndexGenerationManifest original, String path) throws SQLException {
+        try (var connection = dataSource.getConnection();
+             var aggregate = connection.prepareStatement(
+                     "UPDATE index_generation_manifests SET row_count=row_count+1 WHERE index_id=?");
+             var restore = connection.prepareStatement(
+                     "UPDATE index_generation_manifests SET row_count=? WHERE index_id=?");
+             var member = connection.prepareStatement(
+                     "UPDATE index_file_mappings SET snapshot_token=? WHERE index_id=? AND data_file_path=?")) {
+            aggregate.setString(1, original.indexId());
+            assertThat(aggregate.executeUpdate()).isEqualTo(1);
+            var altered = store.findActiveIndexGeneration(original.indexId()).orElseThrow();
+            assertThat(store.inspectScalarGeneration(original).state())
+                    .isEqualTo(ScalarGenerationCoverage.State.OBSERVATION_CHANGED);
+            var inconsistent = store.inspectScalarGeneration(altered);
+            assertThat(inconsistent.state()).isEqualTo(ScalarGenerationCoverage.State.INCONSISTENT);
+            assertThat(inconsistent.indexedRows().orElseThrow()).hasSize(Math.toIntExact(original.objectCount()));
+            restore.setLong(1, original.rowCount());
+            restore.setString(2, original.indexId());
+            assertThat(restore.executeUpdate()).isEqualTo(1);
+            // Test-owned metadata transcript change, while path/counts and files remain.
+            member.setString(1, "different-member-token");
+            member.setString(2, original.indexId());
+            member.setString(3, path);
+            assertThat(member.executeUpdate()).isEqualTo(1);
+            var changedMember = store.inspectScalarGeneration(original);
+            assertThat(changedMember.state()).isEqualTo(ScalarGenerationCoverage.State.INCONSISTENT);
+            assertThat(changedMember.indexedRows().orElseThrow()).hasSize(Math.toIntExact(original.objectCount()));
+        }
+    }
+
+    @Test
+    void scalarMetadataProofUsesOneRepeatableReadPublication() {
+        var paths = IntStream.range(0, 1001).mapToObj(i -> "data-" + i).toList();
+        var old = publishCoverageFixture("metadata-race", paths);
+        var ready = store.findIndex(old.indexId()).orElseThrow();
+        var stagingAt = ready.updatedAt().plusSeconds(1);
+        assertThat(store.beginIndexGeneration(old.indexId(), 1, "next", stagingAt, ready.updatedAt(),
+                ready.state(), ready.generation())).isTrue();
+        assertThat(store.copyIndexGenerationMappings(old.indexId(), 0, 1, List.of())).isEqualTo(paths.size());
+        var queries = new AtomicInteger();
+        var reader = new JdbcIndexMetadataStore(beforeArtifactQuery(() -> {
+            if (queries.incrementAndGet() == 2) {
+                store.publishIndexGeneration(new IndexPublicationRequest(old.indexId(), "next-source", 1, "next",
+                        "BTREE", IndexGenerationFormat.currentScalar(), paths.size(), stagingAt, stagingAt.plusSeconds(1)));
+            }
+        }), TableWriteAuthorityFixture.create()::requireCurrent);
+        var proof = reader.inspectScalarGeneration(old);
+        assertThat(queries).hasValue(2);
+        assertThat(proof.state()).isEqualTo(ScalarGenerationCoverage.State.VERIFIED);
+        assertThat(proof.indexedRows().orElseThrow()).hasSize(paths.size());
+        assertThat(store.inspectScalarGeneration(old).state())
+                .isEqualTo(ScalarGenerationCoverage.State.OBSERVATION_CHANGED);
+        var next = store.findActiveIndexGeneration(old.indexId()).orElseThrow();
+        assertThat(next.generation()).isEqualTo(1);
+        assertThat(store.inspectScalarGeneration(next).state()).isEqualTo(ScalarGenerationCoverage.State.VERIFIED);
     }
 
     @Test
@@ -173,7 +368,7 @@ class JdbcIndexSelectionsTest {
         var paths = IntStream.range(0, 1001).mapToObj(i -> "data-" + i).toList();
         store.batchRegisterIndexFiles(OWNER, paths.stream()
                 .map(path -> mapping("idx", path, 0, "original-object")).toList());
-        var format = new IndexGenerationFormat("pangrova.index-file", 1, 0, "b".repeat(64), IndexGenerationFormat.EXACT_SCALAR_SELECTED_SOURCE_WRITER);
+        var format = IndexGenerationFormat.currentScalar();
         store.publishIndexGeneration(new IndexPublicationRequest("idx", "source-0", 0, "snapshot", "BTREE",
                 format, paths.size(), Instant.EPOCH, Instant.EPOCH.plusSeconds(1)));
         var ready = store.findIndex("idx").orElseThrow();
@@ -189,7 +384,7 @@ class JdbcIndexSelectionsTest {
                         format, paths.size(), stagingAt, stagingAt.plusSeconds(1)));
             }
         });
-        var selected = Map.of("idx", new IndexFileSelection(0, "snapshot", "source-0"));
+        var selected = Map.of("idx", new IndexFileSelection(0, "snapshot", "source-0", IndexType.BTREE));
         var requested = new java.util.ArrayList<>(paths);
         requested.add(paths.get(0));
         var result = new JdbcIndexFileMappingStore(reader).batchGetIndexArtifacts(selected, requested);
@@ -197,7 +392,7 @@ class JdbcIndexSelectionsTest {
         assertThat(result.get("idx")).hasSize(paths.size());
         assertThat(result.get("idx").values()).allMatch(mapping -> mapping.generation() == 0);
         assertThat(store.batchGetIndexArtifacts(selected, paths)).isEmpty();
-        assertThat(store.batchGetIndexArtifacts(Map.of("idx", new IndexFileSelection(1, "next", "source-1")),
+        assertThat(store.batchGetIndexArtifacts(Map.of("idx", new IndexFileSelection(1, "next", "source-1", IndexType.BTREE)),
                 paths).get("idx")).hasSize(paths.size()).allSatisfy((path, mapping) -> {
                     assertThat(mapping.generation()).isEqualTo(1);
                     assertThat(mapping.snapshotToken()).isEqualTo("original-object");
@@ -297,8 +492,7 @@ class JdbcIndexSelectionsTest {
     }
 
     private void publish(String indexId, int generation) {
-        var format = new IndexGenerationFormat("pangrova.index-file", 1, 0, "b".repeat(64),
-                IndexGenerationFormat.EXACT_SCALAR_SELECTED_SOURCE_WRITER);
+        var format = IndexGenerationFormat.currentScalar();
         store.publishIndexGeneration(new IndexPublicationRequest(indexId, indexId + "-source-" + generation,
                 generation, "snapshot", "BTREE", format, 1, Instant.EPOCH, Instant.EPOCH.plusSeconds(1)));
     }

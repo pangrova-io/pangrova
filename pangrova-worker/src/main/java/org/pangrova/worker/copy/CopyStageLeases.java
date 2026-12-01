@@ -3,6 +3,7 @@ package org.pangrova.worker.copy;
 import org.pangrova.worker.exception.CopyPreparationHaltedException;
 import org.pangrova.worker.exception.CopySourceReadRejectedException;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.file.StagePublicationMode;
 import org.pangrova.protocol.rest.copy.CopySourceReadHttp;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.rest.copy.preparation.PrepareCopySourceRequest;
@@ -44,6 +45,7 @@ public final class CopyStageLeases implements AutoCloseable {
 
     /** Managed FILE source uses the same admitted owner/budget/join, but a distinct authorization port. */
     public interface ManagedStageStager {
+        StagePublicationMode publicationMode();
         PreparedFileSource stage(PrepareStageImportRequest request, CopyPreparation budget) throws IOException;
         PreparedFileSource verify(PrepareStageImportRequest request);
     }
@@ -79,6 +81,11 @@ public final class CopyStageLeases implements AutoCloseable {
                 Clock.systemUTC(), resource, MAX_ATTEMPTS, Objects.requireNonNull(managedStage));
     }
 
+    /** A private Stage-only preparation host does not require a relational managed URI backend. */
+    public CopyStageLeases(ManagedStageStager managedStage, AutoCloseable resource) {
+        this(null, null, null, Clock.systemUTC(), resource, MAX_ATTEMPTS, Objects.requireNonNull(managedStage));
+    }
+
     public CopyStageLeases(Stager stager, ProofValidator validator,
                            Clock clock, AutoCloseable resource) {
         this(stager, validator, null, clock, resource, MAX_ATTEMPTS, null);
@@ -91,8 +98,11 @@ public final class CopyStageLeases implements AutoCloseable {
 
     private CopyStageLeases(Stager stager, ProofValidator validator, Materializer materializer,
                             Clock clock, AutoCloseable resource, int maxAttempts, ManagedStageStager managedStage) {
-        this.stager = Objects.requireNonNull(stager, "stager");
-        this.validator = Objects.requireNonNull(validator, "validator");
+        if ((stager == null) != (validator == null) || stager == null && managedStage == null) {
+            throw new IllegalArgumentException("Source preparation requires one complete configured operation");
+        }
+        this.stager = stager;
+        this.validator = validator;
         this.materializer = materializer;
         this.managedStage = managedStage;
         this.clock = Objects.requireNonNull(clock, "clock");
@@ -242,8 +252,9 @@ public final class CopyStageLeases implements AutoCloseable {
     }
 
     private void requireSupported(SourcePreparationEnvelope request) {
-        if (!(request instanceof PrepareCopySourceRequest)
-                && !(request instanceof PrepareStageImportRequest && managedStage != null)) {
+        if (!(request instanceof PrepareCopySourceRequest && stager != null)
+                && !(request instanceof PrepareStageImportRequest stage && managedStage != null
+                        && managedStage.publicationMode() == stage.source().scope().publicationMode())) {
             throw new IllegalArgumentException("Source preparation operation is not configured");
         }
     }

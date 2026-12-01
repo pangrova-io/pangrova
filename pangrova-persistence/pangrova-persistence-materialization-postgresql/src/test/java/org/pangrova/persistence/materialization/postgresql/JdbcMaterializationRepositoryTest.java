@@ -1,6 +1,7 @@
 package org.pangrova.persistence.materialization.postgresql;
 
-import org.pangrova.materialization.api.enums.DefinitionChange;
+import org.pangrova.materialization.api.port.AttemptCommandIntent;
+import org.pangrova.materialization.api.port.DefinitionChange;
 import org.pangrova.materialization.api.enums.GcState;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -157,9 +158,11 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
             var header = MaterializationObject.creating(object, MaterializationKind.DYNAMIC_TABLE,
                     IncarnationId.random(), principal, SecurityMode.DEFINER, RefreshMode.FULL,
                     Optional.empty(), now);
-            return catchThrowable(() -> repo.createObject(header, definition(object, source, principal, now),
-                    Schedule.scheduled(object, new TargetLag(Duration.ofMinutes(5)), now),
-                    command, event(MaterializationEventType.OBJECT_CREATED, object, principal, principal, now)));
+            var definition = definition(object, source, principal, now);
+            var schedule = Schedule.scheduled(object, new TargetLag(Duration.ofMinutes(5)), now);
+            return catchThrowable(() -> repo.createObject(header, definition, schedule, command,
+                    definitionIntent(header, definition, schedule),
+                    event(MaterializationEventType.OBJECT_CREATED, object, principal, principal, now)));
         })).toList();
         start.countDown();
         var firstResult = results.get(0).get(15, TimeUnit.SECONDS);
@@ -203,6 +206,7 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
                 now.minusSeconds(1));
         CommandId creationCommand = CommandId.random();
         repository.createObject(header, definition, schedule, creationCommand,
+                definitionIntent(header, definition, schedule),
                 event(MaterializationEventType.OBJECT_CREATED, object, requester, definer, now));
 
         assertThat(repository.findObject(object)).get()
@@ -240,7 +244,8 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
         repository.reserveAttempt(attempt, candidate,
                 List.of(SourcePin.acquired(attemptId, source, snapshot,
                         now.plus(Duration.ofMinutes(30)))),
-                capability, Optional.empty(),
+                capability, attemptIntent(repository, attempt, Optional.empty()),
+                Optional.empty(),
                 reservationEvent(attempt, candidate));
 
         assertThat(repository.findWriteCapability(attemptId)).get()
@@ -404,7 +409,7 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
                 definition.outputSchema(), definition.sources(), Set.of(), definition.policySnapshot(),
                 definition.securityMode(), definition.definer(), definition.sessionProperties(), redefinedAt);
         var redefined = head.withDefinitionRevision(2, head.revision(), redefinedAt);
-        repository.replaceDefinition(replacement, redefined, head.revision(), CommandId.random(), DefinitionChange.REDEFINE,
+        repository.replaceDefinition(replacement, redefined, head.revision(), CommandId.random(), new DefinitionChange.Redefine(),
                 event(MaterializationEventType.OBJECT_ALTERED, object, definition.definer(),
                         definition.definer(), redefinedAt));
         assertThat(repository.findObject(object).orElseThrow().definitionRevision()).isEqualTo(2);
@@ -439,7 +444,8 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
         DefinitionRevision definition = definition(object, source, definer, now);
         Schedule schedule = Schedule.scheduled(object, new TargetLag(Duration.ofMinutes(5)), now);
         Throwable caught = catchThrowable(() -> failingRepository.createObject(header, definition, schedule,
-                CommandId.random(), event(MaterializationEventType.OBJECT_CREATED,
+                CommandId.random(), definitionIntent(header, definition, schedule),
+                event(MaterializationEventType.OBJECT_CREATED,
                         object, new Principal("user:alice"), definer, now)));
 
         assertThat(repository.findObject(object)).isEmpty();
@@ -573,11 +579,12 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
         SourceRef source = new SourceRef("iceberg", "lake", "raw", "orders");
 
         CommandId creationCommand = CommandId.random();
-        repository.createObject(MaterializationObject.creating(upstream,
-                        MaterializationKind.DYNAMIC_TABLE, incarnation, definer,
-                        SecurityMode.DEFINER, RefreshMode.FULL, Optional.empty(), now),
-                definition(upstream, source, definer, now),
-                Schedule.manual(upstream), creationCommand,
+        var initialHeader = MaterializationObject.creating(upstream, MaterializationKind.DYNAMIC_TABLE,
+                incarnation, definer, SecurityMode.DEFINER, RefreshMode.FULL, Optional.empty(), now);
+        var initialDefinition = definition(upstream, source, definer, now);
+        var initialSchedule = Schedule.manual(upstream);
+        repository.createObject(initialHeader, initialDefinition, initialSchedule, creationCommand,
+                definitionIntent(initialHeader, initialDefinition, initialSchedule),
                 event(MaterializationEventType.OBJECT_CREATED, upstream, requester, definer, now));
         DefinitionRevision downstreamDefinition = new DefinitionRevision(downstream, 1,
                 "SELECT * FROM " + upstream.name(),
@@ -589,12 +596,12 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
                         org.pangrova.materialization.api.enums.DependencyKind.DIRECT)),
                 new PolicySnapshot(Map.of(source, "f".repeat(64))),
                 SecurityMode.DEFINER, definer, Map.of(), now);
-        repository.createObject(MaterializationObject.creating(downstream,
-                        MaterializationKind.MATERIALIZED_VIEW, IncarnationId.random(), definer,
-                        SecurityMode.DEFINER, RefreshMode.FULL, Optional.empty(), now),
-                downstreamDefinition, Schedule.manual(downstream), CommandId.random(),
-                event(MaterializationEventType.OBJECT_CREATED, downstream, requester, definer,
-                        now));
+        var downstreamHeader = MaterializationObject.creating(downstream, MaterializationKind.MATERIALIZED_VIEW,
+                IncarnationId.random(), definer, SecurityMode.DEFINER, RefreshMode.FULL, Optional.empty(), now);
+        var downstreamSchedule = Schedule.manual(downstream);
+        repository.createObject(downstreamHeader, downstreamDefinition, downstreamSchedule, CommandId.random(),
+                definitionIntent(downstreamHeader, downstreamDefinition, downstreamSchedule),
+                event(MaterializationEventType.OBJECT_CREATED, downstream, requester, definer, now));
 
         MaterializationObject header = repository.findObject(upstream).orElseThrow();
         MaterializationObject target = header.renamed(renamed, header.revision(),
@@ -648,8 +655,10 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
         MaterializationObject header = MaterializationObject.creating(object,
                 MaterializationKind.MATERIALIZED_VIEW, incarnation, definer, SecurityMode.DEFINER,
                 RefreshMode.FULL, Optional.empty(), now);
-        repository.createObject(header, definition(object, source, definer, now),
-                Schedule.manual(object), CommandId.random(),
+        var initialDefinition = definition(object, source, definer, now);
+        var initialSchedule = Schedule.manual(object);
+        repository.createObject(header, initialDefinition, initialSchedule, CommandId.random(),
+                definitionIntent(header, initialDefinition, initialSchedule),
                 event(MaterializationEventType.OBJECT_CREATED, object, requester, definer, now));
 
         Authority authority = seedCoordinatorAuthority(dataSource);
@@ -670,7 +679,8 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
         repository.reserveAttempt(attempt, candidate,
                 List.of(SourcePin.acquired(attemptId, source, snapshot,
                         now.plus(Duration.ofMinutes(30)))),
-                capability, Optional.empty(),
+                capability, attemptIntent(repository, attempt, Optional.empty()),
+                Optional.empty(),
                 reservationEvent(attempt, candidate));
 
         CommitEvidence evidence = new CommitEvidence("paimon", "e".repeat(64), MANIFEST_HASH,
@@ -734,11 +744,10 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
         MaterializationObject upstreamHeader = MaterializationObject.creating(upstream,
                 MaterializationKind.DYNAMIC_TABLE, incarnation, definer,
                 SecurityMode.DEFINER, RefreshMode.FULL, Optional.empty(), now);
-        repository.createObject(upstreamHeader,
-                definition(upstream, source, definer, now),
-                Schedule.scheduled(upstream, new TargetLag(Duration.ofMinutes(5)),
-                        now.minusSeconds(1)),
-                CommandId.random(),
+        var upstreamDefinition = definition(upstream, source, definer, now);
+        var upstreamSchedule = Schedule.scheduled(upstream, new TargetLag(Duration.ofMinutes(5)), now.minusSeconds(1));
+        repository.createObject(upstreamHeader, upstreamDefinition, upstreamSchedule, CommandId.random(),
+                definitionIntent(upstreamHeader, upstreamDefinition, upstreamSchedule),
                 event(MaterializationEventType.OBJECT_CREATED, upstream, requester, definer, now));
         DefinitionRevision downstreamDefinition = new DefinitionRevision(downstream, 1,
                 "SELECT * FROM " + upstream.name(),
@@ -751,15 +760,12 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
                 new PolicySnapshot(Map.of(source, "c".repeat(64))),
                 SecurityMode.DEFINER, definer, Map.of(), now);
         Instant downstreamDue = now.plus(Duration.ofHours(1));
-        repository.createObject(MaterializationObject.creating(downstream,
-                        MaterializationKind.MATERIALIZED_VIEW, IncarnationId.random(), definer,
-                        SecurityMode.DEFINER, RefreshMode.FULL, Optional.empty(), now),
-                downstreamDefinition,
-                Schedule.scheduled(downstream, new TargetLag(Duration.ofMinutes(1)),
-                        downstreamDue),
-                CommandId.random(),
-                event(MaterializationEventType.OBJECT_CREATED, downstream, requester, definer,
-                        now));
+        var downstreamHeader = MaterializationObject.creating(downstream, MaterializationKind.MATERIALIZED_VIEW,
+                IncarnationId.random(), definer, SecurityMode.DEFINER, RefreshMode.FULL, Optional.empty(), now);
+        var downstreamSchedule = Schedule.scheduled(downstream, new TargetLag(Duration.ofMinutes(1)), downstreamDue);
+        repository.createObject(downstreamHeader, downstreamDefinition, downstreamSchedule, CommandId.random(),
+                definitionIntent(downstreamHeader, downstreamDefinition, downstreamSchedule),
+                event(MaterializationEventType.OBJECT_CREATED, downstream, requester, definer, now));
 
         assertThat(repository.listStatuses(tenantId))
                 .extracting(status -> status.object().id().name().toString())
@@ -791,9 +797,9 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
         repository.reserveAttempt(attempt, candidate,
                 List.of(SourcePin.acquired(attemptId, source, snapshot,
                         now.plus(Duration.ofMinutes(30)))),
-                capability, Optional.empty(),
-                event(MaterializationEventType.ATTEMPT_RESERVED, upstream, requester, definer,
-                        now));
+                capability, attemptIntent(repository, attempt, Optional.empty()),
+                Optional.empty(),
+                reservationEvent(attempt, candidate));
         CommitEvidence evidence = new CommitEvidence("iceberg", "a".repeat(64), MANIFEST_HASH,
                 "iceberg-v3", now);
         seedCommittedJournal(dataSource, authority, tenant, requester, candidateTable, evidence,
@@ -823,6 +829,22 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
                     assertThat(entry.generation()).isEqualTo(generationId);
                     assertThat(entry.state()).isEqualTo(GcState.PENDING);
                 });
+    }
+
+    private static AttemptCommandIntent.Definition definitionIntent(MaterializationObject header,
+            DefinitionRevision definition, Schedule schedule) {
+        return new AttemptCommandIntent.Definition(AttemptCommandIntent.DefinitionOperation.CREATE,
+                header.kind(), definition.binding().canonicalSql(), definition.definer(), definition.definerGroups(),
+                definition.securityMode(), header.refreshMode(), header.incrementalStrategy(), schedule.targetLag(),
+                definition.sessionProperties(), false);
+    }
+
+    private static AttemptCommandIntent attemptIntent(MaterializationRepository repository, RefreshAttempt attempt,
+            Optional<org.pangrova.materialization.api.domain.ScheduleClaim> claim) {
+        return repository.findAttemptCommand(attempt.object().tenant(), attempt.commandId())
+                .flatMap(org.pangrova.materialization.api.port.AttemptCommandReceipt::intent)
+                .orElseGet(() -> new AttemptCommandIntent.Refresh(attempt.trigger(),
+                        claim.flatMap(value -> value.schedule().nextDueAt())));
     }
 
     private static DefinitionRevision definition(MaterializationId object, SourceRef source,

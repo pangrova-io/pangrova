@@ -234,8 +234,7 @@ class IndexEvaluationAuthorityIntegrationTest {
         assertThat(claims.tryClaim(indexId, 0, "builder", Instant.now())).isTrue();
         metadata.registerIndexFile("builder", new IndexFileMapping(indexId, path, "published-0", 1, 12,
                 "a".repeat(64), 0, "object-snapshot", 0, Instant.EPOCH, 0));
-        var format = new IndexGenerationFormat("pangrova.index-file", 1, 0, "b".repeat(64),
-                IndexGenerationFormat.EXACT_SCALAR_SELECTED_SOURCE_WRITER);
+        var format = IndexGenerationFormat.currentScalar();
         var predicate = new EqualTo("id", 7L);
         var first = new IndexHint(initial, predicate);
         var next = new IndexHint(initial.withGeneration(1, Instant.EPOCH.plusSeconds(1)), predicate);

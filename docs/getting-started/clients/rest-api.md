@@ -624,6 +624,82 @@ may already have committed. Reconcile actual object evidence before deciding
 whether to submit a new mutation. Closing the FILE facade cancels its active
 request and closes its source; cancellation does not prove rollback.
 
+### Multipart uploads with durable source evidence
+
+Use explicit multipart for nonempty objects requiring multiple upload parts
+or a caller-selected MIME type. The current Worker advertises a 64 MiB part
+size, at most 10,000 parts. The part count and total length are validated;
+file bytes are always read in the configured bounded chunks (at most 8 MiB),
+not buffered as an entire part or file. The session has its own absolute
+expiry and every operation obtains a fresh signed write grant.
+
+```java
+// persist implements MultipartReceiptWriter: atomically write and fsync
+// the supplied receipt in application-owned private durable storage.
+var source = Path.of("media/sample.wav");
+var receipt = files.beginUpload(location, Files.size(source), "audio/wav");
+persist.write(receipt); // preserve the returned opaque token immediately
+receipt = files.bindUploadSource(receipt, source, persist);
+while (receipt.acceptedBytes() < receipt.totalBytes()) {
+    receipt = files.uploadNextPart(receipt, source, persist);
+}
+var version = files.completeUpload(receipt, persist);
+```
+
+The source-binding scan is bounded and computes the whole and each exact
+part's SHA-256 before any part request. This is local source evidence, not a
+provider-confirmed digest. Each upload part independently verifies its actual
+streamed bytes before recording the accepted part. The path overload reopens
+at the confirmed offset; channel overloads transfer ownership and close their
+source on each call. Keep the local data unchanged across calls.
+
+`MultipartReceipt.toJson()` and `fromJson()` share the exact current Python
+SDK receipt encoding, including the explicit nullable `sourceManifest` at
+new-session state and mandatory per-part source digests after binding. The
+receipt contains a sensitive upload token; never log or expose it. One
+application owns the session and serializes its mutations; the receipt is
+not server status or a cross-process concurrency lock. Restore the last
+atomically persisted receipt before resuming, and preserve the completed
+`FileVersion` separately when the final upload returns successfully.
+
+The SDK records mutation intent before sending each part/completion and
+records a validated part acknowledgement before proceeding. A
+`MultipartOutcomeUncertain` carries the attempted receipt. Do not replay an
+uncertain part or completion. Explicit abort is available before completion
+was attempted, including an uncertain part; an attempted completion must be
+reconciled from actual object/provider evidence. A local digest or current
+path and length alone does not prove that this multipart transaction committed.
+
+### Exact-version deletion and explicit delivery URLs
+
+`files.delete(version)` requires a previously observed exact `FileVersion`.
+It obtains a fresh authorized delete grant and succeeds only on the Worker’s
+actual `204 No Content` acknowledgement. A missing object, unknown outcome,
+failed precondition, or other service error is not success and is never
+silently replayed. The operation targets the observed data version; it is
+not a promise that the logical key and all earlier versions disappeared, nor
+is it the engine's physical garbage collection protocol.
+
+For a Stage, `files.stageUrl(location)` returns a stable authenticated link
+at the same Coordinator, requiring authorization on every subsequent access.
+The SDK does not follow this link or promise historical-version retention.
+
+When the storage provider supports presigning, explicitly request one
+bearer delivery receipt:
+
+```java
+var signed = files.presign(location, ProviderUrl.Mode.READ, 30);
+// signed.uri() is sensitive bearer material; do not log or share it unintentionally.
+var expiry = signed.expiresAt();
+```
+
+The SDK validates the path, read/write mode, HTTPS URL and actual expiry;
+it never sends Coordinator credentials to or follows the provider URL.
+A requested lifetime is an upper bound, not a guaranteed duration. The
+current S3 adapter implements provider presigning; Local and OSS currently
+return an unsupported-storage error through this existing route. No
+synthetic URL or successful receipt is returned for those backends.
+
 ## Versioned Dataset reads
 
 Dataset lifecycle SQL creates a logical version with an explicit read strategy.

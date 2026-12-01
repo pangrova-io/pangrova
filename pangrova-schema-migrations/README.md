@@ -236,3 +236,23 @@ V210 persists each attempt's original command id and exact typed
 admission/publication lifecycle. It normalizes prior records only from
 uniquely proven reservation and commit evidence, rejects unknown origins
 atomically, and preserves terminal receipts.
+
+V211 persists a versioned canonical command intent binding the original
+requested definition/options, refresh due time or mode configuration. It
+admits only exact transitions and never guesses prior intent.
+
+V212 records a terminal unchanged command only from the exact existing
+published generation and verifies refresh-mode configuration in the same
+generation publication transaction. Prior unproven completion is retained
+without inference.
+
+V213 extends the original exact Iceberg publication guard to qualified
+whole-table OVERWRITE from an already accepted parent. The existing verified
+slots, immutable member evidence, deferred same-database pointer/journal check
+and INSERT bootstrap remain unchanged. No physical reclamation or public Worker
+route is granted.
+
+V214 records the exact joined Stage task witness atomically with the original
+result close. It retains the current candidate's original issuance, verified
+immutable revision and the selected retained CAS winner, without marking a
+governed FILE receipt joined or enabling child writes or physical GC.

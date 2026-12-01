@@ -37,9 +37,9 @@ public record FileSpace(Kind kind, String catalog, String schema, String name) {
         requireName(name);
     }
 
-    String accessPath() {
+    String filesPath() {
         return "/v1/" + kind.wireName() + "/" + UriComponents.encode(catalog) + "/"
-                + UriComponents.encode(schema) + "/" + UriComponents.encode(name) + "/files/access";
+                + UriComponents.encode(schema) + "/" + UriComponents.encode(name) + "/files";
     }
 
     private static void requireName(String value) {

@@ -3,6 +3,9 @@ package org.pangrova.testing.integration.e2e.write;
 import org.apache.iceberg.jdbc.JdbcCatalog;
 import org.pangrova.connector.api.data.ConnectorPageSink;
 import org.pangrova.connector.api.data.ConnectorPageSinkProvider;
+import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
+import org.pangrova.connector.api.transaction.ConnectorTransactionHandle;
+import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.iceberg.IcebergMetadata;
 import org.pangrova.connector.iceberg.handle.IcebergOutputTableHandle;
 import org.pangrova.protocol.v2.TaskRequest;
@@ -28,11 +31,25 @@ public final class IssuedIcebergWorkerTestDriver {
             Supplier<ConnectorPageSink> open, long value) throws IOException {
         String task = request.getAttempt().getTaskId();
         var session = TaskConnectorSession.from(request.getSecurity(), request.getAttempt(), "lake", Map.of());
-        ConnectorPageSinkProvider sinkProvider = (transaction, current, output) -> {
-            if (!handle.equals(output) || !session.equals(current)) {
-                throw new IllegalStateException("Worker test private sink lost original task authority");
+        ConnectorPageSinkProvider sinkProvider = new ConnectorPageSinkProvider() {
+            @Override
+            public ConnectorPageSink createPageSink(ConnectorTransactionHandle transaction, ConnectorSession current,
+                    ConnectorOutputTableHandle output) {
+                return selected(current, output, IcebergOutputTableHandle.MODE_INSERT);
             }
-            return open.get();
+
+            @Override
+            public ConnectorPageSink createOverwritePageSink(ConnectorTransactionHandle transaction,
+                    ConnectorSession current, ConnectorOutputTableHandle output) {
+                return selected(current, output, IcebergOutputTableHandle.MODE_OVERWRITE);
+            }
+
+            private ConnectorPageSink selected(ConnectorSession current, ConnectorOutputTableHandle output, String mode) {
+                if (!handle.equals(output) || !session.equals(current) || !mode.equals(handle.writeMode())) {
+                    throw new IllegalStateException("Worker test private sink lost original task or write authority");
+                }
+                return open.get();
+            }
         };
         var resources = new CatalogResourceResolver.CatalogResources(new IcebergMetadata(new JdbcCatalog(), "lake"),
                 sinkProvider, session, handle, List.of("id"));
@@ -59,7 +76,7 @@ public final class IssuedIcebergWorkerTestDriver {
         try (var executor = new NativeWriteExecutor(resolver)) {
             executor.bindTask(task, request);
             try {
-                long write = executor.beginWrite(new WriteDescriptor(DmlOperation.INSERT,
+                long write = executor.beginWrite(new WriteDescriptor(DmlOperation.valueOf(handle.writeMode()),
                         List.of(new WriteDescriptor.ColumnSchema("id", "BIGINT")),
                         Map.of("taskId", task, WriteDescriptor.FILE_FORMAT_PROPERTY, "PARQUET")));
                 byte[] arrow = NativeWriteBatchStreams.integers("id", 1, value);

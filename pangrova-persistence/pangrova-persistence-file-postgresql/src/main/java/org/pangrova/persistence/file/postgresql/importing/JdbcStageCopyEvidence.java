@@ -49,7 +49,7 @@ final class JdbcStageCopyEvidence {
     private static final String PAGE_COPY_RECEIPTS = COPY_RECEIPT_PREDICATES
             + " AND r.source_sha256=ANY(?) ORDER BY r.source_sha256";
     private static final String SUCCESSFUL_ADMISSION_PREDICATES = """
-            SELECT 1 FROM stage_import_copy_admissions a
+            SELECT a.attempt_json->>'publicationMode' FROM stage_import_copy_admissions a
             WHERE a.execution_id=? AND a.import_id=? AND a.closed_succeeded
               AND NOT EXISTS (SELECT 1 FROM stage_import_copy_receipts r
                   WHERE r.import_id=a.import_id AND r.source_sha256=a.source_sha256
@@ -59,6 +59,18 @@ final class JdbcStageCopyEvidence {
     private static final String SUCCESSFUL_ADMISSIONS = SUCCESSFUL_ADMISSION_PREDICATES + " LIMIT 1";
     private static final String PAGE_SUCCESSFUL_ADMISSIONS = SUCCESSFUL_ADMISSION_PREDICATES
             + " AND a.source_sha256=ANY(?) LIMIT 1";
+    private static final String MISSING_EXACT_WITNESS = """
+            AND NOT EXISTS (SELECT 1 FROM stage_import_exact_joined_selections j
+                WHERE j.nonce_sha256=a.nonce_sha256 AND a.closed_kind='RESULT'
+                  AND j.closed_result_sha256=a.closed_result_sha256
+                  AND a.closed_result_sha256=encode(sha256(a.closed_result_bytes),'hex')
+                  AND stage_exact_joined_selection_matches(j.nonce_sha256,j.candidate_publication_id,
+                      j.selected_publication_id))
+            """;
+    private static final String SUCCESSFUL_EXACT_ADMISSIONS = SUCCESSFUL_ADMISSION_PREDICATES
+            + MISSING_EXACT_WITNESS + " LIMIT 1";
+    private static final String PAGE_SUCCESSFUL_EXACT_ADMISSIONS = SUCCESSFUL_ADMISSION_PREDICATES
+            + " AND a.source_sha256=ANY(?) " + MISSING_EXACT_WITNESS + " LIMIT 1";
 
     private JdbcStageCopyEvidence() {}
 
@@ -221,6 +233,21 @@ final class JdbcStageCopyEvidence {
         try (var filter = new SourceSelection(connection, selected);
                 var query = selected == null ? connection.prepareStatement(SUCCESSFUL_ADMISSIONS)
                         : connection.prepareStatement(PAGE_SUCCESSFUL_ADMISSIONS)) {
+            query.setString(1, manifest.executionId());
+            query.setObject(2, manifest.importId());
+            filter.bind(query, 3);
+            try (var rows = query.executeQuery()) {
+                if (!rows.next()) return;
+                // A missing governed join is never success. Only an explicit exact task has a
+                // distinct durable witness; verify every unmatched admission, not just this row.
+                if (!org.pangrova.common.file.StagePublicationMode.EXACT_VERSIONED.name().equals(rows.getString(1))) {
+                    throw unresolved();
+                }
+            }
+        }
+        try (var filter = new SourceSelection(connection, selected);
+                var query = connection.prepareStatement(selected == null
+                        ? SUCCESSFUL_EXACT_ADMISSIONS : PAGE_SUCCESSFUL_EXACT_ADMISSIONS)) {
             query.setString(1, manifest.executionId());
             query.setObject(2, manifest.importId());
             filter.bind(query, 3);

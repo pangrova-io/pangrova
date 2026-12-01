@@ -2,6 +2,8 @@ package org.pangrova.server.coordinator.http.endpoint.file;
 
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.exception.PangrovaException;
+import org.pangrova.common.file.StagePublicationMode;
 import org.pangrova.common.client.stage.StageImportRequest;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceTableKey;
@@ -12,11 +14,15 @@ import org.pangrova.coordinator.file.importing.StageImportJobService;
 import org.pangrova.file.api.authority.FileSpaceAuthority;
 import org.pangrova.file.api.copy.CopySourceEndpointPolicy;
 import org.pangrova.file.api.enums.FileSpaceType;
+import org.pangrova.file.api.importing.StageExactPublication;
 import org.pangrova.file.api.importing.StageImportAccess;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.file.api.importing.StageImportRows;
 import org.pangrova.file.api.profile.StorageProfileRevision;
 import org.pangrova.file.api.space.FileSpace;
+import org.pangrova.file.api.space.FileSpaceLayout;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.api.blob.BlobObjectId;
 import org.pangrova.file.api.space.FileSpaceLookup;
 import org.pangrova.metadata.api.catalog.CatalogReadAccess;
 import org.pangrova.metadata.api.session.MetadataSessionContext;
@@ -32,6 +38,7 @@ import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJour
 import org.pangrova.protocol.task.CanonicalExecutionDrainReports;
 import org.pangrova.protocol.v2.ExecutionDrainState;
 import org.pangrova.protocol.v2.SourcePreparationResult;
+import org.pangrova.protocol.storage.ExactManagedPublicationCodec;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.security.api.authorization.FileSpaceAccessControl;
 import org.pangrova.security.api.authorization.StorageProfileAccessControl;
@@ -221,13 +228,16 @@ public final class StageImportCurrentAuthority
         resolveDestination(manifest, source.identity());
     }
 
-    /** Canonical S3 source address contains no credentials or arbitrary caller endpoint. */
-    public String sourceUrl(Source source, StageImportManifest.Source entry) {
-        String root = source.stage().location();
-        while (root.endsWith("/")) root = root.substring(0, root.length() - 1);
-        String url = root + "/" + entry.relativePath();
-        if (!source.profile().profile().matchesUrl(url)) throw denied();
-        return url;
+    /** Resolve the current authorized Stage root once through the shared FILE layout and object-location SPI. */
+    public ObjectLocation sourceLocation(Source source, StageImportManifest.Source entry) {
+        var profile = source.profile().profile();
+        try {
+            var location = new ObjectLocation(profile, FileSpaceLayout.externalBaseKey(source.stage(), profile));
+            location.key(entry.relativePath());
+            return location;
+        } catch (PangrovaException invalidLocation) {
+            throw denied();
+        }
     }
 
     /** Deterministic media declaration; Worker independently checks its configured FILE MIME policy. */
@@ -282,7 +292,8 @@ public final class StageImportCurrentAuthority
     }
 
     @Override
-    public void requireJoined(Connection connection, StageImportManifest manifest, StageImportAccess.Attempt attempt,
+    public Optional<StageImportAccess.JoinedExactPublication> requireJoined(Connection connection,
+            StageImportManifest manifest, StageImportAccess.Attempt attempt, String sourceSha256,
             byte[] canonicalResult, boolean succeeded) throws SQLException {
         var seal = issued(connection, manifest, attempt);
         SourcePreparationResult result;
@@ -296,17 +307,30 @@ public final class StageImportCurrentAuthority
                 || succeeded != result.hasSource() || succeeded == result.hasError()) {
             throw denied();
         }
-        if (!succeeded) return;
+        if (!succeeded) return Optional.empty();
         var source = result.getSource();
+        if (attempt.publicationMode() == StagePublicationMode.EXACT_VERSIONED) {
+            return Optional.of(joinedExact(manifest, sourceSha256, source));
+        }
+        requireGovernedJoined(connection, manifest, attempt, sourceSha256, source);
+        return Optional.empty();
+    }
+
+    private static void requireGovernedJoined(Connection connection, StageImportManifest manifest,
+            StageImportAccess.Attempt attempt, String sourceSha256,
+            org.pangrova.protocol.v2.PreparedFileSource source) throws SQLException {
+        if (source.hasExactManagedPublication()) throw denied();
         try (var query = connection.prepareStatement("""
                 SELECT a.source_sha256,r.blob_tenant_scope,r.content_sha256,r.content_bytes,r.mime_type,
                        r.governed_file_uri
                 FROM stage_import_copy_admissions a JOIN stage_import_copy_receipts r
                     USING(import_id,source_sha256)
-                WHERE a.import_id=? AND a.task_id=? AND r.verified_nonce_sha256=a.nonce_sha256
+                WHERE a.import_id=? AND a.task_id=? AND a.source_sha256=?
+                  AND r.verified_nonce_sha256=a.nonce_sha256
                 """)) {
             query.setObject(1, manifest.importId());
             query.setString(2, attempt.taskId());
+            query.setString(3, sourceSha256);
             try (var rows = query.executeQuery()) {
                 if (!rows.next() || !source.getSourceVersionId().equals(
                         manifest.requireSource(rows.getString(1)).immutableVersion())
@@ -319,6 +343,23 @@ public final class StageImportCurrentAuthority
                 }
             }
         }
+    }
+
+    private static StageImportAccess.JoinedExactPublication joinedExact(StageImportManifest manifest,
+            String sourceSha256, org.pangrova.protocol.v2.PreparedFileSource source) {
+        var exact = ExactManagedPublicationCodec.decode(source);
+        var entry = manifest.requireSource(sourceSha256);
+        if (!source.getSourceVersionId().equals(entry.immutableVersion())
+                || !source.getMimeType().equals(mimeType(entry.relativePath()))) {
+            throw denied();
+        }
+        var content = new StageImportManifest.CopyReceipt(sourceSha256,
+                new BlobObjectId(source.getTenantScope(), source.getContentSha256(), source.getContentSize()),
+                exact.revision().scopeSha256(), source.getMimeType());
+        manifest.requireReceipt(content);
+        var selected = new StageExactPublication.Selection(exact.publicationId(), content.object(),
+                content.backendSha256(), exact.revision());
+        return new StageImportAccess.JoinedExactPublication(content, selected);
     }
 
     @Override

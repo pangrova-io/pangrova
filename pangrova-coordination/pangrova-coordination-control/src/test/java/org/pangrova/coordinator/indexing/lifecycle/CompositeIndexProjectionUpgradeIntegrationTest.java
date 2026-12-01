@@ -30,6 +30,7 @@ import org.pangrova.indexing.api.enums.IndexType;
 import org.pangrova.indexing.build.DataFileInfo;
 import org.pangrova.indexing.build.IndexBuildContext;
 import org.pangrova.indexing.build.IndexBuildCoordinator;
+import org.pangrova.indexing.api.codec.ScalarIndexArtifactFormat;
 import org.pangrova.indexing.codec.data.IndexSerializer;
 import org.pangrova.indexing.codec.data.TypeSerializerRegistry;
 import org.pangrova.indexing.config.ConsistencyConfig;
@@ -266,7 +267,7 @@ class CompositeIndexProjectionUpgradeIntegrationTest {
                 assertThat(fetcher.lookupIndexesForQuery(TENANT, TABLE.toString(), "id",
                         List.of(sourceDescriptor), Map.of())).isEmpty();
                 var wrong = new org.pangrova.persistence.indexing.api.metadata.IndexFileSelection(
-                        base.generation(), snapshot, current.sourceIdentity());
+                        base.generation(), snapshot, current.sourceIdentity(), base.indexType());
                 assertThat(indexes.batchGetIndexArtifacts(Map.of(INDEX, wrong), List.of(source.location()))).isEmpty();
 
                 try (var handler = new IndexCommitHandler(new IndexCommitContext(indexes, services, resolver),
@@ -351,7 +352,8 @@ class CompositeIndexProjectionUpgradeIntegrationTest {
         indexes.registerIndexFile("old-writer", new IndexFileMapping(id, data.location(), "old:" + id,
                 data.recordCount(), 1, "a".repeat(64), 0, snapshot, 0, created, 0));
         indexes.publishIndexGeneration(new IndexPublicationRequest(id, id, 0, snapshot, "BTREE",
-                new IndexGenerationFormat("pangrova.index-file", 1, 0, IndexSerializer.ARTIFACT_FORMAT_SCHEMA_SHA256,
+                new IndexGenerationFormat(ScalarIndexArtifactFormat.ID, ScalarIndexArtifactFormat.MAJOR,
+                        ScalarIndexArtifactFormat.MINOR, ScalarIndexArtifactFormat.SCHEMA_SHA256,
                         columns.size() > 1 ? "unqualified-declared-projection"
                                 : "unqualified-source-writer"), 1, created, created.plusSeconds(1)));
     }

@@ -38,6 +38,7 @@ import org.pangrova.materialization.api.enums.MaterializationEventType;
 import org.pangrova.materialization.api.port.PlannedDefinition;
 import org.pangrova.materialization.api.port.PublicationResult;
 import org.pangrova.materialization.api.port.PublicationVerification;
+import org.pangrova.materialization.api.port.AttemptCommandIntent;
 import org.pangrova.materialization.api.port.PublishCommand;
 import org.pangrova.connector.api.materialization.ChangeProof;
 import org.pangrova.connector.api.enums.ChangeSetMode;
@@ -76,6 +77,7 @@ final class MaterializationAttemptExecutor {
             Principal requester,
             Map<String, String> sessionProperties,
             CommandId commandId,
+            AttemptCommandIntent intent,
             TriggerKind trigger,
             Optional<ScheduleClaim> scheduleClaim,
             RefreshResolution resolution) {
@@ -102,7 +104,7 @@ final class MaterializationAttemptExecutor {
                 .map(entry -> SourcePin.acquired(attemptId, entry.getKey(), entry.getValue(),
                         now.plus(sourcePinTtl)))
                 .toList();
-        ports.repository().reserveAttempt(attempt, generation, pins, capability,
+        ports.repository().reserveAttempt(attempt, generation, pins, capability, intent,
                 scheduleClaim, MaterializationEvents.of(MaterializationEventType.ATTEMPT_RESERVED,
                         object, requester, definition.definer(), commandId, Optional.of(attemptId),
                         Optional.of(generationId), "trigger=" + trigger + ", kind=" + kind, now));

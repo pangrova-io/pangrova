@@ -23,8 +23,8 @@ public final class CopyPreparation {
     private boolean cancelled;
     private Path draft;
     private boolean cleaningDraft;
-    private AutoCloseable sourceClient;
-    private boolean closingClient;
+    private final OwnedClient sourceClient = new OwnedClient("source");
+    private final OwnedClient destinationClient = new OwnedClient("destination");
 
     public CopyPreparation(StageResourceGrant grant, long deadline, Clock clock) {
         this.grant = Objects.requireNonNull(grant, "grant");
@@ -115,33 +115,53 @@ public final class CopyPreparation {
         }
     }
 
-    public synchronized void ownSourceClient(AutoCloseable client) {
-        if (sourceClient != null) throw new IllegalStateException("COPY preparation already owns a source client");
-        sourceClient = Objects.requireNonNull(client, "sourceClient");
-    }
+    public void ownSourceClient(AutoCloseable client) { sourceClient.own(client); }
+
+    /** An exact Stage producer owns its destination provider before its first possible write. */
+    public void ownDestinationClient(AutoCloseable client) { destinationClient.own(client); }
 
     /** Retries the exact client close, retaining ownership if it fails. */
-    public boolean cleanupSourceClient() throws IOException {
-        AutoCloseable owned;
-        synchronized (this) {
-            if (closingClient) return false;
-            owned = sourceClient;
-            if (owned == null) return true;
-            closingClient = true;
+    public boolean cleanupSourceClient() throws IOException { return sourceClient.cleanup(); }
+
+    /** The destination owner participates in the same actual joined-resource proof. */
+    public boolean cleanupDestinationClient() throws IOException { return destinationClient.cleanup(); }
+
+    private static final class OwnedClient {
+        private final String kind;
+        private AutoCloseable client;
+        private boolean closing;
+
+        OwnedClient(String kind) { this.kind = kind; }
+
+        synchronized void own(AutoCloseable value) {
+            if (client != null) throw new IllegalStateException("COPY preparation already owns a " + kind + " client");
+            client = Objects.requireNonNull(value, "client");
         }
-        boolean released = false;
-        try {
-            owned.close();
-            released = true;
-            return true;
-        } catch (Exception failure) {
-            throw new IOException("COPY source client cleanup failed", failure);
-        } finally {
+
+        boolean cleanup() throws IOException {
+            AutoCloseable owned;
             synchronized (this) {
-                if (released) sourceClient = null;
-                closingClient = false;
+                if (closing) return false;
+                owned = client;
+                if (owned == null) return true;
+                closing = true;
+            }
+            boolean released = false;
+            try {
+                owned.close();
+                released = true;
+                return true;
+            } catch (Exception failure) {
+                throw new IOException("COPY " + kind + " client cleanup failed", failure);
+            } finally {
+                synchronized (this) {
+                    if (released) client = null;
+                    closing = false;
+                }
             }
         }
+
+        synchronized boolean released() { return client == null && !closing; }
     }
 
     /** Attempts independent client and draft cleanup and preserves every failure. */
@@ -153,6 +173,13 @@ public final class CopyPreparation {
         } catch (IOException pending) {
             failure = pending;
         }
+        boolean destination = false;
+        try {
+            destination = cleanupDestinationClient();
+        } catch (IOException pending) {
+            if (failure == null) failure = pending;
+            else failure.addSuppressed(pending);
+        }
         boolean file = false;
         try {
             file = cleanupDraft();
@@ -161,11 +188,11 @@ public final class CopyPreparation {
             else failure.addSuppressed(pending);
         }
         if (failure != null) throw failure;
-        return client && file;
+        return client && destination && file;
     }
 
     public synchronized boolean resourcesReleased() {
-        return draft == null && !cleaningDraft && sourceClient == null && !closingClient;
+        return draft == null && !cleaningDraft && sourceClient.released() && destinationClient.released();
     }
 
     public synchronized void cancel() { cancelled = true; }

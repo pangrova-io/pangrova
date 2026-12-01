@@ -8,6 +8,7 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.filesystem.api.blob.ManagedFileCapabilitySigner;
 import org.pangrova.filesystem.api.blob.ManagedBlobStorage;
+import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.filesystem.s3.object.S3ObjectStoreAccessor;
 import org.pangrova.filesystem.s3.blob.S3BlobStorage;
@@ -59,6 +60,7 @@ class StageManagedFileCopyTest {
             try (exchange) {
                 var headers = exchange.getResponseHeaders();
                 if (exchange.getRequestURI().getPath().startsWith("/incoming/")) {
+                    assertThat(exchange.getRequestURI().getPath()).isEqualTo("/incoming/data/stage/a.png");
                     sourceQuery.set(exchange.getRequestURI().getRawQuery());
                     if (!"versionId=v1".equals(sourceQuery.get())) {
                         exchange.sendResponseHeaders(412, -1);
@@ -116,6 +118,7 @@ class StageManagedFileCopyTest {
             var stager = new VersionedCopyStager(managed, directory, 1024);
             var profile = new StorageProfile("profile", StorageType.S3, "incoming", "data/", "http://127.0.0.1:" + server.getAddress().getPort(),
                     "us-east-1", Map.of(), Map.of("path-style-access", "true"));
+            var sourceLocation = new ObjectLocation(profile, "data/stage");
             var entry = new StageImportManifest.Source("a.png", "v1", "\"old-etag\"", SOURCE.length);
             var manifest = new StageImportManifest(UUID.randomUUID(), "tenant", "alice", "execution",
                     UUID.randomUUID(), Instant.EPOCH, "profile", UUID.randomUUID(), 1, "table",
@@ -125,14 +128,13 @@ class StageManagedFileCopyTest {
                 @Override public void verified(StageImportManifest.VerifiedCopy receipt) { verified.set(receipt); }
             };
             historicEtag.set("\"different-etag\"");
-            assertThatThrownBy(() -> stager.stageManagedFile(() -> S3ObjectStoreAccessor.forScopedClient(client, profile), profile,
-                    "s3://incoming/data/a.png", manifest.copyScope(entry.sha256()), null,
+            assertThatThrownBy(() -> stager.stageManagedFile(() -> S3ObjectStoreAccessor.forScopedClient(client, profile), sourceLocation, manifest.copyScope(entry.sha256()), null,
                     "image/png", signer, sink, budget())).isInstanceOf(java.io.IOException.class)
                     .hasMessageContaining("ETag");
             assertThat(sourceReads.get()).isZero();
             assertThat(prepared.get()).isNull();
             historicEtag.set("\"old-etag\"");
-            var first = stager.stageManagedFile(() -> S3ObjectStoreAccessor.forScopedClient(client, profile), profile, "s3://incoming/data/a.png", manifest.copyScope(entry.sha256()),
+            var first = stager.stageManagedFile(() -> S3ObjectStoreAccessor.forScopedClient(client, profile), sourceLocation, manifest.copyScope(entry.sha256()),
                     null, "image/png", signer, sink, budget());
             assertThat(sourceQuery.get()).contains("versionId=v1");
             assertThat(sourceHeads.get()).isEqualTo(2);
@@ -142,18 +144,18 @@ class StageManagedFileCopyTest {
             assertThat(sourceReads.get()).isEqualTo(1);
             assertThat(managedWrites.get()).isEqualTo(1);
 
-            var recovered = stager.stageManagedFile(() -> S3ObjectStoreAccessor.forScopedClient(client, profile), profile, "s3://incoming/data/a.png", manifest.copyScope(entry.sha256()),
+            var recovered = stager.stageManagedFile(() -> S3ObjectStoreAccessor.forScopedClient(client, profile), sourceLocation, manifest.copyScope(entry.sha256()),
                     prepared.get(), "image/png", signer, sink, budget());
             assertThat(recovered).isEqualTo(first);
             assertThat(sourceReads.get()).isEqualTo(1);
 
             managedBody.set(null);
             missing.set(403);
-            assertThatThrownBy(() -> stager.stageManagedFile(() -> S3ObjectStoreAccessor.forScopedClient(client, profile), profile, "s3://incoming/data/a.png", manifest.copyScope(entry.sha256()),
+            assertThatThrownBy(() -> stager.stageManagedFile(() -> S3ObjectStoreAccessor.forScopedClient(client, profile), sourceLocation, manifest.copyScope(entry.sha256()),
                     prepared.get(), "image/png", signer, sink, budget())).isInstanceOf(java.io.IOException.class);
             assertThat(sourceReads.get()).isEqualTo(1);
             missing.set(404);
-            assertThat(stager.stageManagedFile(() -> S3ObjectStoreAccessor.forScopedClient(client, profile), profile, "s3://incoming/data/a.png", manifest.copyScope(entry.sha256()),
+            assertThat(stager.stageManagedFile(() -> S3ObjectStoreAccessor.forScopedClient(client, profile), sourceLocation, manifest.copyScope(entry.sha256()),
                     prepared.get(), "image/png", signer, sink, budget())).isEqualTo(first);
             assertThat(sourceReads.get()).isEqualTo(2);
         } finally {
@@ -185,6 +187,7 @@ class StageManagedFileCopyTest {
                 String query = exchange.getRequestURI().getRawQuery();
                 boolean source = exchange.getRequestURI().getPath().startsWith("/incoming/");
                 if (source && "HEAD".equals(method)) {
+                    assertThat(exchange.getRequestURI().getPath()).isEqualTo("/incoming/data/stage/large.pdf");
                     if (!"versionId=v1".equals(query)) throw new java.io.IOException("Unpinned source stat");
                     headers.set("Content-Length", Integer.toString(content.length));
                     headers.set("Last-Modified", "Wed, 21 Oct 2015 07:28:00 GMT");
@@ -195,6 +198,7 @@ class StageManagedFileCopyTest {
                     String range = exchange.getRequestHeaders().getFirst("Range");
                     (source ? sourceRanges : managedRanges).add(range);
                     if (source) {
+                        assertThat(exchange.getRequestURI().getPath()).isEqualTo("/incoming/data/stage/large.pdf");
                         if (!"versionId=v1".equals(query)) {
                             throw new java.io.IOException("Unpinned large source range");
                         }
@@ -263,6 +267,7 @@ class StageManagedFileCopyTest {
             var stager = new VersionedCopyStager(storage, directory, content.length);
             var profile = new StorageProfile("profile", StorageType.S3, "incoming", "data/", "http://127.0.0.1:" + server.getAddress().getPort(),
                     "us-east-1", Map.of(), Map.of("path-style-access", "true"));
+            var sourceLocation = new ObjectLocation(profile, "data/stage");
             var entry = new StageImportManifest.Source("large.pdf", "v1", "\"opaque-etag\"", content.length);
             var scope = new StageImportManifest.CopyScope("tenant", "profile", storage.backendIdentitySha256(), entry);
             var sink = new VersionedCopyStager.StageReceiptSink() {
@@ -274,14 +279,14 @@ class StageManagedFileCopyTest {
                 }
             };
             wrongVersion.set(true);
-            assertThatThrownBy(() -> stager.stageManagedFile(() -> S3ObjectStoreAccessor.forScopedClient(sdk, profile), profile, "s3://incoming/data/large.pdf", scope,
+            assertThatThrownBy(() -> stager.stageManagedFile(() -> S3ObjectStoreAccessor.forScopedClient(sdk, profile), sourceLocation, scope,
                     null, "application/pdf", signer, sink, largeBudget(content.length))).isInstanceOf(java.io.IOException.class);
             assertThat(prepared.get()).isNull();
             assertThat(opened.get()).isNull();
             sourceRanges.clear();
             wrongVersion.set(false);
             var budget = largeBudget(content.length);
-            var copied = stager.stageManagedFile(() -> S3ObjectStoreAccessor.forScopedClient(sdk, profile), profile, "s3://incoming/data/large.pdf", scope,
+            var copied = stager.stageManagedFile(() -> S3ObjectStoreAccessor.forScopedClient(sdk, profile), sourceLocation, scope,
                     null, "application/pdf", signer, sink, budget);
             assertThat(sourceRanges).containsExactly("bytes=0-8388607", "bytes=8388608-9437183");
             assertThat(managedRanges).containsExactlyElementsOf(sourceRanges);

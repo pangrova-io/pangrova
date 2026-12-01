@@ -42,6 +42,9 @@ import org.pangrova.materialization.api.domain.TargetLag;
 import org.pangrova.materialization.api.domain.TenantId;
 import org.pangrova.materialization.api.enums.TriggerKind;
 import org.pangrova.materialization.api.port.Clock;
+import org.pangrova.materialization.api.port.MaterializationEvent;
+import org.pangrova.materialization.api.port.PublishCommand;
+import org.pangrova.materialization.api.port.UnchangedCommandReceipt;
 import org.pangrova.materialization.api.port.DefinitionPlanner;
 import org.pangrova.materialization.api.port.ExecutionEngine;
 import org.pangrova.materialization.api.port.ExecutionRequest;
@@ -112,6 +115,41 @@ class MaterializationServiceLifecycleTest {
         assertThat(repeated.generation().definitionRevision()).isEqualTo(1);
         assertThat(execution.requests).hasSize(1);
         assertThat(repository.findDefinition(OBJECT, 2)).isEmpty();
+        var unchanged = repository.findMaterializationCommand(OBJECT.tenant(), new CommandId("create-2")).orElseThrow();
+        assertThat(unchanged).isInstanceOfSatisfying(UnchangedCommandReceipt.class,
+                receipt -> assertThat(receipt.generation()).isEqualTo(created.generation().id()));
+        var refreshed = service().refresh(new RefreshMaterialization(OBJECT, MaterializationTestFixtures.REQUESTER,
+                TriggerKind.MANUAL, new CommandId("refresh-new"), Optional.empty()));
+        assertThat(refreshed.generation().id()).isNotEqualTo(created.generation().id());
+        assertThat(service().create(create("SELECT id FROM orders", RefreshMode.FULL, Optional.empty(),
+                Optional.empty(), "create-2", true)).generation().id()).isEqualTo(created.generation().id());
+        assertThat(repository.findObject(OBJECT).orElseThrow().publishedGeneration()).contains(refreshed.generation().id());
+        assertThat(execution.requests).hasSize(2);
+    }
+
+    @Test
+    void sameCommandKeyRequiresOriginalCanonicalDefinitionAndOptions() {
+        var originalCommand = create("SELECT id, name FROM orders", RefreshMode.FULL, Optional.empty(),
+                Optional.of(new TargetLag(Duration.ofMinutes(5))), "exact-create", false);
+        var original = service().create(originalCommand);
+        assertThat(service().create(originalCommand).generation().id()).isEqualTo(original.generation().id());
+        assertThatThrownBy(() -> service().create(create("SELECT id FROM orders", RefreshMode.FULL,
+                Optional.empty(), originalCommand.targetLag(), "exact-create", false)))
+                .isInstanceOf(MaterializationException.class).hasMessageContaining("different or unknown original intent");
+        assertThatThrownBy(() -> service().create(create(originalCommand.definitionSql(), RefreshMode.FULL,
+                Optional.empty(), Optional.of(new TargetLag(Duration.ofMinutes(10))), "exact-create", false)))
+                .isInstanceOf(MaterializationException.class).hasMessageContaining("different or unknown original intent");
+        assertThatThrownBy(() -> service().createOrReplace(originalCommand))
+                .isInstanceOf(MaterializationException.class).hasMessageContaining("different or unknown original intent");
+        assertThat(execution.requests).hasSize(1);
+        assertThat(repository.findObject(OBJECT).orElseThrow().publishedGeneration()).contains(original.generation().id());
+        var later = service().refresh(new RefreshMaterialization(OBJECT, MaterializationTestFixtures.REQUESTER,
+                TriggerKind.MANUAL, new CommandId("exact-later"), Optional.empty()));
+        var replayed = service().create(originalCommand);
+        assertThat(replayed.generation().id()).isEqualTo(original.generation().id());
+        assertThat(replayed.object().publishedGeneration()).contains(later.generation().id());
+        assertThat(replayed.newlyPublished()).isFalse();
+        assertThat(execution.requests).hasSize(2);
     }
 
     @Test
@@ -188,6 +226,10 @@ class MaterializationServiceLifecycleTest {
         assertThat(repository.findDefinition(OBJECT, 2).orElseThrow().sql())
                 .isEqualTo("SELECT id, name FROM orders WHERE id > 10");
 
+        assertThatThrownBy(() -> service().createOrReplace(create("SELECT id FROM orders", RefreshMode.FULL,
+                Optional.empty(), Optional.empty(), "replace-1", false)))
+                .isInstanceOf(MaterializationException.class).hasMessageContaining("different or unknown original intent");
+        assertThat(execution.requests).hasSize(1);
         MaterializationOutcome published = service().createOrReplace(replacement);
 
         assertThat(published.newlyPublished()).isTrue();
@@ -255,7 +297,7 @@ class MaterializationServiceLifecycleTest {
     }
 
     @Test
-    void setRefreshModeRebuildsTheHeadBeforeApplyingTheNewConfiguration() {
+    void setRefreshModeRebuildsAndAppliesConfigurationInOneHeadRevision() {
         MaterializationOutcome created = service().create(create(
                 "SELECT id, name FROM orders", RefreshMode.FULL, Optional.empty(),
                 Optional.empty(), "create-1", false));
@@ -270,6 +312,9 @@ class MaterializationServiceLifecycleTest {
         assertThat(outcome.object().refreshMode()).isEqualTo(RefreshMode.INCREMENTAL);
         assertThat(outcome.object().incrementalStrategy()).contains(StrategyId.APPEND_ONLY);
         assertThat(created.object().refreshMode()).isEqualTo(RefreshMode.FULL);
+        assertThat(outcome.object().revision()).isEqualTo(created.object().revision() + 1);
+        assertThat(repository.findAttemptCommand(OBJECT.tenant(), new CommandId("mode-1")).orElseThrow()
+                .publication().orElseThrow().modeConfigurationApplied()).isTrue();
         assertThat(execution.requests).hasSize(2);
         assertThat(execution.requests.get(1).attempt().trigger()).isEqualTo(TriggerKind.REPAIR);
         assertThat(execution.requests.get(1).attempt().refreshKind())
@@ -319,7 +364,7 @@ class MaterializationServiceLifecycleTest {
     }
 
     @Test
-    void retryingARecordedRefreshModeChangeAppliesThePendingConfiguration() {
+    void interruptedModePublicationKeepsOldHeadAndExactRecoveryAppliesBoth() {
         MaterializationOutcome created = service().create(create(
                 "SELECT id, name FROM orders", RefreshMode.FULL, Optional.empty(),
                 Optional.empty(), "create-1", false));
@@ -329,16 +374,49 @@ class MaterializationServiceLifecycleTest {
                 RefreshMode.INCREMENTAL, Optional.of(StrategyId.APPEND_ONLY), commandId);
         repository.failNextHeaderUpdate();
         assertThatThrownBy(() -> service().setRefreshMode(command)).isInstanceOf(IllegalStateException.class);
-        var rebuilt = repository.findPublishedGeneration(OBJECT).orElseThrow();
-        assertThat(rebuilt.id()).isNotEqualTo(created.generation().id());
-        assertThat(repository.findAttemptCommand(OBJECT.tenant(), commandId).orElseThrow().publication()).isPresent();
+        assertThat(repository.findPublishedGeneration(OBJECT).orElseThrow().id()).isEqualTo(created.generation().id());
+        assertThat(repository.findAttemptCommand(OBJECT.tenant(), commandId).orElseThrow().publication()).isEmpty();
+
+        assertThatThrownBy(() -> service().setRefreshMode(new SetRefreshMode(OBJECT,
+                MaterializationTestFixtures.REQUESTER, RefreshMode.INCREMENTAL,
+                Optional.of(StrategyId.PARTITION_REPLACE), commandId)))
+                .isInstanceOf(MaterializationException.class).hasMessageContaining("different original refresh mode intent");
+        assertThat(repository.storedObject(OBJECT).orElseThrow().refreshMode()).isEqualTo(RefreshMode.FULL);
+        var attempt = repository.findActiveAttempt(OBJECT).orElseThrow();
+        var recovered = repository.findGenerationByAttempt(attempt.id()).orElseThrow();
+        repository.publish(new PublishCommand(OBJECT, recovered, attempt, attempt.evidence().orElseThrow(),
+                        attempt.fence()),
+                new MaterializationEvent(UUID.randomUUID().toString(), MaterializationEventType.GENERATION_PUBLISHED,
+                        OBJECT, Optional.of(commandId), Optional.of(attempt.id()), Optional.of(recovered.id()),
+                        Optional.empty(), attempt.requesting(), attempt.definer(), "recovered", runtime.now()));
 
         MaterializationOutcome outcome = service().setRefreshMode(command);
-
         assertThat(outcome.newlyPublished()).isFalse();
-        assertThat(outcome.generation().id()).isEqualTo(rebuilt.id());
+        assertThat(outcome.generation().id()).isEqualTo(recovered.id());
+        assertThat(outcome.object().revision()).isEqualTo(created.object().revision() + 1);
         assertThat(outcome.object().refreshMode()).isEqualTo(RefreshMode.INCREMENTAL);
         assertThat(outcome.object().incrementalStrategy()).contains(StrategyId.APPEND_ONLY);
+        assertThat(execution.requests).hasSize(2);
+    }
+
+    @Test
+    void unchangedModeReceiptNeverRevertsALaterConfiguration() {
+        var created = service().create(create("SELECT id, name FROM orders", RefreshMode.FULL,
+                Optional.empty(), Optional.empty(), "create-mode", false));
+        var noChange = new SetRefreshMode(OBJECT, MaterializationTestFixtures.REQUESTER, RefreshMode.FULL,
+                Optional.empty(), new CommandId("mode-no-work"));
+        assertThat(service().setRefreshMode(noChange).generation().id()).isEqualTo(created.generation().id());
+        assertThat(repository.findMaterializationCommand(OBJECT.tenant(), noChange.commandId()).orElseThrow())
+                .isInstanceOf(UnchangedCommandReceipt.class);
+        planner.kinds = Set.of(RefreshKind.FULL, RefreshKind.INCREMENTAL_APPEND_ONLY);
+        var newer = service().setRefreshMode(new SetRefreshMode(OBJECT, MaterializationTestFixtures.REQUESTER,
+                RefreshMode.INCREMENTAL, Optional.of(StrategyId.APPEND_ONLY), new CommandId("mode-new")));
+        assertThat(service().setRefreshMode(noChange).generation().id()).isEqualTo(created.generation().id());
+        assertThat(repository.findObject(OBJECT).orElseThrow().publishedGeneration()).contains(newer.generation().id());
+        assertThat(repository.findObject(OBJECT).orElseThrow().refreshMode()).isEqualTo(RefreshMode.INCREMENTAL);
+        assertThatThrownBy(() -> service().setRefreshMode(new SetRefreshMode(OBJECT, MaterializationTestFixtures.REQUESTER,
+                RefreshMode.INCREMENTAL, Optional.of(StrategyId.APPEND_ONLY), noChange.commandId())))
+                .isInstanceOf(MaterializationException.class).hasMessageContaining("different original refresh mode intent");
         assertThat(execution.requests).hasSize(2);
     }
 
@@ -484,6 +562,7 @@ class MaterializationServiceLifecycleTest {
     }
 
     private static final class MutablePlanner implements DefinitionPlanner {
+        @Override public String canonicalDefinitionSql(String sql) { return sql; }
 
         private SourceVector vector;
         private Set<RefreshKind> kinds;

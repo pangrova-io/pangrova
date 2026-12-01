@@ -99,6 +99,11 @@ public final class StageExactPublicationHttp {
         @Override public String toString() { return "StageExactSelected[redacted]"; }
     }
 
+    /** A current exact attempt may have no positively verified selection yet. */
+    public record SelectionState(Selected selected) {
+        @Override public String toString() { return "StageExactSelectionState[redacted]"; }
+    }
+
     /** Read-only proposed multipart state, without any historical custodian nonce. */
     public record MultipartState(Candidate candidate, long partBytes, int partCount, String uploadId,
                                  int acknowledgedPartCount, ExactObjectRevision completed) {

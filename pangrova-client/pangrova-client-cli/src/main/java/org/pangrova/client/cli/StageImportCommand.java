@@ -29,8 +29,6 @@ sealed interface StageImportCommand {
     String LIMIT = "--stage-source-limit";
     String TIMEOUT = "--stage-import-timeout";
     Set<String> OPTIONS = Set.of(ACTION, REQUEST, ID, OFFSET, LIMIT, TIMEOUT);
-    Set<String> CONNECTION = Set.of("--host", "--port", "--token", "--token-env", "--user", "--password",
-            "--ssl", "--ssl-trust-store", "--ssl-trust-store-password");
 
     // Accommodates the maximum typed source count and escaped path/version text in one bounded control file.
     long MAX_REQUEST_BYTES = 72L * 1024 * 1024;
@@ -82,7 +80,7 @@ sealed interface StageImportCommand {
     }
 
     private static void requireOnly(Map<String, String> params, String... actionOptions) {
-        var allowed = new java.util.HashSet<>(CONNECTION);
+        var allowed = new java.util.HashSet<>(PangrovaCli.CONNECTION_OPTIONS);
         allowed.add(ACTION);
         allowed.addAll(Set.of(actionOptions));
         for (String option : params.keySet()) {

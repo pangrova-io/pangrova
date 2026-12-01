@@ -39,10 +39,17 @@ atomic cross-provider transaction or evidence of an available read route.
 | One qualified source | Record and reconfirm the exact selection; retirement releases only its own hold. | Existing single-source strategies only. |
 | Two to sixteen sources | Atomically reserve all authorized intents; confirm and retire individual owners. A lost acknowledgement stays unresolved unless the connector can terminally fence that owner. | No publication, export or read. Independent split/replay and multi-source SQL still require separate qualification. |
 
-The ordinary query compiler can verify an exact, bounded source set. It rejects omitted,
-extra, repeated or substituted scans; each stage independently validates its subset against
-the same plan and the current tenant-visible catalog deployment. This is a read-safety
-primitive, not public multi-source SQL admission or a proof of deterministic row order.
+The Coordinator's internal qualification entry enrolls an explicitly declared set
+of two to sixteen exact snapshot selectors. It uses the same protected query
+compiler and durable source-member transaction as single-source enrollment, checks
+every source's current SELECT policy, and captures each catalog deployment and
+selected schema before verifying the exact physical selection. It rejects omitted,
+extra, repeated or substituted scans; each stage independently validates its subset
+against that plan. The canonical source order does not depend on caller JSON member
+order. Replaying the exact definition after an independent source commit retains
+its original version vector; substituting a different version is rejected. This
+is metadata enrollment and read-safety qualification, not public multi-source SQL
+admission, publication, execution, a read lease, or proof of deterministic row order.
 
 A failed connector operation never certifies the other sources. Cleanup waits for retention
 and read drain; an unavailable catalog does not prevent independent eligible owners from

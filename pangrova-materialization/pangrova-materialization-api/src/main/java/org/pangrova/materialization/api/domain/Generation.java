@@ -209,6 +209,24 @@ public record Generation(
         return withState(GenerationState.COLLECTED);
     }
 
+    /**
+     * Validates a command result without confusing a historical receipt with the current head.
+     * A new publication is always the exact current head; an earlier completed result retains
+     * its positive evidence but does not authorize reading a retired or collected table.
+     */
+    public void requirePublicationResult(MaterializationObject header, boolean newlyPublished) {
+        if (header == null || !object.equals(header.id()) || !incarnation.equals(header.incarnation())
+                || evidence.isEmpty() || publishedAt.isEmpty()
+                || (state != GenerationState.PUBLISHED && state != GenerationState.RETIRED
+                    && state != GenerationState.COLLECTED)) {
+            throw new IllegalArgumentException("command result must be an exact positively published generation");
+        }
+        if (newlyPublished && (state != GenerationState.PUBLISHED
+                || header.publishedGeneration().filter(id::equals).isEmpty())) {
+            throw new IllegalArgumentException("new publication must be the exact current published head");
+        }
+    }
+
     private Generation withState(GenerationState target) {
         return new Generation(id, object, incarnation, definitionRevision, producingAttempt, baseGeneration,
                 physicalTable, refreshKind, sourceVector, evidence, target, createdAt, publishedAt);

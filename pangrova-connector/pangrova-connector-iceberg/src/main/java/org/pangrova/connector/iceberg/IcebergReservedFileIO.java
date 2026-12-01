@@ -14,7 +14,7 @@ import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
-import org.pangrova.protocol.catalog.IcebergIssuedAppend;
+import org.pangrova.protocol.catalog.IcebergIssuedWrite;
 
 import java.io.IOException;
 import java.io.InvalidObjectException;
@@ -145,7 +145,7 @@ public final class IcebergReservedFileIO implements FileIO, IcebergExactInputFil
     }
 
     /** Worker adapter borrows the already-issued unique allocation; no journal fingerprint exists yet. */
-    static IcebergReservedFileIO openIssued(IcebergIssuedAppend allocation, ObjectLocation location,
+    static IcebergReservedFileIO openIssued(IcebergIssuedWrite allocation, ObjectLocation location,
             ObjectStoreAccessorProvider owner, Path spool, Limits limits) {
         Objects.requireNonNull(owner);
         try {

@@ -64,7 +64,25 @@ Stage Import Options:
   --stage-import-timeout <duration>
                            Await-only explicit deadline; no implicit cancellation
 
-Lifecycle actions cannot be combined with SQL batch or result-channel options.
+FILE Observation Options:
+  --file-action <metadata|stat|list>
+                           One authorized FILE observation (JSON stdout), no SQL execution
+  --file-kind <stages|volumes>
+  --file-catalog <name> --file-schema <name> --file-space <name>
+                           Exact logical FILE space identity
+  --file-path <relative>   Object path for metadata/stat
+  --file-prefix <relative> Listing prefix (default: root)
+  --file-page-size <n>     One bounded page, 1 through 1000 (default: 1000)
+  --file-page-token <token> Exact continuation from the prior page
+  --file-worker-origins <uri[,uri...]>
+                           Explicit reachable Worker HTTPS origins
+  --file-worker-ca <path> Independent Worker PEM trust roots
+  --file-allow-plain-http <true|false>
+                           Explicit development-only plaintext Worker (default: false)
+  --file-timeout <duration> Worker transfer deadline (default: 30s)
+  --file-chunk-bytes <n>   Bounded FILE data chunk, at most 8 MiB (default: 1 MiB)
+
+Standalone lifecycle and FILE actions cannot be combined with SQL batch or result-channel options.
 All options are passed through to PangrovaCli.
 
 Environment Variables:

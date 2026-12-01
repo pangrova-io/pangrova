@@ -13,6 +13,7 @@ import org.apache.iceberg.hadoop.HadoopCatalog;
 import org.apache.iceberg.hadoop.HadoopFileIO;
 import org.apache.iceberg.parquet.Parquet;
 import org.apache.iceberg.types.Types;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.api.io.TempDir;
@@ -103,6 +104,148 @@ class IndexDestructiveScalarRefreshIntegrationTest {
     private static final SchemaTableName RELATION = new SchemaTableName("db", "items");
 
     @TempDir Path directory;
+
+    @Test
+    void manifestMetadataMismatchRepairsCurrentAndPreventsForwardReuse() throws Exception {
+        var db = SharedPostgresContainer.migratedDataSource("scalar_manifest_integrity");
+        try (var catalog = new HadoopCatalog(new Configuration(), directory.resolve("manifest-wh").toUri().toString())) {
+            catalog.createNamespace(Namespace.of("db"));
+            var table = catalog.createTable(TableIdentifier.of("db", "items"),
+                    new Schema(Types.NestedField.required(1, "id", Types.LongType.get()),
+                            Types.NestedField.required(2, "region", Types.StringType.get())));
+            var first = dataFile(table, "first", "east", 3, 9);
+            table.newAppend().appendFile(first).commit();
+            var connector = new IcebergConnector("cat", catalog, new HadoopFileIO(new Configuration()), Set.of());
+            try (var fixture = new Fixture(db, connector, directory.resolve("manifest-indexes"))) {
+                String id = fixture.create("manifest_integrity");
+                var base = fixture.indexes.findIndex(id).orElseThrow();
+                var initial = fixture.mappings(id);
+                var pins = IndexSourceAuthority.forDescriptor(
+                        fixture.indexes, fixture.services, fixture.resolver, base).resolveSnapshotPinProvider();
+                var oldPins = pins.getSnapshotPinsForIndex("cat", "db", "items", id);
+                assertThat(oldPins).isNotEmpty();
+                corruptManifestDigest(db, id);
+                var damaged = fixture.indexes.findActiveIndexGeneration(id).orElseThrow();
+                try (var disabled = fixture.checker(false)) {
+                    disabled.checkAll();
+                }
+                var stale = fixture.indexes.findIndex(id).orElseThrow();
+                assertThat(stale.state()).isEqualTo(IndexState.STALE);
+                assertThat(stale.staleReason()).isEqualTo(IndexConsistencyChecker.CURRENT_COVERAGE_MISMATCH);
+                assertThat(fixture.indexes.findActiveIndexGeneration(id)).contains(damaged);
+                fixture.checker.checkAll();
+                var repaired = fixture.mappings(id);
+                assertThat(repaired.get(first.location()).indexFilePath())
+                        .isNotEqualTo(initial.get(first.location()).indexFilePath());
+                fixture.assertFreshArtifacts(id, "fresh_manifest_repair");
+
+                // The forward delta has an unchanged physical file, but the
+                // damaged base metadata cannot authorize copying that mapping.
+                corruptManifestDigest(db, id);
+                var second = dataFile(table, "second", "west", 4, 11);
+                table.newAppend().appendFile(second).commit();
+                var prior = fixture.indexes.findIndex(id).orElseThrow();
+                var oldPublication = fixture.indexes.findActiveIndexGeneration(id).orElseThrow();
+                var reservations = new java.util.concurrent.atomic.AtomicInteger();
+                var observedStore = (IndexMetadataStore) java.lang.reflect.Proxy.newProxyInstance(
+                        IndexMetadataStore.class.getClassLoader(), new Class<?>[] {IndexMetadataStore.class},
+                        (proxy, method, args) -> {
+                            if (method.getName().equals("beginIndexGeneration") && id.equals(args[0])
+                                    && reservations.incrementAndGet() == 2) {
+                                var parked = fixture.indexes.findIndex(id).orElseThrow();
+                                assertThat(parked.state()).isEqualTo(IndexState.STALE);
+                                assertThat(parked.staleReason())
+                                        .isEqualTo(IndexConsistencyChecker.CURRENT_COVERAGE_MISMATCH);
+                                assertThat(fixture.indexes.findActiveIndexGeneration(id)).contains(oldPublication);
+                            }
+                            try {
+                                return method.invoke(fixture.indexes, args);
+                            } catch (java.lang.reflect.InvocationTargetException failure) {
+                                throw failure.getCause();
+                            }
+                        });
+                try (var maintenance = fixture.checker(observedStore, true)) {
+                    maintenance.checkAll();
+                }
+                assertThat(reservations).hasValue(2);
+                assertThat(fixture.indexes.findIndex(id).orElseThrow().generation())
+                        .isEqualTo(prior.generation() + 1);
+                assertThat(fixture.mappings(id).get(first.location()).indexFilePath())
+                        .isNotEqualTo(repaired.get(first.location()).indexFilePath());
+                assertThat(fixture.indexes.getIndexFileMappings(id)).containsAll(initial.values())
+                        .containsAll(repaired.values());
+                assertThat(pins.getSnapshotPinsForIndex("cat", "db", "items", id)).containsAll(oldPins);
+                fixture.assertFreshArtifacts(id, "fresh_forward_manifest");
+                fixture.assertVisible(id, snapshot(table), List.of(3L, 9L, 4L, 11L), List.of(3L, 4L, 99L));
+            }
+        }
+    }
+
+    private static void corruptManifestDigest(DataSource db, String id) throws java.sql.SQLException {
+        try (var connection = db.getConnection();
+             var update = connection.prepareStatement(
+                     "UPDATE index_generation_manifests SET manifest_sha256=? WHERE index_id=? AND state='ACTIVE'")) {
+            update.setString(1, "b".repeat(64));
+            update.setString(2, id);
+            assertThat(update.executeUpdate()).isEqualTo(1);
+        }
+    }
+
+    @Test
+    void incompatibleCurrentEnvelopeRequiresFreshVerifiedReplacement() throws Exception {
+        var db = SharedPostgresContainer.migratedDataSource("scalar_unqualified_format");
+        try (var catalog = new HadoopCatalog(new Configuration(), directory.resolve("format-wh").toUri().toString())) {
+            catalog.createNamespace(Namespace.of("db"));
+            var table = catalog.createTable(TableIdentifier.of("db", "items"),
+                    new Schema(Types.NestedField.required(1, "id", Types.LongType.get()),
+                            Types.NestedField.required(2, "region", Types.StringType.get())));
+            var file = dataFile(table, "actual-source", "east", 3, 9);
+            table.newAppend().appendFile(file).commit();
+            var connector = new IcebergConnector("cat", catalog, new HadoopFileIO(new Configuration()), Set.of());
+            try (var fixture = new Fixture(db, connector, directory.resolve("format-indexes"))) {
+                String id = fixture.create("current_format");
+                var base = fixture.indexes.findIndex(id).orElseThrow();
+                var oldMappings = fixture.mappings(id);
+                var pins = IndexSourceAuthority.forDescriptor(
+                        fixture.indexes, fixture.services, fixture.resolver, base).resolveSnapshotPinProvider();
+                var oldPins = pins.getSnapshotPinsForIndex("cat", "db", "items", id);
+                assertThat(oldPins).isNotEmpty();
+                try (var connection = db.getConnection();
+                     var update = connection.prepareStatement(
+                             "UPDATE index_generation_manifests SET schema_sha256=? WHERE index_id=?")) {
+                    update.setString(1, "b".repeat(64));
+                    update.setString(2, id);
+                    assertThat(update.executeUpdate()).isEqualTo(1);
+                }
+                var incompatible = fixture.indexes.findActiveIndexGeneration(id).orElseThrow();
+                assertThat(incompatible.format().writerBuildId()).isEqualTo(
+                        org.pangrova.persistence.indexing.api.metadata.IndexGenerationFormat.EXACT_SCALAR_SELECTED_SOURCE_WRITER);
+                assertThat(fixture.indexes.findPublishedIndexCandidates(TENANT, "cat", "db", "items",
+                        snapshot(table), List.of("id"))).isEmpty();
+                assertThat(fixture.indexes.findReadyIndexesForColumns(TENANT, "cat", "db", "items",
+                        List.of("id"), false)).isEmpty();
+                try (var disabled = fixture.checker(false)) {
+                    disabled.checkAll();
+                }
+                var stale = fixture.indexes.findIndex(id).orElseThrow();
+                assertThat(stale.state()).isEqualTo(IndexState.STALE);
+                assertThat(stale.staleReason()).isEqualTo(IndexGenerationAdmission.EXACT_SCALAR_SOURCE_REQUIRED);
+                assertThat(fixture.indexes.findActiveIndexGeneration(id)).contains(incompatible);
+                fixture.checker.checkAll();
+                var repaired = fixture.indexes.findIndex(id).orElseThrow();
+                assertThat(repaired.state()).isEqualTo(IndexState.READY);
+                assertThat(repaired.generation()).isEqualTo(base.generation() + 1);
+                assertThat(fixture.indexes.findActiveIndexGeneration(id)).hasValueSatisfying(active ->
+                        assertThat(active.format().isExactScalar(repaired.indexType(), active.artifactType())).isTrue());
+                assertThat(fixture.mappings(id).get(file.location()).indexFilePath())
+                        .isNotEqualTo(oldMappings.get(file.location()).indexFilePath());
+                assertThat(fixture.indexes.getIndexFileMappings(id)).containsAll(oldMappings.values());
+                assertThat(pins.getSnapshotPinsForIndex("cat", "db", "items", id)).containsAll(oldPins);
+                fixture.assertFreshArtifacts(id, "fresh_current_format");
+                fixture.assertVisible(id, snapshot(table), List.of(3L, 9L), List.of(3L, 9L, 99L));
+            }
+        }
+    }
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})

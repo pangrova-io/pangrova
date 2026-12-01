@@ -6,18 +6,24 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.ai.control.feature.DatasetSourceHold;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadStrategy;
+import org.pangrova.common.text.Utf8Order;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.planner.analysis.AuthorizedRelation;
+import org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors;
 import org.pangrova.types.enums.PangrovaType;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Base64;
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /** Strict phase-one logical definition; no client-authored wire plans or physical object references. */
@@ -30,9 +36,33 @@ final class TrainingDatasetDefinitionValidator {
     private static final Set<String> DATASET_FIELDS = Set.of("source_snapshots", "source_query", "schema",
             "lineage", "retention_until_epoch_ms", "read_strategy");
 
-    record Definition(QualifiedTableName source, String snapshot, String query,
+    record SourceSelector(QualifiedTableName name, String snapshot) {
+        long snapshotId() {
+            return Long.parseLong(snapshot);
+        }
+
+        String plannerKey() {
+            return PlanningSnapshotSelectors.tableKey(name.catalog(), name.schema(), name.table());
+        }
+    }
+
+    record Definition(List<SourceSelector> sources, String query,
                       String schemaJson, String lineageJson, Instant retentionUntil, String canonicalJson,
-                      String sha256, ReadStrategy strategy) {}
+                      String sha256, ReadStrategy strategy) {
+        Definition {
+            sources = List.copyOf(sources);
+        }
+
+        SourceSelector primary() {
+            return sources.get(0);
+        }
+
+        Map<String, String> sourceSnapshots() {
+            var selectors = new java.util.LinkedHashMap<String, String>();
+            sources.forEach(source -> selectors.put(source.name().toString(), source.snapshot()));
+            return Map.copyOf(selectors);
+        }
+    }
 
     record OutputSchema(String base64, String sha256) {}
 
@@ -54,14 +84,17 @@ final class TrainingDatasetDefinitionValidator {
                 throw invalid("Dataset definition must contain only and all supported fields");
             }
             var strategy = strategy(root);
-            var selected = requireSource(root);
+            var selected = requireSources(root);
+            if (selected.size() > 1 && strategy != ReadStrategy.SNAPSHOT) {
+                throw invalid("Multi-source materialized Dataset is not qualified");
+            }
             String query = text(root, "source_query");
             requireSchema(root.path("schema"));
-            requireLineage(root.path("lineage"), selected.name());
+            requireLineage(root.path("lineage"), selected);
             Instant deadline = retentionDeadline(root.path("retention_until_epoch_ms"));
             JsonNode canonical = canonicalize(root);
             String canonicalJson = CanonicalJsonMapper.writeValueAsString(canonical);
-            return new Definition(selected.name(), selected.snapshot(), query,
+            return new Definition(selected, query,
                     canonical.path("schema").toString(),
                     canonical.path("lineage").toString(), deadline,
                     canonicalJson, Sha256Digests.sha256Hex(canonicalJson), strategy);
@@ -79,19 +112,37 @@ final class TrainingDatasetDefinitionValidator {
         }
     }
 
-    private record SourceSelector(QualifiedTableName name, String snapshot) {}
-
-    private static SourceSelector requireSource(JsonNode root) {
+    private static List<SourceSelector> requireSources(JsonNode root) {
         var sources = root.path("source_snapshots");
-        if (!sources.isObject() || sources.size() != 1) {
-            throw invalid("Phase-one Training Dataset requires one exact source snapshot");
+        if (!sources.isObject() || sources.isEmpty() || sources.size() > DatasetSourceHold.MAX_SOURCES) {
+            throw invalid("Dataset requires a bounded nonempty exact source version set");
         }
-        String sourceName = sources.fieldNames().next();
-        String[] parts = sourceName.split("\\.", -1);
-        if (parts.length != 3 || java.util.Arrays.stream(parts).anyMatch(String::isBlank)) {
-            throw invalid("Training Dataset source must be catalog.schema.table");
-        }
-        return new SourceSelector(new QualifiedTableName(parts[0], parts[1], parts[2]), text(sources, sourceName));
+        var selected = new ArrayList<SourceSelector>();
+        var plannerKeys = new HashSet<String>();
+        sources.fields().forEachRemaining(field -> {
+            String sourceName = field.getKey();
+            String[] parts = sourceName.split("\\.", -1);
+            if (parts.length != 3 || java.util.Arrays.stream(parts).anyMatch(String::isBlank)) {
+                throw invalid("Training Dataset source must be catalog.schema.table");
+            }
+            var selector = new SourceSelector(new QualifiedTableName(parts[0], parts[1], parts[2]),
+                    text(sources, sourceName));
+            long snapshot;
+            try {
+                snapshot = selector.snapshotId();
+            } catch (NumberFormatException malformed) {
+                throw invalid("Dataset snapshot token must be a canonical positive decimal");
+            }
+            if (snapshot <= 0 || !Long.toString(snapshot).equals(selector.snapshot())) {
+                throw invalid("Dataset snapshot token must be a canonical positive decimal");
+            }
+            if (!plannerKeys.add(selector.plannerKey())) {
+                throw invalid("Dataset source selectors collide in the authenticated planner");
+            }
+            selected.add(selector);
+        });
+        selected.sort((a, b) -> Utf8Order.compareUnsigned(a.name().toString(), b.name().toString()));
+        return List.copyOf(selected);
     }
 
     private static void requireSchema(JsonNode schema) {
@@ -106,7 +157,7 @@ final class TrainingDatasetDefinitionValidator {
         });
     }
 
-    private static void requireLineage(JsonNode lineage, QualifiedTableName source) {
+    private static void requireLineage(JsonNode lineage, List<SourceSelector> sources) {
         if (!lineage.isArray() || lineage.isEmpty()) {
             throw invalid("Training Dataset requires descriptive lineage; the server pins actual source identity");
         }
@@ -116,8 +167,8 @@ final class TrainingDatasetDefinitionValidator {
                 throw invalid("Training Dataset descriptive lineage must contain unique nonblank strings");
             }
         }
-        if (!entries.contains(source.toString())) {
-            throw invalid("Training Dataset lineage must include its exact declared source");
+        if (sources.stream().anyMatch(source -> !entries.contains(source.name().toString()))) {
+            throw invalid("Training Dataset lineage must include every exact declared source");
         }
     }
 
@@ -130,35 +181,42 @@ final class TrainingDatasetDefinitionValidator {
     }
 
     OutputSchema verifyCompiled(Definition definition, AuthorizedRelation relation) {
-        if (relation.sources().size() != 1
-                || !relation.sources().get(0).qualifiedName().equals(definition.source().toString())
-                || relation.outputNames().isEmpty()
+        var expected = definition.sourceSnapshots().keySet();
+        var observed = relation.sources().stream().map(source -> source.qualifiedName())
+                .collect(java.util.stream.Collectors.toSet());
+        if (relation.sources().size() != expected.size() || !observed.equals(expected)
+                || !relation.sourceSchemas().keySet().equals(expected) || relation.outputNames().isEmpty()
                 || new HashSet<>(relation.outputNames()).size() != relation.outputNames().size()) {
-            throw invalid("Training Dataset requires one authenticated source and unique output names");
+            throw invalid("Dataset requires the exact authenticated source set and unique output names");
         }
         try {
-            FeatureExportStageGraph.requireAdmitted(relation.stageGraph(), definition.source().toString());
-            if (definition.strategy() == ReadStrategy.SNAPSHOT
+            FeatureExportStageGraph.requireAdmitted(relation.stageGraph(), expected);
+            if (definition.strategy() == ReadStrategy.SNAPSHOT && expected.size() == 1
                     && (!relation.splitIndependent() || relation.stageGraph().stages().size() != 1
                         || !relation.stageGraph().transfers().isEmpty())) {
                 throw invalid("Snapshot Dataset requires a proven deterministic single-source projection/filter");
             }
-            JsonNode declared = CanonicalJsonMapper.readTree(definition.schemaJson());
-            if (declared.size() != relation.outputNames().size()) {
-                throw invalid("Training Dataset declared schema differs from compiled source");
-            }
-            for (int i = 0; i < relation.outputNames().size(); i++) {
-                String name = relation.outputNames().get(i);
-                if (name.isBlank() || !declared.has(name)
-                        || scalarType(text(declared, name)) != scalarType(relation.outputTypeNames().get(i))) {
-                    throw invalid("Training Dataset declared column differs from compiled output: " + name);
-                }
-            }
+            requireOutputSchema(definition, relation);
             var outputSchema = DurableTabularExportPlanner.trainingOutputSchema(relation);
             byte[] bytes = outputSchema.toByteArray();
             return new OutputSchema(Base64.getEncoder().encodeToString(bytes), Sha256Digests.sha256Hex(bytes));
         } catch (java.io.IOException | IllegalArgumentException invalidPlan) {
             throw invalid("Training Dataset source plan/schema is not an admitted Native export");
+        }
+    }
+
+    private static void requireOutputSchema(Definition definition, AuthorizedRelation relation)
+            throws java.io.IOException {
+        JsonNode declared = CanonicalJsonMapper.readTree(definition.schemaJson());
+        if (declared.size() != relation.outputNames().size()) {
+            throw invalid("Training Dataset declared schema differs from compiled source");
+        }
+        for (int i = 0; i < relation.outputNames().size(); i++) {
+            String name = relation.outputNames().get(i);
+            if (name.isBlank() || !declared.has(name)
+                    || scalarType(text(declared, name)) != scalarType(relation.outputTypeNames().get(i))) {
+                throw invalid("Training Dataset declared column differs from compiled output: " + name);
+            }
         }
     }
 

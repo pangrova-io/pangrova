@@ -11,6 +11,7 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Receipt;
 import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
 import org.pangrova.protocol.catalog.IcebergCatalogPublication;
+import org.pangrova.protocol.catalog.IcebergCatalogPublication.Operation;
 
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
@@ -40,8 +41,8 @@ final class JdbcIcebergCatalogPublication {
     record Accepted(String fingerprint, String baseUri, String uri, UUID metadataSlot, long sequence,
             long count, NativeWriteFinalization outcome) {}
 
-    record AppendInput(String schema, String parent, Member base, Map<String, Member> inventory, Accepted accepted) {
-        AppendInput {
+    record WriteInput(String schema, String parent, Member base, Map<String, Member> inventory, Accepted accepted) {
+        WriteInput {
             inventory = Map.copyOf(inventory);
         }
 
@@ -68,7 +69,7 @@ final class JdbcIcebergCatalogPublication {
     }
 
     /** Original input acquisition before any candidate SDK write; no sealing or visible catalog mutation. */
-    static AppendInput originalAppend(Connection c, WriteCommitEntry intent, SourceCatalogDeclaration declaration,
+    static WriteInput originalWrite(Connection c, WriteCommitEntry intent, SourceCatalogDeclaration declaration,
             CatalogWriteObjectReservation.Plan p, String baseUri) throws SQLException {
         String schema = sameCatalog(c, declaration);
         var accepted = accepted(c, p.fingerprint());
@@ -77,11 +78,12 @@ final class JdbcIcebergCatalogPublication {
                     || !accepted.outcome().equals(intent.publication())) {
                 throw new IllegalStateException("Iceberg replay differs from the exact accepted publication");
             }
-            return new AppendInput(schema, null, null, Map.of(), accepted);
+            return new WriteInput(schema, null, null, Map.of(), accepted);
         }
+        Operation.require(intent.writeMode(), p.baseSnapshot());
         if (intent.state() != WriteCommitState.PENDING || intent.publication() != null
-                || !"INSERT".equals(intent.writeMode()) || intent.copyFile() != null || intent.cdcSource() != null) {
-            throw new IllegalStateException("Iceberg exact append requires its original pending ordinary write");
+                || intent.copyFile() != null || intent.cdcSource() != null) {
+            throw new IllegalStateException("Iceberg exact publication requires its original pending ordinary write");
         }
 
         JdbcIcebergWorkerReceipts.requireVerified(c, intent, p);
@@ -100,12 +102,12 @@ final class JdbcIcebergCatalogPublication {
         var base = inventory.rows.get(baseUri);
         if (base == null) throw new IllegalStateException("Original Iceberg metadata is not retained");
         requirePointer(c, p, baseUri);
-        return new AppendInput(schema, parent, base, inventory.rows, null);
+        return new WriteInput(schema, parent, base, inventory.rows, null);
     }
 
     static Prepared prepare(Connection c, WriteCommitEntry intent, SourceCatalogDeclaration declaration,
             CatalogWriteObjectReservation.Plan p, IcebergCatalogPublication.Request request) throws SQLException {
-        var input = originalAppend(c, intent, declaration, p, request.baseMetadataUri());
+        var input = originalWrite(c, intent, declaration, p, request.baseMetadataUri());
         if (input.accepted() != null) {
             if (!input.accepted().uri().equals(request.metadataUri())) {
                 throw new IllegalStateException("Iceberg replay differs from the exact accepted publication");

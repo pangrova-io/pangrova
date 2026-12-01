@@ -1,7 +1,9 @@
 package org.pangrova.indexing.pruning;
 
 import org.junit.jupiter.api.Test;
+import org.pangrova.connector.api.index.predicate.CompositeEqual;
 import org.pangrova.connector.api.index.predicate.EqualTo;
+import org.pangrova.connector.api.index.predicate.OrPredicate;
 import org.pangrova.connector.api.index.predicate.InList;
 import org.pangrova.connector.api.index.predicate.IsNull;
 import org.pangrova.connector.api.index.predicate.RangeQuery;
@@ -41,6 +43,31 @@ class IndexSplitFilterContractTest {
         }
         assertThat(IndexSplitFilter.hasNativeBTreeContract(hint(List.of("value"),
                 new IsNull("value")))).isFalse();
+    }
+
+    @Test
+    void qualifiedCompositeOnlyMatchesTheCompleteOrderedTypedKey() {
+        var columns = List.of("first", "second", "third");
+        var tuple = new CompositeEqual(columns, List.of("text", 3, 7L));
+        var descriptor = hint(columns, tuple).descriptor();
+        var analyzer = new IndexPredicateAnalyzer();
+        var first = new EqualTo("first", "text");
+        var second = new EqualTo("second", 3);
+        var third = new EqualTo("third", 7L);
+        assertThat(analyzer.analyzeQualifiedComposite(List.of(third, first, second, first), List.of(descriptor)))
+                .containsExactly(hint(columns, tuple));
+        assertThat(IndexSplitFilter.hasNativeBTreeContract(hint(columns, tuple))).isTrue();
+        assertThat(IndexSplitFilter.hasNativeBTreeContract(hint(List.of("second", "first", "third"), tuple)))
+                .isFalse();
+        assertThat(analyzer.analyzeQualifiedComposite(List.of(first, second), List.of(descriptor))).isEmpty();
+        assertThat(analyzer.analyzeQualifiedComposite(List.of(first, second, third, new EqualTo("third", 8L)),
+                List.of(descriptor))).isEmpty();
+        assertThat(analyzer.analyzeQualifiedComposite(List.of(first, second, new EqualTo("third", 7.0)),
+                List.of(descriptor))).isEmpty();
+        assertThat(analyzer.analyzeQualifiedComposite(List.of(first, second,
+                new OrPredicate("third", List.of(third, new EqualTo("third", 8L)))), List.of(descriptor))).isEmpty();
+        assertThat(analyzer.analyze(List.of(first, second, third), List.of(descriptor)))
+                .noneMatch(IndexSplitFilter::hasNativeBTreeContract);
     }
 
     private static IndexHint hint(

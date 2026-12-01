@@ -40,6 +40,9 @@ public interface StageImportStore {
     /** Private active multipart channel under the same current originally issued Stage task. */
     StageExactMultipartPublication.ActiveReceiver activeExactMultipart(StageImportAccess.Request request,
             UserIdentity identity, ExecutionAnchor anchor);
+    /** Read-only positive exact selection under the current originally issued attempt, including joined replay. */
+    Optional<StageExactPublication.Selection> exactSelection(StageImportAccess.Request request, UserIdentity identity,
+            ExecutionAnchor anchor);
     /** Records actual managed readback and governed FILE mint proof. */
     StageImportManifest.VerifiedCopy verify(StageImportAccess.Request request, StageImportManifest.VerifiedCopy receipt,
             UserIdentity identity, ExecutionAnchor anchor);

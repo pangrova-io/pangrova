@@ -1,5 +1,7 @@
 package org.pangrova.metadata.file;
 
+import org.pangrova.common.file.StagePublicationMode;
+
 import org.flywaydb.core.Flyway;
 import org.flywaydb.core.api.MigrationVersion;
 import org.junit.jupiter.api.Test;
@@ -104,10 +106,10 @@ class StageImportLifecyclePostgresTest {
         var source = manifest.sources().get(0);
         var first = new StageImportAccess.Attempt(owner.executionId(), "task-one", "worker", "worker-domain",
                 "worker-i", owner.ownerId(), owner.ownerIncarnation(), owner.fencingToken(), 1,
-                System.currentTimeMillis() + 60_000, "a".repeat(64));
+                System.currentTimeMillis() + 60_000, "a".repeat(64), StagePublicationMode.GOVERNED_CONTENT);
         var second = new StageImportAccess.Attempt(owner.executionId(), "task-two", "worker", "worker-domain",
                 "worker-i", owner.ownerId(), owner.ownerIncarnation(), owner.fencingToken(), 1,
-                System.currentTimeMillis() + 60_000, "a".repeat(64));
+                System.currentTimeMillis() + 60_000, "a".repeat(64), StagePublicationMode.GOVERNED_CONTENT);
         var ticket = store.issue(manifest.importId(), manifest.sha256(), source.sha256(), first, USER, owner);
         assertThat(store.openAttempts(manifest.importId(), manifest.sha256(), USER, owner)).containsExactly(first);
         assertThatThrownBy(() -> store.issue(manifest.importId(), manifest.sha256(), source.sha256(),
@@ -142,7 +144,7 @@ class StageImportLifecyclePostgresTest {
         var source = manifest.sources().get(0);
         var first = new StageImportAccess.Attempt(owner.executionId(), "task-one", "worker", "worker-domain",
                 "worker-i", owner.ownerId(), owner.ownerIncarnation(), owner.fencingToken(), 1,
-                System.currentTimeMillis() + 60_000, "a".repeat(64));
+                System.currentTimeMillis() + 60_000, "a".repeat(64), StagePublicationMode.GOVERNED_CONTENT);
         var request = new StageImportAccess.Request(manifest.importId(), manifest.sha256(), source.sha256(), first,
                 store.issue(manifest.importId(), manifest.sha256(), source.sha256(), first, USER, owner));
         store.redeem(request, USER, owner);
@@ -167,7 +169,7 @@ class StageImportLifecyclePostgresTest {
                 .hasMessageContaining("multipart transfer remains unresolved");
         var second = new StageImportAccess.Attempt(owner.executionId(), "task-two", "worker", "worker-domain",
                 "worker-i", owner.ownerId(), owner.ownerIncarnation(), owner.fencingToken(), 1,
-                System.currentTimeMillis() + 60_000, "b".repeat(64), true);
+                System.currentTimeMillis() + 60_000, "b".repeat(64), StagePublicationMode.GOVERNED_CONTENT, true);
         var cleanup = new StageImportAccess.Request(manifest.importId(), manifest.sha256(), source.sha256(), second,
                 store.issue(manifest.importId(), manifest.sha256(), source.sha256(), second, USER, owner));
         store.redeem(cleanup, USER, owner);
@@ -211,7 +213,7 @@ class StageImportLifecyclePostgresTest {
 
         var cleanup = new StageImportAccess.Attempt(owner.executionId(), "cleanup", "worker", "worker-domain",
                 "worker-i", owner.ownerId(), owner.ownerIncarnation(), owner.fencingToken(), 1,
-                System.currentTimeMillis() + 60_000, "b".repeat(64), true);
+                System.currentTimeMillis() + 60_000, "b".repeat(64), StagePublicationMode.GOVERNED_CONTENT, true);
         var cleanupRequest = new StageImportAccess.Request(manifest.importId(), manifest.sha256(),
                 request.sourceSha256(), cleanup,
                 store.issue(manifest.importId(), manifest.sha256(), request.sourceSha256(), cleanup, USER, owner));
@@ -692,7 +694,7 @@ class StageImportLifecyclePostgresTest {
             ExecutionAnchor owner, String task) {
         var attempt = new StageImportAccess.Attempt(owner.executionId(), task, "worker", "worker-domain", "worker-i",
                 owner.ownerId(), owner.ownerIncarnation(), owner.fencingToken(), 1, System.currentTimeMillis() + 60_000,
-                "a".repeat(64));
+                "a".repeat(64), StagePublicationMode.GOVERNED_CONTENT);
         String source = manifest.sources().get(0).sha256();
         var request = new StageImportAccess.Request(manifest.importId(), manifest.sha256(), source, attempt,
                 store.issue(manifest.importId(), manifest.sha256(), source, attempt, USER, owner));
@@ -721,7 +723,7 @@ class StageImportLifecyclePostgresTest {
         var source = manifest.sources().get(0);
         var attempt = new StageImportAccess.Attempt(anchor.executionId(), "task-" + child, "worker", "worker-domain",
                 "worker-i", anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken(), 1,
-                System.currentTimeMillis() + 60_000, "a".repeat(64));
+                System.currentTimeMillis() + 60_000, "a".repeat(64), StagePublicationMode.GOVERNED_CONTENT);
         var ticket = store.issue(manifest.importId(), manifest.sha256(), source.sha256(), attempt, USER, anchor);
         var request = new StageImportAccess.Request(manifest.importId(), manifest.sha256(), source.sha256(),
                 attempt, ticket);
@@ -779,9 +781,11 @@ class StageImportLifecyclePostgresTest {
                 StageImportManifest.VerifiedCopy r) {
             if (!verified) throw new IllegalStateException("no readback proof");
         }
-        @Override public void requireJoined(Connection c, StageImportManifest m, StageImportAccess.Attempt a,
+        @Override public java.util.Optional<StageImportAccess.JoinedExactPublication> requireJoined(
+                Connection c, StageImportManifest m, StageImportAccess.Attempt a, String sourceSha256,
                 byte[] result, boolean succeeded) {
             if (!joined) throw new IllegalStateException("no joined worker proof");
+            return java.util.Optional.empty();
         }
         @Override public void requirePredecessorDrained(Connection c, StageImportManifest m,
                 StageImportAccess.Attempt a, byte[] drain) {

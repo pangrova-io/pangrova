@@ -132,9 +132,7 @@ class IndexCommitHandlerStatisticsTest {
         var processed = new AtomicInteger();
         env.handler.registerDurableCommitProcessor(event -> processed.incrementAndGet());
 
-        var format = new IndexGenerationFormat(IndexSerializer.ARTIFACT_FORMAT_ID,
-                IndexSerializer.ARTIFACT_FORMAT_MAJOR_VERSION, IndexSerializer.ARTIFACT_FORMAT_MINOR_VERSION,
-                IndexSerializer.ARTIFACT_FORMAT_SCHEMA_SHA256, IndexGenerationFormat.EXACT_SCALAR_SELECTED_SOURCE_WRITER);
+        var format = IndexGenerationFormat.currentScalar();
         for (String snapshot : List.of("1", "2")) {
             var descriptor = new IndexDescriptor(
                     "index-1", "test-index", "cat", "sch", "tbl", List.of("col1"),

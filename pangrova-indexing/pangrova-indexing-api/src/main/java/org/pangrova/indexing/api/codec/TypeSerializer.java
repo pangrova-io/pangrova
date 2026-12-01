@@ -11,7 +11,8 @@ import org.pangrova.common.api.annotation.Experimental;
  * for the duration of the call; returned data must not depend on subsequent input
  * mutation. Malformed or unsupported payloads must throw, never synthesize an
  * empty successful index. This contract owns only the type payload; the codec
- * module owns the versioned envelope and checksum.</p>
+ * module implements the versioned envelope and checksum under the shared
+ * {@link ScalarIndexArtifactFormat} identity.</p>
  *
  * @param <T> the concrete IndexData type
  */

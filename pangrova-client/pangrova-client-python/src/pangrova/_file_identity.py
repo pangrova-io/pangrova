@@ -5,13 +5,13 @@ from __future__ import annotations
 _MAX_IDENTITY_BYTES = 4096
 
 
-def bounded_identity_text(value: object) -> bool:
+def bounded_identity_text(value: object, *, max_bytes: int = _MAX_IDENTITY_BYTES) -> bool:
     # Java String.isBlank does not classify nonbreaking space characters as blank.
     if (type(value) is not str or not value
             or all(c.isspace() and c not in "\u00a0\u2007\u202f" for c in value)):
         return False
     try:
-        return (len(value.encode("utf-8")) <= _MAX_IDENTITY_BYTES
+        return (len(value.encode("utf-8")) <= max_bytes
                 and not any(ord(c) <= 31 or 127 <= ord(c) <= 159 for c in value))
     except UnicodeEncodeError:
         return False

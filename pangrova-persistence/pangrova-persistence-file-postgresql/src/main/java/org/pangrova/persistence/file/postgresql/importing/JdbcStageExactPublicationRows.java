@@ -2,11 +2,13 @@ package org.pangrova.persistence.file.postgresql.importing;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.util.Optional;
 import java.util.UUID;
 
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.file.api.importing.StageExactPublication;
+import org.pangrova.file.api.importing.StageImportAccess;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.security.api.exception.AccessDeniedException;
 
@@ -177,6 +179,64 @@ final class JdbcStageExactPublicationRows {
             insert.executeUpdate();
         }
         return selected(connection, manifest, reservation);
+    }
+
+    record JoinedCandidate(UUID candidatePublicationId, StageExactPublication.Selection selected) {}
+
+    /** Re-observe the exact current candidate's original ACK/readback and its durable retained CAS winner. */
+    static Optional<JoinedCandidate> selectedForAttempt(Connection connection,
+            StageImportManifest manifest, String nonce, StageImportManifest.CopyReceipt receipt,
+            StageImportAccess.OriginalIssuance issued) throws SQLException {
+        try (var query = connection.prepareStatement("""
+                SELECT r.publication_id,r.provider,r.scope_sha256,r.object_key,r.content_bytes,r.transfer_kind
+                FROM stage_import_exact_publication_reservations r
+                JOIN stage_import_exact_publication_acks a USING(publication_id)
+                JOIN stage_import_exact_publication_verifications v USING(publication_id)
+                WHERE r.import_id=? AND r.source_sha256=? AND r.tenant_id=? AND r.blob_tenant_scope=?
+                    AND r.content_sha256=? AND r.content_bytes=? AND r.backend_sha256=?
+                    AND v.content_sha256=r.content_sha256
+                    AND ((r.transfer_kind='SINGLE' AND r.origin_nonce_sha256=?)
+                       OR (r.transfer_kind='MULTIPART' AND stage_exact_multipart_head(r.publication_id)=?))
+                    AND NOT EXISTS(SELECT 1 FROM stage_import_copy_root_retirements t WHERE t.import_id=r.import_id)
+                """)) {
+            query.setObject(1, manifest.importId());
+            query.setString(2, receipt.sourceSha256());
+            query.setString(3, manifest.tenantId());
+            query.setString(4, receipt.object().tenantScope());
+            query.setString(5, receipt.object().checksum());
+            query.setLong(6, receipt.object().size());
+            query.setString(7, receipt.backendSha256());
+            query.setString(8, nonce);
+            query.setString(9, nonce);
+            try (var rows = query.executeQuery()) {
+                if (!rows.next()) return Optional.empty();
+                UUID id = rows.getObject(1, UUID.class);
+                var target = new ExactObjectRevision.Target(StorageType.valueOf(rows.getString(2)),
+                        rows.getString(3), rows.getString(4), rows.getLong(5));
+                var reservation = new StageExactPublication.Reservation(id, receipt,
+                        StageExactPublication.publicationPath(id, receipt), target,
+                        StageExactPublication.TransferKind.valueOf(rows.getString(6)));
+                if (rows.next()) throw denied();
+                JdbcStageOriginalReceipts.requireActive(connection, reservation, nonce, issued);
+                return Optional.of(new JoinedCandidate(id, selected(connection, manifest, reservation)));
+            }
+        }
+    }
+
+    /** Closes the exact positive witness in the same transaction as the validated canonical Worker result. */
+    static void join(Connection connection, String nonce, JoinedCandidate candidate, String resultSha256)
+            throws SQLException {
+        try (var insert = connection.prepareStatement("""
+                INSERT INTO stage_import_exact_joined_selections
+                    (nonce_sha256,candidate_publication_id,selected_publication_id,closed_result_sha256)
+                VALUES(?,?,?,?)
+                """)) {
+            insert.setString(1, nonce);
+            insert.setObject(2, candidate.candidatePublicationId());
+            insert.setObject(3, candidate.selected().publicationId());
+            insert.setString(4, resultSha256);
+            if (insert.executeUpdate() != 1) throw denied();
+        }
     }
 
     // The original prepared root is permanent under V187 and excluded from retirement by V200.

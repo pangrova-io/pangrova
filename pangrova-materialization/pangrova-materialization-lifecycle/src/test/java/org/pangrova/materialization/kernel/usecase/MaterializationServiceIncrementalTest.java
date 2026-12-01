@@ -314,6 +314,7 @@ class MaterializationServiceIncrementalTest {
     }
 
     private static final class MutablePlanner implements DefinitionPlanner {
+        @Override public String canonicalDefinitionSql(String sql) { return sql; }
 
         private SourceVector vector;
         private Set<RefreshKind> kinds;

@@ -12,6 +12,25 @@ public final class IcebergCatalogPublication {
 
     private IcebergCatalogPublication() {}
 
+    /** Qualified logical mutation of the original journal intent, not a provider write permission. */
+    public enum Operation {
+        APPEND, WHOLE_TABLE_OVERWRITE;
+
+        /** Resolve only a qualified logical operation from the original, fenced write intent. */
+        public static Operation require(String writeMode, long baseSnapshot) {
+            return switch (writeMode) {
+                case "INSERT" -> APPEND;
+                case "OVERWRITE" -> {
+                    if (baseSnapshot <= 0) {
+                        throw new IllegalArgumentException("Exact Iceberg overwrite needs an accepted parent snapshot");
+                    }
+                    yield WHOLE_TABLE_OVERWRITE;
+                }
+                default -> throw new IllegalArgumentException("Unqualified exact Iceberg publication operation");
+            };
+        }
+    }
+
     /** Both locations are exact provider-version members, not names inferred from a current listing. */
     public record Request(String baseMetadataUri, String metadataUri) {
         public Request {

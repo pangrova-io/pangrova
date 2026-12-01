@@ -2,7 +2,6 @@ package org.pangrova.coordinator.indexing.lifecycle;
 
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
-import org.pangrova.persistence.indexing.api.metadata.IndexGenerationFormat;
 import org.pangrova.persistence.indexing.api.metadata.IndexGenerationManifest;
 import org.pangrova.protocol.capability.BuiltInCapabilityCatalog;
 import org.pangrova.protocol.constants.BuiltInCapabilityIdentifiers;
@@ -19,7 +18,8 @@ final class IndexGenerationAdmission {
 
     static Optional<String> incompatibility(IndexDescriptor descriptor, IndexGenerationManifest active) {
         var format = active.format();
-        if (!IndexGenerationFormat.permitsScalarSource(descriptor, format.writerBuildId())) {
+        if (!descriptor.indexType().requiresNativeArtifact()
+                && !format.isExactScalar(descriptor.indexType(), active.artifactType())) {
             return Optional.of(EXACT_SCALAR_SOURCE_REQUIRED);
         }
         if (BuiltInCapabilityIdentifiers.DISKANN_ARTIFACT_FORMAT_ID.equals(format.formatId())) {

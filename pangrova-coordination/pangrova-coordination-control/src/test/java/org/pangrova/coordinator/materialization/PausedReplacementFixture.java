@@ -24,6 +24,8 @@ import org.pangrova.connector.iceberg.IcebergMaterializationSourceProvider;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
 import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
 import org.pangrova.coordinator.task.TestConnectorQuery;
+import org.pangrova.materialization.api.port.AttemptCommandIntent;
+import org.pangrova.materialization.api.domain.TargetLag;
 import org.pangrova.materialization.api.domain.AttemptId;
 import org.pangrova.materialization.api.domain.CommandId;
 import org.pangrova.materialization.api.domain.DefinitionFingerprint;
@@ -34,7 +36,7 @@ import org.pangrova.materialization.api.domain.PartitionAlignment;
 import org.pangrova.materialization.api.domain.PhysicalTableRef;
 import org.pangrova.materialization.api.domain.ScheduleClaim;
 import org.pangrova.materialization.api.enums.AttemptState;
-import org.pangrova.materialization.api.enums.DefinitionChange;
+import org.pangrova.materialization.api.port.DefinitionChange;
 import org.pangrova.materialization.api.enums.GenerationState;
 import org.pangrova.materialization.api.enums.MaterializationEventType;
 import org.pangrova.materialization.api.enums.ObjectState;
@@ -56,6 +58,7 @@ import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAncho
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.security.policy.authorization.DynamicRbacAccessControl;
+import org.pangrova.testing.testkit.postgres.JdbcMutationFault;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -94,8 +97,25 @@ final class PausedReplacementFixture {
             var pending = suspended.withReplacement(definition.revision(), RefreshMode.FULL, Optional.empty(),
                     definition.definer(), suspended.revision(), Instant.now());
             var command = CommandId.random();
-            repository.replaceDefinition(definition, pending, suspended.revision(), command, DefinitionChange.REPLACE,
+            var newLag = new TargetLag(Duration.ofMinutes(10));
+            var replacement = new DefinitionChange.Replace(
+                    AffectedKeyInsertReadFenceIntegrationTest.definitionIntent(pending, definition, Optional.of(newLag),
+                            AttemptCommandIntent.DefinitionOperation.CREATE_OR_REPLACE));
+            if (mode == MaterializationRuntimeQualification.PAUSED_REPLACEMENT_DIRECT) {
+                var beforeSchedule = repository.findSchedule(header.id()).orElseThrow();
+                var failing = new JdbcMaterializationRepository(JdbcMutationFault.afterMutation(fixture.db(),
+                        "INSERT INTO materialization.events", new java.sql.SQLException("after replacement event"), null));
+                assertThatThrownBy(() -> failing.replaceDefinition(definition, pending, suspended.revision(),
+                        command, replacement, event(MaterializationEventType.OBJECT_ALTERED, header.id())))
+                        .isInstanceOf(MaterializationException.class);
+                assertThat(repository.findObject(header.id())).contains(suspended);
+                assertThat(repository.findDefinition(header.id(), definition.revision())).isEmpty();
+                assertThat(repository.findAttemptCommand(header.id().tenant(), command)).isEmpty();
+                assertThat(repository.findSchedule(header.id())).contains(beforeSchedule);
+            }
+            repository.replaceDefinition(definition, pending, suspended.revision(), command, replacement,
                     event(MaterializationEventType.OBJECT_ALTERED, header.id()));
+            assertThat(repository.findSchedule(header.id()).orElseThrow().targetLag()).contains(newLag);
             verifyHead(repository, fixture, old, ObjectState.SUSPENDED, ScheduleState.SUSPENDED);
             MaterializationStatusFixture.pending(fixture, old, access, Optional.empty(), false);
             var committed = commit(fixture, repository, provider, pending, definition, destination, epoch, access, command, Optional.empty());
@@ -127,6 +147,15 @@ final class PausedReplacementFixture {
             JdbcMaterializationRepository repository, IcebergMaterializationSourceProvider provider,
             MaterializationObject pending, DefinitionRevision definition, PhysicalTableRef destination,
             long epoch, DynamicRbacAccessControl access, CommandId command, Optional<ScheduleClaim> claim) throws Exception {
+        return commit(fixture, repository, provider, pending, definition, destination, epoch, access, command, claim,
+                Optional.empty());
+    }
+
+    static Committed commit(AffectedKeyInsertReadFenceIntegrationTest.Fixture fixture,
+            JdbcMaterializationRepository repository, IcebergMaterializationSourceProvider provider,
+            MaterializationObject pending, DefinitionRevision definition, PhysicalTableRef destination,
+            long epoch, DynamicRbacAccessControl access, CommandId command, Optional<ScheduleClaim> claim,
+            Optional<AttemptCommandIntent> requestedIntent) throws Exception {
         String tenant = pending.id().tenant().value();
         var id = AttemptId.random();
         var snapshot = provider.describeAffectedKeySelected(SOURCE, tenant, fixture.selected("raw", "events"),
@@ -135,7 +164,8 @@ final class PausedReplacementFixture {
         try {
             var reserved = AffectedKeyInsertReadFenceIntegrationTest.reserve(repository, fixture, pending,
                     definition, id, target, Optional.empty(), destination,
-                    new AffectedKeyInsertReadFenceIntegrationTest.ReservationFence(epoch, UUID.randomUUID().toString(), claim, command),
+                    new AffectedKeyInsertReadFenceIntegrationTest.ReservationFence(
+                            epoch, UUID.randomUUID().toString(), claim, command, requestedIntent),
                     List.of(target));
             assertThat(reserved.attempt().baseObjectRevision()).isEqualTo(pending.revision());
             var plan = new FullRefreshStrategyFactory().create().plan(new RefreshContext(definition, Optional.empty(),

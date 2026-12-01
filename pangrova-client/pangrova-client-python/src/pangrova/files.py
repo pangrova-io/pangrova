@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import io
 import json
@@ -487,7 +487,7 @@ class FileClient:
         return FilePage(tuple(entries), token)
 
     def delete(self, version: FileVersion) -> None:
-        """Explicit conditional delete; no path-only delete or automatic replay."""
+        """Delete an observed exact version; no replay or claim that all key history was removed."""
         if not isinstance(version, FileVersion):
             raise TypeError("An observed FileVersion is required")
         grant = self._grant(version.location, "delete")
@@ -510,13 +510,16 @@ class FileClient:
         try:
             parsed = urlsplit(url)
             if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
-                    or parsed.password is not None or parsed.fragment or any(c.isspace() for c in url)):
+                    or parsed.password is not None or parsed.fragment
+                    or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url)
+                    or parsed.port is not None and not 1 <= parsed.port <= 65535):
                 raise ValueError("Invalid provider URL")
             expiry = _epoch_ms(integer(body.get("expiresAtEpochMillis"), "provider URL expiry"), "provider URL expiry")
         except ValueError as exc:
             raise ProtocolError("Invalid provider URL receipt") from exc
-        if expiry <= datetime.now(timezone.utc):
-            raise ProtocolError("Presigned URL expired")
+        received = datetime.now(timezone.utc)
+        if not received < expiry <= received + timedelta(seconds=ttl_seconds):
+            raise ProtocolError("Presigned URL expiry differs from the requested lifetime")
         return ProviderUrl(url, location, mode, expiry)
 
     def stage_url(self, location: FileLocation) -> str:
@@ -528,13 +531,24 @@ class FileClient:
         url = text(body.get("url"), "Stage URL")
         try:
             parsed = urlsplit(url)
-            origin = parsed.scheme + "://" + parsed.netloc
-            if (origin != self._client._rest.origin or parsed.fragment or parsed.username is not None
-                    or parsed.password is not None or not parsed.path.startswith("/v1/stage-files/")
-                    or parse_qs(parsed.query, strict_parsing=True) != {"path": [location.path]}):
+            requested = urlsplit(self._client._rest.origin)
+            def origin(value):
+                if value.scheme not in ("https", "http") or not value.hostname:
+                    raise ValueError("Invalid HTTP origin")
+                port = value.port if value.port is not None else (443 if value.scheme == "https" else 80)
+                if not 1 <= port <= 65535:
+                    raise ValueError("Invalid HTTP origin port")
+                return value.scheme, value.hostname.lower(), port
+            if (origin(parsed) != origin(requested) or parsed.fragment or parsed.username is not None
+                    or parsed.password is not None or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url)
+                    or not parsed.path.startswith("/v1/stage-files/")
+                    or parse_qs(parsed.query, strict_parsing=True, keep_blank_values=True, errors="strict")
+                    != {"path": [location.path]}):
                 raise ValueError("Invalid Stage URL")
-            UUID(parsed.path.removeprefix("/v1/stage-files/"))
-        except ValueError as exc:
+            identity = parsed.path.removeprefix("/v1/stage-files/")
+            if str(UUID(identity)) != identity:
+                raise ValueError("Invalid Stage URL identity")
+        except (ValueError, UnicodeError) as exc:
             raise ProtocolError("Stage URL differs from requested Coordinator and object") from exc
         return url
 
@@ -679,7 +693,7 @@ class FileClient:
         """
         if type(total_bytes) is not int or not 0 < total_bytes <= _MAX_PART_BYTES * _MAX_PARTS:
             raise ValueError("Upload size must be positive and within the multipart cohort bound")
-        if type(content_type) is not str or not content_type.strip() or len(content_type) > 255:
+        if not bounded_identity_text(content_type, max_bytes=255):
             raise ValueError("An explicit content type is required")
         grant = self._grant(location, "write")
         result = self._control(grant, "multipart/begin",
@@ -721,11 +735,13 @@ class FileClient:
         """Send one sequential part from a seekable source, with bounded reads.
 
         The callback must durably persist intent before each request and the
-        accepted receipt before advancing. A bound source manifest also checks
-        the SHA-256 of the actual streamed part before recording acceptance.
-        Unbound legacy receipts verify length only. No implicit retry after ambiguity.
+        accepted receipt before advancing. A source manifest is mandatory;
+        verify the SHA-256 of the actual streamed part before recording acceptance.
+        No implicit retry after ambiguity.
         """
         receipt.require_active()
+        if receipt.source_manifest is None:
+            raise ValueError("A bound source manifest is required before uploading a part")
         if receipt.accepted_bytes >= receipt.total_bytes:
             raise ValueError("All multipart bytes are already acknowledged")
         if not source.seekable() or source.tell() != receipt.accepted_bytes:
@@ -738,8 +754,7 @@ class FileClient:
             raise ValueError("Source size differs from the exact declared upload length")
         part_number = len(receipt.parts) + 1
         length = min(receipt.part_size, receipt.total_bytes - receipt.accepted_bytes)
-        expected_sha256 = (None if receipt.source_manifest is None
-                           else receipt.source_manifest.part_sha256[part_number - 1])
+        expected_sha256 = receipt.source_manifest.part_sha256[part_number - 1]
         body = _PartStream(source, length, self._chunk_bytes, expected_sha256)
         grant = self._grant(receipt.location, "write")
         attempted = replace(receipt, part_attempted=part_number)
@@ -750,13 +765,12 @@ class FileClient:
                                headers={"Accept": "application/json", "Content-Type": "application/octet-stream",
                                         "Content-Length": str(length)}, data=body) as response:
                 result = self._json_response(response)
-            part = MultipartPart(integer(result.get("partNumber"), "multipart part number"),
-                                 text(result.get("etag"), "multipart part ETag"),
-                                 integer(result.get("size"), "multipart part length"))
-            if part.number != part_number or part.size != length or body.remaining != 0:
+            number = integer(result.get("partNumber"), "multipart part number")
+            size = integer(result.get("size"), "multipart part length")
+            if number != part_number or size != length or body.remaining != 0:
                 raise ProtocolError("Multipart provider receipt differs from the exact sent part")
-            verified_sha256 = body.verify_source()
-            part = replace(part, source_sha256=verified_sha256)
+            part = MultipartPart(number, text(result.get("etag"), "multipart part ETag"), size,
+                                 body.verify_source())
             accepted = replace(receipt, parts=receipt.parts + (part,))
             persist(accepted)
             return accepted
@@ -1049,17 +1063,16 @@ class MultipartPart:
     number: int
     etag: str
     size: int
-    source_sha256: str | None = None
+    source_sha256: str
 
     def __post_init__(self) -> None:
         if type(self.number) is not int or not 1 <= self.number <= _MAX_PARTS:
             raise ValueError("Invalid multipart part number")
-        if type(self.etag) is not str or not self.etag or len(self.etag) > 1024:
+        if not bounded_identity_text(self.etag, max_bytes=1024):
             raise ValueError("Invalid multipart part ETag")
         if type(self.size) is not int or not 0 < self.size <= _MAX_PART_BYTES:
             raise ValueError("Invalid multipart part size")
-        if self.source_sha256 is not None and (type(self.source_sha256) is not str
-                                               or _SHA256_HEX.fullmatch(self.source_sha256) is None):
+        if type(self.source_sha256) is not str or _SHA256_HEX.fullmatch(self.source_sha256) is None:
             raise ValueError("Invalid multipart acknowledged source digest")
 
     def to_wire(self) -> dict:
@@ -1067,10 +1080,7 @@ class MultipartPart:
         return {"partNumber": self.number, "etag": self.etag, "size": self.size}
 
     def to_receipt(self) -> dict:
-        value = self.to_wire()
-        if self.source_sha256 is not None:
-            value["sourceSha256"] = self.source_sha256
-        return value
+        return {**self.to_wire(), "sourceSha256": self.source_sha256}
 
 
 @dataclass(frozen=True, slots=True)
@@ -1100,13 +1110,13 @@ class MultipartReceipt:
     def __post_init__(self) -> None:
         if not isinstance(self.location, FileLocation):
             raise ValueError("Multipart FILE location required")
-        if type(self.upload_id) is not str or not self.upload_id or len(self.upload_id) > 8192:
+        if not bounded_identity_text(self.upload_id, max_bytes=8192):
             raise ValueError("Invalid multipart upload token")
         if type(self.part_size) is not int or not 0 < self.part_size <= _MAX_PART_BYTES:
             raise ValueError("Invalid multipart part size")
         if type(self.total_bytes) is not int or not 0 < self.total_bytes <= self.part_size * _MAX_PARTS:
             raise ValueError("Invalid multipart total size")
-        if type(self.content_type) is not str or not self.content_type.strip() or len(self.content_type) > 255:
+        if not bounded_identity_text(self.content_type, max_bytes=255):
             raise ValueError("Invalid multipart content type")
         _epoch_ms(self.expires_at_epoch_ms, "multipart session expiry")
         if type(self.completion_attempted) is not bool:
@@ -1116,14 +1126,17 @@ class MultipartReceipt:
                                      or manifest.total_bytes != self.total_bytes
                                      or manifest.part_size != self.part_size):
             raise ValueError("Multipart source manifest differs from the session")
+        if not isinstance(self.parts, (tuple, list)) or len(self.parts) > _MAX_PARTS:
+            raise ValueError("Multipart receipt exceeds its bounded part count")
         parts = tuple(self.parts)
+        if manifest is None and (parts or self.part_attempted is not None or self.completion_attempted):
+            raise ValueError("Multipart receipt requires a bound source manifest before any part or intent")
         offset = 0
         for number, part in enumerate(parts, 1):
             if (not isinstance(part, MultipartPart) or part.number != number
                     or part.size != min(self.part_size, self.total_bytes - offset)):
                 raise ValueError("Multipart receipts must cover exact contiguous parts")
-            expected = None if manifest is None else manifest.part_sha256[number - 1]
-            if part.source_sha256 != expected:
+            if manifest is None or part.source_sha256 != manifest.part_sha256[number - 1]:
                 raise ValueError("Multipart acknowledged part differs from the bound source manifest")
             offset += part.size
         if self.completion_attempted and offset != self.total_bytes:
@@ -1154,19 +1167,28 @@ class MultipartReceipt:
                 "uploadId": self.upload_id, "totalBytes": self.total_bytes, "partSize": self.part_size,
                 "expiresAtEpochMillis": self.expires_at_epoch_ms, "contentType": self.content_type,
                 "parts": [part.to_receipt() for part in self.parts],
-                "completionAttempted": self.completion_attempted, "partAttempted": self.part_attempted}
-        if self.source_manifest is not None:
-            value["sourceManifest"] = self.source_manifest.to_dict()
+                "completionAttempted": self.completion_attempted, "partAttempted": self.part_attempted,
+                "sourceManifest": None if self.source_manifest is None else self.source_manifest.to_dict()}
         return value
 
     @classmethod
     def from_dict(cls, value: dict) -> MultipartReceipt:
-        manifest = (MultipartSourceManifest.from_dict(value["sourceManifest"])
-                    if "sourceManifest" in value else None)
-        return cls(FileLocation(**value["location"]), value["uploadId"], value["totalBytes"], value["partSize"],
-                   value["expiresAtEpochMillis"], value["contentType"],
-                   tuple(MultipartPart(part["partNumber"], part["etag"], part["size"], part.get("sourceSha256"))
-                         for part in value["parts"]),
+        fields = {"location", "uploadId", "totalBytes", "partSize", "expiresAtEpochMillis", "contentType",
+                  "parts", "completionAttempted", "partAttempted", "sourceManifest"}
+        if (type(value) is not dict or set(value) != fields or type(value["parts"]) is not list
+                or len(value["parts"]) > _MAX_PARTS):
+            raise ValueError("Invalid multipart receipt fields; bound source manifest field is required")
+        location = value["location"]
+        if type(location) is not dict or set(location) != {"kind", "catalog", "schema", "space", "path"}:
+            raise ValueError("Invalid multipart FILE location")
+        manifest = None if value["sourceManifest"] is None else MultipartSourceManifest.from_dict(value["sourceManifest"])
+        parts = []
+        for part in value["parts"]:
+            if type(part) is not dict or set(part) != {"partNumber", "etag", "size", "sourceSha256"}:
+                raise ValueError("Multipart part must contain proof of the bound source manifest")
+            parts.append(MultipartPart(part["partNumber"], part["etag"], part["size"], part["sourceSha256"]))
+        return cls(FileLocation(**location), value["uploadId"], value["totalBytes"], value["partSize"],
+                   value["expiresAtEpochMillis"], value["contentType"], tuple(parts),
                    value["completionAttempted"], value["partAttempted"], manifest)
 
 
@@ -1188,11 +1210,11 @@ class _PartStream:
         self._expected_sha256 = expected_sha256
         self._digest = None if expected_sha256 is None else hashlib.sha256()
 
-    def verify_source(self) -> str | None:
+    def verify_source(self) -> str:
         if self.remaining:
             raise ProtocolError("Multipart source was not completely consumed")
         if self._digest is None:
-            return None
+            raise ProtocolError("Multipart source lacks its required SHA-256 commitment")
         actual = self._digest.hexdigest()
         if actual != self._expected_sha256:
             raise ProtocolError("Multipart part bytes differ from the bound source SHA-256")

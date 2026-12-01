@@ -15,7 +15,8 @@ import org.pangrova.connector.iceberg.handle.IcebergOutputTableHandle;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
 import org.pangrova.protocol.catalog.IcebergCatalogPublication;
-import org.pangrova.protocol.catalog.IcebergWorkerAppendReceipt;
+import org.pangrova.protocol.catalog.IcebergCatalogPublication.Operation;
+import org.pangrova.protocol.catalog.IcebergWorkerWriteReceipt;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -26,23 +27,25 @@ import java.util.List;
 import java.util.TreeMap;
 
 /** Original durable winning fragment semantics, shared by SDK candidate creation and acceptance. */
-final class IcebergAppendFiles {
+final class IcebergWriteFiles {
     private static final long MAX_FRAGMENT_BYTES = 64L * 1024 * 1024;
     private static final int MAX_DESCRIPTOR_BYTES = 1024 * 1024;
     private static final List<String> METRIC_MAPS = List.of("column-sizes", "value-counts", "null-value-counts",
             "nan-value-counts", "lower-bounds", "upper-bounds");
 
-    private IcebergAppendFiles() {}
+    private IcebergWriteFiles() {}
 
-    static List<DataFile> original(WriteCommitEntry intent, IcebergOutputTableHandle handle, Table base) {
+    static List<DataFile> original(WriteCommitEntry intent, IcebergOutputTableHandle handle, Table base,
+            Operation operation) {
         var fragments = intent.fragments();
-        verifyOriginal(intent, handle, fragments);
+        verifyOriginal(intent, handle, fragments, operation);
         List<DataFile> files;
-        if (IcebergWorkerAppendReceipt.isEnvelope(fragments.get(0))) {
+        if (IcebergWorkerWriteReceipt.isEnvelope(fragments.get(0))) {
             files = new ArrayList<>();
             for (byte[] raw : fragments) {
-                var receipt = IcebergWorkerAppendReceipt.decode(raw);
-                var one = collect(base, handle, List.of(receipt.sdkFragment()));
+                var receipt = IcebergWorkerWriteReceipt.decode(raw);
+                receipt.requireOperation(operation);
+                var one = collect(base, handle, List.of(receipt.sdkFragment()), operation);
                 if (one.size() != 1 || !receipt.object().uri().equals(one.get(0).location())
                         || receipt.object().revision().sizeBytes() != one.get(0).fileSizeInBytes()) {
                     throw new IllegalArgumentException("SDK winner differs from the exact issued Worker object");
@@ -50,27 +53,31 @@ final class IcebergAppendFiles {
                 files.add(one.get(0));
             }
         } else {
-            files = collect(base, handle, fragments);
+            files = collect(base, handle, fragments, operation);
         }
         validateFiles(files, base.spec());
         return files;
     }
 
-    private static List<DataFile> collect(Table base, IcebergOutputTableHandle handle, List<byte[]> fragments) {
-        var collected = IcebergFragmentParser.collectAllFragments(base, handle, fragments);
+    private static List<DataFile> collect(Table base, IcebergOutputTableHandle handle, List<byte[]> fragments,
+            Operation operation) {
+        var collected = IcebergFragmentParser.collectOriginalOrdinary(base, handle, fragments, operation);
         var files = collected.dataFiles();
-        if (!"APPEND".equals(collected.operation()) || !collected.deleteFiles().isEmpty()
+        String expected = operation == Operation.APPEND ? "APPEND" : "OVERWRITE";
+        if (!expected.equals(collected.operation()) || !collected.deleteFiles().isEmpty()
                 || files.isEmpty() || files.size() > IcebergCatalogPublication.MAX_MEMBERS) {
-            throw new IllegalArgumentException("Private Iceberg append requires nonempty original Parquet winners");
+            throw new IllegalArgumentException("Private Iceberg write requires nonempty original Parquet winners");
         }
         return files;
     }
 
     private static void verifyOriginal(WriteCommitEntry intent, IcebergOutputTableHandle handle,
-            List<byte[]> fragments) {
-        if (!"INSERT".equals(intent.writeMode()) || intent.copyFile() != null || intent.cdcSource() != null
+            List<byte[]> fragments, Operation operation) {
+        if (Operation.require(intent.writeMode(), intent.baseSnapshotId()) != operation
+                || !handle.writeMode().equals(intent.writeMode()) || intent.copyFile() != null
+                || intent.cdcSource() != null
                 || fragments.isEmpty() || fragments.size() > IcebergCatalogPublication.MAX_MEMBERS) {
-            throw new IllegalArgumentException("Private Iceberg append requires original bounded ordinary winners");
+            throw new IllegalArgumentException("Private Iceberg write requires original bounded ordinary winners");
         }
         long bytes = 0;
         for (var fragment : fragments) {

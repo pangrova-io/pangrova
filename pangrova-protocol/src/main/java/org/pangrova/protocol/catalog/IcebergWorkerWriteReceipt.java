@@ -3,6 +3,7 @@ package org.pangrova.protocol.catalog;
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.protocol.catalog.IcebergCatalogPublication.Operation;
 import org.pangrova.protocol.storage.ObjectRevisionCodec;
 import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.ExactObjectRevisionRef;
@@ -22,7 +23,7 @@ import java.util.Objects;
  * V1 opaque commit metadata envelope: existing canonical task seal, original provider ACK, exact SDK
  * DataFile fragment and content digest. Legacy Iceberg JSON-only readers reject its binary prefix.
  */
-public final class IcebergWorkerAppendReceipt {
+public final class IcebergWorkerWriteReceipt {
     private static final int MAGIC = 0x50495231; // PIR1, independent from the old JSON content.
     private static final int MAX_SEAL_BYTES = 65_536;
     private static final int MAX_URI_BYTES = 8192;
@@ -36,14 +37,15 @@ public final class IcebergWorkerAppendReceipt {
     private final CatalogObjectMembership.ExactReceipt object;
     private final byte[] sdkFragment;
 
-    private IcebergWorkerAppendReceipt(TaskAdmissionSealRequest seal, String allocationSha256,
+    private IcebergWorkerWriteReceipt(TaskAdmissionSealRequest seal, String allocationSha256,
             CatalogObjectMembership.ExactReceipt object, byte[] sdkFragment) {
         this.canonicalSeal = Objects.requireNonNull(seal).toByteArray();
         CanonicalTaskAdmissionSeals.validate(seal, seal.getAttempt().getTaskId());
         if (canonicalSeal.length > MAX_SEAL_BYTES || !seal.getAttempt().hasWorkerExecutionIdentity()
                 || !Sha256Digests.isSha256Hex(allocationSha256)
-                || sdkFragment.length == 0 || sdkFragment.length > MAX_FRAGMENT_BYTES || sdkFragment[0] != '[') {
-            throw new IllegalArgumentException("Not a qualified original Iceberg worker append receipt");
+                || sdkFragment.length == 0 || sdkFragment.length > MAX_FRAGMENT_BYTES
+                || (sdkFragment[0] != '[' && sdkFragment[0] != '{')) {
+            throw new IllegalArgumentException("Not a qualified original Iceberg worker write receipt");
         }
         this.allocationSha256 = allocationSha256;
         this.object = Objects.requireNonNull(object);
@@ -51,11 +53,12 @@ public final class IcebergWorkerAppendReceipt {
     }
 
     /** Actual Worker adapter only; the exact original version comes from the provider response. */
-    public static IcebergWorkerAppendReceipt issued(IcebergIssuedAppend allocation,
-            CatalogObjectMembership.ExactReceipt object, byte[] sdkFragment) {
-        var receipt = new IcebergWorkerAppendReceipt(allocation.seal(), allocation.allocationSha256(),
+    public static IcebergWorkerWriteReceipt issued(IcebergIssuedWrite allocation,
+            CatalogObjectMembership.ExactReceipt object, byte[] sdkFragment, Operation operation) {
+        var receipt = new IcebergWorkerWriteReceipt(allocation.seal(), allocation.allocationSha256(),
                 object, sdkFragment);
         receipt.requireAllocation(allocation);
+        receipt.requireOperation(operation);
         return receipt;
     }
 
@@ -71,10 +74,21 @@ public final class IcebergWorkerAppendReceipt {
     public CatalogObjectMembership.ExactReceipt object() { return object; }
     public byte[] sdkFragment() { return sdkFragment.clone(); }
 
+    /** The original journal mode selects the existing SDK fragment shape, not a caller mode or a new wire field. */
+    public void requireOperation(Operation operation) {
+        int expected = switch (Objects.requireNonNull(operation)) {
+            case APPEND -> '[';
+            case WHOLE_TABLE_OVERWRITE -> '{';
+        };
+        if (sdkFragment[0] != expected) {
+            throw new IllegalArgumentException("Iceberg Worker fragment differs from its original write operation");
+        }
+    }
+
     /** Restores and verifies the original allocation against the authoritative catalog write plan. */
-    public IcebergIssuedAppend restoreAllocation(CatalogWriteObjectReservation.Plan plan,
+    public IcebergIssuedWrite restoreAllocation(CatalogWriteObjectReservation.Plan plan,
             String originalOutputHandleSha256) {
-        var allocation = new IcebergIssuedAppend(canonicalSeal, plan.deployment(), plan.tenant(), plan.schema(),
+        var allocation = new IcebergIssuedWrite(canonicalSeal, plan.deployment(), plan.tenant(), plan.schema(),
                 plan.table(), plan.tableUuid(), plan.baseSnapshot(), plan.provider(), plan.scope(),
                 originalOutputHandleSha256);
         requireAllocation(allocation);
@@ -82,7 +96,7 @@ public final class IcebergWorkerAppendReceipt {
     }
 
     /** Rechecks the exact durable allocation before any receipt can be adopted. */
-    public void requireAllocation(IcebergIssuedAppend allocation) {
+    public void requireAllocation(IcebergIssuedWrite allocation) {
         object.toMembershipReceipt(allocation.scope());
         if (!Arrays.equals(canonicalSeal, allocation.canonicalSeal()) || !allocation.uri().equals(object.uri())
                 || object.revision().provider() != allocation.provider()
@@ -116,7 +130,7 @@ public final class IcebergWorkerAppendReceipt {
     }
 
     /** Strict bounded decoding and byte-for-byte canonical round trip, no ambiguous fallback to legacy JSON. */
-    public static IcebergWorkerAppendReceipt decode(byte[] bytes) {
+    public static IcebergWorkerWriteReceipt decode(byte[] bytes) {
         if (bytes == null || bytes.length > MAX_ENVELOPE || !isEnvelope(bytes)) {
             throw new IllegalArgumentException("Not an original Iceberg worker receipt envelope");
         }
@@ -133,7 +147,7 @@ public final class IcebergWorkerAppendReceipt {
                     ExactObjectRevisionRef.parseFrom(field(input, MAX_REVISION_BYTES)));
             String hash = hex(input.readNBytes(SHA_BYTES));
             byte[] fragment = field(input, MAX_FRAGMENT_BYTES);
-            var receipt = new IcebergWorkerAppendReceipt(seal, allocation,
+            var receipt = new IcebergWorkerWriteReceipt(seal, allocation,
                     new CatalogObjectMembership.ExactReceipt(uri, revision, hash), fragment);
             if (input.read() != -1 || !Arrays.equals(bytes, receipt.encode())) {
                 throw new IllegalArgumentException("Noncanonical original Iceberg worker receipt");

@@ -16,6 +16,7 @@ import org.pangrova.persistence.indexing.api.metadata.IndexBuildGenerations.Inde
 import org.pangrova.persistence.indexing.api.metadata.IndexFileMapping;
 import org.pangrova.persistence.indexing.api.metadata.IndexFileSelection;
 import org.pangrova.persistence.indexing.api.metadata.IndexGenerationManifest;
+import org.pangrova.persistence.indexing.api.metadata.ScalarGenerationCoverage;
 import org.pangrova.persistence.indexing.api.metadata.IndexPublicationRequest;
 import org.pangrova.persistence.indexing.api.metadata.IndexSchemaEvolutionStore;
 import org.pangrova.indexing.api.evolution.SchemaChangeEvent;
@@ -378,6 +379,12 @@ public final class JdbcIndexMetadataStore implements IndexMetadataStore {
     public Optional<IndexGenerationManifest> findActiveIndexGeneration(
             String indexId) {
         return publicationStore.findActive(indexId);
+    }
+
+    @Override
+    public ScalarGenerationCoverage inspectScalarGeneration(
+            IndexGenerationManifest expected) {
+        return publicationStore.inspectScalarGeneration(expected);
     }
 
     @Override

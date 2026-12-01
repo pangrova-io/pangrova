@@ -11,6 +11,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.pangrova.materialization.kernel.InMemoryMaterializationRepository;
 import org.pangrova.materialization.kernel.MaterializationTestFixtures;
+import org.pangrova.materialization.api.port.AttemptCommandIntent;
 import org.pangrova.materialization.api.domain.AttemptId;
 import org.pangrova.materialization.api.domain.Generation;
 import org.pangrova.materialization.api.domain.GenerationId;
@@ -178,7 +179,8 @@ class SourcePinSweeperTest {
                 .map(entry -> SourcePin.acquired(
                         attemptId, entry.getKey(), entry.getValue(), expiresAt))
                 .toList();
-        repository.reserveAttempt(attempt, generation, durable, capability, Optional.empty(),
+        repository.reserveAttempt(attempt, generation, durable, capability,
+                new AttemptCommandIntent.Refresh(attempt.trigger(), Optional.empty()), Optional.empty(),
                 new MaterializationEvent(UUID.randomUUID().toString(),
                         MaterializationEventType.ATTEMPT_RESERVED, object, Optional.empty(),
                         Optional.of(attemptId), Optional.of(generationId), Optional.empty(),

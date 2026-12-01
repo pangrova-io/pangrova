@@ -34,6 +34,12 @@ public final class IcebergOverwritePageSink extends AbstractIcebergPageSink {
         this.baseSnapshotId = baseSnapshotId;
     }
 
+    /** Internal issued one-file route; the caller owns the original exact FileIO and output allocation. */
+    public IcebergOverwritePageSink(IcebergWriteContext ctx, long baseSnapshotId, String issuedObjectUri) {
+        super(IcebergWriteContext.issuedSingleFile(ctx, issuedObjectUri));
+        this.baseSnapshotId = baseSnapshotId;
+    }
+
     @Override
     protected byte[] collectCommitMetadata() {
         validateSnapshotUnchanged();

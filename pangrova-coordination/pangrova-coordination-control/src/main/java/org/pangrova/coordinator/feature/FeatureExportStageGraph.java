@@ -18,6 +18,7 @@ import org.pangrova.protocol.v2.OperatorBinding;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 
 /** Persists the authorized ordinary graph and exact source allocations, adding only its terminal export sink. */
 final class FeatureExportStageGraph {
@@ -146,10 +147,15 @@ final class FeatureExportStageGraph {
     }
 
     static void requireAdmitted(AuthorizedStageGraph graph, String sourceId) {
+        requireAdmitted(graph, Set.of(sourceId));
+    }
+
+    static void requireAdmitted(AuthorizedStageGraph graph, Set<String> sourceIds) {
         if (graph.terminalPurpose() != StageTerminalPurpose.RELATIONAL_EXPORT) {
             throw new IllegalArgumentException(
                     "Feature materialization requires the protected export-purpose stage graph");
         }
+        var observed = new java.util.HashSet<String>();
         for (var stage : graph.stages()) {
             if (!stage.serializedPlan().aiInvocationHints().isEmpty()
                     || !stage.serializedPlan().retrievalTopKHints().isEmpty()
@@ -157,10 +163,14 @@ final class FeatureExportStageGraph {
                 throw new IllegalArgumentException(
                         "Feature model/retrieval stages require actual frozen current model bindings");
             }
-            if (stage.sources().stream().anyMatch(source -> !source.qualifiedName().equals(sourceId))) {
+            if (stage.sources().stream().anyMatch(source -> !sourceIds.contains(source.qualifiedName()))) {
                 throw new IllegalArgumentException(
                         "Feature stage source differs from its exact authenticated snapshot");
             }
+            stage.sources().forEach(source -> observed.add(source.qualifiedName()));
+        }
+        if (sourceIds.size() > 1 && !observed.equals(sourceIds)) {
+            throw new IllegalArgumentException("Protected Dataset stage graph omits an enrolled source");
         }
     }
 }

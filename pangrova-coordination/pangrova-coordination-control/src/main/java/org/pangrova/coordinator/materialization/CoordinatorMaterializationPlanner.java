@@ -90,6 +90,11 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
     }
 
     @Override
+    public String canonicalDefinitionSql(String sql) {
+        return new org.pangrova.parser.format.AstPrinter().print(compiler.parseToAst(sql));
+    }
+
+    @Override
     public PlannedDefinition plan(PlanningRequest request) {
         ConnectorSession connectorSession = SessionContextConverter.toConnectorSession(
                 planningSession(request.sessionProperties()));
@@ -104,7 +109,7 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
                 policyFingerprints(snapshots.keySet(), request, planned));
         PartitionAlignment alignment = partitionAlignment(planned);
         return new PlannedDefinition(
-                new DefinitionFingerprint(request.definitionSql(), planDigest),
+                new DefinitionFingerprint(canonicalDefinitionSql(request.definitionSql()), planDigest),
                 schema,
                 new SourceVector(snapshots, VECTOR_VERSION),
                 dependencies(planned, request),

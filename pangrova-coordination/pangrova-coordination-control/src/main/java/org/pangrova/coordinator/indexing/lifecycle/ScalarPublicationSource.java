@@ -10,8 +10,6 @@ import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.indexing.api.descriptor.IndexSchemaFingerprint;
-import org.pangrova.coordinator.indexing.IndexGenerationPublisher;
-import org.pangrova.persistence.indexing.api.metadata.IndexGenerationFormat;
 import org.pangrova.persistence.indexing.api.metadata.IndexGenerationManifest;
 
 import java.util.Optional;
@@ -24,7 +22,7 @@ final class ScalarPublicationSource {
             IndexDescriptor descriptor, IndexGenerationManifest active, ConnectorAccessorResolver accessors,
             SnapshotAwareMetadata metadata) {
         if (active.generation() != descriptor.generation() || active.sourceSnapshot().isBlank()
-                || !IndexGenerationFormat.EXACT_SCALAR_SELECTED_SOURCE_WRITER.equals(active.format().writerBuildId())) {
+                || !active.format().isExactScalar(descriptor.indexType(), active.artifactType())) {
             return Optional.empty();
         }
         try {
@@ -62,7 +60,7 @@ final class ScalarPublicationSource {
                 || active.generation() != descriptor.generation()
                 || !active.sourceSnapshot().isEmpty()
                 || !"".equals(descriptor.lastIndexedSnapshotId())
-                || !IndexGenerationPublisher.hasExactFormat(descriptor, active)) {
+                || !active.format().isExactScalar(descriptor.indexType(), active.artifactType())) {
             return false;
         }
         return true;

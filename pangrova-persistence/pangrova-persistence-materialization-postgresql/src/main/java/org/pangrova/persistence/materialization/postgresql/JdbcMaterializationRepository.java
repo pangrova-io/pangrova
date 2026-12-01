@@ -24,6 +24,7 @@ import org.pangrova.materialization.api.domain.GenerationId;
 import org.pangrova.materialization.api.exception.MaterializationException;
 import org.pangrova.materialization.api.domain.MaterializationId;
 import org.pangrova.materialization.api.domain.MaterializationObject;
+import org.pangrova.materialization.api.domain.Principal;
 import org.pangrova.materialization.api.domain.MaterializationWriteCapability;
 import org.pangrova.materialization.api.enums.ObjectState;
 import org.pangrova.materialization.api.domain.ReaderId;
@@ -35,9 +36,12 @@ import org.pangrova.materialization.api.domain.Schedule;
 import org.pangrova.materialization.api.domain.SourcePin;
 import org.pangrova.materialization.api.domain.TenantId;
 import org.pangrova.materialization.api.port.SchedulingPauseCommand;
+import org.pangrova.materialization.api.port.AttemptCommandIntent;
 import org.pangrova.materialization.api.port.AttemptCommandReceipt;
+import org.pangrova.materialization.api.port.MaterializationCommandReceipt;
+import org.pangrova.materialization.api.port.UnchangedCommandReceipt;
 import org.pangrova.materialization.api.port.CommandRecord;
-import org.pangrova.materialization.api.enums.DefinitionChange;
+import org.pangrova.materialization.api.port.DefinitionChange;
 import org.pangrova.materialization.api.enums.TriggerKind;
 import org.pangrova.materialization.api.port.GcHistoryEntry;
 import org.pangrova.materialization.api.port.MaterializationEvent;
@@ -90,8 +94,9 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
 
     @Override
     public void createObject(MaterializationObject object, DefinitionRevision definition,
-            Schedule schedule, CommandId commandId, MaterializationEvent event) {
-        if (!createObjectIfAbsent(object, definition, schedule, commandId, event)) {
+            Schedule schedule, CommandId commandId, AttemptCommandIntent.Definition intent,
+            MaterializationEvent event) {
+        if (!createObjectIfAbsent(object, definition, schedule, commandId, intent, event)) {
             throw MaterializationException.requestRejected(
                     "materialization " + object.id().canonicalName() + " already exists");
         }
@@ -100,9 +105,13 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
     @Override
     public boolean createObjectIfAbsent(MaterializationObject object,
             DefinitionRevision definition, Schedule schedule, CommandId commandId,
-            MaterializationEvent event) {
+            AttemptCommandIntent.Definition intent, MaterializationEvent event) {
         JdbcMaterializationRows.requireMatchingObject(object, definition);
         JdbcMaterializationRows.requireMatchingObject(object, schedule);
+        intent.requireApplied(object, definition);
+        if (!intent.targetLag().equals(schedule.targetLag())) {
+            throw MaterializationException.requestRejected("creation schedule differs from its requested intent");
+        }
         if (object.revision() != 0 || object.definitionRevision() != 1) {
             throw MaterializationException.invalidDefinition(
                     "a new materialization must start at revision 0 with definition revision 1");
@@ -118,7 +127,7 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
             JdbcMaterializationWrites.insertDefinition(connection, object.id(), definition);
             JdbcMaterializationWrites.insertSchedule(connection, schedule);
             JdbcMaterializationCommandReceipts.admit(connection, AttemptCommandReceipt.admitted(commandId,
-                    object, event.requesting(), AttemptCommandReceipt.Admission.CREATED, TriggerKind.CREATION),
+                    object, event.requesting(), AttemptCommandReceipt.Admission.CREATED, TriggerKind.CREATION, intent),
                     event.occurredAt());
             JdbcMaterializationWrites.insertEvent(connection, event);
             return true;
@@ -128,9 +137,13 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
     @Override
     public boolean reclaimDroppedObject(MaterializationObject expectedDropped,
             MaterializationObject replacement, DefinitionRevision definition, Schedule schedule,
-            CommandId commandId, MaterializationEvent event) {
+            CommandId commandId, AttemptCommandIntent.Definition intent, MaterializationEvent event) {
         JdbcMaterializationRows.requireMatchingObject(replacement, definition);
         JdbcMaterializationRows.requireMatchingObject(replacement, schedule);
+        intent.requireApplied(replacement, definition);
+        if (!intent.targetLag().equals(schedule.targetLag())) {
+            throw MaterializationException.requestRejected("creation schedule differs from its requested intent");
+        }
         if (!expectedDropped.id().equals(replacement.id())) {
             throw MaterializationException.invalidDefinition(
                     "a reclaimed object must keep its logical identity");
@@ -201,7 +214,8 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
             JdbcMaterializationWrites.insertDefinition(connection, replacement.id(), definition);
             JdbcMaterializationWrites.insertSchedule(connection, schedule);
             JdbcMaterializationCommandReceipts.admit(connection, AttemptCommandReceipt.admitted(commandId,
-                    replacement, event.requesting(), AttemptCommandReceipt.Admission.CREATED, TriggerKind.CREATION),
+                    replacement, event.requesting(), AttemptCommandReceipt.Admission.CREATED,
+                    TriggerKind.CREATION, intent),
                     event.occurredAt());
             JdbcMaterializationWrites.insertEvent(connection, event);
             return true;
@@ -310,10 +324,20 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
                         "object header for " + object.id().canonicalName()
                                 + " is no longer at revision " + expectedRevision);
             }
-            if (change == DefinitionChange.REPLACE) {
+            if (change instanceof DefinitionChange.Replace replacement) {
+                replacement.intent().requireApplied(object, definition);
                 JdbcMaterializationCommandReceipts.admit(connection, AttemptCommandReceipt.admitted(commandId,
-                        object, event.requesting(), AttemptCommandReceipt.Admission.REDEFINED, TriggerKind.REPAIR),
+                        object, event.requesting(), AttemptCommandReceipt.Admission.REDEFINED,
+                        TriggerKind.REPAIR, replacement.intent()),
                         event.occurredAt());
+                if (replacement.intent().targetLag().isPresent()) {
+                    Schedule currentSchedule = JdbcMaterializationScheduling.lockSchedule(connection, object.id())
+                            .orElseThrow(() -> MaterializationException.requestRejected(
+                                    "materialization has no durable schedule"));
+                    Schedule updatedSchedule = currentSchedule.changeTargetLag(
+                            replacement.intent().targetLag().orElseThrow(), object.updatedAt());
+                    JdbcMaterializationWrites.updateSchedule(connection, updatedSchedule, currentSchedule.version());
+                }
             } else {
                 JdbcMaterializationWrites.recordCommand(connection,
                         new CommandRecord(object.id().tenant(), commandId,
@@ -346,9 +370,14 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
 
     @Override
     public void reserveAttempt(RefreshAttempt attempt, Generation candidate, List<SourcePin> sourcePins,
-            MaterializationWriteCapability capability, Optional<ScheduleClaim> scheduleClaim,
+            MaterializationWriteCapability capability, AttemptCommandIntent intent,
+            Optional<ScheduleClaim> scheduleClaim,
             MaterializationEvent event) {
         ScheduleClaim.requireForAttempt(attempt, scheduleClaim);
+        if (scheduleClaim.isPresent() && (!(intent instanceof AttemptCommandIntent.Refresh refresh)
+                || !refresh.due().equals(scheduleClaim.orElseThrow().schedule().nextDueAt()))) {
+            throw MaterializationException.requestRejected("scheduled intent differs from the original due");
+        }
         JdbcMaterializationRows.requireReservationEvent(attempt, candidate, event);
         Optional<RefreshAttempt> active = queries.findActiveAttempt(attempt.object());
         if (active.isPresent()) {
@@ -373,7 +402,7 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
                     || locked.definitionRevision() != attempt.definitionRevision()) {
                 throw MaterializationException.concurrentPublication("attempt no longer matches its original head");
             }
-            JdbcMaterializationCommandReceipts.reserve(connection, attempt);
+            JdbcMaterializationCommandReceipts.reserve(connection, attempt, intent);
             if (scheduleClaim.isPresent()) {
                 JdbcMaterializationScheduling.requireReservation(
                         connection, scheduleClaim.orElseThrow(), attempt, locked);
@@ -783,8 +812,24 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
     }
 
     @Override
-    public Optional<AttemptCommandReceipt> findAttemptCommand(TenantId tenant, CommandId commandId) {
+    public Optional<MaterializationCommandReceipt> findMaterializationCommand(TenantId tenant, CommandId commandId) {
         return queries.findCommand(tenant, commandId).map(JdbcMaterializationCommandReceipts::decode);
+    }
+
+    @Override
+    public UnchangedCommandReceipt observeUnchanged(MaterializationObject expected, CommandId commandId,
+            Principal requester, AttemptCommandIntent intent) {
+        return sql.inTransaction("observeUnchanged", connection -> {
+            MaterializationObject current = JdbcMaterializationScheduling.lockObject(connection, expected.id())
+                    .orElseThrow(() -> MaterializationException.notFound(expected.id().canonicalName()));
+            if (!current.incarnation().equals(expected.incarnation()) || current.revision() != expected.revision()) {
+                throw MaterializationException.concurrentPublication(
+                        "existing command observation no longer matches head");
+            }
+            var receipt = UnchangedCommandReceipt.observe(commandId, current, requester, intent);
+            return JdbcMaterializationCommandReceipts.observe(connection, receipt,
+                    JdbcMaterializationScheduling.databaseNow(connection));
+        });
     }
 
     @Override

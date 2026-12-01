@@ -6,8 +6,9 @@ import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
 import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
 import org.pangrova.protocol.catalog.IcebergCatalogPublication;
-import org.pangrova.protocol.catalog.IcebergIssuedAppend;
-import org.pangrova.protocol.catalog.IcebergWorkerAppendReceipt;
+import org.pangrova.protocol.catalog.IcebergCatalogPublication.Operation;
+import org.pangrova.protocol.catalog.IcebergIssuedWrite;
+import org.pangrova.protocol.catalog.IcebergWorkerWriteReceipt;
 
 import java.sql.Connection;
 import java.sql.ResultSet;
@@ -39,22 +40,24 @@ final class JdbcIcebergWorkerReceipts {
      */
     static void requireVerified(Connection c, WriteCommitEntry intent, CatalogWriteObjectReservation.Plan plan)
             throws SQLException {
-        if (intent.fragments().stream().noneMatch(IcebergWorkerAppendReceipt::isEnvelope)) return;
+        if (intent.fragments().stream().noneMatch(IcebergWorkerWriteReceipt::isEnvelope)) return;
         for (var worker : originalWorkers(c, intent, plan, ignored -> {})) {
             JdbcWriteReservedObjectRows.requireVerifiedAdopted(c, plan, worker.event(), worker.receipt().object());
         }
     }
 
-    private record Worker(UUID event, IcebergWorkerAppendReceipt receipt) {}
+    private record Worker(UUID event, IcebergWorkerWriteReceipt receipt) {}
 
     private static List<Worker> originalWorkers(Connection c, WriteCommitEntry intent,
             CatalogWriteObjectReservation.Plan plan, Consumer<String> requireUri) throws SQLException {
         var fragments = recognizedOriginal(intent);
-        String handle = IcebergIssuedAppend.originalOutputHandleSha256(intent.writeOutputBinding());
+        var operation = Operation.require(intent.writeMode(), intent.baseSnapshotId());
+        String handle = IcebergIssuedWrite.originalOutputHandleSha256(intent.writeOutputBinding());
         var result = new ArrayList<Worker>(fragments.size());
         var tasks = new HashSet<String>();
         for (byte[] bytes : fragments) {
-            var receipt = IcebergWorkerAppendReceipt.decode(bytes);
+            var receipt = IcebergWorkerWriteReceipt.decode(bytes);
+            receipt.requireOperation(operation);
             var allocation = receipt.restoreAllocation(plan, handle);
             requireOriginalOwner(intent, allocation);
             requireUri.accept(allocation.uri());
@@ -68,14 +71,14 @@ final class JdbcIcebergWorkerReceipts {
 
     private static List<byte[]> recognizedOriginal(WriteCommitEntry intent) {
         var fragments = intent.fragments();
-        if (!"INSERT".equals(intent.writeMode()) || intent.copyFile() != null || intent.cdcSource() != null
+        if (intent.copyFile() != null || intent.cdcSource() != null
                 || fragments.isEmpty() || fragments.size() > IcebergCatalogPublication.MAX_MEMBERS) {
             throw new IllegalArgumentException("Iceberg Worker adoption requires original bounded ordinary winners");
         }
         long bytes = 0;
         for (var fragment : fragments) {
             bytes = Math.addExact(bytes, fragment.length);
-            if (bytes > MAX_FRAGMENT_BYTES || !IcebergWorkerAppendReceipt.isEnvelope(fragment)) {
+            if (bytes > MAX_FRAGMENT_BYTES || !IcebergWorkerWriteReceipt.isEnvelope(fragment)) {
                 throw new IllegalArgumentException("Iceberg Worker adoption requires all exact original receipts");
             }
         }
@@ -89,14 +92,14 @@ final class JdbcIcebergWorkerReceipts {
         return fragments;
     }
 
-    private static void requireOriginalOwner(WriteCommitEntry intent, IcebergIssuedAppend a) {
+    private static void requireOriginalOwner(WriteCommitEntry intent, IcebergIssuedWrite a) {
         if (!intent.queryId().equals(a.executionId()) || !a.matchesOriginalOwner(intent.ownerId(),
                 intent.ownerIncarnation(), intent.executionFencingToken())) {
             throw new IllegalArgumentException("Original Iceberg Worker receipt belongs to another issued owner");
         }
     }
 
-    private static UUID issuedEvent(Connection c, IcebergIssuedAppend a) throws SQLException {
+    private static UUID issuedEvent(Connection c, IcebergIssuedWrite a) throws SQLException {
         try (var read = c.prepareStatement("""
                 SELECT i.*, (i.retired OR EXISTS (
                     SELECT 1 FROM task_state_journal t
@@ -119,7 +122,7 @@ final class JdbcIcebergWorkerReceipts {
         }
     }
 
-    private static boolean matchesIssuance(ResultSet row, IcebergIssuedAppend a) throws SQLException {
+    private static boolean matchesIssuance(ResultSet row, IcebergIssuedWrite a) throws SQLException {
         return row.getBoolean("finished_or_retired")
                 && a.matchesOriginalOwner(row.getString("coordinator_id"), row.getString("owner_incarnation"),
                         row.getLong("owner_fencing_token"))
@@ -127,7 +130,7 @@ final class JdbcIcebergWorkerReceipts {
                 && sameAllocation(row.getString("physical_write_allocation"), a);
     }
 
-    private static boolean sameAllocation(String encoded, IcebergIssuedAppend a) {
+    private static boolean sameAllocation(String encoded, IcebergIssuedWrite a) {
         try {
             var row = CanonicalJsonMapper.readTree(encoded);
             return "iceberg".equals(row.path("provider").asText())

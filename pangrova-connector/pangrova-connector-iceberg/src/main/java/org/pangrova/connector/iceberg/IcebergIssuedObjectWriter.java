@@ -1,7 +1,7 @@
 package org.pangrova.connector.iceberg;
 
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
-import org.pangrova.protocol.catalog.IcebergIssuedAppend;
+import org.pangrova.protocol.catalog.IcebergIssuedWrite;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -10,11 +10,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /** The already durable V156 task issuance is the sole pre-journal physical reservation. */
 final class IcebergIssuedObjectWriter implements IcebergOriginalObjectTransfer.Upload {
-    private final IcebergIssuedAppend allocation;
+    private final IcebergIssuedWrite allocation;
     private final IcebergOriginalObjectTransfer transfer;
     private final AtomicBoolean submitted = new AtomicBoolean();
 
-    IcebergIssuedObjectWriter(IcebergIssuedAppend allocation, IcebergOriginalObjectTransfer transfer) {
+    IcebergIssuedObjectWriter(IcebergIssuedWrite allocation, IcebergOriginalObjectTransfer transfer) {
         this.allocation = Objects.requireNonNull(allocation);
         this.transfer = Objects.requireNonNull(transfer);
     }

@@ -140,9 +140,7 @@ public final class IndexAwareSplitFetcher implements org.pangrova.coordinator.qu
                                                   SplitSourceDescriptor source) {
         var index = candidate.descriptor();
         if (!index.indexType().requiresNativeArtifact()) {
-            return org.pangrova.persistence.indexing.api.metadata.IndexGenerationFormat
-                    .permitsScalarSource(index, candidate.format().writerBuildId())
-                    && candidate.artifactType().equals(index.indexType().name())
+            return candidate.format().isExactScalar(index.indexType(), candidate.artifactType())
                     && source.readBinding().map(binding -> binding.sourceIdentity().equals(candidate.sourceId()))
                             .orElse(false);
         }
@@ -229,6 +227,13 @@ public final class IndexAwareSplitFetcher implements org.pangrova.coordinator.qu
     List<ConnectorSplit> filterSelectedSplits(ScanPredicates scan, List<SplitSourceDescriptor> sources,
             List<ConnectorSplit> splits, Map<String, Long> snapshotOverrides,
             QuerySession session, FileGranularity fileGranularity) {
+        return filterSelectedSplits(scan, sources, splits, snapshotOverrides, session, fileGranularity, false);
+    }
+
+    /** Private qualification path; not enabled by production dispatch before Native acceptance. */
+    List<ConnectorSplit> filterSelectedSplits(ScanPredicates scan, List<SplitSourceDescriptor> sources,
+            List<ConnectorSplit> splits, Map<String, Long> snapshotOverrides,
+            QuerySession session, FileGranularity fileGranularity, boolean compositeTupleQualified) {
         var table = scan.table();
         var predicates = scan.predicates();
         var columns = predicates.stream().map(IndexPredicate::column)
@@ -248,7 +253,9 @@ public final class IndexAwareSplitFetcher implements org.pangrova.coordinator.qu
                 .filter(index -> matchesSourceSchema(index, selected))
                 .toList();
         if (schemaMatched.isEmpty()) return splits;
-        var hints = predicateAnalyzer.analyze(predicates, schemaMatched);
+        var hints = compositeTupleQualified
+                ? predicateAnalyzer.analyzeQualifiedComposite(predicates, schemaMatched)
+                : predicateAnalyzer.analyze(predicates, schemaMatched);
         if (hints.isEmpty()) return splits;
         return filterSplitsForTable(splits, table, hints, snapshotToken,
                 selected.readBinding().orElseThrow().sourceIdentity(), fileGranularity);

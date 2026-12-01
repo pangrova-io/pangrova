@@ -1,6 +1,8 @@
 package org.pangrova.testing.integration.catalog;
 
 import org.apache.iceberg.ContentFileParser;
+import org.apache.iceberg.DataOperations;
+import org.apache.iceberg.PartitionSpecParser;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.HasTableOperations;
@@ -19,7 +21,8 @@ import org.apache.iceberg.parquet.Parquet;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.enums.StorageType;
-import org.pangrova.connector.iceberg.IcebergAppendCandidate;
+import org.pangrova.common.json.CanonicalJsonMapper;
+import org.pangrova.connector.iceberg.IcebergWriteCandidate;
 import org.pangrova.connector.iceberg.IcebergReservedFileIO;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
@@ -84,6 +87,42 @@ public class IcebergJdbcPublicationIntegrationTest {
         });
     }
 
+    @Test
+    void officialOssWholeTableOverwritePublication() throws Exception {
+        exerciseOfficialOssOverwrite(MigratedPostgres.create(), directory);
+    }
+
+    public static void exerciseOfficialOssOverwrite(DataSource db, Path directory) throws Exception {
+        OssSdkWireFixture.exercise(directory, "iceberg-overwrite", fixture -> {
+            var wire = fixture.wire();
+            var spool = Files.createDirectory(directory.resolve("spool"));
+            var history = exercise(db, StorageType.OSS, wire.endpoint(), fixture::provider, spool, "gzip");
+            overwrite(db, history, fixture::provider, spool);
+            assertThat(wire.requests().stream().filter(request -> "PUT".equals(request.method()))
+                    .filter(request -> request.path().endsWith(".gz.metadata.json"))).hasSize(4);
+            assertThat(wire.requests()).allSatisfy(request -> {
+                assertThat(request.authorization()).startsWith("OSS4-HMAC-SHA256").contains("cn-hangzhou");
+                if ("PUT".equals(request.method())) return;
+                assertThat(request.method()).isIn("GET", "HEAD");
+                if ("GET".equals(request.method()) && request.query() != null
+                        && request.query().startsWith("versioning")) return;
+                assertThat(request.query()).startsWith("versionId=v");
+            });
+        });
+    }
+
+    @Test
+    void fileBackedS3WholeTableOverwritePublication() throws Exception {
+        exerciseFileBackedOverwrite(MigratedPostgres.create(), directory);
+    }
+
+    public static void exerciseFileBackedOverwrite(DataSource db, Path directory) throws Exception {
+        var fixture = new PaimonSdkObjectStoreFixture(StorageType.S3, Files.createDirectory(directory.resolve("objects")));
+        var spool = Files.createDirectory(directory.resolve("spool"));
+        var history = exercise(db, StorageType.S3, "https://storage.example.invalid", fixture::provider, spool, "none");
+        overwrite(db, history, fixture::provider, spool);
+    }
+
     private void fixture(StorageType provider) throws Exception {
         var storage = new PaimonSdkObjectStoreFixture(provider, Files.createDirectory(directory.resolve("objects")));
         exercise(MigratedPostgres.create(), provider, "https://storage.example.invalid", storage::provider,
@@ -96,7 +135,7 @@ public class IcebergJdbcPublicationIntegrationTest {
         exercise(db, provider, endpoint, stores, spool, TableProperties.METADATA_COMPRESSION_DEFAULT);
     }
 
-    private static void exercise(DataSource db, StorageType provider, String endpoint,
+    private static PublicationHistory exercise(DataSource db, StorageType provider, String endpoint,
             Supplier<ObjectStoreAccessorProvider> stores, Path spool, String compression) throws Exception {
         PaimonCatalogAuthorityIntegrationTest.installSecurity(db);
         String root = provider.name().toLowerCase(java.util.Locale.ROOT) + "://fixture-bucket/warehouse/db/docs";
@@ -112,7 +151,7 @@ public class IcebergJdbcPublicationIntegrationTest {
         installFailure(db);
         long stagedSlots;
         try {
-            assertThatThrownBy(() -> append(first, baseUri, stores, spool))
+            assertThatThrownBy(() -> write(first, baseUri, stores, spool))
                     .hasMessageContaining("transaction is unconfirmed");
             assertThat(pointer(db)).isEqualTo(baseUri);
             assertThat(count(db, "iceberg_catalog_publications")).isZero();
@@ -125,7 +164,7 @@ public class IcebergJdbcPublicationIntegrationTest {
             removeFailure(db);
         }
 
-        var firstResult = append(first, baseUri, stores, spool);
+        var firstResult = write(first, baseUri, stores, spool);
         String firstUri = pointer(db);
         assertThat(slots(db, first)).isEqualTo(stagedSlots); // deterministic verified candidate, no second PUT
         var firstInventory = inventory(first, Map.of());
@@ -135,7 +174,7 @@ public class IcebergJdbcPublicationIntegrationTest {
                 .endsWith(TableMetadataParser.getFileExtension(compression));
         assertThat(count(db, "iceberg_catalog_publication_members")).isEqualTo(4);
         assertThat(journal.getReceipt(first.plan().executionId()).orElseThrow().publication()).isEqualTo(firstResult);
-        assertThat(append(first, baseUri, stores, spool)).isEqualTo(firstResult);
+        assertThat(write(first, baseUri, stores, spool)).isEqualTo(firstResult);
         rows(first, firstInventory, stores, spool, 7L);
 
         // The actual original journal winners and exact physical receipts, not caller-authored data descriptors,
@@ -143,7 +182,7 @@ public class IcebergJdbcPublicationIntegrationTest {
         var missingData = draft(root, spool, 99L);
         var missing = IcebergWriteObjectAuthorityIntegrationTest.nextWrite(db, first, firstMetadata, stores,
                 List.of(missingData.fragment()));
-        assertThatThrownBy(() -> append(missing, firstUri, stores, spool))
+        assertThatThrownBy(() -> write(missing, firstUri, stores, spool))
                 .hasMessageContaining("winner has no admitted exact physical receipt");
         assertThat(slots(db, missing)).isZero();
         assertThat(journal.getReceipt(missing.plan().executionId())).isEmpty();
@@ -157,7 +196,7 @@ public class IcebergJdbcPublicationIntegrationTest {
                 List.of(competingData.fragment()));
         upload(second, secondData, firstInventory, stores, spool);
         upload(competing, competingData, firstInventory, stores, spool);
-        var secondResult = append(second, firstUri, stores, spool);
+        var secondResult = write(second, firstUri, stores, spool);
         String secondUri = pointer(db);
         var secondInventory = inventory(second, firstInventory);
         var secondMetadata = readMetadata(second, secondInventory, stores, spool);
@@ -167,7 +206,7 @@ public class IcebergJdbcPublicationIntegrationTest {
         assertThat(count(db, "iceberg_catalog_publications")).isEqualTo(2);
         assertThat(count(db, "iceberg_catalog_publication_members")).isEqualTo(10);
         assertThat(journal.getReceipt(second.plan().executionId()).orElseThrow().publication()).isEqualTo(secondResult);
-        assertThatThrownBy(() -> append(competing, firstUri, stores, spool))
+        assertThatThrownBy(() -> write(competing, firstUri, stores, spool))
                 .hasMessageContaining("Stale Iceberg SDK catalog pointer");
         assertThat(journal.getEntry(competing.plan().executionId()).orElseThrow().state())
                 .isEqualTo(WriteCommitState.PENDING);
@@ -176,18 +215,116 @@ public class IcebergJdbcPublicationIntegrationTest {
         assertThat(count(db, "iceberg_catalog_publications")).isEqualTo(2);
         rows(second, secondInventory, stores, spool, 7L, 9L);
         historicalRows(second, secondInventory, stores, spool, firstMetadata.currentSnapshot().snapshotId(), 7L);
-        assertThat(append(first, baseUri, stores, spool)).isEqualTo(firstResult);
+        assertThat(write(first, baseUri, stores, spool)).isEqualTo(firstResult);
         assertThat(pointer(db)).isEqualTo(secondUri);
         var mismatched = new IcebergCatalogPublication.Request(baseUri, secondUri);
         assertThatThrownBy(() -> first.authority().publishIceberg(first.owner(), first.plan(), mismatched))
                 .hasMessageContaining("replay differs");
         assertThat(pointer(db)).isEqualTo(secondUri);
+        return new PublicationHistory(first, firstResult, firstMetadata, second, secondResult, secondMetadata,
+                secondInventory, root, baseUri);
+    }
+
+    private record PublicationHistory(IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
+            org.pangrova.connector.api.commit.NativeWriteFinalization firstResult, TableMetadata firstMetadata,
+            IcebergWriteObjectAuthorityIntegrationTest.Fixture second,
+            org.pangrova.connector.api.commit.NativeWriteFinalization secondResult, TableMetadata secondMetadata,
+            Map<String, CatalogObjectMembership.Receipt> inventory, String root, String initialBase) {}
+
+    private static void overwrite(DataSource db, PublicationHistory history,
+            Supplier<ObjectStoreAccessorProvider> stores, Path spool) throws Exception {
+        var parent = history.secondMetadata();
+        String base = parent.metadataFileLocation();
+        long priorMembers = count(db, "iceberg_catalog_publication_members");
+        var firstMembers = memberUris(db, history.first());
+        var secondMembers = memberUris(db, history.second());
+        var data = draft(history.root(), spool, 77L);
+        var other = draft(history.root(), spool, 88L);
+        var original = IcebergWriteObjectAuthorityIntegrationTest.nextOverwrite(db, history.second(), parent, stores,
+                List.of(data.overwriteFragment(parent, parent.currentSnapshot().snapshotId())));
+        var competing = IcebergWriteObjectAuthorityIntegrationTest.nextOverwrite(db, history.second(), parent, stores,
+                List.of(other.overwriteFragment(parent, parent.currentSnapshot().snapshotId())));
+        upload(original, data, history.inventory(), stores, spool);
+        upload(competing, other, history.inventory(), stores, spool);
+        var wrongBase = IcebergWriteObjectAuthorityIntegrationTest.nextOverwrite(db, history.second(), parent, stores,
+                List.of(data.overwriteFragment(parent, history.firstMetadata().currentSnapshot().snapshotId())));
+        assertThatThrownBy(() -> write(wrongBase, base, stores, spool))
+                .hasMessageContaining("overwrite fragment differs from its base or scope");
+        assertThat(slots(db, wrongBase)).isZero();
+        var empty = IcebergWriteObjectAuthorityIntegrationTest.nextOverwrite(db, history.second(), parent, stores,
+                List.of(Draft.emptyOverwriteFragment(parent)));
+        assertThatThrownBy(() -> write(empty, base, stores, spool))
+                .hasMessageContaining("nonempty original Parquet winners");
+        assertThat(slots(db, empty)).isZero();
+        var journal = new JdbcWriteCommitJournal(db);
+        long stagedSlots;
+        installFailure(db);
+        try {
+            assertThatThrownBy(() -> write(original, base, stores, spool)).hasMessageContaining("transaction is unconfirmed");
+            assertThat(pointer(db)).isEqualTo(base);
+            assertThat(count(db, "iceberg_catalog_publications")).isEqualTo(2);
+            assertThat(count(db, "iceberg_catalog_publication_members")).isEqualTo(priorMembers);
+            assertThat(journal.getEntry(original.plan().executionId()).orElseThrow().state())
+                    .isEqualTo(WriteCommitState.PENDING);
+            stagedSlots = slots(db, original);
+            assertThat(stagedSlots).isGreaterThan(2);
+        } finally {
+            removeFailure(db);
+        }
+        var accepted = write(original, base, stores, spool);
+        String nextUri = pointer(db);
+        assertThat(nextUri).isNotEqualTo(base);
+        assertThat(slots(db, original)).isEqualTo(stagedSlots);
+        var members = inventory(original, history.inventory());
+        var next = readMetadata(original, members, stores, spool);
+        assertThat(next.currentSnapshot().operation()).isEqualTo(DataOperations.OVERWRITE);
+        assertThat(next.currentSnapshot().parentId()).isEqualTo(parent.currentSnapshot().snapshotId());
+        assertThat(next.currentSnapshot().snapshotId()).isEqualTo(accepted.publishedVersion());
+        assertThat(count(db, "iceberg_catalog_publications")).isEqualTo(3);
+        assertThat(count(db, "iceberg_catalog_publication_members")).isGreaterThan(priorMembers);
+        assertThat(memberUris(db, history.first())).isEqualTo(firstMembers);
+        assertThat(memberUris(db, history.second())).isEqualTo(secondMembers);
+        assertThat(memberUris(db, original).stream().filter(uri -> uri.contains("/data/")))
+                .containsExactly(data.file().location());
+        assertThat(journal.getReceipt(original.plan().executionId()).orElseThrow().publication()).isEqualTo(accepted);
+        rows(original, members, stores, spool, 77L);
+        historicalRows(original, members, stores, spool, history.firstMetadata().currentSnapshot().snapshotId(), 7L);
+        historicalRows(original, members, stores, spool, parent.currentSnapshot().snapshotId(), 7L, 9L);
+        assertThatThrownBy(() -> write(competing, base, stores, spool)).hasMessageContaining("Stale Iceberg SDK catalog pointer");
+        assertThat(slots(db, competing)).isEqualTo(1);
+        assertThat(journal.getReceipt(competing.plan().executionId())).isEmpty();
+        assertThat(write(original, base, stores, spool)).isEqualTo(accepted);
+        assertThat(write(history.first(), history.initialBase(), stores, spool)).isEqualTo(history.firstResult());
+        assertThat(write(history.second(), history.firstMetadata().metadataFileLocation(), stores, spool))
+                .isEqualTo(history.secondResult());
+        assertThat(pointer(db)).isEqualTo(nextUri);
     }
 
     private record Draft(Path path, DataFile file) {
         byte[] fragment() {
             return ("[" + ContentFileParser.toJson(file, IcebergWriteObjectAuthorityIntegrationTest.SPEC) + "]")
                     .getBytes(StandardCharsets.UTF_8);
+        }
+
+        byte[] overwriteFragment(TableMetadata parent, long base) throws IOException {
+            var root = overwriteFragmentHeader(parent, base);
+            root.putArray("dataFiles").add(CanonicalJsonMapper.readTree(ContentFileParser.toJson(file, parent.spec())));
+            return CanonicalJsonMapper.writeValueAsBytes(root);
+        }
+
+        static byte[] emptyOverwriteFragment(TableMetadata parent) throws IOException {
+            var root = overwriteFragmentHeader(parent, parent.currentSnapshot().snapshotId());
+            root.putArray("dataFiles");
+            return CanonicalJsonMapper.writeValueAsBytes(root);
+        }
+
+        private static com.fasterxml.jackson.databind.node.ObjectNode overwriteFragmentHeader(TableMetadata parent,
+                long base) {
+            var root = CanonicalJsonMapper.createObjectNode();
+            root.put("operation", "OVERWRITE");
+            root.put("baseSnapshotId", base);
+            root.put("partitionSpecJson", PartitionSpecParser.toJson(parent.spec()));
+            return root;
         }
     }
 
@@ -220,12 +357,12 @@ public class IcebergJdbcPublicationIntegrationTest {
         }
     }
 
-    private static org.pangrova.connector.api.commit.NativeWriteFinalization append(
+    private static org.pangrova.connector.api.commit.NativeWriteFinalization write(
             IcebergWriteObjectAuthorityIntegrationTest.Fixture fixture, String baseUri,
             Supplier<ObjectStoreAccessorProvider> stores, Path spool) throws IOException {
-        return fixture.authority().appendIceberg(fixture.owner(), fixture.plan(), baseUri,
+        return fixture.authority().writeIceberg(fixture.owner(), fixture.plan(), baseUri,
                 (intent, declaration, authority, base, admitted) ->
-                    IcebergAppendCandidate.prepare(intent, declaration, authority, base, admitted, stores.get(),
+                    IcebergWriteCandidate.prepare(intent, declaration, authority, base, admitted, stores.get(),
                             spool, limits()));
     }
 
@@ -253,6 +390,22 @@ public class IcebergJdbcPublicationIntegrationTest {
             Path spool) throws IOException {
         try (var io = fileIo(fixture, stores, spool, members); var catalog = catalog(fixture, io)) {
             return ((HasTableOperations) catalog.loadTable(TABLE)).operations().current();
+        }
+    }
+
+    private static List<String> memberUris(DataSource db, IcebergWriteObjectAuthorityIntegrationTest.Fixture fixture)
+            throws SQLException {
+        try (var connection = db.getConnection(); var statement = connection.prepareStatement("""
+                SELECT r.uri FROM iceberg_catalog_publication_members m
+                JOIN write_commit_reserved_objects r ON r.reservation=m.reservation
+                WHERE m.fingerprint=? ORDER BY r.uri
+                """)) {
+            statement.setString(1, fixture.plan().fingerprint());
+            try (var rows = statement.executeQuery()) {
+                var uris = new ArrayList<String>();
+                while (rows.next()) uris.add(rows.getString(1));
+                return List.copyOf(uris);
+            }
         }
     }
 

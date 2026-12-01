@@ -25,6 +25,7 @@ import static org.pangrova.common.validation.Preconditions.requireNonNullField;
  * @param trigger exact refresh trigger
  * @param baseObjectRevision object revision observed at admission
  * @param definitionRevision exact definition reserved by the command
+ * @param intent exact original requested intent; absent only for retained historical receipts
  * @param publication positive publication result, empty while admitted
  */
 public record AttemptCommandReceipt(
@@ -36,7 +37,8 @@ public record AttemptCommandReceipt(
         TriggerKind trigger,
         long baseObjectRevision,
         long definitionRevision,
-        Optional<Publication> publication) {
+        Optional<AttemptCommandIntent> intent,
+        Optional<Publication> publication) implements MaterializationCommandReceipt {
 
     public AttemptCommandReceipt {
         requireNonNullField(commandId, "commandId");
@@ -45,6 +47,7 @@ public record AttemptCommandReceipt(
         requireNonNullField(requesting, "requesting");
         requireNonNullField(admission, "admission");
         requireNonNullField(trigger, "trigger");
+        requireNonNullField(intent, "intent");
         requireNonNullField(publication, "publication");
         if (baseObjectRevision < 0 || definitionRevision < 1
                 || (admission == Admission.CREATED && trigger != TriggerKind.CREATION)
@@ -52,11 +55,32 @@ public record AttemptCommandReceipt(
                 || (admission == Admission.RESERVED && trigger == TriggerKind.CREATION)) {
             throw new IllegalArgumentException("invalid attempt command admission");
         }
+        intent.ifPresent(value -> requireAdmissionIntent(admission, trigger, value));
+        if (publication.filter(Publication::modeConfigurationApplied).isPresent()
+                && intent.filter(AttemptCommandIntent.ModeChange.class::isInstance).isEmpty()) {
+            throw new IllegalArgumentException("mode completion belongs only to a mode change intent");
+        }
+    }
+
+    private static void requireAdmissionIntent(Admission admission, TriggerKind trigger, AttemptCommandIntent intent) {
+        boolean valid;
+        if (intent instanceof AttemptCommandIntent.Definition definition) {
+            valid = admission == Admission.CREATED && trigger == TriggerKind.CREATION
+                    || admission == Admission.REDEFINED && trigger == TriggerKind.REPAIR
+                        && definition.operation() == AttemptCommandIntent.DefinitionOperation.CREATE_OR_REPLACE;
+        } else if (intent instanceof AttemptCommandIntent.Refresh refresh) {
+            valid = admission == Admission.RESERVED && trigger == refresh.trigger();
+        } else {
+            valid = admission == Admission.RESERVED && trigger == TriggerKind.REPAIR;
+        }
+        if (!valid) {
+            throw new IllegalArgumentException("requested intent differs from attempt admission");
+        }
     }
 
     public enum Admission { CREATED, REDEFINED, RESERVED }
 
-    public record Publication(AttemptId attempt, GenerationId generation) {
+    public record Publication(AttemptId attempt, GenerationId generation, boolean modeConfigurationApplied) {
         public Publication {
             requireNonNullField(attempt, "attempt");
             requireNonNullField(generation, "generation");
@@ -64,23 +88,21 @@ public record AttemptCommandReceipt(
     }
 
     public static AttemptCommandReceipt admitted(CommandId commandId, MaterializationObject header,
-            Principal requester, Admission admission, TriggerKind trigger) {
+            Principal requester, Admission admission, TriggerKind trigger, AttemptCommandIntent intent) {
         return new AttemptCommandReceipt(commandId, header.id(), header.incarnation(), requester,
-                admission, trigger, header.revision(), header.definitionRevision(), Optional.empty());
+                admission, trigger, header.revision(), header.definitionRevision(),
+                Optional.of(intent), Optional.empty());
     }
 
-    public static AttemptCommandReceipt reserved(RefreshAttempt attempt) {
+    public static AttemptCommandReceipt reserved(RefreshAttempt attempt, AttemptCommandIntent intent) {
         return new AttemptCommandReceipt(attempt.commandId(), attempt.object(), attempt.incarnation(),
                 attempt.requesting(), Admission.RESERVED, attempt.trigger(), attempt.baseObjectRevision(),
-                attempt.definitionRevision(), Optional.empty());
+                attempt.definitionRevision(), Optional.of(intent), Optional.empty());
     }
 
     /** Requires the current incarnation and requester to match the original admission. */
     public void requireScope(MaterializationObject header, Principal requester) {
-        if (!object.equals(header.id()) || !incarnation.equals(header.incarnation())
-                || !requesting.equals(requester)) {
-            throw MaterializationException.requestRejected("command belongs to another materialization scope");
-        }
+        MaterializationCommandReceipt.super.requireScope(header, requester);
         if (publication.isEmpty() && (header.revision() != baseObjectRevision
                 || header.definitionRevision() != definitionRevision)) {
             throw MaterializationException.concurrentPublication(
@@ -108,13 +130,20 @@ public record AttemptCommandReceipt(
     }
 
     /** Completes the original admission with its exact, positively published generation. */
-    public AttemptCommandReceipt published(RefreshAttempt attempt, GenerationId generation) {
+    public AttemptCommandReceipt published(RefreshAttempt attempt, GenerationId generation,
+            boolean modeConfigurationApplied) {
         requireAttempt(attempt);
         if (publication.isPresent()) {
             throw MaterializationException.concurrentPublication("command has already published");
         }
+        if (modeConfigurationApplied
+                != intent.filter(AttemptCommandIntent.ModeChange.class::isInstance).isPresent()) {
+            throw MaterializationException.evidenceMismatch(
+                    "mode publication does not prove its requested configuration");
+        }
         return new AttemptCommandReceipt(commandId, object, incarnation, requesting, admission, trigger,
-                baseObjectRevision, definitionRevision, Optional.of(new Publication(attempt.id(), generation)));
+                baseObjectRevision, definitionRevision, intent,
+                Optional.of(new Publication(attempt.id(), generation, modeConfigurationApplied)));
     }
 
     /** Returns the original admission or subsequent publication revision. */

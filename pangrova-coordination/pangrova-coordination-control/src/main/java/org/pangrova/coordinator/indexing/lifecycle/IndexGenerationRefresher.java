@@ -9,7 +9,6 @@ import org.pangrova.indexing.build.DataFileInfo;
 import org.pangrova.indexing.build.IndexBuildCoordinator;
 import org.pangrova.indexing.build.IndexBuildResult;
 import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
-import org.pangrova.persistence.indexing.api.metadata.IndexGenerationFormat;
 import org.pangrova.connector.api.index.ColumnValueReader;
 import org.pangrova.connector.api.index.FileSystemAccessor;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
@@ -87,7 +86,7 @@ final class IndexGenerationRefresher {
             return Optional.of(descriptor);
         }
         var active = store.findActiveIndexGeneration(descriptor.indexId()).orElse(null);
-        if (active == null || IndexGenerationFormat.permitsScalarSource(descriptor, active.format().writerBuildId())) {
+        if (active == null || active.format().isExactScalar(descriptor.indexType(), active.artifactType())) {
             return Optional.of(descriptor);
         }
         if (active.generation() != descriptor.generation()) {
@@ -137,6 +136,13 @@ final class IndexGenerationRefresher {
         try {
             return refreshGeneration(
                     store, coordinator, descriptor, rebuilding, input, nativeArtifact, nativeAttempt);
+        } catch (ScalarPublicationMetadataInvalidException invalid) {
+            // No mappings or source pin have been copied for this attempt.
+            // Park the known inconsistent prior generation before a full rebuild.
+            if (!recordFailure(store, rebuilding, nativeAttempt, invalid)) return false;
+            var full = new IndexRefreshInput(input.sourceSnapshot(), input.addedFiles(), input.removedFiles(), true);
+            return isolate(store, descriptor, IndexConsistencyChecker.CURRENT_COVERAGE_MISMATCH)
+                    .map(base -> refreshAdmitted(store, base, full)).orElse(false);
         } catch (ScalarIndexValueContractException unqualified) {
             // Exact selected schema proves this value contract is not supported;
             // no transient SQL/IO/authorization error may take this path.
@@ -240,11 +246,11 @@ final class IndexGenerationRefresher {
             IndexMetadataStore store, IndexDescriptor descriptor, String sourceSnapshot) {
         var active = store.findActiveIndexGeneration(descriptor.indexId()).orElse(null);
         if (active == null || active.generation() != descriptor.generation()
-                || !active.sourceSnapshot().equals(sourceSnapshot)
-                || !IndexGenerationFormat.permitsScalarSource(descriptor, active.format().writerBuildId())) {
+                || !active.sourceSnapshot().equals(sourceSnapshot)) {
             return false;
         }
         if (descriptor.indexType().requiresNativeArtifact()) return true;
+        if (!active.format().isExactScalar(descriptor.indexType(), active.artifactType())) return false;
         var accessors = IndexSourceAuthority.forDescriptor(
                 store, deps.buildServices(), deps.connectorAccessorResolver(), descriptor);
         var metadata = accessors.resolveSnapshotAwareMetadata(

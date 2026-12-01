@@ -2,10 +2,8 @@ package org.pangrova.worker.copy;
 
 import org.pangrova.protocol.rest.copy.CopySourceReadHttp;
 import org.pangrova.security.api.exception.AccessDeniedException;
-import org.pangrova.file.api.copy.CopySourceEndpointPolicy;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.filesystem.api.blob.ManagedBlobStorage;
-import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.filesystem.api.object.ObjectStoreProviders;
 import org.pangrova.common.enums.StorageType;
@@ -19,11 +17,10 @@ import java.util.function.Function;
 /** Worker-owned exact provider read and managed staging for one admitted COPY attempt. */
 public final class CopySourceStagingCommand {
     private final CopySourceReadClient admissions;
-    private final Function<StorageType, ObjectStoreAccessorProvider> sourceProviders;
+    private final SourceObjectAccess sourceAccess;
     private final ManagedBlobStorage managedStorage;
     private final Path stagingRoot;
     private final long maxSourceBytes;
-    private final boolean allowLoopbackSourceTest;
 
     /** Uses the Worker default credential chain and the admitted exact profile configuration. */
     public CopySourceStagingCommand(CopySourceReadClient admissions,
@@ -53,14 +50,13 @@ public final class CopySourceStagingCommand {
                                      ManagedBlobStorage managedStorage, Path stagingRoot,
                                      long maxSourceBytes, boolean allowLoopbackSourceTest) {
         this.admissions = Objects.requireNonNull(admissions, "admissions");
-        this.sourceProviders = Objects.requireNonNull(sourceProviders, "sourceProviders");
+        this.sourceAccess = new SourceObjectAccess(sourceProviders, allowLoopbackSourceTest);
         this.managedStorage = Objects.requireNonNull(managedStorage, "managedStorage");
         this.stagingRoot = Objects.requireNonNull(stagingRoot, "stagingRoot");
         if (maxSourceBytes <= 0) {
             throw new IllegalArgumentException("COPY source size limit must be positive");
         }
         this.maxSourceBytes = maxSourceBytes;
-        this.allowLoopbackSourceTest = allowLoopbackSourceTest;
     }
 
     /** Rechecks authority before and after I/O; a retry reads only immutable managed content. */
@@ -69,13 +65,13 @@ public final class CopySourceStagingCommand {
         Objects.requireNonNull(budget, "budget").checkpoint();
         requireManagedStorage(scope);
         var redeemed = admissions.redeem(nonce, scope);
-        StorageProfile sourceProfile = authorizedProfile(sourceProfile(redeemed.profile()));
+        StorageProfile sourceProfile = sourceAccess.authorizedProfile(sourceProfile(redeemed.profile()));
         VersionedCopyStager.StagedSource staged;
         try {
             var stager = new VersionedCopyStager(managedStorage,
                     stagingRoot, maxSourceBytes);
             staged = redeemed.stagedSource() == null
-                    ? stager.stage(sourceAccessor(sourceProfile, budget), sourceProfile,
+                    ? stager.stage(sourceAccess.acquire(sourceProfile, budget), sourceProfile,
                             scope.canonicalSourceUrl(), scope.tenantId(), budget)
                     : stager.resume(sourceProfile, scope.canonicalSourceUrl(), scope.tenantId(),
                             existing(sourceProfile.name(), scope, redeemed.stagedSource()), budget);
@@ -124,7 +120,7 @@ public final class CopySourceStagingCommand {
         if (proof == null) {
             throw new IllegalStateException("COPY Native scan requires a previously staged source proof");
         }
-        StorageProfile profile = authorizedProfile(sourceProfile(redeemed.profile()));
+        StorageProfile profile = sourceAccess.authorizedProfile(sourceProfile(redeemed.profile()));
         VerifiedLocalCopySource local = null;
         try {
             var stager = new VersionedCopyStager(managedStorage,
@@ -164,28 +160,7 @@ public final class CopySourceStagingCommand {
                         "path-style-access", Boolean.toString(publicProfile.pathStyleAccess())));
     }
 
-    StorageProfile authorizedProfile(StorageProfile profile) {
-        if (profile.region().isBlank()) throw new IllegalArgumentException("COPY source region is required");
-        var endpoint = CopySourceEndpointPolicy.require(profile.endpoint(), allowLoopbackSourceTest);
-        return new StorageProfile(profile.name(), profile.type(), profile.bucket(), profile.prefix(),
-                endpoint.toASCIIString(), profile.region(), profile.credentials(), profile.options());
-    }
-
-    /** Each cancellable preparation owns its provider resources, never another attempt's client. */
-    ObjectStoreAccessor sourceAccessor(StorageProfile profile, CopyPreparation budget) {
-        var owner = sourceProviders.apply(profile.type());
-        try {
-            budget.ownSourceClient(owner);
-        } catch (RuntimeException | Error failure) {
-            owner.close();
-            throw failure;
-        }
-        var accessor = owner.accessor(profile);
-        if (accessor.storageType() != profile.type() || !accessor.supportsExactVersionReads()) {
-            throw new IllegalArgumentException("COPY source provider cannot prove exact historical reads");
-        }
-        return accessor;
-    }
+    SourceObjectAccess sourceAccess() { return sourceAccess; }
 
     private static VersionedCopyStager.StagedSource existing(
             String profileName, CopySourceReadHttp.Scope scope,

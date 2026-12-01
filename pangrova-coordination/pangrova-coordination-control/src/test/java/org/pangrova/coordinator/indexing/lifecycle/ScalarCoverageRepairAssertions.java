@@ -5,6 +5,7 @@ import org.pangrova.coordinator.indexing.ddl.IndexBuildServices;
 import org.pangrova.coordinator.indexing.ddl.IndexSourceAuthority;
 import org.pangrova.indexing.api.enums.IndexState;
 import org.pangrova.persistence.indexing.api.metadata.IndexFileMapping;
+import org.pangrova.persistence.indexing.api.metadata.IndexGenerationManifest;
 import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
 import org.pangrova.persistence.indexing.postgresql.metadata.JdbcIndexMetadataStore;
 
@@ -110,8 +111,9 @@ final class ScalarCoverageRepairAssertions {
                     } catch (InvocationTargetException cause) {
                         throw cause.getCause();
                     }
-                    if (method.getName().equals("getIndexedDataFilePaths") && indexId.equals(args[0])
-                            && firstRead.compareAndSet(true, false)) {
+                    if (method.getName().equals("inspectScalarGeneration")
+                            && args[0] instanceof IndexGenerationManifest manifest
+                            && indexId.equals(manifest.indexId()) && firstRead.compareAndSet(true, false)) {
                         observed.countDown();
                         if (!resume.await(30, TimeUnit.SECONDS)) {
                             throw new IllegalStateException("Timed out awaiting concurrent descriptor transition");

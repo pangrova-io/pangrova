@@ -6,9 +6,9 @@ import org.pangrova.materialization.api.domain.MaterializationObject;
 /**
  * Result of a create or refresh command.
  *
- * @param object resulting object header
- * @param generation published generation
- * @param newlyPublished false when an idempotent replay returned the existing result
+ * @param object current object header, never recreated from an old receipt
+ * @param generation exact command result generation, possibly historical on a verified replay
+ * @param newlyPublished true only when this command advanced the current published head
  */
 public record MaterializationOutcome(
         MaterializationObject object,
@@ -19,9 +19,6 @@ public record MaterializationOutcome(
         if (object == null || generation == null) {
             throw new IllegalArgumentException("object and generation must not be null");
         }
-        if (object.publishedGeneration().isEmpty()
-                || !object.publishedGeneration().orElseThrow().equals(generation.id())) {
-            throw new IllegalArgumentException("outcome generation must be the published head");
-        }
+        generation.requirePublicationResult(object, newlyPublished);
     }
 }

@@ -208,18 +208,25 @@ final class JdbcIndexFileMappingStore extends JdbcIndexMetadataStoreBase {
             List<String> distinctPaths, Map<String, Map<String, IndexFileMapping>> result) throws SQLException {
         try (var ids = JdbcArraySelection.create(connection, List.copyOf(selections.keySet()));
                 var statement = connection.prepareStatement("""
-                        SELECT m.*, g.source_snapshot, g.source_id, g.writer_build_id
+                        SELECT m.*, g.source_snapshot, g.source_id, g.artifact_type
                         FROM index_file_mappings m
                         JOIN index_generation_manifests g USING (index_id, generation)
-                        WHERE g.state = 'ACTIVE' AND g.writer_build_id = ?
+                        WHERE g.state = 'ACTIVE' AND g.format_id COLLATE "C" = ? AND g.format_major = ?
+                          AND g.format_minor = ? AND g.schema_sha256 COLLATE "C" = ?
+                          AND g.writer_build_id COLLATE "C" = ?
                           AND m.index_id = ANY (?) AND m.data_file_path = ANY (?)
                         """)) {
-            statement.setString(1, IndexGenerationFormat.EXACT_SCALAR_SELECTED_SOURCE_WRITER);
-            statement.setArray(2, ids.array());
+            var format = IndexGenerationFormat.currentScalar();
+            statement.setString(1, format.formatId());
+            statement.setInt(2, format.majorVersion());
+            statement.setInt(3, format.minorVersion());
+            statement.setString(4, format.schemaSha256());
+            statement.setString(5, format.writerBuildId());
+            statement.setArray(6, ids.array());
             for (int offset = 0; offset < distinctPaths.size(); offset += BATCH_PARTITION_SIZE) {
                 int end = Math.min(offset + BATCH_PARTITION_SIZE, distinctPaths.size());
                 try (var paths = JdbcArraySelection.create(connection, distinctPaths.subList(offset, end))) {
-                    statement.setArray(3, paths.array());
+                    statement.setArray(7, paths.array());
                     try (var rows = statement.executeQuery()) {
                         collectArtifactResults(rows, selections, result);
                     }
@@ -235,8 +242,9 @@ final class JdbcIndexFileMappingStore extends JdbcIndexMetadataStoreBase {
         while (rows.next()) {
             String indexId = rows.getString("index_id");
             IndexFileSelection selection = selections.get(indexId);
-            if (!selection.matchesPublication(rows.getInt("generation"), rows.getString("source_snapshot"),
-                    rows.getString("source_id"), rows.getString("writer_build_id"))) {
+            if (selection == null || !selection.matchesQualifiedPublication(
+                    rows.getInt("generation"), rows.getString("source_snapshot"),
+                    rows.getString("source_id"), rows.getString("artifact_type"))) {
                 continue;
             }
             IndexFileMapping mapping = IndexMetadataMapper.mapMapping(rows);

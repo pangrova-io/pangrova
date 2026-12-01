@@ -18,6 +18,7 @@ import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.indexing.api.descriptor.IndexSchemaFingerprint;
 import org.pangrova.indexing.api.enums.IndexState;
 import org.pangrova.indexing.api.enums.IndexType;
+import org.pangrova.persistence.indexing.api.metadata.IndexGenerationFormat;
 import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
 import org.pangrova.planner.analysis.SplitSourceDescriptor;
 import org.pangrova.types.enums.PangrovaType;
@@ -43,6 +44,18 @@ class IndexSchemaGuardTest {
         assertThat(fetcher.lookupIndexesForQuery(
                 "tenant", "lake.raw.items", "value", List.of(source(PangrovaType.BIGINT, true)), Map.of()))
                 .extracting(IndexDescriptor::indexId).containsExactly("index-1");
+    }
+
+    @Test
+    void matchingSourceAndWriterCannotQualifyAnUnknownBinaryEnvelope() {
+        var current = IndexGenerationFormat.currentScalar();
+        var unsupported = new IndexGenerationFormat(current.formatId(), current.majorVersion() + 1,
+                current.minorVersion(), current.schemaSha256(), current.writerBuildId());
+        var fenced = new AtomicReference<IndexDescriptor>();
+        var fetcher = fetcher(descriptor(), fenced, unsupported);
+        assertThat(fetcher.lookupIndexesForQuery("tenant", "lake.raw.items", "value",
+                List.of(source(PangrovaType.BIGINT, true)), Map.of())).isEmpty();
+        assertThat(fenced).hasValue(null);
     }
 
     @Test
@@ -175,6 +188,11 @@ class IndexSchemaGuardTest {
 
     private static IndexAwareSplitFetcher fetcher(
             IndexDescriptor descriptor, AtomicReference<IndexDescriptor> fenced) {
+        return fetcher(descriptor, fenced, IndexGenerationFormat.currentScalar());
+    }
+
+    private static IndexAwareSplitFetcher fetcher(IndexDescriptor descriptor,
+            AtomicReference<IndexDescriptor> fenced, IndexGenerationFormat format) {
         IndexMetadataStore store = (IndexMetadataStore) Proxy.newProxyInstance(
                 IndexSchemaGuardTest.class.getClassLoader(), new Class<?>[] {IndexMetadataStore.class},
                 (proxy, method, arguments) -> switch (method.getName()) {
@@ -185,11 +203,7 @@ class IndexSchemaGuardTest {
                             yield List.of();
                         }
                         yield List.of(new org.pangrova.persistence.indexing.api.metadata.PublishedIndexCandidate(
-                                descriptor, "source-1", snapshot, descriptor.indexType().name(),
-                                new org.pangrova.persistence.indexing.api.metadata.IndexGenerationFormat(
-                                        "pangrova.index-file", 1, 0, "a".repeat(64),
-                                        org.pangrova.persistence.indexing.api.metadata.IndexGenerationFormat
-                                                .EXACT_SCALAR_SELECTED_SOURCE_WRITER)));
+                                descriptor, "source-1", snapshot, descriptor.indexType().name(), format));
                     }
                     case "fenceIndexSchemaMismatch" -> {
                         fenced.set((IndexDescriptor) arguments[0]);

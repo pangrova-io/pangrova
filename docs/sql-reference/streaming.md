@@ -317,6 +317,20 @@ command. Recovery publishes under it rather than issuing a new command;
 an admitted command is not a completed result. Scheduler success requires
 the exact positive published attempt and generation receipt, and uses
 the actual publication instant rather than a later retry timestamp.
+Commands admitted to build a generation also retain the original requested
+intent: canonical parsed definition and options, refresh trigger and exact
+scheduled due, or requested refresh configuration. Reusing an admitted key
+with a different intent is rejected without another build; a valid replay
+does not rebind its request against the current source versions. A replacement
+that specifies a target lag applies the schedule change in the same metadata
+transaction as its original definition and admission, preserving suspension.
+An unchanged refresh configuration or an existing `CREATE IF NOT EXISTS`
+records a terminal no-work receipt for the exact existing generation. It does
+not create an attempt or claim a new publication. Replaying that command
+returns its original result even after a later head is published, without
+reverting the current configuration. A mode change that requires rebuilding
+publishes the new generation and the requested configuration in one fenced
+head revision; recovery cannot leave a partially applied configuration.
 
 **REFRESH (manual trigger):**
 
@@ -330,17 +344,19 @@ ALTER DYNAMIC TABLE prod.analytics.daily_revenue_summary REFRESH;
 ALTER DYNAMIC TABLE prod.analytics.daily_revenue_summary SET TARGET_LAG = '30 minutes';
 ```
 
-**SET REFRESH_MODE (rebuilds before committing the new mode):**
+**SET REFRESH_MODE (publishes the rebuild and new mode atomically):**
 
 ```sql
 ALTER DYNAMIC TABLE prod.analytics.daily_revenue_summary SET REFRESH_MODE = INCREMENTAL;
 ```
 
-Changing the mode first publishes a forced full generation under the existing
-definition, then commits the new mode and strategy. If the rebuild fails, the
-previous mode and published head remain in force; retrying with the same command
-id applies the pending configuration without recomputing data that already
-published. `SET REFRESH_MODE` requires an active object.
+Changing the mode rebuilds a full generation under the existing definition.
+The new generation, mode, strategy and original command receipt become visible
+in one fenced publication transaction. If the rebuild or publication fails, the
+previous mode and published head remain in force. Recovery of the committed
+attempt publishes both together, under the original command. A mode change
+requires an active object; an unchanged configuration records a no-work
+result for an existing readable publication.
 
 **RENAME TO:**
 

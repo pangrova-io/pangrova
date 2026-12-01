@@ -39,6 +39,7 @@ import org.pangrova.indexing.api.enums.IndexState;
 import org.pangrova.indexing.api.enums.IndexType;
 import org.pangrova.indexing.build.IndexBuildContext;
 import org.pangrova.indexing.build.IndexBuildCoordinator;
+import org.pangrova.indexing.api.codec.ScalarIndexArtifactFormat;
 import org.pangrova.indexing.codec.data.IndexSerializer;
 import org.pangrova.indexing.codec.data.TypeSerializerRegistry;
 import org.pangrova.indexing.config.IndexingConfig;
@@ -62,6 +63,7 @@ import org.pangrova.parser.syntax.AntlrSqlParser;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.persistence.indexing.api.metadata.IndexFileMapping;
 import org.pangrova.persistence.indexing.api.metadata.IndexGenerationFormat;
+import org.pangrova.persistence.indexing.api.metadata.IndexGenerationManifest;
 import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
 import org.pangrova.persistence.indexing.api.metadata.IndexPublicationRequest;
 import org.pangrova.persistence.indexing.postgresql.build.JdbcIndexBuildClaimRepository;
@@ -97,6 +99,7 @@ import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.sql.SQLException;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
@@ -172,6 +175,7 @@ class IndexStatusSqlIntegrationTest {
                 String full = fixture.create("full");
                 var current = row(fixture.status(), "full");
                 assertCoverage(current, firstSnapshot, 2, 2, 1.0);
+                fixture.assertDigestMismatch();
                 assertThat(row(fixture.status(), "empty").getString("freshness_status")).isEqualTo("SOURCE_CHANGED");
                 assertThat(row(fixture.status(), "empty").getRaw("coverage_ratio")).isNull();
                 assertThat(fixture.indexes.findIndex(emptyId).orElseThrow().generation()).isZero();
@@ -427,6 +431,22 @@ class IndexStatusSqlIntegrationTest {
             return new IndexDdlExecutor(new IndexDdlContext(store, services, registry, resolver), null, access);
         }
 
+        void assertDigestMismatch() throws SQLException {
+            String id = create("digest_mismatch");
+            try (var connection = db.getConnection();
+                 var update = connection.prepareStatement(
+                         "UPDATE index_generation_manifests SET manifest_sha256=? WHERE index_id=?")) {
+                update.setString(1, "b".repeat(64));
+                update.setString(2, id);
+                assertThat(update.executeUpdate()).isEqualTo(1);
+            }
+            var status = row(status(), "digest_mismatch");
+            assertThat(status.getString("freshness_status")).isEqualTo("CURRENT_SOURCE");
+            assertThat(status.getString("coverage_status")).isEqualTo("INCONSISTENT");
+            assertThat(status.getRaw("covered_files")).isEqualTo(2L);
+            assertThat(status.getRaw("coverage_ratio")).isNull();
+        }
+
         String create(String name) {
             try (var ddl = ddl(indexes)) {
                 ddl.executeCreateIndex(new CreateIndexStatement(name, SQL_TABLE, List.of("id"),
@@ -478,9 +498,9 @@ class IndexStatusSqlIntegrationTest {
                         mapping.dataFilePath(), path.toUri().toString(), mapping.rowCount(), mapping.indexSizeBytes(),
                         mapping.checksum(), 0, active.sourceSnapshot(), 0, now, 0));
             }
-            var format = new IndexGenerationFormat(IndexSerializer.ARTIFACT_FORMAT_ID,
-                    IndexSerializer.ARTIFACT_FORMAT_MAJOR_VERSION, IndexSerializer.ARTIFACT_FORMAT_MINOR_VERSION,
-                    IndexSerializer.ARTIFACT_FORMAT_SCHEMA_SHA256, writer);
+            var format = new IndexGenerationFormat(ScalarIndexArtifactFormat.ID,
+                    ScalarIndexArtifactFormat.MAJOR, ScalarIndexArtifactFormat.MINOR,
+                    ScalarIndexArtifactFormat.SCHEMA_SHA256, writer);
             indexes.publishIndexGeneration(new IndexPublicationRequest(id,
                     IndexGenerationFormat.EXACT_SCALAR_SELECTED_SOURCE_WRITER.equals(writer)
                             ? selected.sourceIdentity() : id,
@@ -507,7 +527,9 @@ class IndexStatusSqlIntegrationTest {
             var once = new AtomicBoolean();
             return (IndexMetadataStore) Proxy.newProxyInstance(IndexMetadataStore.class.getClassLoader(),
                     new Class<?>[] {IndexMetadataStore.class}, (proxy, method, arguments) -> {
-                        if (method.getName().equals("getIndexedDataFilePaths") && id.equals(arguments[0])
+                        if (method.getName().equals("inspectScalarGeneration")
+                                && arguments[0] instanceof IndexGenerationManifest manifest
+                                && id.equals(manifest.indexId())
                                 && once.compareAndSet(false, true)) {
                             // Actual mutation uses a separate thread/transaction and
                             // finishes before the old generation's mapping read.

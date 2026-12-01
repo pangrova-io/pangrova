@@ -160,7 +160,7 @@ public final class JdbcWriteCommitObjectAuthority {
 
     /** Trusted host SDK stage using only the durable original intent and exact storage slots. */
     @FunctionalInterface
-    public interface SdkAppend {
+    public interface SdkWrite {
         IcebergCatalogPublication.Request prepare(WriteCommitEntry intent, SourceCatalogDeclaration declaration,
                 CatalogWriteObjectReservation.Authority authority, String baseUri,
                 Map<String, CatalogObjectMembership.Receipt> admitted) throws IOException;
@@ -177,8 +177,8 @@ public final class JdbcWriteCommitObjectAuthority {
      * Private Worker path. Only original elected journal envelopes can adopt their V156 issued objects;
      * their exact provider versions are independently read back through the same existing V192 authority.
      */
-    public NativeWriteFinalization appendIssuedIceberg(ExecutionAnchor owner,
-            CatalogWriteObjectReservation.Plan plan, String baseUri, SdkRecover recover, SdkAppend sdk)
+    public NativeWriteFinalization writeIssuedIceberg(ExecutionAnchor owner,
+            CatalogWriteObjectReservation.Plan plan, String baseUri, SdkRecover recover, SdkWrite sdk)
             throws IOException {
         Objects.requireNonNull(recover);
         Objects.requireNonNull(sdk);
@@ -192,21 +192,21 @@ public final class JdbcWriteCommitObjectAuthority {
                 recover.verify(authority, record.slot());
             }
         }
-        return appendIceberg(owner, plan, baseUri, sdk);
+        return writeIceberg(owner, plan, baseUri, sdk);
     }
 
     /**
-     * Private coordinator append: derive the exact SDK stage from the durable winning intent,
+     * Private coordinator write: derive the exact SDK stage from the durable winning intent,
      * then enter the same V194 catalog decision. No caller-supplied fragments or candidate metadata.
      */
-    public NativeWriteFinalization appendIceberg(ExecutionAnchor owner, CatalogWriteObjectReservation.Plan plan,
-            String baseUri, SdkAppend sdk) throws IOException {
+    public NativeWriteFinalization writeIceberg(ExecutionAnchor owner, CatalogWriteObjectReservation.Plan plan,
+            String baseUri, SdkWrite sdk) throws IOException {
         Objects.requireNonNull(baseUri);
         Objects.requireNonNull(sdk);
         requirePublicationSdk();
         var input = authorizedContext(owner, plan, null, false, (c, intent, declaration) ->
-                new AppendInvocation(intent, declaration,
-                        JdbcIcebergCatalogPublication.originalAppend(c, intent, declaration, plan, baseUri)));
+                new WriteInvocation(intent, declaration,
+                        JdbcIcebergCatalogPublication.originalWrite(c, intent, declaration, plan, baseUri)));
         if (input.original().accepted() != null) return input.original().accepted().outcome();
         var candidate = sdk.prepare(input.intent(), input.declaration(), bind(owner, plan),
                 baseUri, input.original().receipts());
@@ -216,8 +216,8 @@ public final class JdbcWriteCommitObjectAuthority {
         return publishIceberg(owner, plan, candidate);
     }
 
-    private record AppendInvocation(WriteCommitEntry intent, SourceCatalogDeclaration declaration,
-            JdbcIcebergCatalogPublication.AppendInput original) {}
+    private record WriteInvocation(WriteCommitEntry intent, SourceCatalogDeclaration declaration,
+            JdbcIcebergCatalogPublication.WriteInput original) {}
 
     private void requirePublicationSdk() {
         if (security.publication() == NO_PUBLICATION) {

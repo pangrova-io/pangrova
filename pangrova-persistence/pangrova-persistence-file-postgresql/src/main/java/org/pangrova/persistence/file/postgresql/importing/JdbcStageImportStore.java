@@ -3,6 +3,7 @@ package org.pangrova.persistence.file.postgresql.importing;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.file.StagePublicationMode;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.file.api.exception.FileStorageException;
@@ -54,7 +55,8 @@ public final class JdbcStageImportStore implements StageImportStore {
         }
         void requireVerified(Connection connection, StageImportManifest manifest, StageImportAccess.Attempt attempt,
                 StageImportManifest.VerifiedCopy receipt) throws SQLException;
-        void requireJoined(Connection connection, StageImportManifest manifest, StageImportAccess.Attempt attempt,
+        Optional<StageImportAccess.JoinedExactPublication> requireJoined(Connection connection,
+                StageImportManifest manifest, StageImportAccess.Attempt attempt, String sourceSha256,
                 byte[] canonicalResult, boolean succeeded) throws SQLException;
         void requirePredecessorDrained(Connection connection, StageImportManifest manifest,
                 StageImportAccess.Attempt predecessor, byte[] canonicalDrain) throws SQLException;
@@ -207,6 +209,7 @@ public final class JdbcStageImportStore implements StageImportStore {
     @Override
     public StageImportManifest.CopyReceipt prepare(StageImportAccess.Request request,
             StageImportManifest.CopyReceipt receipt, UserIdentity identity, ExecutionAnchor anchor) {
+        requirePublicationMode(request, StagePublicationMode.GOVERNED_CONTENT);
         return transaction(anchor, connection -> {
             var admission = admission(connection, request, identity, anchor, true);
             requireRedeemed(admission, receipt.sourceSha256(), request);
@@ -230,6 +233,7 @@ public final class JdbcStageImportStore implements StageImportStore {
     @org.pangrova.common.api.annotation.Internal
     public StageExactPublication.Authority exactPublication(StageImportAccess.Request request, UserIdentity identity,
             ExecutionAnchor anchor) {
+        requirePublicationMode(request, StagePublicationMode.EXACT_VERSIONED);
         return new JdbcStageExactPublication(exactDestination.orElseThrow(JdbcStageImportStore::denied),
                 request, exactTransactions(request, identity, anchor));
     }
@@ -237,6 +241,7 @@ public final class JdbcStageImportStore implements StageImportStore {
     @Override
     public StageExactPublication.ActiveReceiver activeExactSingle(StageImportAccess.Request request,
             UserIdentity identity, ExecutionAnchor anchor) {
+        requirePublicationMode(request, StagePublicationMode.EXACT_VERSIONED);
         return new JdbcStageExactPublication(exactDestination.orElseThrow(JdbcStageImportStore::denied),
                 request, exactTransactions(request, identity, anchor));
     }
@@ -245,6 +250,7 @@ public final class JdbcStageImportStore implements StageImportStore {
     @org.pangrova.common.api.annotation.Internal
     public StageExactMultipartPublication.Authority exactMultipartPublication(StageImportAccess.Request request,
             UserIdentity identity, ExecutionAnchor anchor) {
+        requirePublicationMode(request, StagePublicationMode.EXACT_VERSIONED);
         return new JdbcStageExactMultipartPublication(exactDestination.orElseThrow(JdbcStageImportStore::denied),
                 request, exactTransactions(request, identity, anchor), false);
     }
@@ -252,6 +258,7 @@ public final class JdbcStageImportStore implements StageImportStore {
     @Override
     public StageExactMultipartPublication.ActiveReceiver activeExactMultipart(StageImportAccess.Request request,
             UserIdentity identity, ExecutionAnchor anchor) {
+        requirePublicationMode(request, StagePublicationMode.EXACT_VERSIONED);
         return new JdbcStageExactMultipartPublication(exactDestination.orElseThrow(JdbcStageImportStore::denied),
                 request, exactTransactions(request, identity, anchor), true);
     }
@@ -282,6 +289,7 @@ public final class JdbcStageImportStore implements StageImportStore {
     @Override
     public StageImportManifest.VerifiedCopy verify(StageImportAccess.Request request,
             StageImportManifest.VerifiedCopy receipt, UserIdentity identity, ExecutionAnchor anchor) {
+        requirePublicationMode(request, StagePublicationMode.GOVERNED_CONTENT);
         return transaction(anchor, connection -> {
             var admission = admission(connection, request, identity, anchor, true);
             requireRedeemed(admission, receipt.receipt().sourceSha256(), request);
@@ -316,6 +324,7 @@ public final class JdbcStageImportStore implements StageImportStore {
     @Override
     public void openMultipart(StageImportAccess.Request request, ManagedBlobStorage.MultipartHandle handle,
             UserIdentity identity, ExecutionAnchor anchor) {
+        requirePublicationMode(request, StagePublicationMode.GOVERNED_CONTENT);
         transaction(anchor, connection -> {
             var admission = admission(connection, request, identity, anchor, true);
             requireRedeemed(admission, request.sourceSha256(), request);
@@ -354,6 +363,7 @@ public final class JdbcStageImportStore implements StageImportStore {
     @Override
     public void resolveMultipart(StageImportAccess.Request request, ManagedBlobStorage.MultipartResolution resolution,
             UserIdentity identity, ExecutionAnchor anchor) {
+        requirePublicationMode(request, StagePublicationMode.GOVERNED_CONTENT);
         transaction(anchor, connection -> {
             var admission = admission(connection, request, identity, anchor, true);
             requireRedeemed(admission, request.sourceSha256(), request);
@@ -421,9 +431,14 @@ public final class JdbcStageImportStore implements StageImportStore {
                         || !Objects.equals(admission.closedSuccess(), succeeded)) throw denied();
                 return null;
             }
-            authority.requireJoined(connection, admission.state().manifest(), request.attempt(),
-                    result, succeeded);
-            if (succeeded) {
+            var exact = authority.requireJoined(connection, admission.state().manifest(), request.attempt(),
+                    request.sourceSha256(), result, succeeded);
+            if (!succeeded && exact.isPresent()) throw denied();
+            if (succeeded && request.attempt().publicationMode() == StagePublicationMode.EXACT_VERSIONED) {
+                joinExact(connection, request, admission, exact.orElseThrow(JdbcStageImportStore::denied),
+                        resultSha256);
+            } else if (succeeded) {
+                if (exact.isPresent()) throw denied();
                 if (request.attempt().cleanupOnly()
                         || JdbcStageMultipartEvidence.pending(connection, request.importId()).stream()
                                 .anyMatch(value -> Sha256Digests.equalSha256(
@@ -456,6 +471,46 @@ public final class JdbcStageImportStore implements StageImportStore {
             }
             return null;
         });
+    }
+
+    @Override
+    public Optional<StageExactPublication.Selection> exactSelection(StageImportAccess.Request request,
+            UserIdentity identity, ExecutionAnchor anchor) {
+        requirePublicationMode(request, StagePublicationMode.EXACT_VERSIONED);
+        return transaction(anchor, connection -> {
+            var admission = admission(connection, request, identity, anchor, false);
+            requireRedeemed(admission, request.sourceSha256(), request);
+            return currentExactSelection(connection, request, admission).map(
+                    JdbcStageExactPublicationRows.JoinedCandidate::selected);
+        });
+    }
+
+    private void joinExact(Connection connection, StageImportAccess.Request request, Admission admission,
+            StageImportAccess.JoinedExactPublication joined, String resultSha256) throws SQLException {
+        var candidate = currentExactSelection(connection, request, admission).orElseThrow(JdbcStageImportStore::denied);
+        if (!candidate.selected().equals(joined.selected())
+                || JdbcStageCopyEvidence.prepared(admission.state(), request.sourceSha256())
+                        .filter(joined.content()::equals).isEmpty()) {
+            throw denied();
+        }
+        // Private exact success only closes this original admission, not the governed URI or child dispatch.
+        JdbcStageExactPublicationRows.join(connection, admission.nonceHash(), candidate, resultSha256);
+    }
+
+    private Optional<JdbcStageExactPublicationRows.JoinedCandidate> currentExactSelection(Connection connection,
+            StageImportAccess.Request request, Admission admission) throws SQLException {
+        requirePublicationMode(request, StagePublicationMode.EXACT_VERSIONED);
+        requireRedeemed(admission, request.sourceSha256(), request);
+        var state = admission.state();
+        var prepared = JdbcStageCopyEvidence.prepared(state, request.sourceSha256());
+        if (prepared.isEmpty()) return Optional.empty();
+        if (!JdbcStageExactPublicationRows.exactCohort(connection, request.importId(), request.sourceSha256())) {
+            throw denied();
+        }
+        var issued = authority.originalIssuance(connection, state.manifest(), request.attempt())
+                .orElseThrow(JdbcStageImportStore::denied);
+        return JdbcStageExactPublicationRows.selectedForAttempt(connection, state.manifest(), admission.nonceHash(),
+                prepared.orElseThrow(), issued);
     }
 
     @Override
@@ -765,6 +820,10 @@ public final class JdbcStageImportStore implements StageImportStore {
 
     private static void requireOpen(State state) {
         if (state.aborted() || state.published().isPresent()) throw denied();
+    }
+
+    private static void requirePublicationMode(StageImportAccess.Request request, StagePublicationMode mode) {
+        if (request.attempt().publicationMode() != mode) throw denied();
     }
 
     static AccessDeniedException denied() {

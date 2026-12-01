@@ -330,15 +330,19 @@ artifacts:
     pomDependencies:
       pangrova-client-http: compile
       pangrova-common: compile
+      pangrova-filesystem-api: compile
+      pangrova-testing-kit: test
       pangrova-transport-client: compile
     imports:
       main:
         - pangrova-client-http
         - pangrova-common
+        - pangrova-filesystem-api
         - pangrova-transport-client
       test:
         - pangrova-client-http
         - pangrova-common
+        - pangrova-testing-kit
         - pangrova-transport-client
     exportedPackages:
       - org.pangrova.client.cli
@@ -995,7 +999,6 @@ artifacts:
         - pangrova-governance-api
         - pangrova-governance-runtime
         - pangrova-indexing-api
-        - pangrova-indexing-codec
         - pangrova-indexing-lifecycle
         - pangrova-materialization-api
         - pangrova-materialization-lifecycle

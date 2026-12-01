@@ -181,6 +181,25 @@ class FileClientTest(unittest.TestCase):
             self.assertTrue(files.stage_url(self.location).startswith(url))
             self.assertEqual(len(fixture.requests), 2)
 
+    def test_explicit_url_lifetime_and_exact_stable_link_receipt(self):
+        from urllib.parse import quote
+        location = FileLocation("stages", "lake", "raw", "media", "音频/a+b & c.wav")
+        fixture = CoordinatorFixture()
+        with coordinator(fixture) as origin, Client(origin, allow_insecure=True) as client:
+            expiry = int((datetime.now(timezone.utc) + timedelta(minutes=2)).timestamp() * 1000)
+            def response(method, path, body):
+                if path.endswith("/presign"):
+                    return 200, {"url": "https://store.example.test/object?signature=opaque",
+                                 "path": body["path"], "mode": "presigned-read", "expiresAtEpochMillis": expiry}
+                return 200, {"url": origin + "/v1/stage-files/00000000-0000-0000-0000-000000000001?path="
+                                    + quote(body["path"], safe="")}
+            fixture.override = response
+            files = FileClient(client, worker_origins=["http://127.0.0.1:1"], allow_insecure=True)
+            with self.assertRaises(ProtocolError):
+                files.presign(location, read=True, ttl_seconds=30)
+            self.assertTrue(files.stage_url(location).startswith(origin))
+            self.assertEqual(len(fixture.requests), 2)
+
     def test_large_file_range_stream_is_bounded_and_no_auth_forwarded(self):
         fixture = FileFixture(96 * 1024 * 1024)
         with fixture.worker() as origin:
@@ -386,11 +405,15 @@ class MultipartClientTest(unittest.TestCase):
                     persisted.append(MultipartReceipt.from_dict(json.loads(json.dumps(receipt.to_dict()))))
                 receipt = files.begin_upload(self.location, total_bytes=total, content_type="image/png")
                 save(receipt)
-                self.assertNotIn("sourceManifest", receipt.to_dict())
+                self.assertIsNone(receipt.to_dict()["sourceManifest"])
                 with tempfile.TemporaryFile() as source:
                     source.truncate(total)
                     tracemalloc.start()
                     try:
+                        with self.assertRaisesRegex(ValueError, "bound source manifest"):
+                            files.upload_next_part(receipt, source, save)
+                        self.assertEqual(fixture.part_sizes, [])
+                        receipt = files.bind_upload_source(receipt, source, save)
                         while receipt.accepted_bytes < total:
                             receipt = files.upload_next_part(receipt, source, save)
                         version = files.complete_upload(receipt, save)
@@ -407,11 +430,11 @@ class MultipartClientTest(unittest.TestCase):
                 self.assertEqual(fixture.requests[-1][2]["parts"], expected)
                 self.assertEqual(fixture.requests[-1][2]["descriptor"], "grant-4")
                 self.assertEqual([r[3]["operation"] for r in coord.requests], ["write"] * 4)
-                self.assertEqual([r.part_attempted for r in persisted], [None, 1, None, 2, None, None])
+                self.assertEqual([r.part_attempted for r in persisted], [None, None, 1, None, 2, None, None])
                 self.assertTrue(persisted[-1].completion_attempted)
-                self.assertTrue(all(part.source_sha256 is None for part in receipt.parts))
-                self.assertNotIn("sourceManifest", receipt.to_dict())
-                self.assertTrue(all("sourceSha256" not in part for part in receipt.to_dict()["parts"]))
+                self.assertEqual(tuple(part.source_sha256 for part in receipt.parts), receipt.source_manifest.part_sha256)
+                self.assertIsNotNone(receipt.to_dict()["sourceManifest"])
+                self.assertTrue(all("sourceSha256" in part for part in receipt.to_dict()["parts"]))
 
     def test_bound_audio_file_resumes_from_serialized_receipt_with_bounded_memory(self):
         import json
@@ -572,6 +595,7 @@ class MultipartClientTest(unittest.TestCase):
                 files = FileClient(client, worker_origins=[origin], allow_insecure=True)
                 receipt = files.begin_upload(self.location, total_bytes=3, content_type="image/png")
                 saved = []
+                receipt = files.bind_upload_source(receipt, io.BytesIO(b"abc"), saved.append)
                 with self.assertRaises(MultipartOutcomeUncertain) as failure:
                     files.upload_next_part(receipt, io.BytesIO(b"abc"), saved.append)
                 uncertain = failure.exception.receipt
@@ -592,6 +616,7 @@ class MultipartClientTest(unittest.TestCase):
                 files = FileClient(client, worker_origins=[origin], allow_insecure=True)
                 receipt = files.begin_upload(self.location, total_bytes=3, content_type="image/png")
                 saved = []
+                receipt = files.bind_upload_source(receipt, io.BytesIO(b"abc"), saved.append)
                 receipt = files.upload_next_part(receipt, io.BytesIO(b"abc"), saved.append)
                 count = len(saved)
                 coord.override = lambda *_: (403, {"code": "ACCESS_DENIED"})
@@ -611,6 +636,7 @@ class MultipartClientTest(unittest.TestCase):
                 files = FileClient(client, worker_origins=[origin], allow_insecure=True)
                 receipt = files.begin_upload(self.location, total_bytes=3, content_type="image/png")
                 saved = []
+                receipt = files.bind_upload_source(receipt, io.BytesIO(b"abc"), saved.append)
                 receipt = files.upload_next_part(receipt, io.BytesIO(b"abc"), saved.append)
                 with self.assertRaises(MultipartOutcomeUncertain) as failure:
                     files.complete_upload(receipt, saved.append)

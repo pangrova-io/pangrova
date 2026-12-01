@@ -2,6 +2,7 @@ package org.pangrova.server.coordinator.http.endpoint.file;
 
 import jakarta.ws.rs.container.ContainerRequestContext;
 import org.junit.jupiter.api.Test;
+import org.pangrova.common.enums.StorageAddressingMode;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.common.file.StageSourceSelection;
@@ -37,6 +38,7 @@ import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.security.api.tenant.ResourceQuota;
 import org.pangrova.security.api.tenant.Tenant;
 import org.pangrova.security.tenant.TenantResolver;
+import org.pangrova.protocol.rest.file.StageImportSourceHttp;
 import org.pangrova.server.coordinator.http.endpoint.AuthenticationFilter;
 import org.pangrova.table.api.enums.OwnershipMode;
 import org.pangrova.table.api.enums.TableControlProvenance;
@@ -107,13 +109,46 @@ class StageImportSourceOutcomesPostgresTest {
         }
     }
 
+    @Test
+    void currentAuthorizedStageRedemptionProjectsCanonicalRootAndLiteralSourcePath() throws Exception {
+        var db = MigratedPostgres.create();
+        var fixture = new Fixture(db);
+        var anchors = new JdbcExecutionAnchorStore(db);
+        var owner = anchors.tryAcquire(fixture.submission.executionId(), "next-owner", "incarnation",
+                Duration.ofMinutes(2)).orElseThrow();
+        fixture.jobs.discover(fixture.submission.importId(),
+                new StageImportManifest.Source("b.pdf", "second-version", "second-tag", 3), owner);
+        var manifest = fixture.jobs.sealDiscovery(fixture.submission.importId(), owner).manifest().orElseThrow();
+        var resolved = fixture.authority.resolveStage(manifest, ALICE);
+        var source = manifest.requireSource(fixture.source.sha256());
+        var location = fixture.authority.sourceLocation(resolved, source);
+        assertThat(location.baseKey()).isEqualTo("incoming");
+        assertThat(location.key(source.relativePath())).isEqualTo("incoming/a source.png");
+        var wire = StageImportSourceResource.wireSource(location, source);
+        var profile = StageImportSourceResource.wireProfile(resolved.profile());
+        var mapper = JsonMapperFactory.create();
+        String sourceJson = mapper.writeValueAsString(wire);
+        assertThat(mapper.readValue(sourceJson, StageImportSourceHttp.Source.class)).isEqualTo(wire);
+        assertThat(sourceJson).doesNotContain("canonicalSourceUrl", "s3://", "credentials");
+        assertThat(wire.baseKey()).isEqualTo("incoming");
+        assertThat(wire.relativePath()).isEqualTo("a source.png");
+        assertThat(profile.addressingMode()).isEqualTo(StorageAddressingMode.VIRTUAL_HOSTED);
+        String profileJson = mapper.writeValueAsString(profile);
+        assertThat(mapper.readValue(profileJson, StageImportSourceHttp.Profile.class)).isEqualTo(profile);
+        assertThat(profileJson).doesNotContain("pathStyleAccess", "credentials");
+        fixture.readAllowed.set(false);
+        assertThatThrownBy(() -> fixture.authority.resolveStage(manifest, ALICE))
+                .isInstanceOf(AccessDeniedException.class);
+        assertThat(anchors.yield(owner)).isTrue();
+    }
+
     private static final class Fixture {
         private final DataSource db;
         private final JdbcTenantStore tenants;
         private final JdbcFileSpaceRegistry spaces;
         private final StageImportJobStore.Submission submission;
         private final StageImportManifest.Source source =
-                new StageImportManifest.Source("a.png", "provider-version", "opaque-tag", 7);
+                new StageImportManifest.Source("a source.png", "provider-version", "opaque-tag", 7);
         private final AtomicBoolean readAllowed = new AtomicBoolean(true);
         private final JdbcExecutionTransactionFence fence = new JdbcExecutionTransactionFence();
         private final JdbcStageImportJobStore jobs;
@@ -140,7 +175,7 @@ class StageImportSourceOutcomesPostgresTest {
             submission = new StageImportJobStore.Submission(UUID.randomUUID(), TENANT, ALICE.principal(),
                     stage.id(), stage.updatedAt(), profile.profile().name(), UUID.fromString(profile.incarnationId()),
                     profile.revision(), destination, BACKEND,
-                        StageSourceSelection.discoverCurrent(List.of("a.png", "b.pdf")));
+                        StageSourceSelection.discoverCurrent(List.of("a source.png", "b.pdf")));
             jobs = new JdbcStageImportJobStore(db, fence);
             jobs.submit(submission, ALICE);
             var anchors = new JdbcExecutionAnchorStore(db);

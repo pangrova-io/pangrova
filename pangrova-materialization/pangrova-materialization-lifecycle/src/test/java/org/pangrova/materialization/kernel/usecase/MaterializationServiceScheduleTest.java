@@ -39,9 +39,6 @@ import org.pangrova.materialization.api.port.PlannedDefinition;
 import org.pangrova.materialization.api.port.PlanningRequest;
 import org.pangrova.materialization.api.port.PublishedMaterialization;
 import org.pangrova.connector.api.materialization.SourceRef;
-import org.pangrova.materialization.api.enums.SecurityMode;
-import org.pangrova.materialization.api.enums.MaterializationAction;
-import org.pangrova.materialization.api.port.MaterializationAuthorizer;
 import org.pangrova.materialization.usecase.KernelPorts;
 import org.pangrova.materialization.usecase.MaterializationService;
 import org.pangrova.materialization.usecase.ResumeMaterialization;
@@ -240,6 +237,7 @@ class MaterializationServiceScheduleTest {
     }
 
     private static final class UnusedPlanner implements DefinitionPlanner {
+        @Override public String canonicalDefinitionSql(String sql) { return sql; }
         @Override
         public PlannedDefinition plan(PlanningRequest request) {
             throw new UnsupportedOperationException();

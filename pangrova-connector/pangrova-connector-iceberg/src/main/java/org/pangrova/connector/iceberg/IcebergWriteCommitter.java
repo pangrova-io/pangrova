@@ -316,17 +316,22 @@ final class IcebergWriteCommitter {
                                        String tenantId,
                                        DistributedWriteCommitContext context) {
         commitExecutor.executeIdempotently(icebergTable, context, () -> {
-            var overwrite = IcebergOverwriteCommit.build(
-                    IcebergDeclarationCommit.bind(catalog, icebergTable, handle), handle, dataFiles);
-            IcebergDistributedCommitMarker.apply(overwrite, context);
-            IcebergSnapshotDeclarations.apply(overwrite, handle);
-            overwrite.commit();
+            overwriteFiles(IcebergDeclarationCommit.bind(catalog, icebergTable, handle), handle, dataFiles, context);
         });
         LOG.info("event=distributed_overwrite_committed table={}.{} files={}",
                 handle.schemaName(), handle.tableName(), dataFiles.size());
 
         notifyAfterCommit(
                 icebergTable, handle, dataFiles, CommitEventType.OVERWRITE, tenantId, context);
+    }
+
+    /** Shared SDK overwrite semantics, under the caller's authoritative TableOperations. */
+    static void overwriteFiles(Table table, IcebergOutputTableHandle handle, List<DataFile> files,
+            DistributedWriteCommitContext context) {
+        var overwrite = IcebergOverwriteCommit.build(table, handle, files);
+        IcebergDistributedCommitMarker.apply(overwrite, context);
+        IcebergSnapshotDeclarations.apply(overwrite, handle);
+        overwrite.commit();
     }
 
     private void commitAtomicDelete(Table icebergTable,

@@ -18,7 +18,7 @@ import java.util.Objects;
 import java.util.UUID;
 
 /** One exact immutable file allocated before dispatch, independent of the later winning-fragment fingerprint. */
-public record IcebergIssuedAppend(byte[] canonicalSeal, SourceCatalogDeployment deployment,
+public record IcebergIssuedWrite(byte[] canonicalSeal, SourceCatalogDeployment deployment,
         String tenant, String schema, String table, UUID tableUuid, long baseSnapshot,
         StorageType provider, CatalogObjectMembership.Scope scope, String outputHandleSha256) {
 
@@ -26,14 +26,14 @@ public record IcebergIssuedAppend(byte[] canonicalSeal, SourceCatalogDeployment 
     private static final int MAX_SEAL_BYTES = 65_536;
 
     /** Construct from the exact immutable generated task seal, retaining owned canonical bytes. */
-    public IcebergIssuedAppend(TaskAdmissionSealRequest seal, SourceCatalogDeployment deployment,
+    public IcebergIssuedWrite(TaskAdmissionSealRequest seal, SourceCatalogDeployment deployment,
             String tenant, String schema, String table, UUID tableUuid, long baseSnapshot,
             StorageType provider, CatalogObjectMembership.Scope scope, String outputHandleSha256) {
         this(seal.toByteArray(), deployment, tenant, schema, table, tableUuid, baseSnapshot,
                 provider, scope, outputHandleSha256);
     }
 
-    public IcebergIssuedAppend {
+    public IcebergIssuedWrite {
         if (Objects.requireNonNull(canonicalSeal).length == 0 || canonicalSeal.length > MAX_SEAL_BYTES) {
             throw new IllegalArgumentException("Iceberg issued canonical seal exceeds bounds");
         }
@@ -47,7 +47,7 @@ public record IcebergIssuedAppend(byte[] canonicalSeal, SourceCatalogDeployment 
                 || (provider != StorageType.S3 && provider != StorageType.OSS)
                 || !Sha256Digests.isSha256Hex(outputHandleSha256)
                 || !Sha256Digests.isSha256Hex(scope.namespaceId())) {
-            throw new IllegalArgumentException("Incomplete issued Iceberg append identity");
+            throw new IllegalArgumentException("Incomplete issued Iceberg write identity");
         }
         text(tenant);
         text(schema);
@@ -120,6 +120,8 @@ public record IcebergIssuedAppend(byte[] canonicalSeal, SourceCatalogDeployment 
         try {
             var bytes = new ByteArrayOutputStream();
             try (var out = new DataOutputStream(bytes)) {
+                // Stable existing V156 allocation domain; the original request and handle digests
+                // already bind the exact write operation. Do not change previously issued bytes.
                 field(out, "pangrova-iceberg-issued-append-v1");
                 byte[] sealed = canonicalSeal;
                 out.writeInt(sealed.length);
@@ -164,7 +166,7 @@ public record IcebergIssuedAppend(byte[] canonicalSeal, SourceCatalogDeployment 
 
     @Override public boolean equals(Object other) {
         if (this == other) return true;
-        if (!(other instanceof IcebergIssuedAppend that)) return false;
+        if (!(other instanceof IcebergIssuedWrite that)) return false;
         return Arrays.equals(canonicalSeal, that.canonicalSeal) && deployment.equals(that.deployment)
                 && tenant.equals(that.tenant) && schema.equals(that.schema) && table.equals(that.table)
                 && tableUuid.equals(that.tableUuid) && baseSnapshot == that.baseSnapshot

@@ -311,14 +311,31 @@ public class IcebergWriteObjectAuthorityIntegrationTest {
                 stores).record(db, winners);
     }
 
+    static Fixture nextOverwrite(DataSource db, Fixture previous, TableMetadata metadata,
+            Supplier<ObjectStoreAccessorProvider> stores, List<byte[]> winners) throws SQLException {
+        return planOverwrite(db, previous, metadata, stores).record(db, winners);
+    }
+
+    static Planned planOverwrite(DataSource db, Fixture previous, TableMetadata metadata,
+            Supplier<ObjectStoreAccessorProvider> stores) throws SQLException {
+        return prepare(db, previous.declaration(), previous.plan().controlTableId(), metadata, previous.location(),
+                stores, "OVERWRITE", IcebergOverwriteScope.WHOLE_TABLE);
+    }
+
     private static Planned prepare(DataSource db, SourceCatalogDeclaration declaration, UUID tableId,
             TableMetadata metadata, ObjectLocation location, Supplier<ObjectStoreAccessorProvider> stores)
             throws SQLException {
+        return prepare(db, declaration, tableId, metadata, location, stores, "INSERT", IcebergOverwriteScope.NONE);
+    }
+
+    private static Planned prepare(DataSource db, SourceCatalogDeclaration declaration, UUID tableId,
+            TableMetadata metadata, ObjectLocation location, Supplier<ObjectStoreAccessorProvider> stores,
+            String writeMode, IcebergOverwriteScope scope) throws SQLException {
         var deployment = declaration.deployment();
         String execution = UUID.randomUUID().toString();
         var owner = new JdbcExecutionAnchorStore(db).tryAcquire(execution, "node", "process",
                 Duration.ofMinutes(10)).orElseThrow();
-        byte[] binding = output(declaration, metadata);
+        byte[] binding = output(declaration, metadata, writeMode, scope);
         var target = new QualifiedTableName("lake", "db", "docs");
         var auth = DeferredAuthorizationScopeCodec.encodeWriteReceipt(new DeferredAuthorizationScope(
                 List.of(new DeferredAuthorizationScope.TablePermission(target, Set.of(), Privilege.INSERT,
@@ -333,21 +350,21 @@ public class IcebergWriteObjectAuthorityIntegrationTest {
                 : new JdbcWriteCommitObjectAuthority.Security(fence, models, tables, IcebergReservedWritePlan::verify,
                     (intent, current, original, request, admitted) ->
                         IcebergPublicationProof.verify(intent, current, original, request, admitted, stores.get()));
-        return new Planned(owner, metadata, location, tableId, declaration, binding, auth,
+        return new Planned(owner, metadata, location, tableId, declaration, writeMode, binding, auth,
                 new JdbcWriteCommitObjectAuthority(db, deployment, security));
     }
 
     record Planned(ExecutionAnchor owner, TableMetadata metadata, ObjectLocation location, UUID tableId,
-            SourceCatalogDeclaration declaration, byte[] binding,
+            SourceCatalogDeclaration declaration, String writeMode, byte[] binding,
             org.pangrova.connector.api.commit.WriteAuthorizationReceipt auth,
             JdbcWriteCommitObjectAuthority authority) {
         Fixture record(DataSource db, List<byte[]> winners) {
             String execution = owner.executionId();
             long base = metadata.currentSnapshot() == null ? -1 : metadata.currentSnapshot().snapshotId();
             var fingerprint = WriteCommitFingerprint.compute(new WriteCommitFingerprint.Intent(execution, "tenant",
-                    "lake", "db.docs", "INSERT", base, binding, "alice", auth, null), winners);
+                    "lake", "db.docs", writeMode, base, binding, "alice", auth, null), winners);
             var entry = new WriteCommitEntry(execution, "lake", "db.docs", WriteCommitState.PENDING,
-                    System.currentTimeMillis(), winners, "INSERT", fingerprint, "tenant", "alice", auth, base,
+                    System.currentTimeMillis(), winners, writeMode, fingerprint, "tenant", "alice", auth, base,
                     binding, fingerprint, owner.ownerId(), owner.ownerIncarnation(), owner.fencingToken(),
                     null, null, null);
             new JdbcWriteCommitJournal(db).recordIntent(entry);
@@ -386,11 +403,12 @@ public class IcebergWriteObjectAuthorityIntegrationTest {
         }
     }
 
-    private static byte[] output(SourceCatalogDeclaration declaration, TableMetadata metadata) {
+    private static byte[] output(SourceCatalogDeclaration declaration, TableMetadata metadata,
+            String writeMode, IcebergOverwriteScope scope) {
         var handle = new IcebergOutputTableHandle("db", "docs", metadata.uuid(), metadata.location(),
                 SchemaParser.toJson(metadata.schema()), PartitionSpecParser.toJson(metadata.spec()), 2,
-                metadata.currentSnapshot() == null ? -1 : metadata.currentSnapshot().snapshotId(), "INSERT",
-                IcebergOverwriteScope.NONE, Map.of(), IcebergDeclarationProperties.capture(metadata.properties()));
+                metadata.currentSnapshot() == null ? -1 : metadata.currentSnapshot().snapshotId(), writeMode,
+                scope, Map.of(), IcebergDeclarationProperties.capture(metadata.properties()));
         var codec = new IcebergOutputHandleCodec();
         byte[] payload = codec.serialize(handle);
         var deployment = declaration.deployment();

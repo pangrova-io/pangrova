@@ -13,15 +13,15 @@ import org.pangrova.indexing.api.descriptor.IndexSchemaFingerprint;
 import org.pangrova.indexing.api.enums.IndexState;
 import org.pangrova.indexing.api.enums.IndexType;
 import org.pangrova.indexing.build.DataFileInfo;
-import org.pangrova.coordinator.indexing.IndexGenerationPublisher;
-import org.pangrova.persistence.indexing.api.metadata.IndexGenerationFormat;
 import org.pangrova.persistence.indexing.api.metadata.IndexGenerationManifest;
 import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
 import org.pangrova.persistence.indexing.api.metadata.NativeIndexCoverageInvalidException;
+import org.pangrova.persistence.indexing.api.metadata.ScalarGenerationCoverage;
 import org.pangrova.types.value.TypedRow;
 
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -45,7 +45,7 @@ final class IndexStatusReader {
     List<Status> read(QualifiedTableName table, List<IndexDescriptor> descriptors) {
         if (descriptors.isEmpty()) return List.of();
         var selected = selectCurrent(table);
-        var current = new SourceObservation(selected, currentPaths(table, selected));
+        var current = new SourceObservation(selected, currentRows(table, selected));
         var statuses = descriptors.stream().map(descriptor -> readOne(descriptor, current)).toList();
         if (!sameSelection(selected, selectCurrent(table))) {
             // Neither file counts nor freshness from the first observation may
@@ -67,11 +67,13 @@ final class IndexStatusReader {
         }
     }
 
-    private Optional<Set<String>> currentPaths(QualifiedTableName table, Optional<ConnectorReadSelection> selected) {
+    private Optional<Map<String, Long>> currentRows(QualifiedTableName table,
+            Optional<ConnectorReadSelection> selected) {
         if (selected.isEmpty() || selected.orElseThrow().schemaIdentity().isEmpty()) return Optional.empty();
         try {
             return accessors.findSelectedScalarFiles(table.catalog(), selected.orElseThrow())
-                    .map(files -> files.stream().map(DataFileInfo::filePath).collect(Collectors.toUnmodifiableSet()));
+                    .map(files -> files.stream().collect(Collectors.toUnmodifiableMap(
+                            DataFileInfo::filePath, DataFileInfo::rowCount)));
         } catch (SnapshotExpiredException expired) {
             return Optional.empty();
         }
@@ -91,7 +93,7 @@ final class IndexStatusReader {
     private Status readOne(IndexDescriptor descriptor, SourceObservation source) {
         var active = store.findActiveIndexGeneration(descriptor.indexId());
         var status = active.map(manifest -> assess(descriptor, source, manifest))
-                .orElseGet(() -> Status.observed(source, null, Freshness.NO_PUBLICATION, null));
+                .orElseGet(() -> Status.observed(descriptor, source, null, Freshness.NO_PUBLICATION, null));
         // The immutable generation and descriptor must still be the exact
         // observations used to read coverage. A publication must not combine
         // old and new generations, even when data paths overlap.
@@ -104,22 +106,33 @@ final class IndexStatusReader {
 
     private Status assess(IndexDescriptor descriptor, SourceObservation source, IndexGenerationManifest manifest) {
         if (!descriptor.indexId().equals(manifest.indexId()) || descriptor.generation() != manifest.generation()) {
-            return Status.observed(source, manifest, Freshness.UNQUALIFIED, null);
+            return Status.observed(descriptor, source, manifest, Freshness.UNQUALIFIED, null);
         }
-        var published = publishedPaths(descriptor, manifest);
-        Long publishedCount = published.map(paths -> (long) paths.size()).orElse(null);
         var freshness = freshness(descriptor, source, manifest);
-        var status = Status.observed(source, manifest, freshness, publishedCount);
-        if (freshness != Freshness.CURRENT_SOURCE || published.isEmpty() || source.paths().isEmpty()) {
-            return status;
+        if (!descriptor.indexType().requiresNativeArtifact()) {
+            return assessScalar(descriptor, source, manifest, freshness);
         }
-        return status.withCoverage(manifest, published.orElseThrow(), source.paths().orElseThrow());
+        var published = nativePublishedPaths(descriptor, manifest);
+        return Status.observed(descriptor, source, manifest, freshness,
+                published.map(paths -> (long) paths.size()).orElse(null));
     }
 
-    private Optional<Set<String>> publishedPaths(IndexDescriptor descriptor, IndexGenerationManifest manifest) {
-        if (!descriptor.indexType().requiresNativeArtifact()) {
-            return Optional.of(Set.copyOf(store.getIndexedDataFilePaths(descriptor.indexId(), manifest.generation())));
+    private Status assessScalar(IndexDescriptor descriptor, SourceObservation source,
+            IndexGenerationManifest manifest, Freshness freshness) {
+        final ScalarGenerationCoverage proof;
+        try {
+            proof = store.inspectScalarGeneration(manifest);
+        } catch (UnsupportedOperationException unavailable) {
+            return Status.observed(descriptor, source, manifest, freshness, null);
         }
+        if (proof.state() == ScalarGenerationCoverage.State.OBSERVATION_CHANGED) return Status.changed();
+        var status = Status.observed(descriptor, source, manifest, freshness,
+                proof.indexedRows().map(rows -> (long) rows.size()).orElse(null));
+        if (freshness != Freshness.CURRENT_SOURCE || source.rows().isEmpty()) return status;
+        return status.withScalarCoverage(proof, source.rows().orElseThrow());
+    }
+
+    private Optional<Set<String>> nativePublishedPaths(IndexDescriptor descriptor, IndexGenerationManifest manifest) {
         String artifactType = descriptor.indexType() == IndexType.VECTOR
                 ? "VECTOR_INDEX" : "TEXT_INDEX";
         if (!artifactType.equals(manifest.artifactType()) || manifest.sourceSnapshot().isBlank()) {
@@ -141,13 +154,13 @@ final class IndexStatusReader {
             return Freshness.UNQUALIFIED;
         }
         if (source.selected().isEmpty()) return Freshness.UNKNOWN;
-        String publishedSnapshot = publicationSnapshot(manifest);
+        String publishedSnapshot = publicationSnapshot(descriptor, manifest);
         if (publishedSnapshot == null) return Freshness.UNQUALIFIED;
         if (!source.snapshotDisplay().equals(publishedSnapshot)) return Freshness.SOURCE_CHANGED;
         // Native source_id retains the existing FQN contract, not the
         // connector-selected incarnation identity. Comparing paths/numbers alone
         // cannot qualify current coverage.
-        if (!IndexGenerationPublisher.hasExactFormat(descriptor, manifest)) {
+        if (!manifest.format().isExactScalar(descriptor.indexType(), manifest.artifactType())) {
             return Freshness.UNQUALIFIED;
         }
         var selected = source.selected().orElseThrow();
@@ -166,23 +179,22 @@ final class IndexStatusReader {
         }).orElse(false);
     }
 
-    private static String publicationSnapshot(IndexGenerationManifest manifest) {
+    private static String publicationSnapshot(IndexDescriptor descriptor, IndexGenerationManifest manifest) {
         if (SnapshotGenerationSplitPlanner.EMPTY_SNAPSHOT.equals(manifest.sourceSnapshot())
-                || (manifest.sourceSnapshot().isBlank()
-                    && IndexGenerationFormat.EXACT_SCALAR_SELECTED_SOURCE_WRITER.equals(
-                            manifest.format().writerBuildId()))) {
+                || (manifest.sourceSnapshot().isEmpty()
+                    && manifest.format().isExactScalar(descriptor.indexType(), manifest.artifactType()))) {
             return EMPTY;
         }
         return manifest.sourceSnapshot().isBlank() ? null : manifest.sourceSnapshot();
     }
 
-    private record SourceObservation(Optional<ConnectorReadSelection> selected, Optional<Set<String>> paths) {
+    private record SourceObservation(Optional<ConnectorReadSelection> selected, Optional<Map<String, Long>> rows) {
         String snapshotDisplay() {
             return selected.map(source -> source.state() == ReadSnapshotState.EMPTY ? EMPTY
                     : Long.toString(source.snapshotId().orElseThrow())).orElse(null);
         }
 
-        Long currentCount() { return paths.map(files -> (long) files.size()).orElse(null); }
+        Long currentCount() { return rows.map(files -> (long) files.size()).orElse(null); }
     }
 
     private enum Freshness {
@@ -205,18 +217,22 @@ final class IndexStatusReader {
                     null, null, null, null);
         }
 
-        private static Status observed(SourceObservation source, IndexGenerationManifest manifest,
-                Freshness freshness, Long publishedCount) {
+        private static Status observed(IndexDescriptor descriptor, SourceObservation source,
+                IndexGenerationManifest manifest, Freshness freshness, Long publishedCount) {
             return new Status(source.snapshotDisplay(), manifest == null ? null : manifest.generation(),
-                    manifest == null ? null : IndexStatusReader.publicationSnapshot(manifest),
+                    manifest == null ? null : IndexStatusReader.publicationSnapshot(descriptor, manifest),
                     manifest == null ? null : manifest.publishedAt().toString(),
                     freshness, Coverage.UNKNOWN, publishedCount, source.currentCount(), null, null);
         }
 
-        private Status withCoverage(IndexGenerationManifest manifest, Set<String> published, Set<String> current) {
-            long covered = current.stream().filter(published::contains).count();
-            boolean inconsistent = manifest.objectCount() != published.size() || !current.containsAll(published)
-                    || (EMPTY.equals(publicationSnapshot) && (manifest.rowCount() != 0 || manifest.totalBytes() != 0));
+        private Status withScalarCoverage(ScalarGenerationCoverage proof, Map<String, Long> current) {
+            if (proof.indexedRows().isEmpty()) {
+                return new Status(currentSnapshot, publicationGeneration, publicationSnapshot, publishedAt,
+                        freshness, Coverage.INCONSISTENT, null, currentFiles, null, null);
+            }
+            var published = proof.indexedRows().orElseThrow();
+            long covered = current.keySet().stream().filter(published::containsKey).count();
+            boolean inconsistent = !proof.verifiesSelectedMembers(current);
             Coverage status = inconsistent ? Coverage.INCONSISTENT
                     : covered == current.size() ? Coverage.COMPLETE : Coverage.PARTIAL;
             Double ratio = inconsistent ? null : current.isEmpty() ? 1.0 : (double) covered / current.size();

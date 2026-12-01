@@ -2,6 +2,7 @@ package org.pangrova.file.api.importing;
 
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.file.StagePublicationMode;
 
 import java.util.Objects;
 import java.util.UUID;
@@ -13,14 +14,20 @@ public final class StageImportAccess {
 
     public record Attempt(String executionId, String taskId, String workerId, String workerAdmissionDomain,
                           String workerIncarnation, String ownerId, String ownerIncarnation, long fencingToken,
-                          long controlEpoch, long deadlineEpochMs, String admissionSha256, boolean cleanupOnly) {
+                          long controlEpoch, long deadlineEpochMs, String admissionSha256,
+                          StagePublicationMode publicationMode, boolean cleanupOnly) {
         public Attempt(String executionId, String taskId, String workerId, String workerAdmissionDomain,
                 String workerIncarnation, String ownerId, String ownerIncarnation, long fencingToken,
-                long controlEpoch, long deadlineEpochMs, String admissionSha256) {
+                long controlEpoch, long deadlineEpochMs, String admissionSha256, StagePublicationMode publicationMode) {
             this(executionId, taskId, workerId, workerAdmissionDomain, workerIncarnation, ownerId,
-                    ownerIncarnation, fencingToken, controlEpoch, deadlineEpochMs, admissionSha256, false);
+                    ownerIncarnation, fencingToken, controlEpoch, deadlineEpochMs, admissionSha256,
+                    publicationMode, false);
         }
         public Attempt {
+            Objects.requireNonNull(publicationMode);
+            if (cleanupOnly && publicationMode != StagePublicationMode.GOVERNED_CONTENT) {
+                throw new IllegalArgumentException("Stage cleanup-only admission requires governed content mode");
+            }
             for (String value : new String[]{executionId, taskId, workerId, workerAdmissionDomain,
                     workerIncarnation, ownerId, ownerIncarnation}) {
                 if (value == null || value.isBlank() || value.length() > 1024) {
@@ -50,6 +57,20 @@ public final class StageImportAccess {
             Objects.requireNonNull(ticket);
             if (!Sha256Digests.isSha256Hex(manifestSha256) || !Sha256Digests.isSha256Hex(sourceSha256)) {
                 throw new IllegalArgumentException("Invalid Stage import request identity");
+            }
+        }
+    }
+
+    /** Typed joined exact result; the durable current reservation and canonical retained winner must still agree. */
+    @org.pangrova.common.api.annotation.Internal
+    public record JoinedExactPublication(StageImportManifest.CopyReceipt content,
+                                         StageExactPublication.Selection selected) {
+        public JoinedExactPublication {
+            Objects.requireNonNull(content);
+            Objects.requireNonNull(selected);
+            if (!content.object().equals(selected.object())
+                    || !content.backendSha256().equals(selected.backendSha256())) {
+                throw new IllegalArgumentException("Joined Stage exact selection differs from its content");
             }
         }
     }

@@ -24,6 +24,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -37,7 +38,8 @@ final class WorkerFileTransport implements AutoCloseable {
     private final HttpClient client;
     private final ScheduledExecutorService deadlines;
     private final Set<FileRangeReader> readers = new HashSet<>();
-    private final Set<FilePutSource> uploads = new HashSet<>();
+    private final Set<FileUploadSource> uploads = new HashSet<>();
+    private final Set<FileRequestLifetime> mutations = new HashSet<>();
     private boolean closed;
 
     WorkerFileTransport(FileTransportConfig config) {
@@ -80,8 +82,34 @@ final class WorkerFileTransport implements AutoCloseable {
         return FileWire.listing(response.body(), prefix, pageToken, pageSize);
     }
 
-    FilePutSource beginPut(SeekableByteChannel source, long size) throws IOException {
-        var upload = new FilePutSource(source, size, config.chunkBytes(), this::release);
+    void delete(AuthorizedFileRequest grant, FileVersion version) {
+        var request = request(grant, "object", true, grant.remaining(config.timeout()))
+                .header("Content-Type", "application/json")
+                .method("DELETE", HttpRequest.BodyPublishers.ofByteArray(
+                        FileWire.json(Map.of("expectedVersion", version.version())))).build();
+        mutate(grant, request, HttpStatusCodes.NO_CONTENT);
+    }
+
+    FileUploadSource beginPut(SeekableByteChannel source, long size) throws IOException {
+        return beginSource(source, size, 0, size, FileUploadSource.MAX_SINGLE_PUT_BYTES, null);
+    }
+
+    FileUploadSource beginManifest(SeekableByteChannel source, MultipartReceipt receipt) throws IOException {
+        return beginSource(source, receipt.totalBytes(), 0, receipt.totalBytes(),
+                MultipartLimits.MAX_TOTAL_BYTES, null);
+    }
+
+    FileUploadSource beginPart(SeekableByteChannel source, MultipartReceipt receipt) throws IOException {
+        long start = receipt.acceptedBytes();
+        long length = Math.min(receipt.partSize(), receipt.totalBytes() - start);
+        String digest = receipt.sourceManifest().partSha256().get(receipt.parts().size());
+        return beginSource(source, receipt.totalBytes(), start, length, MultipartLimits.MAX_TOTAL_BYTES, digest);
+    }
+
+    private FileUploadSource beginSource(SeekableByteChannel source, long total, long start, long length,
+            long maxSourceBytes, String digest) throws IOException {
+        var upload = new FileUploadSource(source, total, start, length, maxSourceBytes, config.chunkBytes(),
+                digest, this::release);
         try {
             register(upload);
             upload.validate();
@@ -96,7 +124,7 @@ final class WorkerFileTransport implements AutoCloseable {
         }
     }
 
-    FileVersion put(AuthorizedFileRequest grant, FileLocation location, FilePutSource upload) throws IOException {
+    FileVersion put(AuthorizedFileRequest grant, FileLocation location, FileUploadSource upload) throws IOException {
         requireOpen();
         Duration budget = grant.remaining(config.timeout());
         var request = HttpRequest.newBuilder(URI.create(grant.origin() + ROOT + "object?length=" + upload.size()))
@@ -116,6 +144,81 @@ final class WorkerFileTransport implements AutoCloseable {
             return FileVersion.fromStat(location, stat);
         } catch (IllegalArgumentException unavailable) {
             throw FileWire.invalid();
+        }
+    }
+
+    MultipartReceipt beginMultipart(AuthorizedFileRequest grant, FileLocation location, long total, String mime) {
+        Map<String, Object> payload = Map.of("descriptor", grant.descriptor(), "signature", grant.signature(),
+                "contentType", mime);
+        var request = controlRequest(grant, "multipart/begin", payload);
+        var response = mutate(grant, request, HttpStatusCodes.OK);
+        return FileWire.multipartReceipt(response, grant, location, total, mime);
+    }
+
+    HttpRequest preparePart(AuthorizedFileRequest grant, MultipartReceipt receipt, FileUploadSource source) {
+        requireOpen();
+        String uri = grantUri(grant, "multipart/part") + "&uploadId=" + UriComponents.encode(receipt.uploadId())
+                + "&partNumber=" + (receipt.parts().size() + 1) + "&length=" + source.size();
+        return HttpRequest.newBuilder(URI.create(uri)).timeout(grant.remaining(config.timeout()))
+                .header("Accept", "application/json").header("Content-Type", "application/octet-stream")
+                .PUT(source.publisher()).build();
+    }
+
+    MultipartPart uploadPart(AuthorizedFileRequest grant, MultipartReceipt receipt, FileUploadSource source,
+            HttpRequest request) throws IOException {
+        requireOpen();
+        var response = BoundedHttpExchange.bytes(client, request, FileWire.METADATA_BYTES,
+                grant.remaining(config.timeout()), source::bind);
+        FileWire.requireStatus(response.statusCode(), HttpStatusCodes.OK);
+        grant.remaining(config.timeout());
+        requireOpen();
+        String verified = source.verifyDigest();
+        return FileWire.multipartPart(response.body(), receipt.parts().size() + 1, source.size(), verified);
+    }
+
+    HttpRequest prepareCompletion(AuthorizedFileRequest grant, MultipartReceipt receipt) {
+        return controlRequest(grant, "multipart/complete", Map.of("descriptor", grant.descriptor(),
+                "signature", grant.signature(), "uploadId", receipt.uploadId(),
+                "parts", receipt.parts().stream().map(MultipartPart::wire).toList()));
+    }
+
+    FileVersion completeMultipart(AuthorizedFileRequest grant, MultipartReceipt receipt, HttpRequest request) {
+        byte[] response = mutate(grant, request, HttpStatusCodes.OK);
+        var stat = FileWire.metadata(response, receipt.location());
+        if (stat.size() != receipt.totalBytes()) throw FileWire.invalid();
+        try {
+            return FileVersion.fromStat(receipt.location(), stat);
+        } catch (IllegalArgumentException unavailable) {
+            throw FileWire.invalid();
+        }
+    }
+
+    void abortMultipart(AuthorizedFileRequest grant, MultipartReceipt receipt) {
+        String uri = grantUri(grant, "multipart") + "&uploadId=" + UriComponents.encode(receipt.uploadId());
+        var request = HttpRequest.newBuilder(URI.create(uri)).timeout(grant.remaining(config.timeout()))
+                .DELETE().build();
+        mutate(grant, request, HttpStatusCodes.NO_CONTENT);
+    }
+
+    private HttpRequest controlRequest(AuthorizedFileRequest grant, String resource, Map<String, Object> payload) {
+        requireOpen();
+        return request(grant, resource, false, grant.remaining(config.timeout())).header("Accept", "application/json")
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofByteArray(FileWire.json(payload))).build();
+    }
+
+    private byte[] mutate(AuthorizedFileRequest grant, HttpRequest request, int expectedStatus) {
+        var lifetime = new FileRequestLifetime();
+        register(lifetime);
+        try (lifetime) {
+            var response = BoundedHttpExchange.bytes(client, request, FileWire.METADATA_BYTES,
+                    grant.remaining(config.timeout()), lifetime::bind);
+            FileWire.requireStatus(response.statusCode(), expectedStatus);
+            grant.remaining(config.timeout());
+            requireOpen();
+            return response.body();
+        } finally {
+            release(lifetime);
         }
     }
 
@@ -190,13 +293,22 @@ final class WorkerFileTransport implements AutoCloseable {
         readers.remove(reader);
     }
 
-    private synchronized void register(FilePutSource upload) {
+    private synchronized void register(FileUploadSource upload) {
         requireOpen();
         uploads.add(upload);
     }
 
-    private synchronized void release(FilePutSource upload) {
+    private synchronized void release(FileUploadSource upload) {
         uploads.remove(upload);
+    }
+
+    private synchronized void register(FileRequestLifetime lifetime) {
+        requireOpen();
+        mutations.add(lifetime);
+    }
+
+    private synchronized void release(FileRequestLifetime lifetime) {
+        mutations.remove(lifetime);
     }
 
     private static HttpRequest.Builder request(AuthorizedFileRequest grant, String resource,
@@ -238,30 +350,19 @@ final class WorkerFileTransport implements AutoCloseable {
     @Override
     public void close() {
         List<FileRangeReader> active;
-        List<FilePutSource> activeUploads;
+        List<FileUploadSource> activeUploads;
+        List<FileRequestLifetime> activeMutations;
         synchronized (this) {
             closed = true;
             active = new ArrayList<>(readers);
             activeUploads = new ArrayList<>(uploads);
+            activeMutations = new ArrayList<>(mutations);
         }
-        RuntimeException failure = null;
-        for (FileRangeReader reader : active) {
-            try {
-                reader.close();
-            } catch (RuntimeException closeFailure) {
-                if (failure == null) failure = closeFailure;
-                else failure.addSuppressed(closeFailure);
-            }
+        for (FileRequestLifetime mutation : activeMutations) {
+            mutation.close();
+            release(mutation);
         }
-        for (FilePutSource upload : activeUploads) {
-            try {
-                upload.close();
-            } catch (IOException | RuntimeException closeFailure) {
-                var retained = new IllegalStateException("FILE upload cleanup is retained; retry close", closeFailure);
-                if (failure == null) failure = retained;
-                else failure.addSuppressed(retained);
-            }
-        }
+        RuntimeException failure = closeOwnedSources(active, activeUploads);
         deadlines.shutdown();
         try {
             if (!deadlines.awaitTermination(CLOSE_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
@@ -283,4 +384,26 @@ final class WorkerFileTransport implements AutoCloseable {
         }
         if (failure != null) throw failure;
     }
+    private static RuntimeException closeOwnedSources(List<FileRangeReader> active, List<FileUploadSource> uploads) {
+        RuntimeException failure = null;
+        for (FileRangeReader reader : active) {
+            try {
+                reader.close();
+            } catch (RuntimeException closeFailure) {
+                if (failure == null) failure = closeFailure;
+                else failure.addSuppressed(closeFailure);
+            }
+        }
+        for (FileUploadSource upload : uploads) {
+            try {
+                upload.close();
+            } catch (IOException | RuntimeException closeFailure) {
+                var retained = new IllegalStateException("FILE upload cleanup is retained; retry close", closeFailure);
+                if (failure == null) failure = retained;
+                else failure.addSuppressed(retained);
+            }
+        }
+        return failure;
+    }
+
 }

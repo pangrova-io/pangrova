@@ -63,6 +63,16 @@ public final class MaterializationTestFixtures {
     public static final Principal DEFINER = new Principal("definer");
     public static final Principal REQUESTER = new Principal("requester");
 
+    public static org.pangrova.materialization.api.port.DefinitionPlanner testPlanner(
+            java.util.function.Function<org.pangrova.materialization.api.port.PlanningRequest,
+                    org.pangrova.materialization.api.port.PlannedDefinition> planner) {
+        return new org.pangrova.materialization.api.port.DefinitionPlanner() {
+            @Override public String canonicalDefinitionSql(String sql) { return sql; }
+            @Override public org.pangrova.materialization.api.port.PlannedDefinition plan(
+                    org.pangrova.materialization.api.port.PlanningRequest request) { return planner.apply(request); }
+        };
+    }
+
     private MaterializationTestFixtures() {
     }
 

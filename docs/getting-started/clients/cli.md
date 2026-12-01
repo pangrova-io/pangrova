@@ -73,6 +73,43 @@ The `PANGROVA_COORDINATOR_URL` environment variable (for example
 `http://host:8080`) is parsed into `--host`/`--port` when those options are not
 given explicitly.
 
+### Authorized FILE observations
+
+The CLI reuses the Java FILE SDK for named Stage and Volume objects. Choose one
+standalone `--file-action`, not SQL or a Stage import action. Supply the exact
+FILE space identity and the reachable Worker origins explicitly; Worker trust
+roots are separate from Coordinator REST trust.
+
+```bash
+bin/pangrova-cli.sh --host coordinator.example.test --port 8443 --ssl true \
+  --token-env PANGROVA_TOKEN --file-worker-origins https://worker.example.test:8443 \
+  --file-worker-ca /approved/worker-ca.pem --file-action stat \
+  --file-kind stages --file-catalog lake --file-schema raw --file-space media \
+  --file-path images/example.jpg
+```
+
+- `metadata` prints actual provider metadata, including nullable version or
+  digest fields. `stat` requires a real current version and prints the exact
+  observed FILE version receipt.
+- `list` prints exactly one live bounded page. Use `--file-prefix` (default root),
+  `--file-page-size` (1–1000, default 1000), and the returned `nextPageToken`
+  as `--file-page-token` for the next page. There is no implicit full listing
+  or snapshot promise. `--file-page-token=<opaque>` also preserves values that
+  start with a dash. Continue until `nextPageToken` is null before inferring
+  that a listing is exhausted.
+- All actions require `--file-kind stages|volumes`, `--file-catalog`,
+  `--file-schema`, `--file-space`, and `--file-worker-origins` (comma-separated
+  explicit origins). `metadata` and `stat` additionally require `--file-path`.
+  Worker transport defaults to HTTPS, system trust, a 30-second deadline, and
+  1 MiB chunks. `--file-worker-ca`, `--file-timeout`, and `--file-chunk-bytes`
+  configure the existing SDK. Plain HTTP needs explicit
+  `--file-allow-plain-http true` for local development; it is forbidden with
+  a TLS Coordinator.
+
+Each successful operation writes one typed JSON receipt to stdout; bad
+arguments and service failures exit nonzero without a successful receipt. No
+SQL, provider credentials, raw signed grant or independent transport is added.
+
 ### Interactive Mode
 
 ```

@@ -1,6 +1,7 @@
 package org.pangrova.protocol.index;
 
 import org.pangrova.protocol.v2.ComparableValue;
+import org.pangrova.protocol.v2.CompositeEqualPredicate;
 import org.pangrova.protocol.v2.ContainsElementPredicate;
 import org.pangrova.protocol.v2.EqualToPredicate;
 import org.pangrova.protocol.v2.InListPredicate;
@@ -12,6 +13,7 @@ import org.pangrova.protocol.v2.RangeQueryPredicate;
 import org.pangrova.protocol.v2.SpatialQueryPredicate;
 import org.pangrova.protocol.v2.TextMatchPredicate;
 import org.pangrova.connector.api.enums.ContainmentMode;
+import org.pangrova.connector.api.index.predicate.CompositeEqual;
 import org.pangrova.connector.api.index.predicate.ContainsElement;
 import org.pangrova.connector.api.index.predicate.EqualTo;
 import org.pangrova.connector.api.index.predicate.InList;
@@ -56,6 +58,14 @@ public final class IndexPredicateProtoConverter {
     private static boolean applyCorePredicate(
             org.pangrova.protocol.v2.IndexPredicate.Builder builder,
             org.pangrova.connector.api.index.predicate.IndexPredicate predicate) {
+        if (predicate instanceof CompositeEqual composite) {
+            var tuple = CompositeEqualPredicate.newBuilder().addAllColumns(composite.columns());
+            for (var value : composite.values()) {
+                tuple.addValues(toComparableValue(value));
+            }
+            builder.setCompositeEqual(tuple);
+            return true;
+        }
         if (predicate instanceof EqualTo eq) {
             builder.setEqualTo(EqualToPredicate.newBuilder()
                     .setValue(toComparableValue(eq.value())));
@@ -147,6 +157,7 @@ public final class IndexPredicateProtoConverter {
 
         return switch (proto.getPredicateCase()) {
             case EQUAL_TO -> new EqualTo(column, fromComparableValue(proto.getEqualTo().getValue()));
+            case COMPOSITE_EQUAL -> fromCompositeEqual(column, proto.getCompositeEqual());
             case RANGE_QUERY -> fromRangeQuery(column, proto.getRangeQuery());
             case IN_LIST -> new InList(column, fromComparableValues(proto.getInList().getValuesList()));
             case TEXT_MATCH -> new TextMatch(column, proto.getTextMatch().getTokensList(),
@@ -161,6 +172,14 @@ public final class IndexPredicateProtoConverter {
             case PREDICATE_NOT_SET -> throw new IllegalArgumentException(
                     "IndexPredicate has no predicate set for column: " + column);
         };
+    }
+
+    private static CompositeEqual fromCompositeEqual(String column, CompositeEqualPredicate tuple) {
+        var predicate = new CompositeEqual(tuple.getColumnsList(), fromComparableValues(tuple.getValuesList()));
+        if (!predicate.column().equals(column)) {
+            throw new IllegalArgumentException("Composite equality routing anchor differs from first indexed column");
+        }
+        return predicate;
     }
 
     private static RangeQuery fromRangeQuery(String column, RangeQueryPredicate rq) {

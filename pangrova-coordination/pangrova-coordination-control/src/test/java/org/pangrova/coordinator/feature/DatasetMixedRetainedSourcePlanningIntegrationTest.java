@@ -129,6 +129,7 @@ class DatasetMixedRetainedSourcePlanningIntegrationTest extends ContainerTestBas
                 var second = new Selected(new Source(lance.catalog() + "." + lance.table(), "1",
                         identity.format(), identity.formatTableUuid(), identity.location(), identity.schemaFingerprint()),
                         identity, selected, lance.table().table());
+                DatasetServerEnrollmentFixture.verify(db, registry, context, first, second, MIXED_SQL, sdk);
                 verifyMixedPlanning(db, registry, context, first, second, sdk, iceberg, iceSession, lanceSession);
             } finally {
                 registry.shutdown();

@@ -1,7 +1,9 @@
 package org.pangrova.persistence.indexing.api.metadata;
 
 import org.pangrova.common.api.annotation.Experimental;
-import org.pangrova.indexing.api.descriptor.IndexDescriptor;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.indexing.api.codec.ScalarIndexArtifactFormat;
+import org.pangrova.indexing.api.enums.IndexType;
 
 import static org.pangrova.common.validation.Preconditions.requireText;
 
@@ -17,10 +19,31 @@ public record IndexGenerationFormat(
     /** Current semantic writer: source_id is the connector-selected immutable source identity. */
     public static final String EXACT_SCALAR_SELECTED_SOURCE_WRITER = "pangrova-scalar-selected-source-v3";
 
-    /** Older or missing scalar writer provenance cannot establish this source/value contract. */
-    public static boolean permitsScalarSource(IndexDescriptor descriptor, String writerBuildId) {
-        return descriptor.indexType().requiresNativeArtifact()
-                || EXACT_SCALAR_SELECTED_SOURCE_WRITER.equals(writerBuildId);
+    private static final IndexGenerationFormat CURRENT_SCALAR = new IndexGenerationFormat(
+            ScalarIndexArtifactFormat.ID, ScalarIndexArtifactFormat.MAJOR, ScalarIndexArtifactFormat.MINOR,
+            ScalarIndexArtifactFormat.SCHEMA_SHA256, EXACT_SCALAR_SELECTED_SOURCE_WRITER);
+
+    /** The only scalar publication format admitted by the current codec and value contract. */
+    public static IndexGenerationFormat currentScalar() {
+        return CURRENT_SCALAR;
+    }
+
+    /** A canonical envelope and semantic writer must both match the expected scalar artifact type. */
+    public boolean isExactScalar(IndexType expectedType, String artifactType) {
+        return matchesCurrentScalar(expectedType, artifactType, formatId, majorVersion,
+                minorVersion, schemaSha256, writerBuildId);
+    }
+
+    /** Allows a persistence reader to reject unqualified raw metadata before materializing a format. */
+    public static boolean matchesCurrentScalar(IndexType expectedType, String artifactType,
+            String formatId, int majorVersion, int minorVersion, String schemaSha256, String writerBuildId) {
+        return expectedType != null && !expectedType.requiresNativeArtifact()
+                && expectedType.name().equals(artifactType)
+                && CURRENT_SCALAR.formatId().equals(formatId)
+                && CURRENT_SCALAR.majorVersion() == majorVersion
+                && CURRENT_SCALAR.minorVersion() == minorVersion
+                && CURRENT_SCALAR.writerBuildId().equals(writerBuildId)
+                && Sha256Digests.equalSha256(CURRENT_SCALAR.schemaSha256(), schemaSha256);
     }
 
     public IndexGenerationFormat {

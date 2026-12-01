@@ -11,6 +11,7 @@ import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Table;
 import org.pangrova.connector.iceberg.handle.IcebergOutputTableHandle;
+import org.pangrova.protocol.catalog.IcebergCatalogPublication.Operation;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -38,6 +39,17 @@ final class IcebergFragmentParser {
     static IcebergCollectedFragments collectAllFragments(Table icebergTable,
                                                          IcebergOutputTableHandle handle,
                                                          List<byte[]> fragments) {
+        return collect(icebergTable, handle, fragments, null);
+    }
+
+    /** Private exact publication uses the same SDK descriptor parser and verifies the original fragment mode. */
+    static IcebergCollectedFragments collectOriginalOrdinary(Table table, IcebergOutputTableHandle handle,
+            List<byte[]> fragments, Operation operation) {
+        return collect(table, handle, fragments, java.util.Objects.requireNonNull(operation));
+    }
+
+    private static IcebergCollectedFragments collect(Table icebergTable, IcebergOutputTableHandle handle,
+            List<byte[]> fragments, Operation exact) {
         List<DataFile> allDataFiles = new ArrayList<>();
         List<DeleteFile> allDeleteFiles = new ArrayList<>();
         String resolvedOperation = null;
@@ -47,6 +59,7 @@ final class IcebergFragmentParser {
                 continue;
             }
             JsonNode root = parseFragment(fragment, handle);
+            if (exact != null) requireOriginalOrdinary(root, handle, exact);
             String operation = classifyFragment(root);
             resolvedOperation = mergeOperationType(resolvedOperation, operation, handle);
             collectFilesFromFragment(icebergTable, handle, root, operation,
@@ -54,6 +67,26 @@ final class IcebergFragmentParser {
         }
         return new IcebergCollectedFragments(
                 resolvedOperation, List.copyOf(allDataFiles), List.copyOf(allDeleteFiles));
+    }
+
+    private static void requireOriginalOrdinary(JsonNode root, IcebergOutputTableHandle handle, Operation operation) {
+        boolean matches = switch (operation) {
+            case APPEND -> root.isArray();
+            case WHOLE_TABLE_OVERWRITE -> {
+                var base = root.path("baseSnapshotId");
+                yield root.isObject() && root.size() == 4 && "OVERWRITE".equals(root.path("operation").asText())
+                        && base.isIntegralNumber() && base.canConvertToLong()
+                        && base.longValue() == handle.baseSnapshotId()
+                        && root.path("partitionSpecJson").isTextual()
+                        && handle.partitionSpecJson().equals(root.path("partitionSpecJson").textValue())
+                        && root.path("dataFiles").isArray();
+            }
+        };
+        if (!matches) {
+            String message = operation == Operation.APPEND ? "Original Iceberg append fragment differs"
+                    : "Original Iceberg overwrite fragment differs from its base or scope";
+            throw new IllegalArgumentException(message);
+        }
     }
 
     private static JsonNode parseFragment(byte[] fragment, IcebergOutputTableHandle handle) {

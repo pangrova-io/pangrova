@@ -1,6 +1,8 @@
 package org.pangrova.protocol.rest.copy.preparation;
 
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.file.StagePublicationMode;
+import org.pangrova.protocol.storage.ExactManagedPublicationCodec;
 
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 
@@ -57,6 +59,14 @@ public final class PrepareCopySourceResponse {
     }
 
     private static void validateSource(org.pangrova.protocol.v2.PreparedFileSource source) {
+        if (source.hasExactManagedPublication()) {
+            ExactManagedPublicationCodec.decode(source);
+            return;
+        }
+        validateUriSource(source);
+    }
+
+    private static void validateUriSource(org.pangrova.protocol.v2.PreparedFileSource source) {
         java.net.URI uri;
         try {
             uri = java.net.URI.create(source.getManagedObjectUri());
@@ -92,18 +102,32 @@ public final class PrepareCopySourceResponse {
         if (result.hasSource()) {
             var source = result.getSource();
             boolean managedFile = request instanceof PrepareStageImportRequest;
-            String prefix = "pangrova-blob://v2/" + source.getTenantScope() + "/";
-            String suffix = "/" + source.getContentSha256();
-            String uri = source.getGovernedFileUri();
-            if (managedFile && (!uri.startsWith(prefix) || !uri.endsWith(suffix)
-                    || uri.length() != prefix.length() + 64 + suffix.length()
-                    || !Sha256Digests.isSha256Hex(uri.substring(prefix.length(), prefix.length() + 64))
-                    || source.getMimeType().isBlank())
-                    || !managedFile && (!uri.isEmpty() || !source.getMimeType().isEmpty())) {
-                throw new IllegalArgumentException("Source preparation result differs from admitted operation");
+            boolean exact = request instanceof PrepareStageImportRequest stage
+                    && stage.source().scope().publicationMode() == StagePublicationMode.EXACT_VERSIONED;
+            if (source.hasExactManagedPublication() != exact) {
+                throw new IllegalArgumentException("Source preparation publication mode differs from issued operation");
             }
+            if (exact) {
+                ExactManagedPublicationCodec.decode(source);
+                return result;
+            }
+            requireGovernedOrRelationalProof(source, managedFile);
         }
         return result;
+    }
+
+    private static void requireGovernedOrRelationalProof(org.pangrova.protocol.v2.PreparedFileSource source,
+            boolean managedFile) {
+        String prefix = "pangrova-blob://v2/" + source.getTenantScope() + "/";
+        String suffix = "/" + source.getContentSha256();
+        String uri = source.getGovernedFileUri();
+        if (managedFile && (!uri.startsWith(prefix) || !uri.endsWith(suffix)
+                || uri.length() != prefix.length() + 64 + suffix.length()
+                || !Sha256Digests.isSha256Hex(uri.substring(prefix.length(), prefix.length() + 64))
+                || source.getMimeType().isBlank())
+                || !managedFile && (!uri.isEmpty() || !source.getMimeType().isEmpty())) {
+            throw new IllegalArgumentException("Source preparation result differs from admitted operation");
+        }
     }
 
     @Override public String toString() { return "PrepareCopySourceResponse[REDACTED]"; }

@@ -4,13 +4,16 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
+import org.pangrova.connector.iceberg.enums.IcebergOverwriteScope;
 import org.pangrova.connector.iceberg.handle.IcebergOutputHandleCodec;
+import org.pangrova.connector.iceberg.handle.IcebergTableHandleFactory;
 import org.pangrova.connector.iceberg.handle.IcebergOutputTableHandle;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
 import org.pangrova.protocol.catalog.CatalogObjectScope;
 import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
+import org.pangrova.protocol.catalog.IcebergCatalogPublication.Operation;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.v2.WriteOutputBinding;
 
@@ -84,9 +87,23 @@ public final class IcebergReservedWritePlan {
                 || !plan.schema().equals(handle.schemaName())
                 || !plan.table().equals(handle.tableName()) || plan.baseSnapshot() != handle.baseSnapshotId()
                 || !intent.writeMode().equals(handle.writeMode())
-                || (!"INSERT".equals(handle.writeMode()) && !"DELETE".equals(handle.writeMode()))) {
+                || (!"INSERT".equals(handle.writeMode()) && !"DELETE".equals(handle.writeMode())
+                    && !"OVERWRITE".equals(handle.writeMode()))) {
             throw new IllegalArgumentException("Reserved Iceberg write differs from its original v2 table handle");
         }
+        if (!"DELETE".equals(handle.writeMode())) requireExactOperation(handle);
+    }
+
+    static Operation requireExactOperation(IcebergOutputTableHandle handle) {
+        var operation = Operation.require(handle.writeMode(), handle.baseSnapshotId());
+        if (operation == Operation.WHOLE_TABLE_OVERWRITE
+                && (handle.overwriteScope() != IcebergOverwriteScope.WHOLE_TABLE
+                    || org.apache.iceberg.PartitionSpecParser.fromJson(IcebergTableHandleFactory.parseSchema(handle),
+                            handle.partitionSpecJson()).isPartitioned())) {
+            throw new IllegalArgumentException(
+                    "Exact Iceberg overwrite requires the original unpartitioned whole-table scope");
+        }
+        return operation;
     }
 
     private static void requireOutput(ObjectLocation location, String root, String objectUri) {
