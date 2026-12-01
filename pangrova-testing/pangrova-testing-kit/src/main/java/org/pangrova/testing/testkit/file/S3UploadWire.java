@@ -1,4 +1,4 @@
-package org.pangrova.filesystem.s3.object;
+package org.pangrova.testing.testkit.file;
 
 import com.sun.net.httpserver.HttpExchange;
 import java.io.IOException;
@@ -7,16 +7,19 @@ import java.nio.charset.StandardCharsets;
 import java.util.HexFormat;
 
 /** Records actual SDK body content, excluding AWS chunk framing, without whole-body allocation. */
-final class S3UploadWire {
+public final class S3UploadWire {
     private S3UploadWire() {}
 
-    record Recorded(long bytes, String sha256) {}
+    /** Observed body length and independently calculated SHA-256. */
+    public record Recorded(long bytes, String sha256) {}
 
-    static Recorded read(HttpExchange exchange) throws IOException {
+    /** Records one actual SDK request body without retaining the content. */
+    public static Recorded read(HttpExchange exchange) throws IOException {
         return read(exchange, OutputStream.nullOutputStream());
     }
 
-    static Recorded read(HttpExchange exchange, OutputStream sink) throws IOException {
+    /** Records and streams actual body bytes (not transport framing) to the borrowed sink. */
+    public static Recorded read(HttpExchange exchange, OutputStream sink) throws IOException {
         var digest = org.pangrova.common.crypto.Sha256Digests.sha256();
         var input = exchange.getRequestBody();
         byte[] buffer = new byte[64 * 1024];

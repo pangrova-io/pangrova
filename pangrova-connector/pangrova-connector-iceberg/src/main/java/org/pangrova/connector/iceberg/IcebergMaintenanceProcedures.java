@@ -1,6 +1,5 @@
 package org.pangrova.connector.iceberg;
 
-import org.pangrova.connector.iceberg.manifest.IcebergManifestCompatibility;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.connector.iceberg.write.IcebergCompactionExecutor;
 import org.pangrova.connector.api.cache.CacheEvictionListener;
@@ -17,10 +16,8 @@ import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
 import java.util.Locale;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 /**
  * Iceberg table maintenance procedures.
@@ -35,8 +32,8 @@ import java.util.Set;
  *   <li>{@code compact(table_name)} — rewrites data files with associated delete
  *       files, materializing deletion vectors / position deletes into clean data.</li>
  *   <li>{@code expire_snapshots(table_name, [retain_last], [older_than_millis], [dry_run])}
- *       — uses {@link Table#expireSnapshots()} to atomically expire snapshots and
- *       clean orphaned data/manifest files. {@code retain_last} defaults to a safe window
+ *       — uses {@link Table#expireSnapshots()} to expire snapshot metadata and
+ *       leave physical reclamation to a separate lifecycle. {@code retain_last} defaults to a safe window
  *       instead of the current snapshot only.</li>
  *   <li>{@code remove_orphan_files(table_name, [older_than_millis], [dry_run])} — walks the
  *       table location via {@link SupportsPrefixOperations#listPrefix(String)} and
@@ -166,58 +163,29 @@ public final class IcebergMaintenanceProcedures {
         LOG.info("event=procedure_expire_snapshots_start table={} retainLast={} olderThanMs={} dryRun={}",
                 tableName, retainLast, olderThanMs, dryRun);
 
-        if (dryRun) {
-            int wouldExpire = estimateExpiredSnapshots(loadTable(tableName), retainLast, olderThanMs);
-            LOG.info("event=procedure_expire_snapshots_dry_run table={} wouldExpire={} retainLast={}",
-                    tableName, wouldExpire, retainLast);
-            return List.of(TypedRow.builder()
-                    .putString("result", "expire_snapshots dry run")
-                    .putString("table", tableName)
-                    .putLong("expired_snapshots", wouldExpire)
-                    .putLong("retain_last", retainLast)
-                    .putString("dry_run", "true")
-                    .putLong("duration_ms", System.currentTimeMillis() - startMs)
-                    .build());
-        }
-
         Table table = loadTable(tableName);
-        IcebergManifestCompatibility.requireAllRetained(table);
-        Set<Long> snapshotsBefore = collectSnapshotIds(table);
-        Set<String> deletedFiles = new HashSet<>();
+        int expiredCount;
         try {
-            org.apache.iceberg.ExpireSnapshots expire = table.expireSnapshots()
-                    .retainLast(retainLast)
-                    .cleanExpiredFiles(true)
-                    .deleteWith(deletedFiles::add);
-            if (olderThanMs != null) {
-                expire = expire.expireOlderThan(olderThanMs);
-            }
-            expire.commit();
-        } catch (Exception e) {
+            expiredCount = dryRun ? IcebergSnapshotExpiration.preview(table, retainLast, olderThanMs)
+                    : IcebergSnapshotExpiration.commit(catalog, table, retainLast, olderThanMs);
+        } catch (ConnectorException failure) {
+            throw failure;
+        } catch (RuntimeException failure) {
             throw new ConnectorException(PangrovaErrorCode.CONNECTOR_WRITE_ERROR,
-                    "expire_snapshots failed for table: " + tableName + " — " + e.getMessage(), e);
+                    "expire_snapshots failed for table: " + tableName + " — " + failure.getMessage(), failure);
         }
-
-        table.refresh();
-        Set<Long> snapshotsAfter = collectSnapshotIds(table);
-        int expiredCount = snapshotsBefore.size() - snapshotsAfter.size();
         long durationMs = System.currentTimeMillis() - startMs;
-
-        // F-CHAIN-CACHE-03: publish eviction hints for deleted data files
-        if (!deletedFiles.isEmpty()) {
-            evictionListener.onFilesRemoved(deletedFiles, "expire_snapshots");
-        }
-
         LOG.info("event=procedure_expire_snapshots_done table={} expiredSnapshots={} "
-                        + "deletedFiles={} durationMs={}",
-                tableName, expiredCount, deletedFiles.size(), durationMs);
+                        + "deletedFiles=0 cleanupMode=METADATA_ONLY dryRun={} durationMs={}",
+                tableName, expiredCount, dryRun, durationMs);
         return List.of(TypedRow.builder()
-                .putString("result", "expire_snapshots succeeded")
+                .putString("result", dryRun ? "expire_snapshots dry run" : "expire_snapshots succeeded")
                 .putString("table", tableName)
                 .putLong("expired_snapshots", expiredCount)
-                .putLong("deleted_file_count", deletedFiles.size())
+                .putLong("deleted_file_count", 0)
+                .putString("cleanup_mode", "METADATA_ONLY")
                 .putLong("retain_last", retainLast)
-                .putString("dry_run", "false")
+                .putString("dry_run", Boolean.toString(dryRun))
                 .putLong("duration_ms", durationMs)
                 .build());
     }
@@ -481,29 +449,6 @@ public final class IcebergMaintenanceProcedures {
         return Boolean.parseBoolean(raw);
     }
 
-    /**
-     * Estimates how many snapshots expire_snapshots would remove without committing anything.
-     * Expiry keeps at least {@code retainLast} recent snapshots and, when a horizon is given,
-     * only removes snapshots older than it.
-     */
-    private static int estimateExpiredSnapshots(Table table, int retainLast, Long olderThanMs) {
-        java.util.List<Snapshot> ordered = new java.util.ArrayList<>();
-        table.snapshots().forEach(ordered::add);
-        ordered.sort(java.util.Comparator.comparingLong(Snapshot::timestampMillis)
-                .thenComparingLong(Snapshot::sequenceNumber));
-        int older = Math.max(0, ordered.size() - Math.min(retainLast, ordered.size()));
-        if (olderThanMs == null) {
-            return older;
-        }
-        int candidates = 0;
-        for (int index = 0; index < older; index++) {
-            if (ordered.get(index).timestampMillis() < olderThanMs) {
-                candidates++;
-            }
-        }
-        return candidates;
-    }
-
     private static long requireLongArg(Map<String, String> args, String key, String description) {
         String raw = args.get(key);
         if (raw == null || raw.isBlank()) {
@@ -518,11 +463,4 @@ public final class IcebergMaintenanceProcedures {
         }
     }
 
-    private static Set<Long> collectSnapshotIds(Table table) {
-        Set<Long> ids = new HashSet<>();
-        for (Snapshot s : table.snapshots()) {
-            ids.add(s.snapshotId());
-        }
-        return ids;
-    }
 }

@@ -125,6 +125,17 @@ Metadata Avro containers support `null`, `deflate`, and `zstandard` compression.
 The Native reader rejects unsupported codecs and malformed or oversized blocks.
 
 
+Snapshot expiration changes only catalog metadata on its exact selected SDK
+base. The connector keeps physical data, manifests and old metadata files,
+reports zero deleted files, and emits no file-removal cache hint. Automatic
+metadata deletion on commit is incompatible with this operation and is rejected.
+JDBC uses the official metadata-pointer CAS; local Hadoop ordinary behavior
+remains supported but is not a cross-process publication guarantee. Independent
+cloud/deployed authority and physical reclamation remain separately qualified
+operations. The procedure's name resolution is not an atomic identity handoff
+from an earlier Coordinator observation; full external-concurrency lifecycle
+qualification still requires that authority.
+
 ### Snapshot metadata
 
 Incremental append eligibility follows the snapshot parent chain over `(base, target]`.

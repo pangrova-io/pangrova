@@ -209,6 +209,14 @@ not claims of Pangrova feature parity or external product integration.
 
 ## Other open storage and SQL work
 
+Native materialization currently requires an actual transportable source
+snapshot selection. A table with no data snapshot is not an unversioned or
+latest selector: empty-source Dynamic Table and Materialized View refresh are
+rejected until the protected Native plan can carry explicit empty-source
+identity. Ordinary query-local empty reads retain their selected zero-split
+semantics across a first append.
+
+
 | Direction | Remaining scope |
 |---|---|
 | Continuous queries and CDC | Interval-scheduled continuous queries reuse append-only and partition-replacement incremental refresh. Bounded Iceberg v2 CDC mutations also support stable identity partitions. A bounded Iceberg affected-key proof and unregistered typed strategy match fresh PostgreSQL aggregates over independently read retained SDK targets. Local verification covers protected INSERT input, older selected base/target evidence, single-assignment admission/base publication receipts, and private exact FULL/affected-key control-plane predispatch with its original owner/split scope (including base-only empty membership). A private durable three-role acquisition cohort also checks original base publication, exact SDK held identities, and legacy cleanup/GC retention. A private positive execution-drain cohort also retains the original enrolled task and terminal evidence through exact anchor retirement, with a no-allocation remote cleanup convergence proof. The official Iceberg JDBC metadata-location CAS retained-release cohort (local warehouse only) consumes that retirement evidence after attempt settlement, commits per-role intents before exact SDK CAS tag removal, recovers a lost acknowledgement by re-observing the same physical table, and atomically releases the original base reader only after all three roles are confirmed. Hadoop metadata rename lacks qualified cross-process CAS and is rejected for release. Old collectors retain the original evidence conservatively. Remaining: runtime dispatch/publication, real provider/Native and allocated remote exchange drain qualification, before enabling affected-key refresh, watermark scheduling, transformed/evolved partition mutation or cross-source conflict ordering. |

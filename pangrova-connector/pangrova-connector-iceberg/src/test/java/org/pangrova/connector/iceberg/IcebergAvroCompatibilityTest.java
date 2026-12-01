@@ -130,6 +130,11 @@ class IcebergAvroCompatibilityTest {
             var handle = metadata.getPhysicalTableHandle(SESSION, new SchemaTableName("data", "fixed_partition"));
             unsupported(() -> metadata.bindRead(SESSION, handle));
             unsupported(() -> metadata.beginInsert(SESSION, handle));
+            var procedures = new IcebergMaintenanceProcedures(catalog);
+            unsupported(() -> procedures.execute("expire_snapshots", Map.of("arg0", "data.fixed_partition",
+                    "arg1", "1", "arg2", String.valueOf(System.currentTimeMillis() + 60_000))));
+            assertThat(catalog.loadTable(TableIdentifier.of("data", "fixed_partition")).currentSnapshot().snapshotId())
+                    .isEqualTo(snapshot.snapshotId());
             var splits = new IcebergSplitManager("avro", catalog, new IcebergExpressionToSubstrait());
             unsupported(() -> splits.getSplits(ConnectorTransactionHandle.empty(), SESSION, handle,
                     DynamicFilter.ALL, Constraint.EMPTY));

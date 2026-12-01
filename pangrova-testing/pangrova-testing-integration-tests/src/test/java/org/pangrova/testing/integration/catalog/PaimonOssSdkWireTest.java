@@ -36,7 +36,7 @@ class PaimonOssSdkWireTest {
         OssSdkWireFixture.exercise(scratch, "paimon-wire", fixture -> {
             var wire = fixture.wire();
             var storage = new OfficialOss(fixture);
-            PaimonSdkSessionTests.exerciseOfficialOss(db, scratch, storage, wire.endpoint(), REGION);
+            PaimonSdkSessionTests.exerciseOfficialProvider(db, scratch, storage, wire.endpoint(), REGION);
 
             // Actual provider requests, including deliberately written later same-key versions.
             // No logical delete, latest lookup or provider listing is part of the original receipt route.

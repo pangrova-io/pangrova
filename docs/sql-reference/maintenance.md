@@ -297,9 +297,20 @@ CALL prod_iceberg.warmup_table('analytics.events');
 | Procedure | Arguments | Description |
 |-----------|-----------|-------------|
 | `compact` | `table_name` | Rewrite data files and apply deletes |
-| `expire_snapshots` | `table_name [, retain_last] [, older_than_millis] [, dry_run]` | Expire old snapshots; `retain_last` defaults to 10 |
+| `expire_snapshots` | `table_name [, retain_last] [, older_than_millis] [, dry_run]` | Expire snapshot metadata only; `retain_last` defaults to 10 |
 | `remove_orphan_files` | `table_name [, older_than_millis] [, dry_run]` | Remove unreferenced files; the cutoff must be at least 24 hours old |
 | `rewrite_manifests` | `table_name` | Compact small manifests |
+
+Iceberg expiration is metadata-only. Dry runs use the official SDK planner on
+an immutable observed metadata base, including retained tags, branches and
+retention defaults. A successful mutation reports the number of expired
+snapshots in the acknowledged exact metadata commit, not a later catalog read.
+Both dry run and execution return `cleanup_mode = METADATA_ONLY` and
+`deleted_file_count = 0`; no file deletion or cache-removal receipt is implied.
+The connector rejects automatic metadata-file deletion during this operation.
+Physical reclamation requires its own complete reachability and ownership
+proof; expiration does not authorize that deletion. Local Hadoop behavior and
+JDBC metadata CAS have separate qualification boundaries.
 
 **Paimon procedures:**
 

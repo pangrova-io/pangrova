@@ -8,5 +8,5 @@ scratch=$(mktemp -d "${TMPDIR:-/tmp}/pangrova-file-content.XXXXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
 "${CXX:-c++}" -std=c++20 -O2 -Wall -Wextra -Werror -I"$worker/src" \
     "$here/file_content.cc" "$worker/src/engine/resource/FileContentIdentity.cpp" \
-    -lcrypto -o "$scratch/probe"
+    "$worker/src/engine/resource/TaskObjectReadBudget.cpp" -lcrypto -pthread -o "$scratch/probe"
 "$scratch/probe" "$scratch"

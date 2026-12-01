@@ -85,6 +85,8 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
         Instant now = Instant.now();
         request.capability().requireValidAt(now);
         request.capability().requireCandidate(request.attempt().candidateTable());
+        // Revalidate durable attempts as well as newly planned definitions before any Native dispatch.
+        request.attempt().sourceVector().snapshots().forEach(MaterializationSourceReadAdmission::requireNativeCtas);
         String catalog = request.attempt().candidateTable().catalog();
         var qualified = MaterializationRetainedAdmission.selectFull(
                 request, context.session(), catalogs, admissionAuthority);
@@ -188,12 +190,7 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
         for (Map.Entry<SourceRef, SourceSnapshotRef> entry
                 : request.attempt().sourceVector().snapshots().entrySet()) {
             SourceRef source = entry.getKey();
-            MaterializationSourceReadAdmission.requireNativeCtas(source);
             if (rangedSources.contains(source)) {
-                continue;
-            }
-            if (entry.getValue().isEmptySource()) {
-                // An empty source has no snapshot to select; the full scan sees the table as-is.
                 continue;
             }
             long snapshot = snapshotId(source, entry.getValue().snapshotToken());
@@ -213,8 +210,9 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
         Map<String, SnapshotRange> ranges = new LinkedHashMap<>();
         for (Map.Entry<SourceRef, ChangeSetPlan> entry : changeSets.entrySet()) {
             SourceRef source = entry.getKey();
-            MaterializationSourceReadAdmission.requireNativeCtas(source);
             ChangeSetPlan changeSet = entry.getValue();
+            MaterializationSourceReadAdmission.requireNativeCtas(source, changeSet.fromSnapshot());
+            MaterializationSourceReadAdmission.requireNativeCtas(source, changeSet.toSnapshot());
             if (!changeSet.source().equals(source)) {
                 throw MaterializationException.capabilityUnavailable(
                         "change set does not belong to " + source.canonicalName());

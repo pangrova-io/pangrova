@@ -105,8 +105,7 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
                 .compileDefinitionQuery(request.definitionSql());
         OutputSchema schema = outputSchema(planned);
         Map<SourceRef, SourceSnapshotRef> snapshots = new LinkedHashMap<>();
-        Set<SourceRef> fullOnlySources = new LinkedHashSet<>();
-        pinSources(planned, request, snapshots, fullOnlySources);
+        pinSources(planned, request, snapshots);
         String planDigest = planned.effectivePlanDigest();
         PolicySnapshot policies = new PolicySnapshot(
                 policyFingerprints(snapshots.keySet(), request, planned));
@@ -117,7 +116,7 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
                 new SourceVector(snapshots, VECTOR_VERSION),
                 dependencies(planned, request),
                 policies,
-                supportedRefreshKinds(planned, snapshots.keySet(), fullOnlySources, alignment),
+                supportedRefreshKinds(planned, snapshots.keySet(), alignment),
                 alignment);
     }
 
@@ -244,7 +243,7 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
      * is full-only; there is no heuristic downgrade at refresh time.</p>
      */
     private Set<RefreshKind> supportedRefreshKinds(PlannedQuery planned, Set<SourceRef> sources,
-            Set<SourceRef> fullOnlySources, PartitionAlignment alignment) {
+            PartitionAlignment alignment) {
         Set<RefreshKind> kinds = new LinkedHashSet<>();
         kinds.add(RefreshKind.FULL);
         // An upstream materialization is read through its current physical
@@ -254,7 +253,7 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
         // prove append-only intervals on a stable source.
         boolean generatedSource = sources.stream()
                 .anyMatch(source -> InternalNamespace.SCHEMA_NAME.equals(source.schema()));
-        if (sources.size() != 1 || !fullOnlySources.isEmpty() || generatedSource
+        if (sources.size() != 1 || generatedSource
                 || !planned.isResultCacheSafe()) {
             return Set.copyOf(kinds);
         }
@@ -315,7 +314,7 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
     }
 
     private void pinSources(PlannedQuery planned, PlanningRequest request,
-            Map<SourceRef, SourceSnapshotRef> snapshots, Set<SourceRef> fullOnlySources) {
+            Map<SourceRef, SourceSnapshotRef> snapshots) {
         for (SplitSourceDescriptor descriptor : planned.splitSources()) {
             var binding = descriptor.readBinding().orElseThrow(() ->
                     MaterializationException.capabilityUnavailable(
@@ -349,11 +348,8 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
                         "connector " + connectorId + " returned an inconsistent snapshot identity for "
                                 + source.canonicalName());
             }
-            MaterializationSourceReadAdmission.requireNativeCtas(source);
+            MaterializationSourceReadAdmission.requireNativeCtas(source, described);
             snapshots.put(source, described);
-            if (empty) {
-                fullOnlySources.add(source);
-            }
         }
     }
 

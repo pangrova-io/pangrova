@@ -6,6 +6,11 @@ writers. It verifies an actual 96 MiB file against an independent SHA-256 golden
 using 64 KiB scratch, rejects ordinary read/EOF I/O failures and changed source
 length/content, and preserves the original opened file across rotation of its
 name. A short backend-returned range cannot enter the content digest as success.
+The exact range stream used by the immutable artifact cache also checks actual
+bounded local ranges against this identity, admits each payload exactly once,
+and keeps the original task drain owner through local verification and output.
+It verifies cancellation after a joined read, after the final consumed range,
+and during warm verification, without treating cancellation as corrupt content.
 
 This is a local component qualification, not a provider write/commit,
 Native/Velox integration, or cloud performance claim. Unconfirmed physical

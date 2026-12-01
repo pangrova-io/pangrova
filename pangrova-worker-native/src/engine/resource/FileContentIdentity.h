@@ -45,7 +45,8 @@ class FileContentDigest final {
 
 // The caller owns the opened source and bounded scratch. Only a clean EOF
 // completes inspection. No whole-file allocation or provider I/O.
-FileContentIdentity inspectFileContent(std::istream& source, std::span<char> scratch);
+FileContentIdentity inspectFileContent(std::istream& source, std::span<char> scratch,
+    const std::function<void()>& checkpoint = {});
 
 // A second pass uses the same open source rather than reopening its name.
 void rewindFileContent(std::istream& source);
@@ -58,5 +59,13 @@ void readExactFileBytes(std::istream& source, std::span<char> destination);
 // every byte, length and clean EOF still match the original identity.
 void copyExactFileContent(std::istream& source, const FileContentIdentity& expected,
     std::span<char> scratch, const std::function<void(std::string_view)>& consume);
+
+// Stream an already selected immutable range source using only caller-owned
+// scratch. Each read joins before returning its bytes. The reader owns backend
+// admission; checkpoint belongs to the caller, and consume owns private output.
+// Only a complete exact digest can complete the copy.
+void copyExactFileRanges(const FileContentIdentity& expected, std::span<char> scratch,
+    const std::function<std::string_view(uint64_t, std::span<char>)>& read,
+    const std::function<void(std::string_view)>& consume, const std::function<void()>& checkpoint);
 
 }  // namespace pangrova::resource

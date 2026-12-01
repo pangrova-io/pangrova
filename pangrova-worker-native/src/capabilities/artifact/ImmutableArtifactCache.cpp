@@ -15,6 +15,8 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <optional>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
@@ -46,15 +48,17 @@ std::string toHex(std::string_view bytes) {
   return result;
 }
 
-std::string inspectLocal(const std::filesystem::path& path, uint64_t expected) {
+std::string inspectLocal(const std::filesystem::path& path, uint64_t expected,
+    const std::function<void()>& checkpoint) {
+  checkpoint();
   std::ifstream input(path, std::ios::binary);
   if (!input) {
-    throw std::runtime_error("Cannot open cached artifact: " + path.string());
+    throw resource::FileContentError("Cannot open cached artifact: " + path.string());
   }
   std::string buffer(kIoChunkBytes, '\0');
-  auto identity = resource::inspectFileContent(input, {buffer.data(), buffer.size()});
+  auto identity = resource::inspectFileContent(input, {buffer.data(), buffer.size()}, checkpoint);
   if (identity.size != expected) {
-    throw std::runtime_error("Cached artifact size mismatch: " + path.string());
+    throw resource::FileContentError("Cached artifact size mismatch: " + path.string());
   }
   return std::move(identity.sha256);
 }
@@ -245,9 +249,10 @@ MaterializedArtifact ImmutableArtifactCache::materialize(
   const auto stopped = [&] {
     return (task_budget && task_budget->stopped()) || (cancelled && cancelled());
   };
-  if (stopped()) {
-    throw std::runtime_error("Artifact cache materialization cancelled or expired");
-  }
+  const auto requireLive = [&] {
+    if (stopped()) throw std::runtime_error("Artifact cache materialization cancelled or expired");
+  };
+  requireLive();
   if (object.opaque_uri().empty() || object.size_bytes() == 0 ||
       !object.has_checksum() ||
       object.checksum().algorithm() !=
@@ -264,6 +269,12 @@ MaterializedArtifact ImmutableArtifactCache::materialize(
       object.s3_version_id().size() > 1024)) {
     throw std::invalid_argument("Versioned artifact read requires exact scoped storage authority");
   }
+  // Hold the actual task drain owner through local verification, waiting,
+  // bounded backend reads, publication and failure cleanup. The nested range
+  // operations alone charge payload bytes and count physical calls.
+  auto materialization = task_budget
+      ? std::make_optional(task_budget->begin(0, resource::TaskObjectReadBudget::Operation::METADATA))
+      : std::nullopt;
   // A versioned receipt cannot be satisfied by a cache hit populated under
   // another catalog/backend or object incarnation (even byte-identical).
   std::string key = toHex(expected_digest);
@@ -279,9 +290,7 @@ MaterializedArtifact ImmutableArtifactCache::materialize(
   static_assert(std::is_nothrow_move_constructible_v<MaterializedArtifact>);
   {
     std::unique_lock<std::mutex> lock(state_->mutex);
-    if (stopped()) {
-      throw std::runtime_error("Artifact cache materialization cancelled or expired");
-    }
+    requireLive();
     auto& book = state_->book;
     if (state_->root.empty() || book.capacity() == 0) {
       throw std::runtime_error("Worker immutable artifact cache is disabled");
@@ -379,6 +388,7 @@ MaterializedArtifact ImmutableArtifactCache::materialize(
   std::string pending_cleanup;
   std::exception_ptr failure;
   try {
+    requireLive();
     const auto final_path = std::filesystem::path(load->entry->path);
     const auto directory = final_path.parent_path();
     std::filesystem::create_directories(directory);
@@ -387,15 +397,18 @@ MaterializedArtifact ImmutableArtifactCache::materialize(
     if (std::filesystem::exists(final_path)) {
       try {
         valid_local_object =
-            inspectLocal(final_path, object.size_bytes()) == expected_digest;
-      } catch (const std::runtime_error&) {
+            inspectLocal(final_path, object.size_bytes(), requireLive) == expected_digest;
+      } catch (const resource::FileContentError&) {
         valid_local_object = false;
       }
+      // A stopped verification is not evidence of corrupt local content.
+      requireLive();
       if (!valid_local_object) {
         std::filesystem::remove(final_path);
       }
     }
     if (!valid_local_object) {
+      requireLive();
       if (object.size_bytes() > remaining_object_store_read_bytes) {
         throw std::runtime_error(
             "Artifact cache miss exceeds task object-store read grant");
@@ -431,47 +444,40 @@ MaterializedArtifact ImmutableArtifactCache::materialize(
           throw std::runtime_error("Remote artifact object size mismatch");
         }
       }
+      requireLive();
       std::ofstream output(temp_path, std::ios::binary | std::ios::trunc);
       if (!output) {
         throw std::runtime_error(
             "Cannot create artifact cache temporary file: " + temp_path.string());
       }
-      resource::FileContentDigest digest;
       std::string buffer(
           std::min<uint64_t>(kIoChunkBytes, object.size_bytes()), '\0');
-      for (uint64_t offset = 0; offset < object.size_bytes();) {
-        const uint64_t count = std::min<uint64_t>(
-            buffer.size(), object.size_bytes() - offset);
-        std::string_view bytes(buffer.data(), static_cast<size_t>(count));
-        if (versioned) {
-          auto attempt = task_budget->begin(count);
-          attempt.startCall();
-          versioned_storage->readVersionRange(object.opaque_uri(), object.s3_version_id(),
-              object.size_bytes(), offset, count, buffer.data());
-          attempt.completeCall(count);
-        } else {
-          bytes = input->pread(offset, count, buffer.data());
-        }
-        digest.appendExact(bytes, count);
-        output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-        if (!output) {
-          throw std::runtime_error("Failed writing artifact cache object");
-        }
-        offset += count;
-      }
+      resource::copyExactFileRanges({expected_digest, object.size_bytes()},
+          {buffer.data(), buffer.size()},
+          [&](uint64_t offset, std::span<char> window) -> std::string_view {
+            if (!versioned) return input->pread(offset, window.size(), window.data());
+            auto attempt = task_budget->begin(window.size());
+            requireLive();
+            attempt.startCall();
+            versioned_storage->readVersionRange(object.opaque_uri(), object.s3_version_id(),
+                object.size_bytes(), offset, window.size(), window.data());
+            attempt.completeCall(window.size());
+            return {window.data(), window.size()};
+          },
+          [&](std::string_view bytes) {
+            output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+            if (!output) throw std::runtime_error("Failed writing artifact cache object");
+          }, requireLive);
       output.flush();
       if (!output) throw std::runtime_error("Failed flushing artifact cache object");
       output.close();
       if (!output) throw std::runtime_error("Failed closing artifact cache object");
-      const auto content = digest.finish();
-      if (content.size != object.size_bytes() || content.sha256 != expected_digest) {
-        throw std::runtime_error("Remote artifact object SHA-256 mismatch");
-      }
+      requireLive();
       std::error_code rename_error;
       std::filesystem::rename(temp_path, final_path, rename_error);
       if (rename_error) {
         if (!std::filesystem::exists(final_path) ||
-            inspectLocal(final_path, object.size_bytes()) != expected_digest) {
+            inspectLocal(final_path, object.size_bytes(), requireLive) != expected_digest) {
           throw std::runtime_error(
               "Failed to atomically publish artifact cache object: " +
               rename_error.message());
@@ -484,6 +490,9 @@ MaterializedArtifact ImmutableArtifactCache::materialize(
     }
     result.downloaded_bytes = downloaded ? result.size_bytes : 0;
     std::lock_guard<std::mutex> lock(state_->mutex);
+    // The last live checkpoint is the publication linearization point; the
+    // cache lock keeps the result invisible until the verified load commits.
+    requireLive();
     state_->book.publish(load);
     return result;
   } catch (...) {

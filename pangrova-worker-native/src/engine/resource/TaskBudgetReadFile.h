@@ -21,7 +21,8 @@ class TaskBudgetReadFile final : public facebook::velox::ReadFile {
  public:
   static std::shared_ptr<TaskBudgetReadFile> open(facebook::velox::filesystems::FileSystem& filesystem,
       std::string_view path, const std::shared_ptr<TaskObjectReadBudget>& budget,
-      const folly::CancellationToken& cancellation, std::optional<int64_t> file_size = {});
+      const folly::CancellationToken& cancellation, std::optional<int64_t> file_size = {},
+      std::shared_ptr<facebook::velox::memory::MemoryPool> region_pool = nullptr);
   TaskBudgetReadFile(std::shared_ptr<facebook::velox::ReadFile> input,
       std::shared_ptr<TaskObjectReadBudget> budget, folly::CancellationToken cancellation,
       facebook::velox::IoStats* s3_io_stats = nullptr,

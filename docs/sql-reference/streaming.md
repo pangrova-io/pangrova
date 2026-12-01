@@ -186,6 +186,13 @@ the Native execution path, and publishes through the kernel head. Names must be
 unquoted `catalog.schema.table` identifiers. `CREATE ... WAREHOUSE` and
 `CREATE ... WITH (...)` are rejected until a materialization policy exists.
 
+A source table without a selected data snapshot is not eligible for Native
+materialization in this cohort, even for FULL refresh. Dynamic Tables,
+Continuous Queries and Materialized Views reject that source rather than omit
+its selector and read an unrelated latest version after a first write. Ordinary
+query-local selected empty reads still yield zero splits. Explicit empty-source
+Native authority is a separate qualification gate.
+
 ### CREATE CONTINUOUS QUERY
 
 ```sql

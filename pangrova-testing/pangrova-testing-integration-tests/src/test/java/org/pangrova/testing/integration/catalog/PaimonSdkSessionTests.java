@@ -87,9 +87,10 @@ final class PaimonSdkSessionTests {
         verify(db, provider, scratch, objects, "https://fixture.invalid", "region");
     }
 
-    static void exerciseOfficialOss(DataSource db, Path scratch, PaimonSdkStorageProbe storage,
+    static void exerciseOfficialProvider(DataSource db, Path scratch, PaimonSdkStorageProbe storage,
             String endpoint, String region) throws Exception {
-        verify(db, "oss", Files.createDirectory(scratch.resolve("authoritative")), storage, endpoint, region);
+        verify(db, storage.storageType().name().toLowerCase(java.util.Locale.ROOT),
+                Files.createDirectory(scratch.resolve("authoritative")), storage, endpoint, region);
     }
 
     private static void verify(DataSource db, String provider, Path scratch,

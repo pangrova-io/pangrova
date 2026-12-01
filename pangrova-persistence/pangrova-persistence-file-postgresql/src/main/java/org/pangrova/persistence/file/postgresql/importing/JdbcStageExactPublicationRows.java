@@ -8,6 +8,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.file.api.importing.StageExactPublication;
@@ -153,7 +154,7 @@ final class JdbcStageExactPublicationRows {
             throws SQLException {
         requireExactRevision(reservation, revision);
         var receipt = reservation.content();
-        if (!receipt.object().checksum().equals(verifiedSha256)) throw denied();
+        if (!Sha256Digests.equalSha256(receipt.object().checksum(), verifiedSha256)) throw denied();
         requireAcknowledgement(connection, reservation, revision);
         try (var insert = connection.prepareStatement("""
                 INSERT INTO stage_import_exact_publication_verifications(publication_id,content_sha256)

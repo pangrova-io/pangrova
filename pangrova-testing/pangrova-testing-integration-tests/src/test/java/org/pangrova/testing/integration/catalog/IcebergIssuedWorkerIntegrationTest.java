@@ -241,7 +241,7 @@ public class IcebergIssuedWorkerIntegrationTest {
             Map<String, CatalogObjectMembership.Receipt> members,
             org.pangrova.connector.api.commit.NativeWriteFinalization outcome, String initialBase) {}
 
-    private static void exerciseOverwrite(DataSource db, StorageType provider, String endpoint,
+    static void exerciseOverwrite(DataSource db, StorageType provider, String endpoint,
             Supplier<ObjectStoreAccessorProvider> stores, Path spool, Consumer<Boolean> missingAck) throws Exception {
         var parent = appendParent(db, provider, endpoint, stores, spool, null);
         var planned = IcebergWriteObjectAuthorityIntegrationTest.planOverwrite(db, parent.fixture(),

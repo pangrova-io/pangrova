@@ -81,11 +81,13 @@ FileContentIdentity FileContentDigest::finish() {
   return {{reinterpret_cast<const char*>(digest.data()), length}, size_};
 }
 
-FileContentIdentity inspectFileContent(std::istream& source, std::span<char> scratch) {
+FileContentIdentity inspectFileContent(std::istream& source, std::span<char> scratch,
+    const std::function<void()>& checkpoint) {
   const auto window = checkedWindow(scratch);
   if (!source) throw FileContentError("File content source is not readable");
   FileContentDigest digest;
   for (;;) {
+    if (checkpoint) checkpoint();
     try {
       source.read(scratch.data(), window);
     } catch (const std::ios_base::failure&) {
@@ -93,6 +95,7 @@ FileContentIdentity inspectFileContent(std::istream& source, std::span<char> scr
     } catch (...) {
       throw FileContentError("File content inspection read failed");
     }
+    if (checkpoint) checkpoint();
     const auto count = source.gcount();
     // A failed read must never turn the already observed prefix into a
     // successful complete file identity. Check it before using its bytes.
@@ -103,7 +106,9 @@ FileContentIdentity inspectFileContent(std::istream& source, std::span<char> scr
     if (source.eof()) break;
     if (count == 0) throw FileContentError("File content inspection made no progress");
   }
-  return digest.finish();
+  auto identity = digest.finish();
+  if (checkpoint) checkpoint();
+  return identity;
 }
 
 void rewindFileContent(std::istream& source) {
@@ -144,6 +149,33 @@ void copyExactFileContent(std::istream& source, const FileContentIdentity& expec
   if (digest.finish() != expected) {
     throw FileContentError("File content changed after inspection");
   }
+}
+
+void copyExactFileRanges(const FileContentIdentity& expected, std::span<char> scratch,
+    const std::function<std::string_view(uint64_t, std::span<char>)>& read,
+    const std::function<void(std::string_view)>& consume, const std::function<void()>& checkpoint) {
+  checkedWindow(scratch);
+  if (!read || !consume || !checkpoint || expected.sha256.size() != 32) {
+    throw std::invalid_argument("File range copy requires an exact identity, reader and consumer");
+  }
+  FileContentDigest digest;
+  for (uint64_t offset = 0; offset < expected.size;) {
+    checkpoint();
+    const auto count = static_cast<size_t>(std::min<uint64_t>(scratch.size(), expected.size - offset));
+    const auto bytes = read(offset, scratch.first(count));
+    checkpoint();
+    if (!bytes.data() || bytes.size() != count) {
+      throw FileContentError("File content read did not return its exact window");
+    }
+    digest.appendExact(bytes, count);
+    consume(bytes);
+    offset += count;
+  }
+  checkpoint();
+  if (digest.finish() != expected) {
+    throw FileContentError("File ranges differ from their immutable identity");
+  }
+  checkpoint();
 }
 
 }  // namespace pangrova::resource

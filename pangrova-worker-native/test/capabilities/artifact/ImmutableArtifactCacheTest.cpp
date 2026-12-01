@@ -224,4 +224,36 @@ TEST(ImmutableArtifactCacheTest, CancelledTaskDoesNotAcquireAnAlreadyVerifiedCac
   EXPECT_EQ(another.downloaded_bytes, 0u);
 }
 
+TEST(ImmutableArtifactCacheTest, StoppedLeaderDoesNotAdmitAnotherRangeOrPublishItsArtifact) {
+  CacheTestDirectory directory;
+  constexpr uint64_t window = 8U * 1024U * 1024U;
+  const std::string contents(window + 7, 'a');
+  auto object = createObject(directory.path() / "remote.bin", contents);
+  const auto cache_path = directory.path() / "cache";
+  auto& cache = ImmutableArtifactCache::instance();
+  cache.configure(cache_path.string(), contents.size());
+
+  auto budget = std::make_shared<resource::TaskObjectReadBudget>(contents.size());
+  // The caller's deadline/cancellation predicate becomes true as soon as
+  // the first real local-filesystem range has been admitted.
+  EXPECT_THROW(cache.materialize(object, contents.size(), budget, {}, {},
+      [&] { return budget->requestedBytes() >= window; }), std::runtime_error);
+  const auto stopped = budget->snapshot();
+  EXPECT_EQ(stopped.requested_bytes, window);
+  EXPECT_EQ(stopped.returned_bytes, window);
+  EXPECT_EQ(stopped.payload_calls, 1u);
+  EXPECT_EQ(budget->activeReads(), 0u);
+  EXPECT_EQ(cache.usedBytes(), 0u);
+  EXPECT_EQ(countCachedObjects(cache_path), 0u);
+
+  auto retry = std::make_shared<resource::TaskObjectReadBudget>(contents.size());
+  auto materialized = cache.materialize(object, contents.size(), retry);
+  EXPECT_EQ(materialized.downloaded_bytes, contents.size());
+  EXPECT_EQ(retry->requestedBytes(), contents.size());
+  EXPECT_EQ(retry->snapshot().payload_calls, 2u);
+  EXPECT_EQ(retry->activeReads(), 0u);
+  EXPECT_EQ(cache.usedBytes(), contents.size());
+  EXPECT_EQ(countCachedObjects(cache_path), 1u);
+}
+
 }  // namespace pangrova::artifact::test
