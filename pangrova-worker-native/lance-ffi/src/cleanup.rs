@@ -53,7 +53,8 @@ pub(crate) async fn cleanup(storage: &StorageContext, request: wire::CleanupSour
     }
     Ok(wire::CleanupSourceObjectsResult { cleanup_id: request.cleanup_id,
         objects_sha256: request.objects_sha256, deleted_count: request.objects.len() as u32, sdk_joined: true,
-        exact_receipt_sha256: None })
+        exact_receipt_sha256: None, exact_absences: Vec::new(),
+        exact_absence_sha256: None })
 }
 
 async fn version_exists(store: &AmazonS3, path: &Path, object: &wire::PreparedSourceObject) -> Result<bool, String> {
