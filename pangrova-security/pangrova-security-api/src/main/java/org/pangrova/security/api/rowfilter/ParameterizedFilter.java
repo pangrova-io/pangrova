@@ -13,11 +13,11 @@ import java.util.regex.Pattern;
  * <p>Instead of interpolating user-supplied values directly into SQL via string concatenation,
  * this class separates the expression template from bound parameter values. Parameters are
  * referenced in the template as indexed placeholders ({@code $1}, {@code $2}, etc.) and
- * resolved safely at render time using strict validation.
+ * resolved safely at render time using strict validation.</p>
  *
  * <p>This prevents SQL injection because user values never participate in SQL string
  * concatenation — they are validated against a safe literal pattern and rejected if they
- * contain SQL metacharacters that could alter query semantics.
+ * contain SQL metacharacters that could alter query semantics.</p>
  */
 @Experimental
 public record ParameterizedFilter(

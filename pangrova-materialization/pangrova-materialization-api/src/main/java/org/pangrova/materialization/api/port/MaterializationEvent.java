@@ -16,7 +16,7 @@ import org.pangrova.execution.api.identity.QueryId;
  *
  * <p>Events are written in the same transaction as the state change they
  * describe and delivered asynchronously. They must never contain row data,
- * credentials, or sensitive SQL literals.
+ * credentials, or sensitive SQL literals.</p>
  *
  * @param eventId unique event identifier
  * @param eventType event type

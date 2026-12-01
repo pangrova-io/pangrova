@@ -109,18 +109,18 @@ public final class NativeDatasetControlService implements AutoCloseable {
             }
             String expected = switch (command.getCommandType()) {
                 case RUNTIME_COMMAND_TYPE_DATASET_SCHEMA_FINGERPRINT ->
-                                org.pangrova.protocol.v2.DatasetSchemaFingerprintResult
+                    org.pangrova.protocol.v2.DatasetSchemaFingerprintResult
                                         .getDescriptor()
                                         .getFullName();
                 case RUNTIME_COMMAND_TYPE_PREPARE_DISTRIBUTED_WRITE ->
-                                org.pangrova.protocol.v2.PrepareDistributedWriteResult
+                    org.pangrova.protocol.v2.PrepareDistributedWriteResult
                                         .getDescriptor()
                                         .getFullName();
                 case RUNTIME_COMMAND_TYPE_CLEANUP_SOURCE_OBJECTS ->
-                                org.pangrova.protocol.v2.CleanupSourceObjectsResult.getDescriptor()
+                    org.pangrova.protocol.v2.CleanupSourceObjectsResult.getDescriptor()
                                         .getFullName();
                 case RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS ->
-                                org.pangrova.protocol.v2.DatasetScanPartitionsResult.getDescriptor()
+                    org.pangrova.protocol.v2.DatasetScanPartitionsResult.getDescriptor()
                                         .getFullName();
                 default ->
                                 throw new IllegalArgumentException(

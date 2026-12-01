@@ -102,7 +102,7 @@ public final class DurableGenerationWorkReportSink implements GenerationWorkRepo
     private static GenerationOutputScope scope(ArtifactObject object) {
         return switch (object.getScope()) {
             case ARTIFACT_OBJECT_SCOPE_SOURCE_OBJECT ->
-                    GenerationOutputScope.SOURCE_OBJECT;
+                GenerationOutputScope.SOURCE_OBJECT;
             case ARTIFACT_OBJECT_SCOPE_WORK_UNIT -> GenerationOutputScope.WORK_UNIT;
             case ARTIFACT_OBJECT_SCOPE_GENERATION -> GenerationOutputScope.GENERATION;
             default -> throw new IllegalArgumentException(

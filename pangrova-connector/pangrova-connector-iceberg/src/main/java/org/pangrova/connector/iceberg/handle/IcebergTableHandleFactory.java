@@ -17,7 +17,7 @@ import java.util.Optional;
  * instances from Iceberg SDK objects.
  *
  * <p>This factory extracts immutable metadata snapshots from live Iceberg Table objects,
- * ensuring that handles contain only serializable, immutable data.
+ * ensuring that handles contain only serializable, immutable data.</p>
  */
 public final class IcebergTableHandleFactory {
 

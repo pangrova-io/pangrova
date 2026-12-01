@@ -25,7 +25,7 @@ import org.pangrova.connector.api.materialization.SourceSnapshotRef;
  * by the definition evaluated over the delta range. It is only valid when the
  * definition is a single-table projection/filter scan, the base generation was
  * produced by the same definition revision, and the connector proved that no
- * existing row changed or disappeared in the interval.
+ * existing row changed or disappeared in the interval.</p>
  */
 public final class AppendOnlyRefreshStrategy implements RefreshStrategy {
 

@@ -6,7 +6,7 @@ package org.pangrova.materialization.api.enums;
  * <p>{@link #INCREMENTAL} never degrades to {@link #FULL} implicitly. A
  * definition that cannot resolve a compatible incremental strategy fails with
  * {@code INCREMENTAL_UNSUPPORTED}; changing modes requires an explicit
- * {@code SET REFRESH_MODE} followed by a full refresh.
+ * {@code SET REFRESH_MODE} followed by a full refresh.</p>
  */
 public enum RefreshMode {
 

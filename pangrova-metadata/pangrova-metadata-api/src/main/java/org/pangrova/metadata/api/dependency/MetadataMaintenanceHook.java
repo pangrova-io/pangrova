@@ -17,14 +17,14 @@ import java.util.Set;
  * {@code LineageEventEmitter}.
  * Hook RuntimeExceptions are logged and do not undo the completed mutation or
  * prevent later hooks from running. Notifications are best-effort, with no
- * durable delivery, retry deduplication or ordering across concurrent callers.
+ * durable delivery, retry deduplication or ordering across concurrent callers.</p>
  *
  * <p>All methods have empty defaults so callers can implement only the
- * callbacks they care about.
+ * callbacks they care about.</p>
  *
  * <p>Example hook: a lineage bridge that emits an OpenLineage event when
  * an object is dropped, so external catalogs (Marquez, DataHub) stay in
- * sync with Pangrova's dependency graph.
+ * sync with Pangrova's dependency graph.</p>
  */
 @Experimental
 public interface MetadataMaintenanceHook {

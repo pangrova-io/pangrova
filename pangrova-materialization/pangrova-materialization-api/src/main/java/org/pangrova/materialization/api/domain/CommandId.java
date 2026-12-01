@@ -9,7 +9,7 @@ import static org.pangrova.common.validation.Preconditions.requireText;
  *
  * <p>When the client does not supply one, the coordinator generates it and
  * returns it in the command receipt. Replaying the same command id must return
- * the recorded result without repeating side effects.
+ * the recorded result without repeating side effects.</p>
  *
  * @param value command identifier
  */

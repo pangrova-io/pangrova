@@ -10,11 +10,11 @@ import java.util.Objects;
  * <p>Carries the dynamic runtime metrics that a worker reports on each
  * heartbeat cycle. Static identity fields (host, ports, capability inventory) are
  * not included — they are captured once at registration time in
- * the membership registration snapshot.
+ * the membership registration snapshot.</p>
  *
  * <p>{@code memoryPressure} is represented as a {@link String} rather than
  * an enum because the coordination contract must not depend on worker runtime types
- * internal types.
+ * internal types.</p>
  *
  * @param memoryPressure      current memory pressure level (e.g. "NONE", "LOW", "HIGH") (required)
  * @param cpuUtilization      CPU utilization ratio (0.0–1.0)

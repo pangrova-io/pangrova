@@ -7,7 +7,7 @@ import org.pangrova.common.api.annotation.Experimental;
  * a data file may contain matching rows.
  *
  * <p>Each predicate targets a specific column and carries the parameters
- * needed for the corresponding index evaluation strategy.
+ * needed for the corresponding index evaluation strategy.</p>
  *
  * @see org.pangrova.connector.api.enums.IndexEvalResult
  */

@@ -16,9 +16,9 @@ import static org.pangrova.common.validation.Preconditions.requireText;
  *
  * <p>This handle contains only immutable metadata fields (String, long, Optional, Map.of()).
  * The live Iceberg SDK Table object is NOT stored here to prevent SDK object leakage
- * across module boundaries. Consumers needing the SDK Table must reload it via catalog API.
+ * across module boundaries. Consumers needing the SDK Table must reload it via catalog API.</p>
  *
- * <p>Metadata snapshot fields:
+ * <p>Metadata snapshot fields:</p>
  * <ul>
  *   <li>{@code tableLocation} - Base location URI of the table</li>
  *   <li>{@code snapshotId} - Optional snapshot ID for time-travel queries</li>
@@ -27,7 +27,7 @@ import static org.pangrova.common.validation.Preconditions.requireText;
  *   <li>{@code formatVersion} - Iceberg table format version (1 or 2)</li>
  * </ul>
  *
- * <p>Read mode fields (for incremental / time-travel queries):
+ * <p>Read mode fields (for incremental / time-travel queries):</p>
  * <ul>
  *   <li>{@code readMode} - "FULL" (default), "INCREMENTAL", or "TIME_TRAVEL"</li>
  *   <li>{@code fromSnapshotId} - Start snapshot (exclusive) for incremental reads</li>

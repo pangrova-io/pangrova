@@ -14,13 +14,13 @@ import java.util.function.Predicate;
  *
  * <p>Designed for wrapping optimistic-concurrency-control (OCC) commit calls that
  * may throw on version conflicts under concurrent writes. The caller supplies
- * a predicate that identifies retryable exceptions (e.g., CommitFailedException).
+ * a predicate that identifies retryable exceptions (e.g., CommitFailedException).</p>
  *
  * <p>Jitter is applied as a random fraction (0.5–1.0×) of the computed delay
- * to prevent thundering herd when multiple writers retry simultaneously.
+ * to prevent thundering herd when multiple writers retry simultaneously.</p>
  *
  * <p>Thread-safe: each invocation of {@link #execute(Runnable)} uses its own
- * backoff state. The instance itself is immutable and shareable.
+ * backoff state. The instance itself is immutable and shareable.</p>
  */
 @ThreadSafe
 public final class RetryingCommitWrapper {

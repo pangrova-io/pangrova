@@ -53,7 +53,7 @@ import org.pangrova.connector.api.materialization.SourceSnapshotRef;
  * definition are frozen: it pins exact source snapshots, plans and proves any
  * change set, reserves the candidate, executes it, records exact evidence, and
  * publishes under the header CAS. Every failure settles the attempt and
- * releases its holds; an ambiguous commit outcome quarantines the candidate.
+ * releases its holds; an ambiguous commit outcome quarantines the candidate.</p>
  */
 final class MaterializationAttemptExecutor {
 
@@ -193,7 +193,7 @@ final class MaterializationAttemptExecutor {
      * <p>An incremental attempt pins both endpoints of every source interval,
      * asks the connector to plan and prove the change set, and only then asks
      * the strategy for canonical SQL. Any missing, incomplete, or mismatched
-     * proof fails the attempt; it never degrades to a full recomputation.
+     * proof fails the attempt; it never degrades to a full recomputation.</p>
      */
     private RefreshPlan resolvePlan(DefinitionRevision definition, RefreshResolution resolution,
             SourceVector sourceVector, PhysicalTableRef candidate, List<PinnedSource> held,

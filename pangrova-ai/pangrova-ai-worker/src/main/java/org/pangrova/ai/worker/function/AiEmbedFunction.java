@@ -37,17 +37,17 @@ import java.util.function.Function;
  *
  * <p>Generates an embedding vector for the input text or FILE via {@link EmbeddingProvider}. When
  * the second argument is a ROW (FILE struct), uses the same ordered provider batch contract for
- * multimodal embedding. Returns a first-class dense vector.
+ * multimodal embedding. Returns a first-class dense vector.</p>
  *
  * <p>FILE input requires a provider that advertises a non-TEXT modality; the bundled
  * OpenAI-compatible provider is text-only, so {@code ai_embed(model, photo)} raises
- * CAPABILITY_MISMATCH until a multimodal provider is configured. Example:
+ * CAPABILITY_MISMATCH until a multimodal provider is configured. Example:</p>
  *
  * <pre>
  *   SELECT ai_embed('text-embedding-3-small', title) FROM articles
  * </pre>
  *
- * <p>Thread-safe: delegates to thread-safe EmbeddingProvider.
+ * <p>Thread-safe: delegates to thread-safe EmbeddingProvider.</p>
  */
 public final class AiEmbedFunction implements BatchableScalarFunction {
 

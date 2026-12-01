@@ -20,7 +20,7 @@ import static org.pangrova.common.validation.Preconditions.requireText;
  * Coordinator uses this to add the Worker to the active worker pool.
  *
  * <p>{@code protocolVersion} is mandatory. Pangrova has one canonical v2
- * execution protocol; omitted, legacy, and invalid versions fail closed.
+ * execution protocol; omitted, legacy, and invalid versions fail closed.</p>
  */
 public record WorkerRegistrationRequest(
         @JsonProperty("worker_id") String workerId,

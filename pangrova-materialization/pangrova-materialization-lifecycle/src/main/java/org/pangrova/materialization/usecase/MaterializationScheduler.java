@@ -20,7 +20,7 @@ import java.util.UUID;
  * the refresh callback under a command id derived from the due deadline, and
  * settles the schedule with success or bounded exponential backoff. Deriving
  * the id from the deadline makes a lease-expiry re-claim of the same window
- * replay the recorded command instead of refreshing twice.
+ * replay the recorded command instead of refreshing twice.</p>
  */
 public final class MaterializationScheduler {
 
@@ -97,7 +97,7 @@ public final class MaterializationScheduler {
      *
      * <p>Another refresh of the same object already owns the execution slot,
      * so retrying after the base backoff is expected to succeed without the
-     * schedule drifting toward suspension.
+     * schedule drifting toward suspension.</p>
      */
     private void defer(Schedule claimed) {
         java.time.Instant now = clock.now();

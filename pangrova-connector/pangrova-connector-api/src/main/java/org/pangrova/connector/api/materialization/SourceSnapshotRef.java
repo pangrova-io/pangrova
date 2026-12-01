@@ -11,7 +11,7 @@ import static org.pangrova.common.validation.Preconditions.requireText;
  * <p>The schema and policy fingerprints bind a materialization result to the
  * exact source shape and authorization semantics it was computed against. A
  * materialization attempt that observes a different fingerprint must fail and
- * be re-planned instead of publishing a result with mismatched semantics.
+ * be re-planned instead of publishing a result with mismatched semantics.</p>
  *
  * @param connectorId connector that produced the snapshot
  * @param snapshotToken connector-specific immutable snapshot identifier
@@ -34,7 +34,7 @@ public record SourceSnapshotRef(
      *
      * <p>The remainder of the token is connector-owned immutable evidence of
      * the empty state. An empty snapshot has no scan selector; it can only be
-     * read in full.
+     * read in full.</p>
      */
     public static final String EMPTY_TOKEN_PREFIX = "empty:";
 

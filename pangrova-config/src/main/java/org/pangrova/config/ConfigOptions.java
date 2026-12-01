@@ -7,7 +7,7 @@ import java.util.Objects;
  * Fluent entry point for creating typed {@link ConfigOption} definitions.
  * Follows the Flink-style ConfigOption builder pattern.
  *
- * <p>Usage:
+ * <p>Usage:</p>
  * <pre>{@code
  * ConfigOption<Integer> port = ConfigOptions.key("server.port")
  *     .intType()

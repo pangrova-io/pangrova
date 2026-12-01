@@ -5,7 +5,7 @@ import org.pangrova.common.api.annotation.Experimental;
 /**
  * SPI for checking native (C++) runtime health after a crash signal.
  *
- * <p>Implementations typically call into the native layer via JNI to verify:
+ * <p>Implementations typically call into the native layer via JNI to verify:</p>
  * <ul>
  *   <li>Memory allocator integrity (no corrupted free-lists)</li>
  *   <li>Thread pool responsiveness (can dispatch a trivial task)</li>

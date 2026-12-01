@@ -20,7 +20,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * <p>This class is the single emitter for the spill subsystem. Both Java-side
  * {@link SpillManager} and the cross-domain coordinator (which receives native
  * arbitrator spill/shrink/oom events) record through this type so a single
- * Prometheus dashboard reflects events from both domains.
+ * Prometheus dashboard reflects events from both domains.</p>
  *
  * <h2>Metrics emitted</h2>
  * <ul>
@@ -37,13 +37,13 @@ import java.util.concurrent.atomic.AtomicLong;
  *
  * <p>Attribute cardinality follows {@code docs/metrics-conventions.md}:
  * {@code stage.id} and {@code tenant.id} are bounded; {@code query.id} is
- * intentionally NOT a label (use trace exemplars for query correlation).
+ * intentionally NOT a label (use trace exemplars for query correlation).</p>
  *
- * <p>Thread-safe — counters and the directory-bytes ledger are concurrent.
+ * <p>Thread-safe — counters and the directory-bytes ledger are concurrent.</p>
  *
  * <p>Single-tier note: only on-disk spill is currently observable. Multi-tier
  * spill (S3/HDFS overflow) is deferred to a later architectural change; when
- * added, emit {@code pangrova.resource.spill.tier.bytes} with a {@code tier} label.
+ * added, emit {@code pangrova.resource.spill.tier.bytes} with a {@code tier} label.</p>
  */
 @ThreadSafe
 public final class SpillMetrics {

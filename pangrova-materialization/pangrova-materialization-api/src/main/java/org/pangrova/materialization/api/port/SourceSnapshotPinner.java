@@ -14,10 +14,10 @@ import org.pangrova.connector.api.materialization.SourceSnapshotRef;
  *
  * <p>The implementation resolves the connector that owns the source and
  * delegates to its {@code SourceProvider}. A provider that cannot pin the exact
- * planned snapshot must fail; it must never substitute the current snapshot.
+ * planned snapshot must fail; it must never substitute the current snapshot.</p>
  *
  * <p>Both operations must be idempotent for the same pin owner so a retried
- * settlement or a recovery sweep can release an already-released hold.
+ * settlement or a recovery sweep can release an already-released hold.</p>
  */
 @Experimental
 public interface SourceSnapshotPinner {

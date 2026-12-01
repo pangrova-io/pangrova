@@ -150,7 +150,7 @@ public class SecurityPolicyApplier {
      *
      * <p>Rewrite stays disabled for time travel and for any query whose policy
      * application observed a row filter or column mask, mirroring the execution
-     * path. The decision is diagnostic only and never changes the guards.
+     * path. The decision is diagnostic only and never changes the guards.</p>
      *
      * @param sql inner statement SQL
      * @param session authenticated session

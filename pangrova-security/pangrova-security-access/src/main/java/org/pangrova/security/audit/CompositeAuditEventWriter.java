@@ -30,6 +30,8 @@ public final class CompositeAuditEventWriter implements QueryableAuditEventWrite
     private final List<AuditEventWriter> delegates;
 
     /**
+     * Creates a writer that delegates to the supplied ordered sinks.
+     *
      * @param delegates the ordered list of writer sinks (at least one required)
      * @throws NullPointerException     if delegates is null or contains null
      * @throws IllegalArgumentException if delegates is empty

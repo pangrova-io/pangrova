@@ -12,7 +12,7 @@ import org.apache.iceberg.RowDelta;
  *
  * <p>Per operation it asks Iceberg's commit builders to validate against the snapshot the write was
  * planned from ({@code baseSnapshotId}), so a concurrent OVERWRITE / copy-on-write DELETE/UPDATE/MERGE
- * is rejected (a retryable serialization error) instead of silently losing rows:
+ * is rejected (a retryable serialization error) instead of silently losing rows:</p>
  * <ul>
  *   <li>OVERWRITE / COW-DELETE → {@code ReplacePartitions.validateFromSnapshot(base)
  *       .validateNoConflictingData().validateNoConflictingDeletes()}</li>
@@ -25,7 +25,7 @@ import org.apache.iceberg.RowDelta;
  * not validated (appends never conflict). On a real conflict Iceberg throws {@code ValidationException}
  * at {@code commit()}, which propagates and fails the query instead of silently overwriting — the S0
  * correctness guarantee (G-DML-01 / G-CONN-01 / F-ICEBERG-01/04). Bounded rebase-retry on conflict is
- * a follow-up refinement (F-CHAIN-WRITE-02).
+ * a follow-up refinement (F-CHAIN-WRITE-02).</p>
  */
 public final class ConflictValidatingCommit {
 
@@ -72,7 +72,7 @@ public final class ConflictValidatingCommit {
      * OVERWRITE / compaction removed any referenced data file since the base snapshot — closing the
      * lost-update / dangling-delete window (G-DML-05 / G-CONN-02 / F-CHAIN-WRITE-02). When the manifest
      * is empty (e.g. equality-only deletes, or a producer that does not yet carry referenced files) the
-     * extra checks are skipped and behaviour matches the snapshot-only path.
+     * extra checks are skipped and behaviour matches the snapshot-only path.</p>
      *
      * @param update              the in-progress RowDelta commit
      * @param baseSnapshotId      snapshot the write was planned from, or a negative sentinel when none

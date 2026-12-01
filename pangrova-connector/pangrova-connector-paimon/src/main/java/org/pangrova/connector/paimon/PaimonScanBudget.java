@@ -2,15 +2,12 @@ package org.pangrova.connector.paimon;
 
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.fs.Path;
-import org.apache.paimon.globalindex.DataEvolutionBatchScan;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.shade.caffeine2.com.github.benmanes.caffeine.cache.Caffeine;
 import org.apache.paimon.table.AppendOnlyFileStoreTable;
 import org.apache.paimon.table.DelegatedFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.PrimaryKeyFileStoreTable;
-import org.apache.paimon.table.source.DataTableBatchScan;
-import org.apache.paimon.table.source.DataTableScan;
 import org.apache.paimon.table.source.Split;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.connector.api.exception.ConnectorException;
@@ -112,17 +109,18 @@ final class PaimonScanBudget {
     }
 
     private List<Split> planSdk(FileStoreTable table, Predicate filter, PaimonPlanningFileIO io) {
-        var options = table.coreOptions();
-        // Use the SDK's authorization, splitting and optional data-evolution logic on the guarded view.
-        var batch = new DataTableBatchScan(table.schema(), table.schemaManager(), options, table.newSnapshotReader(),
-                table.catalogEnvironment().tableQueryAuth(options));
+        // Let the official table select its append, primary-key or data-evolution scan.
+        // Only the actual snapshot reader is customized, preserving the bounded physical view and authorization.
         var candidates = new AtomicLong();
-        batch.snapshotReader().withManifestEntryFilter(ignored -> {
-            io.check();
-            if (candidates.incrementAndGet() > maxCandidates) throw io.reject(metadataLimit("manifest entries"));
-            return true;
+        var scan = table.newScan(selected -> {
+            var reader = selected.newSnapshotReader();
+            reader.withManifestEntryFilter(ignored -> {
+                io.check();
+                if (candidates.incrementAndGet() > maxCandidates) throw io.reject(metadataLimit("manifest entries"));
+                return true;
+            });
+            return reader;
         });
-        DataTableScan scan = options.dataEvolutionEnabled() ? new DataEvolutionBatchScan(table, batch) : batch;
         return scan.withFilter(filter).plan().splits();
     }
 

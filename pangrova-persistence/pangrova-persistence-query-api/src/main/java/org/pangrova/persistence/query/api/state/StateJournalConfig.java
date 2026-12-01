@@ -7,7 +7,7 @@ import java.util.Objects;
 /**
  * Configuration for the Coordinator state journal.
  *
- * <p>{@code type} determines the journal implementation:
+ * <p>{@code type} determines the journal implementation:</p>
  * <ul>
  *   <li>{@code "NONE"} — instance-owned process-local journal, without persistence or HA</li>
  *   <li>{@code "JDBC"} — PostgreSQL-backed journal via {@code JdbcQueryStateJournal}</li>

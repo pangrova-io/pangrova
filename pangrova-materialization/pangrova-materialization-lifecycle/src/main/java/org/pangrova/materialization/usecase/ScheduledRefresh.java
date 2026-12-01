@@ -9,7 +9,7 @@ import org.pangrova.materialization.api.enums.TriggerKind;
  *
  * <p>The scheduler owns claiming and settling the durable schedule; the
  * callback owns planning, authorization of the stored definer context, and the
- * data-plane execution protocol. It must be idempotent for a given command id.
+ * data-plane execution protocol. It must be idempotent for a given command id.</p>
  */
 @FunctionalInterface
 public interface ScheduledRefresh {

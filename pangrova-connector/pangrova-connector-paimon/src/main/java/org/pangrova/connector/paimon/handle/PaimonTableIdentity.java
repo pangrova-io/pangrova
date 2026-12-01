@@ -13,7 +13,7 @@ import org.pangrova.connector.api.exception.ConnectorException;
  *
  * <p>The SDK may synthesize {@code uuid()} from the table name and earliest schema time, so
  * the identity combines the UUID, the location, and a schema fingerprint. Comparing it before a
- * write or replay fences a same-name table that was dropped and recreated.
+ * write or replay fences a same-name table that was dropped and recreated.</p>
  */
 public final class PaimonTableIdentity {
 

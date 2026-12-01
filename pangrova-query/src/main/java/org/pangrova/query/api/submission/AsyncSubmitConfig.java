@@ -7,11 +7,11 @@ import org.pangrova.common.api.annotation.Internal;
  *
  * <p>When {@code enabled} is true, execution proceeds in a background executor.
  * A submission without a durable acceptance receipt waits for a readable
- * endpoint, a dispatched resultless write, or terminal completion.
+ * endpoint, a dispatched resultless write, or terminal completion.</p>
  *
  * <p>The {@code submitTimeoutMs} bounds an HTTP caller waiting for initial readiness.
  * Once durable acceptance has issued the receipt, execution is governed by the
- * query and task deadlines.
+ * query and task deadlines.</p>
  *
  * @param enabled         whether async submit mode is active (default true)
  * @param submitTimeoutMs maximum time to wait for initial readiness when the

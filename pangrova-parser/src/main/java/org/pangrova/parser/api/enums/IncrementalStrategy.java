@@ -5,7 +5,7 @@ package org.pangrova.parser.api.enums;
  *
  * <p>{@link #AUTO} asks the kernel to select among registered strategies for
  * the planned definition; every other value pins one strategy and fails closed
- * when the definition or connector cannot prove it.
+ * when the definition or connector cannot prove it.</p>
  */
 public enum IncrementalStrategy {
     AUTO,

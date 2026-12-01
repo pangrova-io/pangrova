@@ -27,7 +27,7 @@ public final class DurableDynamicTableResolver implements DynamicTableRewriter.P
      * Creates a resolver that leases every published generation it exposes to planning.
      *
      * <p>Leasing happens before the target is handed to the planner, so garbage
-     * collection cannot collect a generation between resolution and execution.
+     * collection cannot collect a generation between resolution and execution.</p>
      *
      * @param publications query-local tenant publication directory
      * @param defaultCatalog session default catalog

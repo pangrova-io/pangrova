@@ -8,7 +8,7 @@ import java.util.regex.Pattern;
  * <p>Every entry point that resolves, authorizes, parses, or creates an object
  * must use these predicates. Scattering string comparisons across modules is
  * forbidden because a single missed entry point would expose physical
- * generations to user access.
+ * generations to user access.</p>
  */
 public final class InternalNamespace {
 

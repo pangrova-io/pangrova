@@ -39,9 +39,9 @@ import java.util.Map;
  * Thread-safe, immutable config, AutoCloseable for resource cleanup.
  *
  * <p>Supports configurable retry with exponential backoff via {@link RetryPolicy}
- * and multi-endpoint failover via {@link ConnectionPoolConfig}.
+ * and multi-endpoint failover via {@link ConnectionPoolConfig}.</p>
  *
- * <p>Usage:
+ * <p>Usage:</p>
  * <pre>{@code
  * try (PangrovaRestClient client = PangrovaRestClient.builder()
  *         .coordinatorHost("localhost")
@@ -74,6 +74,8 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
     private final RetryableHttpExecutor executor;
 
     /**
+     * Creates a REST client with an optional shared HTTP transport.
+     *
      * @param config         client configuration
      * @param sharedClient   optional shared HttpClient; if null, a new one is created (and owned)
      */

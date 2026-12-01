@@ -12,9 +12,9 @@ import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
  *
  * <p>All modules should use this factory instead of creating ObjectMapper instances directly.
  * The shared instance is pre-configured, thread-safe, and effectively immutable — callers
- * receive a defensive copy so modifications cannot pollute global state.
+ * receive a defensive copy so modifications cannot pollute global state.</p>
  *
- * <p>Default configuration applied to all instances:
+ * <p>Default configuration applied to all instances:</p>
  * <ul>
  *   <li>{@code FAIL_ON_UNKNOWN_PROPERTIES = false} — forward-compatible DTO deserialization</li>
  *   <li>{@code JavaTimeModule} registered — proper java.time serialization</li>
@@ -32,7 +32,7 @@ public final class JsonMapperFactory {
      *
      * <p>Each call returns a new copy so callers cannot mutate the shared configuration.
      * For high-throughput paths prefer {@link #reader()} / {@link #writer()} to avoid
-     * the copy overhead.
+     * the copy overhead.</p>
      */
     public static ObjectMapper shared() {
         return SHARED.copy();

@@ -33,7 +33,7 @@ import java.util.Set;
  * Planner rule that injects a {@link RerankerPlanNode} into the query plan when
  * reranking is needed.
  *
- * <p>Injection triggers:
+ * <p>Injection triggers:</p>
  * <ul>
  *   <li>Explicit RERANK BY clause in the query</li>
  *   <li>Implicit hybrid search: vector distance ORDER BY combined with MATCH() in WHERE,

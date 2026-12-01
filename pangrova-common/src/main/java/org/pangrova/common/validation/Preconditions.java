@@ -145,7 +145,7 @@ public final class Preconditions {
 
     /**
      * Ensures that a port number is in the valid client-facing range (1-65535).
-     * <p>Port 0 (ephemeral) is NOT allowed; use {@link #checkBindPort(int, String)} for server-bind ports.
+     * <p>Port 0 (ephemeral) is NOT allowed; use {@link #checkBindPort(int, String)} for server-bind ports.</p>
      *
      * @param port    the port number to check
      * @param message the exception message if out of range
@@ -161,7 +161,7 @@ public final class Preconditions {
 
     /**
      * Ensures that a port number is in the valid server-bind range (0-65535).
-     * <p>Port 0 is allowed and means the OS will pick an ephemeral port.
+     * <p>Port 0 is allowed and means the OS will pick an ephemeral port.</p>
      *
      * @param port    the port number to check
      * @param message the exception message if out of range

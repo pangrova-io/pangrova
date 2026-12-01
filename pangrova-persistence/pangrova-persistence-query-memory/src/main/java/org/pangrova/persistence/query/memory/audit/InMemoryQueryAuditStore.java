@@ -18,7 +18,7 @@ import java.util.Optional;
  * Uses Caffeine (W-TinyLFU) for bounded in-memory caching with O(1) amortized
  * eviction — the industry-standard approach for bounded concurrent caches.
  * The application explicitly shares one instance between audit admission and profile reads;
- * separate runtime instances never share cache state.
+ * separate runtime instances never share cache state.</p>
  */
 public final class InMemoryQueryAuditStore implements QueryAuditStore {
 

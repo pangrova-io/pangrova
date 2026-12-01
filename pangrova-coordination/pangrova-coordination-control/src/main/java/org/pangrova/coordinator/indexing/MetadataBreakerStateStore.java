@@ -45,6 +45,8 @@ public final class MetadataBreakerStateStore implements BreakerStateStore {
     private final long openDurationMs;
 
     /**
+     * Creates a metadata-backed circuit-breaker state store.
+     *
      * @param metadataStore    authoritative breaker-state store (must not be null)
      * @param failureThreshold consecutive failures before the circuit opens (>= 1);
      *                         must match the local {@code IndexEvalCircuitBreaker}

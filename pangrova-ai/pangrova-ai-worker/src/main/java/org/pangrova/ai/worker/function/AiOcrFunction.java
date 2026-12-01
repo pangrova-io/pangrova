@@ -31,9 +31,9 @@ import java.util.function.Function;
  *
  * <p>Performs Optical Character Recognition (OCR) on an image or scanned
  * document FILE, extracting all visible text content. Uses the default
- * configured vision model.
+ * configured vision model.</p>
  *
- * <p>Example:
+ * <p>Example:</p>
  * <pre>
  *   SELECT ai_ocr('gpt-4o', scanned_doc) FROM receipts
  * </pre>

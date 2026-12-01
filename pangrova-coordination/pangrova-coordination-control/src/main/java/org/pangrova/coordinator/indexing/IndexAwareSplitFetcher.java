@@ -49,6 +49,8 @@ public final class IndexAwareSplitFetcher implements org.pangrova.coordinator.qu
     private final IndexPredicateAnalyzer predicateAnalyzer;
 
     /**
+     * Creates a split fetcher with optional index filtering and metadata.
+     *
      * @param catalogRegistry   catalog registry for split enumeration
      * @param splitFilter       index split filter (nullable — null disables filtering)
      * @param metadataStore     index metadata store (nullable)

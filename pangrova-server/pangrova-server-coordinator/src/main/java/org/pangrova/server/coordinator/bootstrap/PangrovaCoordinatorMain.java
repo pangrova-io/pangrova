@@ -20,7 +20,7 @@ import org.slf4j.LoggerFactory;
 /**
  * Process entry point for the Pangrova Coordinator.
  *
- * <p>Loads configuration through the {@link PangrovaConfiguration} pipeline:
+ * <p>Loads configuration through the {@link PangrovaConfiguration} pipeline:</p>
  * <ol>
  *   <li>{@code --config path/to/file.yml} CLI arg → YAML file merged with classpath defaults</li>
  *   <li>{@code PANGROVA_*} environment variable overrides</li>
@@ -29,7 +29,7 @@ import org.slf4j.LoggerFactory;
  * </ol>
  *
  * <p>If no {@code --config} argument is provided, defaults are used. Per R1.3, all feature
- * flags default to {@code true} except {@code security.enabled} which defaults to {@code false}.
+ * flags default to {@code true} except {@code security.enabled} which defaults to {@code false}.</p>
  */
 public final class PangrovaCoordinatorMain {
     private static final int MAX_TCP_PORT = 65535;

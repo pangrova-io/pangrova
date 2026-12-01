@@ -10,7 +10,7 @@ import java.util.Objects;
  * <p>Captures the coordinator's identity, network endpoint, current role
  * for singleton control loops, and timing information. Query scheduling is
  * active-active for both live roles. Expected values are {@code "LEADER"},
- * {@code "STANDBY"}, and {@code "STOPPED"}.
+ * {@code "STANDBY"}, and {@code "STOPPED"}.</p>
  *
  * @param coordinatorId  unique coordinator identifier (required)
  * @param host           hostname or IP address (required)

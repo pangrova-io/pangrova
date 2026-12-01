@@ -16,15 +16,15 @@ import org.slf4j.LoggerFactory;
  *
  * <p><strong>Connection creation:</strong> Every call to {@link #getConnection()} creates a new
  * physical JDBC connection via {@code DriverManager}. There is no pooling, no reuse, and no
- * automatic close tracking. Callers are responsible for closing each connection they obtain.
+ * automatic close tracking. Callers are responsible for closing each connection they obtain.</p>
  *
  * <p><strong>Intended usage:</strong> Bootstrap, schema migration, and test scenarios only.
  * Production environments must replace this with a connection-pooled DataSource
- * (e.g. HikariCP) to avoid connection exhaustion and latency overhead.
+ * (e.g. HikariCP) to avoid connection exhaustion and latency overhead.</p>
  *
  * <p>Implements {@link AutoCloseable} so it can be used in try-with-resources blocks.
  * The {@link #close()} method performs best-effort leak detection by logging a warning
- * if any connections were opened during the lifetime of this data source.
+ * if any connections were opened during the lifetime of this data source.</p>
  *
  * <p><b>Not suitable for production use</b> — every call creates a new physical
  * connection instead of borrowing from a pool.</p>

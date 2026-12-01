@@ -27,17 +27,17 @@ public final class CalciteSentinels {
     }
 
     /**
-     * @return true if {@code value} is the Calcite unspecified sentinel, or a
+     * {@return true if {@code value} is the Calcite unspecified sentinel, or a
      *         non-positive value that should be treated as missing (Calcite uses
-     *         both 0 and MIN_VALUE interchangeably depending on the path).
+     *         both 0 and MIN_VALUE interchangeably depending on the path).}
      */
     public static boolean isUnspecified(int value) {
         return value <= 0;
     }
 
     /**
-     * @return {@code value} if it is a real (positive, non-sentinel) integer,
-     *         otherwise {@code fallback}.
+     * {@return {@code value} if it is a real (positive, non-sentinel) integer,
+     *         otherwise {@code fallback}.}
      */
     public static int orElse(int value, int fallback) {
         return isUnspecified(value) ? fallback : value;

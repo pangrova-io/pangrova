@@ -23,7 +23,7 @@ import org.pangrova.security.auth.oauth2.exception.OAuth2AuthenticationException
 /**
  * OAuth2/OIDC token-based authenticator with JJWT-backed JWT validation.
  *
- * <p>Delegates to:
+ * <p>Delegates to:</p>
  * <ul>
  *   <li>{@link SecureJwtParser} — JJWT-based JWT parsing with depth/size limits</li>
  *   <li>{@link JwksKeyResolver} — JWKS discovery and public key caching</li>

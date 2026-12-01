@@ -12,7 +12,7 @@ import java.util.Optional;
  *
  * <p>Encryption properties (if present) are pre-resolved by the coordinator
  * and passed as opaque Parquet configuration entries. The connector does not
- * interact with key management directly.
+ * interact with key management directly.</p>
  */
 public record IcebergWriteContext(
         Table table,

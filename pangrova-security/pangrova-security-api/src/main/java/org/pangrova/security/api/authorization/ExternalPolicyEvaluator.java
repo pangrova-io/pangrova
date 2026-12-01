@@ -14,12 +14,12 @@ import java.util.Set;
  *
  * <p>When configured, the coordinator's access control chain consults this evaluator
  * after (or instead of) the built-in RBAC grant store. This enables centralized,
- * organization-wide policy management that spans multiple data platforms.
+ * organization-wide policy management that spans multiple data platforms.</p>
  *
  * <p>Implementations must be thread-safe. The evaluator is called on the query
  * planning hot path, so implementations should cache policy decisions locally and
  * poll the external engine for updates on a background thread (similar to the
- * Apache Ranger plugin's policy-polling model).
+ * Apache Ranger plugin's policy-polling model).</p>
  *
  * <h3>Integration models</h3>
  * <ul>

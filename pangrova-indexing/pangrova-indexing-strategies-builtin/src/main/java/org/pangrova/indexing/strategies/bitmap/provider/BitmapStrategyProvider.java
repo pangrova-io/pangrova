@@ -28,7 +28,7 @@ import java.util.Map;
  * producing a partial index. Evaluation for unknown values in a partial
  * index returns UNKNOWN (never SKIP).</p>
  *
- * <p>Properties:
+ * <p>Properties:</p>
  * <ul>
  *   <li>{@code bitmap.max_cardinality} — max distinct values (default 10000)</li>
  * </ul>

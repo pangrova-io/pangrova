@@ -8,7 +8,7 @@ import org.pangrova.materialization.api.domain.Principal;
  * Command that suspends automatic refresh of a materialization.
  *
  * <p>Suspension is idempotent: suspending an already suspended schedule
- * succeeds without changing the record.
+ * succeeds without changing the record.</p>
  *
  * @param object target object
  * @param requester principal issuing the command

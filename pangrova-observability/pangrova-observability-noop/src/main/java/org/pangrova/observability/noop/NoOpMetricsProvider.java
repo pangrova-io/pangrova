@@ -15,7 +15,7 @@ import java.util.function.Supplier;
 /**
  * No-operation {@link MetricsProvider} implementation.
  *
- * <p>All factory methods return shared singleton instances. Thread-safe by design.
+ * <p>All factory methods return shared singleton instances. Thread-safe by design.</p>
  */
 @Internal
 public class NoOpMetricsProvider implements MetricsProvider {

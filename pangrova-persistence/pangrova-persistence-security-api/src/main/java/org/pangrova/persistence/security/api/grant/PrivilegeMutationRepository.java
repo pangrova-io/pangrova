@@ -14,13 +14,13 @@ import org.pangrova.security.api.identity.UserIdentity;
  * delegated or revoked here. Non-owners revoke only grants they issued; owners may revoke all exact
  * matching grants. RESTRICT rejects dependencies; CASCADE removes their transitive closure. A grant
  * records one specific supporting grant, not an inferred privilege union. Role membership is checked
- * at issuance; subsequent membership removal does not withdraw grants already issued as that role.
+ * at issuance; subsequent membership removal does not withdraw grants already issued as that role.</p>
  *
  * <p>Same request ID, actor principal and payload returns the recorded receipt, even after authority
  * changes. A different actor or payload is rejected. Authentication remains the caller's responsibility.
  * Commit acknowledgement loss is reported as PrivilegeMutationOutcomeUnknownException. The caller
  * confirms through same-ID replay; no background retry, fallback authority or partial success is allowed.
- * This synchronous operation owns its transaction and connection; it does not own the shared datasource.
+ * This synchronous operation owns its transaction and connection; it does not own the shared datasource.</p>
  */
 @Experimental
 public interface PrivilegeMutationRepository {

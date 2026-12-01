@@ -17,7 +17,7 @@ import org.pangrova.materialization.api.exception.MaterializationException;
  * JDBC adapters.
  *
  * <p>Failures are translated once, here, so every adapter reports the same
- * repository error code and no SQL exception escapes the materialization store.
+ * repository error code and no SQL exception escapes the materialization store.</p>
  */
 final class JdbcMaterializationSql {
 

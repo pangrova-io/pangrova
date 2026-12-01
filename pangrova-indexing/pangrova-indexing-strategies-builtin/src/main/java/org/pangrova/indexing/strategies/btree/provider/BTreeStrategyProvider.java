@@ -22,7 +22,7 @@ import java.util.Map;
 /**
  * BTree index strategy: sorted keys in leaf pages for range and equality queries.
  *
- * <p>Properties:
+ * <p>Properties:</p>
  * <ul>
  *   <li>{@code btree.page_size} — max keys per page (default 4096)</li>
  *   <li>{@code btree.store_positions} — store row positions (default false)</li>

@@ -13,7 +13,7 @@ import java.nio.file.Path;
  * {@code spool.local-fs.base-dir} from the context properties (default:
  * {@code ${java.io.tmpdir}/pangrova-spool}).
  * {@code spool.local-fs.max-open-files} bounds all selected read segments and
- * writers in one store (default 1024), excluding its directory lock.
+ * writers in one store (default 1024), excluding its directory lock.</p>
  */
 public final class LocalFsSpoolStoreFactory implements SpoolStoreFactory {
 

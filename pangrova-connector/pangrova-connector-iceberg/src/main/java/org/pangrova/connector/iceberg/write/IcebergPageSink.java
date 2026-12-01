@@ -16,7 +16,7 @@ import java.util.StringJoiner;
  *
  * <p>For unpartitioned tables, writes a single data file. For partitioned
  * tables, buffers records and writes one data file per partition so that
- * each file carries correct partition metadata for pruning and overwrite.
+ * each file carries correct partition metadata for pruning and overwrite.</p>
  */
 public final class IcebergPageSink extends AbstractIcebergPageSink {
 

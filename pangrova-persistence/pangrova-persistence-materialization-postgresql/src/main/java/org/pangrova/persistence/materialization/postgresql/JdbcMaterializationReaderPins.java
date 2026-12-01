@@ -22,7 +22,7 @@ import static org.pangrova.persistence.jdbc.operation.JdbcOperations.setInstant;
  *
  * <p>Pins are the read-side fence of generation GC: a generation is collectable
  * only when no unexpired pin protects it, so these writes stay small and
- * independent of the lifecycle transactions.
+ * independent of the lifecycle transactions.</p>
  */
 final class JdbcMaterializationReaderPins {
 

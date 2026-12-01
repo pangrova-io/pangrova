@@ -15,7 +15,7 @@ import java.util.Optional;
  * load-balancer VIP (e.g. {@code http://coordinator-lb:8080}), not a single coordinator instance.
  * Task status reports sent by {@code RemoteTaskStatusReporter} are idempotent (keyed by taskId +
  * reportSequence), so routing through a load balancer is safe and ensures reports reach a surviving
- * coordinator after failover.
+ * coordinator after failover.</p>
  *
  * <p><b>httpHost vs advertisedHost</b>: {@code httpHost} ({@code worker.host}) is a <em>bind</em>
  * address and defaults to the wildcard {@code 0.0.0.0}. {@code advertisedHost} ({@code
@@ -23,7 +23,7 @@ import java.util.Optional;
  * {@code shuffleAdvertisedHost} may select a separate route for peer-to-peer Native
  * Flight shuffle, and defaults to {@code advertisedHost}. Never advertise a wildcard
  * bind address — see {@code
- * WorkerHttpBootstrap#resolveAdvertisedHost}.
+ * WorkerHttpBootstrap#resolveAdvertisedHost}.</p>
  */
 public record WorkerBootstrapConfig(
         String workerId,

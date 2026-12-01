@@ -20,7 +20,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * Asynchronous dispatcher for metadata events with bounded queue and fault isolation per listener.
  *
  * <p>Implements {@link AutoCloseable} to provide a clear resource lifecycle for the internal
- * thread pool. Calling {@link #close()} delegates to {@link #shutdown()} and is idempotent.
+ * thread pool. Calling {@link #close()} delegates to {@link #shutdown()} and is idempotent.</p>
  */
 public class MetadataEventDispatcher implements AutoCloseable {
 

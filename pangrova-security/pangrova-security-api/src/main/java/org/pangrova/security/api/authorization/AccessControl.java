@@ -13,7 +13,7 @@ import java.util.Set;
  *
  * <p>Composed from focused sub-interfaces for catalog, schema, table, and column
  * access control. Consumers that only need a subset of checks can depend on the
- * narrower sub-interface instead.
+ * narrower sub-interface instead.</p>
  */
 @Stable(since = "1.0")
 public interface AccessControl

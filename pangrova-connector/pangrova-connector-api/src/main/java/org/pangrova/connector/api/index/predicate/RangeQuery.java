@@ -6,7 +6,7 @@ import org.pangrova.common.api.annotation.Experimental;
  * Predicate matching rows where the column value falls within a range.
  *
  * <p>Either bound may be {@code null} to represent an open-ended range.
- * At least one bound must be non-null.
+ * At least one bound must be non-null.</p>
  *
  * @param column       target column name (must not be blank)
  * @param lower        lower bound (nullable for open-ended)

@@ -30,7 +30,7 @@ import java.util.function.BiFunction;
  * Entry point for parsing SQL text into an AST {@link Statement}.
  * Delegates to the ANTLR4-generated lexer/parser and {@link AstBuilder}.
  *
- * <p>Performance optimizations:
+ * <p>Performance optimizations:</p>
  * <ul>
  *   <li>Adaptive-size LRU parse cache keyed by whitespace-normalized SQL (Caffeine).
  *       Cache size grows when hit rate exceeds 80% and shrinks when below 50%.</li>
@@ -46,7 +46,7 @@ import java.util.function.BiFunction;
  * the wrong literal values. Parameterized caching would require an AST that
  * carries placeholders rather than concrete literals.</p>
  *
- * <p>Enforces input limits to prevent resource exhaustion:
+ * <p>Enforces input limits to prevent resource exhaustion:</p>
  * <ul>
  *   <li>Maximum SQL text length (default 1 MB)</li>
  *   <li>Maximum parse tree depth (default 256)</li>
@@ -295,10 +295,10 @@ public class AntlrSqlParser implements org.pangrova.parser.api.syntax.SqlParser 
      *
      * <p>Uses ANTLR's {@code DefaultErrorStrategy} which attempts to recover from
      * syntax errors by inserting/deleting tokens, producing a parse tree that covers
-     * as much of the input as possible.
+     * as much of the input as possible.</p>
      *
      * <p>Results from this method are NOT cached, since partial/error results should
-     * not pollute the cache used by the strict {@link #parse(String)} method.
+     * not pollute the cache used by the strict {@link #parse(String)} method.</p>
      *
      * @param sql the SQL text to parse
      * @return a {@link ParseResult} containing the statement (possibly null) and any errors

@@ -75,7 +75,7 @@ final class CoordinatorSourceSnapshotPinner implements SourceSnapshotPinner {
      * Rejects a provider whose capability format this kernel does not understand.
      *
      * <p>Validation runs on the first pin of a catalog/connector pair instead of
-     * on unpin, where the source table may already be gone.
+     * on unpin, where the source table may already be gone.</p>
      */
     private void requireCompatibleCapabilities(SourceProvider provider, SourceRef source) {
         String key = source.catalog() + '\u0000' + provider.connectorId();

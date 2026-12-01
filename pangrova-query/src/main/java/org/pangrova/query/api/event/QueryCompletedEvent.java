@@ -49,7 +49,7 @@ public record QueryCompletedEvent(
                 statistics, failureMessage, QueryLineageMetadata.empty());
     }
 
-    /** @return true when the query terminated successfully */
+    /** {@return true when the query terminated successfully} */
     public boolean succeeded() {
         return finalState == QueryState.FINISHED;
     }

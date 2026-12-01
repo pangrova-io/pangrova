@@ -26,7 +26,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *
  * <p>Concrete subclasses provide a real {@link ConnectorMetadata} implementation
  * and a pre-populated test schema+table. The TCK then exercises the core contract
- * methods that every connector must honor:
+ * methods that every connector must honor:</p>
  * <ul>
  *   <li>{@code listSchemaNames} returns the test schema</li>
  *   <li>{@code getTableHandle} returns non-null for existing tables, null for missing</li>
@@ -39,7 +39,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *
  * <p>This is the Pangrova equivalent of Trino's {@code BaseConnectorTest} /
  * connector TCK pattern, ensuring uniform contract verification across all
- * connector implementations.
+ * connector implementations.</p>
  *
  * @see ConnectorMetadata
  */

@@ -4,7 +4,7 @@ package org.pangrova.metadata.api.enums;
  * Policy applied when a parent object with dependents is dropped.
  *
  * <p>Mirrors SQL standard FK-style semantics, but enforced at the catalog
- * level by {@code ObjectDependencyService} rather than by a database engine.
+ * level by {@code ObjectDependencyService} rather than by a database engine.</p>
  */
 public enum CascadePolicy {
 

@@ -12,7 +12,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  * tenant over its quota. This limiter performs a single atomic compare-and-set
  * reserve-or-reject, making admission race-free regardless of how many requests arrive
  * concurrently. Each successful {@link #tryAcquire} must be balanced by exactly one
- * {@link #release} at query terminal cleanup.
+ * {@link #release} at query terminal cleanup.</p>
  */
 public final class TenantConcurrencyLimiter {
 

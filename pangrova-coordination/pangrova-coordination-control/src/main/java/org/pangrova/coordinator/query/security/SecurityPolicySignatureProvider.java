@@ -23,7 +23,7 @@ public final class SecurityPolicySignatureProvider {
     /**
      * Computes the policy signature for the given user.
      *
-     * <p>The signature incorporates:
+     * <p>The signature incorporates:</p>
      * <ul>
      *   <li>The user's principal name</li>
      *   <li>The user's sorted group membership (determines which RLS/mask policies apply)</li>

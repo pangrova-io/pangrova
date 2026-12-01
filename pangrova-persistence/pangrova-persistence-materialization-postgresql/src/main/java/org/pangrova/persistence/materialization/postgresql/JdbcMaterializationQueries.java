@@ -35,7 +35,7 @@ import static org.pangrova.persistence.jdbc.operation.JdbcOperations.setInstant;
  * Read-side JDBC queries of the materialization repository.
  *
  * <p>Queries never take locks and never mutate state; callers that need a
- * consistent snapshot ask the repository for the specific aggregate they act on.
+ * consistent snapshot ask the repository for the specific aggregate they act on.</p>
  */
 final class JdbcMaterializationQueries {
 

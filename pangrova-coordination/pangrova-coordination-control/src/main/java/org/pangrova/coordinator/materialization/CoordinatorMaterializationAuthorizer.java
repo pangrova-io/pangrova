@@ -25,7 +25,7 @@ import org.pangrova.security.api.exception.AccessDeniedException;
  * <p>Creation checks target schema/table create rights for the requester and
  * source SELECT rights for the definer. Managing an object checks table ALTER
  * or DROP rights; reading checks SELECT on the logical object only, because
- * definer semantics do not re-check source privileges.
+ * definer semantics do not re-check source privileges.</p>
  */
 public final class CoordinatorMaterializationAuthorizer implements MaterializationAuthorizer {
 

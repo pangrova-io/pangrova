@@ -18,10 +18,10 @@ import org.pangrova.query.dispatch.StatementExecutionFactory;
  *
  * <p>Holds a {@code Map<Class, MetadataTask>} registry. Each statement type maps
  * to exactly one {@link MetadataTask} implementation. New statement types only
- * need a task implementation registered — no new factory class.
+ * need a task implementation registered — no new factory class.</p>
  *
  * <p>Thread-safe: uses {@link ConcurrentHashMap} for post-construction registration
- * via {@link #registerTask(Class, MetadataTask)}.
+ * via {@link #registerTask(Class, MetadataTask)}.</p>
  */
 public final class MetadataExecutionFactory implements StatementExecutionFactory<Statement> {
 

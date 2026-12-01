@@ -218,7 +218,7 @@ public final class PlannedQuery {
      * delta: replaying the definition over {@code (from, to]} and appending the
      * rows is equivalent to a full recomputation only when no row can disappear
      * (joins, aggregates, unions, limits, sorting, distinctness, or windows can
-     * all change without an append).
+     * all change without an append).</p>
      *
      * @return true when the plan is a single-table projection/filter scan
      */
@@ -233,7 +233,7 @@ public final class PlannedQuery {
      * <p>The plan must read one table through projections and filters and then
      * group with a single, non-empty grouping set. Grouping sets, windows,
      * joins, set operations, sorting, and limits can make a source partition
-     * contribute to rows owned by another partition, so they are rejected.
+     * contribute to rows owned by another partition, so they are rejected.</p>
      *
      * @return true when the plan is a partition-local grouping aggregate
      */

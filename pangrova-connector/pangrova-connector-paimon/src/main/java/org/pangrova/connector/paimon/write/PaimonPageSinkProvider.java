@@ -22,7 +22,7 @@ import java.util.Map;
  * Uses Table.newBatchWriteBuilder() for batch write operations.
  *
  * <p>Always loads a fresh Table from catalog to ensure write operations
- * use the latest table metadata and schema.
+ * use the latest table metadata and schema.</p>
  */
 public class PaimonPageSinkProvider implements ConnectorPageSinkProvider {
 

@@ -10,11 +10,11 @@ import java.util.Map;
  *
  * <p>Each type owns its physical execution family. Scalar file-pruning types
  * use {@code IndexStrategyProvider}; Native retrieval types use the durable
- * artifact build plane. Family membership does not advertise algorithm support.
+ * artifact build plane. Family membership does not advertise algorithm support.</p>
  *
  * <p>Each enum constant carries a stable integer ID used for persistence.
  * These IDs are fixed and must never change, even if the enum is reordered
- * or new values are inserted between existing ones.
+ * or new values are inserted between existing ones.</p>
  */
 @Experimental
 public enum IndexType {
@@ -87,7 +87,7 @@ public enum IndexType {
      * Returns the stable integer ID used for persistence.
      *
      * <p>Unlike {@link #ordinal()}, this value is fixed and does not change
-     * when the enum is reordered or new values are added.
+     * when the enum is reordered or new values are added.</p>
      *
      * @return the stable persistence ID
      */

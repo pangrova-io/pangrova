@@ -102,6 +102,8 @@ public final class CdcPipelineLoop implements Runnable {
     }
 
     /**
+     * Creates a CDC pipeline loop with the original source offsets.
+     *
      * @param initialOffsets offsets to seek to before the first poll cycle.
      *                       BUG-013 fix: seek is deferred to run() so it executes
      *                       on the pipeline thread, avoiding cross-thread access to

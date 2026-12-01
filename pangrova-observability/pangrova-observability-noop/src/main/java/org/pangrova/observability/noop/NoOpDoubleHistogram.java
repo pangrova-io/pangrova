@@ -7,7 +7,7 @@ import org.pangrova.observability.api.metrics.DoubleHistogram;
 /**
  * No-operation {@link DoubleHistogram} implementation.
  *
- * <p>Thread-safe by design as this class holds no mutable state.
+ * <p>Thread-safe by design as this class holds no mutable state.</p>
  */
 @Internal
 public final class NoOpDoubleHistogram implements DoubleHistogram {

@@ -13,7 +13,7 @@ import org.pangrova.common.api.annotation.Experimental;
  * the observed resource is retired. Close is thread-safe and idempotent after
  * success; it unregisters this callback without closing the shared metrics backend.
  * A collection already in progress may finish after close, so suppliers must not
- * directly access a released native handle or another resource requiring a lease.
+ * directly access a released native handle or another resource requiring a lease.</p>
  */
 @Experimental
 public interface ObservableDoubleGauge extends AutoCloseable {

@@ -13,7 +13,7 @@ import java.util.List;
 /**
  * Collects standard JVM metrics via MXBeans and exports them through the Metrics SPI.
  *
- * <p>Metrics collected:
+ * <p>Metrics collected:</p>
  * <ul>
  *   <li>Heap memory: used, committed, max</li>
  *   <li>GC: total collection count and total collection time (ms)</li>
@@ -21,7 +21,7 @@ import java.util.List;
  * </ul>
  *
  * <p>All gauges are pull-based: values are read from MXBeans at collection time.
- * GC counters are also exposed as gauges since MXBeans provide cumulative totals.
+ * GC counters are also exposed as gauges since MXBeans provide cumulative totals.</p>
  */
 public final class JvmMetricsCollector {
 

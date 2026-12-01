@@ -27,6 +27,8 @@ public final class CriticalPressureHandler {
     private final Consumer<QueryMemoryPool> queryKillAction;
 
     /**
+     * Creates a memory-pressure handler with a victim selector and termination callback.
+     *
      * @param killer                   strategy for selecting the victim query
      * @param activeQueryPoolsSupplier supplies active query pools on this node
      * @param queryKillAction          callback to terminate the selected query

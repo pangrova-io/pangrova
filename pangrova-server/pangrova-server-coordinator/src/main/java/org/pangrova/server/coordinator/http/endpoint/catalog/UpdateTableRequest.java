@@ -33,7 +33,7 @@ public record UpdateTableRequest(
      * discriminates which assertion to evaluate; only the fields relevant to that
      * type are non-null.
      *
-     * <p>Supported types per the Iceberg REST spec:
+     * <p>Supported types per the Iceberg REST spec:</p>
      * <ul>
      *   <li>{@code assert-create} — table must not already exist</li>
      *   <li>{@code assert-table-uuid} — current table UUID must match {@code uuid}</li>
@@ -60,7 +60,7 @@ public record UpdateTableRequest(
      * A table update (mutation to apply). The {@code action} field discriminates
      * the update type; only the fields relevant to that action are non-null.
      *
-     * <p>Supported actions per the Iceberg REST spec:
+     * <p>Supported actions per the Iceberg REST spec:</p>
      * <ul>
      *   <li>{@code assign-uuid} — assigns a UUID to the table</li>
      *   <li>{@code upgrade-format-version} — upgrades the table format version</li>

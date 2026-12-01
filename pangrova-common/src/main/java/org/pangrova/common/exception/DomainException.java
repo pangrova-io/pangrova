@@ -8,10 +8,10 @@ import org.pangrova.common.enums.PangrovaErrorCode;
  * enable catch-by-category error handling.
  *
  * <p>Examples of domain exceptions: parse errors, planner failures, metadata
- * resolution failures, throttle rejections, access denied.
+ * resolution failures, throttle rejections, access denied.</p>
  *
  * <p>This class is intentionally non-final so that modules can create their
- * own domain exception subtypes.
+ * own domain exception subtypes.</p>
  *
  * @see InfrastructureException for system-level, usually non-recoverable errors
  * @see PangrovaException for the root of the Pangrova exception hierarchy

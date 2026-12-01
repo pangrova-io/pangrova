@@ -47,9 +47,9 @@ import java.util.Properties;
  * <p>Strategy: wraps the mask expression as {@code SELECT <maskExpr> FROM _t},
  * compiles to a RelNode tree, and extracts the resulting RexNode from the
  * LogicalProject node. This leverages Calcite's full SQL validation and type
- * resolution against the actual table schema.
+ * resolution against the actual table schema.</p>
  *
- * <p>Thread-safe: creates fresh parser/validator per parse call.
+ * <p>Thread-safe: creates fresh parser/validator per parse call.</p>
  */
 public final class MaskExpressionParser {
 

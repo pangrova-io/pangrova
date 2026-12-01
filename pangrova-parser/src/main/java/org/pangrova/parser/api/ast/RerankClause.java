@@ -6,9 +6,9 @@ import java.util.List;
  * Represents a RERANK BY clause in a SELECT query.
  *
  * <p>Supports reranking strategies: rrf(k), linear_combination(w1, w2),
- * cross_encoder('model', top_n), and cascade(...) for chaining multiple strategies.
+ * cross_encoder('model', top_n), and cascade(...) for chaining multiple strategies.</p>
  *
- * <p>Optional ON (col1, col2, ...) specifies multi-vector column targets.
+ * <p>Optional ON (col1, col2, ...) specifies multi-vector column targets.</p>
  */
 public record RerankClause(RerankStrategy strategy, List<Identifier> onColumns) {
 

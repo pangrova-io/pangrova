@@ -12,7 +12,7 @@ import org.pangrova.materialization.api.identity.StrategyId;
  *
  * <p>The configuration CAS and the full refresh are separate durable steps: if
  * the refresh fails, the new mode is recorded but the published head is
- * unchanged, so a retry recomputes from the last committed generation.
+ * unchanged, so a retry recomputes from the last committed generation.</p>
  *
  * @param object target object
  * @param requester principal issuing the command

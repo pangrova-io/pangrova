@@ -16,7 +16,7 @@ import java.util.StringJoiner;
  *
  * <p>The written rows are the table's complete replacement content, so the
  * commit replaces all existing data (or exactly the allocation's static
- * partition scope). Partitions that receive no rows are therefore emptied.
+ * partition scope). Partitions that receive no rows are therefore emptied.</p>
  */
 public final class IcebergOverwritePageSink extends AbstractIcebergPageSink {
 
@@ -97,7 +97,7 @@ public final class IcebergOverwritePageSink extends AbstractIcebergPageSink {
      * the base snapshot ID for coordinator-side optimistic concurrency check.
      *
      * <p>Delegates individual DataFile serialization to Iceberg's
-     * {@link ContentFileParser} for correct escaping and round-trip fidelity.
+     * {@link ContentFileParser} for correct escaping and round-trip fidelity.</p>
      */
     private byte[] serializeOverwriteMetadata(List<DataFile> dataFiles) {
         StringJoiner fileJoiner = new StringJoiner(",", "[", "]");

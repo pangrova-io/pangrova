@@ -53,7 +53,7 @@ public record NativeFunctionDescriptor(
     /**
      * Serializes this descriptor to a compact proto-like byte array for JNI transfer.
      *
-     * <p>Wire format (proto3-compatible):
+     * <p>Wire format (proto3-compatible):</p>
      * <ul>
      *   <li>Field 1 (string): name</li>
      *   <li>Field 2 (message): canonical LogicalType return type</li>

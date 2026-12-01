@@ -4,7 +4,7 @@ package org.pangrova.observability.sdk.metrics;
  * Immutable snapshot of cache statistics from the native CacheManager.
  * Decoupled from protocol DTOs to respect module boundary constraints.
  *
- * <p>All rate calculations are safe against division by zero.
+ * <p>All rate calculations are safe against division by zero.</p>
  */
 public record CacheStatsSnapshot(
     long ramHits,

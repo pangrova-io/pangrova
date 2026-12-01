@@ -13,7 +13,7 @@ import org.pangrova.common.api.annotation.Stable;
  * attempt so that a retry can be matched to the exact change interval and
  * strategy version that produced it. A partition-replace plan additionally
  * names every partition whose rows changed; the kernel copies all other
- * partitions from the base generation.
+ * partitions from the base generation.</p>
  *
  * @param source source table the plan applies to
  * @param fromSnapshot base snapshot

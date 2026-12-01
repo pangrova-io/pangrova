@@ -49,7 +49,7 @@ import org.pangrova.types.value.TypedRow;
  * published read model. Omitting {@code TARGET_LAG} means manual refresh; a
  * positive lag creates a durable schedule and {@code REFRESH_MODE = AUTO}
  * persists incremental refresh. No statement touches a physical table directly
- * or performs coordinator-side row processing.
+ * or performs coordinator-side row processing.</p>
  */
 public final class KernelMaterializedViewService {
 

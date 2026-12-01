@@ -9,7 +9,7 @@ import org.pangrova.materialization.api.enums.TriggerKind;
  * Command that recomputes an object into an isolated candidate and publishes it.
  *
  * <p>Planning and execution session properties are read from the persisted
- * definition revision: a refresh may never rebind the definition.
+ * definition revision: a refresh may never rebind the definition.</p>
  *
  * @param object target object
  * @param requester principal issuing the refresh

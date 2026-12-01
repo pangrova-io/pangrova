@@ -28,7 +28,7 @@ import java.security.MessageDigest;
  * <p>The JSON/HTTP registration endpoint is only a transport envelope. This
  * class deliberately preserves the protobuf payload byte-for-byte so that the
  * Coordinator schedules against the same signed capability and artifact-format
- * identities that Native advertised to the Worker during its startup handshake.
+ * identities that Native advertised to the Worker during its startup handshake.</p>
  */
 public final class CapabilityInventoryCodec {
 

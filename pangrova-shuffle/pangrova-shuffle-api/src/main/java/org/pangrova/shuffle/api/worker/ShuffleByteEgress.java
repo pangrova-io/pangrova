@@ -10,22 +10,22 @@ import org.pangrova.common.api.annotation.Experimental;
  * <p>The binding owner installs an immutable, authorized producer binding before any callback.
  * {@code queryId} and {@code taskId} select that binding; they are not permission to create one,
  * select a newer attempt, or replace its generation, fencing token or access capability. The
- * implementation rejects batches and completion for absent or mismatched bindings.
+ * implementation rejects batches and completion for absent or mismatched bindings.</p>
  *
  * <p>Calls may arrive concurrently for different partitions and tasks. The caller orders batches
  * for each partition and starts completion only after its last batch. Implementations coordinate
  * concurrent cancellation with in-flight writes and completion, and retain ownership of resources
  * whose cleanup has not completed. A write may block under bounded backpressure, but cancellation
- * and the admitted deadline must bound the wait.
+ * and the admitted deadline must bound the wait.</p>
  *
  * <p>This is a delivery boundary, not a provider factory, registration API or exchange commit
  * receipt. Implementations use the provider's producer lifecycle. Successful producer completion
  * does not select the winning attempt or publish the full exchange to consumers. Remote timeout
  * may leave a commit outcome unknown; callers must not infer rollback, replay batches blindly,
- * or delete possibly published data.
+ * or delete possibly published data.</p>
  *
  * <p>The C++ direct transport does not use this SPI. A Java implementation can receive callbacks
- * from Native or another encoded-batch producer without exposing SDK, executor or SQL types here.
+ * from Native or another encoded-batch producer without exposing SDK, executor or SQL types here.</p>
  */
 @Experimental(reason = "Encoded-batch producer delivery; provider sessions and receipts evolve separately")
 public interface ShuffleByteEgress {
@@ -38,7 +38,7 @@ public interface ShuffleByteEgress {
      * return). It must not retain a view of caller-owned memory for asynchronous work. Returning
      * successfully acknowledges delivery of this batch, not producer or exchange commit. Repeating
      * this method is another batch, not an idempotent retry; replay requires a separate provider
-     * identity/sequence protocol.
+     * identity/sequence protocol.</p>
      *
      * @throws IllegalArgumentException if the batch, row count or partition is invalid
      * @throws RuntimeException if admission, deadline, cancellation or delivery fails

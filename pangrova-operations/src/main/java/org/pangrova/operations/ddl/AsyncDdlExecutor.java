@@ -37,6 +37,8 @@ public final class AsyncDdlExecutor implements AutoCloseable {
     private volatile long shutdownGraceSeconds = DEFAULT_SHUTDOWN_GRACE_SECONDS;
 
     /**
+     * Creates a DDL executor with durable job state and an execution callback.
+     *
      * @param store             persistence for DDL job state
      * @param executionCallback callback that performs the actual DDL work for synchronous jobs
      */

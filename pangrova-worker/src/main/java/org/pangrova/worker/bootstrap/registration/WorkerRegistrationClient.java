@@ -30,7 +30,7 @@ import org.slf4j.LoggerFactory;
  *
  * <p>Serialization failures throw {@link SerializationException} with error code
  * {@link PangrovaErrorCode#WORKER_REGISTRATION_SERIALIZATION_FAILED} instead of
- * returning null, ensuring the caller can detect and retry registration.
+ * returning null, ensuring the caller can detect and retry registration.</p>
  */
 public final class WorkerRegistrationClient implements AutoCloseable {
 

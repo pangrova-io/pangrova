@@ -35,7 +35,7 @@ import org.pangrova.connector.api.materialization.SourceSnapshotRef;
  * was produced by the same definition revision, and every changed partition
  * column is exposed by a directly derived output column. Partition predicates
  * are null-safe: a base row with a null partition value is never dropped from
- * the unchanged part.
+ * the unchanged part.</p>
  */
 public final class PartitionReplaceRefreshStrategy implements RefreshStrategy {
 
@@ -242,7 +242,7 @@ public final class PartitionReplaceRefreshStrategy implements RefreshStrategy {
      * <p>Comparing a null partition value with a literal yields NULL, and
      * {@code NOT NULL} would silently drop that row. Each column difference is
      * therefore written as {@code IS NULL OR <>}, which never evaluates to
-     * NULL.
+     * NULL.</p>
      */
     private static String unchangedPredicate(
             List<PartitionChange> changes, PartitionAlignment alignment) {

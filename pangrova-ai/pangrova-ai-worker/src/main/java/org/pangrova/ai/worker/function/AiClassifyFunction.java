@@ -16,7 +16,7 @@ import java.util.Map;
 /**
  * Scalar SQL function: {@code ai_classify(model, text, labels) -> VARCHAR}.
  *
- * <p>Classifies input text into one of the provided labels. Example:
+ * <p>Classifies input text into one of the provided labels. Example:</p>
  * <pre>
  *   SELECT ai_classify('gpt-4o', review, 'positive,negative,neutral') FROM reviews
  * </pre>

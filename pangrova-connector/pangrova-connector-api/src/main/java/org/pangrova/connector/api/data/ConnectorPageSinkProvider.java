@@ -42,7 +42,7 @@ public interface ConnectorPageSinkProvider {
      * Creates a page sink that atomically overwrites all data in the target table.
      * Used by copy-on-write UPDATE/DELETE/MERGE implementations.
      *
-     * <p>Compatibility: additive default method — no migration required for existing providers.
+     * <p>Compatibility: additive default method — no migration required for existing providers.</p>
      *
      * @param transaction       the current transaction handle
      * @param session           the current session context

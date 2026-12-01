@@ -100,12 +100,12 @@ final class AiInvocationFailures {
                     AI_EMBEDDING_ACCESS_DENIED,
                     ACCESS_DENIED -> AiFailureCategory.AUTHORIZATION;
             case AI_EMBEDDING_DIMENSION_MISMATCH ->
-                    AiFailureCategory.PROVIDER_RESPONSE_INVALID;
+                AiFailureCategory.PROVIDER_RESPONSE_INVALID;
             case AI_BLOB_SIZE_EXCEEDED -> AiFailureCategory.BUDGET_EXCEEDED;
             case AI_EMBEDDING_PROVIDER_UNAVAILABLE,
                     AI_INFERENCE_PROVIDER_UNAVAILABLE,
                     AI_MODEL_SERVICE_UNAVAILABLE ->
-                    AiFailureCategory.PROVIDER_UNAVAILABLE;
+                AiFailureCategory.PROVIDER_UNAVAILABLE;
             default -> null;
         };
     }

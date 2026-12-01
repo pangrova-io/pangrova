@@ -26,7 +26,7 @@ import static org.pangrova.persistence.jdbc.operation.JdbcOperations.setNullable
  * Insert and update statements shared by the materialization repository.
  *
  * <p>Each helper is a single statement group that must run inside the caller's
- * transaction; ownership, locking, and commit stay with the repository.
+ * transaction; ownership, locking, and commit stay with the repository.</p>
  */
 final class JdbcMaterializationWrites {
 
@@ -125,7 +125,7 @@ final class JdbcMaterializationWrites {
      * Rejects a definition whose upstream closure reaches the object itself.
      *
      * <p>Only the latest recorded revision of each downstream object counts, so
-     * superseded edges never block a legitimate redefine.
+     * superseded edges never block a legitimate redefine.</p>
      */
     static void requireAcyclicDefinition(Connection connection, MaterializationId object)
             throws SQLException {

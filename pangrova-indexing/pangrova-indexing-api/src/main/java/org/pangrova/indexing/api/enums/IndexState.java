@@ -5,7 +5,7 @@ import org.pangrova.common.api.annotation.Experimental;
 /**
  * Represents the lifecycle state of an index.
  *
- * <p>State transitions follow a strict state machine:
+ * <p>State transitions follow a strict state machine:</p>
  * <ul>
  *   <li>{@code BUILDING → BUILDING | READY | STALE | DROPPED}</li>
  *   <li>{@code READY → BUILDING | STALE | DROPPED}</li>

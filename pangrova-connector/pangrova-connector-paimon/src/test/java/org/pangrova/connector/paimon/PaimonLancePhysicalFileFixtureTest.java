@@ -180,7 +180,8 @@ class PaimonLancePhysicalFileFixtureTest {
         var factory = format.createReaderFactory(source, projection, null);
         var rows = new ArrayList<InternalRow>();
         var serializer = new InternalRowSerializer(projection);
-        try (var reader = factory.createReader(new FormatReaderContext(io, location, io.getFileSize(location), selection))) {
+        try (var reader = factory.createReader(new FormatReaderContext(io, location, io.getFileSize(location),
+                selection, new org.apache.paimon.reader.ReadBatchSizer()))) {
             var batch = reader.readBatch();
             while (batch != null) {
                 try {

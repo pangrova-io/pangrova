@@ -12,7 +12,7 @@ import static org.pangrova.common.validation.Preconditions.requireText;
  * <p>The fence binds the coordinator execution anchor, the leader control
  * epoch, and the lease deadline. Repository writes validate all three; an
  * expired lease or stale epoch rejects publication even when the data-plane
- * commit succeeded, and the candidate is retained for reconciliation.
+ * commit succeeded, and the candidate is retained for reconciliation.</p>
  *
  * @param executionAnchor coordinator-issued execution anchor identity
  * @param controlEpoch coordinator leader control epoch

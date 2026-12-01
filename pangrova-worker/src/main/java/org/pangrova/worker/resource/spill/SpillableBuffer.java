@@ -9,7 +9,7 @@ package org.pangrova.worker.resource.spill;
  * and invokes the reclaim action synchronously during the allocation-time
  * reclaim handshake (Task 94/97) or the periodic pressure response.</p>
  *
- * <p>Priority convention (lower = spilled first):
+ * <p>Priority convention (lower = spilled first):</p>
  * <ol>
  *   <li>1 = ScanBuffer (read-side, cheap to re-read)</li>
  *   <li>2 = ShuffleBuffer / ExchangeBuffer (inter-node transfer buffers)</li>
@@ -55,7 +55,7 @@ public interface SpillableBuffer {
      * Spills up to {@code targetBytes} of in-memory data to local disk,
      * releasing the corresponding memory reservation.
      *
-     * <p>The implementation should:
+     * <p>The implementation should:</p>
      * <ol>
      *   <li>Serialize the oldest/largest partition batches to the configured
      *       spill directory</li>

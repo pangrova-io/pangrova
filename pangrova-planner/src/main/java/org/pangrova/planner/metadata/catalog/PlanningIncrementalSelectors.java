@@ -12,7 +12,7 @@ import org.pangrova.connector.api.metadata.table.SnapshotRange;
  *
  * <p>Ranges are derived by the coordinator from parsed SQL or from the
  * materialization kernel's refresh plan. Client session properties using
- * this prefix are removed at admission.
+ * this prefix are removed at admission.</p>
  */
 public final class PlanningIncrementalSelectors {
 

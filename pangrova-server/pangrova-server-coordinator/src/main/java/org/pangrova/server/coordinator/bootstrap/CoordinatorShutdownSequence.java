@@ -226,7 +226,7 @@ final class CoordinatorShutdownSequence {
     /** Admits and dispatches one replacement task after its worker was declared dead. */
     @FunctionalInterface
     public interface WorkerTaskRetrier {
-        /** @return true when a replacement was dispatched */
+        /** {@return true when a replacement was dispatched} */
         boolean retry(String queryId, String taskId, String deadWorkerId);
     }
 

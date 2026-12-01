@@ -9,7 +9,7 @@ import java.nio.file.Paths;
  *
  * <p>Walks up from the current working directory looking for the root
  * marker files ({@code pom.xml} + {@code .pangrova/modules.yaml}).
- * Falls back to the current working directory when no marker is found.
+ * Falls back to the current working directory when no marker is found.</p>
  */
 public final class TestProjectPaths {
 

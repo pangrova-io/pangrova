@@ -51,10 +51,10 @@ import java.util.function.Function;
  * Inference provider that calls any OpenAI-compatible /v1/chat/completions endpoint.
  *
  * <p>Handles local rate limiting, configurable timeout, and batch splitting. A provider POST is
- * sent once unless a separately verified provider idempotency contract permits replay.
+ * sent once unless a separately verified provider idempotency contract permits replay.</p>
  *
  * <p>Thread-safe: uses java.net.http.HttpClient with no mutable shared state beyond the atomic
- * token bucket.
+ * token bucket.</p>
  */
 public final class OpenAiCompatibleInferenceProvider implements InferenceProvider, Closeable {
 
@@ -317,7 +317,7 @@ public final class OpenAiCompatibleInferenceProvider implements InferenceProvide
             case HTTP_UNAUTHORIZED -> AiFailureCategory.AUTHENTICATION;
             case HTTP_FORBIDDEN -> AiFailureCategory.AUTHORIZATION;
             case HTTP_REQUEST_TIMEOUT, HTTP_GATEWAY_TIMEOUT ->
-                            AiFailureCategory.TIMEOUT;
+                AiFailureCategory.TIMEOUT;
             case HTTP_TOO_MANY_REQUESTS -> AiFailureCategory.RATE_LIMIT;
             default -> AiFailureCategory.PROVIDER_UNAVAILABLE;
         };

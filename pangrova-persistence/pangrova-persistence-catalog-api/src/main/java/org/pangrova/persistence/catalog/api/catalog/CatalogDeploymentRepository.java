@@ -15,7 +15,7 @@ import java.util.Optional;
  * current revision, immutable history and catalog invalidation. Updates must validate
  * the incarnation and next revision; an older observation must not replace current
  * authority. A failed or indeterminate commit must be reported, never turned into absence.
- * The caller owns any injected shared resources; this port does not grant connection ownership.
+ * The caller owns any injected shared resources; this port does not grant connection ownership.</p>
  */
 @Experimental
 public interface CatalogDeploymentRepository {

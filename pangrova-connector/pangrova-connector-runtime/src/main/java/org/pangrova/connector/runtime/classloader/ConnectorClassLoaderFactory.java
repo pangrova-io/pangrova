@@ -9,10 +9,10 @@ import java.net.URL;
  *
  * <p>Implementations control the class-visibility boundary between the engine
  * and connector code. The default implementation honours
- * {@link SharedPackagePolicy} and its explicit set of shared packages.
+ * {@link SharedPackagePolicy} and its explicit set of shared packages.</p>
  *
  * <p>Custom implementations can add advanced isolation strategies such as
- * per-connector bytecode transformation or OSGi-style module wiring.
+ * per-connector bytecode transformation or OSGi-style module wiring.</p>
  *
  * @see SharedPackagePolicy
  */

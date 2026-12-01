@@ -12,7 +12,7 @@ import java.util.Set;
  *
  * <p>The canonical fingerprint is part of the definition identity and is
  * compared before publication and before transparent rewrite. Column names are
- * unique case-insensitively, matching SQL identifier semantics.
+ * unique case-insensitively, matching SQL identifier semantics.</p>
  *
  * @param columns ordered output columns
  */

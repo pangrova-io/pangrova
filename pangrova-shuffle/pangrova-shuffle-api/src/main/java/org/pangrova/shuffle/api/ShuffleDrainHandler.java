@@ -9,7 +9,7 @@ import org.pangrova.shuffle.api.enums.ShuffleRetentionPolicy;
  * Handles draining of shuffle data on a worker during graceful shutdown or decommission (G-RES-08).
  *
  * <p>When a worker receives a decommission signal, the shutdown sequence invokes this handler
- * to ensure committed shuffle data is either:
+ * to ensure committed shuffle data is either:</p>
  * <ul>
  *   <li>Persisted to durable storage (for DETACHED/PERSISTENT providers), or</li>
  *   <li>Migrated to a peer worker (for EPHEMERAL providers, best-effort), or</li>
@@ -18,7 +18,7 @@ import org.pangrova.shuffle.api.enums.ShuffleRetentionPolicy;
  *
  * <p>Implementations are tied to the shuffle provider: a local-spill provider flushes buffers
  * to disk; an object-store provider ensures pending uploads complete; a native (EPHEMERAL)
- * provider reports all data as at risk.
+ * provider reports all data as at risk.</p>
  */
 @Experimental(reason = "G-RES-08: shuffle drain for safe worker decommission")
 public interface ShuffleDrainHandler {
@@ -58,7 +58,7 @@ public interface ShuffleDrainHandler {
      *
      * <p>For PERSISTENT providers, this is typically a no-op (data is already durable).
      * For DETACHED providers, this flushes pending writes to local persistent storage.
-     * For EPHEMERAL providers, this reports all live data as at risk.
+     * For EPHEMERAL providers, this reports all live data as at risk.</p>
      *
      * @param timeout maximum time to wait for drain to complete
      * @return the drain result

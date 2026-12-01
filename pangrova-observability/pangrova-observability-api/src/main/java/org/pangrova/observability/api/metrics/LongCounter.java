@@ -6,7 +6,7 @@ import org.pangrova.common.api.annotation.Experimental;
  * A monotonically increasing counter that records {@code long} values.
  *
  * <p>Counters are used to measure cumulative values that only go up,
- * such as the number of requests processed or bytes sent.
+ * such as the number of requests processed or bytes sent.</p>
  */
 @Experimental
 public interface LongCounter {

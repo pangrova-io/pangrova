@@ -47,7 +47,7 @@ def main():
     walker = ET.SubElement(checker, 'module', name='TreeWalker')
     for name in ('MethodLength', 'ParameterNumber', 'CyclomaticComplexity',
                  'NestedIfDepth', 'NestedForDepth', 'NestedTryDepth', 'IllegalImport',
-                 'MagicNumber', 'SuppressionXpathSingleFilter'):
+                 'MagicNumber', 'SuppressionXpathSingleFilter', 'SummaryJavadoc'):
         walker.append(deepcopy(CONFIG.find(f'.//module[@name="{name}"]')))
     expected = {'File801': 'FileLength', 'Method101': 'MethodLength',
                 'Complexity16': 'CyclomaticComplexity', 'Parameters11': 'ParameterNumber',
@@ -118,6 +118,15 @@ def main():
                  'value++;', *['}'] * depth, '}', '}']) + '\n')
         (sources / 'DeepIf.java').write_text(nested_source('DeepIf', 'if', 5))
         (sources / 'DeepTry.java').write_text(nested_source('DeepTry', 'try', 4))
+        javadoc_cases = {
+            'UnclosedRequiredHtml': '/** Valid summary. <b>Unclosed. */',
+            'UnclosedOptionalHtml': '/** Valid summary. <p>Unclosed. */',
+            'MissingJavadocSummary': '/** @return no summary */',
+            'ValidClosedHtml': '/** A valid summary. <p>Closed.</p> */',
+        }
+        for name, comment in javadoc_cases.items():
+            (sources / f'{name}.java').write_text(f'{comment}\nclass {name} {{}}\n')
+        expected.update({name: 'SummaryJavadoc' for name in javadoc_cases if name != 'ValidClosedHtml'})
         (root / 'checks.xml').write_text(
             '<?xml version="1.0"?>\n<!DOCTYPE module PUBLIC '
             '"-//Checkstyle//DTD Checkstyle Configuration 1.3//EN" '
@@ -158,7 +167,7 @@ def main():
             if Path(file.get('name')).stem == 'OtherJdbc':
                 assert len(file.findall('error')) == 2, file.attrib
         assert findings == {name: {check} for name, check in expected.items()}, findings
-        assert result.returncode != 0, 'Blocking import/nesting fixtures must fail the real Maven gate'
+        assert result.returncode != 0, 'Blocking code and Javadoc fixtures must fail the real Maven gate'
         for name, check in expected.items():
             if check not in warnings:
                 next(sources.rglob(f'{name}.java')).unlink()
@@ -168,7 +177,7 @@ def main():
         remaining = [error for file in ET.parse(report).findall('file') for error in file.findall('error')]
         assert len(remaining) == sum(check in warnings for check in expected.values()), remaining
         assert all(error.get('severity') == 'warning' for error in remaining), remaining
-        print('PASS: boundaries retained as diagnostics; internal imports/nesting block; warnings-only build passes.')
+        print('PASS: code boundaries and malformed Javadoc block; warnings-only build passes.')
 
 
 if __name__ == '__main__':

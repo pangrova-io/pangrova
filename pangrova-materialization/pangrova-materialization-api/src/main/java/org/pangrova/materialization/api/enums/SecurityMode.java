@@ -5,7 +5,7 @@ package org.pangrova.materialization.api.enums;
  *
  * <p>Only {@link #DEFINER} is supported in the first production milestone.
  * {@link #INVOKER} is represented so that the parser and planner can reject it
- * explicitly instead of silently treating it as definer semantics.
+ * explicitly instead of silently treating it as definer semantics.</p>
  */
 public enum SecurityMode {
 

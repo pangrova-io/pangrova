@@ -225,19 +225,19 @@ final class IcebergWriteCommitter {
         String tableId = handle.schemaName() + "." + handle.tableName();
         return switch (collected.operation()) {
             case "APPEND" ->
-                    commitExecutor.execute(icebergTable, context, () ->
+                commitExecutor.execute(icebergTable, context, () ->
                             commitAtomicAppend(
                                     icebergTable, handle, collected.dataFiles(), tenantId, context), tableId);
             case "OVERWRITE" ->
-                    commitExecutor.execute(icebergTable, context, () ->
+                commitExecutor.execute(icebergTable, context, () ->
                             commitAtomicOverwrite(
                                     icebergTable, handle, collected.dataFiles(), tenantId, context), tableId);
             case "DELETE" ->
-                    commitExecutor.execute(icebergTable, context, () ->
+                commitExecutor.execute(icebergTable, context, () ->
                             commitAtomicDelete(
                                     icebergTable, handle, collected.deleteFiles(), tenantId, context), tableId);
             case "MERGE", IcebergFragmentParser.CDC_MERGE ->
-                    commitExecutor.execute(icebergTable, context, () ->
+                commitExecutor.execute(icebergTable, context, () ->
                             commitAtomicMerge(icebergTable, handle,
                                     collected.dataFiles(), collected.deleteFiles(), tenantId, context), tableId);
             default -> throw new IllegalStateException(

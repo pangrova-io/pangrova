@@ -7,7 +7,7 @@ import org.pangrova.observability.api.metrics.MetricAttributes;
 /**
  * Converts Pangrova's {@link MetricAttributes} to OpenTelemetry's {@link Attributes}.
  *
- * <p>Package-private utility used by OTel metric instrument wrappers.
+ * <p>Package-private utility used by OTel metric instrument wrappers.</p>
  */
 final class OtelAttributeConverter {
 

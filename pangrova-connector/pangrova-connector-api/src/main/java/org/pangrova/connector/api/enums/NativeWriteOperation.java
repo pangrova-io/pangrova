@@ -4,4 +4,8 @@ import org.pangrova.common.api.annotation.Experimental;
 
 /** Dataset transaction operation owned by the connector. */
 @Experimental
-public enum NativeWriteOperation { CREATE, APPEND, OVERWRITE }
+public enum NativeWriteOperation {
+    CREATE,
+    APPEND,
+    OVERWRITE
+}

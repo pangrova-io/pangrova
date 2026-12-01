@@ -56,7 +56,7 @@ import org.pangrova.security.api.identity.UserIdentity;
  * every versioned source snapshot, derives the output schema from the planned
  * row type, and resolves durable upstream materializations into dependency
  * edges. A source without a pinned snapshot is rejected: the kernel has no
- * unpinned production path.
+ * unpinned production path.</p>
  */
 public final class CoordinatorMaterializationPlanner implements DefinitionPlanner {
 
@@ -151,7 +151,7 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
      * Partition replacement additionally accepts a single-table grouping
      * aggregate. Both require a connector that can pin snapshots, enumerate
      * the interval, and prove the corresponding change set. Every other shape
-     * is full-only; there is no heuristic downgrade at refresh time.
+     * is full-only; there is no heuristic downgrade at refresh time.</p>
      */
     private Set<RefreshKind> supportedRefreshKinds(PlannedQuery planned, Set<SourceRef> sources,
             Set<SourceRef> fullOnlySources, PartitionAlignment alignment) {
@@ -309,7 +309,7 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
      *
      * <p>The identity is rebuilt from the durable definer principal instead of
      * the current session, so a manual refresh by another principal computes
-     * the same fingerprint as the create command that recorded it.
+     * the same fingerprint as the create command that recorded it.</p>
      */
     private String policyFingerprint(SourceRef source, PlanningRequest request,
             PlannedQuery planned) {

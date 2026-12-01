@@ -960,7 +960,7 @@ final class PlanFragmenter {
                         distribution.getKeys().stream().map(Integer::valueOf).toList());
                 case BROADCAST_DISTRIBUTED -> PangrovaDistribution.BROADCAST;
                 case RANDOM_DISTRIBUTED, ROUND_ROBIN_DISTRIBUTED ->
-                        PangrovaDistribution.ROUND_ROBIN;
+                    PangrovaDistribution.ROUND_ROBIN;
                 case SINGLETON -> PangrovaDistribution.SINGLETON;
                 case RANGE_DISTRIBUTED -> throw new IllegalArgumentException(
                         "Range exchange requires typed partition bounds");

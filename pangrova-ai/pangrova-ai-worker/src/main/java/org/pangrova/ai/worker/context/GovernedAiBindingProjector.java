@@ -52,13 +52,13 @@ public final class GovernedAiBindingProjector {
     private static AiOperation operation(CapabilityRef actual) {
         CapabilityRef expected = switch (actual.getCapabilityId()) {
             case BuiltInCapabilityIdentifiers.AI_TEXT_GENERATION_ID ->
-                            BuiltInCapabilityCatalog.aiTextGenerationPlanRef();
+                BuiltInCapabilityCatalog.aiTextGenerationPlanRef();
             case BuiltInCapabilityIdentifiers.AI_MULTIMODAL_GENERATION_ID ->
-                            BuiltInCapabilityCatalog.aiMultimodalGenerationPlanRef();
+                BuiltInCapabilityCatalog.aiMultimodalGenerationPlanRef();
             case BuiltInCapabilityIdentifiers.AI_EMBEDDING_ID ->
-                            BuiltInCapabilityCatalog.aiEmbeddingPlanRef();
+                BuiltInCapabilityCatalog.aiEmbeddingPlanRef();
             case BuiltInCapabilityIdentifiers.CROSS_ENCODER_RERANK_ID ->
-                            BuiltInCapabilityCatalog.crossEncoderRerankPlanRef();
+                BuiltInCapabilityCatalog.crossEncoderRerankPlanRef();
             default -> throw mismatch();
         };
         if (!expected.getSemanticVersion().equals(actual.getSemanticVersion())
@@ -67,7 +67,7 @@ public final class GovernedAiBindingProjector {
         return switch (actual.getCapabilityId()) {
             case BuiltInCapabilityIdentifiers.AI_TEXT_GENERATION_ID -> AiOperation.TEXT_GENERATION;
             case BuiltInCapabilityIdentifiers.AI_MULTIMODAL_GENERATION_ID ->
-                    AiOperation.MULTIMODAL_GENERATION;
+                AiOperation.MULTIMODAL_GENERATION;
             case BuiltInCapabilityIdentifiers.AI_EMBEDDING_ID -> AiOperation.EMBEDDING;
             default -> AiOperation.RERANKING;
         };

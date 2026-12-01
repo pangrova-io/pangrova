@@ -203,11 +203,11 @@ public final class WorkerHttpBootstrap {
      *
      * <p>Priority: {@code worker.advertised-host} → {@code worker.host} when it is a concrete
      * (non-wildcard) address → {@code InetAddress.getLocalHost().getHostName()} → {@code
-     * "localhost"}.
+     * "localhost"}.</p>
      *
      * <p>{@code worker.host} is a bind address whose default is {@code 0.0.0.0}; it is deliberately
      * skipped when it is a wildcard, because advertising a wildcard leaves peers with an address
-     * they cannot dial.
+     * they cannot dial.</p>
      */
     static String resolveAdvertisedHost(WorkerBootstrapConfig config) {
         String advertised = config.advertisedHost();

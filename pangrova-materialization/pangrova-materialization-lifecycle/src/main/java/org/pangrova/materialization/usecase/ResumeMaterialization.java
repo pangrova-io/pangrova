@@ -8,7 +8,7 @@ import org.pangrova.materialization.api.domain.Principal;
  * Command that resumes automatic refresh of a materialization.
  *
  * <p>Resumption requires a recorded target lag and is idempotent for an
- * already active schedule.
+ * already active schedule.</p>
  *
  * @param object target object
  * @param requester principal issuing the command

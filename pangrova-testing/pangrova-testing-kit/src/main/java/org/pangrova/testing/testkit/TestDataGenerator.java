@@ -17,7 +17,7 @@ import org.pangrova.types.value.TypedRow;
  * Generates TPC-H schema test data for integration and validation testing.
  *
  * <p>Supports all 8 TPC-H tables (lineitem, orders, customer, part, supplier,
- * partsupp, nation, region) with deterministic random data seeded for reproducibility.
+ * partsupp, nation, region) with deterministic random data seeded for reproducibility.</p>
  */
 public final class TestDataGenerator {
 

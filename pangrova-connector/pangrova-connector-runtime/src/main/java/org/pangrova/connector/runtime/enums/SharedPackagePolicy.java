@@ -12,9 +12,9 @@ import java.util.Set;
  * <p>Strong version independence shares only the SPI plus the JDK. Pangrova
  * historically used a {@link #BROAD} policy that also shares Guava, Hadoop,
  * Jackson, Parquet, and ORC — convenient but it couples connector builds to
- * the engine's transitive dependency versions.
+ * the engine's transitive dependency versions.</p>
  *
- * <p>This enum lets operators choose the trade-off:
+ * <p>This enum lets operators choose the trade-off:</p>
  * <ul>
  *   <li>{@link #BROAD} — current default, maximum compatibility with
  *       connectors that rely on engine-provided libraries.</li>

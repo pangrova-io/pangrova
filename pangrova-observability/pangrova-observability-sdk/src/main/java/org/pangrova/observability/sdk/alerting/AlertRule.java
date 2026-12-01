@@ -11,7 +11,7 @@ import static org.pangrova.common.validation.Preconditions.requireText;
  * Immutable definition of a single alert rule.
  *
  * <p>An alert rule monitors a named metric and fires when the metric value
- * exceeds the configured threshold for the specified evaluation window.
+ * exceeds the configured threshold for the specified evaluation window.</p>
  *
  * @param name           unique rule identifier
  * @param metricName     the metric to monitor (e.g. "query.failure.rate")

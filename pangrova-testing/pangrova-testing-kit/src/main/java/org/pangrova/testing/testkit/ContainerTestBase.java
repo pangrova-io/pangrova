@@ -14,10 +14,10 @@ import org.testcontainers.containers.Network;
  * Fails required integration tests when Docker is unavailable.
  *
  * <p>Docker discovery relies on Testcontainers built-in strategies:
- * DOCKER_HOST env var, ~/.testcontainers.properties, or docker context.
+ * DOCKER_HOST env var, ~/.testcontainers.properties, or docker context.</p>
  *
  * <p>The unified JUnit/jqwik lifecycle check throws when Docker discovery fails.
- * Required integration coverage must never become a false-green skipped build.
+ * Required integration coverage must never become a false-green skipped build.</p>
  */
 @Tag("integration")
 public abstract class ContainerTestBase {

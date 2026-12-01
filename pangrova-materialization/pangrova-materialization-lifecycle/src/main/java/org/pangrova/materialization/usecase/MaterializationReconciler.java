@@ -35,7 +35,7 @@ import org.pangrova.connector.api.materialization.CommitEvidence;
  * published under a fresh live fence; an attempt proven uncommitted is
  * abandoned; every weaker observation is quarantined and retained. A newer
  * head or definition revision supersedes the attempt so its candidate becomes
- * eligible for garbage collection.
+ * eligible for garbage collection.</p>
  */
 public final class MaterializationReconciler {
 

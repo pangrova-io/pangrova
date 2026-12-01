@@ -30,7 +30,7 @@ import org.slf4j.LoggerFactory;
  * its definition is on the deterministic SPJG whitelist, its generation is
  * within the configured staleness bound, and the rewritten plan scans only the
  * original sources or the exact physical generation. Otherwise the original
- * plan is returned unchanged.
+ * plan is returned unchanged.</p>
  */
 public final class CalciteMaterializedViewRewriter {
 
@@ -75,7 +75,7 @@ public final class CalciteMaterializedViewRewriter {
      *
      * <p>The decision explains a skip for {@code EXPLAIN}; it never weakens a
      * guard. Every rejected candidate contributes its reason, and the first
-     * substitution that passes both post-checks wins.
+     * substitution that passes both post-checks wins.</p>
      *
      * @param original optimized plan
      * @return rewritten plan and decision

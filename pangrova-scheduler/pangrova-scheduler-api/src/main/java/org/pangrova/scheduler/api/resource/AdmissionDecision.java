@@ -35,7 +35,7 @@ public record AdmissionDecision(AdmissionVerdict verdict, String reason) {
         return new AdmissionDecision(AdmissionVerdict.REJECT, reason);
     }
 
-    /** @return true if the query may proceed to scheduling. */
+    /** {@return true if the query may proceed to scheduling.} */
     public boolean isAdmitted() {
         return verdict == AdmissionVerdict.ADMIT;
     }

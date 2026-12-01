@@ -7,7 +7,7 @@ import org.pangrova.common.api.annotation.Experimental;
  * (e.g. Parquet page-level statistics, ORC bloom filters).
  *
  * <p>These are evaluated at the storage layer (L1) before Pangrova's
- * independent indexes (L2), enabling short-circuit skip decisions.
+ * independent indexes (L2), enabling short-circuit skip decisions.</p>
  */
 @Experimental
 public enum NativeIndexType {

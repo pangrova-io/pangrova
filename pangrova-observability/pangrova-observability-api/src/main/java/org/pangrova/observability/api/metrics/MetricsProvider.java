@@ -12,10 +12,10 @@ import java.util.function.Supplier;
  * <p>Provides factory methods for creating counter, gauge, histogram,
  * and up-down counter instruments. Implementations bridge Pangrova's
  * lightweight metrics abstraction to a concrete metrics backend
- * (e.g. Micrometer, OpenTelemetry Metrics SDK).
+ * (e.g. Micrometer, OpenTelemetry Metrics SDK).</p>
  *
  * <p>Explicit disabled implementations live in the Observability Noop module. Process
- * assembly selects the provider according to configuration.
+ * assembly selects the provider according to configuration.</p>
  */
 @Stable(since = "1.0")
 public interface MetricsProvider {
@@ -37,7 +37,7 @@ public interface MetricsProvider {
      * current gauge value. It must be thread-safe and must not block collection.
      * The caller owns the returned registration and closes it before retiring
      * its observation scope. Closing a registration does not close this provider.
-     * If creation fails, the implementation must release any partial registration.
+     * If creation fails, the implementation must release any partial registration.</p>
      *
      * @param name        the metric name
      * @param description a human-readable description

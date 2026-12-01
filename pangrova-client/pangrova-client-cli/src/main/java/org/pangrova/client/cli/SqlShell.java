@@ -28,7 +28,7 @@ import java.util.Map;
  *
  * <p>Query status and Flight reads respect a configurable timeout. When the timeout expires or the
  * waiting thread is interrupted, a best-effort cancel request is sent to the coordinator
- * before reporting the error to the user.
+ * before reporting the error to the user.</p>
  */
 final class SqlShell {
 

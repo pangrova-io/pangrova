@@ -14,12 +14,12 @@ import java.lang.annotation.Target;
  *
  * <p>E2E tests validate complete user-facing scenarios against a running cluster
  * (either in-JVM or Docker-container-based). They are excluded from the default
- * Maven build and only run with the {@code -Pe2e} profile:
+ * Maven build and only run with the {@code -Pe2e} profile:</p>
  * <pre>{@code
  *   mvn verify -Pe2e
  * }</pre>
  *
- * <p>Combines:
+ * <p>Combines:</p>
  * <ul>
  *   <li>{@code @Tag("e2e")} — Maven Surefire/Failsafe group filter</li>
  *   <li>{@code @Tag("integration")} — inherited integration flag</li>

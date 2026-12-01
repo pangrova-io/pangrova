@@ -9,10 +9,10 @@ import org.pangrova.common.api.annotation.Stable;
  *
  * <p>Provides logger instances optionally enriched with trace context.
  * Implementations bridge Pangrova's lightweight logging abstraction to a
- * concrete logging backend (e.g. SLF4J + Logback).
+ * concrete logging backend (e.g. SLF4J + Logback).</p>
  *
  * <p>Explicit disabled implementations live in the Observability Noop module. Process
- * assembly selects the provider according to configuration.
+ * assembly selects the provider according to configuration.</p>
  */
 @Stable(since = "1.0")
 public interface LoggingProvider {

@@ -17,7 +17,7 @@ import org.slf4j.LoggerFactory;
 /**
  * Loads the {@code pangrova_native} shared library from the classpath.
  *
- * <p>Single loading strategy — no fallback chains:
+ * <p>Single loading strategy — no fallback chains:</p>
  * <ol>
  *   <li>Locate {@code META-INF/native/{os}/{arch}/libpangrova_native.{so|dylib}}
  *       on the classpath (from native-bundle JAR or maven-resources-plugin copy)</li>
@@ -25,7 +25,7 @@ import org.slf4j.LoggerFactory;
  * </ol>
  *
  * <p>This is the same path for development, CI, and production. The dylib
- * reaches the classpath via:
+ * reaches the classpath via:</p>
  * <ul>
  *   <li>Local dev: {@code package-native-lib.sh} stages the canonical resource,
  *       then Maven copies it to {@code target/classes/META-INF/native/...}</li>
@@ -91,9 +91,9 @@ public final class NativeLibraryLoader {
      * <p>This probe does not verify the {@code nativeXxx} symbols Java declares.
      * For JNI ABI verification, callers must attempt
      * the real init and call {@link #markUnsupported()} on UnsatisfiedLinkError
-     * to cache a {@code false} for subsequent test classes.
+     * to cache a {@code false} for subsequent test classes.</p>
      *
-     * <p>Used by E2E readiness checks, where a false result is a test failure.
+     * <p>Used by E2E readiness checks, where a false result is a test failure.</p>
      */
     public static boolean isFunctional() {
         if (functionalCache != null) {

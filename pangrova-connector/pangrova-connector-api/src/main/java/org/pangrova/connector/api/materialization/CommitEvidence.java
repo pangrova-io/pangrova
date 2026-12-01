@@ -12,7 +12,7 @@ import static org.pangrova.common.validation.Preconditions.requireText;
  * boolean: it binds the connector identity, the exact commit fingerprint, the
  * manifest generation, and the connector format version so that a later
  * reconciliation can re-verify the commit after a crash without re-running the
- * data-plane work. An empty result still carries a real commit fingerprint.
+ * data-plane work. An empty result still carries a real commit fingerprint.</p>
  *
  * @param connectorId connector that committed the physical table
  * @param commitFingerprint connector-specific immutable commit identifier

@@ -9,7 +9,7 @@ import org.pangrova.common.api.annotation.Stable;
  * <p>Connectors never express unsupported or unprovable operations by returning
  * an empty or optimistic result. The kernel translates these failures into
  * {@code INCREMENTAL_UNSUPPORTED} or a failed attempt without falling back to a
- * weaker execution mode.
+ * weaker execution mode.</p>
  */
 @Stable(since = "1.0")
 public final class MaterializationSourceException extends RuntimeException {

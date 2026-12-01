@@ -186,7 +186,7 @@ public final class PaimonColumnValueReader implements ColumnValueReader {
                 case DOUBLE -> row.getDouble(index);
                 case CHAR, VARCHAR -> row.getString(index).toString();
                 case TIMESTAMP_WITHOUT_TIME_ZONE, TIMESTAMP_WITH_LOCAL_TIME_ZONE ->
-                        row.getTimestamp(index, 6).getMillisecond();
+                    row.getTimestamp(index, 6).getMillisecond();
                 default -> null;
             };
         }

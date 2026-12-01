@@ -11,7 +11,7 @@ import java.util.stream.Collectors;
 /**
  * Enforces backward compatibility rules for proto schema evolution.
  *
- * <p>Rules enforced:
+ * <p>Rules enforced:</p>
  * <ul>
  *   <li>No removing or renaming fields (field numbers must be stable)</li>
  *   <li>No changing field numbers for existing fields</li>

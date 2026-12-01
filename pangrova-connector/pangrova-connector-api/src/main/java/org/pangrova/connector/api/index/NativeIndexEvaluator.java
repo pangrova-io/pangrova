@@ -12,7 +12,7 @@ import java.util.List;
  *
  * <p>Connectors implement this interface to expose their native index
  * evaluation capabilities (e.g. Parquet min/max statistics, ORC bloom filters)
- * to the Pangrova indexing pipeline as L1 (native) evaluation.
+ * to the Pangrova indexing pipeline as L1 (native) evaluation.</p>
  */
 @Experimental
 public interface NativeIndexEvaluator {
@@ -22,7 +22,7 @@ public interface NativeIndexEvaluator {
      * predicates, considering the declared capabilities.
      *
      * <p>The evaluation contract guarantees no false negatives: if the data
-     * file contains matching rows, the result is never {@link IndexEvalResult#SKIP}.
+     * file contains matching rows, the result is never {@link IndexEvalResult#SKIP}.</p>
      *
      * @param dataFilePath absolute path to the data file
      * @param predicates   predicates to evaluate

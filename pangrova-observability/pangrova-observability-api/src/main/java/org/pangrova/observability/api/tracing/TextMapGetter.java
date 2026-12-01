@@ -6,10 +6,10 @@ import org.pangrova.common.api.annotation.Experimental;
  * Interface for extracting trace context from a carrier object.
  *
  * <p>Used by the tracing provider to retrieve propagated context
- * from incoming requests (e.g. HTTP headers, gRPC metadata).
+ * from incoming requests (e.g. HTTP headers, gRPC metadata).</p>
  *
  * <p>This interface has two methods and is therefore <em>not</em> a
- * {@code @FunctionalInterface}.
+ * {@code @FunctionalInterface}.</p>
  *
  * @param <C> the type of the carrier object
  */

@@ -28,7 +28,7 @@ import org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors;
  * Compilation failures are reported before any task is dispatched.
  *
  * <p>Security concerns (access control, column masking, row-level security) are handled
- * by dedicated components in {@code org.pangrova.coordinator.query.security}.
+ * by dedicated components in {@code org.pangrova.coordinator.query.security}.</p>
  */
 public class SqlCompiler {
 

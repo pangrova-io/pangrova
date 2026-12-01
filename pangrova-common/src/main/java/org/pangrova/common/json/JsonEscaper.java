@@ -4,9 +4,9 @@ package org.pangrova.common.json;
  * Escapes string values for safe embedding in hand-built JSON per RFC 8259 §7.
  *
  * <p>Handles mandatory escapes ({@code "}, {@code \}, control characters U+0000–U+001F)
- * and produces valid JSON string content without surrounding quotes.
+ * and produces valid JSON string content without surrounding quotes.</p>
  *
- * <p>This utility has zero external dependencies and is safe for use in any module.
+ * <p>This utility has zero external dependencies and is safe for use in any module.</p>
  */
 public final class JsonEscaper {
 
@@ -16,7 +16,7 @@ public final class JsonEscaper {
      * Escapes a string value for embedding inside a JSON quoted string.
      *
      * <p>The returned value does not include surrounding double quotes.
-     * Callers are responsible for wrapping the result in quotes when building JSON.
+     * Callers are responsible for wrapping the result in quotes when building JSON.</p>
      *
      * @param value the raw string to escape; must not be null
      * @return the escaped string safe for JSON embedding

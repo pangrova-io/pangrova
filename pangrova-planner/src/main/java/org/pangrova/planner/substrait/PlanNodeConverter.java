@@ -443,7 +443,7 @@ public final class PlanNodeConverter {
                 .toUpperCase(java.util.Locale.ROOT);
         RetrievalKind kind = switch (function) {
             case "L2_DISTANCE", "COSINE_DISTANCE", "INNER_PRODUCT" ->
-                    RetrievalKind.VECTOR;
+                RetrievalKind.VECTOR;
             case "BM25_SCORE" -> RetrievalKind.FULL_TEXT;
             default -> RetrievalKind.EXACT;
         };

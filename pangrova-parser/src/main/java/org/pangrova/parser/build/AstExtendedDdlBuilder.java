@@ -868,7 +868,7 @@ final class AstExtendedDdlBuilder extends PangrovaSqlBaseVisitor<Object> {
             case "AUTO" -> org.pangrova.parser.api.enums.IncrementalStrategy.AUTO;
             case "APPEND_ONLY" -> org.pangrova.parser.api.enums.IncrementalStrategy.APPEND_ONLY;
             case "PARTITION_REPLACE" ->
-                    org.pangrova.parser.api.enums.IncrementalStrategy.PARTITION_REPLACE;
+                org.pangrova.parser.api.enums.IncrementalStrategy.PARTITION_REPLACE;
             case "AFFECTED_KEY" -> org.pangrova.parser.api.enums.IncrementalStrategy.AFFECTED_KEY;
             case "CDC" -> org.pangrova.parser.api.enums.IncrementalStrategy.CDC;
             default -> throw new IllegalArgumentException("Unknown incremental strategy: " + text);

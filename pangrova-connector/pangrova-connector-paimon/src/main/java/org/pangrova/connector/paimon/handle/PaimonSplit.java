@@ -322,7 +322,7 @@ public record PaimonSplit(
             case "INPUT" -> PaimonChangelogProducer.PAIMON_CHANGELOG_PRODUCER_INPUT;
             case "LOOKUP" -> PaimonChangelogProducer.PAIMON_CHANGELOG_PRODUCER_LOOKUP;
             case "FULL_COMPACTION" ->
-                    PaimonChangelogProducer.PAIMON_CHANGELOG_PRODUCER_FULL_COMPACTION;
+                PaimonChangelogProducer.PAIMON_CHANGELOG_PRODUCER_FULL_COMPACTION;
             default -> PaimonChangelogProducer.PAIMON_CHANGELOG_PRODUCER_NONE;
         };
     }

@@ -32,7 +32,7 @@ import static org.pangrova.common.validation.Preconditions.requireText;
  * <p>Snapshots are held by an attempt-scoped Paimon tag. Append-only intervals
  * are only provable for non-primary-key tables whose commits are all
  * {@link Snapshot.CommitKind#APPEND}; primary-key tables merge changelogs and
- * therefore fail closed instead of being treated as appends.
+ * therefore fail closed instead of being treated as appends.</p>
  */
 public final class PaimonMaterializationSourceProvider implements SourceProvider {
 

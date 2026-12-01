@@ -18,7 +18,7 @@ import java.util.Map;
 /**
  * Converts Maxwell JSON CDC messages into {@link CdcEnvelope}.
  *
- * <p>Expected payload structure:
+ * <p>Expected payload structure:</p>
  * <pre>{@code
  * {
  *   "database": "mydb",

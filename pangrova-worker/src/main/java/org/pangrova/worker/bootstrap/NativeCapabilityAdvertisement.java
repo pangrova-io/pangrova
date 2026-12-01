@@ -103,13 +103,13 @@ public final class NativeCapabilityAdvertisement {
                 .map(capability -> {
                     CapabilityRef required = switch (capability.operation()) {
                         case TEXT_GENERATION ->
-                                BuiltInCapabilityCatalog.aiTextGenerationPlanRef();
+                            BuiltInCapabilityCatalog.aiTextGenerationPlanRef();
                         case MULTIMODAL_GENERATION ->
-                                BuiltInCapabilityCatalog.aiMultimodalGenerationPlanRef();
+                            BuiltInCapabilityCatalog.aiMultimodalGenerationPlanRef();
                         case EMBEDDING ->
-                                BuiltInCapabilityCatalog.aiEmbeddingPlanRef();
+                            BuiltInCapabilityCatalog.aiEmbeddingPlanRef();
                         case RERANKING ->
-                                BuiltInCapabilityCatalog.crossEncoderRerankPlanRef();
+                            BuiltInCapabilityCatalog.crossEncoderRerankPlanRef();
                     };
                     ModelCapabilityContract.Builder contract =
                             ModelCapabilityContract.newBuilder()

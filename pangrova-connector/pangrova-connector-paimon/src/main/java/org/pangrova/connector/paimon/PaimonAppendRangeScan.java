@@ -9,7 +9,7 @@ import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.DataSplit;
-import org.apache.paimon.table.source.DataTableBatchScan;
+import org.apache.paimon.table.source.AppendBatchTableScan;
 import org.apache.paimon.table.source.DataTableScan;
 import org.apache.paimon.table.source.PlanImpl;
 import org.apache.paimon.table.source.ScanMode;
@@ -50,7 +50,7 @@ final class PaimonAppendRangeScan extends IncrementalDeltaStartingScanner {
                     "Paimon CHANGES requires an append-only table without a primary key");
         }
         var options = table.coreOptions();
-        var batch = new DataTableBatchScan(table.schema(), table.schemaManager(), options, table.newSnapshotReader(),
+        var batch = new AppendBatchTableScan(table.schema(), table.schemaManager(), options, table.newSnapshotReader(),
                 table.catalogEnvironment().tableQueryAuth(options)) {
             @Override
             protected StartingScanner createStartingScanner(boolean streaming) {
@@ -100,7 +100,7 @@ final class PaimonAppendRangeScan extends IncrementalDeltaStartingScanner {
                 }
             }
         }
-        return StartingScanner.fromPlan(new PlanImpl(null, target.id(), groupSplits(reader, filesByBucket)));
+        return StartingScanner.fromPlan(new PlanImpl(null, target.id(), target, groupSplits(reader, filesByBucket)));
     }
 
     private Snapshot readSnapshot(long id) {

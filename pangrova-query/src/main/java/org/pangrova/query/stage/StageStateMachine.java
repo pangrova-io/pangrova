@@ -20,9 +20,9 @@ import static org.pangrova.common.validation.Preconditions.checkNotNull;
  * CAS-based state machine for Stage lifecycle.
  * Terminal states: FINISHED, FAILED, CANCELLED.
  *
- * <p>Thread-safe: state transitions use CAS; listeners use CopyOnWriteArrayList.
+ * <p>Thread-safe: state transitions use CAS; listeners use CopyOnWriteArrayList.</p>
  *
- * <p>Valid transitions:
+ * <p>Valid transitions:</p>
  * <pre>
  * PLANNED → SCHEDULING → RUNNING → FLUSHING → FINISHED
  *                                            → FAILED

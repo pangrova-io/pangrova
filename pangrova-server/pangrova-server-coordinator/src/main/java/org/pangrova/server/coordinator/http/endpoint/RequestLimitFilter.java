@@ -38,7 +38,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  *
  * <p>Health check endpoint ({@code /v1/health}) is exempt from both checks.</p>
  *
- * @ThreadSafe
+ * Thread-safe.
  */
 @Provider
 @Priority(Priorities.AUTHENTICATION + 100)

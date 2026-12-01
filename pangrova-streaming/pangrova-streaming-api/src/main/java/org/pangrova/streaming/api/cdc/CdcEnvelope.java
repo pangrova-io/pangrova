@@ -25,6 +25,8 @@ public final class CdcEnvelope {
     private final Map<String, String> sourceInfo;
 
     /**
+     * Creates a CDC event envelope with explicit source metadata.
+     *
      * @param operation    CDC operation type (INSERT/UPDATE/DELETE), must not be null
      * @param tableName    fully qualified table name, must not be null
      * @param before       row state before the change (nullable: null for INSERT)

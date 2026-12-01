@@ -14,7 +14,7 @@ import org.pangrova.connector.api.materialization.CommitEvidence;
  * <p>One repository transaction must verify the fence and evidence, advance
  * the object head with CAS, mark the generation published, retire the previous
  * head, settle the attempt, record the command receipt, and append the outbox
- * event. A lost CAS is not retried implicitly; the caller reconciles.
+ * event. A lost CAS is not retried implicitly; the caller reconciles.</p>
  *
  * @param object owning object
  * @param expectedObjectRevision head revision observed before publication

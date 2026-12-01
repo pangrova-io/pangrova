@@ -149,9 +149,9 @@ public class IcebergSplitManager implements ConnectorSplitManager {
             Table table, Constraint constraint, SplitPlanningBudget budget) {
         return switch (handle.readMode()) {
             case IcebergTableHandle.READ_MODE_INCREMENTAL ->
-                    planIncrementalSplits(table, handle, constraint, session, budget);
+                planIncrementalSplits(table, handle, constraint, session, budget);
             case IcebergTableHandle.READ_MODE_TIME_TRAVEL ->
-                    planTimeTravelSplits(table, handle, constraint, budget);
+                planTimeTravelSplits(table, handle, constraint, budget);
             default -> planFullSplits(table, handle, constraint, session, budget);
         };
     }

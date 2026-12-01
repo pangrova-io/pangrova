@@ -315,9 +315,9 @@ public final class RetrievalPlanBinder {
     private static ScoreDirection toScoreDirection(RetrievalTopKPlanHint hint) {
         return switch (hint.scoreDirection()) {
             case LOWER_IS_BETTER ->
-                    ScoreDirection.SCORE_DIRECTION_LOWER_IS_BETTER;
+                ScoreDirection.SCORE_DIRECTION_LOWER_IS_BETTER;
             case HIGHER_IS_BETTER ->
-                    ScoreDirection.SCORE_DIRECTION_HIGHER_IS_BETTER;
+                ScoreDirection.SCORE_DIRECTION_HIGHER_IS_BETTER;
         };
     }
 

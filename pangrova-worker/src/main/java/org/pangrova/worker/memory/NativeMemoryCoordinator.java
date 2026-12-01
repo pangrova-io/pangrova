@@ -14,16 +14,16 @@ import org.slf4j.LoggerFactory;
  *
  * <p>Routes all native allocation requests through the global
  * {@link MemoryArbitrator} so that Java heap and native off-heap share
- * a single memory budget, preventing OS-level OOM.
+ * a single memory budget, preventing OS-level OOM.</p>
  *
  * <p>Implements {@link ShrinkableMemoryConsumer} to receive shrink/spill
- * callbacks from the arbitrator when memory pressure is high.
+ * callbacks from the arbitrator when memory pressure is high.</p>
  *
  * <p>Uses {@link AtomicLong} CAS loops to hold local capacity during global
- * arbitration — no locks across Native-side reclaim callbacks.
+ * arbitration — no locks across Native-side reclaim callbacks.</p>
  *
  * <p>Called synchronously from C++ via JNI within a Java-initiated call chain
- * (see {@link AllocationListener} contract).
+ * (see {@link AllocationListener} contract).</p>
  */
 @ThreadSafe
 public final class NativeMemoryCoordinator implements AllocationListener, ShrinkableMemoryConsumer {

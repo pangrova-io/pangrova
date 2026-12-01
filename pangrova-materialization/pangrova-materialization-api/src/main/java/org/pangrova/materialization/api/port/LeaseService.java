@@ -11,7 +11,7 @@ import org.pangrova.materialization.api.domain.MaterializationId;
  *
  * <p>Fences bind the coordinator execution anchor, leader control epoch, and a
  * bounded lease. Durable writes validate the fence; an expired fence rejects
- * publication even if the data-plane commit succeeded.
+ * publication even if the data-plane commit succeeded.</p>
  */
 @Experimental
 public interface LeaseService {

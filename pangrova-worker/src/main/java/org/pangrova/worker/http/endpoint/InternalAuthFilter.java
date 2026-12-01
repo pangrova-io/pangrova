@@ -41,6 +41,8 @@ public final class InternalAuthFilter implements ContainerRequestFilter {
     private final byte[] expectedSecret;
 
     /**
+     * Creates an internal-request authentication filter.
+     *
      * @param expectedSecret the shared secret that Coordinator must present
      */
     public InternalAuthFilter(String expectedSecret) {

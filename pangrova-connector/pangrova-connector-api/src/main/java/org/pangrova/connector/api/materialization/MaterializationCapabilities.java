@@ -11,7 +11,7 @@ import org.pangrova.common.api.annotation.Stable;
  * kernel must reject the corresponding operation; it must never guess or
  * silently downgrade to a weaker execution mode. {@code changeSet} requires
  * {@code snapshotPin} because an incremental change-set is only meaningful
- * between two pinned source snapshots.
+ * between two pinned source snapshots.</p>
  *
  * @param version capability format version understood by the connector
  * @param snapshotPin connector can pin a source snapshot for the duration of an attempt

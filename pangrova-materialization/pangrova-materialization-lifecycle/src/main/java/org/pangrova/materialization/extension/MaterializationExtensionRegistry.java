@@ -26,7 +26,7 @@ import org.pangrova.connector.api.materialization.SourceRef;
          inconsistent strategy kinds, or
  * missing required handlers fail at startup rather than at query time. Adding a
  * strategy, connector policy evaluator, object kind, or rewrite guard requires
- * no change to the kernel.
+ * no change to the kernel.</p>
  */
 public final class MaterializationExtensionRegistry {
 

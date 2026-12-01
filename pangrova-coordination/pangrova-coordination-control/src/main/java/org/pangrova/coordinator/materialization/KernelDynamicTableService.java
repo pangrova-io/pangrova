@@ -48,7 +48,7 @@ import org.pangrova.types.value.TypedRow;
  *
  * <p>The service never reads or writes a physical table directly: creation and
  * refresh reserve a kernel attempt, execute Native CTAS, and publish through
- * the durable head. Show and describe read only the published read model.
+ * the durable head. Show and describe read only the published read model.</p>
  */
 public final class KernelDynamicTableService {
 

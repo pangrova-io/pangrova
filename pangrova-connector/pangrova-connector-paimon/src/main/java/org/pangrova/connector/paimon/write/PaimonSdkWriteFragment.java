@@ -121,11 +121,16 @@ public final class PaimonSdkWriteFragment {
     }
 
     private static List<CommitMessage> readMessages(DataInputStream in, int version) throws IOException {
+        var serializer = new CommitMessageSerializer();
+        // The original completion must identify the selected SDK wire, including zero messages.
+        if (version != serializer.getVersion()) {
+            throw new IllegalArgumentException("Unsupported Paimon SDK commit message serializer version: "
+                    + version + " (required " + serializer.getVersion() + ")");
+        }
         int count = in.readInt();
         if (count < 0 || count > in.available() / Integer.BYTES) {
             throw new IllegalArgumentException("Invalid Paimon commit message count");
         }
-        var serializer = new CommitMessageSerializer();
         var messages = new ArrayList<CommitMessage>();
         for (int i = 0; i < count; i++) {
             int length = in.readInt();

@@ -7,7 +7,7 @@ import org.pangrova.batch.api.page.Page;
 /**
  * Writes data to a connector output table using two-phase commit.
  *
- * <p>Lifecycle contract (two-phase commit):
+ * <p>Lifecycle contract (two-phase commit):</p>
  * <ol>
  *   <li>Call {@link #appendPage(Page)} (or native variant) for each batch.</li>
  *   <li>On success: call {@link #finishWithMetadata()} to close writers and produce
@@ -18,7 +18,7 @@ import org.pangrova.batch.api.page.Page;
  *
  * <p>The coordinator collects commit metadata from all workers and performs
  * a single atomic catalog commit via
- * {@link org.pangrova.connector.api.metadata.ConnectorMetadata#finishDistributedWrite}.
+ * {@link org.pangrova.connector.api.metadata.ConnectorMetadata#finishDistributedWrite}.</p>
  */
 @Stable(since = "1.0")
 public interface ConnectorPageSink extends AutoCloseable {

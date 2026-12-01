@@ -14,10 +14,10 @@ import org.slf4j.LoggerFactory;
  * <p>Loads a unified YAML config file containing both {@code coordinator.*} and
  * {@code worker.*} sections. The worker's {@code coordinator-url} is automatically
  * derived from the coordinator's HTTP port when not explicitly set, defaulting to
- * {@code http://localhost:{coordinatorPort}}.
+ * {@code http://localhost:{coordinatorPort}}.</p>
  *
  * <p>Shutdown order is LIFO: worker first, then coordinator — ensuring the worker
- * deregisters before the coordinator stops accepting requests.
+ * deregisters before the coordinator stops accepting requests.</p>
  *
  * @see EmbeddedCoordinator
  * @see EmbeddedWorker

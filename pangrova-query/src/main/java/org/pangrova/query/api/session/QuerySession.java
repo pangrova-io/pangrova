@@ -76,7 +76,7 @@ public record QuerySession(
      * Replaces session properties while preserving trusted engine state.
      *
      * <p>Source selectors and the internal-execution marker are kernel-issued;
-     * rebuilding a session for property enrichment must never drop them.
+     * rebuilding a session for property enrichment must never drop them.</p>
      *
      * @param properties replacement session properties
      * @return copy carrying the same trusted state
@@ -129,7 +129,7 @@ public record QuerySession(
      *
      * <p>These selectors never come from client session properties: they are
      * derived from the attempt's pinned source vector, so execution reads the
-     * same immutable snapshots that were planned and held.
+     * same immutable snapshots that were planned and held.</p>
      *
      * @param snapshots canonical {@code catalog.schema.table} to snapshot id
      * @return copy carrying the trusted selectors
@@ -146,7 +146,7 @@ public record QuerySession(
      * <p>Like exact source snapshots, these selectors are resolved by the engine
      * and never originate from client session properties. A source bound here
      * reads only {@code (fromExclusive, toInclusive]}, which is what makes an
-     * append-only refresh read the appended delta rather than the whole table.
+     * append-only refresh read the appended delta rather than the whole table.</p>
      *
      * @param ranges canonical {@code catalog.schema.table} to snapshot range
      * @return copy carrying the trusted selectors

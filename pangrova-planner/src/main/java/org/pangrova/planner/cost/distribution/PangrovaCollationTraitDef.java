@@ -8,7 +8,7 @@ import org.apache.calcite.rel.RelCollationTraitDef;
  * and automatically inserts {@code PangrovaSort} enforcers when a parent operator
  * requires a collation that the child does not provide.
  *
- * <p>This enables the Volcano planner to:
+ * <p>This enables the Volcano planner to:</p>
  * <ul>
  *   <li>Propagate sort order from connector table scans (pre-sorted tables)</li>
  *   <li>Select merge join when both inputs are pre-sorted on join keys</li>

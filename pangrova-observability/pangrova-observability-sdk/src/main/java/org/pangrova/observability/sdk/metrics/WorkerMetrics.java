@@ -13,7 +13,7 @@ import java.util.function.Supplier;
  * Pre-defined worker-level metrics: task counters, duration histograms,
  * memory gauges, and I/O counters.
  *
- * <p>Metric naming follows OTel conventions:
+ * <p>Metric naming follows OTel conventions:</p>
  * <ul>
  *   <li>Component segment: {@code pangrova.worker.*}</li>
  *   <li>Histograms use "duration" (not "latency")</li>

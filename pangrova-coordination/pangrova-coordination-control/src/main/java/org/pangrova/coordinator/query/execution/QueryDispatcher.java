@@ -46,7 +46,7 @@ import static org.pangrova.common.validation.Preconditions.checkNotNull;
  * Orchestrates the query execution pipeline via a phase-based architecture.
  * Pipeline: StatementDispatch → Compilation → CacheLookup → DistributedDispatch.
  *
- * <p>This class is a thin facade that delegates to:
+ * <p>This class is a thin facade that delegates to:</p>
  * <ul>
  *   <li>{@link QueryPipelineExecutor} — pipeline execution and DML compilation</li>
  *   <li>{@link QuerySchedulingEngine} — dispatch to workers and DAG execution</li>

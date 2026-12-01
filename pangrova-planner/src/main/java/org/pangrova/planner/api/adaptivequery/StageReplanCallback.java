@@ -10,7 +10,7 @@ import org.pangrova.common.api.annotation.Internal;
  * <p>The algorithm-level coordinator invokes this callback. The production DAG
  * freezes physical Shuffle ranges from commit receipts.</p>
  *
- * <p>Typical flow:
+ * <p>Typical flow:</p>
  * <ol>
  *   <li>Shuffle stage completes, statistics are collected</li>
  *   <li>{@code StageReplanCoordinator} produces a decision</li>
@@ -34,7 +34,7 @@ public interface StageReplanCallback {
      * Called when a stage replan decision indicates that downstream sub-plans
      * should be re-optimized.
      *
-     * <p>The decision carries all context needed for re-optimization:
+     * <p>The decision carries all context needed for re-optimization:</p>
      * <ul>
      *   <li>Coalesce result (partition merging)</li>
      *   <li>Join strategy change recommendation</li>

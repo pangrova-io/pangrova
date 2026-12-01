@@ -18,7 +18,7 @@ import static org.pangrova.common.validation.Preconditions.requireNonNullField;
  * <p>The header is the single publication authority. It carries the CAS
  * revision, the current definition revision, the published generation, and the
  * lifecycle state. Every mutation requires the caller's expected revision;
- * losing the CAS raises a concurrent-publication failure.
+ * losing the CAS raises a concurrent-publication failure.</p>
  *
  * @param id object identity
  * @param kind object kind
@@ -172,7 +172,7 @@ public record MaterializationObject(
      *
      * <p>The caller retires the generation in the same transaction. Leaving the
      * reference in place would hide the physical table from garbage collection
-     * forever, because only generations unreferenced by their head are eligible.
+     * forever, because only generations unreferenced by their head are eligible.</p>
      *
      * @param expectedRevision head revision the caller observed
      * @param now mutation instant
@@ -194,7 +194,7 @@ public record MaterializationObject(
      *
      * <p>{@code CREATE OR REPLACE} uses this so the next full refresh executes
      * the new definition under the new configuration. The published generation
-     * is retained until that refresh publishes a replacement.
+     * is retained until that refresh publishes a replacement.</p>
      *
      * @param newDefinitionRevision replacement definition revision
      * @param newRefreshMode replacement refresh mode
@@ -232,7 +232,7 @@ public record MaterializationObject(
      *
      * <p>The incarnation, definition revision, published generation, and
      * lifecycle state are preserved; the durable repository cascades the name
-     * through definition, attempt, generation, dependency, and schedule rows.
+     * through definition, attempt, generation, dependency, and schedule rows.</p>
      *
      * @param newId new object identity
      * @param expectedRevision head revision the caller observed
@@ -278,7 +278,7 @@ public record MaterializationObject(
      * Changes refresh mode and incremental strategy.
      *
      * <p>Changing the mode requires a subsequent explicit full refresh before
-     * the new mode takes effect; this method only records the configuration.
+     * the new mode takes effect; this method only records the configuration.</p>
      *
      * @param newRefreshMode new refresh mode
      * @param newStrategy new strategy; empty means AUTO, forbidden for FULL

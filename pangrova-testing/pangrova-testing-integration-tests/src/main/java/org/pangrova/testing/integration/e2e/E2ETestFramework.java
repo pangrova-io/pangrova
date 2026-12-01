@@ -11,9 +11,9 @@ import java.util.Objects;
  *
  * <p>Wraps a {@link TestCluster} and a {@link QueryRunner} to provide
  * a high-level API for executing SQL queries and capturing results
- * with latency and error information.
+ * with latency and error information.</p>
  *
- * <p>Usage:
+ * <p>Usage:</p>
  * <pre>{@code
  *   E2ETestFramework fw = new E2ETestFramework(cluster, runner);
  *   fw.setup();

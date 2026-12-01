@@ -30,7 +30,7 @@ import java.util.List;
  * Creates page sources for reading Iceberg data files via Parquet reader.
  * Delegates file I/O to IcebergParquetReader for anti-corruption isolation.
  *
- * <p>Requires a Catalog reference to resolve live Table objects from immutable handles.
+ * <p>Requires a Catalog reference to resolve live Table objects from immutable handles.</p>
  */
 public class IcebergPageSourceProvider implements ConnectorPageSourceProvider {
 

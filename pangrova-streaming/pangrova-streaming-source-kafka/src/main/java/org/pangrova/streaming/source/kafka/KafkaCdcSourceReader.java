@@ -42,6 +42,8 @@ final class KafkaCdcSourceReader implements CdcSourceReader {
     private final Map<TopicPartition, Long> pendingSeekOffsets = new HashMap<>();
 
     /**
+     * Creates a Kafka CDC reader for the configured consumer group and topic.
+     *
      * @param bootstrapServers Kafka bootstrap servers
      * @param topic            topic to subscribe to
      * @param groupId          consumer group ID

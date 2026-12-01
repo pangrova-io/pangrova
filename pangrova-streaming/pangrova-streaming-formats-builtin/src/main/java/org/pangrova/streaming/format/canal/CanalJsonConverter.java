@@ -21,7 +21,7 @@ import java.util.function.BiConsumer;
 /**
  * Converts Canal JSON CDC messages into {@link CdcEnvelope}.
  *
- * <p>Expected payload structure:
+ * <p>Expected payload structure:</p>
  * <pre>{@code
  * {
  *   "data": [ { "id": 1, "name": "Alice" } ],

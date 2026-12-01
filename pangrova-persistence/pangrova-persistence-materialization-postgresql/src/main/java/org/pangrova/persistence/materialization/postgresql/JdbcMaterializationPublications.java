@@ -33,7 +33,7 @@ import static org.pangrova.persistence.jdbc.operation.JdbcOperations.setInstant;
  *
  * <p>Publication is one transaction: head CAS, previous-generation retirement,
  * generation and attempt transition, command receipt, dependent schedule advance,
- * and the audit event either all commit or none do.
+ * and the audit event either all commit or none do.</p>
  */
 final class JdbcMaterializationPublications {
 
@@ -262,7 +262,7 @@ final class JdbcMaterializationPublications {
      * <p>Only current-definition edges count, and the scheduler still claims
      * each dependent under its own lease, so an upstream publication never
      * executes downstream work inline. Advancing the deadlines is part of the
-     * publication atom: a committed upstream head always marks its dependents.
+     * publication atom: a committed upstream head always marks its dependents.</p>
      */
     private void advanceDependentSchedules(Connection connection, MaterializationId upstream,
             Instant now) throws SQLException {

@@ -10,7 +10,7 @@ import java.util.Objects;
  *
  * <p>This diagnostic value lacks worker incarnation, exchange generation and admission/reader
  * ownership. It must not independently authorize decommission or retry. Retention is a
- * classification, not an effective failure-survival guarantee.
+ * classification, not an effective failure-survival guarantee.</p>
  *
  * @param queryId   the owning query
  * @param stageId   the producing stage

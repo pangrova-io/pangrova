@@ -7,7 +7,7 @@ import org.pangrova.materialization.api.identity.StrategyId;
  *
  * <p>The kind is an explicit decision made before reservation. It is persisted
  * on the attempt and generation so that publication, reconciliation, and
- * garbage collection can reason about the exact computation that ran.
+ * garbage collection can reason about the exact computation that ran.</p>
  */
 public enum RefreshKind {
     /** Full recomputation of the materialized result. */

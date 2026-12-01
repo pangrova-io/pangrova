@@ -11,7 +11,7 @@ import org.pangrova.common.api.annotation.Experimental;
  * spill</em> (task-local memory relief, handled inside Velox). Implementations register via
  * {@code META-INF/services}. The Java-page exchange currently ships the {@code local-fs}
  * provider. The manager validates every installed factory version and name before opening
- * the selected store.
+ * the selected store.</p>
  */
 @Experimental(reason = "ADR-002 D6 persistent-plane spool SPI; evolving alongside D4 providers")
 public interface SpoolStoreFactory {

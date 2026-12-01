@@ -9,7 +9,7 @@ import java.time.Instant;
  *
  * <p>Resolved at access-control time as one of the two channels that turn an authenticated
  * principal into the set of effective roles whose grants will be checked. The other channel
- * is {@link GroupRoleMapping}.
+ * is {@link GroupRoleMapping}.</p>
  *
  * @param userId    the principal (matches {@link org.pangrova.security.api.identity.UserIdentity#principal()})
  * @param roleName  the role granted to that user (FK → {@link Role#name()})

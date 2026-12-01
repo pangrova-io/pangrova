@@ -14,13 +14,13 @@ import java.util.Objects;
  *
  * <p>Provides convenient methods for computing SHA-256 digests and encoding
  * them as lowercase hexadecimal strings. Also exposes a factory method for
- * obtaining a fresh {@link MessageDigest} instance for streaming use cases.
+ * obtaining a fresh {@link MessageDigest} instance for streaming use cases.</p>
  *
  * <p>This is a stateless utility class — all methods are static, and the class
- * cannot be instantiated or subclassed.
+ * cannot be instantiated or subclassed.</p>
  *
  * <p>Thread safety: all methods are safe for concurrent use. Each invocation
- * creates its own {@link MessageDigest} instance (MessageDigest is not thread-safe).
+ * creates its own {@link MessageDigest} instance (MessageDigest is not thread-safe).</p>
  */
 public final class Sha256Digests {
 
@@ -95,7 +95,7 @@ public final class Sha256Digests {
      * Returns a fresh {@link MessageDigest} instance configured for SHA-256.
      *
      * <p>Useful for streaming digest computation where data is fed incrementally
-     * via {@link MessageDigest#update(byte[])}.
+     * via {@link MessageDigest#update(byte[])}.</p>
      *
      * @return a new SHA-256 {@link MessageDigest} instance
      * @throws IllegalStateException if the JVM does not support SHA-256

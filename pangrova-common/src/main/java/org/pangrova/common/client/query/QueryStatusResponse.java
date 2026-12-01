@@ -12,7 +12,7 @@ import com.fasterxml.jackson.annotation.JsonProperty;
  *
  * <p>The version and drain evidence describe the live owner projection.
  * Diagnostic history has neither fact. A recovered terminal receipt has durable drain evidence
- * and no live version or stream endpoint.
+ * and no live version or stream endpoint.</p>
  */
 @JsonInclude(JsonInclude.Include.NON_NULL)
 public record QueryStatusResponse(

@@ -25,7 +25,7 @@ import java.util.Set;
  * operations. Schema is initialized by the canonical Schema Migrations bundle.
  *
  * <p>Per naming rule C13 this is {@code Persistent*} because {@code pangrova-security} is a policy
- * module rather than the owning persistence module.
+ * module rather than the owning persistence module.</p>
  */
 public final class JdbcGrantStore extends JdbcPolicyStoreBase implements GrantStore {
 

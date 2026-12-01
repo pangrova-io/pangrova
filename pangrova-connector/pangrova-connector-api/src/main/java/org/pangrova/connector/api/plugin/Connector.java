@@ -88,7 +88,7 @@ public interface Connector {
      *
      * <p>Connectors that cannot prove snapshot identity must keep the default
      * empty value; the kernel then rejects materializations that read them
-     * instead of planning against a movable current snapshot.
+     * instead of planning against a movable current snapshot.</p>
      *
      * @return source contract, or empty if the connector cannot serve one
      */

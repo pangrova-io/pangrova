@@ -285,7 +285,7 @@ public class PaimonSplitManager implements ConnectorSplitManager {
     /**
      * Applies time-travel hints from table properties if present.
      *
-     * <p>Supports two hint keys (mutually exclusive, snapshot-id takes precedence):
+     * <p>Supports two hint keys (mutually exclusive, snapshot-id takes precedence):</p>
      * <ul>
      *   <li>{@code scan.snapshot-id} — pin to a specific snapshot ID</li>
      *   <li>{@code scan.tag-name} — pin to a named tag</li>
@@ -516,7 +516,7 @@ public class PaimonSplitManager implements ConnectorSplitManager {
         boolean ignore = sdkOptions.get(org.apache.paimon.CoreOptions.IGNORE_DELETE);
         boolean remove = switch (engine) {
             case "PARTIAL_UPDATE" ->
-                    sdkOptions.get(org.apache.paimon.CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE);
+                sdkOptions.get(org.apache.paimon.CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_DELETE);
             case "AGGREGATION" -> sdkOptions.get(org.apache.paimon.CoreOptions.AGGREGATION_REMOVE_RECORD_ON_DELETE);
             default -> false;
         };

@@ -29,7 +29,7 @@ import java.util.Map;
  * REST resource serving Web UI API endpoints for query list, query profile,
  * and worker status dashboard.
  *
- * <p>Provides three endpoints:
+ * <p>Provides three endpoints:</p>
  * <ul>
  *   <li>{@code GET /api/queries} — submitting principal's active queries</li>
  *   <li>{@code GET /api/queries/{id}/profile} — the submitting principal's query profile</li>

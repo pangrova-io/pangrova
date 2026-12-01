@@ -20,7 +20,7 @@ import java.util.Map;
 /**
  * Sparse index strategy: samples every N-th row for range query narrowing.
  *
- * <p>Properties:
+ * <p>Properties:</p>
  * <ul>
  *   <li>{@code sparse.stride} — sampling interval (default 1000)</li>
  * </ul>

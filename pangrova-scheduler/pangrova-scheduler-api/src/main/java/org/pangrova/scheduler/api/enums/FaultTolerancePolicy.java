@@ -7,7 +7,7 @@ import org.pangrova.common.api.annotation.Experimental;
  *
  * <p>Task retry against unchanged input requires an explicit effective CONSUMER_RETRY guarantee.
  * Storage medium alone is insufficient. This experimental policy describes fault handling for scheduling clients.
- * The production DAG separately owns stage retry admission.
+ * The production DAG separately owns stage retry admission.</p>
  */
 @Experimental(reason = "G-SCHED-07 fault-tolerant execution; evolving alongside FTE scheduler")
 public enum FaultTolerancePolicy {

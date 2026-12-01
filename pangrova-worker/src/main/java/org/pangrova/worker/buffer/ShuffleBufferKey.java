@@ -20,6 +20,8 @@ public final class ShuffleBufferKey {
     private final int partitionId;
 
     /**
+     * Identifies a shuffle partition within a query and stage.
+     *
      * @param queryId     query identifier (must not be null)
      * @param stageId     stage or task identifier (must not be null)
      * @param partitionId partition index within the stage

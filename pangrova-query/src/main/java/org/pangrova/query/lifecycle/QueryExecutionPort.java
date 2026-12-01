@@ -52,7 +52,7 @@ public interface QueryExecutionPort extends QueryExecutionCleanup {
     /** Releases the execution grant after its local or recovered dependencies have drained. */
     void releaseQueryOwnership(String queryId);
 
-    /** @return whether releasing the locally drained query removed its durable reservation */
+    /** {@return whether releasing the locally drained query removed its durable reservation} */
     default boolean releaseIssuedQueryOwnership(ExecutionAnchor anchor,
             Optional<Predicate<ExecutionAnchor>> durableRetirement) {
         throw new UnsupportedOperationException("Exact query ownership release is unavailable");

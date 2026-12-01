@@ -28,7 +28,7 @@ import org.pangrova.materialization.api.port.PlanningRequest;
  * immutable candidate under a live execution fence, execute in the data plane,
  * record exact commit evidence, verify it, and publish with CAS. A failure
  * whose commit outcome cannot be disproved quarantines the candidate instead of
- * pretending the attempt failed cleanly.
+ * pretending the attempt failed cleanly.</p>
  */
 public final class MaterializationService {
 
@@ -144,7 +144,7 @@ public final class MaterializationService {
      *
      * <p>The old published head stays readable until the forced full refresh of
      * the replacement succeeds. A failed replacement therefore never exposes
-     * partial data; retrying the command resumes the pending publication.
+     * partial data; retrying the command resumes the pending publication.</p>
      */
     public MaterializationOutcome createOrReplace(CreateMaterialization command) {
         if (command.ifNotExists()) {
@@ -214,7 +214,7 @@ public final class MaterializationService {
      * <p>The configuration is committed only after the forced full generation
      * publishes, so a failed rebuild leaves the previous mode and head intact.
      * A retry after a crash between publication and configuration update applies
-     * the remaining configuration change without recomputing data.
+     * the remaining configuration change without recomputing data.</p>
      */
     public MaterializationOutcome setRefreshMode(SetRefreshMode command) {
         MaterializationObject header = ports.repository().findObject(command.object())
@@ -280,7 +280,7 @@ public final class MaterializationService {
      *
      * <p>A rename is rejected while live materializations consume the object:
      * their submitted SQL still spells the old name, so allowing the rename
-     * would make their next refresh fail. Drop those dependents first.
+     * would make their next refresh fail. Drop those dependents first.</p>
      */
     public void rename(RenameMaterialization command) {
         Optional<CommandRecord> receipt = ports.repository().findCommand(

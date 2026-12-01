@@ -14,7 +14,7 @@ import java.util.Objects;
  * <p>The error code is reused: {@link PangrovaErrorCode#METADATA_SCHEMA_INCOMPATIBLE}
  * — semantically "the requested schema operation is incompatible with current
  * dependency state." A dedicated code may be added later if external clients
- * need to discriminate.
+ * need to discriminate.</p>
  */
 public class DependencyViolationException extends MetadataException {
 

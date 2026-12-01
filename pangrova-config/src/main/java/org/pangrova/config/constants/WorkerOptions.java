@@ -13,9 +13,9 @@ import java.time.Duration;
  * <p>All options are defined as {@code public static final ConfigOption<T>} constants
  * using the {@link ConfigOptions#key(String)} fluent builder. Feature flags default
  * to {@code true} except {@link #SECURITY_ENABLED} which defaults to {@code false},
- * per requirement R1.3.
+ * per requirement R1.3.</p>
  *
- * <p>This class is not instantiable — it serves as a namespace for worker config keys.
+ * <p>This class is not instantiable — it serves as a namespace for worker config keys.</p>
  */
 public final class WorkerOptions {
 

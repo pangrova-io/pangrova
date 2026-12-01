@@ -35,6 +35,8 @@ public final class NativeShuffleProducerRegistrar {
     private final String localTlsIdentity;
 
     /**
+     * Creates a registrar that advertises local shuffle producer endpoints.
+     *
      * @param commandChannel borrowed task command channel retaining the caller's handle admission and lease checks
      * @param localHost    hostname to report in ShuffleServerHandle
      * @param localTlsIdentity certificate identity advertised to peer workers

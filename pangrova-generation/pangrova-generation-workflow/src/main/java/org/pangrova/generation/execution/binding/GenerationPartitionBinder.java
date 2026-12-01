@@ -257,9 +257,9 @@ public final class GenerationPartitionBinder {
         return switch (kind) {
             case SOURCE_MAP -> ArtifactWorkKind.ARTIFACT_WORK_KIND_SOURCE_MAP;
             case DEPENDENCY_REDUCE ->
-                    ArtifactWorkKind.ARTIFACT_WORK_KIND_DEPENDENCY_REDUCE;
+                ArtifactWorkKind.ARTIFACT_WORK_KIND_DEPENDENCY_REDUCE;
             case GENERATION_FINALIZE ->
-                    ArtifactWorkKind.ARTIFACT_WORK_KIND_GENERATION_FINALIZE;
+                ArtifactWorkKind.ARTIFACT_WORK_KIND_GENERATION_FINALIZE;
             case RELATIONAL_PARTITION -> ArtifactWorkKind.ARTIFACT_WORK_KIND_RELATIONAL_PARTITION;
             case RELATIONAL_COMPUTE -> throw new IllegalArgumentException("compute stages have no artifact work kind");
         };

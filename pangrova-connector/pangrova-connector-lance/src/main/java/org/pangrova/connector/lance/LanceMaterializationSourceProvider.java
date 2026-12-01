@@ -25,11 +25,11 @@ import static org.pangrova.common.validation.Preconditions.requireText;
  * <p>An accepted Lance version is immutable authority state: publications and
  * their manifests are retained after the head advances, so a pin needs no
  * physical tag. Version {@code 0} is the empty incarnation and has no accepted
- * publication, therefore it cannot be planned as a source snapshot.
+ * publication, therefore it cannot be planned as a source snapshot.</p>
  *
  * <p>Lance does not expose an append-only proof over the write journal, so this
  * provider declares no change-set capability and fails closed instead of
- * inferring one from accepted versions.
+ * inferring one from accepted versions.</p>
  */
 public final class LanceMaterializationSourceProvider implements SourceProvider {
 

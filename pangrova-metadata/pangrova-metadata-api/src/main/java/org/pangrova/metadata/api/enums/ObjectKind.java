@@ -5,11 +5,11 @@ package org.pangrova.metadata.api.enums;
  *
  * <p>Distinct from {@link org.pangrova.metadata.api.enums.CatalogType}: that one
  * describes a whole catalog; this one describes individual objects inside a
- * catalog (the parent or child of a dependency edge).
+ * catalog (the parent or child of a dependency edge).</p>
  *
  * <p>Stored as a string in {@code pangrova_object_dependencies.{parent,child}_kind}
  * — adding a new kind requires no schema migration but does require updating
- * any consumer that does an exhaustive switch.
+ * any consumer that does an exhaustive switch.</p>
  */
 public enum ObjectKind {
 
@@ -49,7 +49,7 @@ public enum ObjectKind {
      *
      * <p>Tables/views/MVs/dynamic-tables are protective by default; dropping
      * them silently would orphan downstream consumers. Streams/functions/external
-     * are passive references and may be dropped independently.
+     * are passive references and may be dropped independently.</p>
      */
     public boolean isDropProtected() {
         return this == TABLE || this == VIEW || this == MATERIALIZED_VIEW || this == DYNAMIC_TABLE;

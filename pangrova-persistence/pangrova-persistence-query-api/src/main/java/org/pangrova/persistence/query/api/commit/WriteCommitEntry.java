@@ -18,7 +18,7 @@ import static org.pangrova.common.validation.Preconditions.requireText;
  * Represents a write commit intent recorded in the {@link WriteCommitJournal}.
  *
  * <p>Each entry tracks a single distributed write operation from intent through
- * completion. The lifecycle is:
+ * completion. The lifecycle is:</p>
  * <ol>
  *   <li>{@code PENDING} — recorded before {@code finishDistributedWrite()} is called</li>
  *   <li>{@code COMMITTED} — updated after the commit succeeds</li>

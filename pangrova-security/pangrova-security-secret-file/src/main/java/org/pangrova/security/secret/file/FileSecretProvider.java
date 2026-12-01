@@ -31,7 +31,7 @@ public final class FileSecretProvider implements SecretProvider {
 
     private static final Logger LOG = LoggerFactory.getLogger(FileSecretProvider.class);
 
-    /** Default allowed directory: /etc/pangrova/secrets */
+    /** Default allowed directory: /etc/pangrova/secrets. */
     static final Path DEFAULT_ALLOWED_DIR = Path.of("/etc/pangrova/secrets");
 
     private final Path allowedDirectory;

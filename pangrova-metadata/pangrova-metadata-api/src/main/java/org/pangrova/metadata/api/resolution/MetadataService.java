@@ -87,7 +87,7 @@ public interface MetadataService {
      * type with this caller's connector session and validates current physical ownership.
      *
      * <p>Default implementation throws {@link UnsupportedOperationException}
-     * — implementations that do not wire a ColumnTagService can keep it.
+     * — implementations that do not wire a ColumnTagService can keep it.</p>
      *
      * @param session    metadata session context
      * @param tableRef   qualified table reference

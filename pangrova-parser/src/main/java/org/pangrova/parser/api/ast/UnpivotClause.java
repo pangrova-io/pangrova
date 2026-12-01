@@ -8,7 +8,7 @@ import java.util.Optional;
 /**
  * Represents an UNPIVOT clause that transposes columns into rows.
  *
- * <p>SQL syntax:
+ * <p>SQL syntax:</p>
  * <pre>
  * table UNPIVOT [INCLUDE NULLS | EXCLUDE NULLS] (
  *   value_column
@@ -19,7 +19,7 @@ import java.util.Optional;
  *
  * <p>The {@code valueColumn} receives the cell values from the unpivoted columns.
  * The {@code nameColumn} receives the column name (or alias) identifying which source column
- * produced each row. The {@code sourceColumns} list specifies which columns to unpivot.
+ * produced each row. The {@code sourceColumns} list specifies which columns to unpivot.</p>
  */
 public record UnpivotClause(
         Identifier valueColumn,

@@ -139,7 +139,7 @@ public interface ConnectorMetadata
     /**
      * Adds a column to an existing table.
      *
-     * <p>Compatibility: additive default method — no migration required for existing connectors.
+     * <p>Compatibility: additive default method — no migration required for existing connectors.</p>
      *
      * @param session    the current session context
      * @param table      the table handle
@@ -156,7 +156,7 @@ public interface ConnectorMetadata
      *
      * <p>Compatibility: additive default method — delegates to {@link #addColumn(ConnectorSession,
      * ConnectorTableHandle, String, PangrovaType)} when no default is provided. Existing connectors
-     * need not implement this overload.
+     * need not implement this overload.</p>
      *
      * @param session      the current session context
      * @param table        the table handle
@@ -172,7 +172,7 @@ public interface ConnectorMetadata
     /**
      * Drops a column from an existing table.
      *
-     * <p>Compatibility: additive default method — no migration required for existing connectors.
+     * <p>Compatibility: additive default method — no migration required for existing connectors.</p>
      *
      * @param session    the current session context
      * @param table      the table handle
@@ -186,7 +186,7 @@ public interface ConnectorMetadata
     /**
      * Renames a column in an existing table.
      *
-     * <p>Compatibility: additive default method — no migration required for existing connectors.
+     * <p>Compatibility: additive default method — no migration required for existing connectors.</p>
      *
      * @param session the current session context
      * @param table   the table handle
@@ -206,7 +206,7 @@ public interface ConnectorMetadata
     /**
      * Changes the type of a column in an existing table.
      *
-     * <p>Compatibility: additive default method — no migration required for existing connectors.
+     * <p>Compatibility: additive default method — no migration required for existing connectors.</p>
      *
      * @param session    the current session context
      * @param table      the table handle
@@ -242,7 +242,7 @@ public interface ConnectorMetadata
     /**
      * Replaces the partition spec of an existing table.
      *
-     * <p>Compatibility: additive default method — no migration required for existing connectors.
+     * <p>Compatibility: additive default method — no migration required for existing connectors.</p>
      *
      * @param session    the current session context
      * @param table      the table handle

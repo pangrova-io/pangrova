@@ -48,7 +48,7 @@ import java.util.UUID;
  * JAX-RS resource for query lifecycle operations.
  * Delegates to {@link QueryManager} and {@link ProfilerEndpoint}.
  *
- * <p>Responses use the shared HTTP client DTOs.
+ * <p>Responses use the shared HTTP client DTOs.</p>
  */
 @Path("/v1/query")
 @Produces(MediaType.APPLICATION_JSON)

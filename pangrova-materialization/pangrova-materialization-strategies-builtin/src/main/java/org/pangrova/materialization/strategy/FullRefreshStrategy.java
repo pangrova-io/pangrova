@@ -14,7 +14,7 @@ import org.pangrova.connector.api.materialization.ChangeProof;
  * Recomputes the whole result from the exact planned source snapshots.
  *
  * <p>Full refresh has no change set and never names a base generation, so it is
- * always applicable to a validated definition.
+ * always applicable to a validated definition.</p>
  */
 public final class FullRefreshStrategy implements RefreshStrategy {
 

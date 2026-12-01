@@ -7,7 +7,7 @@ import java.util.Objects;
  * Checks version compatibility between nodes during rolling upgrades.
  * Protocol versions must differ by at most 1 for safe upgrade.
  *
- * <p>Two modes are supported:
+ * <p>Two modes are supported:</p>
  * <ul>
  *   <li><strong>Legacy mode</strong> (exact-match): each version string maps to a protocol number</li>
  *   <li><strong>Range mode</strong>: semver range expressions map to protocol numbers,

@@ -17,7 +17,7 @@ import org.apache.iceberg.catalog.TableIdentifier;
  * Creates IcebergPageSink instances for writing data to Iceberg tables.
  *
  * <p>Requires a Catalog reference to resolve live Table objects from immutable handles.
- * Optionally accepts a commit callback for notifying the indexing pipeline.
+ * Optionally accepts a commit callback for notifying the indexing pipeline.</p>
  */
 public class IcebergPageSinkProvider implements ConnectorPageSinkProvider {
 

@@ -37,7 +37,7 @@ import java.util.Set;
  * for nullable coordinates according to the complete schema declaration,
  * NULL→null, and other complex values from Arrow {@code getObject()}.
  * Mutable cells are detached on input and output; immutable scalar cells are shared.
- * These heap snapshots are a client ownership boundary, not a zero-copy execution format.
+ * These heap snapshots are a client ownership boundary, not a zero-copy execution format.</p>
  *
  * @param columns ordered column descriptors
  * @param rows    decoded rows; each element is an Object[] aligned with columns

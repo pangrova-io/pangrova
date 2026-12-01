@@ -10,7 +10,7 @@ import org.apache.paimon.types.RowKind;
  *
  * <p>Each incoming row is written with {@link RowKind#DELETE}, causing the
  * Paimon LSM engine to mark matching primary key rows as deleted during
- * compaction. Requires the target table to have primary keys defined.
+ * compaction. Requires the target table to have primary keys defined.</p>
  */
 public final class PaimonDeletePageSink extends AbstractPaimonPageSink {
 

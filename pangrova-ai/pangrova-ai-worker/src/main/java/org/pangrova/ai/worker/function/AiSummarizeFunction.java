@@ -16,7 +16,7 @@ import java.util.Map;
 /**
  * Scalar SQL function: {@code ai_summarize(model, text) -> VARCHAR}.
  *
- * <p>Produces a concise summary of the input text. Example:
+ * <p>Produces a concise summary of the input text. Example:</p>
  * <pre>
  *   SELECT ai_summarize('gpt-4o', body) FROM articles
  * </pre>

@@ -40,7 +40,7 @@ import static org.pangrova.persistence.jdbc.operation.JdbcOperations.getInstant;
  * <p>The projection is always derived from the authoritative header, the
  * published generation, and its immutable definition revision. Callers must
  * include {@link #registryEpoch(TenantId)} in plan and result cache keys; the
- * V68 object triggers advance the epoch on every head mutation.
+ * V68 object triggers advance the epoch on every head mutation.</p>
  */
 @org.pangrova.common.concurrency.ThreadSafe
 public final class JdbcMaterializationCatalog implements MaterializationCatalog {

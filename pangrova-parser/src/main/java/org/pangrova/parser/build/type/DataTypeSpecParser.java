@@ -12,7 +12,7 @@ import java.util.List;
  * Parses output of {@link DataTypeSpec#toCanonicalString()} back into a structurally
  * equal DataTypeSpec instance, enabling round-trip verification.
  *
- * <p>Supported formats:
+ * <p>Supported formats:</p>
  * <ul>
  *   <li>Primitive: {@code BIGINT}, {@code VARCHAR}, etc.</li>
  *   <li>Decimal: {@code DECIMAL(precision, scale)}</li>

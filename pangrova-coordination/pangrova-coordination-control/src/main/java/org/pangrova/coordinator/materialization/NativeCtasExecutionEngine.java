@@ -43,7 +43,7 @@ import org.pangrova.security.api.identity.UserIdentity;
  * <p>The adapter writes only the reserved candidate table under the internal
  * schema, waits until the native commit has completed, and then reads the exact
  * commit evidence captured from the durable write journal. It never exposes
- * rows to the kernel.
+ * rows to the kernel.</p>
  */
 public final class NativeCtasExecutionEngine implements ExecutionEngine {
 
@@ -112,7 +112,7 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
      * sources read in full or recomputed partition-by-partition and
      * {@code (from, to]} ranges for sources read as an append stream. Client
      * session properties can never reach these maps: the converter strips both
-     * selector prefixes before binding.
+     * selector prefixes before binding.</p>
      */
     private StatementExecutionContext scopedContext(ExecutionRequest request) {
         Map<SourceRef, ChangeSetPlan> changeSets = request.plan()

@@ -13,10 +13,10 @@ import java.util.concurrent.atomic.AtomicLong;
  * <p>
  * Each pool tracks a reservation against a maximum byte budget.
  * Child pools reserve from their parent, ensuring the invariant:
- * sum(child.usedBytes) &lt;= parent.maxBytes.
+ * sum(child.usedBytes) &lt;= parent.maxBytes.</p>
  * <p>
  * Concurrency strategy: all mutable state is managed via {@link AtomicLong}
- * with CAS loops, so no external synchronization is required.
+ * with CAS loops, so no external synchronization is required.</p>
  */
 @ThreadSafe
 public abstract sealed class MemoryPool
@@ -66,7 +66,7 @@ public abstract sealed class MemoryPool
      * <p>
      * Asserts that the current usage is at least {@code bytes}. If the caller
      * attempts to free more than currently reserved (indicating a double-release
-     * or accounting bug), this method throws immediately and logs an ERROR.
+     * or accounting bug), this method throws immediately and logs an ERROR.</p>
      *
      * @param bytes number of bytes to free (must be positive)
      * @throws DoubleReleaseException if bytes exceeds current usage

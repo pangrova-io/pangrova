@@ -19,7 +19,7 @@ import org.slf4j.LoggerFactory;
  * Coordinates the three AQE components (statistics collector, partition coalescer,
  * join strategy switcher) to enable stage replan after shuffle statistics are available.
  *
- * <p>After a shuffle stage completes, the coordinator:
+ * <p>After a shuffle stage completes, the coordinator:</p>
  * <ol>
  *   <li>Collects partition statistics from the completed stage</li>
  *   <li>Feeds statistics to the partition coalescer to merge small partitions</li>

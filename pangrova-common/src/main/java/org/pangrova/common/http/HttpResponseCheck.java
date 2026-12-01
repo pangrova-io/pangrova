@@ -6,9 +6,9 @@ package org.pangrova.common.http;
  * <p>Provides consistent checks across modules, replacing inline comparisons
  * like {@code statusCode >= 200 && statusCode < 300} or {@code statusCode == 200}.
  * Using the 2xx range (not just 200) prevents subtle bugs where {@code 201 Created}
- * or {@code 204 No Content} is incorrectly treated as failure.
+ * or {@code 204 No Content} is incorrectly treated as failure.</p>
  *
- * <p>This is a stateless utility class and cannot be instantiated.
+ * <p>This is a stateless utility class and cannot be instantiated.</p>
  */
 public final class HttpResponseCheck {
 

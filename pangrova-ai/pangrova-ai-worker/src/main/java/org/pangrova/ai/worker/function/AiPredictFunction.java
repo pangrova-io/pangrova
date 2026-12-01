@@ -26,7 +26,7 @@ import java.util.List;
  * Scalar SQL function: {@code ai_predict(model, features) -> VARCHAR}.
  *
  * <p>Generates a prediction based on input features using the specified model.
- * Example:
+ * Example:</p>
  * <pre>
  *   SELECT ai_predict('gpt-4o', features) FROM dataset
  * </pre>

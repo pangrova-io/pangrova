@@ -624,10 +624,11 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Set up JDK 17
+      # Checkstyle 14.4.0 is built for Java 21; product compilation remains Java 17.
+      - name: Set up static-analysis JDK 21
         uses: actions/setup-java@v6
         with:
-          java-version: '17'
+          java-version: '21'
           distribution: 'temurin'
           cache: maven
 

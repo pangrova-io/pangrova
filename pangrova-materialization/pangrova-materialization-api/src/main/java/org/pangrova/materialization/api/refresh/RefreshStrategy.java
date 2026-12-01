@@ -12,7 +12,7 @@ import org.pangrova.connector.api.materialization.ChangeProof;
  * <p>Strategies never fall back to a weaker mode. If a strategy cannot prove
  * that it applies, it returns an incompatible decision and resolution fails
  * with {@code INCREMENTAL_UNSUPPORTED}; the caller must explicitly request a
- * full refresh instead.
+ * full refresh instead.</p>
  */
 @Experimental
 public interface RefreshStrategy {

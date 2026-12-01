@@ -32,10 +32,10 @@ import java.util.List;
  * <p>Organizes 60+ rules into logical categories and provides methods to register
  * them into a {@link HepProgramBuilder}. Rules are applied in a fixed order that
  * respects logical dependencies (e.g., decorrelation before filter pushdown,
- * expression reduction before project removal).
+ * expression reduction before project removal).</p>
  *
  * <p>Rules that cause infinite loops in HEP (JOIN_COMMUTE, JOIN_ASSOCIATE) are
- * excluded — they belong in the cost-based Cascades/Volcano planner.
+ * excluded — they belong in the cost-based Cascades/Volcano planner.</p>
  */
 public final class HepRuleRegistry {
 

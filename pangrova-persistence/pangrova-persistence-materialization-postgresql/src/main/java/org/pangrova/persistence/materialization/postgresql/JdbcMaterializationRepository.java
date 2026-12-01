@@ -54,7 +54,7 @@ import static org.pangrova.persistence.jdbc.operation.JdbcOperations.setNullable
  * execution fences, exact Native commit evidence, source-vector identity, and
  * legal state transitions. This class owns the lifecycle transactions; row
  * mapping, read queries, publication, and lease statements live in package
- * collaborators so each file stays reviewable.
+ * collaborators so each file stays reviewable.</p>
  */
 public final class JdbcMaterializationRepository implements MaterializationRepository {
 

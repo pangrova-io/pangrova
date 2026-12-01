@@ -7,7 +7,7 @@ import org.pangrova.common.api.annotation.Experimental;
  *
  * <p>Implementations live in the coordinator and delegate to the production
  * planner. A definition that cannot be bound safely must be rejected here,
- * before any object or attempt is persisted.
+ * before any object or attempt is persisted.</p>
  */
 @Experimental
 public interface DefinitionPlanner {

@@ -42,7 +42,7 @@ public final class PangrovaParserFactory implements SqlParserImplFactory {
      * <p>Design decision: Pangrova uses its own ANTLR4-based parser ({@link AntlrSqlParser})
      * and converts AST to Calcite SqlNode via {@link AstToSqlNodeConverter}. This
      * factory implements {@link SqlParserImplFactory} only to satisfy Calcite's
-     * configuration API; the actual parsing entry point is {@link #parseToSqlNode(String)}.
+     * configuration API; the actual parsing entry point is {@link #parseToSqlNode(String)}.</p>
      *
      * @throws UnsupportedOperationException always — use {@link #parseToSqlNode(String)} instead
      */
