@@ -13,9 +13,10 @@ namespace pangrova::velox {
 
 MetadataReadContext::MetadataReadContext(std::shared_ptr<resource::TaskObjectReadBudget> budget,
     folly::CancellationToken cancellation,
-    std::shared_ptr<const facebook::velox::config::ConfigBase> fileSystemConfig)
+    std::shared_ptr<const facebook::velox::config::ConfigBase> fileSystemConfig,
+    std::shared_ptr<facebook::velox::memory::MemoryPool> regionPool)
     : budget_(std::move(budget)), cancellation_(std::move(cancellation)),
-      file_system_config_(std::move(fileSystemConfig)) {
+      file_system_config_(std::move(fileSystemConfig)), region_pool_(std::move(regionPool)) {
   if (!budget_) throw std::invalid_argument("Metadata task read requires its admitted owner");
 }
 
@@ -23,6 +24,9 @@ MetadataReadContext MetadataReadContext::unscoped() { return MetadataReadContext
 
 void MetadataReadContext::checkpoint() const {
   if (cancellation_.isCancellationRequested()) throw std::runtime_error("Metadata read cancelled");
+  if (budget_ && budget_->stopped()) {
+    throw resource::ObjectReadRejected(resource::ObjectReadRejected::Reason::CANCELLED);
+  }
 }
 
 std::shared_ptr<facebook::velox::ReadFile> MetadataReadContext::open(const std::string& uri) const {
@@ -47,7 +51,7 @@ std::shared_ptr<facebook::velox::ReadFile> MetadataReadContext::open(const std::
   if (opening) opening->completeCall(0);
   checkpoint();
   if (budget_) return std::make_shared<resource::TaskBudgetReadFile>(
-      std::move(input), budget_, cancellation_, options.stats);
+      std::move(input), budget_, cancellation_, options.stats, region_pool_);
   return input;
 }
 

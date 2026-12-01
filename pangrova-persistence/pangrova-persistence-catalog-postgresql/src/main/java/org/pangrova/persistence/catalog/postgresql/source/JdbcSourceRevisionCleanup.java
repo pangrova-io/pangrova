@@ -2,6 +2,7 @@ package org.pangrova.persistence.catalog.postgresql.source;
 
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.metadata.SourceCleanupAbsenceProof;
 import org.pangrova.connector.api.metadata.SourceCleanupBatch;
 import org.pangrova.connector.api.metadata.SourceObjectPage;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
@@ -77,8 +78,8 @@ final class JdbcSourceRevisionCleanup {
         return Optional.of(batch);
     }
 
-    static void complete(Connection connection, SourcePublicationReservation reservation, SourceCleanupBatch expected)
-            throws SQLException {
+    static void complete(Connection connection, SourcePublicationReservation reservation, SourceCleanupBatch expected,
+            Optional<SourceCleanupAbsenceProof> proof) throws SQLException {
         var actual = batch(connection, reservation, expected.cleanupId());
         if (!actual.executionId().equals(expected.executionId()) || !actual.fingerprint().equals(expected.fingerprint())
                 || !actual.datasetUri().equals(expected.datasetUri()) || !actual.objects().equals(expected.objects())
@@ -89,6 +90,8 @@ final class JdbcSourceRevisionCleanup {
             throw new IllegalArgumentException(
                     "Typed cleanup acknowledgement differs from its original winner receipt");
         }
+        JdbcSourceAbsenceProofs.retain(connection, actual, proof.orElseThrow(() ->
+                new IllegalArgumentException("Typed cleanup requires joined provider absence observations")));
         JdbcSourceObjectCleanup.markDeleted(connection, reservation, expected);
     }
 

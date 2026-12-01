@@ -41,7 +41,7 @@ class IndexSchemaGuardTest {
         var fetcher = fetcher(descriptor(), new AtomicReference<>());
 
         assertThat(fetcher.lookupIndexesForQuery(
-                "tenant", "lake.raw.items", "value", List.of(source(PangrovaType.BIGINT, true))))
+                "tenant", "lake.raw.items", "value", List.of(source(PangrovaType.BIGINT, true)), Map.of()))
                 .extracting(IndexDescriptor::indexId).containsExactly("index-1");
     }
 
@@ -62,12 +62,12 @@ class IndexSchemaGuardTest {
                 List.of("value", "Value"), Optional.of(binding));
         var fetcher = fetcher(descriptor(), new AtomicReference<>());
 
-        assertThat(fetcher.lookupIndexesForQuery("tenant", "lake.raw.items", "Value", List.of(read))).isEmpty();
-        assertThat(fetcher.lookupIndexesForQuery("tenant", "lake.raw.items", "VALUE", List.of(read))).isEmpty();
-        assertThat(fetcher.lookupIndexesForQuery("tenant", "lake.raw.items", "value", List.of(read)))
+        assertThat(fetcher.lookupIndexesForQuery("tenant", "lake.raw.items", "Value", List.of(read), Map.of())).isEmpty();
+        assertThat(fetcher.lookupIndexesForQuery("tenant", "lake.raw.items", "VALUE", List.of(read), Map.of())).isEmpty();
+        assertThat(fetcher.lookupIndexesForQuery("tenant", "lake.raw.items", "value", List.of(read), Map.of()))
                 .extracting(IndexDescriptor::indexId).containsExactly("index-1");
         assertThat(fetcher.lookupIndexesForQuery("tenant", "lake.raw.items", "VALUE",
-                List.of(source(PangrovaType.BIGINT, true))))
+                List.of(source(PangrovaType.BIGINT, true)), Map.of()))
                 .extracting(IndexDescriptor::indexId).containsExactly("index-1");
     }
 
@@ -76,7 +76,7 @@ class IndexSchemaGuardTest {
         var fenced = new AtomicReference<IndexDescriptor>();
         var fetcher = fetcher(descriptor().withSourceSchemaFingerprint("a".repeat(64)), fenced);
         assertThat(fetcher.lookupIndexesForQuery("tenant", "lake.raw.items", "value",
-                List.of(source(PangrovaType.BIGINT, true)))).isEmpty();
+                List.of(source(PangrovaType.BIGINT, true)), Map.of())).isEmpty();
         assertThat(fenced).hasValue(null);
     }
 
@@ -86,7 +86,7 @@ class IndexSchemaGuardTest {
         var fetcher = fetcher(descriptor(), fenced);
 
         assertThat(fetcher.lookupIndexesForQuery(
-                "tenant", "lake.raw.items", "value", List.of(source(PangrovaType.VARCHAR, true))))
+                "tenant", "lake.raw.items", "value", List.of(source(PangrovaType.VARCHAR, true)), Map.of()))
                 .isEmpty();
         assertThat(fenced).hasValue(null);
     }
@@ -98,7 +98,7 @@ class IndexSchemaGuardTest {
         var captured = Optional.of(TableVersionToken.of("TEST", "table-uuid", "1", "schema-1"));
 
         assertThat(fetcher.lookupIndexesForQuery("tenant", "lake.raw.items", "value",
-                List.of(source(PangrovaType.VARCHAR, true, captured)))).isEmpty();
+                List.of(source(PangrovaType.VARCHAR, true, captured)), Map.of())).isEmpty();
         assertThat(fenced).hasValue(null);
     }
 
@@ -108,7 +108,7 @@ class IndexSchemaGuardTest {
         var fetcher = fetcher(descriptor(), fenced);
 
         assertThat(fetcher.lookupIndexesForQuery(
-                "tenant", "lake.raw.items", "value", List.of(source(PangrovaType.BIGINT, false))))
+                "tenant", "lake.raw.items", "value", List.of(source(PangrovaType.BIGINT, false)), Map.of()))
                 .isEmpty();
         assertThat(fenced).hasValue(null);
     }
@@ -120,9 +120,34 @@ class IndexSchemaGuardTest {
 
         assertThat(fetcher.lookupIndexesForQuery(
                 "tenant", "lake.raw.items", "value",
-                List.of(source(PangrovaType.BIGINT, true), source(PangrovaType.VARCHAR, true))))
+                List.of(source(PangrovaType.BIGINT, true), source(PangrovaType.VARCHAR, true)), Map.of()))
                 .isEmpty();
         assertThat(fenced).hasValue(null);
+    }
+
+    @Test
+    void sameSchemaDifferentSelectedSnapshotIsNotOneLookupScope() {
+        var first = source(PangrovaType.BIGINT, true);
+        var one = first.readBinding().orElseThrow();
+        var other = new ConnectorReadSelection(one.handle(), one.declaration(), one.statistics(),
+                ReadSnapshotState.SNAPSHOT, OptionalLong.of(2), "source-2",
+                one.schemaIdentity(), Optional.empty());
+        var second = new SplitSourceDescriptor(first.catalogName(), first.schemaName(), first.tableName(),
+                first.constraint(), first.tableColumns(), Optional.of(other));
+        var fetcher = fetcher(descriptor(), new AtomicReference<>());
+        assertThat(fetcher.lookupIndexesForQuery("tenant", "lake.raw.items", "value", List.of(first, second), Map.of()))
+                .isEmpty();
+        assertThat(IndexAwareSplitFetcher.selectedSnapshotToken(first, Map.of())).isEqualTo("1");
+        assertThat(IndexAwareSplitFetcher.selectedSnapshotToken(first, Map.of("lake.raw.items", 1L))).isEqualTo("1");
+        assertThat(IndexAwareSplitFetcher.selectedSnapshotToken(first, Map.of("lake.raw.items", 2L))).isNull();
+        assertThat(IndexAwareSplitFetcher.selectedSnapshotToken(second, Map.of())).isEqualTo("2");
+    }
+
+    @Test
+    void conflictingRequestedSnapshotNeverUsesAReadyCandidate() {
+        var fetcher = fetcher(descriptor(), new AtomicReference<>());
+        assertThat(fetcher.lookupIndexesForQuery("tenant", "lake.raw.items", "value",
+                List.of(source(PangrovaType.BIGINT, true)), Map.of("lake.raw.items", 2L))).isEmpty();
     }
 
     @Test
@@ -144,7 +169,7 @@ class IndexSchemaGuardTest {
                 "lake", "raw", "items", Constraint.EMPTY, List.of("other"), Optional.of(binding));
 
         assertThat(fetcher.lookupIndexesForQuery(
-                "tenant", "lake.raw.items", "value", List.of(missingColumnSource))).isEmpty();
+                "tenant", "lake.raw.items", "value", List.of(missingColumnSource), Map.of())).isEmpty();
         assertThat(fenced).hasValue(null);
     }
 
@@ -153,10 +178,18 @@ class IndexSchemaGuardTest {
         IndexMetadataStore store = (IndexMetadataStore) Proxy.newProxyInstance(
                 IndexSchemaGuardTest.class.getClassLoader(), new Class<?>[] {IndexMetadataStore.class},
                 (proxy, method, arguments) -> switch (method.getName()) {
-                    case "findReadyIndexesForColumns" -> {
-                        assertThat(arguments[5]).isEqualTo(false);
-                        yield descriptor.columnNames().stream().anyMatch(((List<?>) arguments[4])::contains)
-                                ? List.of(descriptor) : List.of();
+                    case "findPublishedIndexCandidates" -> {
+                        String snapshot = (String) arguments[4];
+                        if (!snapshot.equals(descriptor.lastIndexedSnapshotId())
+                                || descriptor.columnNames().stream().noneMatch(((List<?>) arguments[5])::contains)) {
+                            yield List.of();
+                        }
+                        yield List.of(new org.pangrova.persistence.indexing.api.metadata.PublishedIndexCandidate(
+                                descriptor, "source-1", snapshot, descriptor.indexType().name(),
+                                new org.pangrova.persistence.indexing.api.metadata.IndexGenerationFormat(
+                                        "pangrova.index-file", 1, 0, "a".repeat(64),
+                                        org.pangrova.persistence.indexing.api.metadata.IndexGenerationFormat
+                                                .EXACT_SCALAR_SELECTED_SOURCE_WRITER)));
                     }
                     case "fenceIndexSchemaMismatch" -> {
                         fenced.set((IndexDescriptor) arguments[0]);
@@ -168,7 +201,7 @@ class IndexSchemaGuardTest {
                     default -> throw new AssertionError(
                             "Unexpected IndexMetadataStore call: " + method.getName());
                 });
-        return new IndexAwareSplitFetcher(null, null, store, null);
+        return new IndexAwareSplitFetcher(null, null, store);
     }
 
     private static SplitSourceDescriptor source(PangrovaType type, boolean withSchemaIdentity) {
@@ -201,6 +234,6 @@ class IndexSchemaGuardTest {
                 IndexType.BLOOM_FILTER,
                 Map.of(IndexDescriptor.SOURCE_SCHEMA_FINGERPRINT_PROPERTY,
                         IndexSchemaFingerprint.of(List.of("value"), List.of(column))),
-                IndexState.READY, null, 0, "snapshot-1", "snapshot-1", NOW, NOW, "tenant");
+                IndexState.READY, null, 0, "1", "1", NOW, NOW, "tenant");
     }
 }

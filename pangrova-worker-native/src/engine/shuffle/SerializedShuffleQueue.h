@@ -15,7 +15,7 @@
 
 #include <folly/io/IOBuf.h>
 
-#include "engine/executor/queue/OutputQueue.h"
+#include "engine/executor/queue/BoundedQueue.h"
 #include "engine/shuffle/ShuffleTransferLimits.h"
 
 namespace pangrova::shuffle {

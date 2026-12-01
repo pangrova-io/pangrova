@@ -29,7 +29,11 @@ public final class QueryRequestFingerprint {
         return HexFormat.of().formatHex(digest.digest(queryId.getBytes(StandardCharsets.UTF_8)));
     }
 
-    /** Canonicalizes SQL and sorted session properties into a fixed-size request digest. */
+    /**
+     * Canonicalizes SQL and sorted request properties into the original stateless digest.
+     * QueryManager scopes a selected SQL session acceptance to the resolved tenant,
+     * session UUID and exact revision; the transport must not replace that authority.
+     */
     public static String request(SubmitQueryRequest request) {
         Objects.requireNonNull(request, "request");
         MessageDigest digest = Sha256Digests.sha256();

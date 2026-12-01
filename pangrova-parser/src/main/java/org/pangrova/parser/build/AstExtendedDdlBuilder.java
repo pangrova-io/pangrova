@@ -434,7 +434,7 @@ final class AstExtendedDdlBuilder extends PangrovaSqlBaseVisitor<Object> {
 
     @Override
     public ShowIndexesStatement visitShowIndexes(PangrovaSqlParser.ShowIndexesContext ctx) {
-        return new ShowIndexesStatement(parent.visitQualifiedName(ctx.qualifiedName()));
+        return new ShowIndexesStatement(parent.visitQualifiedName(ctx.qualifiedName()), ctx.STATUS() != null);
     }
 
     @Override

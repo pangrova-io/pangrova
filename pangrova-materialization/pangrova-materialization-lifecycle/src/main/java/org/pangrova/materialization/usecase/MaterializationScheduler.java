@@ -2,16 +2,11 @@ package org.pangrova.materialization.usecase;
 
 import java.time.Duration;
 import java.util.Optional;
-import org.pangrova.materialization.api.domain.CommandId;
 import org.pangrova.materialization.api.exception.MaterializationException;
 import org.pangrova.materialization.api.domain.MaterializationId;
-import org.pangrova.materialization.api.domain.Schedule;
-import org.pangrova.materialization.api.enums.TriggerKind;
-import org.pangrova.materialization.api.port.Clock;
+import org.pangrova.materialization.api.domain.ScheduleClaim;
+import org.pangrova.materialization.api.domain.ScheduleSettlement;
 import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRepository;
-
-import java.nio.charset.StandardCharsets;
-import java.util.UUID;
 
 /**
  * Durable target-lag scheduler.
@@ -19,7 +14,7 @@ import java.util.UUID;
  * <p>Each tick claims at most one due schedule with a database lease, invokes
  * the refresh callback under a command id derived from the due deadline, and
  * settles the schedule with success or bounded exponential backoff. Deriving
- * the id from the deadline makes a lease-expiry re-claim of the same window
+ * the id from the incarnation and deadline makes a lease-expiry re-claim of the same window
  * replay the recorded command instead of refreshing twice.
  */
 public final class MaterializationScheduler {
@@ -35,7 +30,6 @@ public final class MaterializationScheduler {
 
     private final MaterializationRepository repository;
     private final ScheduledRefresh refresher;
-    private final Clock clock;
     private final Settings settings;
 
     /**
@@ -43,17 +37,15 @@ public final class MaterializationScheduler {
      *
      * @param repository durable repository
      * @param refresher refresh callback invoked under the claimed command id
-     * @param clock time source
      * @param settings scheduler configuration
      */
     public MaterializationScheduler(MaterializationRepository repository,
-            ScheduledRefresh refresher, Clock clock, Settings settings) {
-        if (repository == null || refresher == null || clock == null || settings == null) {
+            ScheduledRefresh refresher, Settings settings) {
+        if (repository == null || refresher == null || settings == null) {
             throw new IllegalArgumentException("scheduler collaborators must not be null");
         }
         this.repository = repository;
         this.refresher = refresher;
-        this.clock = clock;
         this.settings = settings;
     }
 
@@ -63,26 +55,25 @@ public final class MaterializationScheduler {
      * @return completed run, or empty when no schedule is due
      */
     public Optional<Run> runOnce() {
-        java.time.Instant now = clock.now();
-        Optional<Schedule> claimed = repository.claimDueSchedule(
-                settings.owner(), now, settings.leaseDuration());
+        Optional<ScheduleClaim> claimed = repository.claimDueSchedule(settings.owner(), settings.leaseDuration());
         if (claimed.isEmpty()) {
             return Optional.empty();
         }
-        Schedule schedule = claimed.orElseThrow();
-        CommandId commandId = commandId(schedule);
+        ScheduleClaim claim = claimed.orElseThrow();
         try {
-            refresher.refresh(schedule.object(), commandId, TriggerKind.SCHEDULED);
+            refresher.refresh(claim);
         } catch (RuntimeException failure) {
             if (isConcurrentPublication(failure)) {
-                defer(schedule);
-                return Optional.of(new Run(schedule, false, true, failure));
+                repository.settleScheduleClaim(claim, new ScheduleSettlement.Deferred(settings.baseBackoff()));
+                return Optional.of(new Run(claim, false, true, failure));
             }
-            recordFailure(schedule, failure);
-            return Optional.of(new Run(schedule, false, false, failure));
+            int failures = Math.addExact(claim.schedule().consecutiveFailures(), 1);
+            repository.settleScheduleClaim(claim, new ScheduleSettlement.Failure(
+                    backoff(claim.object(), failures), settings.maxConsecutiveFailures()));
+            return Optional.of(new Run(claim, false, false, failure));
         }
-        recordSuccess(schedule);
-        return Optional.of(new Run(schedule, true, false, null));
+        repository.settleScheduleClaim(claim, new ScheduleSettlement.Success());
+        return Optional.of(new Run(claim, true, false, null));
     }
 
     private static boolean isConcurrentPublication(RuntimeException failure) {
@@ -90,45 +81,6 @@ public final class MaterializationScheduler {
                 && known.getErrorCode()
                         == org.pangrova.common.enums.PangrovaErrorCode
                                 .MATERIALIZATION_CONCURRENT_PUBLICATION;
-    }
-
-    /**
-     * Re-arms a contended schedule without counting a failure.
-     *
-     * <p>Another refresh of the same object already owns the execution slot,
-     * so retrying after the base backoff is expected to succeed without the
-     * schedule drifting toward suspension.
-     */
-    private void defer(Schedule claimed) {
-        java.time.Instant now = clock.now();
-        repository.findSchedule(claimed.object())
-                .filter(current -> current.version() == claimed.version())
-                .ifPresent(current -> repository.updateSchedule(
-                        current.defer(now.plus(settings.baseBackoff())), current.version()));
-    }
-
-    private void recordSuccess(Schedule claimed) {
-        java.time.Instant now = clock.now();
-        repository.findSchedule(claimed.object())
-                .filter(current -> current.version() == claimed.version())
-                .ifPresent(current -> repository.updateSchedule(
-                        current.recordSuccess(now), current.version()));
-    }
-
-    private void recordFailure(Schedule claimed, RuntimeException failure) {
-        java.time.Instant now = clock.now();
-        Optional<Schedule> current = repository.findSchedule(claimed.object())
-                .filter(found -> found.version() == claimed.version());
-        if (current.isEmpty()) {
-            return;
-        }
-        Schedule failed = current.orElseThrow();
-        int failures = failed.consecutiveFailures() + 1;
-        Schedule retry = failed.recordFailure(now.plus(backoff(failed.object(), failures)));
-        repository.updateSchedule(retry, failed.version());
-        if (failures >= settings.maxConsecutiveFailures()) {
-            repository.updateSchedule(retry.suspend(), retry.version());
-        }
     }
 
     Duration backoff(MaterializationId object, int failures) {
@@ -146,13 +98,6 @@ public final class MaterializationScheduler {
         long withJitter = Math.min(settings.maxBackoff().toMillis(),
                 (long) Math.min(Long.MAX_VALUE / 2.0, scaled * jitter));
         return Duration.ofMillis(Math.max(1L, withJitter));
-    }
-
-    private static CommandId commandId(Schedule schedule) {
-        String seed = schedule.object().canonicalName() + ':'
-                + schedule.nextDueAt().orElseThrow();
-        return new CommandId("sched-" + UUID.nameUUIDFromBytes(
-                seed.getBytes(StandardCharsets.UTF_8)));
     }
 
     /**
@@ -205,7 +150,7 @@ public final class MaterializationScheduler {
      *                 of the same object already held the execution slot
      * @param failure callback failure when unsuccessful
      */
-    public record Run(Schedule claimed, boolean succeeded, boolean deferred,
+    public record Run(ScheduleClaim claimed, boolean succeeded, boolean deferred,
             RuntimeException failure) {
     }
 }

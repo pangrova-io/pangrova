@@ -65,6 +65,11 @@ class FixtureTest(unittest.TestCase):
         changed[0]["file_uri"] = "s3://raw/key"
         with self.assertRaises(AssertionError):
             pilot.verify_rows(changed, items)
+        # Correct prefix and checksum suffix alone are not a FILE identity.
+        changed = [dict(row) for row in rows]
+        changed[0]["file_uri"] = "pangrova-blob://v2/incomplete/" + items[0].sha256
+        with self.assertRaises(AssertionError):
+            pilot.verify_rows(changed, items)
         changed = [dict(row) for row in rows]
         changed[1] = changed[0]
         with self.assertRaises(AssertionError):

@@ -32,11 +32,12 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class WorkerNativeDatasetOperationsTest {
     @Test
-    void fiveOperationsBorrowTheSameLiveAuthorityAndExactReceipts() {
+    void publicationOperationsBorrowTheSameLiveAuthorityAndExactReceipts() {
         var data = receipts();
         var calls = new ArrayList<String>();
         byte[] requestDigest = data.invocation().requestSha256();
         byte[] responseDigest = new byte[32];
+        byte[] joinedResponse = {1, 2, 3};
         var authority = catalog((name, args) -> {
             calls.add(name);
             assertThat(args[0]).isSameAs(data.reservation());
@@ -51,9 +52,11 @@ class WorkerNativeDatasetOperationsTest {
                     assertThat(args[2]).isSameAs(responseDigest);
                     yield null;
                 }
-                case "registerObjects" -> {
+                case "registerJoinedObjects" -> {
                     assertThat(args[1]).isSameAs(data.publication());
                     assertThat(args[2]).isSameAs(data.page());
+                    assertThat(args[3]).isSameAs(data.invocation());
+                    assertThat(args[4]).isSameAs(joinedResponse);
                     yield null;
                 }
                 case "reserveCleanup" -> {
@@ -71,10 +74,11 @@ class WorkerNativeDatasetOperationsTest {
         assertThat(operations.issuePreparation(data.reservation(), 0, "",
                 data.invocation().workerEndpoint(), requestDigest)).isSameAs(data.invocation());
         operations.acknowledgePreparation(data.reservation(), data.invocation(), responseDigest);
-        operations.registerObjects(data.reservation(), data.publication(), data.page());
+        operations.registerJoinedObjects(data.reservation(), data.publication(), data.page(),
+                data.invocation(), joinedResponse);
         assertThat(operations.reserveCleanup(data.reservation())).containsSame(data.cleanup());
         operations.completeCleanup(data.reservation(), data.cleanup());
-        assertThat(calls).containsExactly("issuePreparation", "acknowledgePreparation", "registerObjects",
+        assertThat(calls).containsExactly("issuePreparation", "acknowledgePreparation", "registerJoinedObjects",
                 "reserveCleanup", "completeCleanup");
     }
 

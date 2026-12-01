@@ -3,6 +3,7 @@ package org.pangrova.persistence.indexing.postgresql.metadata;
 import org.pangrova.persistence.jdbc.api.security.policy.CurrentTableAuthorization;
 import org.pangrova.persistence.indexing.api.build.ScalarArtifactIntent;
 
+import org.pangrova.persistence.indexing.api.metadata.PublishedIndexCandidate;
 import org.pangrova.persistence.indexing.api.metadata.CommitEventRequest;
 import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
 import org.pangrova.persistence.indexing.api.metadata.BreakerState;
@@ -10,6 +11,8 @@ import org.pangrova.persistence.indexing.api.metadata.CacheEvent;
 import org.pangrova.persistence.indexing.api.metadata.CommitLogEntry;
 import org.pangrova.persistence.indexing.api.metadata.IndexBuildGenerations.IndexBuildAbandonment;
 import org.pangrova.persistence.indexing.api.metadata.IndexBuildGenerations.IndexBuildCandidate;
+import org.pangrova.persistence.indexing.api.metadata.IndexBuildGenerations.IndexBuildRecoveryCursor;
+import org.pangrova.persistence.indexing.api.metadata.IndexBuildGenerations.IndexBuildRecoveryPage;
 import org.pangrova.persistence.indexing.api.metadata.IndexFileMapping;
 import org.pangrova.persistence.indexing.api.metadata.IndexFileSelection;
 import org.pangrova.persistence.indexing.api.metadata.IndexGenerationManifest;
@@ -50,6 +53,7 @@ public final class JdbcIndexMetadataStore implements IndexMetadataStore {
     private final JdbcIndexDescriptorStore descriptorStore;
     private final JdbcIndexDescriptorReadStore descriptorReadStore;
     private final JdbcIndexMaintenanceScanStore maintenanceScanStore;
+    private final JdbcIndexBuildRecoveryScanStore buildRecoveryScanStore;
     private final JdbcIndexFileMappingStore fileMappingStore;
     private final JdbcScalarArtifactIntentStore scalarArtifactStore;
     private final JdbcMappedArtifactRetirementStore mappedArtifactStore;
@@ -67,6 +71,7 @@ public final class JdbcIndexMetadataStore implements IndexMetadataStore {
         this.descriptorStore = new JdbcIndexDescriptorStore(dataSource, authorization);
         this.descriptorReadStore = new JdbcIndexDescriptorReadStore(dataSource);
         this.maintenanceScanStore = new JdbcIndexMaintenanceScanStore(dataSource);
+        this.buildRecoveryScanStore = new JdbcIndexBuildRecoveryScanStore(dataSource);
         this.fileMappingStore = new JdbcIndexFileMappingStore(dataSource);
         this.scalarArtifactStore = new JdbcScalarArtifactIntentStore(dataSource);
         this.mappedArtifactStore = new JdbcMappedArtifactRetirementStore(dataSource);
@@ -330,7 +335,13 @@ public final class JdbcIndexMetadataStore implements IndexMetadataStore {
 
     @Override
     public List<IndexBuildCandidate> findIndexBuildRecoveryCandidates() {
-        return descriptorStore.findIndexBuildRecoveryCandidates();
+        return buildRecoveryScanStore.findIndexBuildRecoveryCandidates();
+    }
+
+    @Override
+    public IndexBuildRecoveryPage loadScalarBuildRecoveryPage(
+            Instant cutoff, IndexBuildRecoveryCursor after, int limit) {
+        return buildRecoveryScanStore.loadScalarBuildRecoveryPage(cutoff, after, limit);
     }
 
     @Override
@@ -392,6 +403,14 @@ public final class JdbcIndexMetadataStore implements IndexMetadataStore {
             List<String> columns, boolean includeStale) {
         return descriptorStore.findReadyIndexesForColumns(
                 tenantId, catalog, schema, table, columns, includeStale);
+    }
+
+    @Override
+    public List<PublishedIndexCandidate> findPublishedIndexCandidates(
+            String tenantId, String catalog, String schema, String table,
+            String sourceSnapshot, List<String> columns) {
+        return descriptorReadStore.findPublishedIndexCandidates(
+                tenantId, catalog, schema, table, sourceSnapshot, columns);
     }
 
     @Override
@@ -501,17 +520,7 @@ public final class JdbcIndexMetadataStore implements IndexMetadataStore {
         return coverageStore.getNativeIndexSourcePaths(descriptor, active);
     }
 
-    @Override
-    public Map<String, Map<String, String>> batchGetIndexFileMappings(
-            List<String> indexIds, List<String> dataFilePaths) {
-        return fileMappingStore.batchGetIndexFileMappings(indexIds, dataFilePaths);
-    }
 
-    @Override
-    public Map<String, Map<String, String>> batchGetIndexFileMappings(
-            List<String> indexIds, List<String> dataFilePaths, String querySnapshotToken) {
-        return fileMappingStore.batchGetIndexFileMappings(indexIds, dataFilePaths, querySnapshotToken);
-    }
 
     @Override
     public Map<String, Map<String, IndexFileMapping>> batchGetIndexArtifacts(
@@ -531,16 +540,6 @@ public final class JdbcIndexMetadataStore implements IndexMetadataStore {
         return gcStore.removeOrphanMappings(indexId, expectedState, expectedGeneration, mappings);
     }
 
-    @Override
-    public Map<String, Integer> getIndexFileMappingCounts(
-            List<String> indexIds, List<String> dataFilePaths) {
-        return fileMappingStore.getIndexFileMappingCounts(indexIds, dataFilePaths);
-    }
-
-    @Override
-    public List<String> filterUnindexedFiles(String indexId, List<String> dataFilePaths) {
-        return fileMappingStore.filterUnindexedFiles(indexId, dataFilePaths);
-    }
 
     @Override
     public void updateLastVerifiedAt(String indexId, String dataFilePath, long timestamp) {

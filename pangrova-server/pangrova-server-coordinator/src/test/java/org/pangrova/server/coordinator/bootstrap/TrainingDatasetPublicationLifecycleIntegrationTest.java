@@ -3,9 +3,11 @@ package org.pangrova.server.coordinator.bootstrap;
 import org.junit.jupiter.api.Test;
 import org.pangrova.ai.control.enums.CatalogExportKind;
 import org.pangrova.ai.control.enums.FeatureSplitKind;
+import org.pangrova.ai.control.feature.DatasetSourceHold;
 import org.pangrova.ai.control.feature.CatalogExportRequest;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersion;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ArtifactReclaim;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Definition;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Intent;
@@ -33,6 +35,7 @@ import org.pangrova.generation.api.identity.GenerationJobKey;
 import org.pangrova.generation.api.job.GenerationDispatchSpec;
 import org.pangrova.generation.api.job.GenerationJob;
 import org.pangrova.generation.api.output.GenerationOutput;
+import org.pangrova.generation.api.publication.GenerationManifest;
 import org.pangrova.generation.api.page.GenerationPage;
 import org.pangrova.generation.api.page.GenerationPageCompletion;
 import org.pangrova.generation.codec.format.TabularExportManifestCodec;
@@ -73,6 +76,11 @@ import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -173,8 +181,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
         Instant now = Instant.ofEpochMilli(System.currentTimeMillis());
         var id = new TrainingDatasetId("training-tenant", "lake", "ml", "dataset");
         var key = new Key(id, 1);
-        var scope = DeferredAuthorizationScope.raw(new QualifiedTableName("lake", "raw", "source"),
-                Set.of("label"), new QualifiedTableName("lake", "ml", "dataset"));
+        var scope = TrainingDatasetReadFenceIntegrationTest.protectedScope("label", "dataset");
         GenerationAuthorityFixtures.provision(ds, id.tenantId(), "alice", scope);
         var artifacts = ModelAuthorityFixtures.artifacts();
         var jobs = artifacts.builds(ds);
@@ -185,18 +192,20 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
         var definition = new Definition(key, new Source("lake.raw.source", "42", "ICEBERG", "source-uuid",
                 "s3://warehouse/source", "schema-fingerprint"), List.of("label"),
                 Base64.getEncoder().encodeToString(schema), Sha256Digests.sha256Hex(schema),
-                now.plusSeconds(60), "fixture-pin");
+                now.plusSeconds(60), "fixture-pin",
+                org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadStrategy.MATERIALIZED, SHA);
         String definitionJson = """
                 {"source_snapshots":{"lake.raw.source":"42"},"source_query":"SELECT label FROM lake.raw.source",
-                 "feature_versions":{},"label":"label","split":{"kind":"ALL"},"schema":{"label":"BIGINT"},
-                 "lineage":["lake.raw.source"],"retention_until_epoch_ms":1893456000000}
+                 "schema":{"label":"BIGINT"},
+                 "lineage":["lake.raw.source"],"retention_until_epoch_ms":1893456000000,"read_strategy":"MATERIALIZED"}
                 """;
-        lifecycle.create(new TrainingDatasetVersion(id, 1, "alice", Map.of("lake.raw.source", "42"),
-                Map.of(), "label", new byte[]{1}, SHA, FeatureSplitKind.ALL, 0, "{\"kind\":\"ALL\"}",
+        var hold = new DatasetSourceHold(definition.source(), SHA, "exact-source-selection", definition.pinOwner());
+        lifecycle.createWithSources(new TrainingDatasetVersion(id, 1, "alice", Map.of("lake.raw.source", "42"),
+                Map.of(), null, new byte[]{1}, SHA, FeatureSplitKind.ALL, 0, "{\"kind\":\"ALL\"}",
                 "{\"label\":\"BIGINT\"}", "[\"lake.raw.source\"]", definitionJson, SHA, now),
-                definition, false, now);
+                definition, List.of(hold), false, now);
         lifecycle.reservePublication(key, intent, now);
-        lifecycle.markPinned(key, intent, ignored -> {}, now);
+        lifecycle.confirmSourceHold(key, intent, hold, ignored -> {}, now);
         var job = job(id, now);
         var binding = binding(job, typed);
         var bindings = OperatorBindingSet.newBuilder().addBindings(OperatorBinding.newBuilder()
@@ -276,7 +285,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                     .containsExactly(new TabularExportManifestCodec.ObjectRange(expected.get(0), 2, 3),
                             new TabularExportManifestCodec.ObjectRange(expected.get(1), 0, 2));
             assertThat(lifecycle.publicationCandidates(10, now)).contains(key);
-            var published = lifecycle.markPublished(key, manifest, intent, Instant.now());
+            var published = publishWithConcurrentMetadataPolls(ds, lifecycle, key, manifest, intent, expected);
             assertThat(published.state()).isEqualTo(State.PUBLISHED);
             assertThat(published.published().orElseThrow().schemaSha256())
                     .isEqualTo(definition.outputSchemaSha256()).isNotEqualTo(manifest.schemaSha256());
@@ -319,16 +328,17 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
             lifecycle.retire(key, now);
             assertThatThrownBy(() -> lifecycle.indexedPage(key, manifest, intent, 3, 7, 16, 2, Instant.now()))
                     .hasMessageContaining("no longer readable");
-            assertThat(lifecycle.claimSourceRelease(key, now.plusSeconds(61))).isEmpty();
+            assertThat(lifecycle.claimSourceReleases(key, now.plusSeconds(61))).isEmpty();
             executions.ownership("publisher").release(new GenerationJobKey(job.tenantId(), job.jobId()));
-            var released = lifecycle.claimSourceRelease(key, now.plusSeconds(61)).orElseThrow();
-            assertThat(released.pinState()).isEqualTo(PinState.RELEASING);
+            var released = lifecycle.claimSourceReleases(key, now.plusSeconds(61)).get(0);
+            assertThat(lifecycle.find(key).orElseThrow().pinState()).isEqualTo(PinState.RELEASING);
             try (var c = ds.getConnection(); var query = c.createStatement(); var rows = query.executeQuery(
                     "SELECT state FROM tabular_export_generations WHERE tenant_id='training-tenant'")) {
                 assertThat(rows.next()).isTrue();
                 assertThat(rows.getString(1)).isEqualTo("RETIRED");
             }
-            lifecycle.markSourceReleased(key, definition.pinOwner(), now.plusSeconds(61));
+            assertThat(lifecycle.artifactReclaimCandidates(key, 10, now.plusSeconds(61))).isEmpty();
+            lifecycle.acknowledgeSourceRelease(released, now.plusSeconds(61));
             var reclaims = lifecycle.artifactReclaimCandidates(key, 10, now.plusSeconds(61));
             assertThat(reclaims).hasSize(2);
             var output = reclaims.get(0);
@@ -349,6 +359,79 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
             assertThat(lifecycle.recordArtifactReclaimed(key, reclaims.get(1), now.plusSeconds(61))).isTrue();
             assertThat(lifecycle.finishRetirement(key, now.plusSeconds(61)).state()).isEqualTo(State.RETIRED);
             assertThat(lifecycle.artifactReclaimCandidates(key, 10, now.plusSeconds(61))).isEmpty();
+        }
+    }
+
+    private static TrainingDatasetLifecycleStore.Version publishWithConcurrentMetadataPolls(
+            DataSource source, TrainingDatasetLifecycleStore lifecycle, Key key, GenerationManifest manifest,
+            Intent intent, List<GenerationOutput> expected) throws Exception {
+        var before = lifecycle.find(key).orElseThrow();
+        assertThat(before.state()).isEqualTo(State.PUBLISHING);
+        org.pangrova.server.coordinator.http.endpoint.DatasetPublicationMetadataOracle.verify(before, manifest);
+        // The old complete-output reader enforced the successful-pages barrier.
+        // A consistency failure must still reject publication before admitting receipts.
+        changeExpectedPages(source, 2);
+        try {
+            assertThatThrownBy(() -> lifecycle.markPublished(key, manifest, intent,
+                    ignored -> { throw new AssertionError("An incomplete export cannot inspect receipts"); }, Instant.now()))
+                    .hasMessageContaining("incomplete work pages");
+            assertThat(lifecycle.find(key)).contains(before);
+        } finally {
+            changeExpectedPages(source, 1);
+        }
+        // A scope validator failure rolls back the complete index/publication transaction.
+        assertThatThrownBy(() -> lifecycle.markPublished(key, manifest, intent,
+                ignored -> { throw new IllegalStateException("Fixture scope rejected"); }, Instant.now()))
+                .hasMessageContaining("Fixture scope rejected");
+        assertThat(lifecycle.find(key)).contains(before);
+        try (var connection = source.getConnection(); var query = connection.createStatement();
+                var rows = query.executeQuery("SELECT count(*) FROM training_dataset_read_segments")) {
+            assertThat(rows.next()).isTrue();
+            assertThat(rows.getLong(1)).isZero();
+        }
+        int callers = 4;
+        var ready = new CountDownLatch(callers);
+        var start = new CountDownLatch(1);
+        var validations = new AtomicInteger();
+        var executor = Executors.newFixedThreadPool(callers);
+        try {
+            var results = new java.util.ArrayList<Future<TrainingDatasetLifecycleStore.Version>>();
+            for (int i = 0; i < callers; i++) {
+                results.add(executor.submit(() -> {
+                    ready.countDown();
+                    if (!start.await(30, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException("Concurrent publication callers did not arrive");
+                    }
+                    return lifecycle.markPublished(key, manifest, intent, output -> {
+                        assertThat(expected).contains(output);
+                        validations.incrementAndGet();
+                    }, Instant.now());
+                }));
+            }
+            assertThat(ready.await(30, TimeUnit.SECONDS)).isTrue();
+            start.countDown();
+            var published = results.get(0).get(30, TimeUnit.SECONDS);
+            for (var result : results) {
+                assertThat(result.get(30, TimeUnit.SECONDS)).isEqualTo(published);
+            }
+            assertThat(validations).hasValue(expected.size());
+            assertThat(lifecycle.markPublished(key, manifest, intent,
+                    ignored -> { throw new AssertionError("Identical indexed replay cannot scan receipts"); },
+                    Instant.now())).isEqualTo(published);
+            org.pangrova.server.coordinator.http.endpoint.DatasetPublicationMetadataOracle.verify(published, manifest);
+            return published;
+        } finally {
+            start.countDown();
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(30, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    private static void changeExpectedPages(DataSource source, int expected) throws Exception {
+        try (var connection = source.getConnection(); var update = connection.prepareStatement(
+                "UPDATE artifact_build_jobs SET expected_pages=? WHERE tenant_id='training-tenant'")) {
+            update.setInt(1, expected);
+            assertThat(update.executeUpdate()).isOne();
         }
     }
 

@@ -2,9 +2,12 @@ package org.pangrova.server.coordinator.http.endpoint.file;
 
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.client.stage.StageImportRequest;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
+import org.pangrova.connector.api.metadata.table.FileColumnDeclaration;
 import org.pangrova.coordinator.file.importing.StageImportJobService;
 import org.pangrova.file.api.authority.FileSpaceAuthority;
 import org.pangrova.file.api.copy.CopySourceEndpointPolicy;
@@ -36,7 +39,6 @@ import org.pangrova.security.api.authorization.TableAccessControl;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.table.api.ownership.TableControlRecord;
-import org.pangrova.types.mapping.PangrovaTypeConverter;
 
 import java.sql.Connection;
 import java.sql.SQLException;
@@ -74,16 +76,16 @@ public final class StageImportCurrentAuthority
 
     @Override
     public StageImportJobStore.Submission resolve(String tenantId, UserIdentity authenticated,
-            StageImportJobService.Request request) {
+            StageImportRequest request) {
         return deps.subjects().read(() -> {
             var source = resolveSource(request.stageId(), tenantId, authenticated);
-            var target = resolveDestination(request.destinationTableId(), source.identity());
+            var target = resolveDestination(request.destinationTableId().toString(), source.identity());
             var destination = destination(target, source.identity(), true, -1);
-            request.relativePaths().forEach(StageImportCurrentAuthority::mimeType);
+            request.selection().relativePaths().forEach(StageImportCurrentAuthority::mimeType);
             return new StageImportJobStore.Submission(request.importId(), tenantId,
                     source.identity().principal(), source.stage().id(), source.stage().updatedAt(),
                     source.profile().profile().name(), UUID.fromString(source.profile().incarnationId()),
-                    source.profile().revision(), destination, managedBackendSha256, request.relativePaths());
+                    source.profile().revision(), destination, managedBackendSha256, request.selection());
         });
     }
 
@@ -126,12 +128,7 @@ public final class StageImportCurrentAuthority
         var handle = metadata.getTableHandle(session, key);
         if (handle == null) throw denied();
         var actual = metadata.getTableMetadata(session, handle);
-        var fileColumns = actual.typedColumns().stream()
-                .filter(column -> PangrovaTypeConverter.fromSqlTypeName("FILE").equals(column.parameterizedType())
-                        && "true".equalsIgnoreCase(actual.properties().get("pangrova.file.column." + column.name()))
-                        && "MANAGED".equalsIgnoreCase(
-                                actual.properties().get("pangrova.file.storage." + column.name())))
-                .map(column -> column.name()).toList();
+        var fileColumns = managedFileColumns(actual);
         // The public operation addresses one unambiguous managed FILE column.
         if (fileColumns.size() != 1) throw denied();
         long version = baseVersion;
@@ -148,6 +145,16 @@ public final class StageImportCurrentAuthority
         return new StageImportJobStore.Destination(target.tableId().toString(),
                 new StageImportRows.Target(target.catalog(), target.schema(), target.table(), fileColumns.get(0)),
                 target.formatTableUuid(), target.catalogIncarnationId(), target.catalogRevision(), version);
+    }
+
+    private static java.util.List<String> managedFileColumns(ConnectorTableMetadata metadata) {
+        try {
+            return metadata.fileColumns().stream()
+                    .filter(column -> column.storage() == FileColumnDeclaration.StorageMode.MANAGED)
+                    .map(FileColumnDeclaration::columnName).toList();
+        } catch (IllegalArgumentException malformedDeclaration) {
+            throw denied();
+        }
     }
 
     /** Rechecks the exact Stage incarnation and current profile under the caller's authority transaction. */
@@ -327,10 +334,23 @@ public final class StageImportCurrentAuthority
         }
     }
 
+    @Override
+    public Optional<StageImportAccess.OriginalIssuance> originalIssuance(Connection connection,
+            StageImportManifest manifest, StageImportAccess.Attempt attempt) throws SQLException {
+        return Optional.of(issuedTask(connection, manifest, attempt).evidence());
+    }
+
+    private record IssuedTask(TaskAdmissionSealRequest seal, StageImportAccess.OriginalIssuance evidence) {}
+
     private static TaskAdmissionSealRequest issued(Connection connection, StageImportManifest manifest,
             StageImportAccess.Attempt expected) throws SQLException {
+        return issuedTask(connection, manifest, expected).seal();
+    }
+
+    private static IssuedTask issuedTask(Connection connection, StageImportManifest manifest,
+            StageImportAccess.Attempt expected) throws SQLException {
         try (var query = connection.prepareStatement("""
-                SELECT admission_seal FROM task_state_journal WHERE query_id=? AND task_id=? AND worker_id=?
+                SELECT event_id,admission_seal FROM task_state_journal WHERE query_id=? AND task_id=? AND worker_id=?
                     AND coordinator_id=? AND owner_incarnation=? AND owner_fencing_token=?
                     AND state='SCHEDULED' AND admission_seal IS NOT NULL
                 """)) {
@@ -342,9 +362,11 @@ public final class StageImportCurrentAuthority
             query.setLong(6, expected.fencingToken());
             try (var rows = query.executeQuery()) {
                 if (!rows.next()) throw denied();
+                UUID eventId = rows.getObject(1, UUID.class);
+                byte[] originalSeal = rows.getBytes(2);
                 TaskAdmissionSealRequest seal;
                 try {
-                    seal = TaskAdmissionSealRequest.parseFrom(rows.getBytes(1));
+                    seal = TaskAdmissionSealRequest.parseFrom(originalSeal);
                 } catch (InvalidProtocolBufferException malformed) {
                     throw new IllegalStateException("Stored source preparation admission is malformed", malformed);
                 }
@@ -365,7 +387,8 @@ public final class StageImportCurrentAuthority
                                 seal.getCanonicalRequestChecksum().getDigest().toByteArray()))) {
                     throw denied();
                 }
-                return seal;
+                return new IssuedTask(seal, new StageImportAccess.OriginalIssuance(
+                        eventId, expected.admissionSha256(), originalSeal));
             }
         }
     }

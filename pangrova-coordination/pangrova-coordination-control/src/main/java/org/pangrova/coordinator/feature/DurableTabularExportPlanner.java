@@ -30,6 +30,7 @@ import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner;
 import org.pangrova.coordinator.generation.ProtectedSourceSchemaVerifier;
+import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
 import org.pangrova.planner.analysis.AuthorizedRelation;
 import org.pangrova.protocol.substrait.SubstraitPlanCodec;
 import org.pangrova.protocol.substrait.SubstraitRelationLayout;
@@ -107,6 +108,17 @@ final class DurableTabularExportPlanner {
             ConnectorSession connectorSession,
             String requestedBy,
             AuthorizedRelation compiled) {
+        return prepare(feature, sourceSnapshot, connectorSession, requestedBy, compiled, null);
+    }
+
+    /** Training publication supplies its admitted catalog deployment (null only for legacy definitions). */
+    Prepared prepare(
+            ExportDefinition feature,
+            String sourceSnapshot,
+            ConnectorSession connectorSession,
+            String requestedBy,
+            AuthorizedRelation compiled,
+            String expectedCatalogSha256) {
         Objects.requireNonNull(feature, "feature must not be null");
         Objects.requireNonNull(connectorSession, "connectorSession must not be null");
         requireText(sourceSnapshot, "sourceSnapshot");
@@ -119,13 +131,14 @@ final class DurableTabularExportPlanner {
             throw new org.pangrova.security.api.exception.AccessDeniedException(
                     "Tabular export must bind the current authenticated principal, tenant and exact compiled source");
         }
-        ArtifactStorageAuthority storageScope = feature.kind() == CatalogExportKind.TRAINING_DATASET
-                ? TrainingDatasetStorageAuthority.bind(catalogs, source, connectorSession, baseArtifactUri + "/v2")
+        var deployment = feature.kind() == CatalogExportKind.TRAINING_DATASET
+                ? RetainedCatalogDeployment.open(catalogs, source.catalog(), feature.tenantId())
+                        .requireExpected(expectedCatalogSha256)
                 : null;
+        var sourcePlan = planSource(source, sourceSnapshot, connectorSession, compiled, deployment);
+        var storageScope = sourcePlan.storageScope();
+        var splits = sourcePlan.splits();
         String storageScopeDigest = storageScope == null ? "" : Sha256Digests.sha256Hex(storageScope.toByteArray());
-        sourceSchemaVerifier.verify(source, sourceSnapshot, connectorSession, compiled);
-        List<GenerationSplit> splits = splitPlanner.enumerate(
-                source, sourceSnapshot, connectorSession);
         var allocation = storageScope == null ? java.util.Optional.<TrainingExportPartitionPlanner.Allocation>empty()
                 : TrainingExportPartitionPlanner.plan(compiled, splits);
         GenerationPlan plan = TabularExportPlanBuilder.build(compiled.planBytes());
@@ -142,6 +155,7 @@ final class DurableTabularExportPlanner {
         ArtifactStorageAuthority storage = null;
         if (storageScope != null) {
             storage = TrainingDatasetStorageAuthority.bind(catalogs, source, connectorSession, identity.stagingUri());
+            requireStorageDeployment(storage, deployment);
             if (!storage.getCatalog().equals(storageScope.getCatalog())
                     || storage.getRequireS3Version() != storageScope.getRequireS3Version()) {
                 throw validation("Training Dataset storage deployment changed during export preparation");
@@ -172,7 +186,36 @@ final class DurableTabularExportPlanner {
         GenerationDispatchSpec dispatch = dispatchSpec(
                 identity, prepared.graph(), requestedBy, authorizationScope);
         CatalogExportRequest request = exportRequest(feature, identity, requestedBy, now);
+        if (deployment != null) deployment.verifyCurrent();
         return new Prepared(request, job, dispatch, pages, storage);
+    }
+
+    private SourcePlan planSource(QualifiedTableName source, String sourceSnapshot, ConnectorSession session,
+            AuthorizedRelation compiled, RetainedCatalogDeployment deployment) {
+        if (deployment == null) {
+            sourceSchemaVerifier.verify(source, sourceSnapshot, session, compiled);
+            return new SourcePlan(splitPlanner.enumerate(source, sourceSnapshot, session), null);
+        }
+        var selected = compiled.sources().get(0).readBinding().orElseThrow(
+                () -> validation("Training materialization lacks its exact compiled source selection"));
+        ProtectedSourceSchemaVerifier.verifySelected(source, selected, compiled);
+        var storageScope = TrainingDatasetStorageAuthority.bind(catalogs, source, session, baseArtifactUri + "/v2");
+        requireStorageDeployment(storageScope, deployment);
+        return new SourcePlan(splitPlanner.enumerateSelected(source, sourceSnapshot, session, selected, deployment),
+                storageScope);
+    }
+
+    private record SourcePlan(List<GenerationSplit> splits, ArtifactStorageAuthority storageScope) {
+        private SourcePlan {
+            splits = List.copyOf(splits);
+        }
+    }
+
+    private static void requireStorageDeployment(ArtifactStorageAuthority storage,
+            RetainedCatalogDeployment deployment) {
+        if (!deployment.fingerprint().equals(Sha256Digests.sha256Hex(storage.getCatalog().toByteArray()))) {
+            throw validation("Training Dataset storage scope differs from its admitted source deployment");
+        }
     }
 
     static NamedStruct trainingOutputSchema(AuthorizedRelation compiled) {

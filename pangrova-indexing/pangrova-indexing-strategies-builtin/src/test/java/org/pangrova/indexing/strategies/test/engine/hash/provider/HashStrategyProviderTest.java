@@ -12,6 +12,7 @@ import org.pangrova.connector.api.index.predicate.InList;
 
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Iterator;
@@ -121,6 +122,21 @@ class HashStrategyProviderTest {
 
         assertThat(provider.evaluate(bloom, new EqualTo("col", "x")))
                 .isEqualTo(IndexEvalResult.UNKNOWN);
+    }
+
+    @Test
+    void decimalScaleVariantsUseTheSameHashKeyWithoutLosingPrecision() {
+        var a = new BigDecimal("12345678901234567890.1234567890");
+        var b = new BigDecimal("12345678901234567890.1234567891");
+        List<List<Comparable<?>>> rows = List.of(List.of(a), List.of(a.stripTrailingZeros()), List.of(b));
+        IndexData data = provider.build(rows.iterator(), Map.of());
+        assertThat(((HashIndexData) data).entryCount()).isEqualTo(2);
+        assertThat(provider.evaluate(data, new EqualTo("col", a.stripTrailingZeros())))
+                .isEqualTo(IndexEvalResult.KEEP);
+        assertThat(provider.evaluate(data, new InList("col", List.of(a.setScale(15)))))
+                .isEqualTo(IndexEvalResult.KEEP);
+        assertThat(provider.evaluate(data, new EqualTo("col", b.add(new BigDecimal("0.0000000001")))))
+                .isEqualTo(IndexEvalResult.SKIP);
     }
 
     @Test

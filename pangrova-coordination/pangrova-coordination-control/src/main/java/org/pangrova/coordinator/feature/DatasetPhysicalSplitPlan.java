@@ -15,8 +15,12 @@ import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.regex.Pattern;
 import java.util.TreeMap;
 import java.util.function.Function;
+import java.util.function.Consumer;
+import org.pangrova.connector.api.metadata.ConnectorSplit;
 import org.pangrova.connector.api.enums.FileGranularity;
 import org.pangrova.coordinator.query.execution.split.RetainedScanEvidence;
 import org.pangrova.coordinator.query.execution.split.SplitFetcher;
@@ -109,13 +113,39 @@ public final class DatasetPhysicalSplitPlan {
     /** Only the returned opaque SHA token identifies a member; descriptors never come back from a client. */
     public record Member(String id, QualifiedFile file) {}
 
-    /** A checkpoint binds the entire immutable plan. Physical gaps are allowed; there is no global row offset. */
-    public record Checkpoint(String planSha256, String memberId, long confirmedPosition) {
+    /**
+     * Application-confirmed progress in one exact immutable plan member, not a server receipt or authorization.
+     * Physical gaps are allowed; there is no global row offset. A short confirmed page exhausts the member.
+     */
+    public record Checkpoint(String planSha256, String memberId, long confirmedPosition, boolean exhausted) {
+        private static final String PREFIX = "physical-locator-checkpoint-v1:";
+        private static final Pattern TOKEN = Pattern.compile(PREFIX
+                + "([0-9a-f]{64}):([0-9a-f]{64}):(-1|0|[1-9][0-9]{0,18}):([01])");
+
+        /** Preserve the existing private start/position constructor as a non-exhausted checkpoint. */
+        public Checkpoint(String planSha256, String memberId, long confirmedPosition) {
+            this(planSha256, memberId, confirmedPosition, false);
+        }
+
         public Checkpoint {
             if (!Sha256Digests.isSha256Hex(planSha256) || !Sha256Digests.isSha256Hex(memberId)
                     || confirmedPosition < -1) {
                 throw new IllegalArgumentException("Invalid physical Dataset checkpoint");
             }
+        }
+
+        /** Canonical opaque token shared with the Python storage client; contains no read ticket or credentials. */
+        public String token() {
+            return PREFIX + planSha256 + ":" + memberId + ":" + confirmedPosition + ":" + (exhausted ? "1" : "0");
+        }
+
+        /** Restore only the exact canonical token version, never a permissive or path-based selector. */
+        public static Checkpoint fromToken(String token) {
+            if (token == null) throw new IllegalArgumentException("Missing physical Dataset checkpoint");
+            var match = TOKEN.matcher(token);
+            if (!match.matches()) throw new IllegalArgumentException("Invalid physical Dataset checkpoint token");
+            return new Checkpoint(match.group(1), match.group(2), Long.parseLong(match.group(3)),
+                    "1".equals(match.group(4)));
         }
     }
 
@@ -146,14 +176,9 @@ public final class DatasetPhysicalSplitPlan {
         var context = context(version, fence, route, now);
         RetainedScanEvidence.requireComplete(fence, relation.sources());
         requireCompilation(context, relation);
-        var files = SplitFetcher.fetchRawConnectorSplits(relation.sources(), registry,
-                guarded.sourceSnapshots(), relation.outputNames(), guarded, FileGranularity.WHOLE_OBJECT);
-        var qualified = new ArrayList<QualifiedFile>(files.size());
-        for (var file : files) {
-            var descriptor = CanonicalConnectorSplit.from(file);
-            qualified.add(new QualifiedFile(descriptor, acceptedRevision.apply(descriptor)));
-        }
-        return prepare(context, route, qualified);
+        return prepareIncrementally(context, route, MAX_PLAN_BYTES, visitor ->
+                SplitFetcher.visitRawConnectorSplits(relation.sources(), registry, guarded.sourceSnapshots(),
+                        relation.outputNames(), guarded, FileGranularity.WHOLE_OBJECT, visitor), acceptedRevision);
     }
 
     private static Context context(TrainingDatasetLifecycleStore.Version version,
@@ -189,6 +214,7 @@ public final class DatasetPhysicalSplitPlan {
     /** Recheck the exact protected plan before forming the next bounded physical page. */
     public PreparedPage preparePage(Checkpoint from, AuthorizedRelation current, int maxRows) {
         var member = requireCheckpoint(from);
+        if (from.exhausted()) throw new IllegalStateException("Physical Dataset checkpoint member is exhausted");
         requireCompilation(context, current);
         return new PreparedPage(member, from,
                 PhysicalLocatorPagePlan.create(current, from.confirmedPosition(), maxRows));
@@ -209,24 +235,77 @@ public final class DatasetPhysicalSplitPlan {
         }
     }
 
+    @FunctionalInterface
+    interface SplitEnumeration {
+        void visit(Consumer<ConnectorSplit> visitor);
+    }
+
+    /** Own one bounded accumulator; a failed visit/close cannot expose even a partial plan. */
+    static DatasetPhysicalSplitPlan prepareIncrementally(Context context, ObjectLocation route, long maxBytes,
+            SplitEnumeration enumeration, Function<DataSplit, ExactObjectRevision> acceptedRevision) {
+        Objects.requireNonNull(enumeration, "split enumeration");
+        Objects.requireNonNull(acceptedRevision, "accepted revision resolver");
+        var plan = new Accumulator(context, route, maxBytes);
+        enumeration.visit(file -> {
+            try {
+                plan.requireCapacity();
+                var descriptor = CanonicalConnectorSplit.from(file);
+                plan.add(new QualifiedFile(descriptor, acceptedRevision.apply(descriptor)));
+            } catch (RuntimeException | Error failure) {
+                plan.fail();
+                throw failure;
+            }
+        });
+        return plan.finish();
+    }
+
     static DatasetPhysicalSplitPlan prepare(Context context, ObjectLocation route, List<QualifiedFile> files) {
-        if (!ExactSourceReadContract.REVISION_PROFILE.equals(route.profile().name())
-                || !context.storageScopeSha256().equals(route.revisionScopeSha256())) {
-            throw new IllegalArgumentException("Physical split route differs from its ordinary exact source scope");
-        }
         if (files.size() > MAX_SPLITS) throw new IllegalArgumentException("Physical split plan exceeds its bound");
-        var ordered = new TreeMap<String, QualifiedFile>();
-        var keys = new HashSet<String>();
-        long bytes = 0;
-        for (var file : files) {
+        var plan = new Accumulator(context, route, MAX_PLAN_BYTES);
+        for (var file : files) plan.add(file);
+        return plan.finish();
+    }
+
+    private static final class Accumulator {
+        private final Context context;
+        private final ObjectLocation route;
+        private final long limit;
+        private final TreeMap<String, QualifiedFile> ordered = new TreeMap<>();
+        private final HashSet<String> keys = new HashSet<>();
+        private long bytes;
+        private boolean failed;
+
+        private Accumulator(Context context, ObjectLocation route, long limit) {
+            if (!ExactSourceReadContract.REVISION_PROFILE.equals(route.profile().name())
+                    || !context.storageScopeSha256().equals(route.revisionScopeSha256())) {
+                throw new IllegalArgumentException("Physical split route differs from its ordinary exact source scope");
+            }
+            if (limit <= 0 || limit > MAX_PLAN_BYTES) {
+                throw new IllegalArgumentException("Invalid physical split plan byte bound");
+            }
+            this.context = context;
+            this.route = route;
+            this.limit = limit;
+        }
+
+        void fail() { failed = true; }
+
+        void requireCapacity() {
+            if (failed) throw new IllegalStateException("Physical split plan has a failed qualification");
+            if (ordered.size() >= MAX_SPLITS) {
+                throw new IllegalArgumentException("Physical split plan exceeds its bound");
+            }
+        }
+
+        void add(QualifiedFile file) {
+            requireCapacity();
             requireQualified(context, route, file);
-            byte[] descriptor = file.encoded().canonicalSplitBytes();
-            bytes += (long) file.encoded().canonicalSplitBase64().length() * Character.BYTES
-                    + utf8(file.revision().objectKey()).length
-                    + utf8(file.revision().versionId()).length;
-            if (bytes > MAX_PLAN_BYTES || !keys.add(file.revision().objectKey())) {
+            long cost = (long) file.encoded().canonicalSplitBase64().length() * Character.BYTES
+                    + utf8(file.revision().objectKey()).length + utf8(file.revision().versionId()).length;
+            if (cost > limit - bytes || !keys.add(file.revision().objectKey())) {
                 throw new IllegalArgumentException("Physical split plan is oversized or repeats an object");
             }
+            bytes += cost;
             var hash = Sha256Digests.sha256();
             field(hash, "dataset-physical-member-v2");
             field(hash, context.manifestSha256());
@@ -235,26 +314,54 @@ public final class DatasetPhysicalSplitPlan {
             field(hash, file.revision().objectKey());
             field(hash, file.revision().versionId());
             field(hash, Long.toString(file.revision().sizeBytes()));
-            field(hash, descriptor);
+            field(hash, file.encoded().canonicalSplitBytes());
             if (ordered.put(hex(hash), file) != null) throw new IllegalArgumentException("Duplicate physical split");
         }
-        var hash = Sha256Digests.sha256();
-        for (String value : List.of("dataset-physical-plan-v2", ORDER, context.manifestSha256(),
-                context.schemaSha256(), context.planSha256(), context.qualifiedSource(), context.snapshot(),
-                context.sourceIdentity(), context.catalogSha256(), context.storageScopeSha256(),
-                Integer.toString(ordered.size()))) {
-            field(hash, value);
+
+        DatasetPhysicalSplitPlan finish() {
+            if (failed) throw new IllegalStateException("Physical split plan has a failed qualification");
+            var hash = Sha256Digests.sha256();
+            for (String value : List.of("dataset-physical-plan-v2", ORDER, context.manifestSha256(),
+                    context.schemaSha256(), context.planSha256(), context.qualifiedSource(), context.snapshot(),
+                    context.sourceIdentity(), context.catalogSha256(), context.storageScopeSha256(),
+                    Integer.toString(ordered.size()))) {
+                field(hash, value);
+            }
+            var members = new ArrayList<Member>(ordered.size());
+            ordered.forEach((id, file) -> {
+                field(hash, id);
+                members.add(new Member(id, file));
+            });
+            return new DatasetPhysicalSplitPlan(context, hex(hash), members);
         }
-        var members = new ArrayList<Member>(ordered.size());
-        ordered.forEach((id, file) -> {
-            field(hash, id);
-            members.add(new Member(id, file));
-        });
-        return new DatasetPhysicalSplitPlan(context, hex(hash), members);
+    }
+
+    /** The first canonical member, or no work for a completely empty exact plan. */
+    public Optional<Checkpoint> begin() {
+        return initialMember(0);
+    }
+
+    /**
+     * Resume an application-confirmed checkpoint only in the same complete immutable plan. A confirmed
+     * exhausted member advances to the next canonical member; the final one has no further read.
+     * This performs no I/O and never authorizes a source or asserts prior member consumption.
+     */
+    public Optional<Checkpoint> resume(Checkpoint checkpoint) {
+        int index = requireMemberIndex(checkpoint);
+        return checkpoint.exhausted() ? initialMember(index + 1) : Optional.of(checkpoint);
+    }
+
+    private Optional<Checkpoint> initialMember(int index) {
+        if (index >= members.size()) return Optional.empty();
+        return Optional.of(new Checkpoint(sha256, members.get(index).id(), -1));
     }
 
     /** Resolve an opaque member only inside the exact complete plan carried by the checkpoint. */
     public Member requireCheckpoint(Checkpoint checkpoint) {
+        return members.get(requireMemberIndex(checkpoint));
+    }
+
+    private int requireMemberIndex(Checkpoint checkpoint) {
         if (!sha256.equals(checkpoint.planSha256())) {
             throw new IllegalStateException("Checkpoint belongs to another Dataset plan");
         }
@@ -264,7 +371,7 @@ public final class DatasetPhysicalSplitPlan {
             int mid = low + (high - low) / 2;
             var member = members.get(mid);
             int order = member.id().compareTo(checkpoint.memberId());
-            if (order == 0) return member;
+            if (order == 0) return mid;
             if (order < 0) {
                 low = mid + 1;
             } else {

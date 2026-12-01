@@ -1,6 +1,7 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
 import org.pangrova.connector.api.enums.SourceObjectPurpose;
+import org.pangrova.connector.api.metadata.SourceCleanupAbsenceProof;
 import org.pangrova.connector.api.metadata.SourceCleanupBatch;
 import org.pangrova.connector.api.metadata.SourceObjectPage;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
@@ -103,15 +104,21 @@ final class JdbcSourceObjectCleanup {
 
     static void complete(Connection connection, SourcePublicationReservation reservation,
         SourceCleanupBatch expected) throws SQLException {
+        complete(connection, reservation, expected, Optional.empty());
+    }
+
+    static void complete(Connection connection, SourcePublicationReservation reservation,
+            SourceCleanupBatch expected, Optional<SourceCleanupAbsenceProof> proof) throws SQLException {
         var authority = JdbcSourceRevisionReceipts.requireAuthority(connection, reservation.fingerprint());
         if (authority.protocol() == SourcePublicationReservation.WINNER_CHECKSUM_V3) {
             JdbcSourceRevisionCleanup.complete(connection,
-                    reservation.withRevisionAuthority(authority.scope(), authority.protocol()), expected);
+                    reservation.withRevisionAuthority(authority.scope(), authority.protocol()), expected, proof);
             return;
         }
         if (authority.protocol() != SourcePublicationReservation.LEGACY) {
             throw new IllegalStateException("Historical scoped receipt remains held");
         }
+        if (proof.isPresent()) throw new IllegalArgumentException("Legacy cleanup cannot adopt a typed absence proof");
         var actual = batch(connection, reservation, expected.cleanupId());
         if (!actual.executionId().equals(expected.executionId()) || !actual.fingerprint().equals(expected.fingerprint())
             || !actual.datasetUri().equals(expected.datasetUri()) || !actual.objects().equals(expected.objects())

@@ -27,6 +27,7 @@ public final class LanceConnector implements Connector {
     private final String warehouse;
     private final Optional<NativeDatasetControlPlane> controlPlane;
     private final LanceCommitNotifications commitNotifications = new LanceCommitNotifications();
+    private final LanceSnapshotResolver snapshots;
     private final LanceSplitManager splits;
     private final AtomicReference<CompletableFuture<LanceCatalogStore>> catalogStore = new AtomicReference<>();
 
@@ -39,7 +40,8 @@ public final class LanceConnector implements Connector {
         this.authority = java.util.Objects.requireNonNull(authority);
         this.materializationSourceProvider = authority.map(sourceAuthority ->
                 new LanceMaterializationSourceProvider(catalog, sourceAuthority));
-        splits = new LanceSplitManager(controlPlane, this::store, catalog, warehouse);
+        snapshots = new LanceSnapshotResolver(this::store, controlPlane, catalog, warehouse);
+        splits = new LanceSplitManager(controlPlane, snapshots);
     }
 
     @Override
@@ -72,7 +74,8 @@ public final class LanceConnector implements Connector {
     }
     @Override public ConnectorMetadata getMetadata(ConnectorSession session) {
         // A stateless view borrows the same process-owned catalog and commit listener.
-        return new LanceMetadata(catalog, warehouse, this::store, controlPlane, commitNotifications::current);
+        return new LanceMetadata(catalog, warehouse, this::store, controlPlane,
+                commitNotifications::current, snapshots);
     }
     @Override public ConnectorSplitManager getSplitManager() { return splits; }
     @Override public ConnectorOutputHandleCodec getOutputHandleCodec() {

@@ -1,0 +1,134 @@
+"""Actual HTTPS Dataset version metadata contract, independent of Arrow."""
+
+from dataclasses import FrozenInstanceError, replace
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import unittest
+
+from pangrova import Client, ProtocolError, RequestError
+from pangrova.dataset import DatasetRangeExpired, DatasetSourceVersion
+from pangrova.dataset_client import (
+    get_dataset_version_status, get_materialized_dataset_manifest, get_snapshot_dataset_manifest,
+)
+from test_client import CoordinatorFixture, coordinator
+
+
+def _version():
+    return {
+        "catalog": "lake", "schema": "training", "name": "samples", "version": 7,
+        "state": "PUBLISHING", "generation": None, "manifestSha256": None,
+        "schemaSha256": "a" * 64, "columns": ["id"], "splitRowCounts": None,
+        "orderVersion": None, "epoch": None, "retentionUntilEpochMs": 1893456000000,
+        "jobId": None, "readStrategy": "SNAPSHOT", "readCapability": "SNAPSHOT_SQL",
+        "sourceVersions": [
+            {"sourceId": "lake.raw.a", "format": "ICEBERG", "snapshot": "9007199254740993"},
+            {"sourceId": "lance_schema.db.records", "format": "LANCE", "snapshot": "1"},
+        ],
+    }
+
+
+class DatasetVersionMetadataTest(unittest.TestCase):
+    def setUp(self):
+        tls = Path(__file__).resolve().parents[3] / (
+            "pangrova-testing/pangrova-testing-integration-tests/src/test/resources/shuffle-fixture/tls")
+        self.cert = str(tls / "localhost-cert.pem")
+        self.key = str(tls / "localhost-key.pem")
+
+    def _fixture(self, payload, code=200):
+        fixture = CoordinatorFixture()
+
+        def response(method, path, body):
+            self.assertEqual(method, "GET")
+            self.assertEqual(path, "/v1/training-datasets/lake/training/samples/versions/7")
+            self.assertIsNone(body)
+            return code, payload
+
+        fixture.override = response
+        return fixture
+
+    def _status(self, payload, code=200):
+        fixture = self._fixture(payload, code)
+        with coordinator(fixture, (self.cert, self.key)) as url:
+            with Client(url, token="metadata-fixture-token", ca_file=self.cert) as client:
+                return get_dataset_version_status(client, "lake", "training", "samples", 7)
+
+    def test_exact_immutable_lineage_without_fabricated_read_admission(self):
+        payload = _version()
+        fixture = self._fixture(payload)
+        with coordinator(fixture, (self.cert, self.key)) as url:
+            with Client(url, token="metadata-fixture-token", ca_file=self.cert) as client:
+                status = get_dataset_version_status(client, "lake", "training", "samples", 7)
+                self.assertEqual(status.source_versions, (
+                    DatasetSourceVersion("lake.raw.a", "ICEBERG", "9007199254740993"),
+                    DatasetSourceVersion("lance_schema.db.records", "LANCE", "1"),
+                ))
+                self.assertEqual(status.state, "PUBLISHING")
+                self.assertIsNone(status.manifest_sha256)
+                self.assertEqual(status.retention_until, datetime(2030, 1, 1, tzinfo=timezone.utc))
+                with self.assertRaises(FrozenInstanceError):
+                    status.source_versions[0].snapshot = "2"
+                copied = list(status.source_versions)
+                derived = replace(status, source_versions=copied)
+                copied.clear()
+                self.assertEqual(derived.source_versions, status.source_versions)
+                with self.assertRaises(ValueError):
+                    replace(status, source_versions=(status.source_versions[0], status.source_versions[0]))
+                with self.assertRaisesRegex(ProtocolError, "not published"):
+                    get_snapshot_dataset_manifest(client, "lake", "training", "samples", 7)
+        self.assertEqual(len(fixture.requests), 2)
+        self.assertTrue(all(request[2]["Authorization"] == "Bearer metadata-fixture-token"
+                            for request in fixture.requests))
+
+    def test_legacy_version_absence_is_unknown_and_materialized_helper_unchanged(self):
+        payload = _version()
+        payload.pop("sourceVersions")
+        payload.update(state="PUBLISHED", generation="generation", manifestSha256="b" * 64,
+                       splitRowCounts={"all": 3}, orderVersion="artifact-manifest-order-v1",
+                       epoch=0, jobId="job", readStrategy="MATERIALIZED", readCapability="MATERIALIZED_RANGE")
+        fixture = self._fixture(payload)
+        with coordinator(fixture, (self.cert, self.key)) as url:
+            with Client(url, token="metadata-fixture-token", ca_file=self.cert) as client:
+                status = get_dataset_version_status(client, "lake", "training", "samples", 7)
+                self.assertIsNone(status.source_versions)
+                manifest = get_materialized_dataset_manifest(client, "lake", "training", "samples", 7)
+                self.assertEqual(manifest.row_count, 3)
+                self.assertEqual(manifest.manifest_sha256, "b" * 64)
+
+    def test_rejects_unbounded_ambiguous_or_physical_source_metadata(self):
+        entries = _version()["sourceVersions"]
+        cases = [
+            None, [], list(reversed(entries)), [entries[0], entries[0]],
+            [{"sourceId": f"lake.raw.t{i:02}", "format": "ICEBERG", "snapshot": "1"} for i in range(17)],
+            [{**entries[0], "snapshot": 9007199254740993}],
+            [{**entries[0], "sourceId": "unqualified"}],
+            [{**entries[0], "format": "x" * 65}],
+            [{**entries[0], "snapshot": "x" * 1025}],
+            [{**entries[0], "sourceId": "a." + "b" * 2048 + ".c"}],
+            [{**entries[0], "opaqueUri": "file:/not-lineage"}],
+            [{**entries[0], "owner": "not-lineage"}],
+        ]
+        for malformed in cases:
+            with self.subTest(malformed=type(malformed).__name__):
+                payload = _version()
+                payload["sourceVersions"] = malformed
+                with self.assertRaises(ProtocolError):
+                    self._status(payload)
+
+    def test_status_is_metadata_even_when_retention_expired_or_access_denied(self):
+        payload = _version()
+        payload.update(state="PUBLISHED", manifestSha256="b" * 64, sourceVersions=payload["sourceVersions"][:1],
+                       retentionUntilEpochMs=int((datetime.now(timezone.utc) - timedelta(days=1)).timestamp() * 1000))
+        fixture = self._fixture(payload)
+        with coordinator(fixture, (self.cert, self.key)) as url:
+            with Client(url, token="metadata-fixture-token", ca_file=self.cert) as client:
+                status = get_dataset_version_status(client, "lake", "training", "samples", 7)
+                self.assertEqual(status.state, "PUBLISHED")
+                self.assertLess(status.retention_until, datetime.now(timezone.utc))
+                with self.assertRaises(DatasetRangeExpired):
+                    get_snapshot_dataset_manifest(client, "lake", "training", "samples", 7)
+        with self.assertRaises(RequestError):
+            self._status({"error_code": "ACCESS_DENIED"}, 403)
+
+
+if __name__ == "__main__":
+    unittest.main()

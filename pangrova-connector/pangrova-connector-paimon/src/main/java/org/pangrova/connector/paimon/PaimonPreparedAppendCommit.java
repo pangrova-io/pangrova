@@ -41,7 +41,9 @@ final class PaimonPreparedAppendCommit implements SnapshotCommit {
     private final Staging staging;
     private final PaimonAppendAuthority.Preparations journal;
     private final CatalogSnapshotCommit transport;
+    private volatile boolean closeRequested;
     private boolean closed;
+    private Throwable closeFailure;
 
     PaimonPreparedAppendCommit(Plan plan, Staging staging, PaimonAppendAuthority.Preparations journal,
             CatalogSnapshotCommit transport) {
@@ -51,7 +53,10 @@ final class PaimonPreparedAppendCommit implements SnapshotCommit {
         this.transport = Objects.requireNonNull(transport);
     }
 
-    @Override public boolean commit(Snapshot snapshot, String branch, List<PartitionStatistics> stats) throws Exception {
+    @Override
+    public synchronized boolean commit(Snapshot snapshot, String branch, List<PartitionStatistics> stats)
+            throws Exception {
+        requireOpen();
         var parent = plan.parent();
         if (!parent.branch().equals(branch) || !plan.fingerprint().equals(snapshot.commitUser())
                 || snapshot.version() != 3 || snapshot.commitKind() != Snapshot.CommitKind.APPEND
@@ -88,7 +93,8 @@ final class PaimonPreparedAppendCommit implements SnapshotCommit {
     }
 
     /** Resolve an uncertain reply from the durable original, not a new SDK candidate, parent, or current object. */
-    boolean retryPrepared() throws Exception {
+    synchronized boolean retryPrepared() throws Exception {
+        requireOpen();
         var prior = journal.restore().orElseThrow(() -> new IllegalStateException("No Paimon prepare to retry"));
         return send(restore(prior));
     }
@@ -116,10 +122,50 @@ final class PaimonPreparedAppendCommit implements SnapshotCommit {
         return transport.commit(sealed.getSnapshot(), plan.parent().branch(), sealed.getStatistics());
     }
 
-    @Override public synchronized void close() throws Exception {
-        if (!closed) {
-            closed = true;
-            transport.close();
+    /** The SDK owns only its borrowed callback. Its quiet close must not own the catalog transport. */
+    synchronized SnapshotCommit borrow() {
+        requireOpen();
+        return new BorrowedCommit(this);
+    }
+
+    private void requireOpen() {
+        if (closeRequested) throw new IllegalStateException("Paimon catalog commit owner is closed");
+    }
+
+    @Override
+    public void close() throws Exception {
+        // Prevent newly admitted calls even while the owning close waits for the entered commit/replay.
+        closeRequested = true;
+        synchronized (this) {
+            if (!closed) {
+                closed = true;
+                try {
+                    transport.close();
+                } catch (Exception | Error failure) {
+                    closeFailure = failure;
+                    throw failure;
+                }
+            } else if (closeFailure != null) {
+                throw new IllegalStateException("Paimon catalog transport cleanup failed", closeFailure);
+            }
         }
+    }
+
+    private static final class BorrowedCommit implements SnapshotCommit {
+        private final PaimonPreparedAppendCommit owner;
+        private boolean closed;
+
+        private BorrowedCommit(PaimonPreparedAppendCommit owner) {
+            this.owner = owner;
+        }
+
+        @Override
+        public synchronized boolean commit(Snapshot snapshot, String branch, List<PartitionStatistics> stats)
+                throws Exception {
+            if (closed) throw new IllegalStateException("Paimon SDK commit callback is closed");
+            return owner.commit(snapshot, branch, stats);
+        }
+
+        @Override public synchronized void close() { closed = true; }
     }
 }

@@ -1,19 +1,24 @@
 package org.pangrova.server.coordinator.http.endpoint.file;
 
+import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.pangrova.common.json.JsonMapperFactory;
 import jakarta.ws.rs.Consumes;
 import jakarta.ws.rs.DELETE;
+import jakarta.ws.rs.DefaultValue;
 import jakarta.ws.rs.GET;
 import jakarta.ws.rs.POST;
 import jakarta.ws.rs.Path;
 import jakarta.ws.rs.PathParam;
 import jakarta.ws.rs.Produces;
+import jakarta.ws.rs.QueryParam;
 import jakarta.ws.rs.container.ContainerRequestContext;
 import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import org.pangrova.coordinator.file.importing.StageImportJobService;
-import org.pangrova.file.api.importing.StageImportManifest;
+import org.pangrova.common.client.stage.StageImportRequest;
 import org.pangrova.security.api.exception.AuthenticationRequiredException;
 import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
@@ -21,10 +26,8 @@ import org.pangrova.security.api.tenant.ResolvedTenantContext;
 import org.pangrova.security.tenant.TenantResolver;
 import org.pangrova.server.coordinator.http.endpoint.AuthenticationFilter;
 
-import java.util.ArrayList;
-import java.util.HashSet;
+import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 import java.util.UUID;
 
 /** Public intent, progress and cancellation for exact version Stage-to-managed FILE imports. */
@@ -32,7 +35,8 @@ import java.util.UUID;
 @Consumes(MediaType.APPLICATION_JSON)
 @Produces(MediaType.APPLICATION_JSON)
 public final class StageImportsResource {
-    private static final Set<String> REQUEST_FIELDS = Set.of("importId", "stageId", "destinationTableId", "paths");
+    private static final ObjectMapper JSON = JsonMapperFactory.create();
+    private static final TypeReference<Map<String, Object>> REQUEST = new TypeReference<>() {};
     private final StageImportJobService service;
     private final TenantResolver tenants;
 
@@ -56,6 +60,18 @@ public final class StageImportsResource {
         return response(Response.ok(service.describe(uuid(id), actor.tenantId(), actor.identity())));
     }
 
+    /** Logical source outcomes only; pages never mint grants or read provider payloads. */
+    @GET
+    @Path("/{importId}/sources")
+    public Response describeSources(@PathParam("importId") String id,
+            @QueryParam("offset") @DefaultValue("0") int offset,
+            @QueryParam("limit") @DefaultValue("64") int limit,
+            @Context ContainerRequestContext context) {
+        var actor = actor(context);
+        return response(Response.ok(service.describeSources(uuid(id), actor.tenantId(), actor.identity(),
+                offset, limit)));
+    }
+
     /** Records cancellation intent; an accepted response is not a physical-drain acknowledgement. */
     @DELETE
     @Path("/{importId}")
@@ -64,27 +80,11 @@ public final class StageImportsResource {
         return response(Response.accepted(service.cancel(uuid(id), actor.tenantId(), actor.identity())));
     }
 
-    static StageImportJobService.Request parse(JsonNode body) {
-        if (body == null || !body.isObject()) throw new IllegalArgumentException("Stage import request required");
-        var actual = new HashSet<String>();
-        body.fieldNames().forEachRemaining(actual::add);
-        if (!actual.equals(REQUEST_FIELDS) || !body.get("paths").isArray()
-                || body.get("paths").isEmpty() || body.get("paths").size() > StageImportManifest.MAX_SOURCES) {
-            throw new IllegalArgumentException("Stage import needs exact bounded request fields");
+    static StageImportRequest parse(JsonNode body) {
+        if (body == null || !body.isObject()) {
+            throw new IllegalArgumentException("Stage import requires one typed source selection");
         }
-        var paths = new ArrayList<String>();
-        body.get("paths").forEach(path -> {
-            if (!path.isTextual()) throw new IllegalArgumentException("Stage path must be text");
-            paths.add(path.textValue());
-        });
-        return new StageImportJobService.Request(uuid(text(body, "importId")), uuid(text(body, "stageId")),
-                uuid(text(body, "destinationTableId")).toString(), paths);
-    }
-
-    private static String text(JsonNode body, String name) {
-        var value = body.get(name);
-        if (!value.isTextual()) throw new IllegalArgumentException("Stage identity must be text");
-        return value.textValue();
+        return StageImportRequest.fromWire(JSON.convertValue(body, REQUEST));
     }
 
     private static UUID uuid(String value) {

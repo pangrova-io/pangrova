@@ -35,6 +35,7 @@ class LanceSplitManagerTest extends org.pangrova.testing.testkit.ContainerTestBa
             fragments.add(sdk.write(input, actual));
         }
         var accepted = sdk.accept(allocation, sdk.prepare(allocation, fragments));
+        var original = accepted;
         for (long base = 1; base < 7; base++) {
             var appendInput = LancePgSdkTestInputs.stream(warehouse, "pinned-append-" + base, (int) base);
             var append = sdk.allocate(appendInput, uri, "pinned-append-" + base,
@@ -57,13 +58,76 @@ class LanceSplitManagerTest extends org.pangrova.testing.testkit.ContainerTestBa
         assertThat(DataSplitProtoCodec.fileDetail(proto).getScanPartition().getPartitionId()).isEqualTo(42);
         assertThat(DataSplitProtoCodec.fileDetail(proto).getScanPartition().getAcceptedSnapshot()).isEqualTo(accepted);
         assertThat(proto.getCatalog()).isEqualTo(catalog);
-        assertThat(proto.getStartOffset()).isZero(); assertThat(proto.getLength()).isZero();
+        assertThat(proto.getStartOffset()).isZero();
+        assertThat(proto.getLength()).isZero();
+        verifyRetainedEnumeration(fixture, sdk, pinned, original, catalog, warehouse.toString());
         assertThat(new LancePartitionSplitSource(empty, session("tenant-a"), Optional.empty(), null).isFinished()).isTrue();
         var manager = new LanceSplitManager(Optional.empty(), () -> fixture.store(), empty.catalog(), warehouse.toString());
         assertThatThrownBy(() -> manager.getSplits(ConnectorTransactionHandle.empty(), session("tenant-b"), pinned,
                 DynamicFilter.ALL, Constraint.EMPTY)).isInstanceOf(SecurityException.class);
         assertThatThrownBy(() -> manager.getSplits(ConnectorTransactionHandle.empty(), session("tenant-a"), pinned,
                 DynamicFilter.ALL, Constraint.EMPTY)).isInstanceOf(IllegalStateException.class).hasMessageContaining("Native control");
+    }
+
+    private static void verifyRetainedEnumeration(LanceManagedSourceFixture fixture, LanceNativeSdkFixture sdk,
+            LanceTableHandle pinned, org.pangrova.protocol.v2.AcceptedSourceSnapshotRef original,
+            org.pangrova.protocol.v2.CatalogExecutionBinding catalog, String warehouse) {
+        // The accepted historical numeric version and its persisted physical row count survive newer heads.
+        var historical = fixture.store().loadSnapshot((LanceTableHandle) pinned.withTimeTravelSnapshot("1"));
+        var held = org.pangrova.connector.api.index.SnapshotPinOwner.forTrainingDataset("a".repeat(64));
+        var key = LanceCatalogStore.state(historical.table()).key();
+        var identity = historical.table().tableIdentity().orElseThrow();
+        var retained = fixture.authority().pinRetainedSnapshot(key, 1, identity, held);
+        assertThat(retained.reference().membershipId()).isEqualTo(original.getMembershipId());
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var scan = LancePartitionSplitSourceTest.control((reference, after, limit) -> {
+            calls.incrementAndGet();
+            try {
+                var result = sdk.scanPage(org.pangrova.protocol.source.SourceSnapshotCodec.encode(reference, catalog),
+                        after, limit);
+                return new NativeDatasetScanPage(result.getVersion(),
+                        result.getManifestSha256().getDigest().toByteArray(),
+                        result.getPhysicalSchemaSha256().getDigest().toByteArray(), catalog.toByteArray(),
+                        result.getTotalPartitions(), result.getPartitionsList().stream().map(partition ->
+                                new NativeDatasetScanPage.Partition(partition.getPartitionId(), partition.getPhysicalRows()))
+                                .toList(), result.getHasMore() ? java.util.OptionalLong.of(result.getNextPartitionId())
+                                        : java.util.OptionalLong.empty());
+            } catch (Exception failure) {
+                throw new IllegalStateException("Actual retained SDK enumeration failed", failure);
+            }
+        });
+        var connector = new LanceConnector(pinned.catalog(), warehouse, Map.of(),
+                Optional.of(scan), Optional.of(fixture.authority()));
+        var actor = session("tenant-a");
+        var metadata = connector.getMetadata(actor);
+        var selected = metadata.bindRead(actor, historical.table());
+        assertThat(selected.statistics().sourceWorkUnits()).isEqualTo(43);
+        int before = calls.get();
+        var historicalSplits = connector.getSplitManager().getBoundSplits(ConnectorTransactionHandle.empty(), actor,
+                metadata, selected, DynamicFilter.ALL, Constraint.EMPTY,
+                org.pangrova.connector.api.metadata.SplitPlanningBudget.standard());
+        try {
+            assertThat(calls).hasValue(before + 1);
+            var ids = new java.util.HashSet<Long>();
+            long rows = 0;
+            while (!historicalSplits.isFinished()) {
+                var next = historicalSplits.getNextBatch(16);
+                assertThat(next).hasSizeLessThanOrEqualTo(16);
+                for (var item : next) {
+                    var member = (LanceDataSplit) item;
+                    assertThat(member.snapshot().membershipId()).isEqualTo(original.getMembershipId());
+                    assertThat(ids.add(member.partition().id())).isTrue();
+                    rows = Math.addExact(rows, member.partition().physicalRows());
+                }
+            }
+            assertThat(ids).hasSize(43);
+            assertThat(rows).isEqualTo(historical.table().rowCount()).isEqualTo(43 * 9L);
+        } finally {
+            historicalSplits.close();
+            fixture.authority().unpinRetainedSnapshot(key, 1, identity, held);
+        }
+        assertThatThrownBy(() -> fixture.authority().validateRetainedSnapshot(key, 1, identity, held))
+                .isInstanceOf(IllegalStateException.class);
     }
 
     static ConnectorSession session(String tenant) {

@@ -7,6 +7,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import org.pangrova.materialization.api.domain.ScheduleClaim;
 import org.pangrova.materialization.api.domain.AttemptId;
 import org.pangrova.materialization.api.domain.CommandId;
 import org.pangrova.materialization.api.domain.DefinitionRevision;
@@ -76,6 +77,7 @@ final class MaterializationAttemptExecutor {
             Map<String, String> sessionProperties,
             CommandId commandId,
             TriggerKind trigger,
+            Optional<ScheduleClaim> scheduleClaim,
             RefreshResolution resolution) {
         Instant now = ports.clock().now();
         MaterializationId object = header.id();
@@ -88,7 +90,7 @@ final class MaterializationAttemptExecutor {
         ExecutionFence fence = ports.leases().issueExecutionFence(object, executionLease);
         ports.fences().requireValid(fence, now);
 
-        RefreshAttempt attempt = RefreshAttempt.reserve(attemptId, header, definition, requester,
+        RefreshAttempt attempt = RefreshAttempt.reserve(attemptId, commandId, header, definition, requester,
                 new RefreshAttempt.AttemptScope(baseGeneration, kind, sourceVector, trigger,
                         fence, candidate), now);
         Generation generation = Generation.candidate(
@@ -101,7 +103,7 @@ final class MaterializationAttemptExecutor {
                         now.plus(sourcePinTtl)))
                 .toList();
         ports.repository().reserveAttempt(attempt, generation, pins, capability,
-                header.revision(), MaterializationEvents.of(MaterializationEventType.ATTEMPT_RESERVED,
+                scheduleClaim, MaterializationEvents.of(MaterializationEventType.ATTEMPT_RESERVED,
                         object, requester, definition.definer(), commandId, Optional.of(attemptId),
                         Optional.of(generationId), "trigger=" + trigger + ", kind=" + kind, now));
 
@@ -147,7 +149,7 @@ final class MaterializationAttemptExecutor {
         ExecutionResult result;
         try {
             result = ports.execution().execute(new ExecutionRequest(
-                    attempt, definition, capability, sessionProperties, Optional.of(plan)));
+                    attempt, definition, capability, sessionProperties, Optional.of(plan), held));
         } catch (RuntimeException failure) {
             quarantine(attempt, generation, failure);
             releasePins(held, attemptId, baseReader, failure);
@@ -167,8 +169,8 @@ final class MaterializationAttemptExecutor {
             ports.verifiers().verify(
                     new PublicationVerification(committedGeneration, committed, result.evidence()));
             PublicationResult published = ports.repository().publish(
-                    new PublishCommand(object, header.revision(), committedGeneration, committed,
-                            result.evidence(), fence, commandId),
+                    new PublishCommand(object, committedGeneration, committed,
+                            result.evidence(), fence),
                     MaterializationEvents.of(MaterializationEventType.GENERATION_PUBLISHED, object,
                             requester, definition.definer(), commandId, Optional.of(attemptId),
                             Optional.of(generationId), rowsMessage(result), committedAt));

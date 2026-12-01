@@ -96,7 +96,10 @@ class NativeInitialIndexRecoveryIntegrationTest {
             Instant admitted = Instant.now().minusSeconds(60).truncatedTo(java.time.temporal.ChronoUnit.MICROS);
             var descriptor = new IndexDescriptor(INDEX, INDEX, "cat", "db", "items", List.of("body"),
                     IndexType.INVERTED, Map.of("algorithm", "BM25"), IndexState.BUILDING, null, 0,
-                    snapshot, null, admitted, admitted, TENANT);
+                    snapshot, null, admitted, admitted, TENANT)
+                    .withSourceSchemaFingerprint(org.pangrova.indexing.api.descriptor.IndexSchemaFingerprint.of(
+                            List.of("body"),
+                            org.pangrova.connector.iceberg.type.IcebergTypeMapper.toPangrovaColumns(table.schema())));
             String attempt = UUID.randomUUID().toString();
             var old = new SnapshotPinOwner(INDEX, 0, attempt);
             boolean legacyPin = evidence == InitialEvidence.LEGACY_PIN_INTENT || evidence == InitialEvidence.REVOKED_PIN;

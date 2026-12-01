@@ -87,7 +87,7 @@ class ScheduleTest {
     void failureIncrementsBackoffCounterAndReleasesTheLease() {
         Schedule schedule = Schedule.scheduled(OBJECT, LAG, NOW)
                 .claim("scheduler-1", NOW, Duration.ofSeconds(30))
-                .recordFailure(NOW.plusSeconds(40));
+                .recordFailure(NOW.plusSeconds(40), 3);
 
         assertThat(schedule.consecutiveFailures()).isEqualTo(1);
         assertThat(schedule.nextDueAt()).contains(NOW.plusSeconds(40));

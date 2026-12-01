@@ -1,9 +1,13 @@
 package org.pangrova.coordinator.query.execution.split;
 
+import org.pangrova.execution.authority.MaterializationScanScope;
+import java.util.Optional;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.function.Consumer;
 
 import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
 import org.pangrova.common.enums.PangrovaErrorCode;
@@ -13,6 +17,7 @@ import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.metadata.api.catalog.CatalogHandle;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.planner.analysis.SplitSourceDescriptor;
+import org.pangrova.planner.metadata.catalog.PlanningRelationAuthority;
 import org.pangrova.protocol.index.IndexEvalHintProtoCodec;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.transaction.ConnectorTransactionHandle;
@@ -47,6 +52,7 @@ public final class SplitFetcher {
     /** Maximum number of splits per stage to prevent unbounded memory growth. */
     private static final int MAX_SPLITS_PER_STAGE = SplitPlanningBudget.DEFAULT_MAX_SPLITS;
     private static final int SPLIT_BATCH_SIZE = 1000;
+    private static final int VISITOR_BATCH_SIZE = 64;
 
     private SplitFetcher() {}
 
@@ -59,26 +65,45 @@ public final class SplitFetcher {
             List<SplitSourceDescriptor> sources, CatalogRegistry registry,
             Map<String, Long> snapshotOverrides, List<String> queryOutputColumns,
             QuerySession context, FileGranularity fileGranularity) {
-        if (sources.isEmpty()) {
-            return List.of();
-        }
+        if (sources.isEmpty()) return List.of();
+        List<ConnectorSplit> allSplits = new ArrayList<>();
+        enumerate(sources, registry, snapshotOverrides, queryOutputColumns, context, fileGranularity,
+                SplitSink.collecting(allSplits), context.snapshotReadFence());
+        return allSplits;
+    }
+
+    /**
+     * Synchronously visit the same admitted split stream in small batches without retaining an additional
+     * raw split list. A visitor failure aborts enumeration and closes its owner; no partial plan is returned.
+     * A caller must publish any accumulated result only after successful return.
+     */
+    public static void visitRawConnectorSplits(
+            List<SplitSourceDescriptor> sources, CatalogRegistry registry,
+            Map<String, Long> snapshotOverrides, List<String> queryOutputColumns,
+            QuerySession context, FileGranularity fileGranularity, Consumer<ConnectorSplit> visitor) {
+        enumerate(sources, registry, snapshotOverrides, queryOutputColumns, context, fileGranularity,
+                SplitSink.visiting(visitor), context.snapshotReadFence());
+    }
+
+    private static void enumerate(List<SplitSourceDescriptor> sources, CatalogRegistry registry,
+            Map<String, Long> snapshotOverrides, List<String> queryOutputColumns, QuerySession context,
+            FileGranularity fileGranularity, SplitSink sink, Optional<QuerySession.SnapshotReadFence> retainedFence) {
+        if (sources.isEmpty()) return;
         if (registry == null) {
             throw new PangrovaException(PangrovaErrorCode.CONNECTOR_SPLIT_FETCH_FAILED,
                     "Table split enumeration requires a configured catalog registry");
         }
-        Map<List<String>, SplitSourceDescriptor> unique = deduplicateSources(sources);
-        List<ConnectorSplit> allSplits = new ArrayList<>();
+        Map<PlanningRelationAuthority, SplitSourceDescriptor> unique = deduplicateSources(sources);
         long deadlineNanos = deadlineAfter(SPLIT_FETCH_TIMEOUT_MS);
         var stage = new SplitPlanningBudget(deadlineNanos, MAX_SPLITS_PER_STAGE, fileGranularity);
         for (SplitSourceDescriptor desc : unique.values()) {
             requireUninterruptedEnumeration();
-            checkSplitFetchLimits(allSplits.size(), deadlineNanos);
-            fetchConnectorSplits(desc, registry, snapshotOverrides, queryOutputColumns, context, allSplits,
-                    stage);
+            checkSplitFetchLimits(sink.count(), deadlineNanos);
+            fetchConnectorSplits(desc, registry, snapshotOverrides, queryOutputColumns, context, sink,
+                    stage, retainedFence);
         }
         requireUninterruptedEnumeration();
-        checkSplitFetchLimits(allSplits.size(), deadlineNanos);
-        return allSplits;
+        checkSplitFetchLimits(sink.count(), deadlineNanos);
     }
 
     /**
@@ -104,6 +129,17 @@ public final class SplitFetcher {
                 queryOutputColumns, context, fileGranularity);
         LOG.info("event=split_fetch_summary total_splits={}", allSplits.size());
         return toSplitWithPaths(allSplits);
+    }
+
+    /** Exact split enumeration for the separately admitted internal INSERT; never index or latest fallback. */
+    public static List<QuerySplit> fetchAdmittedMaterializationSplits(List<SplitSourceDescriptor> sources,
+            CatalogRegistry registry, List<String> columns, QuerySession session, FileGranularity granularity,
+            MaterializationScanScope scope) {
+        scope.requireSession(session);
+        List<ConnectorSplit> selected = new ArrayList<>();
+        enumerate(sources, registry, session.sourceSnapshots(), columns, session, granularity,
+                SplitSink.collecting(selected), Optional.of(scope.fence()));
+        return toSplitWithPaths(selected);
     }
 
     /**
@@ -142,8 +178,9 @@ public final class SplitFetcher {
     private static void fetchConnectorSplits(
             SplitSourceDescriptor desc, CatalogRegistry registry,
             Map<String, Long> snapshotOverrides, List<String> queryOutputColumns,
-            QuerySession context, List<ConnectorSplit> splits, SplitPlanningBudget stage) {
-        var deployment = context.snapshotReadFence().map(fence -> {
+            QuerySession context, SplitSink sink, SplitPlanningBudget stage,
+            Optional<QuerySession.SnapshotReadFence> retainedFence) {
+        var deployment = retainedFence.map(fence -> {
             var selected = RetainedScanEvidence.require(fence, desc);
             return RetainedCatalogDeployment.open(registry, desc.catalogName(), context.tenantId())
                     .requireExpected(selected.catalogSha256());
@@ -191,11 +228,11 @@ public final class SplitFetcher {
         ConnectorSplitSource source = catalog.getSplitManager().getBoundSplits(
                 ConnectorTransactionHandle.empty(), session, metadata, binding,
                 DynamicFilter.ALL, desc.constraint(),
-                stage.forSource(stage.remainingSplits() - splits.size(), fileGranularity));
-        int previousCount = splits.size();
-        drainSource(source, splits, stage.deadlineNanos(), nativeBinding::bind);
+                stage.forSource(stage.remainingSplits() - sink.count(), fileGranularity));
+        int previousCount = sink.count();
+        drainSource(source, sink, stage.deadlineNanos(), nativeBinding::bind);
         deployment.ifPresent(RetainedCatalogDeployment::verifyCurrent);
-        LOG.debug("event=splits_fetched table={} splitCount={}", desc.qualifiedName(), splits.size() - previousCount);
+        LOG.debug("event=splits_fetched table={} splitCount={}", desc.qualifiedName(), sink.count() - previousCount);
     }
 
     private static ConnectorTableHandle applySnapshotOverride(
@@ -214,11 +251,11 @@ public final class SplitFetcher {
         return handle.withTimeTravelSnapshot(Long.toString(snapshotId));
     }
 
-    private static Map<List<String>, SplitSourceDescriptor> deduplicateSources(
+    private static Map<PlanningRelationAuthority, SplitSourceDescriptor> deduplicateSources(
             List<SplitSourceDescriptor> sources) {
-        LinkedHashMap<List<String>, SplitSourceDescriptor> unique = new LinkedHashMap<>();
+        LinkedHashMap<PlanningRelationAuthority, SplitSourceDescriptor> unique = new LinkedHashMap<>();
         for (SplitSourceDescriptor desc : sources) {
-            var key = List.of(desc.catalogName(), desc.schemaName(), desc.tableName());
+            var key = desc.relationAuthority();
             var existing = unique.get(key);
             if (existing != null && (!existing.readBinding().equals(desc.readBinding())
                     || !existing.tableColumns().equals(desc.tableColumns()))) {
@@ -230,9 +267,7 @@ public final class SplitFetcher {
             } else if (unique.get(key).constraint() != Constraint.EMPTY) {
                 // Clear constraint on duplicates to avoid pruning splits
                 // that other branches need
-                unique.put(key, new SplitSourceDescriptor(
-                        desc.catalogName(), desc.schemaName(), desc.tableName(),
-                        Constraint.EMPTY, desc.tableColumns(), desc.readBinding()));
+                unique.put(key, desc.withConstraint(Constraint.EMPTY));
             }
         }
         return unique;
@@ -240,8 +275,9 @@ public final class SplitFetcher {
 
     private static ConnectorTableHandle resolveTableHandle(
             CatalogHandle catalog, ConnectorSession session, SplitSourceDescriptor desc) {
-        SchemaTableName stn = new SchemaTableName(desc.schemaName(), desc.tableName());
-        ConnectorTableHandle handle = catalog.getMetadata(session).getTableHandle(session, stn);
+        var base = desc.relationAuthority().base();
+        SchemaTableName stn = new SchemaTableName(base.schema(), base.table());
+        ConnectorTableHandle handle = catalog.getMetadata(session).getPhysicalTableHandle(session, stn);
         if (handle == null) {
             throw new PangrovaException(PangrovaErrorCode.CONNECTOR_TABLE_NOT_FOUND,
                     "Table not found: " + desc.qualifiedName()
@@ -263,26 +299,100 @@ public final class SplitFetcher {
 
     static void drainSource(ConnectorSplitSource source, List<ConnectorSplit> splits, long deadlineNanos,
                             java.util.function.UnaryOperator<ConnectorSplit> bind) {
+        drainSource(source, SplitSink.collecting(splits), deadlineNanos, bind);
+    }
+
+    static void visitSource(ConnectorSplitSource source, long timeoutMs, Consumer<ConnectorSplit> visitor) {
+        drainSource(source, SplitSink.visiting(visitor), deadlineAfter(timeoutMs),
+                java.util.function.UnaryOperator.identity());
+    }
+
+    /**
+     * Visits a caller-owned bound source under its exact connector budget. The caller must only publish
+     * its accumulated result after this method succeeds, and must not close the source again.
+     */
+    public static void visitBoundSource(ConnectorSplitSource source, SplitPlanningBudget budget,
+            java.util.function.UnaryOperator<ConnectorSplit> bind, Consumer<ConnectorSplit> visitor) {
+        drainSource(source, SplitSink.visiting(visitor, budget.remainingSplits()), budget.deadlineNanos(), bind);
+    }
+
+    private static final class SplitSink {
+        private final Consumer<ConnectorSplit> target;
+        private final int batchSize;
+        private final int maxSplits;
+        private final boolean perItemLimits;
+        private int count;
+
+        private SplitSink(Consumer<ConnectorSplit> target, int batchSize, int count, boolean perItemLimits,
+                int maxSplits) {
+            this.target = Objects.requireNonNull(target);
+            this.batchSize = batchSize;
+            this.count = count;
+            this.perItemLimits = perItemLimits;
+            this.maxSplits = maxSplits;
+        }
+
+        static SplitSink collecting(List<ConnectorSplit> target) {
+            return new SplitSink(target::add, SPLIT_BATCH_SIZE, target.size(), false, MAX_SPLITS_PER_STAGE);
+        }
+
+        static SplitSink visiting(Consumer<ConnectorSplit> visitor) {
+            return visiting(visitor, MAX_SPLITS_PER_STAGE);
+        }
+
+        static SplitSink visiting(Consumer<ConnectorSplit> visitor, int maxSplits) {
+            return new SplitSink(visitor, VISITOR_BATCH_SIZE, 0, true, maxSplits);
+        }
+
+        int count() { return count; }
+        int requestedBatchSize() {
+            return (int) Math.min(batchSize, (long) maxSplits - count + 1);
+        }
+
+        void checkLimits(long splitCount, long deadline) {
+            checkSplitFetchLimits(splitCount, deadline, maxSplits);
+        }
+
+        void checkItem(long deadline) {
+            if (perItemLimits) {
+                requireUninterruptedEnumeration();
+                checkLimits(count, deadline);
+            }
+        }
+
+        void accept(ConnectorSplit split) {
+            target.accept(split);
+            count++;
+        }
+    }
+
+    private static void drainSource(ConnectorSplitSource source, SplitSink sink, long deadlineNanos,
+            java.util.function.UnaryOperator<ConnectorSplit> bind) {
         Throwable primaryFailure = null;
         try {
             while (true) {
                 requireUninterruptedEnumeration();
-                checkSplitFetchLimits(splits.size(), deadlineNanos);
+                sink.checkLimits(sink.count(), deadlineNanos);
                 boolean finished = source.isFinished();
                 requireUninterruptedEnumeration();
-                checkSplitFetchLimits(splits.size(), deadlineNanos);
+                sink.checkLimits(sink.count(), deadlineNanos);
                 if (finished) break;
 
                 // Allow an EOF probe at the exact cap without retaining another split.
-                int requested = Math.min(SPLIT_BATCH_SIZE, MAX_SPLITS_PER_STAGE - splits.size() + 1);
+                int requested = sink.requestedBatchSize();
                 List<ConnectorSplit> batch = source.getNextBatch(requested);
                 requireUninterruptedEnumeration();
-                checkSplitFetchLimits((long) splits.size() + batch.size(), deadlineNanos);
+                sink.checkLimits((long) sink.count() + batch.size(), deadlineNanos);
                 if (batch.size() > requested) {
                     throw new PangrovaException(PangrovaErrorCode.CONNECTOR_SPLIT_FETCH_FAILED,
                             "Connector produced " + batch.size() + " splits for a request of " + requested);
                 }
-                for (ConnectorSplit split : batch) splits.add(bind.apply(split));
+                for (ConnectorSplit split : batch) {
+                    sink.checkItem(deadlineNanos);
+                    var bound = bind.apply(split);
+                    sink.checkItem(deadlineNanos);
+                    sink.accept(bound);
+                }
             }
         } catch (RuntimeException | Error failure) {
             primaryFailure = failure;
@@ -291,7 +401,7 @@ public final class SplitFetcher {
             closeSource(source, primaryFailure);
         }
         requireUninterruptedEnumeration();
-        checkSplitFetchLimits(splits.size(), deadlineNanos);
+        sink.checkLimits(sink.count(), deadlineNanos);
     }
 
     private static void requireUninterruptedEnumeration() {
@@ -324,14 +434,18 @@ public final class SplitFetcher {
      * Throws instead of silently returning partial results.
      */
     public static void checkSplitFetchLimits(long splitCount, long deadlineNanos) {
+        checkSplitFetchLimits(splitCount, deadlineNanos, MAX_SPLITS_PER_STAGE);
+    }
+
+    private static void checkSplitFetchLimits(long splitCount, long deadlineNanos, int maxSplits) {
         if (System.nanoTime() - deadlineNanos >= 0) {
             throw new PangrovaException(PangrovaErrorCode.CONNECTOR_SPLIT_FETCH_TIMEOUT,
                     "Split enumeration timed out with " + splitCount + " splits fetched");
         }
-        if (splitCount > MAX_SPLITS_PER_STAGE) {
+        if (splitCount > maxSplits) {
             throw new PangrovaException(PangrovaErrorCode.CONNECTOR_SPLIT_LIMIT_REACHED,
                     "Split enumeration exceeded limit: " + splitCount
-                            + " splits (max=" + MAX_SPLITS_PER_STAGE + ")");
+                            + " splits (max=" + maxSplits + ")");
         }
     }
 

@@ -1,6 +1,9 @@
 package org.pangrova.persistence.indexing.postgresql.metadata;
 
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.metadata.testinfra.GenerationAuthorityFixtures;
 import org.pangrova.metadata.testinfra.TableWriteAuthorityFixture;
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
 
 import org.pangrova.persistence.indexing.postgresql.build.JdbcIndexBuildClaimRepository;
 import java.lang.reflect.InvocationTargetException;
@@ -11,6 +14,7 @@ import java.sql.SQLException;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.IntStream;
 import javax.sql.DataSource;
@@ -34,6 +38,7 @@ import static org.assertj.core.api.Assertions.catchThrowableOfType;
 
 class JdbcIndexSelectionsTest {
     private static final String OWNER = "mapping-test-owner";
+    private static final String BUILDER = "mapping-builder";
     private static final String SPECIAL = "x'); DROP TABLE index_descriptors; -- ,{}\\\"中文";
     private DataSource dataSource;
     private JdbcIndexMetadataStore store;
@@ -42,14 +47,17 @@ class JdbcIndexSelectionsTest {
     void setUp() throws SQLException {
         dataSource = SharedPostgresContainer.migratedDataSource("index_selections");
         store = new JdbcIndexMetadataStore(dataSource, TableWriteAuthorityFixture.create()::requireCurrent);
+        var source = new QualifiedTableName("catalog", "schema", "table");
+        GenerationAuthorityFixtures.provision(dataSource, "tenant", BUILDER,
+                DeferredAuthorizationScope.raw(source, Set.of(SPECIAL), source));
     }
 
     @Test
     void descriptorSelectionsBindLiteralValuesAndPreserveStateAndTenantScope() {
-        store.registerIndex(descriptor(SPECIAL, "tenant", IndexState.READY));
-        store.registerIndex(descriptor("stale", "tenant", IndexState.STALE));
-        store.registerIndex(descriptor("building", "tenant", IndexState.BUILDING));
-        store.registerIndex(descriptor("foreign", "other", IndexState.READY));
+        store.registerIndex(descriptor(SPECIAL, "tenant", IndexState.READY, IndexType.VECTOR));
+        store.registerIndex(descriptor("stale", "tenant", IndexState.STALE, IndexType.VECTOR));
+        store.registerIndex(descriptor("building", "tenant", IndexState.BUILDING, IndexType.VECTOR));
+        store.registerIndex(descriptor("foreign", "other", IndexState.READY, IndexType.VECTOR));
         assertThat(store.findIndexesByIds(List.of(SPECIAL, SPECIAL, "missing"))).containsOnlyKeys(SPECIAL);
         assertThat(store.findIndexesByIds(List.of())).isEmpty();
         assertThat(store.findReadyIndexesForColumns("tenant", "catalog", "schema", "table",
@@ -64,9 +72,9 @@ class JdbcIndexSelectionsTest {
 
     @Test
     void mappingsKeepSnapshotAndExactGenerationSelectionWithLiteralPaths() {
-        store.registerIndex(descriptor("first", "tenant", IndexState.BUILDING));
+        store.registerIndexWithBuildAuthority(descriptor("first", "tenant", IndexState.BUILDING), BUILDER);
         assertThat(new JdbcIndexBuildClaimRepository(dataSource).tryClaim("first", 0, OWNER, Instant.now())).isTrue();
-        store.registerIndex(descriptor("second", "tenant", IndexState.BUILDING));
+        store.registerIndexWithBuildAuthority(descriptor("second", "tenant", IndexState.BUILDING), BUILDER);
         assertThat(new JdbcIndexBuildClaimRepository(dataSource).tryClaim("second", 0, OWNER, Instant.now())).isTrue();
         store.registerIndexFile(OWNER, mapping("first", SPECIAL, 0, "snap'0"));
         store.registerIndexFile(OWNER, mapping("second", SPECIAL, 0, "snap'0"));
@@ -79,50 +87,49 @@ class JdbcIndexSelectionsTest {
         assertThat(new JdbcIndexBuildClaimRepository(dataSource).tryClaim("first", 1, OWNER, Instant.now())).isTrue();
         store.registerIndexFile(OWNER, mapping("first", SPECIAL, 1, "snap'1"));
         assertThat(store.batchGetIndexArtifacts(
-                Map.of("first", new IndexFileSelection(1, "")), List.of(SPECIAL))).isEmpty();
-        store.publishIndexGeneration(new IndexPublicationRequest("first", "first", 1, "snapshot",
-                "VECTOR", new IndexGenerationFormat("pangrova.index-file", 1, 0, "b".repeat(64),
-                "test-writer"), 1, stagingAt, stagingAt.plusSeconds(1)));
+                Map.of("first", new IndexFileSelection(1, "snapshot", "first-source-1")), List.of(SPECIAL))).isEmpty();
+        store.publishIndexGeneration(new IndexPublicationRequest("first", "first-source-1", 1, "snapshot",
+                "BTREE", new IndexGenerationFormat("pangrova.index-file", 1, 0, "b".repeat(64),
+                IndexGenerationFormat.EXACT_SCALAR_SELECTED_SOURCE_WRITER), 1, stagingAt, stagingAt.plusSeconds(1)));
         var artifacts = store.batchGetIndexArtifacts(
-                Map.of("first", new IndexFileSelection(1, ""),
-                        "second", new IndexFileSelection(0, "")), List.of(SPECIAL, SPECIAL));
+                Map.of("first", new IndexFileSelection(1, "snapshot", "first-source-1"),
+                        "second", new IndexFileSelection(0, "snapshot", "second-source-0")), List.of(SPECIAL, SPECIAL));
         assertThat(store.batchGetIndexArtifacts(
-                Map.of("first", new IndexFileSelection(0, "")), List.of(SPECIAL))).isEmpty();
+                Map.of("first", new IndexFileSelection(0, "snapshot", "first-source-0")), List.of(SPECIAL))).isEmpty();
         assertThat(store.batchGetIndexArtifacts(
-                Map.of("first", new IndexFileSelection(1, "wrong-snapshot")), List.of(SPECIAL))).isEmpty();
+                Map.of("first", new IndexFileSelection(1, "wrong-snapshot", "first-source-1")), List.of(SPECIAL))).isEmpty();
         assertThat(artifacts.get("first").get(SPECIAL).generation()).isEqualTo(1);
+        assertThat(artifacts.get("first").get(SPECIAL).snapshotToken()).isEqualTo("snap'1");
         assertThat(artifacts.get("second").get(SPECIAL).generation()).isZero();
-        assertThat(store.batchGetIndexFileMappings(List.of("first", "second"), List.of(SPECIAL), "snap'1"))
-                .containsOnlyKeys("first");
-        assertThat(store.batchGetIndexFileMappings(List.of("first"), List.of(SPECIAL), "absent")).isEmpty();
-        assertThat(store.batchGetIndexFileMappings(List.of("second"), List.of(SPECIAL), null))
-                .isEqualTo(store.batchGetIndexFileMappings(List.of("second"), List.of(SPECIAL)));
-        assertThat(store.batchGetIndexFileMappings(List.of(), List.of(SPECIAL))).isEmpty();
-        assertThat(store.batchGetIndexArtifacts(Map.of("first", new IndexFileSelection(0, "")), List.of()))
-                .isEmpty();
+        assertThat(store.batchGetIndexArtifacts(Map.of("first",
+                new IndexFileSelection(1, "snap'1", "first-source-1")), List.of(SPECIAL))).isEmpty();
+        assertThat(store.batchGetIndexArtifacts(Map.of("first",
+                new IndexFileSelection(1, "snapshot", "wrong-source")), List.of(SPECIAL))).isEmpty();
+        assertThat(store.batchGetIndexArtifacts(Map.of(), List.of(SPECIAL))).isEmpty();
+        assertThat(store.batchGetIndexArtifacts(
+                Map.of("first", new IndexFileSelection(0, "snapshot", "first-source-0")), List.of())).isEmpty();
     }
 
     @Test
     void batchesCountMarkAndCopyOnlySelectedPathsWithoutCrossIndexOrGenerationDeletion() {
-        store.registerIndex(descriptor("first", "tenant", IndexState.BUILDING));
+        store.registerIndexWithBuildAuthority(descriptor("first", "tenant", IndexState.BUILDING), BUILDER);
         assertThat(new JdbcIndexBuildClaimRepository(dataSource).tryClaim("first", 0, OWNER, Instant.now())).isTrue();
-        store.registerIndex(descriptor("second", "tenant", IndexState.BUILDING));
+        store.registerIndexWithBuildAuthority(descriptor("second", "tenant", IndexState.BUILDING), BUILDER);
         assertThat(new JdbcIndexBuildClaimRepository(dataSource).tryClaim("second", 0, OWNER, Instant.now())).isTrue();
         List<String> paths = IntStream.range(0, 1005).mapToObj(i -> SPECIAL + i).toList();
         store.batchRegisterIndexFiles(OWNER, paths.stream().map(path -> mapping("first", path, 0, "snapshot")).toList());
         store.registerIndexFile(OWNER, mapping("second", paths.get(0), 0, "snapshot"));
-        assertThat(store.getIndexFileMappingCounts(List.of("first", "first"), paths)).containsEntry("first", 1005);
-        assertThat(store.batchGetIndexFileMappings(List.of("first"), paths).get("first")).hasSize(1005);
-        assertThat(store.filterUnindexedFiles("first", List.of(paths.get(1004), "missing", "missing")))
-                .containsExactly("missing", "missing");
         store.markOrphanedByDataFiles("first", paths.subList(0, 1001));
         assertThat(store.getIndexFileMappings("first").stream().filter(m -> m.lastVerifiedAt() == 0)).hasSize(1001);
         assertThat(store.getIndexFileMappings("second")).allMatch(m -> m.lastVerifiedAt() == 10000);
         var seeded = store.findIndex("first").orElseThrow();
-        store.publishIndexGeneration(new IndexPublicationRequest("first", "first", 0,
+        store.publishIndexGeneration(new IndexPublicationRequest("first", "first-source-0", 0,
                 seeded.buildSnapshotId(), seeded.indexType().name(),
-                new IndexGenerationFormat("pangrova.index-file", 1, 0, "b".repeat(64), "test-writer"),
+                new IndexGenerationFormat("pangrova.index-file", 1, 0, "b".repeat(64), IndexGenerationFormat.EXACT_SCALAR_SELECTED_SOURCE_WRITER),
                 1005, seeded.updatedAt(), seeded.updatedAt().plusSeconds(1)));
+        var exactSelection = new IndexFileSelection(0, "snapshot", "first-source-0");
+        assertThat(store.batchGetIndexArtifacts(Map.of("first", exactSelection), paths).get("first"))
+                .hasSize(1005);
         var ready = store.findIndex("first").orElseThrow();
         assertThat(store.beginIndexGeneration(ready.indexId(), 1, "snapshot",
                 ready.updatedAt().plusSeconds(1), ready.updatedAt(), ready.state(), ready.generation()))
@@ -140,21 +147,34 @@ class JdbcIndexSelectionsTest {
         assertThat(store.getIndexedDataFilePaths("second", 0)).containsExactly(paths.get(0));
         assertThat(store.getIndexedDataFilePaths("second", 1)).isEmpty();
         assertThat(store.getIndexedDataFilePaths("first", 8)).isEmpty();
-        assertThat(store.getIndexFileMappingCounts(List.of("first"), List.of())).isEmpty();
-        assertThat(store.filterUnindexedFiles("first", List.of())).isEmpty();
         store.markOrphanedByDataFiles("first", List.of());
     }
 
     @Test
+    void unqualifiedWriterCannotSupplyMappingsEvenWhenTheSelectedIdentityMatches() {
+        String id = "unqualified";
+        store.registerIndexWithBuildAuthority(descriptor(id, "tenant", IndexState.BUILDING), BUILDER);
+        assertThat(new JdbcIndexBuildClaimRepository(dataSource).tryClaim(id, 0, OWNER, Instant.now())).isTrue();
+        store.registerIndexFile(OWNER, mapping(id, SPECIAL, 0, "original-object"));
+        var format = new IndexGenerationFormat("pangrova.index-file", 1, 0, "b".repeat(64), "unqualified-writer");
+        store.publishIndexGeneration(new IndexPublicationRequest(id, "selected", 0, "snapshot", "BTREE",
+                format, 1, Instant.EPOCH, Instant.EPOCH.plusSeconds(1)));
+        var selection = new IndexFileSelection(0, "snapshot", "selected");
+        assertThat(store.batchGetIndexArtifacts(Map.of(id, selection), List.of(SPECIAL))).isEmpty();
+        assertThat(store.getIndexedDataFilePaths(id, 0)).containsExactly(SPECIAL);
+        assertThat(store.findActiveIndexGeneration(id)).isPresent();
+    }
+
+    @Test
     void publicationBetweenBatchesDoesNotMixReadSnapshotsOrDuplicateOverlappingPaths() {
-        store.registerIndex(descriptor("idx", "tenant", IndexState.BUILDING));
+        store.registerIndexWithBuildAuthority(descriptor("idx", "tenant", IndexState.BUILDING), BUILDER);
         var claims = new JdbcIndexBuildClaimRepository(dataSource);
         assertThat(claims.tryClaim("idx", 0, OWNER, Instant.now())).isTrue();
         var paths = IntStream.range(0, 1001).mapToObj(i -> "data-" + i).toList();
         store.batchRegisterIndexFiles(OWNER, paths.stream()
                 .map(path -> mapping("idx", path, 0, "original-object")).toList());
-        var format = new IndexGenerationFormat("pangrova.index-file", 1, 0, "b".repeat(64), "test-writer");
-        store.publishIndexGeneration(new IndexPublicationRequest("idx", "idx", 0, "snapshot", "VECTOR",
+        var format = new IndexGenerationFormat("pangrova.index-file", 1, 0, "b".repeat(64), IndexGenerationFormat.EXACT_SCALAR_SELECTED_SOURCE_WRITER);
+        store.publishIndexGeneration(new IndexPublicationRequest("idx", "source-0", 0, "snapshot", "BTREE",
                 format, paths.size(), Instant.EPOCH, Instant.EPOCH.plusSeconds(1)));
         var ready = store.findIndex("idx").orElseThrow();
         var stagingAt = ready.updatedAt().plusSeconds(1);
@@ -165,11 +185,11 @@ class JdbcIndexSelectionsTest {
         var queries = new AtomicInteger();
         DataSource reader = beforeArtifactQuery(() -> {
             if (queries.incrementAndGet() == 2) {
-                store.publishIndexGeneration(new IndexPublicationRequest("idx", "idx", 1, "next", "VECTOR",
+                store.publishIndexGeneration(new IndexPublicationRequest("idx", "source-1", 1, "next", "BTREE",
                         format, paths.size(), stagingAt, stagingAt.plusSeconds(1)));
             }
         });
-        var selected = Map.of("idx", new IndexFileSelection(0, "snapshot"));
+        var selected = Map.of("idx", new IndexFileSelection(0, "snapshot", "source-0"));
         var requested = new java.util.ArrayList<>(paths);
         requested.add(paths.get(0));
         var result = new JdbcIndexFileMappingStore(reader).batchGetIndexArtifacts(selected, requested);
@@ -177,8 +197,11 @@ class JdbcIndexSelectionsTest {
         assertThat(result.get("idx")).hasSize(paths.size());
         assertThat(result.get("idx").values()).allMatch(mapping -> mapping.generation() == 0);
         assertThat(store.batchGetIndexArtifacts(selected, paths)).isEmpty();
-        assertThat(store.batchGetIndexArtifacts(Map.of("idx", new IndexFileSelection(1, "next")), paths)
-                .get("idx")).hasSize(paths.size());
+        assertThat(store.batchGetIndexArtifacts(Map.of("idx", new IndexFileSelection(1, "next", "source-1")),
+                paths).get("idx")).hasSize(paths.size()).allSatisfy((path, mapping) -> {
+                    assertThat(mapping.generation()).isEqualTo(1);
+                    assertThat(mapping.snapshotToken()).isEqualTo("original-object");
+                });
     }
 
     private DataSource beforeArtifactQuery(Runnable action) {
@@ -274,14 +297,19 @@ class JdbcIndexSelectionsTest {
     }
 
     private void publish(String indexId, int generation) {
-        store.publishIndexGeneration(new IndexPublicationRequest(indexId, indexId, generation, "snapshot", "VECTOR",
-                new IndexGenerationFormat("pangrova.index-file", 1, 0, "b".repeat(64), "test-writer"),
-                1, Instant.EPOCH, Instant.EPOCH.plusSeconds(1)));
+        var format = new IndexGenerationFormat("pangrova.index-file", 1, 0, "b".repeat(64),
+                IndexGenerationFormat.EXACT_SCALAR_SELECTED_SOURCE_WRITER);
+        store.publishIndexGeneration(new IndexPublicationRequest(indexId, indexId + "-source-" + generation,
+                generation, "snapshot", "BTREE", format, 1, Instant.EPOCH, Instant.EPOCH.plusSeconds(1)));
     }
 
     private static IndexDescriptor descriptor(String id, String tenant, IndexState state) {
+        return descriptor(id, tenant, state, IndexType.BTREE);
+    }
+
+    private static IndexDescriptor descriptor(String id, String tenant, IndexState state, IndexType type) {
         return new IndexDescriptor(id, "name-" + id, "catalog", "schema", "table", List.of(SPECIAL),
-                IndexType.VECTOR, Map.of(), state, null, 0, "snapshot", "snapshot", Instant.EPOCH, Instant.EPOCH, tenant);
+                type, Map.of(), state, null, 0, "snapshot", "snapshot", Instant.EPOCH, Instant.EPOCH, tenant);
     }
 
     private static IndexFileMapping mapping(String id, String path, int generation, String snapshot) {

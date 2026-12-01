@@ -222,5 +222,34 @@ TEST_F(RetrievalMergeExecutionTest, PhysicalIdentityPreservesDomainsAndFusesOnly
       {"snapshot-a", "object-a"}, {"snapshot-a", "object-b"}, {"snapshot-b", "object-a"}}));
 }
 
+TEST_F(RetrievalMergeExecutionTest, PhysicalRankTiesUseTopNLexicalObjectOrder) {
+  facebook::velox::test::VectorMaker maker(pool_.get());
+  auto batch = maker.rowVector(
+      {"stable_key", "score", "source_id", "payload", std::string(kSourceIdColumnName),
+       std::string(kSourceSnapshotColumnName), std::string(kSourceObjectIdColumnName),
+       std::string(kPhysicalRowPositionColumnName)},
+      {maker.flatVector<std::string>({"same", "same", "same", "same", "same", "same"}),
+       maker.flatVector<double>({0.25, 0.25, 0.25, 5.0, 5.0, 5.0}),
+       maker.flatVector<std::string>({"vector", "vector", "vector", "text", "text", "text"}),
+       maker.flatVector<std::string>({"same", "same", "same", "same", "same", "same"}),
+       maker.flatVector<std::string>({"table", "table", "table", "table", "table", "table"}),
+       maker.flatVector<std::string>({"snap", "snap", "snap", "snap", "snap", "snap"}),
+       maker.flatVector<std::string>({"z", "aa", "a", "a", "z", "aa"}),
+       maker.flatVector<int64_t>({0, 0, 0, 0, 0, 0})});
+  auto values = std::make_shared<facebook::velox::core::ValuesNode>(
+      "physical-tie-candidates", std::vector<RowVectorPtr>{batch}, true);
+  RetrievalMergeConfig config{RetrievalMergeKind::kRrf, 1, 2, {4, 5, 6, 7},
+      {{"vector", pangrova::retrieval::ScoreDirection::kLowerIsBetter, 1.0},
+       {"text", pangrova::retrieval::ScoreDirection::kHigherIsBetter, 1.0}},
+      2, 100, 1024 * 1024, 2, 60, true};
+  auto merge = std::make_shared<RetrievalMergeNode>("physical-tie-merge", std::move(config), values);
+  auto rows = execute(merge);
+  ASSERT_EQ(rows.size(), 2);
+  EXPECT_EQ(rows[0].object, "a");
+  EXPECT_EQ(rows[1].object, "aa");
+  EXPECT_NEAR(rows[0].score, 2.0 / 61.0, 1e-12);
+  EXPECT_NEAR(rows[1].score, 2.0 / 62.0, 1e-12);
+}
+
 }  // namespace
 }  // namespace pangrova::velox::test

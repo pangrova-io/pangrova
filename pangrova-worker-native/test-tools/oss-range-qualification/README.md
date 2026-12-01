@@ -14,7 +14,8 @@ select this provider. No cloud credentials or cloud requests are required.
 Install git, a C++20 compiler, CMake 3+, Ninja, Python 3, OpenSSL, libcurl
 7.85+ development files with TLS and asynchronous DNS, and a compatible
 protoc/C++ protobuf development package. Run `./run.sh` here. The script
-verifies the pinned SDK commit, builds outside the repository, generates C++
+first runs the shared reader-opening lifecycle component (C++20, no SDK or
+protobuf), verifies the pinned SDK commit, builds outside the repository, generates C++
 from the current canonical protocol tree, then compiles the private provider.
 Set `QUALIFY_CACHE`, `CMAKE_BIN`, `NINJA_BIN`, `CXX`, `PROTOC_BIN`,
 `PKG_CONFIG_PATH` or `JOBS` if needed. The GCC warning override applies only
@@ -54,7 +55,12 @@ to the pinned SDK's deprecated libcurl calls, not first-party sources.
   admitted range charges the same task-wide `TaskObjectReadBudget` as
   other Native metadata/payload paths. The provider invokes the shared
   call-start callback immediately before the joined transfer. No separate
-  provider quota is created. The private DWIO `ExactSourceReadFile` owns its
+  provider quota is created. Opening local signer/reader state also enters a
+  zero-byte, no-I/O reservation under both owners, before the factory
+  and until it has returned or its unsuccessful result has been destroyed.
+  Revocation/drain and task cancellation cannot complete while the entered
+  factory still owns credential state; already-expired or revoked openings
+  do not invoke it. The private DWIO `ExactSourceReadFile` owns its
   own existing logical budget boundary; do not nest both admission paths
   for the same read.
 - A range must fit the original object, 8 MiB, caller deadline, authenticated
@@ -107,3 +113,22 @@ resource limits, connection pooling/retry accounting, performance/long-soak,
 and independently proven write/commit/GC semantics are still required
 before public activation. A successful GET does not prove versioned
 overwrite CAS, multipart fencing, retention or deletion authority.
+
+
+The shared call-entry lifecycle probe also runs on its own, without provider
+SDKs, protobuf, or the Native engine build:
+
+```bash
+c++ -std=c++20 -O2 -Wall -Wextra -Werror -I../../src \
+  lease_call_start.cc ../../src/engine/resource/TaskObjectReadBudget.cpp \
+  -pthread -o /tmp/lease-call-start-probe
+/tmp/lease-call-start-probe
+```
+
+From this qualification directory, it exercises the actual task/credential
+owner with ordinary multirange cancellation, expiry, credential rotation and
+joined completion. A call whose start already won before stop/revoke keeps
+its real returned-byte evidence. A subsequent call must win the same owner
+fences before entering the provider. A shared exact range reservation
+authorizes at most one backend call; the task owner also supports serial
+multi-range calls, never overlapping unsettled calls within one attempt.

@@ -138,6 +138,31 @@ TEST_F(ArtifactVectorSearchTest, TraversesNonmatchingBridgesThenReturnsExactElig
   EXPECT_EQ(pool_->usedBytes(), 0);
 }
 
+TEST_F(ArtifactVectorSearchTest, DenseUnorderedLocatorsPreserveExactFilteredNodeIdentity) {
+  auto direct = objects_;
+  const auto locators = directory_ / "dense-unordered.locators";
+  RowLocatorSidecar::writePhysicalRowPositions(
+      locators.string(), std::array<uint64_t, 4>{103, 105, 104, 106});
+  direct[2].set_opaque_uri(locators.string());
+  direct[2].mutable_checksum()->set_digest(digest(locators));
+  auto search = std::make_unique<ArtifactVectorSearch>(direct, 4, bytes_, *resource_, [] {});
+  search->addEligible(104);
+  search->addEligible(105);
+  EXPECT_THROW(search->addEligible(105), std::runtime_error);
+  EXPECT_THROW(search->addEligible(107), std::runtime_error);
+  VectorSearchUsage usage;
+  {
+    auto result = search->search(query_, {2, 4, 4}, usage, [] {});
+    // The source vectors are unchanged: graph ordinals 1 and 2 remain
+    // the exact eligible rows, regardless of physical locator order.
+    EXPECT_EQ(std::vector<uint64_t>(result.begin(), result.end()),
+              (std::vector<uint64_t>{105, 104}));
+  }
+  EXPECT_EQ(usage.rescored, 2);
+  search.reset();
+  EXPECT_EQ(pool_->usedBytes(), 0);
+}
+
 TEST_F(ArtifactVectorSearchTest, EmptyEligibilityIsSuccessfulAndUnderfilledExplorationReportsShortfall) {
   auto search = source();
   VectorSearchUsage empty;

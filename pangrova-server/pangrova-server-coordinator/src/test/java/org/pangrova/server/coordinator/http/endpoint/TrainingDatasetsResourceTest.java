@@ -1,8 +1,25 @@
 package org.pangrova.server.coordinator.http.endpoint;
 
 import org.junit.jupiter.api.Test;
+import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Definition;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.PinState;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadStrategy;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.State;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.coordinator.feature.TrainingDatasetReadService;
+import org.pangrova.coordinator.feature.TrainingDatasetStatementService.SourceVersion;
+import org.pangrova.coordinator.feature.TrainingDatasetStatementService.VersionDescription;
+
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.List;
+import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -50,6 +67,57 @@ class TrainingDatasetsResourceTest {
         assertThat(metadata.splitRowCounts()).containsEntry("all", 3L);
         assertThatThrownBy(() -> metadata.columns().clear()).isInstanceOf(UnsupportedOperationException.class);
         assertThatThrownBy(() -> metadata.splitRowCounts().clear()).isInstanceOf(UnsupportedOperationException.class);
+    }
+
+    @Test
+    void publicLineageWireIsCanonicalBoundedAndContainsNoPhysicalAuthority() throws Exception {
+        var mapper = JsonMapperFactory.create();
+        var metadata = lineageMetadata();
+        var json = mapper.readTree(mapper.writeValueAsBytes(metadata));
+        assertThat(json.get("sourceVersions")).isEqualTo(mapper.readTree("""
+                [{"sourceId":"lake.raw.a","format":"ICEBERG","snapshot":"9007199254740993"},
+                 {"sourceId":"lance_schema.db.records","format":"LANCE","snapshot":"1"}]
+                """));
+        assertThat(json.get("state").asText()).isEqualTo("DEFINED");
+        assertThat(json.get("manifestSha256").isNull()).isTrue();
+        assertThat(json.get("splitRowCounts").isNull()).isTrue();
+        assertThat(json.get("orderVersion").isNull()).isTrue();
+        assertThat(mapper.writeValueAsString(metadata)).doesNotContain(
+                "private-location", "private-uuid", "private-schema", "private-pin");
+        assertThatThrownBy(() -> metadata.sourceVersions().clear()).isInstanceOf(UnsupportedOperationException.class);
+
+        var legacy = new TrainingDatasetsResource.VersionMetadata("lake", "training", "samples", 7,
+                "DEFINED", null, null, "a".repeat(64), List.of("id"), null,
+                "artifact-manifest-order-v1", 0, 1893456000000L, null);
+        assertThat(mapper.readTree(mapper.writeValueAsBytes(legacy)).has("sourceVersions")).isFalse();
+    }
+
+    static TrainingDatasetsResource.VersionMetadata lineageMetadata() {
+        var definition = new Definition(new Key(new TrainingDatasetId("tenant", "lake", "training", "samples"), 7),
+                new Source("lake.raw.a", "9007199254740993", "ICEBERG", "private-uuid",
+                        "file:/private-location", "private-schema"),
+                List.of("id"), Base64.getEncoder().encodeToString(new byte[] {1}),
+                Sha256Digests.sha256Hex(new byte[] {1}), Instant.ofEpochMilli(1893456000000L),
+                "private-pin", ReadStrategy.SNAPSHOT, "a".repeat(64));
+        var version = new Version(definition, State.DEFINED, PinState.ABSENT, Optional.empty(),
+                Optional.empty(), Optional.empty(), Optional.empty());
+        var primary = new SourceVersion("lake.raw.a", "ICEBERG", "9007199254740993");
+        var secondary = new SourceVersion("lance_schema.db.records", "LANCE", "1");
+        var mutable = new ArrayList<>(List.of(primary, secondary));
+        var description = new VersionDescription(version, mutable);
+        mutable.clear();
+        assertThat(description.sourceVersions()).containsExactly(primary, secondary);
+        assertThatThrownBy(() -> new VersionDescription(version, List.of(secondary, primary)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new VersionDescription(version, List.of(primary, primary)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new VersionDescription(version, java.util.Collections.nCopies(17, primary)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new SourceVersion("unqualified", "ICEBERG", "1"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new SourceVersion("lake.raw.a", "ICEBERG", "x".repeat(1025)))
+                .isInstanceOf(IllegalArgumentException.class);
+        return TrainingDatasetsResource.metadata(description);
     }
 
     @Test

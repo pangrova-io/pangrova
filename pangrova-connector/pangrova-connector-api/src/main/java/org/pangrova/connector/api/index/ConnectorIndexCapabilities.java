@@ -1,6 +1,7 @@
 package org.pangrova.connector.api.index;
 
 import org.pangrova.common.api.annotation.Experimental;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 
 import java.util.List;
 import java.util.Optional;
@@ -23,9 +24,73 @@ public interface ConnectorIndexCapabilities {
         return Optional.empty();
     }
 
-    /** Returns the column value reader for extracting column values from data files. */
-    default Optional<ColumnValueReader> getColumnValueReader() {
+    /**
+     * Returns a reader restricted to the requested files of the selected immutable
+     * table snapshot and schema. Complete membership and file facts must be
+     * verified before admitting any reader. No catalog-wide fallback is allowed.
+     */
+    default Optional<ColumnValueReader> getColumnValueReader(
+            ConnectorReadSelection source, List<SnapshotDataFile> requestedFiles) {
         return Optional.empty();
+    }
+
+    /**
+     * Returns the complete physical file inventory of this exact selected scalar
+     * source, after validating its immutable source identity. Empty optional
+     * means unsupported; a present empty list means proven empty inventory.
+     */
+    default Optional<List<SnapshotDataFile>> selectedScalarFiles(ConnectorReadSelection source) {
+        return Optional.empty();
+    }
+
+    /**
+     * Canonical empty-source identity of the same validated physical incarnation
+     * as this selected scalar source. This is owner evidence, not a claim that
+     * the target snapshot is empty. Unknown ownership returns an empty optional.
+     */
+    default Optional<String> emptyScalarSourceIdentity(ConnectorReadSelection source) {
+        return Optional.empty();
+    }
+
+    /**
+     * Whether the selected scalar reader indexes immutable physical file values,
+     * independent of snapshot visibility. Exact file membership and source
+     * ownership still have to be proven before any mapping is reused.
+     */
+    default boolean hasVisibilityIndependentScalarValues(ConnectorReadSelection source) {
+        return false;
+    }
+
+    /**
+     * Proves that the retained physical scalar files have the same value contract
+     * in both exact selected sources. The caller separately proves complete
+     * forward inventory and generation coverage. Unknown semantics deny reuse.
+     */
+    default boolean canReuseScalarMappingValues(ConnectorReadSelection prior, ConnectorReadSelection target,
+            List<SnapshotDataFile> retainedFiles) {
+        return false;
+    }
+
+    /**
+     * Complete inventory-aware forward reuse. Existing connector pairwise
+     * contracts remain conservative; formats with snapshot visibility metadata
+     * can validate it against both complete inventories.
+     */
+    default boolean canReuseScalarMappingValues(ConnectorReadSelection prior, ConnectorReadSelection target,
+            List<SnapshotDataFile> priorFiles, List<SnapshotDataFile> targetFiles,
+            List<SnapshotDataFile> retainedFiles) {
+        return canReuseScalarMappingValues(prior, target, retainedFiles);
+    }
+
+    /**
+     * Stronger qualification for destructive source commits. The retained raw
+     * values must be unchanged and the ordinary selected scan must preserve
+     * snapshot row visibility. Connectors deny this unless explicitly proven.
+     */
+    default boolean canReuseScalarMappingValuesAfterDelete(ConnectorReadSelection prior,
+            ConnectorReadSelection target, List<SnapshotDataFile> priorFiles,
+            List<SnapshotDataFile> targetFiles, List<SnapshotDataFile> retainedFiles) {
+        return false;
     }
 
     /** Returns native index capabilities declared by this connector (L1 layer). */

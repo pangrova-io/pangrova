@@ -316,8 +316,14 @@ unfiltered metadata authority. The engine never falls back between the two.
 Literal-dollar Paimon DESCRIBE is qualified on the direct filesystem catalog
 with `cache-enabled=false`; unqualified SDK wrappers fail closed. Controlled
 metadata relations require a captured base ownership proof, and unsupported
-cases remain closed. This does not enable quoted dollar names in SELECT or
-write statements.
+cases remain closed. SELECT metadata leaves retain their typed physical base
+through compilation, statistics and split selection. The local Paimon and
+Iceberg metadata routes prove the captured physical identity for controlled
+tables; a same-name replacement cannot inherit it. Numeric version selection
+remains explicit for supported metadata kinds (for example Paimon `$files`);
+metadata BRANCH/TAG selectors require a separate exact typed base-ref proof.
+This does not enable quoted dollar names in SELECT or write statements, or
+qualify additional cloud or Native execution paths.
 
 ```python
 with Client(os.environ["PANGROVA_URL"], token=os.environ["PANGROVA_TOKEN"]) as client:
@@ -325,6 +331,7 @@ with Client(os.environ["PANGROVA_URL"], token=os.environ["PANGROVA_TOKEN"]) as c
     print(client.list_schemas("lakehouse"))
     print(client.list_tables(("lakehouse", "analytics")))
     print(client.describe_table(("lakehouse", "analytics"), "events"))
+    print(client.describe_table_extended(("lakehouse", "analytics"), "events"))
 ```
 
 Catalog-only `list_tables(("lakehouse",))` enumerates visible schemas first.
@@ -332,6 +339,9 @@ Optional `pattern`, `schema_pattern` and `table_pattern` use JDBC-style
 case-sensitive `%`, `_` and backslash escape, applied to actual returned
 names. `list_columns(namespace, table, pattern=...)` filters DESCRIBE columns;
 it does not invent JDBC nullability or field identifiers not returned by SQL.
+`describe_table_extended` explicitly requests the three-column extended schema. It returns
+`file_storage` as `MANAGED`, `EXTERNAL` or `None` for ordinary columns; incomplete
+FILE declaration evidence is a query error, not a fabricated ownership mode.
 
 Additional governed metadata methods: `describe_catalog`, `list_views`,
 `list_stages`, `describe_stage`, `list_volumes`, `describe_volume`,
@@ -354,7 +364,7 @@ for arbitrarily large metadata or data queries.
 | Query diagnostics, health | Own query profile JSON/SVG, history, health/liveness | No global unscoped query/task management |
 | JDBC catalog/schema/table/column discovery and patterns | Authorized SQL metadata helpers | No fabricated fields from incomplete legacy REST catalog adapter |
 | CLI SQL file, output, success receipt | Executable Arrow IPC file example | No terminal UI, Java-specific formatter, or multi-statement script parser |
-| Stage/Volume FILE data plane | `FileClient` metadata, bounded listing, conditional range, byte checkpoints and bounded seekable reads, single/content-bound multipart write, exact-version delete, URL grants | Signed Worker data-plane only, explicit TLS and allowed origins; no internal Worker RPC |
+| Stage/Volume FILE data plane | `FileClient` metadata, bounded listing, conditional range, explicit byte checkpoint and seekable reads, single/content-bound multipart write, exact-version delete, URL grants | Signed Worker data-plane only, explicit TLS and allowed origins; bounded binary loader, no internal Worker RPC or historical provider access |
 | Stage imports / versioned Dataset | `StageClient`, Dataset snapshot / materialized range interfaces | Enabled same-revision cohorts and actual server connector limits |
 | Java driver-only interfaces | Not applicable | No JDBC ResultSet scrolling, callable statements, generated keys, batch execution or Java trust-store formats |
 | Unsupported server features | Not emulated | Explicit transactions, persistent SET, incomplete catalog REST CRUD, unqualified OAuth token issuance and unscoped diagnostics are not promoted into SDK APIs |
@@ -372,6 +382,51 @@ Flight dependency is constrained to the tested PyArrow 20 series. A matching
 Java Arrow artifact version is not by itself production-interoperability
 evidence; qualify the supported server and PyArrow build through actual
 distributed smoke and integration runs.
+
+### Select exact Stage import sources
+
+Use a single `StageImportRequest` with a typed source selection: either
+`StageImportRequest.discover_current(..., paths)` or
+`StageImportRequest.expected_exact(..., sources)`. For the exact mode, a
+`StageSource.from_entry(files.metadata(location))` must contain the actual
+immutable provider version, not only an ETag or conditional current version.
+The importer verifies the current authorized source before any physical copy.
+A definite version/size mismatch fails the job without creating its managed
+manifest. Missing or unknown observations remain unresolved. The original
+request and UUID must remain unchanged on reconciliation.
+
+### Observe Stage import outcomes per file
+
+An enabled Stage import job can expose its durable per-source checkpoints without
+opening media, assigning another Worker or minting a FILE reference:
+
+```python
+from pangrova.stage import StageClient
+
+stage = StageClient(client)
+page = stage.source_page(import_id, offset=0, limit=64)
+print(page.status.state, page.next_offset)
+for source in stage.iter_sources(import_id, page_size=64):
+    print(source.relative_path, source.phase, source.size_bytes, source.content_sha256)
+    if source.discovery_failure_code is not None:
+        print("Observed source rejection:", source.discovery_failure_code.value)
+```
+
+Each page and its job status use one consistent metadata snapshot. The explicit
+requested names and zero-based ordinals are immutable, but progress can advance
+between pages. Only `VERIFIED`, `JOINED` and `PUBLISHED` carry content SHA-256 and
+MIME metadata; `PREPARED` is not proof of verified bytes. `PUBLISHED` requires the
+accepted child snapshot and terminal job reconciliation. An aborted job preserves
+the source checkpoints reached before cancellation, without implying individual
+failure, physical drain or deletion. Only a positively observed exact-source
+version/size mismatch exposes a typed `StageDiscoveryFailureCode` on its one
+rejected logical source; other unattempted paths remain pending with null
+failure metadata. If the job becomes terminal during a live traversal, the
+rejected path may have been on a page already consumed. Start a new terminal
+observation to locate it; the iterator does not silently re-read earlier pages.
+The operation rechecks the original
+submitting principal's current tenant, Stage/profile and destination authority;
+it never returns a physical object URI, provider version, or bearer grant.
 
 For authenticated versioned data reads, see
 [Python Dataset reader](python-training.md). For model-free FILE management and

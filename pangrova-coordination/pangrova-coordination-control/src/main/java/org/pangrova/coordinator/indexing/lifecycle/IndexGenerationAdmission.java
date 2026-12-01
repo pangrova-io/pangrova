@@ -12,13 +12,15 @@ import java.util.Optional;
 
 /** Prior-generation provenance that requires full replacement, never reuse or deletion. */
 final class IndexGenerationAdmission {
+    static final String EXACT_SCALAR_SOURCE_REQUIRED = "exact_scalar_source_required";
+
     private IndexGenerationAdmission() {
     }
 
     static Optional<String> incompatibility(IndexDescriptor descriptor, IndexGenerationManifest active) {
         var format = active.format();
-        if (!IndexGenerationFormat.permitsScalarProjection(descriptor, format.writerBuildId())) {
-            return Optional.of("declared_projection_required");
+        if (!IndexGenerationFormat.permitsScalarSource(descriptor, format.writerBuildId())) {
+            return Optional.of(EXACT_SCALAR_SOURCE_REQUIRED);
         }
         if (BuiltInCapabilityIdentifiers.DISKANN_ARTIFACT_FORMAT_ID.equals(format.formatId())) {
             var qualified = BuiltInCapabilityCatalog.diskAnnArtifactFormat();

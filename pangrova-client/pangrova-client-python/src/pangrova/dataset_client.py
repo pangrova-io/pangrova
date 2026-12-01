@@ -14,8 +14,19 @@ from .client import Client, QueryBatchStream
 from .errors import ProtocolError
 from .models import ResultEndpoint, integer, object_value, text
 from .dataset import (
-    DatasetVersionStatus, SnapshotDatasetManifest, MaterializedDatasetManifest, DatasetRangeExpired, DatasetRangeSession, DatasetRangeRequest, DatasetReadError,
-    _check_expiry, _epoch_ms, _projection,
+    DatasetRangeExpired,
+    DatasetRangeRequest,
+    DatasetRangeSession,
+    DatasetReadError,
+    DatasetSourceVersion,
+    DatasetVersionStatus,
+    MaterializedDatasetManifest,
+    SnapshotDatasetManifest,
+    _MAX_SOURCE_VERSIONS,
+    _canonical_source_versions,
+    _check_expiry,
+    _epoch_ms,
+    _projection,
 )
 
 _ORDER_VERSION = "artifact-manifest-order-v1"
@@ -36,6 +47,25 @@ def _version_path(catalog: str, schema: str, name: str, version: int) -> str:
     if type(version) is not int or version <= 0:
         raise ValueError("dataset version must be a positive integer")
     return "/v1/training-datasets/" + "/".join(_component(x) for x in (catalog, schema, name)) + f"/versions/{version}"
+
+
+def _source_versions(response: dict) -> tuple[DatasetSourceVersion, ...] | None:
+    # Older servers did not expose this authorized metadata. Absence is
+    # unknown, not an empty source set or a synthetic scalar version.
+    if "sourceVersions" not in response:
+        return None
+    wire = response["sourceVersions"]
+    if not isinstance(wire, list) or not 1 <= len(wire) <= _MAX_SOURCE_VERSIONS:
+        raise ProtocolError("Dataset source versions must be a bounded nonempty list")
+    try:
+        versions = []
+        for item in wire:
+            if not isinstance(item, dict) or set(item) != {"sourceId", "format", "snapshot"}:
+                raise ValueError("Invalid Dataset source version fields")
+            versions.append(DatasetSourceVersion(item["sourceId"], item["format"], item["snapshot"]))
+        return _canonical_source_versions(versions)
+    except (TypeError, ValueError) as exc:
+        raise ProtocolError("Invalid Dataset source version set") from exc
 
 
 def get_dataset_version_status(client: Client, catalog: str, schema: str, name: str, version: int) -> DatasetVersionStatus:
@@ -84,7 +114,8 @@ def get_dataset_version_status(client: Client, catalog: str, schema: str, name: 
         if state == "PUBLISHED" and (rows is None or generation is None or job is None):
             raise ProtocolError("Published materialization lacks complete generation metadata")
     return DatasetVersionStatus(catalog, schema, name, version, state, strategy, capability, manifest,
-                                schema_digest, columns, retention, rows, order, generation, job)
+                                schema_digest, columns, retention, rows, order, generation, job,
+                                _source_versions(response))
 
 
 def _published(client: Client, catalog: str, schema: str, name: str, version: int) -> DatasetVersionStatus:

@@ -16,6 +16,10 @@ import org.pangrova.common.client.query.QueryStatusResponse;
 import org.pangrova.common.enums.QueryWaitTarget;
 import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.client.query.SubmitQueryRequest;
+import org.pangrova.common.client.query.SqlSessionSelection;
+import org.pangrova.common.client.query.SqlSessionOpenRequest;
+import org.pangrova.common.client.query.SqlSessionRevisionResponse;
+import org.pangrova.common.client.query.SqlSessionIdempotencyKeys;
 import org.pangrova.common.client.query.SubmitQueryResponse;
 import org.pangrova.common.client.enums.CancelOutcome;
 import org.pangrova.common.client.exception.PangrovaConnectionException;
@@ -33,6 +37,8 @@ import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.UUID;
 
 /**
  * Pangrova REST API client SDK.
@@ -133,6 +139,96 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
         if (sessionProperties != null) properties.putAll(sessionProperties);
         var request = new SubmitQueryRequest(sql, properties);
         return postNonIdempotent("/v1/query/submit", request, SubmitQueryResponse.class, selection);
+    }
+
+    /** Borrows this REST client's owner for the public Stage import lifecycle. */
+    public StageImportClient stageImports() {
+        return new StageImportClient(new StageImportTransport(routing, executor, responseHandler,
+                config.requestTimeout(), this::addRequestHeaders, this::serializeBody));
+    }
+
+    /** Creates an independently scoped streaming FILE facade; close it before this REST owner. */
+    public FileClient files(FileTransportConfig fileConfig) {
+        Objects.requireNonNull(fileConfig, "FILE Worker transport configuration");
+        if ((config.useTls() && fileConfig.allowPlainHttp())
+                || httpOwner.client().followRedirects() != HttpClient.Redirect.NEVER) {
+            throw new IllegalArgumentException("FILE transport must preserve explicit TLS and redirect policy");
+        }
+        return new FileClient(fileConfig, new FileGrantTransport(routing, executor, config.requestTimeout(),
+                this::addRequestHeaders, fileConfig));
+    }
+
+    /** Exact keyed opening. The caller retains its key for retry after an uncertain response. */
+    public SqlSessionRevisionResponse openSqlSession(SqlSessionOpenRequest request, String idempotencyKey) {
+        var receipt = postNonIdempotent("/v1/sql-sessions", Objects.requireNonNull(request, "open request"),
+                SqlSessionRevisionResponse.class, routing.current(),
+                SqlSessionIdempotencyKeys.requireValid(idempotencyKey));
+        if (receipt == null || receipt.revision() != 0) {
+            throw new PangrovaProtocolException("INVALID_SQL_SESSION_RESPONSE",
+                    "Open did not return revision zero", -1);
+        }
+        return receipt;
+    }
+
+    /** Current active head. This read does not itself admit a query. */
+    public SqlSessionRevisionResponse getSqlSession(UUID sessionId) {
+        return requireSession(get(sqlSessionPath(sessionId), SqlSessionRevisionResponse.class), sessionId);
+    }
+
+    /** A specific accepted SET operation's immutable assignment receipt. */
+    public SqlSessionRevisionResponse getSqlSessionReceipt(UUID sessionId, UUID queryId) {
+        var path = sqlSessionPath(sessionId) + "/receipts/" + Objects.requireNonNull(queryId, "query ID");
+        return requireSession(get(path, SqlSessionRevisionResponse.class), sessionId);
+    }
+
+    /** Monotonic, idempotent SQL session close. */
+    public void closeSqlSession(UUID sessionId) {
+        var selection = routing.current();
+        var builder = HttpRequest.newBuilder().uri(URI.create(selection.baseUrl() + sqlSessionPath(sessionId)))
+                .timeout(config.requestTimeout()).DELETE().header("Accept", "application/json");
+        addRequestHeaders(builder);
+        var response = executor.executeWithRetry(routing.bind(selection, builder.build()));
+        responseHandler.check(response);
+        if (response.statusCode() != HttpStatusCodes.NO_CONTENT || !response.body().isEmpty()) {
+            throw new PangrovaProtocolException("INVALID_SQL_SESSION_RESPONSE", "Close requires an empty receipt", -1);
+        }
+    }
+
+    /** Uses an exact durable revision with explicit request overrides, never legacy branch routes. */
+    public SubmitQueryResponse submitSessionQuery(String sql, Map<String, String> overrides,
+            SqlSessionSelection sqlSession, String idempotencyKey) {
+        return submitSessionQuery(sql, overrides, sqlSession, idempotencyKey, routing.current());
+    }
+
+    /** Owner-bound execution handle for a selected durable SQL session. */
+    @Override
+    public QueryExecution beginSessionQuery(String sql, Map<String, String> overrides,
+            SqlSessionSelection sqlSession, String idempotencyKey) {
+        var selection = routing.current();
+        var receipt = submitSessionQuery(sql, overrides, sqlSession, idempotencyKey, selection);
+        return new OwnerQuery(receipt, routing.owner(selection, receipt.ownerEndpoint()));
+    }
+
+    private SubmitQueryResponse submitSessionQuery(String sql, Map<String, String> overrides,
+            SqlSessionSelection sqlSession, String idempotencyKey, EndpointSelector.Selection selection) {
+        if (!branchRoutes.isEmpty()) {
+            throw new IllegalStateException("Selected SQL sessions do not support legacy branch routes");
+        }
+        var request = new SubmitQueryRequest(sql, overrides, Objects.requireNonNull(sqlSession, "SQL session"));
+        return postNonIdempotent("/v1/query/submit", request, SubmitQueryResponse.class, selection,
+                SqlSessionIdempotencyKeys.requireValid(idempotencyKey));
+    }
+
+    private static String sqlSessionPath(UUID sessionId) {
+        return "/v1/sql-sessions/" + Objects.requireNonNull(sessionId, "session ID");
+    }
+
+    private static SqlSessionRevisionResponse requireSession(SqlSessionRevisionResponse receipt, UUID expected) {
+        if (receipt == null || !receipt.sessionId().equals(expected)) {
+            throw new PangrovaProtocolException("INVALID_SQL_SESSION_RESPONSE",
+                    "SQL session receipt changed identity", -1);
+        }
+        return receipt;
     }
 
     /**
@@ -427,7 +523,8 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
             try {
                 return executor.execute(routing.bind(selected, builder.build()));
             } catch (PangrovaConnectionException failure) {
-                if ("REQUEST_TIMEOUT".equals(failure.errorCode()) && remaining <= config.requestTimeout().toMillis()) {
+                if (deadlineLimitedObservationTimeout(failure.errorCode(), remaining,
+                        config.requestTimeout(), config.connectTimeout())) {
                     throw statusDeadline(failure);
                 }
                 throw failure;
@@ -494,6 +591,18 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
         }
     }
 
+    // The JDK can report a request-deadline timeout during connection setup as
+    // HttpConnectTimeoutException. Preserve a genuinely shorter connect timeout.
+    static boolean deadlineLimitedObservationTimeout(String errorCode, long remaining,
+            Duration requestTimeout, Duration connectTimeout) {
+        if (remaining > requestTimeout.toMillis()) return false;
+        return switch (errorCode) {
+            case "REQUEST_TIMEOUT" -> true;
+            case "CONNECTION_TIMEOUT" -> remaining <= connectTimeout.toMillis();
+            default -> false;
+        };
+    }
+
     private static boolean canFailOver(PangrovaClientException failure) {
         return failure instanceof PangrovaConnectionException && switch (failure.errorCode()) {
             case "CONNECTION_TIMEOUT", "REQUEST_TIMEOUT", "CONNECTION_REFUSED",
@@ -506,15 +615,20 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
 
     private <T> T postNonIdempotent(String path, Object body, Class<T> responseType,
                                    EndpointSelector.Selection selection) {
+        return postNonIdempotent(path, body, responseType, selection, null);
+    }
+
+    private <T> T postNonIdempotent(String path, Object body, Class<T> responseType,
+            EndpointSelector.Selection selection, String explicitKey) {
         byte[] bodyBytes = serializeBody(body, path);
-        String requestId = java.util.UUID.randomUUID().toString();
+        String requestId = UUID.randomUUID().toString();
         HttpRequest.Builder builder = HttpRequest.newBuilder()
                 .uri(URI.create(selection.baseUrl() + path))
                 .timeout(config.requestTimeout())
                 .POST(HttpRequest.BodyPublishers.ofByteArray(bodyBytes))
                 .header("Content-Type", "application/json")
                 .header("Accept", "application/json")
-                .header("Idempotency-Key", requestId)
+                .header("Idempotency-Key", explicitKey == null ? requestId : explicitKey)
                 .header("X-Pangrova-Request-Id", requestId);
         addRequestHeaders(builder);
         HttpResponse<String> response = executor.execute(routing.bind(selection, builder.build()));

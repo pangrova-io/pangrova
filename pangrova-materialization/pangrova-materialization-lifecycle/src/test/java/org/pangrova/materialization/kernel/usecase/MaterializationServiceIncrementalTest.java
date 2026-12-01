@@ -57,8 +57,6 @@ import org.pangrova.materialization.api.port.PublishedMaterialization;
 import org.pangrova.connector.api.enums.ChangeSetMode;
 import org.pangrova.connector.api.exception.MaterializationSourceException;
 import org.pangrova.connector.api.materialization.SourceRef;
-import org.pangrova.materialization.api.domain.PartitionAlignment;
-import org.pangrova.materialization.api.domain.TenantId;
 import org.pangrova.materialization.usecase.CreateMaterialization;
 import org.pangrova.materialization.usecase.KernelPorts;
 import org.pangrova.materialization.usecase.MaterializationOutcome;
@@ -112,7 +110,7 @@ class MaterializationServiceIncrementalTest {
 
         MaterializationOutcome refreshed = service().refresh(new RefreshMaterialization(
                 OBJECT, MaterializationTestFixtures.REQUESTER, TriggerKind.MANUAL,
-                new CommandId("refresh-1")));
+                new CommandId("refresh-1"), java.util.Optional.empty()));
 
         assertThat(refreshed.newlyPublished()).isTrue();
         assertThat(refreshed.generation().refreshKind())
@@ -151,7 +149,7 @@ class MaterializationServiceIncrementalTest {
 
         assertThatThrownBy(() -> service().refresh(new RefreshMaterialization(
                 OBJECT, MaterializationTestFixtures.REQUESTER, TriggerKind.MANUAL,
-                new CommandId("refresh-1"))))
+                new CommandId("refresh-1"), java.util.Optional.empty())))
                 .isInstanceOfSatisfying(MaterializationException.class, error -> {
                     assertThat(error.getErrorCode())
                             .isEqualTo(PangrovaErrorCode.MATERIALIZATION_CAPABILITY_UNAVAILABLE);
@@ -213,7 +211,7 @@ class MaterializationServiceIncrementalTest {
 
         planner.vector = MaterializationTestFixtures.vector(Map.of(ORDERS, MaterializationTestFixtures.snapshot(ORDERS, "snap-2")), 2);
         service().refresh(new RefreshMaterialization(OBJECT, MaterializationTestFixtures.REQUESTER,
-                TriggerKind.MANUAL, new CommandId("refresh-1")));
+                TriggerKind.MANUAL, new CommandId("refresh-1"), java.util.Optional.empty()));
 
         assertThat(execution.requests.get(1).attempt().refreshKind())
                 .isEqualTo(RefreshKind.INCREMENTAL_APPEND_ONLY);
@@ -235,7 +233,7 @@ class MaterializationServiceIncrementalTest {
                 MaterializationTestFixtures.snapshot(ORDERS, "snap-3")), 3);
         MaterializationOutcome refreshed = service().refresh(new RefreshMaterialization(
                 OBJECT, MaterializationTestFixtures.REQUESTER, TriggerKind.MANUAL,
-                new CommandId("refresh-1")));
+                new CommandId("refresh-1"), java.util.Optional.empty()));
 
         assertThat(refreshed.generation().refreshKind()).isEqualTo(RefreshKind.FULL);
         assertThat(refreshed.generation().definitionRevision()).isEqualTo(2);
@@ -269,7 +267,7 @@ class MaterializationServiceIncrementalTest {
 
         MaterializationOutcome refreshed = service().refresh(new RefreshMaterialization(
                 OBJECT, MaterializationTestFixtures.REQUESTER, TriggerKind.MANUAL,
-                new CommandId("refresh-1")));
+                new CommandId("refresh-1"), java.util.Optional.empty()));
 
         assertThat(refreshed.generation().refreshKind())
                 .isEqualTo(RefreshKind.INCREMENTAL_PARTITION_REPLACE);

@@ -24,7 +24,29 @@ class SharedPostgresIsolationTest extends ContainerTestBase {
 
     @Test
     void anotherLatestFixtureDoesNotInterfereWithTheFirstFixedSchemaUpgrade() throws Exception {
+        verifyInitialFixedSchemaUpgrade(MigratedPostgres.create(), SharedPostgres.isolatedDataSource());
+    }
+
+    @Test
+    void anotherLatestFixtureDoesNotInterfereWithTheVersion199Upgrade() throws Exception {
         verifyUpgrade(MigratedPostgres.create(), SharedPostgres.isolatedDataSource());
+    }
+
+    @Test
+    void legacyNamedMigratedFixturesUseTheirReturnedDatabaseEndpoints() throws Exception {
+        var first = SharedPostgresContainer.migratedDataSource("NAMED.fixture_01234567890123456789012345");
+        var second = SharedPostgresContainer.migratedDataSource("NAMED.fixture_01234567890123456789012345");
+        verifyNamed(first, second);
+    }
+
+    static void verifyNamed(DataSource first, DataSource second) throws Exception {
+        verifyFresh(first, second);
+        var a = identity(first);
+        var b = identity(second);
+        assertThat(a.database()).startsWith("test_named_fixture_0123456789_").hasSizeLessThanOrEqualTo(63);
+        assertThat(b.database()).startsWith("test_named_fixture_0123456789_").hasSizeLessThanOrEqualTo(63);
+        assertThat(a.schema()).isEqualTo(a.database());
+        assertThat(b.schema()).isEqualTo(b.database());
     }
 
     // The same assertions can also qualify the actual database factory inside
@@ -35,15 +57,26 @@ class SharedPostgresIsolationTest extends ContainerTestBase {
         verifyIsolation(first, second);
     }
 
+    static void verifyInitialFixedSchemaUpgrade(DataSource first, DataSource second) throws Exception {
+        verifyUpgradeBoundary(first, second, "67", "68", "materialization.objects");
+    }
+
     static void verifyUpgrade(DataSource first, DataSource second) throws Exception {
+        verifyUpgradeBoundary(first, second, "198", "199", "materialization.attempt_plan_admissions");
+    }
+
+    private static void verifyUpgradeBoundary(DataSource first, DataSource second,
+            String previousVersion, String nextVersion, String fixedRelation) throws Exception {
         verifyLatest(first);
-        var old = Flyway.configure().dataSource(second).locations("classpath:db/migration").target("67").load();
+        var old = Flyway.configure().dataSource(second).locations("classpath:db/migration")
+                .target(previousVersion).load();
         assertThat(old.migrate().migrationsExecuted).isPositive();
-        assertThat(relation(second, "materialization.objects")).isNull();
-        var upgrade = Flyway.configure().dataSource(second).locations("classpath:db/migration").target("68").load();
+        assertThat(relation(second, fixedRelation)).isNull();
+        var upgrade = Flyway.configure().dataSource(second).locations("classpath:db/migration")
+                .target(nextVersion).load();
         assertThat(upgrade.migrate().migrationsExecuted).isOne();
         upgrade.validate();
-        assertThat(relation(second, "materialization.objects")).isNotNull();
+        assertThat(relation(second, fixedRelation)).isNotNull();
         var latest = flyway(second);
         latest.migrate();
         verifyLatest(second);
@@ -66,6 +99,7 @@ class SharedPostgresIsolationTest extends ContainerTestBase {
         assertThat(flyway.info().pending()).isEmpty();
         assertThat(flyway.migrate().migrationsExecuted).isZero();
         assertThat(relation(source, "materialization.objects")).isNotNull();
+        assertThat(relation(source, "materialization.attempt_plan_admissions")).isNotNull();
     }
 
     private static void verifyIsolation(DataSource first, DataSource second) throws SQLException {

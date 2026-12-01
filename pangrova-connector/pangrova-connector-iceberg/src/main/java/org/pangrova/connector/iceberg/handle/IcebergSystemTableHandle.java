@@ -16,6 +16,7 @@ import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 public record IcebergSystemTableHandle(
         IcebergTableHandle baseTable,
         IcebergSystemTableKind kind,
+        String tableUuid,
         String metadataLocation,
         long metadataLength) implements ConnectorTableHandle {
 
@@ -23,6 +24,9 @@ public record IcebergSystemTableHandle(
     public IcebergSystemTableHandle {
         Objects.requireNonNull(baseTable, "baseTable");
         Objects.requireNonNull(kind, "kind");
+        if (tableUuid == null || tableUuid.isBlank()) {
+            throw new IllegalArgumentException("Iceberg metadata base UUID is required");
+        }
         if (metadataLocation == null || metadataLocation.isBlank()) {
             throw new IllegalArgumentException("metadataLocation must be nonblank");
         }

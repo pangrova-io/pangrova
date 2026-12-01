@@ -16,6 +16,7 @@ import java.util.List;
 /** Actual scalar SDK inputs shared by source catalog, allocation and EMPTY snapshot regression fixtures. */
 final class LancePgSdkTestInputs {
     static final Schema SCHEMA = new Schema(List.of(Field.nullable("id", new ArrowType.Int(32, true))));
+
     private LancePgSdkTestInputs() {}
 
     static Prepared write(LanceManagedSourceFixture fixture, Path directory, String uri, String writeId,
@@ -28,13 +29,19 @@ final class LancePgSdkTestInputs {
         return new Prepared(allocation, sdk, pages);
     }
     static Path stream(Path directory, String name, int... values) throws Exception {
+        return stream(directory, name, SCHEMA, values);
+    }
+    static Path stream(Path directory, String name, Schema schema, int... values) throws Exception {
         var path = directory.resolve(name + ".arrow");
-        try (var allocator = new RootAllocator(); var root = VectorSchemaRoot.create(SCHEMA, allocator);
+        try (var allocator = new RootAllocator(); var root = VectorSchemaRoot.create(schema, allocator);
              var output = Files.newOutputStream(path); var writer = new ArrowStreamWriter(root, null, output)) {
             root.allocateNew();
             var vector = (IntVector) root.getVector(0);
             for (int index = 0; index < values.length; index++) vector.setSafe(index, values[index]);
-            root.setRowCount(values.length); writer.start(); writer.writeBatch(); writer.end();
+            root.setRowCount(values.length);
+            writer.start();
+            writer.writeBatch();
+            writer.end();
         }
         return path;
     }

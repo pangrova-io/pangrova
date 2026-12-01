@@ -2,30 +2,26 @@ package org.pangrova.persistence.indexing.api.metadata;
 
 import org.pangrova.common.api.annotation.Experimental;
 
-/** Exact immutable index generation and optional source snapshot selected for a query. */
+import static org.pangrova.common.validation.Preconditions.requireText;
+
+/** Exact selected scalar source and publication identity for query artifact lookup. */
 @Experimental
-public record IndexFileSelection(int generation, String sourceSnapshot) {
+public record IndexFileSelection(int generation, String sourceSnapshot, String sourceIdentity) {
 
     public IndexFileSelection {
         if (generation < 0) {
             throw new IllegalArgumentException("generation must be non-negative");
         }
-        sourceSnapshot = sourceSnapshot == null ? "" : sourceSnapshot;
+        requireText(sourceSnapshot, "sourceSnapshot");
+        requireText(sourceIdentity, "sourceIdentity");
     }
 
-    /** Returns whether the mapping belongs to this query-pinned selection. */
-    public boolean matches(IndexFileMapping mapping) {
-        return mapping.generation() == generation;
-    }
-
-    /** Returns whether an active manifest satisfies this query snapshot. */
-    public boolean matches(IndexGenerationManifest manifest) {
-        return matchesPublication(manifest.generation(), manifest.sourceSnapshot());
-    }
-
-    public boolean matchesPublication(int publishedGeneration, String publishedSnapshot) {
-        return publishedGeneration == generation
-                && (sourceSnapshot.isEmpty()
-                        || sourceSnapshot.equals(publishedSnapshot));
+    /** All four identities are mandatory; there is no path-only or snapshot-only selection. */
+    public boolean matchesPublication(int publishedGeneration, String publishedSnapshot,
+                                      String publishedSource, String writerBuildId) {
+        return IndexGenerationFormat.EXACT_SCALAR_SELECTED_SOURCE_WRITER.equals(writerBuildId)
+                && publishedGeneration == generation
+                && sourceSnapshot.equals(publishedSnapshot)
+                && sourceIdentity.equals(publishedSource);
     }
 }

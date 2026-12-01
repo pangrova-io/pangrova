@@ -31,18 +31,24 @@ import org.pangrova.materialization.api.domain.ReaderId;
 import org.pangrova.materialization.api.domain.ReaderPin;
 import org.pangrova.materialization.api.domain.RefreshAttempt;
 import org.pangrova.materialization.api.domain.Schedule;
+import org.pangrova.materialization.api.domain.ScheduleClaim;
+import org.pangrova.materialization.api.domain.ScheduleSettlement;
 import org.pangrova.materialization.api.domain.SourcePin;
 import org.pangrova.materialization.api.domain.TenantId;
+import org.pangrova.materialization.api.port.SchedulingPauseCommand;
 import org.pangrova.materialization.api.port.Clock;
+import org.pangrova.materialization.api.port.AttemptCommandReceipt;
 import org.pangrova.materialization.api.port.CommandRecord;
+import org.pangrova.materialization.api.enums.DefinitionChange;
+import org.pangrova.materialization.api.enums.TriggerKind;
 import org.pangrova.materialization.api.port.GcHistoryEntry;
 import org.pangrova.materialization.api.port.MaterializationEvent;
+import org.pangrova.materialization.api.port.MaterializationStatus;
 import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRepository;
 import org.pangrova.materialization.api.port.PublicationResult;
 import org.pangrova.materialization.api.port.PublishCommand;
 import org.pangrova.materialization.api.port.ReclaimableSourcePin;
 import org.pangrova.connector.api.materialization.CommitEvidence;
-import org.pangrova.materialization.api.enums.ScheduleState;
 
 /**
  * In-memory repository that mirrors the transaction and visibility semantics of
@@ -59,8 +65,10 @@ public final class InMemoryMaterializationRepository implements MaterializationR
     private final Map<GenerationId, Generation> generations = new LinkedHashMap<>();
     private final Map<AttemptId, RefreshAttempt> attempts = new LinkedHashMap<>();
     private final Map<MaterializationId, Schedule> schedules = new LinkedHashMap<>();
+    private boolean rejectNextHeaderUpdate;
+    private final Map<String, AttemptCommandReceipt> attemptCommands = new HashMap<>();
     private final Map<String, CommandRecord> commands = new LinkedHashMap<>();
-    private final Map<String, PublicationResult> publicationReceipts = new HashMap<>();
+    private final Map<String, SchedulingPauseCommand> schedulingCommands = new HashMap<>();
     private final Map<GenerationId, List<ReaderPin>> readerPins = new HashMap<>();
     private final Map<AttemptId, List<SourcePin>> pinsByAttempt = new HashMap<>();
     private final Map<AttemptId, MaterializationWriteCapability> capabilities = new HashMap<>();
@@ -87,7 +95,15 @@ public final class InMemoryMaterializationRepository implements MaterializationR
     }
 
     public void putAttempt(RefreshAttempt attempt) {
+        String key = commandKey(attempt.object().tenant(), attempt.commandId());
+        if (!commands.containsKey(key)) {
+            putAttemptCommand(AttemptCommandReceipt.reserved(attempt));
+        }
         attempts.put(attempt.id(), attempt);
+    }
+
+    public void failNextHeaderUpdate() {
+        rejectNextHeaderUpdate = true;
     }
 
     public void putSchedule(Schedule schedule) {
@@ -164,11 +180,27 @@ public final class InMemoryMaterializationRepository implements MaterializationR
     }
 
     @Override
-    public List<MaterializationObject> listObjects(TenantId tenant) {
+    public List<MaterializationStatus> listStatuses(TenantId tenant) {
         return objects.values().stream()
                 .filter(object -> object.id().tenant().equals(tenant))
                 .sorted(Comparator.comparing(object -> object.id().canonicalName()))
+                .map(this::status)
                 .toList();
+    }
+
+    @Override
+    public Optional<MaterializationStatus> findStatus(MaterializationId object) {
+        return findObject(object).map(this::status);
+    }
+
+    private MaterializationStatus status(MaterializationObject object) {
+        var attempt = findActiveAttempt(object.id()).filter(value -> value.incarnation().equals(object.incarnation()))
+                .map(value -> new MaterializationStatus.ActiveRefresh(value.id(), value.state(), value.refreshKind(),
+                        value.trigger(), value.definitionRevision(), value.baseObjectRevision()));
+        var published = findPublishedGeneration(object.id()).map(value -> new MaterializationStatus.PublishedHead(
+                value.id(), value.definitionRevision(), value.refreshKind(), value.physicalTable(),
+                value.publishedAt().orElseThrow(), findDefinition(object.id(), value.definitionRevision()).isPresent()));
+        return new MaterializationStatus(object, findSchedule(object.id()).orElseThrow(), attempt, published);
     }
 
     @Override
@@ -316,13 +348,34 @@ public final class InMemoryMaterializationRepository implements MaterializationR
     }
 
     @Override
+    public Optional<AttemptCommandReceipt> findAttemptCommand(TenantId tenant, CommandId commandId) {
+        String key = commandKey(tenant, commandId);
+        if (commands.containsKey(key) && !attemptCommands.containsKey(key)) {
+            throw MaterializationException.requestRejected("command has no exact attempt scope");
+        }
+        return Optional.ofNullable(attemptCommands.get(key));
+    }
+
+    private void putAttemptCommand(AttemptCommandReceipt receipt) {
+        String key = commandKey(receipt.object().tenant(), receipt.commandId());
+        attemptCommands.put(key, receipt);
+        String reference = reference(receipt.object(), receipt.publication().isPresent() ? "published" : "admitted");
+        if (receipt.publication().isPresent()) {
+            reference = reference.substring(0, reference.length() - 1) + ",\"generation\":\""
+                    + receipt.publication().orElseThrow().generation().value() + "\"}";
+        }
+        commands.put(key, new CommandRecord(receipt.object().tenant(), receipt.commandId(), reference, clock.now()));
+    }
+
+
+    @Override
     public void createObject(MaterializationObject object, DefinitionRevision definition,
             Schedule schedule, CommandId commandId, MaterializationEvent event) {
         putObject(object);
         putDefinition(definition);
         putSchedule(schedule);
-        recordCommand(new CommandRecord(object.id().tenant(), commandId,
-                reference(object.id(), "created"), clock.now()));
+        putAttemptCommand(AttemptCommandReceipt.admitted(commandId, object, event.requesting(),
+                AttemptCommandReceipt.Admission.CREATED, TriggerKind.CREATION));
         events.add(event);
     }
 
@@ -407,7 +460,7 @@ public final class InMemoryMaterializationRepository implements MaterializationR
                         generation.publishedAt())
                 : generation);
         attempts.replaceAll((id, attempt) -> attempt.object().equals(previous)
-                ? new RefreshAttempt(attempt.id(), object.id(), attempt.incarnation(),
+                ? new RefreshAttempt(attempt.id(), attempt.commandId(), object.id(), attempt.incarnation(),
                         attempt.definitionRevision(), attempt.baseObjectRevision(),
                         attempt.baseGeneration(), attempt.refreshKind(), attempt.sourceVector(),
                         attempt.trigger(), attempt.requesting(), attempt.definer(),
@@ -449,7 +502,7 @@ public final class InMemoryMaterializationRepository implements MaterializationR
 
     @Override
     public void replaceDefinition(DefinitionRevision definition, MaterializationObject object,
-            long expectedRevision, CommandId commandId, MaterializationEvent event) {
+            long expectedRevision, CommandId commandId, DefinitionChange change, MaterializationEvent event) {
         MaterializationObject current = objects.get(object.id());
         if (current == null) {
             throw MaterializationException.notFound(object.id().canonicalName());
@@ -485,14 +538,23 @@ public final class InMemoryMaterializationRepository implements MaterializationR
         }
         putDefinition(definition);
         objects.put(object.id(), object);
-        recordCommand(new CommandRecord(object.id().tenant(), commandId,
-                reference(object.id(), "redefined"), clock.now()));
+        if (change == DefinitionChange.REPLACE) {
+            putAttemptCommand(AttemptCommandReceipt.admitted(commandId, object, event.requesting(),
+                    AttemptCommandReceipt.Admission.REDEFINED, TriggerKind.REPAIR));
+        } else {
+            recordCommand(new CommandRecord(object.id().tenant(), commandId,
+                    reference(object.id(), "redefined"), clock.now()));
+        }
         events.add(event);
     }
 
     @Override
     public void updateObject(MaterializationObject object, long expectedRevision,
             CommandId commandId, MaterializationEvent event) {
+        if (rejectNextHeaderUpdate) {
+            rejectNextHeaderUpdate = false;
+            throw new IllegalStateException("header update interrupted");
+        }
         MaterializationObject current = objects.get(object.id());
         if (current == null) {
             throw MaterializationException.notFound(object.id().canonicalName());
@@ -513,22 +575,62 @@ public final class InMemoryMaterializationRepository implements MaterializationR
     }
 
     @Override
+    public synchronized void controlSchedule(SchedulingPauseCommand command) {
+        var current = findObject(command.object()).orElseThrow();
+        command.requireIdentity(current);
+        String key = commandKey(command.object().tenant(), command.commandId());
+        if (commands.containsKey(key)) {
+            var prior = schedulingCommands.get(key);
+            if (!command.equals(prior)) {
+                throw MaterializationException.requestRejected("command names another scheduling intent");
+            }
+            return;
+        }
+        var schedule = findSchedule(command.object()).orElseThrow();
+        var desired = command.decide(current, schedule, clock.now());
+        if (desired.object().revision() != current.revision()
+                || desired.schedule().version() != schedule.version()) {
+            putObject(desired.object());
+            putSchedule(desired.schedule());
+            events.add(command.event(current.definer(), clock.now()));
+        }
+        schedulingCommands.put(key, command);
+        recordCommand(new CommandRecord(command.object().tenant(), command.commandId(),
+                reference(command.object(), "scheduling_pause"), clock.now()));
+    }
+
+    @Override
     public void reserveAttempt(RefreshAttempt attempt, Generation candidate,
             List<SourcePin> sourcePins, MaterializationWriteCapability capability,
-            long expectedObjectRevision, MaterializationEvent event) {
+            Optional<ScheduleClaim> scheduleClaim, MaterializationEvent event) {
+        ScheduleClaim.requireForAttempt(attempt, scheduleClaim);
         MaterializationObject object = objects.get(attempt.object());
         if (object == null) {
             throw MaterializationException.notFound(attempt.object().canonicalName());
         }
-        if (object.revision() != expectedObjectRevision) {
+        if (object.revision() != attempt.baseObjectRevision()) {
             throw MaterializationException.concurrentPublication(
-                    "expected head revision " + expectedObjectRevision + " but found "
+                    "expected head revision " + attempt.baseObjectRevision() + " but found "
                             + object.revision() + " for " + attempt.object().canonicalName());
+        }
+        if (scheduleClaim.isPresent()) {
+            ScheduleClaim claim = scheduleClaim.orElseThrow();
+            claim.requireHeader(object);
+            if (!claim.matchesSchedule(object, findSchedule(attempt.object()).orElseThrow(), clock.now())) {
+                throw MaterializationException.concurrentPublication("scheduled refresh no longer owns its original lease");
+            }
         }
         if (findActiveAttempt(attempt.object()).isPresent()) {
             throw MaterializationException.concurrentPublication(
                     "an active attempt already exists for " + attempt.object().canonicalName());
         }
+        var receipt = findAttemptCommand(attempt.object().tenant(), attempt.commandId())
+                .orElseGet(() -> AttemptCommandReceipt.reserved(attempt));
+        receipt.requireAttempt(attempt);
+        if (receipt.publication().isPresent()) {
+            throw MaterializationException.concurrentPublication("command has already published");
+        }
+        putAttemptCommand(receipt);
         putAttempt(attempt);
         putGeneration(candidate);
         pinsByAttempt.put(attempt.id(), new ArrayList<>(sourcePins));
@@ -649,22 +751,25 @@ public final class InMemoryMaterializationRepository implements MaterializationR
 
     @Override
     public PublicationResult publish(PublishCommand command, MaterializationEvent event) {
-        Optional<CommandRecord> receipt = findCommand(
-                command.object().tenant(), command.commandId());
-        if (receipt.isPresent() && publicationReceipts.containsKey(
-                commandKey(command.object().tenant(), command.commandId()))) {
-            PublicationResult recorded = publicationReceipts.get(
-                    commandKey(command.object().tenant(), command.commandId()));
-            return new PublicationResult(recorded.object(), recorded.generation(), false);
+        var receipt = findAttemptCommand(command.object().tenant(), command.attempt().commandId()).orElseThrow();
+        receipt.requireAttempt(command.attempt());
+        if (receipt.publication().isPresent()) {
+            var published = receipt.publication().orElseThrow();
+            if (!published.generation().equals(command.generation().id())
+                    || !published.attempt().equals(command.attempt().id())) {
+                throw MaterializationException.requestRejected("command already published another attempt");
+            }
+            return new PublicationResult(findObject(command.object()).orElseThrow(),
+                    findGeneration(published.generation()).orElseThrow(), false);
         }
         MaterializationObject current = objects.get(command.object());
         if (current == null) {
             throw MaterializationException.notFound(command.object().canonicalName());
         }
         Instant now = clock.now();
-        if (current.revision() != command.expectedObjectRevision()) {
+        if (current.revision() != command.attempt().baseObjectRevision()) {
             throw MaterializationException.concurrentPublication(
-                    "expected head revision " + command.expectedObjectRevision()
+                    "expected head revision " + command.attempt().baseObjectRevision()
                             + " but found " + current.revision() + " for "
                             + command.object().canonicalName());
         }
@@ -673,6 +778,10 @@ public final class InMemoryMaterializationRepository implements MaterializationR
         if (attempt == null || attempt.state() != AttemptState.COMMITTED) {
             throw MaterializationException.evidenceMismatch(
                     "attempt " + command.attempt().id().value() + " is not committed");
+        }
+        if (attempt.baseObjectRevision() != command.attempt().baseObjectRevision()) {
+            throw MaterializationException.concurrentPublication(
+                    "publication does not match the original reserved head revision");
         }
         if (attempt.evidence().isEmpty()
                 || !attempt.evidence().orElseThrow().equals(command.evidence())) {
@@ -699,13 +808,9 @@ public final class InMemoryMaterializationRepository implements MaterializationR
         attempts.put(attempt.id(), attempt.markPublished(now));
         objects.put(desired.id(), desired);
         advanceDependentSchedules(desired.id(), now);
-        recordCommand(new CommandRecord(command.object().tenant(), command.commandId(),
-                reference(command.object(), "published"), now));
+        putAttemptCommand(receipt.published(attempt, published.id()));
         events.add(event);
-        PublicationResult result = new PublicationResult(desired, published, true);
-        publicationReceipts.put(commandKey(command.object().tenant(), command.commandId()),
-                result);
-        return result;
+        return new PublicationResult(desired, published, true);
     }
 
     @Override
@@ -840,10 +945,12 @@ public final class InMemoryMaterializationRepository implements MaterializationR
     }
 
     @Override
-    public Optional<Schedule> claimDueSchedule(String owner, Instant now,
-            Duration leaseDuration) {
+    public synchronized Optional<ScheduleClaim> claimDueSchedule(String owner, Duration leaseDuration) {
+        Instant now = clock.now();
         return schedules.values().stream()
                 .filter(schedule -> schedule.state() == org.pangrova.materialization.api.enums.ScheduleState.ACTIVE)
+                .filter(schedule -> findObject(schedule.object()).filter(object -> object.state() == ObjectState.ACTIVE
+                        && object.publishedGeneration().isPresent()).isPresent())
                 .filter(schedule -> schedule.nextDueAt()
                         .map(due -> !due.isAfter(now))
                         .orElse(false))
@@ -857,13 +964,34 @@ public final class InMemoryMaterializationRepository implements MaterializationR
                 .map(schedule -> {
                     Schedule claimed = schedule.claim(owner, now, leaseDuration);
                     schedules.put(claimed.object(), claimed);
-                    return claimed;
+                    var header = findObject(claimed.object()).orElseThrow();
+                    return new ScheduleClaim(claimed, header.incarnation(), header.revision());
                 });
     }
 
     @Override
+    public synchronized boolean settleScheduleClaim(ScheduleClaim claim, ScheduleSettlement settlement) {
+        var header = findObject(claim.object());
+        var schedule = findSchedule(claim.object());
+        Instant now = clock.now();
+        if (header.isEmpty() || schedule.isEmpty()
+                || !claim.matchesSchedule(header.orElseThrow(), schedule.orElseThrow(), now)) {
+            return false;
+        }
+        var current = schedule.orElseThrow();
+        if (settlement instanceof ScheduleSettlement.Success) {
+            var receipt = findAttemptCommand(claim.object().tenant(), claim.commandId()).orElseThrow();
+            var published = receipt.publication().orElseThrow();
+            var generation = findGeneration(published.generation()).orElseThrow();
+            now = generation.publishedAt().orElseThrow();
+        }
+        updateSchedule(settlement.apply(current, now), current.version());
+        return true;
+    }
+
+    @Override
     public void recordCommand(CommandRecord record) {
-        commands.put(commandKey(record.tenant(), record.commandId()), record);
+        commands.putIfAbsent(commandKey(record.tenant(), record.commandId()), record);
     }
 
     @Override

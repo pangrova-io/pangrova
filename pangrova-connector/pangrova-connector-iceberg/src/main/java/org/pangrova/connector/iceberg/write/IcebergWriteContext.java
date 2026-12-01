@@ -19,13 +19,36 @@ public record IcebergWriteContext(
         Schema writeSchema,
         String schemaName,
         String tableName,
-        Optional<Map<String, String>> encryptionProperties
+        Optional<Map<String, String>> encryptionProperties,
+        Optional<String> issuedObjectUri
 ) {
+
+    public IcebergWriteContext {
+        java.util.Objects.requireNonNull(issuedObjectUri);
+        if (issuedObjectUri.isPresent() && table.spec().isPartitioned()) {
+            throw new IllegalArgumentException("Issued Iceberg PageSink requires a single unpartitioned output");
+        }
+    }
 
     /**
      * Convenience constructor for non-encrypted writes.
      */
     public IcebergWriteContext(Table table, Schema writeSchema, String schemaName, String tableName) {
-        this(table, writeSchema, schemaName, tableName, Optional.empty());
+        this(table, writeSchema, schemaName, tableName, Optional.empty(), Optional.empty());
+    }
+
+    /** Preserve ordinary encrypted/nonencrypted writer construction. */
+    public IcebergWriteContext(Table table, Schema writeSchema, String schemaName, String tableName,
+            Optional<Map<String, String>> encryptionProperties) {
+        this(table, writeSchema, schemaName, tableName, encryptionProperties, Optional.empty());
+    }
+
+    static IcebergWriteContext issuedSingleFile(IcebergWriteContext ctx, String uri) {
+        java.util.Objects.requireNonNull(uri);
+        if (ctx.table().spec().isPartitioned() || ctx.issuedObjectUri().isPresent()) {
+            throw new IllegalArgumentException("Issued Iceberg PageSink requires a single unpartitioned output");
+        }
+        return new IcebergWriteContext(ctx.table(), ctx.writeSchema(), ctx.schemaName(), ctx.tableName(),
+                ctx.encryptionProperties(), Optional.of(uri));
     }
 }

@@ -1,5 +1,6 @@
 package org.pangrova.connector.paimon;
 
+import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.CatalogSnapshotCommit;
 import org.apache.paimon.catalog.SnapshotCommit;
 import org.apache.paimon.data.InternalRow;
@@ -69,6 +70,7 @@ public final class PaimonCatalogAppendSession {
         Objects.requireNonNull(stores);
         Objects.requireNonNull(drafts);
         Objects.requireNonNull(endpoint);
+        requireRetainedRoute(plan.root().scope(), location);
         var closureBudget = limits.closure();
         var head = head(plan.root(), plan.parentRevision(), plan.parentSnapshot());
         requireSchema(schema, plan.root());
@@ -115,7 +117,11 @@ public final class PaimonCatalogAppendSession {
         }
     }
 
-    /** Read an already authorized accepted snapshot incrementally; row consumers must copy values they retain. */
+    /**
+     * Read an already authorized accepted snapshot incrementally. The host must retain its read owner until
+     * completion and consumers must copy values they retain. A failed read may have delivered a prefix; only
+     * successful return proves the complete row count, not physical expiry permission or public read admission.
+     */
     public static void read(PaimonAcceptedRequest accepted, Iterator<CatalogObjectMembership.Receipt> members,
             TableSchema schema, ObjectLocation location, Supplier<ObjectStoreAccessorProvider> stores,
             Consumer<InternalRow> consumer) throws Exception {
@@ -125,16 +131,45 @@ public final class PaimonCatalogAppendSession {
         var root = proof.root();
         requireSchema(schema, root);
         try (var selected = openAccepted(accepted, members, location, stores)) {
+            Snapshot snapshot = selected.loader().load().orElseThrow();
             var raw = PaimonRetainedSchema.open(selected.head(), root.schemaFingerprint(),
-                    selected.loader().load().orElseThrow(), selected.io(),
-                    PaimonAppendManifestClosure.Budget.maximum());
+                    snapshot, selected.io(), PaimonAppendManifestClosure.Budget.maximum());
+            // Before exposing a row, prove the complete append closure, including each exact data revision.
+            requireAcceptedClosure(accepted, selected, snapshot, raw);
+            long expected = snapshot.totalRecordCount();
+            if (expected < 0) throw new IOException("Invalid accepted Paimon snapshot row count");
             var table = FileStoreTableFactory.create(selected.io(), new Path(root.scope().tableRoot()), raw.schema(),
                     environment(selected.loader(), null));
             var builder = table.newReadBuilder();
             try (var rows = builder.newRead().createReader(builder.newScan().plan()).toCloseableIterator()) {
-                while (rows.hasNext()) consumer.accept(rows.next());
+                readExactRows(rows, expected, consumer);
             }
         }
+    }
+
+    /** Reuse the same admitted closure for ordinary rows and manifest-derived metadata. */
+    static PaimonSnapshotCommitPolicy.AppendSelection requireAcceptedClosure(PaimonAcceptedRequest accepted,
+            AcceptedInput selected, Snapshot snapshot, PaimonRetainedSchema.Bound bound) throws IOException {
+        var verified = PaimonSnapshotCommitPolicy.appendSelection(selected.head(), snapshot, bound, selected.io());
+        var scope = accepted.accepted().root().scope();
+        String actual = CatalogObjectMembership.retained(scope, verified.receipts().iterator()).digest(scope);
+        if (!Sha256Digests.equalSha256(actual, accepted.accepted().membershipSha256())) {
+            throw new IOException("Paimon read differs from the accepted manifest closure");
+        }
+        return verified;
+    }
+
+    /** Exact complete consumption without buffering rows or delivering any unexpected extra row. */
+    static void readExactRows(Iterator<InternalRow> rows, long expected, Consumer<InternalRow> consumer)
+            throws IOException {
+        if (expected < 0) throw new IOException("Invalid accepted Paimon snapshot row count");
+        long remaining = expected;
+        while (rows.hasNext()) {
+            if (remaining == 0) throw new IOException("Paimon row stream exceeds accepted snapshot count");
+            consumer.accept(rows.next());
+            remaining--;
+        }
+        if (remaining != 0) throw new IOException("Paimon row stream ended before accepted snapshot count");
     }
 
     private static TableSchema originalSchema(PaimonSnapshotCommitPolicy.Head head, PaimonRetainedPublication.Root root,
@@ -158,6 +193,7 @@ public final class PaimonCatalogAppendSession {
             ObjectLocation location, Supplier<ObjectStoreAccessorProvider> stores) throws IOException {
         var proof = accepted.accepted();
         var root = proof.root();
+        requireRetainedRoute(root.scope(), location);
         var head = head(root, proof.revision(), proof.snapshot());
         var loader = PaimonOriginalAppendParent.from(head, root, root.schemaFingerprint(), Optional.of(accepted));
         var inventory = retained(root.scope(), location, members);
@@ -166,7 +202,7 @@ public final class PaimonCatalogAppendSession {
         return new AcceptedInput(head, loader, io);
     }
 
-    static CatalogEnvironment environment(SnapshotLoader parent, SnapshotCommit callback) {
+    static CatalogEnvironment environment(SnapshotLoader parent, PaimonPreparedAppendCommit callback) {
         return new ScopedEnvironment(parent, callback);
     }
 
@@ -174,9 +210,9 @@ public final class PaimonCatalogAppendSession {
     private static final class ScopedEnvironment extends CatalogEnvironment {
         private static final long serialVersionUID = 1L;
         private final transient SnapshotLoader parent;
-        private final transient SnapshotCommit commit;
+        private final transient PaimonPreparedAppendCommit commit;
 
-        private ScopedEnvironment(SnapshotLoader parent, SnapshotCommit commit) {
+        private ScopedEnvironment(SnapshotLoader parent, PaimonPreparedAppendCommit commit) {
             super(null, null, null, null, null, null, false, false);
             this.parent = parent;
             this.commit = commit;
@@ -186,7 +222,7 @@ public final class PaimonCatalogAppendSession {
 
         @Override public SnapshotCommit snapshotCommit(SnapshotManager ignored) {
             if (commit == null) throw new IllegalStateException("Retained Paimon reader has no commit authority");
-            return commit;
+            return commit.borrow();
         }
 
         @Serial private void writeObject(ObjectOutputStream ignored) throws IOException {
@@ -224,12 +260,19 @@ public final class PaimonCatalogAppendSession {
         }
     }
 
-    private static PaimonRetainedObjects retained(CatalogObjectMembership.Scope scope, ObjectLocation location,
-            Iterator<CatalogObjectMembership.Receipt> rows) {
+    /** One canonical retained table-root route, checked before borrowed authority or provider I/O. */
+    static void requireRetainedRoute(CatalogObjectMembership.Scope scope, ObjectLocation location) {
+        if (!PaimonRetainedPublication.REVISION_PROFILE.equals(location.profile().name())) {
+            throw new IllegalArgumentException("Expected the canonical Paimon retained publication profile");
+        }
         PaimonObjectRoute.require(location, location.profile().type(), URI.create(scope.tableRoot()));
         if (!Sha256Digests.equalSha256(scope.namespaceId(), location.revisionScopeSha256())) {
             throw new SecurityException("Paimon catalog source has another exact filesystem route");
         }
+    }
+
+    private static PaimonRetainedObjects retained(CatalogObjectMembership.Scope scope, ObjectLocation location,
+            Iterator<CatalogObjectMembership.Receipt> rows) {
         var map = new HashMap<String, PaimonRetainedObjects.Member>();
         long used = 0;
         while (rows.hasNext()) {

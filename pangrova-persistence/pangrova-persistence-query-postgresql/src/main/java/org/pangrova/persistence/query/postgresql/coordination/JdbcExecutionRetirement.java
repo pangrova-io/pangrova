@@ -33,14 +33,18 @@ public final class JdbcExecutionRetirement {
                         OR (j.staging_drain_token=0 AND
                             (NOT owner.local_drain OR j.execution_fencing_token<>owner.fencing_token)),
                         FALSE) AS recover_write,
-                    EXISTS (
+                    (EXISTS (
                         SELECT 1 FROM managed_source_task_read_roots pending
                         WHERE pending.execution_id=owner.execution_id AND
                             (pending.drained_at IS NULL OR pending.owner_fencing_token>owner.fencing_token)
-                    ) AS recover_read,
+                    ) OR (m.enrolled AND NOT m.ready)) AS recover_read,
                     CASE WHEN owner.local_drain AND j.staging_drain_token=0
-                        THEN j.commit_fingerprint END AS staging_fingerprint
+                        THEN j.commit_fingerprint END AS staging_fingerprint,
+                    m.admitted,m.terminal_event,m.retirement_kind,m.task_count,m.coordinator_token,
+                    m.remote_generation,m.remote_converged
                 FROM owner LEFT JOIN write_commit_journal j ON j.query_id=owner.execution_id
+                CROSS JOIN LATERAL materialization.retained_execution_retirement_proof(owner.execution_id,
+                    owner.owner_id,owner.owner_incarnation,owner.fencing_token,owner.local_drain) m
             ),
             retained AS (
                 UPDATE execution_anchor a SET expires_at=LEAST(a.expires_at, r.retired_at), version=a.version+1,
@@ -63,7 +67,17 @@ public final class JdbcExecutionRetirement {
                   AND a.expires_at>r.retired_at AND NOT r.recover_write AND NOT r.recover_read
                   AND (a.coordinator_work_token IS NULL OR a.coordinator_work_exited
                       OR (r.local_drain AND a.coordinator_work_token=a.fencing_token))
-                RETURNING a.execution_id, a.fencing_token, r.staging_fingerprint
+                RETURNING a.execution_id,a.owner_id,a.owner_incarnation,a.fencing_token,r.staging_fingerprint,
+                    r.admitted,r.terminal_event,r.retirement_kind,r.task_count,r.coordinator_token,
+                    r.remote_generation,r.remote_converged
+            ),
+            retained_execution_drain AS (
+                INSERT INTO materialization.retained_execution_drain_receipts
+                    (attempt_id,terminal_event_id,retirement_owner,retirement_incarnation,retirement_fencing_token,
+                     retirement_kind,coordinator_work_token,task_count,remote_revocation_generation,remote_converged_at)
+                SELECT r.admitted,r.terminal_event,r.owner_id,r.owner_incarnation,r.fencing_token,
+                    r.retirement_kind,r.coordinator_token,r.task_count,r.remote_generation,r.remote_converged
+                FROM removed r WHERE r.admitted IS NOT NULL
             ),
             source_read_roots AS (
                 -- Anchor removal closes future issuance. Retain every membership if even one

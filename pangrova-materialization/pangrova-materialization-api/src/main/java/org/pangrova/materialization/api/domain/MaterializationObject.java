@@ -144,7 +144,8 @@ public record MaterializationObject(
                     "cannot publish in object state " + state);
         }
         return new MaterializationObject(id, kind, incarnation, definitionRevision, revision + 1,
-                Optional.of(requireNonNullField(generation, "generation")), ObjectState.ACTIVE,
+                Optional.of(requireNonNullField(generation, "generation")),
+                state == ObjectState.SUSPENDED ? ObjectState.SUSPENDED : ObjectState.ACTIVE,
                 definer, securityMode, refreshMode, incrementalStrategy, createdAt, now);
     }
 

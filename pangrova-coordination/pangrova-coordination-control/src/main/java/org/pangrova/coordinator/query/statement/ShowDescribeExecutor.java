@@ -6,6 +6,8 @@ import org.pangrova.query.statement.DescribeRelation;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSchemaIdentity;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.api.metadata.table.FileColumnDeclaration;
 import org.pangrova.metadata.resolution.ConnectorTableLookup;
 import org.pangrova.materialization.api.domain.InternalNamespace;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
@@ -19,9 +21,11 @@ import org.pangrova.parser.api.ast.statement.ShowTablesStatement;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.types.value.TypedRow;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
+import org.pangrova.connector.api.metadata.ConnectorReadDiscovery;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.metadata.table.TableVersionToken;
 import org.pangrova.security.api.authorization.AccessControl;
@@ -156,30 +160,85 @@ public final class ShowDescribeExecutor {
             throw new PangrovaException(PangrovaErrorCode.METADATA_TABLE_NOT_FOUND,
                     "Table not found: " + ref.catalog() + "." + ref.schema() + "." + target.relation().displayName());
         }
+        var relation = new SchemaTableName(ref.schema(), target.relation().displayName());
+        if (stmt.extended()) return executeExtendedDescribe(discovered, session, control, owned, ref, relation);
         ConnectorTableMetadata tableMeta;
         if (owned.isPresent()) {
             var record = owned.orElseThrow();
-            var read = discovered.binder().bind(session, discovered.handle(),
-                    identity -> control.requireReadIdentity(record, identity, "DESCRIBE"));
-            control.requireReadIdentity(record, read.schemaIdentity().map(ConnectorReadSchemaIdentity::tableIdentity)
-                    .or(() -> metadata.getTableIdentity(session, discovered.handle())), "DESCRIBE");
+            var read = bindOwnedDescribe(metadata, discovered, session, control, record);
             tableMeta = read.declaration().requireExactDeclaration();
             control.requireReadOwner(record, "DESCRIBE");
         } else {
             tableMeta = metadata.getTableMetadata(session, discovered.handle());
-            if (control.enabled() && control.find(ref.catalog(), ref.schema(), ref.table()).isPresent()) {
-                throw new AccessDeniedException("DESCRIBE owner changed during metadata discovery");
-            }
+            requireStillUncontrolled(control, ref);
         }
-        if (!tableMeta.table().equals(new SchemaTableName(ref.schema(), target.relation().displayName()))) {
-            throw new IllegalStateException("DESCRIBE declaration resolved another relation");
-        }
+        requireDescribeRelation(tableMeta, relation);
         return tableMeta.typedColumns().stream()
                 .map(col -> TypedRow.builder()
                         .putString("column_name", col.name())
                         .putString("data_type", col.type().name())
                         .build())
                 .toList();
+    }
+
+    private static List<TypedRow> executeExtendedDescribe(ConnectorReadDiscovery discovered,
+            ConnectorSession session, TableControlService control, Optional<TableControlRecord> owned,
+            QualifiedTableName ref,
+            SchemaTableName relation) {
+        var selected = owned.map(record ->
+                bindOwnedDescribe(discovered.metadata(), discovered, session, control, record))
+                .orElseGet(() -> discovered.binder().bind(session, discovered.handle(), null));
+        var tableMeta = selected.declaration().requireExactDeclaration();
+        requireDescribeRelation(tableMeta, relation);
+        requireDescribeOwner(control, owned, ref);
+        var rows = describeExtended(discovered.metadata(), session, selected, tableMeta);
+        // Verify the same immutable selection before publication, not a fresh named lookup.
+        discovered.metadata().validateReadBinding(session, selected);
+        requireDescribeOwner(control, owned, ref);
+        return rows;
+    }
+
+    private static ConnectorReadSelection bindOwnedDescribe(ConnectorMetadata metadata,
+            ConnectorReadDiscovery discovered, ConnectorSession session, TableControlService control,
+            TableControlRecord record) {
+        var read = discovered.binder().bind(session, discovered.handle(),
+                identity -> control.requireReadIdentity(record, identity, "DESCRIBE"));
+        control.requireReadIdentity(record, read.schemaIdentity().map(ConnectorReadSchemaIdentity::tableIdentity)
+                .or(() -> metadata.getTableIdentity(session, discovered.handle())), "DESCRIBE");
+        return read;
+    }
+
+    private static void requireDescribeRelation(ConnectorTableMetadata metadata, SchemaTableName relation) {
+        if (!metadata.table().equals(relation)) {
+            throw new IllegalStateException("DESCRIBE declaration resolved another relation");
+        }
+    }
+
+    private static void requireDescribeOwner(TableControlService control, Optional<TableControlRecord> owned,
+            QualifiedTableName ref) {
+        if (owned.isPresent()) {
+            control.requireReadOwner(owned.orElseThrow(), "DESCRIBE");
+        } else {
+            requireStillUncontrolled(control, ref);
+        }
+    }
+
+    private static void requireStillUncontrolled(TableControlService control, QualifiedTableName ref) {
+        if (control.enabled() && control.find(ref.catalog(), ref.schema(), ref.table()).isPresent()) {
+            throw new AccessDeniedException("DESCRIBE owner changed during metadata discovery");
+        }
+    }
+
+    private static List<TypedRow> describeExtended(ConnectorMetadata metadata, ConnectorSession session,
+            ConnectorReadSelection selected, ConnectorTableMetadata tableMeta) {
+        var storage = FileColumnDeclaration.selectedStorage(tableMeta.typedColumns(),
+                metadata.getFileColumnDeclarations(session, selected.handle()));
+        return tableMeta.typedColumns().stream().map(column -> {
+            var mode = storage.get(column.name());
+            return TypedRow.builder().putString("column_name", column.name())
+                    .putString("data_type", column.type().name())
+                    .putString("file_storage", mode == null ? null : mode.name()).build();
+        }).toList();
     }
 
     private static void rejectReservedNamespace(String schema, String table) {

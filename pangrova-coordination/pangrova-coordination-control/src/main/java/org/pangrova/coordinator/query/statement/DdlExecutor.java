@@ -367,7 +367,8 @@ public final class DdlExecutor {
             AlterTableStatement.ChangeColumnType.class,
             (m, s, h, st) -> {
                 var c = (AlterTableStatement.ChangeColumnType) st;
-                m.changeColumnType(s, h, c.columnName(), DdlTypeMapper.map(c.newType()));
+                m.changeColumnType(s, h, DdlTypeMapper.typedColumn(c.columnName(), c.newType()),
+                        DdlTypeMapper.columnStructuralProperties(c.columnName(), c.newType()));
             },
             AlterTableStatement.CreateBranch.class,
             (m, s, h, st) -> {

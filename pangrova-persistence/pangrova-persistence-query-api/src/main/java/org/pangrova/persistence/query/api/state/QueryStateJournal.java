@@ -79,10 +79,21 @@ public interface QueryStateJournal extends QueryStateJournalReader, AutoCloseabl
         // Process-local journals do not authorize durable physical source retirement.
     }
 
+    /** Retains the actual compact joined receipt at the same durable execution-drain edge. */
+    default void retainJoinedTaskDrain(String executionId, String taskId, String ownerIncarnation,
+            long fencingToken, String attemptSha256, byte[] receipt) {
+        java.util.Objects.requireNonNull(receipt, "receipt");
+        if (receipt.length == 0 || receipt.length > RecoveredTaskDrainJournal.MAX_RECEIPT_BYTES) {
+            throw new IllegalArgumentException("Invalid compact joined task drain receipt");
+        }
+        retainManagedSourceTaskDrain(executionId, taskId, ownerIncarnation, fencingToken, attemptSha256,
+                org.pangrova.common.crypto.Sha256Digests.sha256Hex(receipt));
+    }
+
     /** Physical allocation authority may only be written through pre-dispatch cohort admission. */
     static void requireOrdinaryTaskEvent(TaskStateEvent event) {
         if (event.issuance() != null && (event.issuance().physicalWrite() != null
-                || event.issuance().managedSourceReads() != null)) {
+                || event.issuance().managedSourceReads() != null || event.issuance().drainIdentity() != null)) {
             throw new IllegalArgumentException("Physical write allocation requires fenced task issuance");
         }
     }

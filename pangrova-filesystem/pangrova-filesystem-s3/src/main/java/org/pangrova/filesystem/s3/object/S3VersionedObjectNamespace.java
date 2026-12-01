@@ -1,5 +1,6 @@
 package org.pangrova.filesystem.s3.object;
 
+import org.pangrova.filesystem.api.object.ExactObjectReadStream;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.VersionedObjectNamespace;
 import org.pangrova.common.enums.PangrovaErrorCode;
@@ -129,7 +130,7 @@ public final class S3VersionedObjectNamespace implements VersionedObjectNamespac
             response.abort();
             throw mismatch();
         }
-        return new S3ObjectReadStream(response, size);
+        return new ExactObjectReadStream(response, response::abort, size);
     }
 
     private static PangrovaException mismatch() {

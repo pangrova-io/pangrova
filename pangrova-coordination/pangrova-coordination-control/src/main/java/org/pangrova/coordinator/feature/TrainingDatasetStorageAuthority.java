@@ -7,6 +7,9 @@ import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.enums.PangrovaErrorCode;
+import org.pangrova.common.exception.PangrovaException;
+import org.pangrova.generation.api.output.GenerationOutput;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
 import com.google.protobuf.ByteString;
@@ -100,6 +103,15 @@ final class TrainingDatasetStorageAuthority {
             throw new IllegalStateException("Artifact revision route differs from its persisted scope");
         }
         return location;
+    }
+
+    /** Pure receipt validation shared by publication and every admitted immutable read page. */
+    static void requireOutput(ArtifactStorageAuthority authority, GenerationOutput output) {
+        if (!ownsObject(authority, output.opaqueUri())
+                || (authority.getRequireS3Version() && output.s3VersionId().isEmpty())) {
+            throw new PangrovaException(PangrovaErrorCode.PLANNER_VALIDATION_FAILURE,
+                    "Training Dataset export lacks exact scoped immutable object receipts");
+        }
     }
 
     static boolean ownsObject(ArtifactStorageAuthority authority, String uri) {

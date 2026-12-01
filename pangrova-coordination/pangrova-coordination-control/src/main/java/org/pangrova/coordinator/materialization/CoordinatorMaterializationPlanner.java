@@ -39,7 +39,6 @@ import org.pangrova.planner.analysis.SplitSourceDescriptor;
 import org.pangrova.planner.analysis.SqlCompiler;
 import org.pangrova.planner.api.lineage.ColumnDerivation;
 import org.pangrova.connector.api.session.ConnectorSession;
-import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.enums.ChangeSetMode;
 import org.pangrova.connector.api.materialization.MaterializationCapabilities;
 import org.pangrova.connector.api.exception.MaterializationSourceException;
@@ -227,7 +226,7 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
     private void pinSources(PlannedQuery planned, PlanningRequest request,
             Map<SourceRef, SourceSnapshotRef> snapshots, Set<SourceRef> fullOnlySources) {
         for (SplitSourceDescriptor descriptor : planned.splitSources()) {
-            ConnectorReadSelection binding = descriptor.readBinding().orElseThrow(() ->
+            var binding = descriptor.readBinding().orElseThrow(() ->
                     MaterializationException.capabilityUnavailable(
                             "source " + descriptor.qualifiedName()
                                     + " cannot be pinned for materialization"));
@@ -248,7 +247,7 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
                 described = empty
                         ? provider.describeEmpty(source, tenant.value(),
                                 binding.sourceIdentity(), policy)
-                        : provider.describe(source, tenant.value(), snapshotToken(binding), policy);
+                        : provider.describeSelected(source, tenant.value(), binding, policy);
             } catch (MaterializationSourceException failure) {
                 throw MaterializationException.capabilityUnavailable(
                         "cannot describe source " + source.canonicalName()
@@ -259,6 +258,7 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
                         "connector " + connectorId + " returned an inconsistent snapshot identity for "
                                 + source.canonicalName());
             }
+            MaterializationSourceReadAdmission.requireNativeCtas(source);
             snapshots.put(source, described);
             if (empty) {
                 fullOnlySources.add(source);
@@ -344,12 +344,6 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
             }
         }
         return List.copyOf(columns);
-    }
-
-    private static String snapshotToken(ConnectorReadSelection binding) {
-        return binding.snapshotId().isPresent()
-                ? Long.toString(binding.snapshotId().getAsLong())
-                : binding.sourceIdentity();
     }
 
     private String connectorId(String catalogName) {

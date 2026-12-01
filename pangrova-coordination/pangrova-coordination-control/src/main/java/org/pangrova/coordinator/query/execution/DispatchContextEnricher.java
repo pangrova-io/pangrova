@@ -16,7 +16,6 @@ package org.pangrova.coordinator.query.execution;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.coordinator.indexing.IndexAwareSplitFetcher;
-import org.pangrova.indexing.planner.vector.VectorSearchNode;
 import org.pangrova.indexing.planner.vector.VectorSearchRewriter;
 import org.pangrova.parser.api.ast.Expression;
 import org.pangrova.parser.api.ast.Literal;
@@ -36,6 +35,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Comparator;
 import java.util.Locale;
 import java.util.function.Supplier;
@@ -60,12 +60,15 @@ final class DispatchContextEnricher {
         var vectorNode = VectorSearchRewriter.tryRewrite(
                 plannedQuery,
                 (table, column) -> lookupVectorIndexes(
-                        tenantId, table, column, plannedQuery.splitSources()));
+                        tenantId, table, column, plannedQuery.splitSources(), ctx.snapshotOverrides()));
         if (vectorNode.isEmpty()) {
             return ctx;
         }
-        var vsNode = bindVectorSearchMetadata(
-                vectorNode.get(), ctx, tenantId, plannedQuery.splitSources());
+        // The selected descriptor was admitted against the exact read in one
+        // lookup. Do not re-read a newer generation to bind metadata to its old ID.
+        var chosen = vectorNode.orElseThrow();
+        var vsNode = chosen.withSearchMetadata(chosen.indexSnapshot(), chosen.indexSnapshot(),
+                chosen.indexFreshnessEpochMs());
         LOG.info("event=vector_search_detected queryId={} table={} column={} topK={} metric={} indexId={}",
                 queryId, vsNode.tableName(), vsNode.vectorColumn(),
                 vsNode.topK(), vsNode.metric(), vsNode.indexId());
@@ -116,29 +119,8 @@ final class DispatchContextEnricher {
 
     private List<IndexDescriptor> lookupVectorIndexes(
             String tenantId, String tableName, String columnName,
-            List<org.pangrova.planner.analysis.SplitSourceDescriptor> sources) {
-        return lookupIndexes(tenantId, tableName, columnName, sources);
-    }
-
-    private VectorSearchNode bindVectorSearchMetadata(
-            VectorSearchNode node,
-            DispatchQueryContext ctx,
-            String tenantId,
-            List<org.pangrova.planner.analysis.SplitSourceDescriptor> sources) {
-        IndexDescriptor descriptor = lookupIndexes(
-                tenantId, node.tableName(), node.vectorColumn(), sources).stream()
-                .filter(index -> index.indexType() == IndexType.VECTOR)
-                .filter(index -> index.state() == IndexState.READY)
-                .filter(index -> node.indexId() == null || node.indexId().equals(index.indexId()))
-                .findFirst()
-                .orElse(null);
-        if (descriptor == null) {
-            return node;
-        }
-        return node.withSearchMetadata(
-                sourceSnapshot(ctx, node.tableName()),
-                indexSnapshot(descriptor),
-                freshnessEpochMillis(descriptor));
+            List<SplitSourceDescriptor> sources, Map<String, Long> overrides) {
+        return lookupIndexes(tenantId, tableName, columnName, sources, overrides);
     }
 
     private RerankerPlanNode bindFullTextIndexes(
@@ -162,11 +144,12 @@ final class DispatchContextEnricher {
         }
         FullTextScoringNode node = fullText.scoringNode();
         IndexDescriptor descriptor = lookupIndexes(
-                tenantId, node.tableName(), node.column(), sources).stream()
+                tenantId, node.tableName(), node.column(), sources, ctx.snapshotOverrides()).stream()
                 .filter(index -> index.indexType() == IndexType.INVERTED)
                 .filter(index -> index.state() == IndexState.READY)
                 .filter(DispatchContextEnricher::isNativeBm25)
-                .filter(index -> !indexSnapshot(index).isBlank())
+                .filter(index -> index.lastIndexedSnapshotId() != null
+                        && !index.lastIndexedSnapshotId().isBlank())
                 .max(Comparator.comparingInt(IndexDescriptor::generation)
                         .thenComparing(IndexDescriptor::indexId))
                 .orElseThrow(() -> new PangrovaException(
@@ -177,20 +160,20 @@ final class DispatchContextEnricher {
         FullTextScoringNode bound = node.withIndexBinding(
                 descriptor.indexId(),
                 descriptor.generation(),
-                sourceSnapshot(ctx, node.tableName()),
-                indexSnapshot(descriptor),
+                descriptor.lastIndexedSnapshotId(),
+                descriptor.lastIndexedSnapshotId(),
                 freshnessEpochMillis(descriptor));
         return new RerankerPlanNode.FullTextSource(bound);
     }
 
     private List<IndexDescriptor> lookupIndexes(
             String tenantId, String tableName, String columnName,
-            List<org.pangrova.planner.analysis.SplitSourceDescriptor> sources) {
+            List<SplitSourceDescriptor> sources, Map<String, Long> overrides) {
         if (indexAwareSplitFetcher == null) {
             return List.of();
         }
         return indexAwareSplitFetcher.lookupIndexesForQuery(
-                tenantId, tableName, columnName, sources);
+                tenantId, tableName, columnName, sources, overrides);
     }
 
     private static boolean isNativeBm25(IndexDescriptor descriptor) {
@@ -199,23 +182,6 @@ final class DispatchContextEnricher {
         String analyzer = descriptor.properties().getOrDefault(
                 "analyzer", "standard-v1").trim().toLowerCase(Locale.ROOT);
         return algorithm.equals("BM25") && analyzer.equals("standard-v1");
-    }
-
-    private static String sourceSnapshot(DispatchQueryContext ctx, String tableName) {
-        Long snapshot = ctx.snapshotOverrides().get(tableName);
-        return snapshot == null ? "" : String.valueOf(snapshot);
-    }
-
-    private static String indexSnapshot(IndexDescriptor descriptor) {
-        if (descriptor.lastIndexedSnapshotId() != null
-                && !descriptor.lastIndexedSnapshotId().isBlank()) {
-            return descriptor.lastIndexedSnapshotId();
-        }
-        if (descriptor.buildSnapshotId() != null
-                && !descriptor.buildSnapshotId().isBlank()) {
-            return descriptor.buildSnapshotId();
-        }
-        return "";
     }
 
     private static long freshnessEpochMillis(IndexDescriptor descriptor) {

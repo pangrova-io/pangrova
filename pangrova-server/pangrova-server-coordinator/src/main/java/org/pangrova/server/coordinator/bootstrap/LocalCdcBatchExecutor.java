@@ -53,8 +53,9 @@ final class LocalCdcBatchExecutor {
 
     void execute(StreamState stream, CatalogHandle catalog, ConnectorSession session,
             CdcSourceReader reader, CdcWriteAuthority.CdcWritePlan writePlan, CdcTaskPlan plan,
-            CdcSourceIdentity source, ExecutionAnchor anchor, BooleanSupplier stagingCancelled, Runnable fence,
+            ExecutionAnchor anchor, BooleanSupplier stagingCancelled, Runnable fence,
             CdcWriteCommitCoordinator.Publisher publisher, CdcStreamExecution.OffsetCommitter acknowledge) {
+        CdcSourceIdentity source = plan.sourceIdentity(stream);
         var converter = converters.get(stream.sourceFormat());
         var writer = new BoundCdcPageSinkWriter(catalog.getPageSinkProvider(), session, writePlan.outputHandle());
         var allowed = CdcWriteAuthority.privileges(stream);
@@ -82,7 +83,8 @@ final class LocalCdcBatchExecutor {
                 fragments, writePlan.outputHandle().writeBaseSnapshotId().orElse(-1L), System.currentTimeMillis(),
                 anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken());
         new CdcWriteCommitCoordinator(journal, publisher,
-                (actual, fingerprint) -> acknowledge.commit(actual, plan.endOffsets(), fingerprint)).commit(intent);
+                (actual, fingerprint) -> acknowledge.commit(actual, plan.acknowledgedOffsets(actual), fingerprint))
+                .commit(intent);
     }
 
     void recover(CdcWriteCheckpoint checkpoint, Runnable fence) {

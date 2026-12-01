@@ -160,9 +160,12 @@ class IndependentPublicationDirectoryE2ETest extends ContainerTestBase {
             assertThat(writer.metadataStatementCalls(DIRECTORY) - steady).isZero();
 
             writer.query("ALTER DYNAMIC TABLE " + DYNAMIC + " SUSPEND", ResultProtocol.GRPC_TLS);
-            // The DDL and the rejected lookup together temporarily need the second tenant slot.
-            assertThat(catalog.findPublished(name)).isEmpty();
-            requireAbsent(reader);
+            // New queries still read the same head and own a separate reader pin.
+            var paused = catalog.findPublished(name).orElseThrow();
+            assertThat(paused.state()).isEqualTo(org.pangrova.materialization.api.enums.ObjectState.SUSPENDED);
+            assertThat(paused.generation().value()).isEqualTo(original);
+            var suspendedRead = client.beginQuery(READ_DYNAMIC, Map.of());
+            consumeAndDrain(client, suspendedRead, awaitResult(suspendedRead, deadline), List.of(41L), deadline);
             assertThat(readerPins(writer.metadataDataSource(), queryId)).containsExactly(original);
             consumeAndDrain(client, admitted, endpoint, List.of(41L), deadline);
             assertThat(readerPins(writer.metadataDataSource(), queryId)).isEmpty();

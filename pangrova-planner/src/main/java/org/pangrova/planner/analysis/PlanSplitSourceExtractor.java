@@ -1,11 +1,11 @@
 package org.pangrova.planner.analysis;
 
-import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import java.util.Optional;
 import org.pangrova.planner.api.exception.PlannerException;
 import org.pangrova.planner.metadata.PlanTable;
 import org.pangrova.planner.metadata.catalog.MetadataResolvedTable;
+import org.pangrova.planner.metadata.catalog.PlanningRelationAuthority;
 import org.apache.calcite.prepare.RelOptTableImpl;
 
 import org.pangrova.connector.api.metadata.Constraint;
@@ -72,7 +72,7 @@ public final class PlanSplitSourceExtractor {
         if (refs.isEmpty()) {
             return List.of();
         }
-        Map<List<String>, TableScanRef> unique = deduplicateTableRefs(refs, verifiedBindings);
+        Map<PlanningRelationAuthority, TableScanRef> unique = deduplicateTableRefs(refs, verifiedBindings);
         List<SplitSourceDescriptor> descriptors = new ArrayList<>(unique.size());
         for (TableScanRef ref : unique.values()) {
             Constraint constraint = buildConstraint(ref);
@@ -82,8 +82,7 @@ public final class PlanSplitSourceExtractor {
                             .PHYSICAL_FIELDS.contains(name))
                     .toList();
             descriptors.add(new SplitSourceDescriptor(
-                    ref.catalogName(), ref.schemaName(), ref.tableName(),
-                    constraint, columns, verifyBinding(ref, verifiedBindings)));
+                    ref.relation(), constraint, columns, verifyBinding(ref, verifiedBindings)));
         }
         return descriptors;
     }
@@ -127,9 +126,7 @@ public final class PlanSplitSourceExtractor {
         var columns = scan.scan().getRowType().getFieldNames();
         var matching = predicates.stream().filter(predicate -> columns.contains(predicate.column())).toList();
         if (matching.isEmpty()) return Optional.empty();
-        return Optional.of(new ScanPredicates(
-                new QualifiedTableName(
-                        scan.catalogName(), scan.schemaName(), scan.tableName()), matching));
+        return Optional.of(new ScanPredicates(scan.relation().display(), matching));
     }
 
     /**
@@ -143,24 +140,22 @@ public final class PlanSplitSourceExtractor {
 
     private static void collectTableScans(RelNode node, List<TableScanRef> refs) {
         if (node instanceof Filter filter && filter.getInput() instanceof TableScan scan) {
-            List<String> qn = PlanTable.require(scan).getQualifiedName();
-            refs.add(TableScanRef.fromQualifiedName(qn, scan, filter.getCondition()));
+            refs.add(new TableScanRef(PlanTable.requireReadAuthority(scan), scan, filter.getCondition()));
             return;
         }
         if (node instanceof TableScan scan) {
-            List<String> qn = PlanTable.require(scan).getQualifiedName();
-            refs.add(TableScanRef.fromQualifiedName(qn, scan, null));
+            refs.add(new TableScanRef(PlanTable.requireReadAuthority(scan), scan, null));
         }
         for (RelNode input : node.getInputs()) {
             collectTableScans(input, refs);
         }
     }
 
-    private static Map<List<String>, TableScanRef> deduplicateTableRefs(List<TableScanRef> refs,
+    private static Map<PlanningRelationAuthority, TableScanRef> deduplicateTableRefs(List<TableScanRef> refs,
             Map<Object, VerifiedReadSelection> verifiedBindings) {
-        LinkedHashMap<List<String>, TableScanRef> unique = new LinkedHashMap<>();
+        LinkedHashMap<PlanningRelationAuthority, TableScanRef> unique = new LinkedHashMap<>();
         for (TableScanRef ref : refs) {
-            var key = List.of(ref.catalogName(), ref.schemaName(), ref.tableName());
+            var key = ref.relation();
             var previous = unique.get(key);
             if (previous == null) {
                 unique.put(key, ref);
@@ -168,8 +163,7 @@ public final class PlanSplitSourceExtractor {
             }
             requireSameReadSource(previous, ref, verifiedBindings);
             if (previous.filterCondition() != null) {
-                unique.put(key, new TableScanRef(
-                        previous.catalogName(), previous.schemaName(), previous.tableName(), previous.scan(), null));
+                unique.put(key, new TableScanRef(previous.relation(), previous.scan(), null));
             }
         }
         return unique;
@@ -195,7 +189,7 @@ public final class PlanSplitSourceExtractor {
         if (!verifyBinding(previous, verifiedBindings).equals(verifyBinding(current, verifiedBindings))
                 || !previous.scan().getRowType().equals(current.scan().getRowType())) {
             throw new PlannerException(org.pangrova.common.enums.PangrovaErrorCode.PLANNER_VALIDATION_FAILURE,
-                    "Conflicting read bindings for one source table: " + current.tableName());
+                    "Conflicting read bindings for one source table: " + current.relation().display());
         }
     }
 
@@ -420,20 +414,7 @@ public final class PlanSplitSourceExtractor {
 
     private record ComparisonOperands(RexInputRef ref, RexLiteral literal, boolean swapped) {}
 
-    record TableScanRef(String catalogName, String schemaName, String tableName,
-                        TableScan scan, RexNode filterCondition) {
-        static TableScanRef fromQualifiedName(List<String> qn, TableScan scan,
-                                               RexNode filterCondition) {
-            return switch (qn.size()) {
-                case 3 -> new TableScanRef(qn.get(0), qn.get(1), qn.get(2),
-                        scan, filterCondition);
-                case 2 -> new TableScanRef("default", qn.get(0), qn.get(1),
-                        scan, filterCondition);
-                default -> new TableScanRef("default", "default", qn.get(qn.size() - 1),
-                        scan, filterCondition);
-            };
-        }
-    }
+    record TableScanRef(PlanningRelationAuthority relation, TableScan scan, RexNode filterCondition) {}
 
     /**
      * Simple column handle backed by column name for predicate pushdown.

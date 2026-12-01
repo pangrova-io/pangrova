@@ -68,6 +68,7 @@ final class IcebergReadBinder {
                     manifestSourceIdentity(manifests), java.util.Optional.empty(), Optional.empty());
         }
         if (selector instanceof IcebergSystemTableHandle system) {
+            IcebergMetadataBase.captured(system).orElseThrow().requireCurrent(tables);
             var columns = system.typedColumns();
             var metadata = new ConnectorTableMetadata(
                     new SchemaTableName(system.baseTable().schemaName(), system.tableName()),
@@ -168,6 +169,7 @@ final class IcebergReadBinder {
             return;
         }
         if (binding.handle() instanceof IcebergSystemTableHandle system) {
+            IcebergMetadataBase.captured(system).orElseThrow().requireCurrent(tables);
             if (!system.metadataLocation().equals(binding.sourceIdentity())) {
                 throw new IllegalStateException("Selected metadata object identity differs");
             }
@@ -211,13 +213,20 @@ final class IcebergReadBinder {
         return snapshot;
     }
 
-    private static String identity(Table table, Snapshot snapshot) {
-        String uuid = metadata(table).uuid();
+    static String identity(Table table, Snapshot snapshot) {
+        return identity(metadata(table).uuid(), table.location(), snapshot);
+    }
+
+    static String identity(TableMetadata selected, Snapshot snapshot) {
+        return identity(selected.uuid(), selected.location(), snapshot);
+    }
+
+    private static String identity(String uuid, String location, Snapshot snapshot) {
         if (uuid == null || uuid.isBlank()) throw new IllegalStateException("Table UUID is unavailable");
         String selected = snapshot == null ? "EMPTY" : snapshot.snapshotId() + "\0"
                 + snapshot.schemaId() + "\0" + snapshot.sequenceNumber() + "\0"
                 + snapshot.timestampMillis() + "\0" + snapshot.manifestListLocation();
-        return Sha256Digests.sha256Hex(uuid + "\0" + table.location() + "\0" + selected);
+        return Sha256Digests.sha256Hex(uuid + "\0" + location + "\0" + selected);
     }
 
     private static TableMetadata metadata(Table table) {

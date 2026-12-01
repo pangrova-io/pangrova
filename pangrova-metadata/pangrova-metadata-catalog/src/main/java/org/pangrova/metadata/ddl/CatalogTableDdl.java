@@ -28,6 +28,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.List;
+import java.util.Map;
 
 /** Performs connector DDL with current table authority, then invalidates resolutions and emits events. */
 public final class CatalogTableDdl {
@@ -175,8 +176,8 @@ public final class CatalogTableDdl {
         } else if (change instanceof SchemaChange.RenameColumn rename) {
             metadata.renameColumn(session, table, rename.oldName(), rename.newName());
         } else if (change instanceof SchemaChange.ChangeType changeType) {
-            metadata.changeColumnType(session, table, changeType.name(),
-                    PangrovaType.fromSqlTypeName(changeType.newType().baseType()));
+            metadata.changeColumnType(session, table,
+                    MetadataColumnDeclarations.connectorColumn(changeType.name(), changeType.newType()), Map.of());
         }
     }
 

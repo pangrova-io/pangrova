@@ -20,7 +20,8 @@ final class JournalTaskIssuanceSql {
     private static final int COHORT_SIZE_14 = 14;
     private static final int COHORT_SIZE_15 = 15;
     private static final String TASK_ROW = "(?::uuid, ?::text, ?::text, ?::text, ?::text, ?::int, "
-            + "?::bigint, ?::bigint, ?::text, ?::text, ?::int, ?::text, ?::bigint, ?::bytea, ?::jsonb, ?::jsonb)";
+            + "?::bigint, ?::bigint, ?::text, ?::text, ?::int, ?::text, ?::bigint, ?::bytea, "
+            + "?::jsonb, ?::jsonb, ?::jsonb)";
 
     // Each bounded cohort has a compile-time statement shape and binds every field.
     private static final String TASK_ROWS_2 = TASK_ROW + ", " + TASK_ROW;

@@ -627,9 +627,8 @@ void NativeEngineLifecycle::shutdownInternal(FunctionRetirement& retirement, Exe
   ssd_cache_.reset();
 #endif
 
-  if (pangrova::vector::diskann::DiskAnnIndexCache::instance().enabled()) {
-    pangrova::vector::diskann::DiskAnnIndexCache::instance().shutdown();
-  }
+  // A previous shutdown may have fenced admissions without yet draining loads.
+  pangrova::vector::diskann::DiskAnnIndexCache::instance().shutdown();
   if (pangrova::artifact::ImmutableArtifactCache::instance().enabled()) {
     pangrova::artifact::ImmutableArtifactCache::instance().shutdown();
   }

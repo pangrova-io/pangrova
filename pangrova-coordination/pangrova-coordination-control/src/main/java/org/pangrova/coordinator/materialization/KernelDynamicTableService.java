@@ -10,18 +10,14 @@ import org.pangrova.query.dispatch.StatementExecutionContext;
 import org.pangrova.query.dispatch.StatementResult;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.materialization.api.domain.CommandId;
-import org.pangrova.materialization.api.exception.MaterializationException;
 import org.pangrova.materialization.api.domain.MaterializationId;
 import org.pangrova.materialization.api.enums.MaterializationKind;
-import org.pangrova.materialization.api.domain.MaterializationObject;
 import org.pangrova.materialization.api.domain.Principal;
 import org.pangrova.materialization.api.enums.RefreshMode;
-import org.pangrova.materialization.api.domain.Schedule;
 import org.pangrova.materialization.api.enums.SecurityMode;
 import org.pangrova.materialization.api.identity.StrategyId;
 import org.pangrova.materialization.api.domain.TargetLag;
 import org.pangrova.materialization.api.enums.TriggerKind;
-import org.pangrova.materialization.api.port.PublishedMaterialization;
 import org.pangrova.materialization.usecase.CreateMaterialization;
 import org.pangrova.materialization.usecase.DropMaterialization;
 import org.pangrova.materialization.usecase.MaterializationService;
@@ -48,7 +44,7 @@ import org.pangrova.types.value.TypedRow;
  *
  * <p>The service never reads or writes a physical table directly: creation and
  * refresh reserve a kernel attempt, execute Native CTAS, and publish through
- * the durable head. Show and describe read only the published read model.
+ * the durable head. Show and describe read one fresh durable status snapshot.
  */
 public final class KernelDynamicTableService {
 
@@ -108,7 +104,7 @@ public final class KernelDynamicTableService {
         var action = statement.action();
         if (action instanceof AlterDynamicTableAction.Refresh) {
             service.refresh(new RefreshMaterialization(
-                    object, principal, TriggerKind.MANUAL, command(context)));
+                    object, principal, TriggerKind.MANUAL, command(context), java.util.Optional.empty()));
             return result("Dynamic Table " + object.name() + " refreshed",
                     object.name().toString());
         }
@@ -184,16 +180,8 @@ public final class KernelDynamicTableService {
      */
     public StatementResult show(ShowDynamicTablesStatement statement,
             StatementExecutionContext context) {
-        List<TypedRow> rows = kernels.catalog()
-                .listPublished(MaterializationKernelFactory.tenant(context)).stream()
-                .filter(published -> published.kind() == MaterializationKind.DYNAMIC_TABLE)
-                .filter(published -> kernels.mayRead(context, published.object()))
-                .map(published -> scheduleRow(published,
-                        materialization(published.object()), schedule(published.object())).build())
-                .toList();
-        return new StatementResult(rows, List.of("dt_name", "tenant_id", "state",
-                "refresh_mode", "schedule_state", "target_lag", "last_refresh_time",
-                "revision"), null, StatementCategory.DYNAMIC_TABLE);
+        return kernels.statusReader().published(context, MaterializationKind.DYNAMIC_TABLE,
+                java.util.Optional.empty());
     }
 
     /**
@@ -206,42 +194,7 @@ public final class KernelDynamicTableService {
     public StatementResult describe(DescribeDynamicTableStatement statement,
             StatementExecutionContext context) {
         MaterializationId object = object(statement.name(), context);
-        kernels.requireRead(context, object);
-        PublishedMaterialization published = kernels.catalog().findPublished(object)
-                .orElseThrow(() -> MaterializationException.notFound(object.canonicalName()));
-        MaterializationObject header = materialization(object);
-        TypedRow row = scheduleRow(published, header, schedule(object))
-                .putLong("definition_revision", header.definitionRevision())
-                .putString("published_table", published.physicalTable().qualifiedName())
-                .build();
-        return new StatementResult(List.of(row), List.copyOf(row.columnNames()),
-                null, StatementCategory.DYNAMIC_TABLE);
-    }
-
-    private MaterializationObject materialization(MaterializationId object) {
-        return kernels.repository().findObject(object)
-                .orElseThrow(() -> new IllegalStateException(
-                        "materialization " + object.canonicalName() + " has no object header"));
-    }
-
-    private Schedule schedule(MaterializationId object) {
-        return kernels.repository().findSchedule(object)
-                .orElseThrow(() -> new IllegalStateException(
-                        "materialization " + object.canonicalName() + " has no durable schedule"));
-    }
-
-    private static TypedRow.Builder scheduleRow(PublishedMaterialization published,
-            MaterializationObject object, Schedule schedule) {
-        return TypedRow.builder()
-                .putString("dt_name", published.object().name().toString())
-                .putString("tenant_id", published.object().tenant().value())
-                .putString("state", object.state().stateName())
-                .putString("refresh_mode", published.refreshKind().strategyId().value())
-                .putString("schedule_state", schedule.state().name())
-                .putString("target_lag", schedule.targetLag()
-                        .map(lag -> lag.value().toString()).orElse(""))
-                .putString("last_refresh_time", published.publishedAt().toString())
-                .putLong("revision", published.definitionRevision());
+        return kernels.statusReader().describe(context, MaterializationKind.DYNAMIC_TABLE, object);
     }
 
     static RefreshMode refreshMode(CreateDynamicTableStatement statement) {

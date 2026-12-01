@@ -268,14 +268,84 @@ class PaimonCatalogAuthorityIntegrationTest {
             assertThat(contender.confirmStage(candidate.owner(), slot, rev, member.sha256())).isEqualTo(member);
             assertThat(authority.confirmStage(candidate.owner(), slot, rev, member.sha256())).isEqualTo(member);
         }
+        var sealedLate = authority.reserveStage(candidate.owner(), plan, head.tableRoot() + "/manifest/seal-late", 1, HASH);
+        var competingLate = contender.reserveStage(other.owner(), alternative,
+                head.tableRoot() + "/manifest/competing-late", 1, HASH);
+        authority.beginStage(candidate.owner(), sealedLate);
+        contender.beginStage(other.owner(), competingLate);
         authority.prepare(candidate.owner(), candidate.proposal(), members.iterator());
+        confirmLateReceipt(authority, candidate.owner(), sealedLate, "original-sealed-version");
+        assertThatThrownBy(() -> authority.beginStage(candidate.owner(), sealedLate)).hasMessageContaining("sealed");
         assertThatThrownBy(() -> authority.reserveStage(candidate.owner(), plan, head.tableRoot() + "/manifest/after",
                 2, HASH)).hasMessageContaining("sealed");
         try (var sdk = new PaimonCatalogWireHarness(authority, candidate.owner())) {
             assertThat(sdk.commit(candidate.proposal())).isTrue();
         }
+        verifyLateReceiptAfterHeadAdvance(db, authority, contender, candidate, other, uncertain, sealedLate,
+                competingLate, members.size());
         advanceStaged(db, deployment, authority, head, root, members);
         assertThat(catalogs.deleteCatalogDescriptor(desc.identity())).isTrue();
+    }
+
+    private static void confirmLateReceipt(JdbcPaimonCatalogAuthority authority, ExecutionAnchor owner,
+            PaimonStagedObject slot, String originalVersion) {
+        var version = new ExactObjectRevision(slot.provider(), slot.scope(), slot.objectKey(), originalVersion,
+                slot.bytes());
+        authority.acknowledgeStage(owner, slot, version);
+        assertThat(authority.observedStage(owner, slot)).isEqualTo(version);
+        assertThat(authority.confirmStage(owner, slot, version, slot.sha256())).isEqualTo(slot.verified(version, slot.sha256()));
+    }
+
+    private static void verifyLateReceiptAfterHeadAdvance(DataSource db, JdbcPaimonCatalogAuthority authority,
+            JdbcPaimonCatalogAuthority contender, Candidate winner, Candidate waiting, PaimonStagedObject unknown,
+            PaimonStagedObject sealedLate, PaimonStagedObject competingLate, int membershipSize) throws Exception {
+        // Another original execution's PUT was already started before the winning CAS. Its genuine ACK
+        // may arrive after the head moves. Recording that physical result cannot reopen the old parent.
+        var delayedVersion = new ExactObjectRevision(competingLate.provider(), competingLate.scope(),
+                competingLate.objectKey(), "original-competing-version", competingLate.bytes());
+        sql(db, "DELETE FROM security_grants WHERE role_name='writer'");
+        assertThatThrownBy(() -> contender.acknowledgeStage(waiting.owner(), competingLate, delayedVersion))
+                .hasMessageContaining("revoked");
+        sql(db, GRANT);
+        assertThatThrownBy(() -> contender.observedStage(winner.owner(), competingLate))
+                .isInstanceOf(SecurityException.class);
+        confirmLateReceipt(contender, waiting.owner(), competingLate, delayedVersion.versionId());
+        assertThatThrownBy(() -> contender.acknowledgeStage(waiting.owner(), competingLate,
+                new ExactObjectRevision(competingLate.provider(), competingLate.scope(), competingLate.objectKey(),
+                        "another-version", competingLate.bytes()))).hasMessageContaining("different");
+        // The winner's same known receipt is idempotently observable after its logical commit as well.
+        confirmLateReceipt(authority, winner.owner(), sealedLate, "original-sealed-version");
+        assertThatThrownBy(() -> authority.observedStage(winner.owner(), unknown)).hasMessageContaining("unknown");
+        assertThatThrownBy(() -> contender.beginStage(waiting.owner(), competingLate)).hasMessageContaining("parent moved");
+        assertThatThrownBy(() -> contender.reserveStage(waiting.owner(), competingLate.plan(),
+                competingLate.plan().root().scope().tableRoot() + "/manifest/stale-new", 1, HASH))
+                .hasMessageContaining("parent moved");
+        assertThat(new JdbcWriteCommitJournal(db).getReceipt(winner.owner().executionId()).orElseThrow().state())
+                .isEqualTo(WriteCommitState.COMMITTED);
+        assertThat(new JdbcWriteCommitJournal(db).getEntry(waiting.owner().executionId()).orElseThrow().state())
+                .isEqualTo(WriteCommitState.PENDING);
+        assertThat(new JdbcWriteCommitJournal(db).getReceipt(waiting.owner().executionId())).isEmpty();
+        try (var c = db.getConnection(); var query = c.prepareStatement("""
+                SELECT h.snapshot_id,
+                  (SELECT count(*) FROM paimon_catalog_members WHERE fingerprint=?) AS member_count,
+                  (SELECT count(*) FROM paimon_catalog_publications WHERE table_uuid=h.table_uuid) AS publication_count,
+                  (SELECT state FROM paimon_reserved_append_objects WHERE reservation=?) AS unknown_state,
+                  (SELECT object_version FROM paimon_reserved_append_objects WHERE reservation=?) AS unknown_version
+                FROM paimon_catalog_heads h WHERE h.table_uuid=?
+                """)) {
+            query.setString(1, winner.proposal().fingerprint());
+            query.setObject(2, unknown.reservation());
+            query.setObject(3, unknown.reservation());
+            query.setObject(4, winner.proposal().tableUuid());
+            try (var row = query.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                assertThat(row.getLong("snapshot_id")).isOne();
+                assertThat(row.getLong("member_count")).isEqualTo(membershipSize);
+                assertThat(row.getLong("publication_count")).isOne();
+                assertThat(row.getString("unknown_state")).isEqualTo("STARTED");
+                assertThat(row.getString("unknown_version")).isNull();
+            }
+        }
     }
 
     private static void advanceStaged(DataSource db, SourceCatalogDeployment deployment,

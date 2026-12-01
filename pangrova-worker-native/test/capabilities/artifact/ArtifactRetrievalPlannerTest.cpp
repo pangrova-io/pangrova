@@ -636,6 +636,39 @@ TEST(ArtifactRetrievalPlannerTest, EveryAnnMetricUsesMatchingExactRescore) {
   }
 }
 
+TEST(ArtifactRetrievalPlannerTest, AnnExactTieUsesPhysicalPositionBeforeLocalTruncation) {
+  // The query is {1,0,0,0}. Every vector below has equal Euclidean distance,
+  // but graph insertion order is deliberately different from physical order.
+  const std::vector<float> vectors{
+      0, 1, 0, 0,
+      0, -1, 0, 0,
+      0, 0, 1, 0,
+      0, 0, -1, 0};
+  for (AnnAlgorithm algorithm : {AnnAlgorithm::HNSW, AnnAlgorithm::IVF_PQ}) {
+    TestDirectory directory;
+    buildArtifacts(directory.path(), algorithm, vector::DistanceMetric::L2, vectors);
+    RowLocatorSidecar::writePhysicalRowPositions(
+        (directory.path() / "segment.locators").string(),
+        std::array<uint64_t, 4>{40, 10, 30, 20});
+    ImmutableArtifactCache::instance().configure(
+        (directory.path() / "cache").string(), 16 * 1024 * 1024);
+    vector::diskann::DiskAnnIndexCache::instance().configure(16 * 1024 * 1024);
+    auto binding = buildBinding(directory.path(), algorithm, "L2", 4);
+    split::SplitConfig split;
+    split.split_id = "split-1";
+    split.table_name = "catalog.schema.items";
+    split.source_snapshot = "snapshot-1";
+    split.data_object_id = "object-1";
+    const auto plan_node = annName(algorithm) + "-1";
+    auto prepared = prepareWithScratch(
+        buildPlan(algorithm, "L2", 4), {{plan_node, binding}}, {split},
+        16 * 1024 * 1024);
+    EXPECT_EQ(prepared->split_overrides.at(plan_node)[0].row_position_allowlist,
+        (std::vector<uint64_t>{10, 20}));
+    EXPECT_EQ(prepared->leases.size(), 3);
+  }
+}
+
 TEST(ArtifactRetrievalPlannerTest, AnnMetricFencesQueryBindingAndPersistedBytes) {
   for (auto algorithm : {AnnAlgorithm::HNSW, AnnAlgorithm::IVF_PQ}) {
     TestDirectory directory;
@@ -762,6 +795,31 @@ TEST(ArtifactRetrievalPlannerTest, MaterializesBm25CandidatesAndExactScores) {
     EXPECT_GT(score->second, 0.0);
   }
   EXPECT_EQ(prepared->leases.size(), 3);
+}
+
+TEST(ArtifactRetrievalPlannerTest, Bm25TruncatesEqualScoresByPhysicalPositionNotBuildOrder) {
+  TestDirectory directory;
+  text::bm25::Bm25SegmentBuilder builder;
+  for (size_t row = 0; row < 4; ++row) builder.addDocument("distributed search");
+  builder.write((directory.path() / "segment.bm25").string());
+  builder.writeStatistics((directory.path() / "corpus.stats").string());
+  RowLocatorSidecar::writePhysicalRowPositions((directory.path() / "segment.locators").string(),
+      std::array<uint64_t, 4>{40, 10, 30, 20});
+  ImmutableArtifactCache::instance().configure((directory.path() / "cache").string(), 16 * 1024 * 1024);
+  vector::diskann::DiskAnnIndexCache::instance().configure(16 * 1024 * 1024);
+  auto binding = buildBm25Binding(directory.path());
+  split::SplitConfig split;
+  split.split_id = "split-1";
+  split.table_name = "catalog.schema.items";
+  split.source_snapshot = "snapshot-1";
+  split.data_object_id = "object-1";
+  split.file_path = (directory.path() / "data.parquet").string();
+  auto prepared = prepareWithScratch(buildBm25Plan(), {{"bm25-1", binding}}, {split}, 16 * 1024 * 1024);
+  ASSERT_TRUE(prepared->split_overrides.contains("bm25-1"));
+  const auto& selected = prepared->split_overrides.at("bm25-1").front();
+  EXPECT_EQ(selected.row_position_allowlist, (std::vector<uint64_t>{10, 20}));
+  ASSERT_EQ(selected.materialized_retrieval_scores.size(), 2);
+  EXPECT_EQ(selected.materialized_retrieval_scores.at(10), selected.materialized_retrieval_scores.at(20));
 }
 
 TEST(ArtifactRetrievalPlannerTest, Bm25AnalyzerDriftFailsClosed) {

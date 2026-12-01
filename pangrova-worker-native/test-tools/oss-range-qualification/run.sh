@@ -7,6 +7,12 @@ sdk="$cache/oss-sdk-1.10.1"
 sha=c42600fb0b2057494ae3b77b93afeff42dfba0a4
 case "$(uname -s)" in Linux) ;; *) echo "Linux is required (ru_maxrss units and compiler flags)" >&2; exit 2;; esac
 mkdir -p "$cache"
+worker=$(cd -- "$here/../.." && pwd)
+# Exercise the production shared owner without SDK or protobuf dependencies.
+"${CXX:-c++}" -std=c++20 -O2 -Wall -Wextra -Werror -I"$worker/src" \
+    "$here/lease_open.cc" "$worker/src/engine/resource/TaskObjectReadBudget.cpp" \
+    -pthread -o "$cache/lease-open-probe"
+"$cache/lease-open-probe"
 if [[ ! -d "$sdk/.git" ]]; then
   git clone --depth=1 --branch 1.10.1 https://github.com/aliyun/aliyun-oss-cpp-sdk.git "$sdk"
 fi
@@ -24,7 +30,6 @@ build="$cache/build-$sha"
 "$cmake" --build "$build" --target cpp-sdk --parallel "${JOBS:-3}"
 # Compile the actual shared SPI and exact current canonical schemas. This
 # component build is not the hermetic full Worker SDK/Velox link.
-worker=$(cd -- "$here/../.." && pwd)
 proto="$worker/../pangrova-protocol/src/main/proto"
 imports="$proto-imports"
 pkg-config --atleast-version=7.85 libcurl
@@ -61,3 +66,8 @@ python3 "$here/lifecycle_fixture.py" "$cache/oss-range-probe" task-cancel
 python3 "$here/lifecycle_fixture.py" "$cache/oss-range-probe" cname-lifecycle
 python3 "$here/lifecycle_fixture.py" "$cache/oss-range-probe" cname-task-cancel
 python3 "$here/bench_fixture.py" "$cache/oss-range-probe"
+# Pure shared transport-entry fence, independent of either provider SDK.
+"${CXX:-c++}" -std=c++20 -O2 -Wall -Wextra -Werror -I"$worker/src" \
+    "$here/lease_call_start.cc" "$worker/src/engine/resource/TaskObjectReadBudget.cpp" \
+    -pthread -o "$cache/lease-call-start-probe"
+"$cache/lease-call-start-probe"

@@ -42,20 +42,20 @@ final class PaimonReservedObjectWriter {
 
     PaimonStagedObject reserve(String uri, long bytes, String sha256) {
         // Validate before making a ledger mutation, then validate the returned durable slot as well.
-        relative(new PaimonStagedObject(new java.util.UUID(0, 0), plan, uri, bytes, sha256));
+        requireWritableTarget(new PaimonStagedObject(new java.util.UUID(0, 0), plan, uri, bytes, sha256));
         var reserved = ledger.reserve(plan, uri, bytes, sha256);
         if (!reserved.uri().equals(uri) || reserved.bytes() != bytes
                 || !Sha256Digests.equalSha256(reserved.sha256(), sha256)) {
             throw new IllegalStateException("Ledger did not reserve the intended SDK object");
         }
-        relative(reserved);
+        requireWritableTarget(reserved);
         return reserved;
     }
 
     /** A single durable START precedes the physical PUT. The caller owns the input. Never retransmit on uncertainty. */
     void submit(PaimonStagedObject slot, InputStream bytes) throws IOException {
         Objects.requireNonNull(bytes);
-        String relative = relative(slot);
+        String relative = requireWritableTarget(slot);
         ledger.start(slot);
         var version = storage.putReservedRevision(location, relative, bytes, slot.bytes(), "application/octet-stream");
         slot.requireRevision(version);
@@ -67,7 +67,7 @@ final class PaimonReservedObjectWriter {
         String relative = relative(slot);
         var version = ledger.observed(slot);
         slot.requireRevision(version);
-        var stat = storage.statRevision(location, version);
+        var stat = storage.statReservedRevision(location, version);
         if (!relative.equals(stat.path()) || stat.size() != slot.bytes()
                 || !version.versionId().equals(stat.immutableVersionId())) {
             throw new IOException("Provider did not verify its exact Paimon submission");
@@ -101,6 +101,15 @@ final class PaimonReservedObjectWriter {
             remaining -= bytes;
         }
         if (stream.read() != -1) throw new IOException("Historical Paimon staged range exceeded its exact length");
+    }
+
+    private String requireWritableTarget(PaimonStagedObject slot) {
+        String relative = relative(slot);
+        var target = storage.requireReservedPutTarget(location, relative, slot.bytes());
+        if (!location.exactTarget(relative, slot.bytes()).equals(target)) {
+            throw new IllegalArgumentException("Paimon reserved target differs from the validated provider route");
+        }
+        return relative;
     }
 
     private String relative(PaimonStagedObject slot) {

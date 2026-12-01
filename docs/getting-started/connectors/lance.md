@@ -163,10 +163,17 @@ SELECT * FROM lake_iceberg.sales.orders;
 | Distributed write commit | Yes | Reserved through the shared authority, finalized through the Native publication barrier, and idempotent per attempt |
 | Abort | Yes | An uncommitted attempt can be aborted with its exact durable journal context |
 | `UPDATE` / `DELETE` / `MERGE` | No | The adapter declares no row-level delete capability |
-| Column DDL | No | `ALTER TABLE` column operations are not implemented by this adapter |
+| Column DDL | Version-zero only | ADD, DROP, RENAME, and exact CHANGE TYPE before first publication; published tables remain unsupported |
 | Views | No | View creation and replacement are unsupported |
 | Maintenance | No | `COMPACT`, `OPTIMIZE`, `VACUUM`, and connector procedures are not declared |
 | System tables | No | `$snapshots`, `$files`, and similar suffixes are not served |
+
+Version-zero column DDL replaces the exact empty catalog definition before any
+unresolved or accepted write. Type changes preserve the complete typed declaration and
+replace its FILE/array/vector attributes through the existing schema fingerprint and
+catalog CAS. The pinned Java SDK can advance an empty physical dataset's version on
+a cast without changing its schema; a new version alone is therefore not evidence of a
+successful published type change. Published schema evolution remains unsupported.
 
 A write commits only after the Native publication barrier returns the accepted manifest.
 An `UNKNOWN` preparation outcome keeps reserved objects for replay rather than reporting a

@@ -75,10 +75,16 @@ class LocatorPageTest(unittest.TestCase):
         self.assertEqual(first.batches[0].schema, SCHEMA)
         last = self._read([_batch([12])], first.candidate)
         self.assertTrue(last.exhausted)
+        self.assertTrue(last.candidate.exhausted)
         self.assertEqual(last.candidate.confirmed_position, 12)
-        empty = self._read([], last.candidate)
+        restored = LocatorCheckpoint.from_token(last.candidate.to_token())
+        self.assertEqual(restored, last.candidate)
+        with self.assertRaisesRegex(DatasetReadError, "member is exhausted"):
+            self._read([], restored)
+        empty = self._read([], first.candidate)
         self.assertTrue(empty.exhausted)
-        self.assertEqual(empty.candidate, last.candidate)
+        self.assertEqual(empty.candidate.confirmed_position, first.candidate.confirmed_position)
+        self.assertTrue(LocatorCheckpoint.from_token(empty.candidate.to_token()).exhausted)
 
     def test_rejects_late_reorder_duplicate_over_budget_or_failed_terminal_before_ack(self):
         for batches in ([_batch([5]), _batch([3])], [_batch([3]), _batch([3])], [_batch([None])]):

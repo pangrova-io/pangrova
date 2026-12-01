@@ -211,6 +211,48 @@ Poll the state endpoint for later transitions. A rejection before durable accept
 releases the key, while a failure after acceptance remains attached to the accepted
 query ID.
 
+### Durable SQL sessions
+
+On a query-serving Coordinator using PostgreSQL metadata, authenticated
+tenancy, signed query peers and persistent admission ownership:
+
+| Method and path | Receipt |
+|---|---|
+| `POST /v1/sql-sessions` | Open with an explicit `Idempotency-Key`, `properties` string map and integer `lifetime_ms` from 1,000 through 86,400,000. Returns the original revision-zero receipt, also on matching retries within the replay contract. |
+| `GET /v1/sql-sessions/{sessionId}` | Observe the active head. |
+| `GET /v1/sql-sessions/{sessionId}/receipts/{queryId}` | Retrieve an accepted SET assignment receipt by query UUID, including after active closure. |
+| `DELETE /v1/sql-sessions/{sessionId}` | Close the active head (204); already admitted queries retain their frozen defaults. |
+
+Each revision receipt contains `session_id`, `revision`, `properties` and
+`expires_at`. Only `catalog`, `schema`, `timezone` and `locale` can be stored
+as SQL session defaults. A selected query submits the exact receipt identity,
+not a mutable connection preference, and requires its own retained
+`Idempotency-Key`:
+
+```json
+{
+  "query": "SET 'schema' = 'sales'",
+  "session_properties": {},
+  "sql_session": {
+    "session_id": "12345678-1234-1234-1234-123456789abc",
+    "revision": 0
+  }
+}
+```
+
+Use the actual session UUID and revision returned by the open or head receipt.
+After accepting SET, consume the normal Arrow Flight result containing
+`session_id` and `revision`; recover the immutable assignment receipt by its
+accepted query ID if necessary. Subsequent submissions explicitly select
+the new revision. An expired original open replay horizon returns HTTP 410,
+and exceeding eight active sessions per principal or 128 per tenant returns
+HTTP 429. Closing releases active capacity. These are logical retention and
+quota rules, not physical receipt garbage collection.
+
+Without durable Session prerequisites, the lifecycle route is absent and
+ordinary stateless requests remain unchanged. See [SQL Session](../../sql-reference/session.md)
+for release qualification boundaries and client examples.
+
 ### Query Lifecycle
 
 ```
@@ -410,6 +452,178 @@ malformed or conflicting replies. Logical outcomes require the exact requested
 contract. `CANCEL_ACCEPTED`, `ALREADY_TERMINAL` and `NOT_FOUND` are not physical
 execution or network-drain evidence; even a 404 from an unrelated proxy is rejected.
 
+## Java SDK Stage import lifecycle
+
+The Java REST SDK exposes the existing public Stage-to-managed-FILE job
+operations through `client.stageImports()`. Supply one caller-retained
+import UUID, the exact logical Stage and managed destination table IDs,
+and one typed selection of bounded distinct relative object paths. No provider URLs,
+credentials, or direct object reads are required by this control-plane API.
+
+```java
+var stage = client.stageImports();
+var request = new StageImportRequest(importId, stageId, destinationTableId,
+        StageSourceSelection.discoverCurrent(List.of("images/first.jpg", "documents/first.txt")));
+var submitted = stage.submitImport(request);
+var progress = stage.status(submitted.importId());
+var terminal = stage.await(submitted.importId(), Duration.ofMinutes(10));
+```
+
+To require previously observed exact source revisions, use the same request
+with `StageSourceSelection.expectedExact`:
+
+```java
+var exactSelection = StageSourceSelection.expectedExact(List.of(
+        new StageSourceSelection.Source("images/first.jpg", immutableVersionId, sizeBytes)));
+var exactRequest = new StageImportRequest(importId, stageId, destinationTableId, exactSelection);
+```
+
+Use the actual FILE stat immutable version ID and exact size, never a provider
+version hint or current-path substitution. Current discovery has no assertion
+of an earlier revision; exact selection must match each assertion before
+positive discovery is accepted. Both modes use the same canonical request
+and cannot be mixed. Source paths are ordered canonically and duplicates are
+rejected. The selection type is in `org.pangrova.common.file`.
+
+These request and receipt types live in `org.pangrova.common.client.stage`. Submission and
+cancellation are one-shot SDK HTTP operations; retain the exact intent UUID
+and request for explicit recovery after an uncertain response.
+`stage.cancel(id)` requests cancellation and returns current job state, not
+physical-drain proof. Only `PUBLISHED`, `ABORTED`, and `FAILED` are terminal;
+inspect the actual outcome instead of treating all terminal jobs as success.
+A wait uses one monotonic deadline, does not implicitly cancel, and propagates
+HTTP/protocol errors rather than inventing success. The facade borrows the
+existing REST client and its authentication, TLS and lifetime; it has no
+independent transport or storage authority. This does not qualify new
+connector or provider transfer paths.
+
+The same facade exposes the bounded positive source observations. A single
+`sourcePage(id)` requests at most 64 entries; `sourcePage(id, offset, limit)`
+allows explicit continuation with a maximum limit of 128.
+`stage.sources(id, pageSize)` returns a lazy iterable holding one page at a
+time. It checks the immutable requested count, contiguous ordinals, exact
+continuation, logical path order, and non-regressing positive job evidence.
+Stopping iteration early creates no additional request. Pages are current
+authorized observations, not a frozen cross-page snapshot or access grants;
+progress may legitimately advance between page reads. A verified source is
+not a published job, and the response never authorizes reading media bytes.
+
+## Java SDK streaming FILE reads
+
+The Java client reads named Stage and Volume objects through the existing
+Coordinator authorization and the signed Worker FILE data plane. Configure the
+reachable Worker HTTPS origins explicitly. Worker trust is independent of REST
+trust; supply a separate PEM CA path through `FileTransportConfig` when using a
+private deployment CA. The Worker client does not forward Coordinator
+credentials, use ambient proxies, follow redirects, or access provider keys.
+
+```java
+var policy = FileTransportConfig.secure(Set.of(URI.create("https://worker.example:8443")));
+try (var files = client.files(policy)) {
+    var space = new FileSpace(FileSpace.Kind.STAGE, "lake", "raw", "media");
+    var location = new FileLocation(space, "images/example.jpg");
+    var version = files.stat(location); // fresh HEAD; requires a real current version
+    var page = files.listPage(space, "images", null, 128);
+    long end = Math.min(version.size(), 64L * 1024 * 1024);
+    try (var reader = files.openRange(version, 0, end);
+         var output = Files.newOutputStream(Path.of("example.part"))) {
+        reader.transferTo(output);
+    }
+}
+```
+
+`metadata(location)` returns current provider metadata even if a version is
+unavailable. `stat(location)` requires a real current conditional-read version;
+`FileStat.immutableVersionId()` is separately optional and must not be inferred
+from an ETag or a generic provider version. Listing pages use exact opaque
+continuations, bounded page size, and live observations rather than a snapshot.
+
+Each range is half-open, checked against the observed size, and requests a fresh
+authorized read. A changed current object fails the precondition; this API
+does not read arbitrary historical versions or silently restat/replay partial
+transfers. For very large files, use the same observed version and an application-owned
+`FileRangeCheckpoint`. Its JSON encoding is the same as the Python SDK's
+`FileRangeCheckpoint.to_dict()`: only the logical location, current version,
+size, optional ETag/content type, original range and confirmed next offset.
+It contains no provider URL, access grant, or fabricated metadata.
+
+```java
+// Inside the FILE facade scope, using its previously observed version.
+var checkpoint = FileRangeCheckpoint.begin(version);
+try (var channel = FileChannel.open(Path.of("example.part"),
+        StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+    var output = Channels.newOutputStream(channel);
+    while (!checkpoint.complete()) {
+        var window = checkpoint.nextWindow(64L * 1024 * 1024).orElseThrow();
+        try (var reader = files.openCheckpoint(checkpoint, 64L * 1024 * 1024).orElseThrow()) {
+            reader.transferTo(output);
+        }
+        channel.force(true); // confirm the destination before advancing
+        checkpoint = checkpoint.advance(window.start(), window.stop());
+        var persisted = checkpoint.toJson(); // durably replace the application's checkpoint state
+    }
+}
+```
+
+Restore with `FileRangeCheckpoint.fromJson(persisted)`. The application must
+durably retain the checkpoint (for example, write a temporary state file, fsync,
+and atomically replace it), verify the destination's committed length, and
+position its output at the confirmed offset before resuming. Read completion
+does not advance the immutable checkpoint automatically. A complete checkpoint
+opens no grant or Worker request. The reader accepts caller-owned buffers and caps each read;
+`transferTo` uses one bounded buffer, never accumulates the file, and does not
+close the caller's destination. The configured timeout and signed grant expiry
+bound a read; a stalled body is closed rather than waiting indefinitely.
+Close each reader on early stop and close the FILE facade before its borrowed
+REST owner. The facade owns its independent Worker transport and active ranges.
+
+For range-aware Java consumers, open a standard read-only
+`SeekableByteChannel`. It does not materialize the object or expose Worker
+grants:
+
+```java
+try (var channel = files.openSeekable(version, 1024 * 1024, 256 * 1024)) {
+    channel.position(knownMediaOffset); // signed 64-bit offset; no request yet
+    var buffer = ByteBuffer.allocate(256 * 1024);
+    int count = channel.read(buffer);
+}
+```
+
+The adapter holds one aligned cache window, at most 8 MiB, and caps each read
+into the caller's buffer; standard channel reads may return fewer bytes than
+the requested capacity. A newly needed window is conditionally read against
+the same observed current version. EOF, seeking and cached reads make no new
+request. A failed window cannot advance the cursor or substitute a changed
+version. Close the channel to release its cache and active range; closing the
+parent FILE facade also invalidates its channels.
+
+## Java SDK streaming FILE upload
+
+Use `putFile` for one complete binary Stage or Volume object of known length,
+including an empty object, up to 5 GiB. The SDK streams the local source through
+bounded buffers and sends one signed Worker request with the exact declared
+length and `application/octet-stream` content type. It never forwards
+Coordinator credentials, accumulates the file, or silently replays a write.
+
+```java
+var path = Path.of("images/example.jpg");
+try (var files = client.files(policy)) {
+    var version = files.putFile(location, path, Files.size(path));
+    try (var reader = files.openRange(version)) {
+        reader.transferTo(destination);
+    }
+}
+```
+
+The overload accepting a `SeekableByteChannel` transfers ownership to the SDK;
+the channel must start at position zero, have exactly the declared size, stay
+unchanged, and support closing a pending read. The SDK closes it on any outcome.
+The returned version comes from the completed upload receipt, not a later HEAD.
+A failed, cancelled, malformed or timed-out receipt is inconclusive: the object
+may already have committed. Reconcile actual object evidence before deciding
+whether to submit a new mutation. Closing the FILE facade cancels its active
+request and closes its source; cancellation does not prove rollback.
+
 ## Versioned Dataset reads
 
 Dataset lifecycle SQL creates a logical version with an explicit read strategy.
@@ -542,7 +756,29 @@ receipts settle the durable read lease before reclamation can advance.
 The client is documented in [Python Dataset reads](python-training.md),
 with a distinct [live acceptance procedure](python-acceptance.md).
 
-### Troubleshooting
+### Stage import source observations
+
+When the Stage import runtime is explicitly enabled, read the submitting
+principal's current authorized progress without accessing media:
+
+```http
+GET /v1/stage-imports/{importId}/sources?offset=0&limit=64
+```
+
+Responses include the existing job `status`, zero-based `offset`,
+`nextOffset` (null at the end), and the bounded source observations
+(`relativePath`, `ordinal`, `phase` and positive identity/content metadata).
+The default page contains 64 sources, with a maximum of 128. Requested names
+are immutable across pages; observed progress can advance between requests.
+Neither a prepared source nor cancellation intent is proof of publication
+or physical cleanup. Content SHA-256 and MIME are only reported after
+governed FILE verification. The response contains no provider URI, raw
+version, grant or bearer, and does not open media or take an execution lease.
+
+See [Stage import metadata progress](../catalogs/volumes-stages-files.md#stage-import-metadata-progress)
+for exact phase/field semantics and the qualification boundary.
+
+## Troubleshooting
 
 | Issue | Cause | Fix |
 |-------|-------|-----|

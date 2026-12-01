@@ -3,7 +3,6 @@ package org.pangrova.planner.metadata.catalog;
 import org.pangrova.connector.api.metadata.ConnectorReadDiscovery;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
-import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
@@ -23,6 +22,7 @@ import java.util.function.Supplier;
 public final class MetadataResolvedTable extends AbstractTable {
 
     private final ConnectorTableMetadata metadata;
+    private final PlanningRelationAuthority relationAuthority;
     private final Supplier<ConnectorReadSelection> selectedBinding;
     private final Supplier<ConnectorReadSelection> verifiedBinding;
     private final Supplier<TableStatistics> costingStatistics;
@@ -30,14 +30,17 @@ public final class MetadataResolvedTable extends AbstractTable {
     /** Exposes a supplied declaration without a query-bound statistics source. */
     public MetadataResolvedTable(ConnectorTableMetadata metadata) {
         this.metadata = Objects.requireNonNull(metadata, "metadata");
+        this.relationAuthority = null;
         this.selectedBinding = null;
         this.verifiedBinding = null;
         this.costingStatistics = () -> TableStatistics.UNKNOWN;
     }
 
-    private MetadataResolvedTable(Supplier<ConnectorReadSelection> selectedBinding,
-            Supplier<ConnectorReadSelection> verifiedBinding, Supplier<TableStatistics> costingStatistics) {
+    private MetadataResolvedTable(PlanningRelationAuthority relationAuthority,
+            Supplier<ConnectorReadSelection> selectedBinding, Supplier<ConnectorReadSelection> verifiedBinding,
+            Supplier<TableStatistics> costingStatistics) {
         this.metadata = null;
+        this.relationAuthority = relationAuthority;
         this.selectedBinding = Objects.requireNonNull(selectedBinding, "binding");
         this.verifiedBinding = verifiedBinding;
         this.costingStatistics = costingStatistics;
@@ -45,15 +48,21 @@ public final class MetadataResolvedTable extends AbstractTable {
 
     /** Uses the authenticated binding as the only declaration for this table. */
     public static MetadataResolvedTable fromReadBinding(Supplier<ConnectorReadSelection> binding) {
-        return new MetadataResolvedTable(binding, binding, () -> binding.get().statistics());
+        return new MetadataResolvedTable(null, binding, binding, () -> binding.get().statistics());
     }
 
-    static MetadataResolvedTable fromReadBinding(PlanningReadBindingResolver bindings, QualifiedTableName table,
-            ConnectorReadDiscovery discovery) {
-        return new MetadataResolvedTable(() -> bindings.selectedRead(table, discovery),
+    static MetadataResolvedTable fromReadBinding(PlanningReadBindingResolver bindings,
+            PlanningRelationAuthority relation, ConnectorReadDiscovery discovery) {
+        var table = relation.display();
+        return new MetadataResolvedTable(relation, () -> bindings.selectedRead(table, discovery),
                 () -> bindings.resolve(table, discovery)
                         .orElseThrow(() -> new IllegalStateException("Selected table disappeared")),
                 () -> bindings.statistics(table));
+    }
+
+    /** Query-local typed provenance; observing it performs no connector I/O. */
+    public java.util.Optional<PlanningRelationAuthority> relationAuthority() {
+        return java.util.Optional.ofNullable(relationAuthority);
     }
 
     @Override

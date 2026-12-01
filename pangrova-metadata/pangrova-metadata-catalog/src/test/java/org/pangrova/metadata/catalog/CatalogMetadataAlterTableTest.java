@@ -133,6 +133,19 @@ class CatalogMetadataAlterTableTest {
     }
 
     @Test
+    void alterTableChangeTypePropagatesExactParametersAndLegacyFallback() {
+        QualifiedTableRef tableRef = new QualifiedTableRef("test_catalog", "public", "orders");
+        service.alterTable(testSession(), tableRef, List.of(
+                new SchemaChange.ChangeType("name", ColumnType.varchar(255))));
+
+        assertThat(connectorMetadata.typeDeclarations).hasSize(1);
+        assertThat(connectorMetadata.typeDeclarations.get(0).parameterizedType())
+                .isEqualTo(new org.pangrova.types.primitive.VarcharType(255));
+        assertThat(connectorMetadata.changeColumnTypeCalls).containsExactly(
+                new RecordingConnectorMetadata.ChangeColumnTypeCall("name", PangrovaType.VARCHAR));
+    }
+
+    @Test
     void alterTableMultipleChangesAllPropagateToConnector() {
         QualifiedTableRef tableRef = new QualifiedTableRef("test_catalog", "public", "orders");
         MetadataSessionContext session = testSession();
@@ -193,9 +206,12 @@ class CatalogMetadataAlterTableTest {
         final List<String> dropColumnCalls = new ArrayList<>();
         final List<RenameColumnCall> renameColumnCalls = new ArrayList<>();
         final List<ChangeColumnTypeCall> changeColumnTypeCalls = new ArrayList<>();
+        final List<ConnectorTableMetadata.Column> typeDeclarations = new ArrayList<>();
 
         record AddColumnCall(String columnName, PangrovaType columnType) {}
+
         record RenameColumnCall(String oldName, String newName) {}
+
         record ChangeColumnTypeCall(String columnName, PangrovaType newType) {}
 
         @Override
@@ -214,6 +230,14 @@ class CatalogMetadataAlterTableTest {
         public void renameColumn(ConnectorSession session, ConnectorTableHandle table,
                                  String oldName, String newName) {
             renameColumnCalls.add(new RenameColumnCall(oldName, newName));
+        }
+
+        @Override
+        public void changeColumnType(ConnectorSession session, ConnectorTableHandle table,
+                ConnectorTableMetadata.Column column, Map<String, String> structuralProperties) {
+            typeDeclarations.add(column);
+            assertThat(structuralProperties).isEmpty();
+            ConnectorMetadata.super.changeColumnType(session, table, column, structuralProperties);
         }
 
         @Override

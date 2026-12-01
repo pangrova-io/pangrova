@@ -2,12 +2,16 @@ package org.pangrova.persistence.materialization.api.lifecycle;
 
 import org.pangrova.materialization.api.enums.GcState;
 import org.pangrova.common.api.annotation.Experimental;
+import org.pangrova.materialization.api.port.AttemptCommandReceipt;
 import org.pangrova.materialization.api.port.CommandRecord;
+import org.pangrova.materialization.api.enums.DefinitionChange;
 import org.pangrova.materialization.api.port.GcHistoryEntry;
 import org.pangrova.materialization.api.port.MaterializationEvent;
+import org.pangrova.materialization.api.port.MaterializationStatus;
 import org.pangrova.materialization.api.port.PublicationResult;
 import org.pangrova.materialization.api.port.PublishCommand;
 import org.pangrova.materialization.api.port.ReclaimableSourcePin;
+import org.pangrova.materialization.api.port.SchedulingPauseCommand;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -27,6 +31,8 @@ import org.pangrova.materialization.api.domain.MaterializationWriteCapability;
 import org.pangrova.materialization.api.domain.ReaderId;
 import org.pangrova.materialization.api.domain.ReaderPin;
 import org.pangrova.materialization.api.domain.RefreshAttempt;
+import org.pangrova.materialization.api.domain.ScheduleClaim;
+import org.pangrova.materialization.api.domain.ScheduleSettlement;
 import org.pangrova.materialization.api.domain.Schedule;
 import org.pangrova.materialization.api.domain.SourcePin;
 import org.pangrova.materialization.api.domain.TenantId;
@@ -77,12 +83,16 @@ public interface MaterializationRepository {
     List<MaterializationId> findLiveDependents(MaterializationId upstream);
 
     /**
-     * Lists every materialization object of a tenant.
+     * Lists fresh object, requested configuration, schedule, attempt and publication status
+     * from one durable snapshot, including objects without a readable publication.
      *
      * @param tenant tenant to list
-     * @return objects ordered by canonical name, including dropped ones
+     * @return statuses ordered by canonical name, including dropped ones
      */
-    List<MaterializationObject> listObjects(TenantId tenant);
+    List<MaterializationStatus> listStatuses(TenantId tenant);
+
+    /** Observes the named object and all its status fields in one durable snapshot. */
+    Optional<MaterializationStatus> findStatus(MaterializationId object);
 
     /**
      * Lists refresh attempts, newest first.
@@ -202,6 +212,9 @@ public interface MaterializationRepository {
      */
     Optional<CommandRecord> findCommand(TenantId tenant, CommandId commandId);
 
+    /** Reads a command's exact attempt-related admission or positive published result. */
+    Optional<AttemptCommandReceipt> findAttemptCommand(TenantId tenant, CommandId commandId);
+
     /**
      * Creates an object header, its first definition, its schedule, and the
      * command receipt atomically.
@@ -292,10 +305,11 @@ public interface MaterializationRepository {
      * @param object header advanced to the new definition revision
      * @param expectedRevision head revision the caller observed
      * @param commandId idempotency key of the alter command
+     * @param change whether the mutation admits an immediate replacement publication
      * @param event change event
      */
     void replaceDefinition(DefinitionRevision definition, MaterializationObject object,
-            long expectedRevision, CommandId commandId, MaterializationEvent event);
+            long expectedRevision, CommandId commandId, DefinitionChange change, MaterializationEvent event);
 
     /**
      * Updates an object header with CAS.
@@ -308,6 +322,10 @@ public interface MaterializationRepository {
     void updateObject(MaterializationObject object, long expectedRevision,
             CommandId commandId, MaterializationEvent event);
 
+    /** Applies explicit scheduling control, its command receipt and audit in one transaction. */
+    void controlSchedule(SchedulingPauseCommand command);
+
+
     /**
      * Reserves an attempt, its candidate generation, source pins, and write
      * capability in one transaction.
@@ -316,11 +334,11 @@ public interface MaterializationRepository {
      * @param candidate candidate generation
      * @param sourcePins acquired source pins
      * @param capability internal write capability
-     * @param expectedObjectRevision head revision observed at admission
+     * @param scheduleClaim exact still-live scheduler claim for SCHEDULED triggers only
      * @param event reservation event
      */
     void reserveAttempt(RefreshAttempt attempt, Generation candidate, List<SourcePin> sourcePins,
-            MaterializationWriteCapability capability, long expectedObjectRevision,
+            MaterializationWriteCapability capability, Optional<ScheduleClaim> scheduleClaim,
             MaterializationEvent event);
 
     /**
@@ -429,11 +447,13 @@ public interface MaterializationRepository {
      * Atomically claims the next due schedule using a lease.
      *
      * @param owner scheduler owner
-     * @param now claim instant
      * @param leaseDuration lease duration
      * @return claimed schedule when one is due
      */
-    Optional<Schedule> claimDueSchedule(String owner, Instant now, Duration leaseDuration);
+    Optional<ScheduleClaim> claimDueSchedule(String owner, Duration leaseDuration);
+
+    /** Applies a scheduled result only while its original exact lease and incarnation are still current. */
+    boolean settleScheduleClaim(ScheduleClaim claim, ScheduleSettlement settlement);
 
     /**
      * Records a command receipt.

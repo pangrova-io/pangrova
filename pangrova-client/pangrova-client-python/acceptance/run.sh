@@ -6,17 +6,40 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 package="$(cd "$here/.." && pwd)"
 root="$(git -C "$package" rev-parse --show-toplevel)"
 
+driver=live.py
+if [[ "${1:-}" == --consumer ]]; then
+    driver=consumer.py
+    shift
+fi
 if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
     printf '%s\n' "Run from a committed same-revision SDK checkout and an independent Pangrova acceptance deployment." \
         "Usage: run.sh --catalog NAME --schema NAME --source-table NAME --snapshot-token TOKEN" \
         "              --cancel-query-file PATH --deployment-evidence PATH [--retention-hours HOURS]" \
-        "Credentials and TLS configuration: see docs/getting-started/clients/python-acceptance.md."
+        "High-volume gate: run.sh --consumer --catalog NAME --schema NAME --source-table NAME --snapshot-token TOKEN" \
+        "              --dataset-name NAME --dataset-version N --rows N --payload-bytes N --rss-limit-mib N" \
+        "              --deployment-evidence PATH --metrics NEW_PATH [--arrow-only | --child-rss-limit-mib N]" \
+        "Credentials, TLS, fixture and offline PyTorch wheelhouse: see docs/getting-started/clients/python-acceptance.md."
     exit 0
 fi
 : "${PANGROVA_URL:?Set the authenticated test Coordinator origin}"
 if [[ -n "$(git -C "$root" status --porcelain --untracked-files=normal)" ]]; then
     printf '%s\n' "A clean, committed same-source checkout is required" >&2
     exit 1
+fi
+torch_required=false
+if [[ "$driver" == consumer.py ]]; then
+    torch_required=true
+    for argument in "$@"; do
+        if [[ "$argument" == --arrow-only ]]; then
+            torch_required=false
+        fi
+    done
+    if [[ "$torch_required" == true ]]; then
+        : "${PANGROVA_ACCEPTANCE_TORCH_WHEELHOUSE:?Provide an approved offline PyTorch dependency wheelhouse}"
+        : "${PANGROVA_ACCEPTANCE_TORCH_VERSION:?Provide the exact PyTorch wheel version}"
+        [[ -d "$PANGROVA_ACCEPTANCE_TORCH_WHEELHOUSE" ]]
+        [[ "$PANGROVA_ACCEPTANCE_TORCH_VERSION" =~ ^[0-9][0-9A-Za-z.+_-]*$ ]]
+    fi
 fi
 export PANGROVA_ACCEPTANCE_REVISION
 PANGROVA_ACCEPTANCE_REVISION="$(git -C "$root" rev-parse HEAD)"
@@ -29,9 +52,21 @@ python="$work/venv/bin/python"
 "$python" -m pip wheel --no-deps --wheel-dir "$work/wheel" "$work/source"
 wheels=("$work"/wheel/*.whl)
 [[ "${#wheels[@]}" == 1 && -f "${wheels[0]}" ]]
+export PANGROVA_ACCEPTANCE_WHEEL_SHA
+PANGROVA_ACCEPTANCE_WHEEL_SHA="$("$python" -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "${wheels[0]}")"
 "$python" -m pip install "${wheels[0]}[arrow]"
+if [[ "$torch_required" == true ]]; then
+    "$python" -m pip install --no-index --find-links "$PANGROVA_ACCEPTANCE_TORCH_WHEELHOUSE" "torch==$PANGROVA_ACCEPTANCE_TORCH_VERSION"
+fi
 "$python" -m pip check
 "$python" -I -c 'import importlib.metadata as m; import pangrova, pyarrow; print("Installed wheel:", m.version("pangrova"), "PyArrow:", pyarrow.__version__)'
+printf '%s\n' "Installed wheel SHA-256: $PANGROVA_ACCEPTANCE_WHEEL_SHA"
 # -I prevents caller PYTHONPATH or user-site import shadowing. The driver's
 # imports resolve against the installed wheel only.
-"$python" -I "$here/live.py" "$@"
+if [[ "$driver" == consumer.py ]]; then
+    # Only the committed acceptance script directory is added for reusable
+    # contract helpers; it is not the SDK's src directory.
+    "$python" -I -c 'from pathlib import Path; import runpy, sys; script = Path(sys.argv[1]); sys.path.insert(0, str(script.parent)); sys.argv = sys.argv[1:]; runpy.run_path(str(script), run_name="__main__")' "$here/consumer.py" "$@"
+else
+    "$python" -I "$here/live.py" "$@"
+fi

@@ -1,7 +1,9 @@
 package org.pangrova.query.api.session;
 
 import org.pangrova.common.api.annotation.Experimental;
+import org.pangrova.common.crypto.Sha256Digests;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Map;
 import java.util.Objects;
@@ -33,6 +35,25 @@ public record SqlSessionState(Owner owner, Selection selection, Map<String, Stri
             if (revision < 0 || revision > MAX_REVISION) {
                 throw new IllegalArgumentException("Invalid SQL session revision");
             }
+        }
+    }
+
+    /** Caller retry identity is a digest of an opaque open key, never a raw credential. */
+    public record Open(String keyDigest, Map<String, String> properties, long lifetimeMillis) {
+        public Open {
+            if (!Sha256Digests.isSha256Hex(keyDigest)) {
+                throw new IllegalArgumentException("SQL session open requires a lowercase SHA-256 key digest");
+            }
+            SqlSessionStore.requireLifetime(Duration.ofMillis(lifetimeMillis));
+            properties = Map.copyOf(SqlSessionProperties.copy(properties));
+        }
+    }
+
+    /** Lookup key of a previously accepted assignment; the current head may have advanced. */
+    public record ReceiptKey(UUID sessionId, String operationId) {
+        public ReceiptKey {
+            Objects.requireNonNull(sessionId, "session ID");
+            requireIdentity(operationId, "mutation operation");
         }
     }
 

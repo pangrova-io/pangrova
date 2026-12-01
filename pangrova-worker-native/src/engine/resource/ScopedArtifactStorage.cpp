@@ -1,9 +1,11 @@
 #include "engine/resource/ScopedArtifactStorage.h"
+#include "engine/resource/FileContentIdentity.h"
 #include "engine/split/ExactSourceIdentity.h"
 
 #include <algorithm>
-#include <fstream>
+#include <istream>
 #include <stdexcept>
+#include <utility>
 
 #include "lance/LanceStorageContext.h"
 #include "velox/common/memory/MemoryPool.h"
@@ -73,14 +75,25 @@ class S3ScopedObjectVersionReader final : public ScopedObjectVersionReader {
 }  // namespace
 
 std::unique_ptr<ScopedObjectVersionReader> ScopedArtifactStorage::openSourceReader(
-    const split::ExactSourceIdentity& source, const std::string& tenant) const {
-  if (source.provider != protocol::v2::ExactObjectRevisionRef::PROVIDER_S3
-      || source.scope_sha256.size() != 32 || source.catalog.empty() || tenant.empty()
-      || tenant.find('\0') != std::string::npos || source.uri.find('\0') != std::string::npos
-      || source.provider_version.find('\0') != std::string::npos) {
+    const protocol::v2::DataSplit& selected, const protocol::v2::ObjectStoreExecutionBinding& storage,
+    const std::string& tenant, const ScopedSourceReaderFactory& ossProvider) {
+  const auto source = split::requireExactSourceIdentity(selected);
+  (void)split::requireExactSourceStorageRoute(source, storage, tenant);
+  if (source.provider == protocol::v2::ExactObjectRevisionRef::PROVIDER_OSS) {
+    // There is no Rust/S3 fallback, no artifact write capability and no
+    // default installation of this provider. The qualified owner is local.
+    if (!ossProvider) throw std::invalid_argument("Native OSS exact source provider is unavailable");
+    auto reader = ossProvider(selected, storage, tenant);
+    if (!reader) throw std::invalid_argument("Native OSS exact source provider returned no reader");
+    return reader;
+  }
+  if (source.provider != protocol::v2::ExactObjectRevisionRef::PROVIDER_S3) {
     throw std::invalid_argument("Invalid exact scoped source authority");
   }
-  SourceReaderHandle reader(lance_ffi_source_version_reader_open(impl_->storage.get(), source.uri.c_str(),
+  // The original Rust scoped S3 reader owns its storage state; only the S3
+  // branch constructs this existing FFI storage authority.
+  ScopedArtifactStorage authority(storage.SerializeAsString());
+  SourceReaderHandle reader(lance_ffi_source_version_reader_open(authority.impl_->storage.get(), source.uri.c_str(),
       source.provider_version.c_str(), source.size,
       reinterpret_cast<const uint8_t*>(source.scope_sha256.data()),
       reinterpret_cast<const uint8_t*>(source.catalog.data()), source.catalog.size(), tenant.c_str()),
@@ -97,7 +110,7 @@ ScopedArtifactStorage::ScopedArtifactStorage(const std::string& binding)
 ScopedArtifactStorage::~ScopedArtifactStorage() = default;
 
 std::string ScopedArtifactStorage::putVersionedFile(
-    const std::string& local_path, const std::string& uri, uint64_t size,
+    std::istream& source, const std::string& uri, uint64_t size,
     const std::string& sha256, facebook::velox::memory::MemoryPool* pool) {
   // First version uses one conditional PUT with an actual task-owned payload.
   // Larger outputs must be repartitioned, not written without version proof.
@@ -109,11 +122,7 @@ std::string ScopedArtifactStorage::putVersionedFile(
   owner->pool = pool->shared_from_this();
   owner->bytes = static_cast<int64_t>(size);
   owner->data = pool->allocate(owner->bytes);
-  std::ifstream input(local_path, std::ios::binary);
-  if (!input || !input.read(static_cast<char*>(owner->data), owner->bytes) ||
-      input.peek() != std::char_traits<char>::eof()) {
-    throw std::runtime_error("Immutable export changed before upload");
-  }
+  readExactFileBytes(source, {static_cast<char*>(owner->data), static_cast<size_t>(owner->bytes)});
   ReturnedBytes receipt;
   const LanceCNativePayload payload{static_cast<uint8_t*>(owner->data),
       static_cast<size_t>(owner->bytes), owner.get(), &PoolPayload::release};

@@ -2,6 +2,7 @@ package org.pangrova.coordinator.file.importing;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.file.StageSourceSelection;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.file.api.importing.StageImportRows;
@@ -28,7 +29,8 @@ class StageImportBaseVersionTest {
                 new StageImportRows.Target("catalog", "schema", "table", "file"),
                 "physical", "catalog-incarnation", 1, 3);
         var submission = new StageImportJobStore.Submission(UUID.randomUUID(), "tenant", "alice", UUID.randomUUID(),
-                Instant.EPOCH, "profile", UUID.randomUUID(), 1, target, "b".repeat(64), List.of("source.bin"));
+                Instant.EPOCH, "profile", UUID.randomUUID(), 1, target, "b".repeat(64),
+                        StageSourceSelection.discoverCurrent(List.of("source.bin")));
         var source = new StageImportManifest.Source("source.bin", "version", "etag", 5);
         var manifest = submission.manifest(Instant.EPOCH, List.of(source));
         var receipt = new StageImportManifest.CopyReceipt(source.sha256(),
@@ -60,27 +62,24 @@ class StageImportBaseVersionTest {
             }
             default -> throw new AssertionError(method.getName());
         });
-        var ownership = port(StageImportJobService.Ownership.class, (proxy, method, args) ->
-                switch (method.getName()) {
-                    case "acquire" -> Optional.of(anchor);
-                    default -> throw new AssertionError(method.getName());
-                });
-        var authority = port(StageImportJobService.Authority.class, (proxy, method, args) ->
-                switch (method.getName()) {
-                    case "current" -> user;
-                    case "currentBaseVersion" -> baseCalls.incrementAndGet() == 1 ? 7L : 99L;
-                    default -> throw new AssertionError(method.getName());
-                });
+        var ownership = port(StageImportJobService.Ownership.class, (proxy, method, args) -> switch (method.getName()) {
+            case "acquire" -> Optional.of(anchor);
+            default -> throw new AssertionError(method.getName());
+        });
+        var authority = port(StageImportJobService.Authority.class, (proxy, method, args) -> switch (method.getName()) {
+            case "current" -> user;
+            case "currentBaseVersion" -> baseCalls.incrementAndGet() == 1 ? 7L : 99L;
+            default -> throw new AssertionError(method.getName());
+        });
         var preparation = port(StageImportJobService.Preparation.class, (proxy, method, args) -> {
             if (!"recoverPredecessors".equals(method.getName())) throw new AssertionError(method.getName());
             return null;
         });
-        var child = port(StageImportJobService.ChildWriter.class, (proxy, method, args) ->
-                switch (method.getName()) {
-                    case "advance" -> Optional.empty();
-                    case "terminalFailure" -> false;
-                    default -> throw new AssertionError(method.getName());
-                });
+        var child = port(StageImportJobService.ChildWriter.class, (proxy, method, args) -> switch (method.getName()) {
+            case "advance" -> Optional.empty();
+            case "terminalFailure" -> false;
+            default -> throw new AssertionError(method.getName());
+        });
         try (var service = new StageImportJobService(new StageImportJobService.Dependencies(
                 jobs, imports, ownership, authority, (s, path, actor) -> { throw new AssertionError(); },
                 preparation, child), 1)) {
@@ -90,7 +89,7 @@ class StageImportBaseVersionTest {
             assertThat(binding.get().baseVersion()).isEqualTo(7);
             assertThat(baseCalls).hasValue(1);
             failedJob.set(new StageImportJobStore.Job(submission, List.of(source), Optional.of(manifest),
-                    false, true, Optional.of(StageImportJobStore.Terminal.ABORTED), "DML-0002"));
+                    false, true, Optional.of(StageImportJobStore.Terminal.ABORTED), new StageImportJobStore.ChildFailure("DML-0002")));
             var failed = service.describe(submission.importId(), "tenant", user);
             assertThat(failed.state()).isEqualTo("FAILED");
             assertThat(failed.failureCode()).isEqualTo("DML-0002");

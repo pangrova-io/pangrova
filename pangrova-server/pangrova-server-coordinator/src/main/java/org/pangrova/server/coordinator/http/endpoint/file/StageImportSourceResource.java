@@ -154,12 +154,12 @@ public final class StageImportSourceResource {
                         .map(value -> wire(value.handle())).toList());
     }
 
-    private static UserIdentity identity(StageImportSourceHttp.Request request) {
+    static UserIdentity identity(StageImportSourceHttp.Request request) {
         return new UserIdentity(request.scope().principal(), Set.of(),
                 Map.of("tenant_id", request.scope().tenantId()), Instant.EPOCH);
     }
 
-    private static StageImportAccess.Request request(StageImportSourceHttp.Request value) {
+    static StageImportAccess.Request request(StageImportSourceHttp.Request value) {
         Objects.requireNonNull(value);
         var scope = value.scope();
         return new StageImportAccess.Request(scope.importId(), scope.manifestSha256(), scope.sourceSha256(),

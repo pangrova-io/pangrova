@@ -309,13 +309,32 @@ message CleanupSourceObjectsRequest {
   Checksum exact_receipt_sha256 = 14;
 }
 
+// Actual provider absence observation after an exact immutable-version GET.
+message SourceExactCleanupAbsence {
+  SourceExactCleanupReceipt retired_object = 1;
+  enum Observation {
+    OBSERVATION_UNSPECIFIED = 0;
+    OBSERVATION_ALREADY_ABSENT = 1;
+    OBSERVATION_AFTER_DELETE_REQUEST = 2;
+  }
+  Observation observation = 2;
+  enum AbsenceReason {
+    ABSENCE_UNSPECIFIED = 0;
+    ABSENCE_NO_SUCH_VERSION = 1;
+    ABSENCE_NO_SUCH_KEY = 2;
+  }
+  AbsenceReason absence_reason = 3;
+}
+
 message CleanupSourceObjectsResult {
   string cleanup_id = 1;
   Checksum objects_sha256 = 2;
   uint32 deleted_count = 3;
   bool sdk_joined = 4;
-  // Set only after each named version is verified and its exact absence confirmed.
+  // Legacy V3 request identity echo, separate from actual provider observations.
   Checksum exact_receipt_sha256 = 5;
+  repeated SourceExactCleanupAbsence exact_absences = 6;
+  Checksum exact_absence_sha256 = 7;
 }
 
 // Worker-owned source preparation is control-plane I/O before a relational

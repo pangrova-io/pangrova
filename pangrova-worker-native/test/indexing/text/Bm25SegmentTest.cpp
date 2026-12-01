@@ -8,11 +8,21 @@
 
 #include <boost/multiprecision/cpp_bin_float.hpp>
 
+#include <algorithm>
+#include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <limits>
+#include <memory>
+#include <numeric>
+#include <random>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include "indexing/text/bm25/Bm25Analyzer.h"
@@ -61,6 +71,86 @@ TEST(Bm25AnalyzerTest, ProducesDeterministicLatinAndCjkTokens) {
       std::invalid_argument);
 }
 
+TEST(Bm25AnalyzerTest, VisitorMatchesMaterializedTokensInSourceOrder) {
+  const std::vector<std::string> samples{
+      "", "Hello, HELLO 世界", "Ångström 東京 한글 𝄞 🙂",
+      "123 -- abCD 。、！ ＡＢＣ", "CJK世界mixed日本語",
+      std::string(128, 'A') + " " + std::string(128, 'B') + " "};
+  for (const auto& text : samples) {
+    std::vector<std::string> visited;
+    Bm25Analyzer::visitTokens(text, [&](std::string_view token) {
+      visited.emplace_back(token);
+    });
+    EXPECT_EQ(visited, Bm25Analyzer::tokenize(text));
+    std::vector<std::string> owned;
+    Bm25Analyzer::visitTokens(text, [&](std::string&& token) {
+      owned.push_back(std::move(token));
+    });
+    EXPECT_EQ(owned, visited);
+  }
+  EXPECT_THROW(Bm25Analyzer::visitTokens("value", {}), std::invalid_argument);
+  EXPECT_THROW(Bm25Analyzer::visitTokens("value", [](std::string_view) {}, "unknown"),
+               std::invalid_argument);
+  EXPECT_THROW(Bm25Analyzer::visitTokens(std::string("prefix \xC0\xAF", 9),
+                                       [](std::string_view) {}), std::invalid_argument);
+}
+
+TEST(Bm25SegmentTest, RejectedDocumentDoesNotCommitEarlierEmittedTermsOrOrdinal) {
+  Bm25SegmentBuilder builder;
+  builder.addDocument("alpha beta");
+  const auto bytes = builder.estimatedMemoryBytes();
+  EXPECT_THROW(builder.addDocument(std::string("invalid prefix \xC0\xAF", 17)),
+               std::invalid_argument);
+  EXPECT_EQ(builder.documentCount(), 1);
+  EXPECT_EQ(builder.estimatedMemoryBytes(), bytes);
+  builder.addDocument("gamma gamma");
+  Bm25SegmentBuilder reference;
+  reference.addDocument("alpha beta");
+  reference.addDocument("gamma gamma");
+  EXPECT_EQ(builder.documentCount(), reference.documentCount());
+  EXPECT_EQ(builder.estimatedMemoryBytes(), reference.estimatedMemoryBytes());
+  TestFile actual_segment;
+  TestFile reference_segment;
+  TestFile actual_statistics;
+  TestFile reference_statistics;
+  builder.write(actual_segment.path());
+  reference.write(reference_segment.path());
+  builder.writeStatistics(actual_statistics.path());
+  reference.writeStatistics(reference_statistics.path());
+  auto read = [](const std::string& path) {
+    std::ifstream input(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(input), {});
+  };
+  EXPECT_EQ(read(actual_segment.path()), read(reference_segment.path()));
+  EXPECT_EQ(read(actual_statistics.path()), read(reference_statistics.path()));
+}
+
+TEST(Bm25SegmentTest, RepeatedTermsAndMultilingualDocumentsRetainExactFrequencies) {
+  Bm25SegmentBuilder builder;
+  std::string large;
+  constexpr size_t repetitions = 100000;
+  for (size_t i = 0; i < repetitions; ++i) large += "LONGDOCUMENTTERM0123456789 世界 ";
+  builder.addDocument(large);
+  builder.addDocument("longdocumentterm0123456789");
+  builder.addDocument("unrelated");
+  TestFile segment_file;
+  TestFile stats_file;
+  builder.write(segment_file.path());
+  builder.writeStatistics(stats_file.path());
+  auto segment = Bm25Segment::load(segment_file.path(),
+      Bm25Segment::residentBytesFromDisk(segment_file.path()));
+  auto corpus = Bm25CorpusStats::load(stats_file.path(),
+      Bm25CorpusStats::residentBytesFromDisk(stats_file.path()));
+  EXPECT_EQ(segment.documentCount(), 3);
+  EXPECT_EQ(corpus.documentCount(), 3);
+  EXPECT_EQ(corpus.totalDocumentLength(), repetitions * 3 + 2);
+  auto hits = segment.search({"longdocumentterm0123456789", "世", "界"},
+                             3, 1.2, 0.75, corpus);
+  ASSERT_EQ(hits.size(), 2);
+  EXPECT_EQ(hits.front().document, 0);
+  EXPECT_EQ(hits.back().document, 1);
+}
+
 TEST(Bm25SegmentTest, RoundTripsAndRanksByCorpusStatistics) {
   Bm25SegmentBuilder builder;
   builder.addDocument("distributed native search search");
@@ -86,6 +176,218 @@ TEST(Bm25SegmentTest, RoundTripsAndRanksByCorpusStatistics) {
   EXPECT_EQ(results[1].document, 1);
   EXPECT_GT(results[0].score, results[1].score);
   EXPECT_EQ(segment.residentBytes(), resident);
+}
+
+TEST(Bm25SegmentTest, PhysicalRowTiesUseCanonicalPositionsBeforeTopK) {
+  Bm25SegmentBuilder builder;
+  for (size_t i = 0; i < 4; ++i) builder.addDocument("distributed search");
+  TestFile segment_file;
+  TestFile stats_file;
+  builder.write(segment_file.path());
+  builder.writeStatistics(stats_file.path());
+  auto segment = Bm25Segment::load(segment_file.path(),
+      Bm25Segment::residentBytesFromDisk(segment_file.path()));
+  auto corpus = Bm25CorpusStats::load(stats_file.path(),
+      Bm25CorpusStats::residentBytesFromDisk(stats_file.path()));
+  const std::array<uint64_t, 4> positions{400, 10, 300, 0};
+  auto ordinal = segment.search({"distributed", "search"}, 2, 1.2, 0.75, corpus);
+  auto physical = segment.searchPhysicalRows({"distributed", "search"}, 2, 1.2, 0.75, corpus, positions);
+  ASSERT_EQ(ordinal.size(), 2);
+  ASSERT_EQ(physical.size(), 2);
+  EXPECT_EQ(ordinal[0].document, 0);
+  EXPECT_EQ(physical[0].document, 3);
+  EXPECT_EQ(physical[1].document, 1);
+  EXPECT_EQ(std::bit_cast<uint64_t>(ordinal[0].score), std::bit_cast<uint64_t>(physical[0].score));
+  EXPECT_THROW(segment.searchPhysicalRows({"search"}, 2, 1.2, 0.75, corpus,
+      std::array<uint64_t, 3>{0, 1, 2}), std::runtime_error);
+  EXPECT_THROW(segment.searchPhysicalRows({"absent"}, 2, 1.2, 0.75, corpus,
+      std::array<uint64_t, 4>{0, 4, 4, 8}), std::runtime_error);
+  EXPECT_THROW(segment.searchPhysicalRows({}, 2, 1.2, 0.75, corpus,
+      std::array<uint64_t, 4>{0, 1, 2, std::numeric_limits<uint64_t>::max()}), std::runtime_error);
+}
+
+TEST(Bm25SegmentTest, PhysicalRankingMatchesExhaustiveScoresAcrossPostingWindowsAndTies) {
+  const std::vector<std::string> samples{"", "alpha beta", "alpha alpha beta", "gamma",
+      "alpha beta", "beta 世界", "unrelated", "alpha beta gamma"};
+  constexpr size_t count = 8193;
+  Bm25SegmentBuilder builder;
+  for (size_t index = 0; index < count; ++index) builder.addDocument(samples[index % samples.size()]);
+  TestFile segment_file;
+  TestFile stats_file;
+  builder.write(segment_file.path());
+  builder.writeStatistics(stats_file.path());
+  auto segment = Bm25Segment::load(segment_file.path(),
+      Bm25Segment::residentBytesFromDisk(segment_file.path()));
+  auto corpus = Bm25CorpusStats::load(stats_file.path(),
+      Bm25CorpusStats::residentBytesFromDisk(stats_file.path()));
+  std::vector<uint64_t> ordered(count);
+  std::iota(ordered.begin(), ordered.end(), 100);
+  const auto compare = [&](const std::vector<uint64_t>& positions) {
+    for (const auto& query : {std::vector<std::string>{"alpha", "beta", "alpha"},
+                              std::vector<std::string>{"beta", "世界"},
+                              std::vector<std::string>{"absent"}}) {
+      auto exhaustive = segment.search(query, count, 1.2, 0.75, corpus);
+      std::sort(exhaustive.begin(), exhaustive.end(), [&](const auto& left, const auto& right) {
+        return left.score != right.score ? left.score > right.score
+                                         : positions[left.document] < positions[right.document];
+      });
+      for (uint64_t limit : {1, 17, 4096, 8193}) {
+        auto actual = segment.searchPhysicalRows(query, limit, 1.2, 0.75, corpus, positions);
+        ASSERT_EQ(actual.size(), std::min<size_t>(exhaustive.size(), limit));
+        for (size_t index = 0; index < actual.size(); ++index) {
+          EXPECT_EQ(actual[index].document, exhaustive[index].document);
+          EXPECT_EQ(std::bit_cast<uint64_t>(actual[index].score),
+                    std::bit_cast<uint64_t>(exhaustive[index].score));
+        }
+      }
+    }
+  };
+  compare(ordered);
+  std::mt19937_64 random(261);
+  std::shuffle(ordered.begin(), ordered.end(), random);
+  compare(ordered);
+}
+
+TEST(Bm25SegmentTest, SingleDictionaryMatchScoresOnceAcrossDuplicateAndAbsentTerms) {
+  Bm25SegmentBuilder builder;
+  const std::vector<std::string> documents{"rare", "rare rare", "unrelated",
+      "rare filler", "", "rare", "unrelated filler"};
+  const std::array<uint64_t, 7> positions{200, 10, 60, 90, 80, 0, 100};
+  for (const auto& text : documents) builder.addDocument(text);
+  TestFile segment_file;
+  TestFile stats_file;
+  builder.write(segment_file.path());
+  builder.writeStatistics(stats_file.path());
+  auto segment = Bm25Segment::load(segment_file.path(),
+      Bm25Segment::residentBytesFromDisk(segment_file.path()));
+  auto corpus = Bm25CorpusStats::load(stats_file.path(),
+      Bm25CorpusStats::residentBytesFromDisk(stats_file.path()));
+  for (double k1 : {0.5, 1.2, 10.0}) {
+    for (double b : {0.0, 0.75, 1.0}) {
+      auto all = segment.search({"rare"}, documents.size(), k1, b, corpus);
+      std::sort(all.begin(), all.end(), [&](const auto& left, const auto& right) {
+        return left.score != right.score ? left.score > right.score
+                                         : positions[left.document] < positions[right.document];
+      });
+      for (uint64_t limit : {1, 3, 7}) {
+        auto actual = segment.searchPhysicalRows({"rare", "absent", "rare"},
+            limit, k1, b, corpus, positions);
+        auto direct = segment.searchPhysicalRows({"rare"}, limit, k1, b, corpus, positions);
+        ASSERT_EQ(actual.size(), std::min<size_t>(all.size(), limit));
+        ASSERT_EQ(direct.size(), actual.size());
+        for (size_t index = 0; index < actual.size(); ++index) {
+          EXPECT_EQ(actual[index].document, all[index].document);
+          EXPECT_EQ(direct[index].document, actual[index].document);
+          EXPECT_EQ(std::bit_cast<uint64_t>(actual[index].score),
+                    std::bit_cast<uint64_t>(all[index].score));
+          EXPECT_EQ(std::bit_cast<uint64_t>(direct[index].score),
+                    std::bit_cast<uint64_t>(actual[index].score));
+        }
+      }
+    }
+  }
+}
+
+TEST(Bm25SegmentTest, PreparedQueryReusesOneCorpusAcrossActualSourceObjects) {
+  constexpr size_t shard_count = 8;
+  constexpr size_t rows = 64;
+  std::vector<std::unique_ptr<TestFile>> files;
+  std::vector<std::string> stats_paths;
+  std::vector<Bm25Segment> segments;
+  std::vector<std::vector<uint64_t>> positions;
+  for (size_t shard = 0; shard < shard_count; ++shard) {
+    Bm25SegmentBuilder builder;
+    for (size_t row = 0; row < rows; ++row) {
+      std::string text = row % 7 == 0 ? "" : "alpha beta gamma";
+      if (row % 3 == 0) text.append(" alpha alpha ");
+      if (shard % 2 == 0 && row == 1) text.append(" rare ");
+      builder.addDocument(text);
+    }
+    auto segment_file = std::make_unique<TestFile>();
+    auto stats_file = std::make_unique<TestFile>();
+    builder.write(segment_file->path());
+    builder.writeStatistics(stats_file->path());
+    segments.push_back(Bm25Segment::load(segment_file->path(),
+        Bm25Segment::residentBytesFromDisk(segment_file->path())));
+    stats_paths.push_back(stats_file->path());
+    files.push_back(std::move(segment_file));
+    files.push_back(std::move(stats_file));
+    std::vector<uint64_t> keys(rows);
+    std::iota(keys.begin(), keys.end(), 100);
+    if (shard % 2 == 0) std::reverse(keys.begin(), keys.end());
+    positions.push_back(std::move(keys));
+  }
+  TestFile corpus_file;
+  Bm25CorpusStats::mergeSortedShards(stats_paths, corpus_file.path());
+  auto corpus = std::make_shared<Bm25CorpusStats>(Bm25CorpusStats::load(
+      corpus_file.path(), Bm25CorpusStats::residentBytesFromDisk(corpus_file.path())));
+  ASSERT_EQ(corpus->documentCount(), shard_count * rows);
+  for (const auto& tokens : {std::vector<std::string>{"alpha", "alpha", "absent"},
+                             std::vector<std::string>{"rare", "absent"},
+                             std::vector<std::string>{"gamma", "beta", "alpha", "alpha"},
+                             std::vector<std::string>{"absent"}, std::vector<std::string>{}}) {
+    for (double k1 : {0.5, 1.2, 10.0}) {
+      for (double b : {0.0, 0.75, 1.0}) {
+        auto query = Bm25PreparedQuery::prepare(tokens, k1, b, corpus);
+        for (size_t shard = 0; shard < shard_count; ++shard) {
+          for (uint64_t limit : {1, 7, 64}) {
+            const auto expected = segments[shard].searchPhysicalRows(tokens,
+                limit, k1, b, *corpus, positions[shard]);
+            const auto actual = segments[shard].searchPhysicalRows(query, limit, positions[shard]);
+            ASSERT_EQ(actual.size(), expected.size());
+            for (size_t index = 0; index < actual.size(); ++index) {
+              EXPECT_EQ(actual[index].document, expected[index].document);
+              EXPECT_EQ(std::bit_cast<uint64_t>(actual[index].score),
+                        std::bit_cast<uint64_t>(expected[index].score));
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(Bm25SegmentTest, PreparedQueryRetainsCorpusAndRechecksEverySegment) {
+  Bm25SegmentBuilder valid;
+  valid.addDocument("alpha");
+  Bm25SegmentBuilder invalid;
+  invalid.addDocument("alpha");
+  invalid.addDocument("alpha");
+  Bm25SegmentBuilder corpus_builder;
+  corpus_builder.addDocument("alpha");
+  corpus_builder.addDocument("other");
+  TestFile valid_file;
+  TestFile invalid_file;
+  TestFile corpus_file;
+  valid.write(valid_file.path());
+  invalid.write(invalid_file.path());
+  corpus_builder.writeStatistics(corpus_file.path());
+  auto first = Bm25Segment::load(valid_file.path(),
+      Bm25Segment::residentBytesFromDisk(valid_file.path()));
+  auto second = Bm25Segment::load(invalid_file.path(),
+      Bm25Segment::residentBytesFromDisk(invalid_file.path()));
+  auto corpus = std::make_shared<Bm25CorpusStats>(Bm25CorpusStats::load(
+      corpus_file.path(), Bm25CorpusStats::residentBytesFromDisk(corpus_file.path())));
+  std::weak_ptr<const Bm25CorpusStats> lease = corpus;
+  EXPECT_THROW(Bm25PreparedQuery::prepare({"alpha"}, 0, 0.75, corpus), std::invalid_argument);
+  EXPECT_THROW(Bm25PreparedQuery::prepare({"alpha"}, 1.2, 0.75, nullptr), std::invalid_argument);
+  {
+    auto query = Bm25PreparedQuery::prepare({"alpha", "alpha", "absent"}, 1.2, 0.75, corpus);
+    corpus.reset();
+    EXPECT_FALSE(lease.expired());
+    EXPECT_EQ(first.searchPhysicalRows(query, 1, std::array<uint64_t, 1>{100}).size(), 1);
+    // The weight was cached on an admissible one-posting segment, but the
+    // next segment contradicts the same authoritative corpus frequency.
+    EXPECT_THROW(second.searchPhysicalRows(query, 1, std::array<uint64_t, 2>{0, 1}),
+                 std::runtime_error);
+    EXPECT_THROW(first.searchPhysicalRows(query, 0, std::array<uint64_t, 1>{100}),
+                 std::invalid_argument);
+    auto moved = std::move(query);
+    EXPECT_THROW(first.searchPhysicalRows(query, 1, std::array<uint64_t, 1>{100}),
+                 std::invalid_argument);
+    EXPECT_EQ(first.searchPhysicalRows(moved, 1, std::array<uint64_t, 1>{100}).size(), 1);
+  }
+  EXPECT_TRUE(lease.expired());
 }
 
 TEST(Bm25SegmentTest, RejectsLoadBeforeExceedingResidentQuota) {
@@ -129,6 +431,202 @@ double bm25Oracle(uint64_t documents, uint64_t tokens, uint64_t document_frequen
       (frequency + Precise(k1) * (Precise(1) - Precise(b) +
           Precise(b) * Precise(document_length) / average));
   return score.convert_to<double>();
+}
+
+TEST(Bm25SegmentTest, DocumentMergeRetainsAllOverlappingPostingContributionsAndExactTopK) {
+  const std::vector<std::vector<std::string>> documents = {
+      {"alpha", "alpha", "beta", "gamma"}, {"beta", "beta", "gamma"},
+      {"alpha"}, {"gamma", "gamma", "alpha", "beta"}, {},
+      {"alpha", "beta", "gamma"}};
+  Bm25SegmentBuilder builder;
+  uint64_t tokens = 0;
+  for (const auto& document : documents) {
+    std::string text;
+    for (const auto& token : document) {
+      text.append(token).append(" ");
+    }
+    builder.addDocument(text);
+    tokens += document.size();
+  }
+  TestFile segment_file;
+  TestFile statistics_file;
+  builder.write(segment_file.path());
+  builder.writeStatistics(statistics_file.path());
+  auto segment = Bm25Segment::load(segment_file.path(),
+      Bm25Segment::residentBytesFromDisk(segment_file.path()));
+  auto corpus = Bm25CorpusStats::load(statistics_file.path(),
+      Bm25CorpusStats::residentBytesFromDisk(statistics_file.path()));
+  const std::vector<std::string> terms = {"alpha", "beta", "gamma"};
+  const std::vector<std::string> query = {"gamma", "alpha", "beta", "alpha", "absent"};
+
+  for (const double k1 : {std::numeric_limits<double>::denorm_min(),
+                          1.2, std::numeric_limits<double>::max()}) {
+    for (const double b : {0.0, 0.75, 1.0}) {
+      const auto all = segment.search(query, documents.size(), k1, b, corpus);
+      ASSERT_EQ(all.size(), 5);
+      for (const auto& hit : all) {
+        ASSERT_LT(hit.document, documents.size());
+        const auto& document = documents[hit.document];
+        double expected = 0.0;
+        for (const auto& term : terms) {
+          const auto frequency = std::count(document.begin(), document.end(), term);
+          if (frequency == 0) continue;
+          const auto df = std::count_if(documents.begin(), documents.end(),
+              [&](const auto& row) {
+                return std::find(row.begin(), row.end(), term) != row.end();
+              });
+          expected += bm25Oracle(documents.size(), tokens, df, frequency,
+                                 document.size(), k1, b);
+        }
+        EXPECT_NEAR(hit.score, expected, expected * 1e-13);
+      }
+      for (const uint64_t limit : {1U, 2U, 4U, 5U, 7U}) {
+        const auto top = segment.search(query, limit, k1, b, corpus);
+        ASSERT_EQ(top.size(), std::min<size_t>(limit, all.size()));
+        for (size_t index = 0; index < top.size(); ++index) {
+          EXPECT_EQ(top[index].document, all[index].document);
+          EXPECT_EQ(top[index].score, all[index].score);
+        }
+      }
+    }
+  }
+}
+
+TEST(Bm25SegmentTest, HighOverlapWindowsRetainCompleteScoresAndCanonicalFullOrdering) {
+  const std::vector<std::string> terms{"alpha", "beta", "gamma", "delta",
+      "epsilon", "zeta", "eta", "theta", "iota", "kappa", "lambda", "mu",
+      "nu", "xi", "omicron", "pi"};
+  constexpr size_t count = 8193;
+  Bm25SegmentBuilder builder;
+  uint64_t tokens = 0;
+  for (size_t document = 0; document < count; ++document) {
+    std::string text;
+    for (const auto& term : terms) text.append(term).append(" ");
+    tokens += terms.size();
+    if (document % 3 == 0) {
+      text.append("alpha alpha beta gamma ");
+      tokens += 4;
+    }
+    if (document % 7 == 0) {
+      text.append("rare ");
+      ++tokens;
+    }
+    builder.addDocument(text);
+  }
+  TestFile segment_file;
+  TestFile stats_file;
+  builder.write(segment_file.path());
+  builder.writeStatistics(stats_file.path());
+  auto segment = Bm25Segment::load(segment_file.path(),
+      Bm25Segment::residentBytesFromDisk(segment_file.path()));
+  auto corpus = Bm25CorpusStats::load(stats_file.path(),
+      Bm25CorpusStats::residentBytesFromDisk(stats_file.path()));
+  std::vector<uint64_t> positions(count);
+  for (size_t document = 0; document < count; ++document) {
+    positions[document] = document * 7 + 100;
+  }
+  const auto compare = [&]() {
+    for (size_t term_count : {2U, 4U, 8U, 16U}) {
+      std::vector<std::string> query(terms.begin(), terms.begin() + term_count);
+      query.push_back("alpha");
+      query.push_back("absent");
+      for (double k1 : {0.5, 1.2, 10.0}) {
+        const double b = 0.75;
+        auto exhaustive = segment.search(query, count, k1, b, corpus);
+        ASSERT_EQ(exhaustive.size(), count);
+        std::sort(exhaustive.begin(), exhaustive.end(), [&](const auto& left, const auto& right) {
+          return left.score != right.score ? left.score > right.score
+                                           : positions[left.document] < positions[right.document];
+        });
+        std::array<double, 4> expected_scores{};
+        for (size_t shape = 0; shape < expected_scores.size(); ++shape) {
+          const bool repeated = (shape & 2) != 0;
+          const uint64_t length = terms.size() + (repeated ? 4 : 0) + (shape & 1);
+          for (size_t index = 0; index < term_count; ++index) {
+            const uint64_t frequency = repeated && index < 3 ? (index == 0 ? 3 : 2) : 1;
+            expected_scores[shape] += bm25Oracle(count, tokens, count, frequency, length, k1, b);
+          }
+        }
+        for (const auto& hit : exhaustive) {
+          const size_t shape = (hit.document % 3 == 0 ? 2 : 0) + (hit.document % 7 == 0 ? 1 : 0);
+          const double expected = expected_scores[shape];
+          EXPECT_NEAR(hit.score, expected, expected * 1e-13);
+        }
+        for (uint64_t limit : {1, 17, 4096, 8193}) {
+          auto actual = segment.searchPhysicalRows(query, limit, k1, b, corpus, positions);
+          ASSERT_EQ(actual.size(), limit);
+          for (size_t index = 0; index < actual.size(); ++index) {
+            EXPECT_EQ(actual[index].document, exhaustive[index].document);
+            EXPECT_EQ(std::bit_cast<uint64_t>(actual[index].score),
+                      std::bit_cast<uint64_t>(exhaustive[index].score));
+          }
+        }
+      }
+    }
+  };
+  compare();
+  std::mt19937_64 random(271);
+  std::shuffle(positions.begin(), positions.end(), random);
+  compare();
+}
+
+TEST(Bm25SegmentTest, SparseDocumentWindowsKeepBoundaryPostingsAndSkipEmptyRanges) {
+  Bm25SegmentBuilder builder;
+  const std::vector<uint32_t> expected = {0, 4095, 4096, 12288, 16386};
+  for (uint32_t doc = 0; doc <= expected.back(); ++doc) {
+    if (std::find(expected.begin(), expected.end(), doc) != expected.end()) {
+      builder.addDocument(doc % 2 == 0 ? "alpha beta beta" : "alpha");
+    } else {
+      builder.addDocument("");
+    }
+  }
+  TestFile segment_file;
+  TestFile statistics_file;
+  builder.write(segment_file.path());
+  builder.writeStatistics(statistics_file.path());
+  auto segment = Bm25Segment::load(segment_file.path(),
+      Bm25Segment::residentBytesFromDisk(segment_file.path()));
+  auto corpus = Bm25CorpusStats::load(statistics_file.path(),
+      Bm25CorpusStats::residentBytesFromDisk(statistics_file.path()));
+  const auto all = segment.search({"alpha", "beta", "alpha"}, 10, 1.2, 0.75, corpus);
+  std::vector<uint32_t> matched;
+  for (const auto& hit : all) {
+    matched.push_back(hit.document);
+    EXPECT_TRUE(std::isfinite(hit.score));
+    EXPECT_GT(hit.score, 0.0);
+  }
+  std::sort(matched.begin(), matched.end());
+  EXPECT_EQ(matched, expected);
+  const auto top = segment.search({"alpha", "beta", "alpha"}, 3, 1.2, 0.75, corpus);
+  ASSERT_EQ(top.size(), 3);
+  ASSERT_EQ(all.size(), expected.size());
+  for (size_t index = 0; index < top.size(); ++index) {
+    EXPECT_EQ(top[index].document, all[index].document);
+    EXPECT_EQ(top[index].score, all[index].score);
+  }
+}
+
+TEST(Bm25SegmentTest, RejectsPostingListThatDoesNotProveStrictDocumentOrder) {
+  Bm25SegmentBuilder builder;
+  builder.addDocument("alpha");
+  builder.addDocument("alpha");
+  builder.addDocument("alpha");
+  TestFile file;
+  builder.write(file.path());
+  const auto resident = Bm25Segment::residentBytesFromDisk(file.path());
+  // A valid one-term segment ends with exactly three document/frequency
+  // pairs. A repeated document ID violates that writer's list contract.
+  constexpr size_t posting_bytes = 2 * sizeof(uint32_t);
+  auto offset = std::filesystem::file_size(file.path()) - 3 * posting_bytes;
+  {
+    std::fstream output(file.path(), std::ios::in | std::ios::out | std::ios::binary);
+    ASSERT_TRUE(output.good());
+    output.seekp(static_cast<std::streamoff>(offset));
+    const std::array<char, 4> repeated_document = {1, 0, 0, 0};
+    output.write(repeated_document.data(), repeated_document.size());
+    ASSERT_TRUE(output.good());
+  }
+  EXPECT_THROW(Bm25Segment::load(file.path(), resident), std::runtime_error);
 }
 
 TEST(Bm25SegmentTest, SparseGlobalAverageUsesActualMergedZeroLengthDocuments) {

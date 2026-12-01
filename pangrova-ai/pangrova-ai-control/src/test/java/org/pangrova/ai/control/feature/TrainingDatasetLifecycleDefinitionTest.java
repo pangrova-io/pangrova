@@ -21,10 +21,12 @@ class TrainingDatasetLifecycleDefinitionTest {
         String encoded = Base64.getEncoder().encodeToString(schema);
         String hash = Sha256Digests.sha256Hex(schema);
         var definition = new TrainingDatasetLifecycleStore.Definition(key, source, List.of("id"),
-                encoded, hash, Instant.EPOCH.plusSeconds(60), "pin");
+                encoded, hash, Instant.EPOCH.plusSeconds(60), "pin",
+                TrainingDatasetLifecycleStore.ReadStrategy.MATERIALIZED, hash);
         assertThat(definition.outputSchemaSha256()).isEqualTo(hash);
         assertThatThrownBy(() -> new TrainingDatasetLifecycleStore.Definition(key, source, List.of("id"),
-                encoded, "0".repeat(64), Instant.EPOCH.plusSeconds(60), "pin"))
+                encoded, "0".repeat(64), Instant.EPOCH.plusSeconds(60), "pin",
+                TrainingDatasetLifecycleStore.ReadStrategy.MATERIALIZED, hash))
                 .hasMessageContaining("checksum differs");
     }
 }

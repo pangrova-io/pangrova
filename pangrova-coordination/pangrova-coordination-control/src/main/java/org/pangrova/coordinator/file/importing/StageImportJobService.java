@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.file.importing;
 
+import org.pangrova.common.client.stage.StageImportRequest;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.file.api.importing.StageImportManifest;
@@ -34,26 +35,9 @@ public final class StageImportJobService implements AutoCloseable {
     private final AtomicBoolean closed = new AtomicBoolean();
     private final ReentrantLock polling = new ReentrantLock();
 
-    /** Request contains only explicit logical names, never credentials or raw object URLs. */
-    public record Request(UUID importId, UUID stageId, String destinationTableId, List<String> relativePaths) {
-        public Request {
-            Objects.requireNonNull(importId);
-            Objects.requireNonNull(stageId);
-            if (destinationTableId == null || destinationTableId.isBlank()) {
-                throw new IllegalArgumentException("Stage destination table identity required");
-            }
-            relativePaths = List.copyOf(relativePaths);
-            if (relativePaths.isEmpty() || relativePaths.size() > StageImportManifest.MAX_SOURCES
-                    || new HashSet<>(relativePaths).size() != relativePaths.size()) {
-                throw new IllegalArgumentException("Stage import requires distinct bounded explicit paths");
-            }
-            relativePaths.forEach(StageImportManifest::requirePath);
-        }
-    }
-
     /** Resolves exact scoped storage/table authority from current durable roles, not login group claims. */
     public interface Authority {
-        StageImportJobStore.Submission resolve(String tenantId, UserIdentity authenticated, Request request);
+        StageImportJobStore.Submission resolve(String tenantId, UserIdentity authenticated, StageImportRequest request);
         UserIdentity current(StageImportJobStore.Submission submission);
         long currentBaseVersion(StageImportJobStore.Submission submission);
     }
@@ -112,6 +96,18 @@ public final class StageImportJobService implements AutoCloseable {
     public record Status(UUID importId, String state, int requestedSources, int discoveredSources,
                          String manifestSha256, String failureCode) {}
 
+    /** Bounded, live source observations from a single metadata snapshot, never a FILE read grant. */
+    public record SourcePage(Status status, int offset, Integer nextOffset,
+            List<StageImportJobStore.SourceObservation> sources) {
+        public SourcePage {
+            Objects.requireNonNull(status);
+            sources = List.copyOf(sources);
+        }
+
+        @Override
+        public List<StageImportJobStore.SourceObservation> sources() { return List.copyOf(sources); }
+    }
+
     /** Binds one bounded job reconciliation owner to the actual storage and query ports. */
     public StageImportJobService(Dependencies dependencies, int maxJobs) {
         jobs = Objects.requireNonNull(dependencies.jobs());
@@ -128,15 +124,15 @@ public final class StageImportJobService implements AutoCloseable {
     }
 
     /** Idempotent intent submission under freshly established authority, with no object transfer on this thread. */
-    public Status submit(String tenantId, UserIdentity authenticated, Request request) {
+    public Status submit(String tenantId, UserIdentity authenticated, StageImportRequest request) {
         var existing = jobs.find(request.importId(), tenantId, authenticated.principal());
         if (existing.isPresent()) {
             var job = existing.orElseThrow();
             var submission = job.submission();
             current(submission);
             if (!submission.stageId().equals(request.stageId())
-                    || !submission.destination().tableId().equals(request.destinationTableId())
-                    || !submission.relativePaths().equals(request.relativePaths().stream().sorted().toList())) {
+                    || !submission.destination().tableId().equals(request.destinationTableId().toString())
+                    || !submission.selection().equals(request.selection())) {
                 throw new AccessDeniedException("Stage idempotency intent differs");
             }
             return status(job);
@@ -145,8 +141,8 @@ public final class StageImportJobService implements AutoCloseable {
         if (!submission.importId().equals(request.importId()) || !submission.tenantId().equals(tenantId)
                 || !submission.principal().equals(authenticated.principal())
                 || !submission.stageId().equals(request.stageId())
-                || !submission.destination().tableId().equals(request.destinationTableId())
-                || !submission.relativePaths().equals(request.relativePaths().stream().sorted().toList())) {
+                || !submission.destination().tableId().equals(request.destinationTableId().toString())
+                || !submission.selection().equals(request.selection())) {
             throw new AccessDeniedException("Stage admission authority differs");
         }
         return status(jobs.submit(submission, current(submission)));
@@ -156,6 +152,15 @@ public final class StageImportJobService implements AutoCloseable {
         var job = required(id, tenantId, authenticated);
         current(job.submission());
         return status(job);
+    }
+
+    /** Observes only the submitting subject's positive checkpoints, with current exact resource authority. */
+    public SourcePage describeSources(UUID id, String tenantId, UserIdentity authenticated, int offset, int limit) {
+        StageImportJobStore.requirePage(offset, limit);
+        var page = jobs.sources(id, tenantId, authenticated.principal(), offset, limit)
+                .orElseThrow(() -> new AccessDeniedException("Unknown Stage import"));
+        current(page.job().submission());
+        return new SourcePage(status(page.job()), page.offset(), page.nextOffset(), page.sources());
     }
 
     /** Records cancellation before requesting the exact active Worker seal. */
@@ -286,8 +291,15 @@ public final class StageImportJobService implements AutoCloseable {
         if (!path.equals(stat.path()) || stat.immutableVersionId() == null) {
             throw new IllegalArgumentException("Stage discovery requires provider-proven immutable source version");
         }
-        jobs.discover(id, new StageImportManifest.Source(path, stat.immutableVersionId(),
-                stat.etag(), stat.size()), owner);
+        var observed = new StageImportManifest.Source(path, stat.immutableVersionId(), stat.etag(), stat.size());
+        if (!job.submission().matchesExpectedSource(observed)) {
+            // The actual scoped positive HEAD is not the requested immutable source.
+            // Rejection is durable, not cancellation or an inference about missing state.
+            jobs.rejectDiscovery(id, observed, owner);
+            ownership.release(owner);
+            return;
+        }
+        jobs.discover(id, observed, owner);
     }
 
     private void advanceChild(StageImportJobStore.Job job, StageImportStore.State state, UserIdentity identity,

@@ -48,6 +48,10 @@ final class IndexFileBuilder {
             data = provider.build(rows, descriptor.properties());
             if (context.snapshotPinProvider() instanceof ScalarSnapshotPinLifecycle) {
                 rows.requireExhausted();
+                if (rows.count() != file.rowCount()) {
+                    throw new IllegalStateException("Scalar source row count differs from its manifest: "
+                            + file.filePath());
+                }
             }
         } finally {
             // A strategy must never keep reading this source after returning.

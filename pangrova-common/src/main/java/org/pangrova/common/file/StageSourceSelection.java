@@ -1,0 +1,143 @@
+package org.pangrova.common.file;
+
+import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.annotation.JsonProperty;
+
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+
+/** One exact logical Stage selection contract shared by the server, persistence and clients. */
+public record StageSourceSelection(
+        @JsonProperty("mode") Mode mode,
+        @JsonProperty("sources") List<Source> sources) {
+    public static final int MAX_SOURCES = 4096;
+    private static final Set<String> SELECTION_FIELDS = Set.of("mode", "sources");
+    private static final Set<String> SOURCE_FIELDS = Set.of("relativePath", "immutableVersionId", "sizeBytes");
+
+    public enum Mode { DISCOVER_CURRENT, EXPECTED_EXACT }
+
+    /** Current discovery has neither expectation; exact selection has both immutable version and byte size. */
+    @JsonInclude(JsonInclude.Include.ALWAYS)
+    public record Source(
+            @JsonProperty("relativePath") String relativePath,
+            @JsonProperty("immutableVersionId") String immutableVersionId,
+            @JsonProperty("sizeBytes") Long sizeBytes) {
+        public Source {
+            RelativeObjectPath.require(relativePath);
+            if ((immutableVersionId == null) != (sizeBytes == null)) throw invalid();
+            if (immutableVersionId != null
+                    && (!RelativeObjectPath.validIdentityText(immutableVersionId)
+                    || immutableVersionId.equals("null") || sizeBytes < 0)) {
+                throw invalid();
+            }
+        }
+    }
+
+    public StageSourceSelection {
+        Objects.requireNonNull(mode, "Stage selection mode");
+        requireBounds(sources);
+        sources = List.copyOf(sources);
+        requireBounds(sources);
+        var names = new HashSet<String>();
+        boolean exact = mode == Mode.EXPECTED_EXACT;
+        for (Source source : sources) {
+            if (!names.add(source.relativePath()) || exact != (source.immutableVersionId() != null)) {
+                throw invalid();
+            }
+        }
+        sources = sources.stream().sorted(Comparator.comparing(Source::relativePath)).toList();
+    }
+
+    /** Immutable canonical source expectations. */
+    @Override
+    public List<Source> sources() {
+        return List.copyOf(sources);
+    }
+
+    /** Selects explicit logical names for current-version discovery, with no caller version assertion. */
+    public static StageSourceSelection discoverCurrent(List<String> paths) {
+        requireBounds(paths);
+        return new StageSourceSelection(Mode.DISCOVER_CURRENT,
+                paths.stream().map(path -> new Source(path, null, null)).toList());
+    }
+
+    /** Requires every source to match its caller-observed immutable version and byte size. */
+    public static StageSourceSelection expectedExact(List<Source> sources) {
+        return new StageSourceSelection(Mode.EXPECTED_EXACT, sources);
+    }
+
+    /** Canonical logical names, derived from the same typed source authority. */
+    @JsonIgnore
+    public List<String> relativePaths() {
+        return sources.stream().map(Source::relativePath).toList();
+    }
+
+    /** Finds one exact requested source in the canonical order. */
+    @JsonIgnore
+    public Source requireSource(String relativePath) {
+        RelativeObjectPath.require(relativePath);
+        int low = 0;
+        int high = sources.size() - 1;
+        while (low <= high) {
+            int middle = (low + high) >>> 1;
+            Source source = sources.get(middle);
+            int comparison = source.relativePath().compareTo(relativePath);
+            if (comparison == 0) return source;
+            if (comparison < 0) {
+                low = middle + 1;
+            } else {
+                high = middle - 1;
+            }
+        }
+        throw invalid();
+    }
+
+    /** Reads only the canonical typed wire shape, without scalar coercion or legacy aliases. */
+    @JsonCreator(mode = JsonCreator.Mode.DELEGATING)
+    public static StageSourceSelection fromWire(Map<String, Object> fields) {
+        if (fields == null || !fields.keySet().equals(SELECTION_FIELDS)
+                || !(fields.get("mode") instanceof String mode) || !(fields.get("sources") instanceof List<?> raw)) {
+            throw invalid();
+        }
+        requireBounds(raw);
+        var sources = new ArrayList<Source>(raw.size());
+        for (Object value : raw) sources.add(source(value));
+        return new StageSourceSelection(Mode.valueOf(mode), sources);
+    }
+
+    private static Source source(Object value) {
+        if (!(value instanceof Map<?, ?> fields) || !fields.keySet().equals(SOURCE_FIELDS)
+                || !(fields.get("relativePath") instanceof String path)) {
+            throw invalid();
+        }
+        Object version = fields.get("immutableVersionId");
+        Object size = fields.get("sizeBytes");
+        if (version != null && !(version instanceof String)) throw invalid();
+        Long sizeBytes = optionalExactLong(size);
+        return new Source(path, (String) version, sizeBytes);
+    }
+
+    private static Long optionalExactLong(Object value) {
+        if (value == null) return null;
+        if (value instanceof Integer integer) return integer.longValue();
+        if (value instanceof Long integer) return integer;
+        throw invalid();
+    }
+
+    private static void requireBounds(List<?> sources) {
+        if (sources == null || sources.isEmpty() || sources.size() > MAX_SOURCES) {
+            throw invalid();
+        }
+    }
+
+    private static IllegalArgumentException invalid() {
+        return new IllegalArgumentException("Invalid Stage source selection");
+    }
+}

@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.query.execution.dispatch.task;
 
+import org.pangrova.coordinator.query.execution.dispatch.MaterializationInsertAdmission;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -59,6 +60,18 @@ public final class CtasTask implements MetadataTask<CreateTableAsSelectStatement
     @Override
     public CompletionStage<StatementResult> start(
             CreateTableAsSelectStatement statement, StatementExecutionContext context) {
+        return start(statement, context, Optional.empty());
+    }
+
+    /** Actual internal CTAS with its original protected INSERT admission. */
+    public StatementResult executeMaterialization(CreateTableAsSelectStatement statement,
+            StatementExecutionContext context, MaterializationInsertAdmission admission) {
+        return DAGCompletionEvaluator.awaitResult(start(statement, context, Optional.of(admission)),
+                context.queryId(), () -> { });
+    }
+
+    private CompletionStage<StatementResult> start(CreateTableAsSelectStatement statement,
+            StatementExecutionContext context, Optional<MaterializationInsertAdmission> materialization) {
         // 1. Compile the inner SELECT to derive output schema
         String innerSql = new AstPrinter().print(statement.query());
         PlannedQuery plannedQuery = compiler.get().forSession(
@@ -78,8 +91,11 @@ public final class CtasTask implements MetadataTask<CreateTableAsSelectStatement
 
         // 4. Route data insertion through native DML pipeline (workers write directly)
         InsertSelectStatement insertStmt = buildInsertSelect(statement);
-        return dmlDispatch.apply(context.stateMachine(), context.session(), insertStmt)
-                .thenApply(result -> completeCtas(statement, context, result));
+        var dispatch = materialization.isPresent()
+                ? dmlDispatch.applyMaterialization(context.stateMachine(), context.session(), insertStmt,
+                        materialization.orElseThrow())
+                : dmlDispatch.apply(context.stateMachine(), context.session(), insertStmt);
+        return dispatch.thenApply(result -> completeCtas(statement, context, result));
     }
 
     private static StatementResult completeCtas(CreateTableAsSelectStatement statement,

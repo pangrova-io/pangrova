@@ -1,0 +1,107 @@
+package org.pangrova.filesystem.api.object;
+
+import java.io.EOFException;
+import java.io.IOException;
+import java.io.InputStream;
+import java.util.Objects;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.concurrency.NotThreadSafe;
+
+/**
+ * Owns a response whose required object identity, framing and length have
+ * already been admitted by the provider adapter. Consumes only that byte window, never drains
+ * abandoned content or probes beyond the declared length.
+ *
+ * <p>Only one thread may read or skip. Another thread may close to cancel that
+ * read, and exactly one terminal action will be invoked on the underlying response.
+ */
+@Internal
+@NotThreadSafe
+public final class ExactObjectReadStream extends InputStream {
+    private final InputStream body;
+    private final Runnable abort;
+    private final AtomicBoolean closed = new AtomicBoolean();
+    private volatile long remaining;
+
+    /** Takes ownership of the admitted response and its abort action on successful construction. */
+    public ExactObjectReadStream(InputStream body, Runnable abort, long length) {
+        this.body = Objects.requireNonNull(body, "body");
+        this.abort = Objects.requireNonNull(abort, "abort");
+        if (length < 0) throw new IllegalArgumentException("Read length must be nonnegative");
+        remaining = length;
+    }
+
+    @Override
+    public int read() throws IOException {
+        requireOpen();
+        if (remaining == 0) return -1;
+        try {
+            int value = body.read();
+            if (value < 0) throw truncated();
+            consumed(1);
+            return value;
+        } catch (IOException | RuntimeException | Error failure) {
+            abortOnFailure(failure);
+            throw failure;
+        }
+    }
+
+    @Override
+    public int read(byte[] buffer, int offset, int length) throws IOException {
+        Objects.checkFromIndexSize(offset, length, buffer.length);
+        requireOpen();
+        if (length == 0) return 0;
+        if (remaining == 0) return -1;
+        int limit = (int) Math.min(remaining, length);
+        try {
+            int count = body.read(buffer, offset, limit);
+            if (count < 0) throw truncated();
+            if (count == 0 || count > limit) {
+                throw new IOException("Exact object response returned an invalid byte count");
+            }
+            consumed(count);
+            return count;
+        } catch (IOException | RuntimeException | Error failure) {
+            abortOnFailure(failure);
+            throw failure;
+        }
+    }
+
+    private void consumed(int count) throws IOException {
+        requireOpen();
+        remaining -= count;
+    }
+
+    private static EOFException truncated() {
+        return new EOFException("Exact object response ended before its declared length");
+    }
+
+    private void abortOnFailure(Throwable failure) {
+        if (!closed.compareAndSet(false, true)) return;
+        try {
+            abort.run();
+        } catch (RuntimeException | Error cleanup) {
+            if (cleanup != failure) failure.addSuppressed(cleanup);
+        }
+    }
+
+    private void requireOpen() throws IOException {
+        if (closed.get()) throw new IOException("Exact object read is closed");
+    }
+
+    @Override
+    public long skip(long count) throws IOException {
+        requireOpen();
+        // The default implementation uses our bounded read; never bypass its accounting.
+        return super.skip(Math.min(count, remaining));
+    }
+
+    @Override
+    public void close() throws IOException {
+        if (!closed.compareAndSet(false, true)) return;
+        if (remaining == 0) body.close();
+        else abort.run();
+    }
+}

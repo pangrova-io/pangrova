@@ -1,0 +1,227 @@
+package org.pangrova.server.coordinator.http.endpoint.file;
+
+import jakarta.ws.rs.container.ContainerRequestContext;
+import org.junit.jupiter.api.Test;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.common.file.StageSourceSelection;
+import org.pangrova.connector.api.metadata.ConnectorMetadata;
+import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
+import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.coordinator.file.importing.StageImportJobService;
+import org.pangrova.file.api.enums.FileSpaceType;
+import org.pangrova.file.api.importing.StageImportManifest;
+import org.pangrova.file.api.importing.StageImportRows;
+import org.pangrova.file.api.space.FileSpaceDefinition;
+import org.pangrova.filesystem.api.profile.StorageProfile;
+import org.pangrova.metadata.api.catalog.CatalogHandle;
+import org.pangrova.metadata.api.catalog.CatalogReadAccess;
+import org.pangrova.persistence.file.api.importing.StageImportJobStore;
+import org.pangrova.persistence.file.postgresql.importing.JdbcStageImportJobStore;
+import org.pangrova.persistence.file.postgresql.importing.JdbcStageImportStore;
+import org.pangrova.persistence.file.postgresql.profile.JdbcStorageProfileRegistry;
+import org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceAuthority;
+import org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceRegistry;
+import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
+import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
+import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
+import org.pangrova.security.api.authorization.FileSpaceAccessControl;
+import org.pangrova.security.api.authorization.StorageProfileAccessControl;
+import org.pangrova.security.api.authorization.TableAccessControl;
+import org.pangrova.security.api.enums.TenantRole;
+import org.pangrova.security.api.enums.TenantStatus;
+import org.pangrova.security.api.exception.AccessDeniedException;
+import org.pangrova.security.api.exception.AuthorizationDeniedException;
+import org.pangrova.security.api.identity.UserIdentity;
+import org.pangrova.security.api.tenant.ResourceQuota;
+import org.pangrova.security.api.tenant.Tenant;
+import org.pangrova.security.tenant.TenantResolver;
+import org.pangrova.server.coordinator.http.endpoint.AuthenticationFilter;
+import org.pangrova.table.api.enums.OwnershipMode;
+import org.pangrova.table.api.enums.TableControlProvenance;
+import org.pangrova.table.api.enums.TableControlState;
+import org.pangrova.table.api.ownership.TableControlRecord;
+import org.pangrova.testing.testkit.postgres.MigratedPostgres;
+import org.pangrova.types.enums.PangrovaType;
+import org.pangrova.types.mapping.PangrovaTypeConverter;
+
+import javax.sql.DataSource;
+import java.lang.reflect.Proxy;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.OptionalInt;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class StageImportSourceOutcomesPostgresTest {
+    private static final String BACKEND = "b".repeat(64);
+    private static final String TENANT = "tenant";
+    private static final UserIdentity ALICE = user("alice");
+    private static final UserIdentity BOB = user("bob");
+
+    @Test
+    void sourcePageUsesCurrentAuthorityAndNeverEntersExecutionOrPayloadRoutes() throws Exception {
+        var db = MigratedPostgres.create();
+        var fixture = new Fixture(db);
+        try (var service = fixture.service()) {
+            var resource = new StageImportsResource(service, new TenantResolver(fixture.tenants));
+            String id = fixture.submission.importId().toString();
+            try (var response = resource.describeSources(id, 0, 1, context(ALICE))) {
+                assertThat(response.getStatus()).isEqualTo(200);
+                assertThat(response.getHeaderString("Cache-Control")).isEqualTo("no-store");
+                StageImportJobService.SourcePage page = (StageImportJobService.SourcePage) response.getEntity();
+                assertThat(page.sources()).containsExactly(new StageImportJobStore.SourceObservation(
+                        0, fixture.source.relativePath(), StageImportJobStore.SourcePhase.DISCOVERED,
+                        fixture.source.sha256(), fixture.source.sizeBytes(), null, null, null));
+                var mapper = JsonMapperFactory.create();
+                String json = mapper.writeValueAsString(page);
+                var observed = mapper.readTree(json).get("sources").get(0);
+                assertThat(observed.has("discoveryFailureCode")).isTrue();
+                assertThat(observed.get("discoveryFailureCode").isNull()).isTrue();
+                assertThat(json).doesNotContain("provider-version", "opaque-tag", "managedBackend",
+                        "governedFileUri", "nonce", "credentials", "storage.example");
+            }
+            assertThatThrownBy(() -> resource.describeSources(id, 0, 1, context(BOB)))
+                    .isInstanceOf(AccessDeniedException.class);
+            fixture.readAllowed.set(false);
+            assertThatThrownBy(() -> resource.describeSources(id, 1, 1, context(ALICE)))
+                    .isInstanceOf(AccessDeniedException.class);
+            fixture.readAllowed.set(true);
+            fixture.tenants.removeUserFromTenant(TENANT, ALICE.principal());
+            assertThatThrownBy(() -> resource.describeSources(id, 0, 1, context(ALICE)))
+                    .isInstanceOf(AuthorizationDeniedException.class);
+            fixture.tenants.addUserToTenant(TENANT, ALICE.principal(), TenantRole.MEMBER);
+            // An independently recreated Stage cannot resolve the exact submitted Stage incarnation.
+            fixture.spaces.drop(FileSpaceType.STAGE, "lake", "raw", "incoming", false);
+            fixture.spaces.create(definition(), false);
+            assertThatThrownBy(() -> resource.describeSources(id, 1, 1, context(ALICE)))
+                    .isInstanceOf(AccessDeniedException.class);
+        }
+    }
+
+    private static final class Fixture {
+        private final DataSource db;
+        private final JdbcTenantStore tenants;
+        private final JdbcFileSpaceRegistry spaces;
+        private final StageImportJobStore.Submission submission;
+        private final StageImportManifest.Source source =
+                new StageImportManifest.Source("a.png", "provider-version", "opaque-tag", 7);
+        private final AtomicBoolean readAllowed = new AtomicBoolean(true);
+        private final JdbcExecutionTransactionFence fence = new JdbcExecutionTransactionFence();
+        private final JdbcStageImportJobStore jobs;
+        private final StageImportCurrentAuthority authority;
+
+        Fixture(DataSource db) {
+            this.db = db;
+            tenants = new JdbcTenantStore(db);
+            tenants.createTenant(new Tenant(TENANT, "isolated Stage metadata fixture", TenantStatus.ACTIVE,
+                    new ResourceQuota(0, 0, 0, 0, 0, 0, 0, 0), List.of(), List.of(), "", Map.of(),
+                    Instant.EPOCH, "fixture"));
+            tenants.addUserToTenant(TENANT, ALICE.principal(), TenantRole.MEMBER);
+            tenants.addUserToTenant(TENANT, BOB.principal(), TenantRole.MEMBER);
+            var profiles = new JdbcStorageProfileRegistry(db);
+            assertThat(profiles.createIfAbsent(new StorageProfile("profile", StorageType.S3, "test-bucket", "incoming",
+                    "https://storage.example", "us-east-1", Map.of(), Map.of()))).isTrue();
+            var profile = profiles.getCurrentRevision("profile").orElseThrow();
+            spaces = new JdbcFileSpaceRegistry(db);
+            var stage = spaces.create(definition(), false);
+            var target = target();
+            var destination = new StageImportJobStore.Destination(target.tableId().toString(),
+                    new StageImportRows.Target("lake", "data", "events", "file"), target.formatTableUuid(),
+                    target.catalogIncarnationId(), 1, 0);
+            submission = new StageImportJobStore.Submission(UUID.randomUUID(), TENANT, ALICE.principal(),
+                    stage.id(), stage.updatedAt(), profile.profile().name(), UUID.fromString(profile.incarnationId()),
+                    profile.revision(), destination, BACKEND,
+                        StageSourceSelection.discoverCurrent(List.of("a.png", "b.pdf")));
+            jobs = new JdbcStageImportJobStore(db, fence);
+            jobs.submit(submission, ALICE);
+            var anchors = new JdbcExecutionAnchorStore(db);
+            var owner = anchors.tryAcquire(submission.executionId(), "owner", "incarnation", Duration.ofMinutes(2))
+                    .orElseThrow();
+            jobs.discover(submission.importId(), source, owner);
+            assertThat(anchors.yield(owner)).isTrue();
+            var access = new FileSpaceAccessControl() {
+                @Override public void checkCanUseStage(UserIdentity user, String c, String s, String n) {}
+                @Override public void checkCanReadStage(UserIdentity user, String c, String s, String n) {
+                    if (!readAllowed.get()) throw new AccessDeniedException("Stage access revoked");
+                }
+            };
+            var profileAccess = new StorageProfileAccessControl() {
+                @Override public void checkCanReadStorageProfile(UserIdentity user, String profileName) {}
+            };
+            authority = new StageImportCurrentAuthority(new StageImportCurrentAuthority.Dependencies(
+                    spaces, profiles, new JdbcFileSpaceAuthority(db, tenants), access, profileAccess,
+                    id -> target.tableId().equals(id) ? Optional.of(target) : Optional.empty(),
+                    fixturePort(TableAccessControl.class, "checkCanInsertIntoTable", null)),
+                    db, catalogs(), BACKEND);
+        }
+
+        StageImportJobService service() {
+            return new StageImportJobService(new StageImportJobService.Dependencies(jobs,
+                    new JdbcStageImportStore(db, fence, authority),
+                    fixturePort(StageImportJobService.Ownership.class, "never", null), authority,
+                    (intent, path, actor) -> { throw new AssertionError("Metadata observation entered discovery"); },
+                    fixturePort(StageImportJobService.Preparation.class, "never", null),
+                    fixturePort(StageImportJobService.ChildWriter.class, "never", null)), 1);
+        }
+    }
+
+    private static FileSpaceDefinition definition() {
+        return new FileSpaceDefinition(FileSpaceType.STAGE, "lake", "raw", "incoming", true, "profile",
+                "s3://test-bucket/incoming", false, "", ALICE.principal());
+    }
+
+    private static TableControlRecord target() {
+        return TableControlRecord.builder().tableId(UUID.randomUUID()).name("lake", "data", "events")
+                .format("lance").formatTableUuid("physical").formatLocation("s3://test-bucket/table")
+                .ownershipMode(OwnershipMode.MANAGED).state(TableControlState.ACTIVE)
+                .provenance(TableControlProvenance.CREATED).catalogIncarnationId(UUID.randomUUID().toString())
+                .catalogRevision(1L).createdAt(Instant.EPOCH).updatedAt(Instant.EPOCH).build();
+    }
+
+    private static CatalogReadAccess catalogs() {
+        var handle = new ConnectorTableHandle() {};
+        var key = new SchemaTableName("data", "events");
+        var metadata = new ConnectorTableMetadata(key, List.of("file"),
+                List.of(new ConnectorTableMetadata.Column("file", PangrovaType.STRUCT, OptionalInt.empty(),
+                        PangrovaTypeConverter.fromSqlTypeName("FILE"))),
+                Map.of("pangrova.file.column.file", "true", "pangrova.file.storage.file", "MANAGED"));
+        var connector = (ConnectorMetadata) Proxy.newProxyInstance(ConnectorMetadata.class.getClassLoader(),
+                new Class<?>[]{ConnectorMetadata.class}, (proxy, method, args) -> switch (method.getName()) {
+                    case "getTableHandle" -> handle;
+                    case "getTableMetadata" -> metadata;
+                    default -> throw new AssertionError("Unexpected connector operation: " + method.getName());
+                });
+        return fixturePort(CatalogReadAccess.class, "getCatalog",
+                fixturePort(CatalogHandle.class, "getMetadata", connector));
+    }
+
+    private static UserIdentity user(String principal) {
+        return new UserIdentity(principal, Set.of(), Map.of("tenant_id", TENANT), Instant.EPOCH);
+    }
+
+    private static ContainerRequestContext context(UserIdentity actor) {
+        return fixturePort(ContainerRequestContext.class, "getProperty", actor);
+    }
+
+    /** An explicit single-purpose metadata test port: all other operations fail rather than use storage/owners. */
+    private static <T> T fixturePort(Class<T> type, String allowed, Object result) {
+        return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[]{type},
+                (proxy, method, args) -> {
+                    if (!method.getName().equals(allowed)) {
+                        throw new AssertionError("Unexpected fixture operation: " + method.getName());
+                    }
+                    if (type == ContainerRequestContext.class
+                            && !AuthenticationFilter.USER_IDENTITY_PROPERTY.equals(args[0])) return null;
+                    return result;
+                }));
+    }
+}

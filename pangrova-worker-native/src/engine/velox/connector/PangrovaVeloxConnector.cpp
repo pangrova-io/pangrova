@@ -39,6 +39,7 @@
 #include "engine/velox/connector/DynamicFilterEvaluator.h"
 #include "engine/velox/filter/PendingFilterRegistry.h"
 #include "engine/velox/runtime/NativeEngineLifecycle.h"
+#include "velox/common/memory/MemoryPool.h"
 #include "velox/vector/BaseVector.h"
 #include "velox/vector/SelectivityVector.h"
 
@@ -265,7 +266,8 @@ void PangrovaVeloxDataSource::addSplit(
   batch_sizer_.beginSplit();
 
   if (splitConfig.system_table.has_value()) {
-    const MetadataReadContext reads(read_budget_, cancellation_token_, splitConfig.file_system_config);
+    const MetadataReadContext reads(read_budget_, cancellation_token_, splitConfig.file_system_config,
+        pool_ ? pool_->shared_from_this() : nullptr);
     if (*splitConfig.system_table == split::SystemTableKind::ICEBERG_MANIFESTS) {
       if (splitConfig.file_format != split::FileFormatType::METADATA_AVRO) {
         throw std::runtime_error("Iceberg manifests split requires metadata Avro format");
@@ -486,7 +488,8 @@ void PangrovaVeloxDataSource::prepareSplitDeletes(const split::SplitConfig& conf
   if (!config.iceberg || config.iceberg->delete_files.empty()) return;
   std::optional<MetadataReadContext> reads;
   if (read_budget_ || config.file_system_config) {
-    reads.emplace(read_budget_, cancellation_token_, config.file_system_config);
+    reads.emplace(read_budget_, cancellation_token_, config.file_system_config,
+        pool_ ? pool_->shared_from_this() : nullptr);
   }
   delete_filters_ = delete_filter::RowDeleteFilterFactory::create(
       *config.iceberg, config.file_path, reads ? &*reads : nullptr);
@@ -523,7 +526,8 @@ void PangrovaVeloxDataSource::createReaderPair(
   std::shared_ptr<facebook::velox::ReadFile> readFile;
   if (read_budget_) {
     auto admitted = resource::TaskBudgetReadFile::open(
-        *fileSystem, cleanPath, read_budget_, cancellation_token_, snapshotFileSize);
+        *fileSystem, cleanPath, read_budget_, cancellation_token_, snapshotFileSize,
+        pool_ ? pool_->shared_from_this() : nullptr);
     if (!splitConfig.expected_file_sha256.empty()) {
       admitted->verifySha256(splitConfig.expected_file_sha256, splitConfig.length);
     }

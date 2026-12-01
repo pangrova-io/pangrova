@@ -16,6 +16,7 @@ package org.pangrova.planner.analysis;
 import org.pangrova.planner.enums.PlannedDmlOperation;
 import org.pangrova.planner.enums.StageTerminalPurpose;
 import org.pangrova.planner.metadata.PlanTable;
+import org.pangrova.planner.metadata.catalog.PlanningRelationAuthority;
 
 import org.pangrova.common.concurrency.NotThreadSafe;
 import org.pangrova.planner.api.lineage.ColumnDerivation;
@@ -293,6 +294,22 @@ public final class PlannedQuery {
         }
     }
 
+    /** Read authorities retained from compiled scans; display names are only diagnostics. */
+    public List<PlanningRelationAuthority> readRelations() {
+        List<PlanningRelationAuthority> reads = new ArrayList<>();
+        collectReadRelations(plan, reads);
+        return List.copyOf(reads);
+    }
+
+    private static void collectReadRelations(RelNode node, List<PlanningRelationAuthority> reads) {
+        if (node instanceof TableScan scan) {
+            reads.add(PlanTable.requireReadAuthority(scan));
+        }
+        for (RelNode input : node.getInputs()) {
+            collectReadRelations(input, reads);
+        }
+    }
+
     // ── Security policy application ──
 
     /**
@@ -346,6 +363,19 @@ public final class PlannedQuery {
                         PlannedDmlOperation.fromCalciteName(
                                 modify.getOperation().name()),
                         org.pangrova.planner.declaration.CompiledWriteDeclaration.capture(modify)));
+    }
+
+    /**
+     * Returns the actual relational input of an INSERT plan after its policy
+     * transformations and target column coercions, never a separately reparsed SELECT.
+     */
+    public PlannedQuery insertReadInput() {
+        if (!(plan instanceof TableModify modify) || modify.getOperation() != TableModify.Operation.INSERT
+                || modify.getInputs().size() != 1 || findTableModify(modify.getInput()).isPresent()) {
+            throw new IllegalArgumentException("Retained write input requires one root INSERT");
+        }
+        RelNode input = modify.getInput();
+        return new PlannedQuery(input, input.getRowType().getFieldNames(), physicalToLogical);
     }
 
     private static Optional<TableModify> findTableModify(RelNode node) {

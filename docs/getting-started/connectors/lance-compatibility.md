@@ -50,7 +50,8 @@ full Rust/C++/JNI/package requalification.
 | Table config feature flag | Not qualified | Not qualified | Not qualified | No compatibility claim |
 | External snapshot registration/import | Not implemented | Not implemented | Not implemented | No public entry point |
 | Row `UPDATE`/`DELETE`/`MERGE` | Unsupported | Unsupported | Unsupported | Connector declares no row-level mutation capability |
-| Column DDL, views, system tables, maintenance | Unsupported | Unsupported | Unsupported | Connector does not advertise these operations |
+| Column DDL before first publication | Not applicable | Catalog-only V0 | Not applicable | ADD, DROP, RENAME, and exact CHANGE TYPE of an unpublished definition; no physical manifest mutation |
+| Published column DDL, views, system tables, maintenance | Unsupported | Unsupported | Unsupported | Published schema evolution and these operations are not qualified |
 
 The file format version V2.0 is not the Blob v2 logical type. The current upstream
 [Blob v2 specification](https://lance.org/format/table/blob/) describes a logical
@@ -133,6 +134,63 @@ has no Blob semantics. The existing ordinary schema hash and accepted snapshot i
 stay unchanged. A governed Pangrova `FILE` reference is also not the Lance Blob v2 logical
 extension. No new storage provider route or physical reclamation authority is introduced.
 
+### Independent pinned Java SDK evidence
+
+The actual `lance-core:0.39.0` Java JNI test dependency is a separate older
+SDK, not the modern managed Native reader/writer. Its Maven cohort resolves
+Arrow vector and C Data to Pangrova's 20.0.0, with the SDK's Arrow Dataset
+15.0.0 dependency. The Java `V2_2` enum represents an experimental file
+version: this SDK emits an unstable-version warning when writing it.
+It does **not** establish modern semantic Blob v2 compatibility.
+
+The real `LanceJavaSdkCompatibilityTest` creates isolated SDK datasets and
+checks actual persisted fragments, descriptors and rows:
+
+- Both V2.0 and experimental V2.2 accept legacy blob-marked `LargeBinary`.
+  Their scans expose the older two-field position/size descriptor, not the
+  modern five-field descriptor. Bounded 64 KiB reads, payload SHA-256,
+  exact seeks and historical stable-ID reads after local row deletion pass
+  for a 2 MiB test payload.
+- The Java BlobFile API alone conflates null and empty. The actual V2.0
+  descriptor identifies null with its historical position/size sentinel;
+  V2.2 legacy descriptor scans retain the outer null. The fixture validates
+  descriptors first and reads exact singleton stable row IDs. Ordinal batch
+  Blob selection on stable-ID datasets did not provide a reliable
+  cardinality/row correspondence and is not a qualified route.
+- The Java SDK accepts the newer semantic Blob extension's minimal and
+  ranged logical schemas as ordinary STRUCT child carriers. Actual V2.2
+  file field mappings omit the semantic parent descriptor column. A
+  successful write or visible extension metadata is not a valid modern
+  Blob v2 publication; the test checks physical layout without performing
+  an unqualified semantic payload scan.
+- Scalar V2.0 and experimental V2.2 datasets support upstream stable row
+  IDs through merge-insert (update and insert), deletion, computed column
+  addition, rename and compaction. The surviving logical IDs and values
+  stay stable as physical row addresses change; the exact V1 historical
+  schema and rows remain readable.
+
+The same Java JNI cohort has an upstream OSS provider with explicit endpoint,
+region and credential options. An isolated SDK open confirms that omitting the
+endpoint is rejected and that an explicit OSS endpoint selects the bucket's
+virtual-host address rather than an S3 alias. This test did not reach an object
+service: the virtual-host form of an IP-literal endpoint was rejected, and the
+isolated localhost subdomain was unresolved. Java storage options and their
+refresh callback configure the upstream client; they do not inject Pangrova's
+shared object-store transport or original immutable write receipts. Any future
+SDK upgrade needs a supported filesystem adapter with those exact contracts,
+not just successful `oss://` dataset construction.
+
+These independent Java observations do not qualify the pinned Rust 0.20
+Native manifest producer, owned Blob sidecars, provider exact revisions,
+row-ID allocation authority, public SQL mutation, or physical reclamation.
+Neither a file version nor an upstream successful operation bypasses the
+existing managed-source admission fences.
+
+```sh
+mvn -pl pangrova-connector/pangrova-connector-lance -am \
+  -Dtest=LanceJavaSdkCompatibilityTest -Dsurefire.failIfNoSpecifiedTests=false test
+```
+
 ### Durable schema identity during the SDK upgrade
 
 Accepted manifests, indexed scan splits and distributed write receipts contain the
@@ -182,8 +240,76 @@ filesystem SPI remain the cross-language and cross-provider boundaries.
 | Managed manifest authority | `CommitHandler` now returns `ManifestLocation` with opaque ETag/identity, receives the transaction during commit, and exposes version-exists, detached/list-since and predecessor APIs. Override every authority-sensitive path; never fall back to SDK latest/list/delete discovery, and keep catalog CAS as the sole publication authority. |
 | Filesystem SPI | `object_store` 0.14.2 has u64 ranges/sizes, `ObjectStoreExt`, `delete_stream`, static listing streams and typed copy/rename options. Use one scoped provider-neutral implementation and its exact revision receipts, not another S3/OSS client in format logic. Preserve frozen accepted manifest and immutable transaction protections. |
 | Physical file and writer | Reader/writer modules move from `v2` to the public version-dispatching APIs. File reader async decode/metadata-index paths and writer `FileWriteSummary` must retain exact range, projection, memory limits, row counts and receipt identity. Modern writer drain/abort behavior must be qualified against the original append/abort/recovery contract before retiring the owned patches. |
-| Native and persistence | Keep ABI 13 symbols and C Data release ownership through ordinary legacy reads/writes; preserve V1 accepted snapshot digests, manifest naming, transaction bytes/replay and source incarnations. Compare exact same-SHA Rust → C++ → JNI → SQL qualification before upgrading dependencies. |
+| Native and persistence | Preserve ABI 14 symbols and C Data release ownership through ordinary legacy reads/writes; any additive interface receives explicit version negotiation; preserve V1 accepted snapshot digests, manifest naming, transaction bytes/replay and source incarnations. Compare exact same-SHA Rust → C++ → JNI → SQL qualification before upgrading dependencies. |
 | Modern format enablement | Add versioned semantic Blob v2 schema identity, descriptor-to-object range resolution through the SPI, stable-row ID/physical address separation, exact owned revision inventory and retention evidence. Roll out read compatibility before writes; no external-object deletion or legacy GC inference. |
+
+#### Native OSS adapter cutover
+
+Use the known independently tested SDK cohort, not an unpinned upgrade to the
+newest release. The upstream [Lance 14.0.2 workspace](https://github.com/lance-format/lance/blob/40f15ed1b71b66950961b175829fdf17a763f108/Cargo.toml)
+declares Rust 1.94+, Arrow 58, Object Store 0.14.2, and optional OpenDAL
+0.59.2 / object_store_opendal 0.60.2. Pangrova already pins Rust 1.98.1.
+The existing `sdk-tests/modern-catalog` lock has Arrow 58.4.0 array,
+schema and IPC crates, Arrow 58.3.0 umbrella, and Prost 0.14.4. That proof
+is a subset, not a lock for the complete managed SDK. Resolve the full
+family together and preserve the approved dependency and archive provenance;
+keep the canonical wire codec and historical V1 schema digest unchanged.
+
+Do not select Lance's default OSS store merely by adding the `oss` feature
+or setting storage options. Its provider registration is a useful integration
+seam, but no SDK path selection grants an accepted historical version. Use a
+registry scoped to the admitted source and its storage capabilities (see
+[ObjectStoreProvider registry](https://docs.rs/lance-io/latest/lance_io/object_store/providers/struct.ObjectStoreRegistry.html));
+validate the exact API against the selected pin. Bind that registry to the
+SDK session, all managed and physical readers/writers, and authorized base
+paths. No SDK/default registry, default commit handler, or ambient credential
+fallback may reopen an accepted file. `ObjectStoreParams.object_store` is
+deprecated in the modern API; do not build the new design around that escape
+hatch. The default OpenDAL adapter is not the shared Pangrova transport.
+
+| Cutover batch | Existing boundary and acceptance |
+|---|---|
+| 1. Dependency and legacy ABI | Replace the coherent SDK lock, `prepare-lance-sdk.sh` owned source checks and `lance-ffi-provenance.py` resolution checks together. Reconcile each existing writer-drain, scheduler, encoding and credential patch against the new source; remove only behavior proved equivalent. Build the pinned static archive and run old-source corpus, Arrow C Data and ABI 14 symbol/ownership tests before accepting any new file version. |
+| 2. Exact read-only adapter | Replace the default registry calls in `storage.rs` consumers, `managed.rs`, `physical.rs`, `physical_write.rs`, `preparation.rs` and `lib.rs`; keep read and write capability selection separate. Carry catalog/tenant, route scope, accepted membership, physical relative key, opaque provider version and size into the same scoped Native filesystem SPI. Extend `ScopedObjectVersionReader`/`StorageReadLease` for the general accepted-object route; reuse the existing Rust S3 exact reader and private C++ OSS 1.10.1 V4 transport. Any required Rust-to-C++ call surface is joined, bounded and versioned, with host ownership through all callbacks; no nested Rust runtime re-entry for S3, second OSS transport, or detached task past drain. |
+| 3. Complete accepted membership | `FrozenManifestStore` presently freezes only manifest bytes; ordinary data requests and `list` still delegate to the physical store. Use the actual V191 `SourceExactClosureAuthority` and `CatalogObjectMembership` seal, plus authorized exact transaction and other format dependencies. Reuse the modern accepted-object and file fixtures. Every SDK stat, range, multi-range and authorized base lookup must select the receipt, including implicit metadata/dictionary/Blob/row-lineage carriers. Bound metadata/receipt pages and range coalescing, charge actual bytes once, preserve task deadline and cancellation, use cached keys only with original immutable route/version and snapshot authority. No `latest`, unqualified listing, copy or deletion fallback; a missing member fails the qualification. |
+| 4. Original write receipts | Current `AtomicCommitStore` and `CatalogCommitHandler` require provider conditional create; `preparation.rs::candidate_reference` observes current-key metadata. These paths are not OSS-compatible. Reserve unique never-reused physical keys within the existing fenced attempt/publication authority, capture the original provider response for every new data, transaction, manifest and other owned object, and independently verify exact version/size/SHA-256. Preserve the original joined producer ACK and V191 closure enrollment instead of filling the legacy `s3_version_id` from a HEAD; qualify the existing durable write reservation/receipt authority extension before adding any new persistence. The catalog remains the only head CAS; no SDK publication or rebase against provider latest. Prefer the same reservation-addressed write contract for new exact S3 and OSS cohorts, preserving the legacy S3 conditional cohort separately. Start with bounded single-object writes before qualifying durable multipart ownership. |
+| 5. Real runtime gates | The repository's private native OSS range target is not linked in the default Worker. Integrate the pinned SDK and common transport into the Native build with the same libcurl/OpenSSL, global owner and symbol visibility; update CMake, dependency cache keys and archive/runtime provenance. Verify Linux x86-64/arm64 and macOS supported targets, independent Worker/JNI/SQL harness, current catalog gates and capabilities on the same committed revision. No public OSS support—or physical cleanup—before actual cloud, ownership and recovery acceptance. |
+
+The [Object Store API](https://docs.rs/object_store/0.14.2/object_store/trait.ObjectStore.html)
+can carry original versions on GET and PUT results. This alone does not prove
+that an adapter's SDK multi-range calls use a historical version, that a
+provider's completion actually yields a version, or that a caller captures it.
+OSS [PutObject](https://www.alibabacloud.com/help/en/oss/developer-reference/putobject)
+returns a version on an enabled bucket but cannot enforce forbid-overwrite
+there. Its [multipart completion](https://www.alibabacloud.com/help/en/oss/developer-reference/completemultipartupload)
+returns a version from the original completion; neither a later HEAD nor
+an upload ID substitutes for that acknowledgment. A missing/null receipt or
+unjoined operation remains unknown. The same provider SPI must own explicit
+upload-ID/part reservations, bounded part buffering, completion and abort;
+publication, retention and reclamation continue under existing metadata authority.
+
+Run the isolated actual modern catalog proof before building the complete runtime:
+
+```sh
+cd pangrova-worker-native/lance-ffi
+CARGO_BUILD_JOBS=1 cargo test --locked \
+  --manifest-path sdk-tests/modern-catalog/Cargo.toml --features catalog
+```
+
+Then generate the existing independent fixture corpus and run the physical,
+lineage and schema fixture suites using their documented commands below.
+Re-run the existing schema/reader-output tests,
+`pangrova-worker-native/bin/build-lance-ffi.sh`,
+`pangrova-worker-native/test-tools/oss-range-qualification/run.sh`, and the
+Native platform/sanitizer and packaged Java integration jobs. Extend their
+fixture matrix before activation: S3 and OSS exact HEAD/GET with replacement,
+original PUT/completion acknowledgments, lost ACK and retry, finite metadata and
+range accounting, read/close/drain, accepted old and new snapshots, rollback,
+independent owner CAS, retained Blob/row-ID/index objects, and final exact
+reclamation only after all roots and execution owners are resolved. Test local
+wire behavior and external real providers separately. Provider-independent SDK
+corpus, virtual-host DNS routing or successful file construction are not substitutes
+for either full packaged runtime or real cloud acceptance.
 
 Upgrade/rollback tests must start from actual accepted 0.20 snapshots (not rewritten
 synthetic manifests), verify the same identity through a modern reader, exercise
@@ -452,6 +578,57 @@ schema-change publication, concurrent DDL/commit recovery, arbitrary nested
 cross-file validity merge, special encodings, real S3/OSS and physical GC
 remain outside this independent qualification.
 
+The requested metadata-only rename and drop have a separate, non-public structural
+candidate gate. V189 retains its exact requested target without altering the
+accepted head. The gate requires the catalog's original accepted manifest
+revision and data-dependency membership seal, the exact reserved candidate
+manifest and transaction receipts, a complete ordered field-identity tree
+under the same qualified semantic codec, and unchanged data dependency
+membership. Shared `CatalogObjectMembership.verifyExact` converts typed
+S3/OSS filesystem receipts into the existing streaming v1 digest only after
+checking provider, route scope and exact object key; it does not observe the
+provider or grant a deletion right.
+
+V206 extends the same immutable intent to top-level user-column removal. It
+does not rewrite existing rename intents or change their replay identity. The
+ordered target field tree must be exactly the original tree without the
+requested field ID and its descendants, and at least one user field must
+remain. All other field IDs, types, nullability, semantic metadata and physical
+data, row-lineage, deletion and Blob carrier dependencies must remain unchanged.
+The [official Lance schema](https://lance.org/format/table/schema/) describes
+field identity and the
+[data evolution guide](https://lance.org/guide/data_evolution/) separates
+logical drop from physical reclamation. The local pinned SDK 0.39.0 oracle
+observed unchanged data bytes and stable row IDs after dropping a co-located
+field, while dropping a separately materialized field removed carriers from
+the new manifest. The latter is outside this private cohort; the original
+membership remains retained. Neither a drop intent nor structural proof
+authorizes publication, physical cleanup or public Native DDL.
+
+The managed Lance 0.20 publication path currently retains typed winner-sidecar
+receipts, not the complete original provider revisions of every manifest/data
+dependency. An unscoped or incompletely admitted historical publication cannot
+be promoted by observing today's object keys. Actual Native manifest/transaction
+validation, complete producer object receipts and the fenced schema-specific
+acceptance/abort lifecycle remain prerequisites to public schema evolution.
+
+V191 retains a private, pre-issuance complete closure cohort in the same
+fenced catalog authority. Normal Native preparation now registers object pages
+against the exact original joined response and durable invocation, rather
+than merely finding a joined invocation for the page cursor. The existing
+producer cannot attest a complete closure; a deliberately enrolled V191
+candidate therefore cannot issue a legacy preparation call. Existing
+publications are not enrolled automatically, and this adds no public
+schema-change, Blob, exact OSS or cleanup capability.
+
+V195 retains the original accepted snapshot identity and exact owner tombstone.
+Acquisition and validation require the live table generation and visible
+version. After the owning lifecycle has proved drain, release of an exact
+accepted identity is metadata-only and does not follow a reconfigured storage
+route. A released owner cannot be resurrected, and all original receipts,
+historical roots and physical cleanup gates remain unchanged.
+
+
 ### Legacy null normalization
 
 The independent Legacy fixture confirms that the pinned SDK normalizes a null `LIST` parent
@@ -496,6 +673,15 @@ The managed SQL/JNI path remains covered by
 `PaimonLanceNativeReadE2ETest`. A compatibility fixture pass does not replace those tests.
 
 ## Production boundaries
+
+The internal materialization source-retention contract records the accepted
+version, membership and manifest identity separately from the schema fingerprint.
+Its attempt-scoped owner is durable and release targets the exact historical
+publication, not a same-name replacement. Legacy numeric-only materialization
+references cannot acquire a qualified hold. This does not qualify Native CTAS
+materialization dispatch: it remains closed for Lance until the protected source
+selection is enforced across planning and Worker execution. Ordinary qualified
+Lance SQL reads and the separate Dataset retention contract are unaffected.
 
 Pangrova accepts only immutable data files with exact object membership and an accepted
 catalog manifest. It does not discover filesystem versions, adopt external datasets in place,

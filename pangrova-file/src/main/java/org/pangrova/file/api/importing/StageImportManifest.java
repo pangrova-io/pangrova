@@ -2,6 +2,8 @@ package org.pangrova.file.api.importing;
 
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.file.RelativeObjectPath;
+import org.pangrova.common.file.StageSourceSelection;
 import org.pangrova.filesystem.api.blob.BlobObjectId;
 
 import java.io.ByteArrayOutputStream;
@@ -19,7 +21,7 @@ import java.util.UUID;
 public record StageImportManifest(UUID importId, String tenantId, String principal, String executionId,
         UUID stageId, Instant stageRevision, String profileName, UUID profileIncarnation, long profileRevision,
         String destinationTableId, String backendSha256, Instant discoveredAt, List<Source> sources) {
-    public static final int MAX_SOURCES = 4096;
+    public static final int MAX_SOURCES = StageSourceSelection.MAX_SOURCES;
     private static final int MAX_TEXT_BYTES = 4096;
 
     private static final long STREAM_HEAP_BYTES = 1024 * 1024;
@@ -38,7 +40,7 @@ public record StageImportManifest(UUID importId, String tenantId, String princip
     /** ETag is independent provider metadata, not an immutable version nor a content checksum. */
     public record Source(String relativePath, String immutableVersion, String etag, long sizeBytes) {
         public Source {
-            requirePath(relativePath);
+            RelativeObjectPath.require(relativePath);
             requireText(immutableVersion);
             if (immutableVersion.equals("null") || sizeBytes < 0) {
                 throw new IllegalArgumentException("Stage source requires an exact immutable object version");
@@ -164,17 +166,6 @@ public record StageImportManifest(UUID importId, String tenantId, String princip
     /** Checks exact source length, tenant and approved managed backend. */
     public void requireReceipt(CopyReceipt receipt) {
         copyScope(receipt.sourceSha256()).requireReceipt(receipt);
-    }
-
-    /** Rejects ambiguous or escaping relative object keys. */
-    public static void requirePath(String path) {
-        requireText(path);
-        if (path.startsWith("/") || path.indexOf('%') >= 0 || path.indexOf('\\') >= 0
-                || path.indexOf('?') >= 0 || path.indexOf('#') >= 0
-                || List.of(path.split("/", -1)).stream()
-                        .anyMatch(segment -> segment.isEmpty() || segment.equals(".") || segment.equals(".."))) {
-            throw new IllegalArgumentException("Stage source requires a normalized relative object key");
-        }
     }
 
     private static void requireText(String value) {

@@ -5,6 +5,7 @@ import org.pangrova.connector.api.commit.WriteAuthorizationReceipt;
 import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.persistence.query.api.commit.CdcSourceIdentity;
 import org.pangrova.protocol.v2.ConnectorWriteBinding;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
 import org.pangrova.protocol.v2.SecurityContext;
@@ -69,6 +70,48 @@ class CdcTaskPlannerTest {
     }
 
     @Test
+    void oneCanonicalCheckpointCoversEveryTaskAndRetainsItsStreamLifetimeAcrossOwnershipChanges() {
+        var first = new TopicPartitionOffset("orders", 0);
+        var second = new TopicPartitionOffset("orders", 1);
+        var starts = Map.of(first, 4L, second, 8L);
+        var plan = CdcTaskPlanner.plan(stream(), CdcTaskPlanner.SourceOffsets.observe(new Reader()), plan(), starts,
+                2L, 6L, 2, attempt(), security(), grant(), 4_102_444_800_000L,
+                "00000000-0000-0000-0000-000000000001", 42L);
+        assertThat(plan.tasks()).hasSize(3);
+        var source = plan.sourceIdentity(stream());
+        assertThat(source.sourceEpoch()).isEqualTo("checkpoint-1");
+        assertThat(source.ranges()).containsExactly(
+                new CdcSourceIdentity.OffsetRange("orders", 0, 4, 6),
+                new CdcSourceIdentity.OffsetRange("orders", 0, 6, 8),
+                new CdcSourceIdentity.OffsetRange("orders", 0, 8, 10),
+                new CdcSourceIdentity.OffsetRange("orders", 1, 8, 10),
+                new CdcSourceIdentity.OffsetRange("orders", 1, 10, 12));
+        assertThat(plan.acknowledgedOffsets(source)).isEqualTo(plan.endOffsets())
+                .containsExactlyInAnyOrderEntriesOf(Map.of(first, 10L, second, 12L));
+        var replacement = stream().withReacquisition("replacement");
+        assertThat(replacement.checkpointId()).isEqualTo(source.sourceEpoch());
+        assertThatThrownBy(() -> plan.sourceIdentity(replacement))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("different stream revision");
+        var replanned = CdcTaskPlanner.plan(replacement, CdcTaskPlanner.SourceOffsets.observe(new Reader()), plan(),
+                starts, 2L, 6L, 2, attempt(), security(), grant(), 4_102_444_800_000L,
+                "00000000-0000-0000-0000-000000000001", 42L);
+        assertThat(replanned.sourceIdentity(replacement)).isEqualTo(source);
+    }
+
+    @Test
+    void idlePlanDoesNotInventACommitOrCheckpoint() {
+        var reader = new Reader();
+        var observed = CdcTaskPlanner.SourceOffsets.observe(reader);
+        var idle = CdcTaskPlanner.plan(stream(), observed, plan(), observed.endOffsets(),
+                2L, 6L, 2, attempt(), security(), grant(), 4_102_444_800_000L,
+                "00000000-0000-0000-0000-000000000001", 42L);
+        assertThat(idle.tasks()).isEmpty();
+        assertThat(idle.endOffsets()).isEmpty();
+        assertThatThrownBy(() -> idle.sourceIdentity(stream()))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("no durable checkpoint");
+    }
+
+    @Test
     void rejectsAnIncompleteSourceObservation() {
         var reader = new Reader() {
             @Override
@@ -93,6 +136,7 @@ class CdcTaskPlannerTest {
     private static class Reader implements CdcSourceReader {
         private int partitionReads;
         private int endOffsetReads;
+
         @Override public List<SourceRecord> pollBatch(int maxRecords, Duration timeout) {
             throw new AssertionError("Planner must not poll");
         }

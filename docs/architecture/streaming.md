@@ -195,6 +195,19 @@ exact checkpoint generation, source ranges, and journal identity. Fenced replay 
 binding and sink fragments when it claims a pending intent. A new checkpoint generation starts
 from its own offsets.
 
+A batch has one canonical checkpoint derived from its actual planned task intervals.
+The planner proves every interval covers the admitted start/end boundary without
+omitting or repeating an offset range; compacted source logs may still have sparse
+visible records inside those intervals. Both local and distributed execution derive
+the durable source identity and post-publication acknowledgement from that same
+plan. The stable stream creation checkpoint ID is distinct from the current owner
+revision. Recovery consumes the exact committed receipt and advances only missing
+offsets, preserving already newer positions. Local qualification uses the real
+Iceberg JDBC catalog, Parquet position deletes and PostgreSQL journal and offset
+store, including lost acknowledgement, redo retirement and recovery under a new
+stream revision. The source records in that test are deterministic fixtures; it does
+not qualify Kafka broker failover or cross-source ordering.
+
 Each source pass observes the partition inventory and its exclusive end offsets once.
 Admission and task planning use the same observation. After the runtime reconciles a stream
 and observes that its source is caught up, later passes with identical source offsets in

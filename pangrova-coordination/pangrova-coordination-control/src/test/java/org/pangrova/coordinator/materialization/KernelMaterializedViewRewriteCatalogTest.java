@@ -16,6 +16,7 @@ import org.pangrova.materialization.api.domain.ColumnDefinition;
 import org.pangrova.materialization.api.domain.GenerationId;
 import org.pangrova.materialization.api.domain.MaterializationId;
 import org.pangrova.materialization.api.enums.MaterializationKind;
+import org.pangrova.materialization.api.enums.ObjectState;
 import org.pangrova.materialization.api.domain.OutputSchema;
 import org.pangrova.materialization.api.domain.PhysicalTableRef;
 import org.pangrova.materialization.api.domain.QualifiedName;
@@ -56,6 +57,17 @@ class KernelMaterializedViewRewriteCatalogTest {
     }
 
     @Test
+    void freshlyPublishedSuspendedViewIsReadableButNeverOfferedToRewrite() {
+        var view = materialization("lake.db.orders_mv", NOW,
+                MaterializationKind.MATERIALIZED_VIEW, ObjectState.SUSPENDED);
+        var catalog = new FakeCatalog(List.of(view));
+        assertThat(catalog.findPublished(view.object())).contains(view);
+        var rewrite = create(catalog, session("alice", Map.of())).orElseThrow();
+        assertThat(rewrite.candidates(Set.of("lake.db.orders"))).isEmpty();
+        assertThat(pins).isEmpty();
+    }
+
+    @Test
     void rewriteIsDisabledBySessionProperty() {
         var catalog = new FakeCatalog(List.of(materializedView("lake.db.orders_mv", NOW)));
 
@@ -76,7 +88,7 @@ class KernelMaterializedViewRewriteCatalogTest {
     @Test
     void dynamicTablesAreNeverRewriteCandidates() {
         var dynamicTable = materialization("lake.db.orders_dt", NOW,
-                MaterializationKind.DYNAMIC_TABLE);
+                MaterializationKind.DYNAMIC_TABLE, ObjectState.ACTIVE);
         var catalog = new FakeCatalog(List.of(dynamicTable));
 
         var rewrite = create(catalog, session("alice", Map.of()));
@@ -184,14 +196,14 @@ class KernelMaterializedViewRewriteCatalogTest {
     }
 
     private static PublishedMaterialization materializedView(String name, Instant publishedAt) {
-        return materialization(name, publishedAt, MaterializationKind.MATERIALIZED_VIEW);
+        return materialization(name, publishedAt, MaterializationKind.MATERIALIZED_VIEW, ObjectState.ACTIVE);
     }
 
     private static PublishedMaterialization materialization(String name, Instant publishedAt,
-            MaterializationKind kind) {
+            MaterializationKind kind, ObjectState state) {
         MaterializationId object = new MaterializationId(new TenantId(TENANT),
                 QualifiedName.parse(name));
-        return new PublishedMaterialization(object, kind, new GenerationId(UUID.randomUUID()),
+        return new PublishedMaterialization(object, kind, state, new GenerationId(UUID.randomUUID()),
                 new PhysicalTableRef("lake", "__pangrova_materializations",
                         "__pg_mat_" + "a".repeat(32)),
                 1, "SELECT id, SUM(amount) AS total FROM orders GROUP BY id",

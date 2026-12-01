@@ -1,5 +1,6 @@
 package org.pangrova.persistence.materialization.postgresql;
 
+import org.pangrova.materialization.api.enums.DefinitionChange;
 import org.pangrova.materialization.api.enums.GcState;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -19,6 +20,9 @@ import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -126,6 +130,55 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
         exercisePublicationLifecycle(MigratedPostgres.create(), failure, rollbackFailure);
     }
 
+    @Test
+    void admitsTenantCommandOnlyOnceAcrossIndependentObjects() throws Exception {
+        exerciseCommandCollision(MigratedPostgres.create());
+    }
+
+    static void exerciseCommandCollision(DataSource dataSource) throws Exception {
+        String tenant = uniqueTenant();
+        var first = objectId(tenant);
+        var second = new MaterializationId(first.tenant(), QualifiedName.parse("analytics.other_orders"));
+        var command = CommandId.random();
+        var principal = new Principal("user:alice");
+        var source = new SourceRef("iceberg", "lake", "raw", "orders");
+        var now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+        var start = new CountDownLatch(1);
+        var results = List.of(first, second).stream().map(object -> CompletableFuture.supplyAsync(() -> {
+            try {
+                if (!start.await(5, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("concurrent admission did not start");
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(interrupted);
+            }
+            var repo = new JdbcMaterializationRepository(dataSource);
+            var header = MaterializationObject.creating(object, MaterializationKind.DYNAMIC_TABLE,
+                    IncarnationId.random(), principal, SecurityMode.DEFINER, RefreshMode.FULL,
+                    Optional.empty(), now);
+            return catchThrowable(() -> repo.createObject(header, definition(object, source, principal, now),
+                    Schedule.scheduled(object, new TargetLag(Duration.ofMinutes(5)), now),
+                    command, event(MaterializationEventType.OBJECT_CREATED, object, principal, principal, now)));
+        })).toList();
+        start.countDown();
+        var firstResult = results.get(0).get(15, TimeUnit.SECONDS);
+        var secondResult = results.get(1).get(15, TimeUnit.SECONDS);
+        assertThat(java.util.Arrays.asList(firstResult, secondResult)).containsOnlyOnce((Throwable) null);
+        assertThat(firstResult == null ? secondResult : firstResult).isInstanceOf(MaterializationException.class);
+        var winner = firstResult == null ? first : second;
+        var loser = firstResult == null ? second : first;
+        var repo = new JdbcMaterializationRepository(dataSource);
+        assertThat(repo.findAttemptCommand(first.tenant(), command)).get().satisfies(receipt -> {
+            assertThat(receipt.object()).isEqualTo(winner);
+            assertThat(receipt.publication()).isEmpty();
+        });
+        assertThat(repo.findObject(winner)).isPresent();
+        assertThat(repo.findObject(loser)).isEmpty();
+        assertThat(repo.findDefinition(loser, 1)).isEmpty();
+        assertThat(repo.findSchedule(loser)).isEmpty();
+    }
+
     private static void exercisePublicationLifecycle(
             DataSource dataSource, Throwable failure, SQLException rollbackFailure) throws Exception {
         MaterializationRepository repository = new JdbcMaterializationRepository(dataSource);
@@ -176,7 +229,7 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
         PhysicalTableRef candidateTable = candidateTable();
         AttemptId attemptId = AttemptId.random();
         GenerationId generationId = GenerationId.random();
-        RefreshAttempt attempt = RefreshAttempt.reserve(attemptId, header, definition, requester,
+        RefreshAttempt attempt = RefreshAttempt.reserve(attemptId, creationCommand, header, definition, requester,
                 new RefreshAttempt.AttemptScope(Optional.empty(), RefreshKind.FULL,
                         vector, TriggerKind.CREATION, fence, candidateTable), now);
         Generation candidate = Generation.candidate(generationId, object, incarnation, 1,
@@ -187,8 +240,8 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
         repository.reserveAttempt(attempt, candidate,
                 List.of(SourcePin.acquired(attemptId, source, snapshot,
                         now.plus(Duration.ofMinutes(30)))),
-                capability, 0,
-                event(MaterializationEventType.ATTEMPT_RESERVED, object, requester, definer, now));
+                capability, Optional.empty(),
+                reservationEvent(attempt, candidate));
 
         assertThat(repository.findWriteCapability(attemptId)).get()
                 .satisfies(found -> {
@@ -224,8 +277,7 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
         // The creation command owns both admission and publication: publishing must
         // upgrade its admission receipt instead of replaying it.
         CommandId publishCommand = creationCommand;
-        PublishCommand command = new PublishCommand(object, 0, candidate, attempt, evidence,
-                fence, publishCommand);
+        PublishCommand command = new PublishCommand(object, candidate, attempt, evidence, fence);
         Instant publishedAt = now.plusSeconds(1);
         PublicationResult published = repository.publish(command, event(
                 MaterializationEventType.GENERATION_PUBLISHED, object, requester, definer,
@@ -250,6 +302,7 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
 
         PublishedMaterialization projection = catalog.findPublished(object).orElseThrow();
         assertThat(projection.generation()).isEqualTo(generationId);
+        assertThat(projection.state()).isEqualTo(ObjectState.ACTIVE);
         assertThat(projection.physicalTable().qualifiedName())
                 .isEqualTo(candidateTable.qualifiedName());
         assertThat(projection.refreshKind()).isEqualTo(RefreshKind.FULL);
@@ -283,17 +336,13 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
         assertSqlReaderCannotPinAfterTakeover(dataSource, repository, generationId, now);
         assertThat(repository.findObject(object).orElseThrow().revision()).isEqualTo(1);
 
-        PublishCommand stale = new PublishCommand(object, 0, candidate, attempt, evidence, fence,
-                CommandId.random());
-        assertThatThrownBy(() -> repository.publish(stale, event(
-                MaterializationEventType.GENERATION_PUBLISHED, object, requester, definer,
-                publishedAt.plusSeconds(2))))
-                .isInstanceOfSatisfying(MaterializationException.class,
-                        rejection -> assertThat(rejection.getErrorCode())
-                                .isEqualTo(PangrovaErrorCode.MATERIALIZATION_CONCURRENT_PUBLICATION));
+        assertThat(repository.findAttemptCommand(object.tenant(), creationCommand).orElseThrow().publication())
+                .get().satisfies(result -> {
+                    assertThat(result.attempt()).isEqualTo(attemptId);
+                    assertThat(result.generation()).isEqualTo(generationId);
+                });
 
-        Schedule claimed = repository.claimDueSchedule("scheduler-1",
-                now.plusSeconds(2), Duration.ofMinutes(1)).orElseThrow();
+        Schedule claimed = repository.claimDueSchedule("scheduler-1", Duration.ofMinutes(1)).orElseThrow().schedule();
         assertThat(claimed.object()).isEqualTo(object);
         assertThat(claimed.lease()).get()
                 .satisfies(lease -> assertThat(lease.owner()).isEqualTo("scheduler-1"));
@@ -303,17 +352,45 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
         head = assertPublishedDefinitionSurvivesRedefinition(repository, catalog, otherCoordinator,
                 head, definition, projection, afterPublication, publishedAt.plusSeconds(3));
 
-        Instant suspendedAt = publishedAt.plusSeconds(4);
+        assertSuspendedPublication(repository, catalog, otherCoordinator, head, projection,
+                afterPublication, requester, publishedAt.plusSeconds(4));
+    }
+
+    private static void assertSuspendedPublication(MaterializationRepository repository,
+            MaterializationCatalog catalog, MaterializationCatalog otherCoordinator, MaterializationObject head,
+            PublishedMaterialization projection, MaterializationPublicationSnapshot afterPublication,
+            Principal requester, Instant suspendedAt) {
+        var object = head.id();
+        var definer = head.definer();
+        long publishedRevision = afterPublication.revision();
         repository.updateObject(head.transitionTo(ObjectState.SUSPENDED, head.revision(), suspendedAt),
                 head.revision(), CommandId.random(), event(
                         MaterializationEventType.OBJECT_ALTERED, object, requester, definer, suspendedAt));
         long suspendedRevision = otherCoordinator.registryEpoch(object.tenant());
         assertThat(suspendedRevision).isGreaterThan(publishedRevision);
+        var suspended = catalog.findPublished(object).orElseThrow();
+        assertThat(suspended.state()).isEqualTo(ObjectState.SUSPENDED);
+        assertThat(suspended.generation()).isEqualTo(projection.generation());
+        assertThat(suspended.definitionRevision()).isEqualTo(projection.definitionRevision());
+        assertThat(suspended.definitionSql()).isEqualTo(projection.definitionSql());
+        assertThat(suspended.physicalTable()).isEqualTo(projection.physicalTable());
+        assertThat(suspended.sourceVector()).isEqualTo(projection.sourceVector());
+        assertThat(suspended.publishedAt()).isEqualTo(projection.publishedAt());
+        assertThat(catalog.listPublished(object.tenant())).containsExactly(suspended);
         assertThat(catalog.snapshot(object.tenant(), OptionalLong.of(suspendedRevision)).find(object.name()))
-                .isEmpty();
+                .contains(suspended);
         assertThat(otherCoordinator.snapshot(object.tenant(), OptionalLong.of(suspendedRevision)).find(object.name()))
-                .isEmpty();
+                .contains(suspended);
         assertThat(afterPublication.find(object.name())).contains(projection);
+        var suspendedHeader = repository.findObject(object).orElseThrow();
+        var resumedAt = suspendedAt.plusSeconds(1);
+        repository.updateObject(suspendedHeader.transitionTo(ObjectState.ACTIVE, suspendedHeader.revision(), resumedAt),
+                suspendedHeader.revision(), CommandId.random(), event(
+                        MaterializationEventType.OBJECT_ALTERED, object, requester, definer, resumedAt));
+        long resumedRevision = catalog.registryEpoch(object.tenant());
+        assertThat(resumedRevision).isGreaterThan(suspendedRevision);
+        assertThat(otherCoordinator.snapshot(object.tenant(), OptionalLong.of(resumedRevision)).find(object.name()))
+                .contains(projection);
     }
 
     private static MaterializationObject assertPublishedDefinitionSurvivesRedefinition(
@@ -327,7 +404,7 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
                 definition.outputSchema(), definition.sources(), Set.of(), definition.policySnapshot(),
                 definition.securityMode(), definition.definer(), definition.sessionProperties(), redefinedAt);
         var redefined = head.withDefinitionRevision(2, head.revision(), redefinedAt);
-        repository.replaceDefinition(replacement, redefined, head.revision(), CommandId.random(),
+        repository.replaceDefinition(replacement, redefined, head.revision(), CommandId.random(), DefinitionChange.REDEFINE,
                 event(MaterializationEventType.OBJECT_ALTERED, object, definition.definer(),
                         definition.definer(), redefinedAt));
         assertThat(repository.findObject(object).orElseThrow().definitionRevision()).isEqualTo(2);
@@ -581,7 +658,7 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
         PhysicalTableRef candidateTable = candidateTable();
         AttemptId attemptId = AttemptId.random();
         GenerationId generationId = GenerationId.random();
-        RefreshAttempt attempt = RefreshAttempt.reserve(attemptId, header,
+        RefreshAttempt attempt = RefreshAttempt.reserve(attemptId, CommandId.random(), header,
                 definition(object, source, definer, now), requester,
                 new RefreshAttempt.AttemptScope(Optional.empty(), RefreshKind.FULL,
                         vector, TriggerKind.MANUAL, fence, candidateTable), now);
@@ -593,8 +670,8 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
         repository.reserveAttempt(attempt, candidate,
                 List.of(SourcePin.acquired(attemptId, source, snapshot,
                         now.plus(Duration.ofMinutes(30)))),
-                capability, 0,
-                event(MaterializationEventType.ATTEMPT_RESERVED, object, requester, definer, now));
+                capability, Optional.empty(),
+                reservationEvent(attempt, candidate));
 
         CommitEvidence evidence = new CommitEvidence("paimon", "e".repeat(64), MANIFEST_HASH,
                 "paimon-v1", now);
@@ -618,8 +695,7 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
                 .filteredOn(reconciled -> reconciled.id().equals(attemptId))
                 .singleElement().satisfies(reconciled ->
                         assertThat(reconciled.evidence()).contains(evidence));
-        PublishCommand command = new PublishCommand(object, 0, candidate, attempt, evidence,
-                fence, CommandId.random());
+        PublishCommand command = new PublishCommand(object, candidate, attempt, evidence, fence);
         assertThatThrownBy(() -> repository.publish(command, event(
                 MaterializationEventType.GENERATION_PUBLISHED, object, requester, definer,
                 now.plusSeconds(1))))
@@ -685,8 +761,8 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
                 event(MaterializationEventType.OBJECT_CREATED, downstream, requester, definer,
                         now));
 
-        assertThat(repository.listObjects(tenantId))
-                .extracting(object -> object.id().name().toString())
+        assertThat(repository.listStatuses(tenantId))
+                .extracting(status -> status.object().id().name().toString())
                 .containsExactly("analytics.downstream_mv", "analytics.upstream_dt");
         assertThat(repository.findDependencies(tenantId, Optional.of(downstream)))
                 .singleElement()
@@ -702,7 +778,7 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
         PhysicalTableRef candidateTable = candidateTable();
         AttemptId attemptId = AttemptId.random();
         GenerationId generationId = GenerationId.random();
-        RefreshAttempt attempt = RefreshAttempt.reserve(attemptId, upstreamHeader,
+        RefreshAttempt attempt = RefreshAttempt.reserve(attemptId, CommandId.random(), upstreamHeader,
                 definition(upstream, source, definer, now), requester,
                 new RefreshAttempt.AttemptScope(Optional.empty(), RefreshKind.FULL,
                         vector, TriggerKind.MANUAL, fence, candidateTable), now);
@@ -715,7 +791,7 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
         repository.reserveAttempt(attempt, candidate,
                 List.of(SourcePin.acquired(attemptId, source, snapshot,
                         now.plus(Duration.ofMinutes(30)))),
-                capability, 0,
+                capability, Optional.empty(),
                 event(MaterializationEventType.ATTEMPT_RESERVED, upstream, requester, definer,
                         now));
         CommitEvidence evidence = new CommitEvidence("iceberg", "a".repeat(64), MANIFEST_HASH,
@@ -724,8 +800,7 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
                 now);
         repository.recordCommitEvidence(attemptId, evidence, now);
         Instant publishedAt = now.plusSeconds(1);
-        repository.publish(new PublishCommand(upstream, 0, candidate, attempt, evidence, fence,
-                        CommandId.random()),
+        repository.publish(new PublishCommand(upstream, candidate, attempt, evidence, fence),
                 event(MaterializationEventType.GENERATION_PUBLISHED, upstream, requester, definer,
                         publishedAt));
 
@@ -765,6 +840,12 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
                 Set.of(source), Set.<Dependency>of(),
                 new PolicySnapshot(Map.of(source, "c".repeat(64))),
                 SecurityMode.DEFINER, definer, Map.of(), now);
+    }
+
+    private static MaterializationEvent reservationEvent(RefreshAttempt attempt, Generation candidate) {
+        return new MaterializationEvent(UUID.randomUUID().toString(), MaterializationEventType.ATTEMPT_RESERVED,
+                attempt.object(), Optional.of(attempt.commandId()), Optional.of(attempt.id()), Optional.of(candidate.id()),
+                Optional.empty(), attempt.requesting(), attempt.definer(), "reserved", attempt.createdAt());
     }
 
     private static MaterializationEvent event(MaterializationEventType type,

@@ -146,6 +146,25 @@ public final class JdbcQueryStateJournal implements QueryStateJournal, Recovered
         }
     }
 
+    @Override public void retainJoinedTaskDrain(String executionId, String taskId, String ownerIncarnation,
+            long fencingToken, String attemptSha256, byte[] receipt) {
+        byte[] frozen = java.util.Objects.requireNonNull(receipt, "receipt").clone();
+        if (frozen.length == 0 || frozen.length > RecoveredTaskDrainJournal.MAX_RECEIPT_BYTES) {
+            throw new IllegalArgumentException("Invalid compact joined task drain receipt");
+        }
+        try {
+            pending.enterSql().perform(dataSource, connection -> {
+                JournalManagedSourceReadRoots.drain(connection, executionId, taskId, ownerIncarnation,
+                        fencingToken, attemptSha256, org.pangrova.common.crypto.Sha256Digests.sha256Hex(frozen));
+                JournalRetainedExecutionDrains.localTask(connection, executionId, taskId, ownerIncarnation,
+                        fencingToken, attemptSha256, frozen);
+                return null;
+            });
+        } catch (SQLException failure) {
+            throw JournalPendingWrites.failure("Failed to retain exact joined task drain", failure);
+        }
+    }
+
     private void await(CompletableFuture<Void> attempt) {
         try {
             flushOwner.awaitCommit(attempt);

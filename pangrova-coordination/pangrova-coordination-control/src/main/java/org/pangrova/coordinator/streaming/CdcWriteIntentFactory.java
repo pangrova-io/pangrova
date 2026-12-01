@@ -33,6 +33,9 @@ public final class CdcWriteIntentFactory {
         Objects.requireNonNull(session, "session");
         Objects.requireNonNull(writePlan, "writePlan");
         Objects.requireNonNull(source, "source");
+        if (!source.streamId().equals(stream.streamName()) || !source.sourceEpoch().equals(stream.checkpointId())) {
+            throw new IllegalStateException("CDC intent source differs from its stream checkpoint");
+        }
         QualifiedTableName target = QualifiedTableName.resolve(
                 List.of(stream.targetTable().split("\\.")));
         String tableName = target.schema() + "." + target.table();

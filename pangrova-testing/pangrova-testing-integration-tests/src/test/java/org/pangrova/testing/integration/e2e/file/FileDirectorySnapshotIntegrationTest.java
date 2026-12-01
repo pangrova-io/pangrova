@@ -25,6 +25,7 @@ import org.pangrova.file.api.space.FileSpaceMutation;
 import org.pangrova.file.api.enums.FileSpaceType;
 import org.pangrova.filesystem.api.object.FileStat;
 import org.pangrova.testing.testkit.E2ETest;
+import org.pangrova.testing.testkit.postgres.PostgresTestDatabases;
 import org.pangrova.worker.file.JdbcFileDirectoryPageSource;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
@@ -50,15 +51,17 @@ class FileDirectorySnapshotIntegrationTest {
 
     @BeforeEach
     void setup() throws Exception {
-        String schema = "directory_" + UUID.randomUUID().toString().replace("-", "");
-        authority = source(null);
-        try (var connection = authority.getConnection(); var statement = connection.createStatement()) {
-            statement.execute("CREATE SCHEMA " + schema);
-        }
-        authority.setCurrentSchema(schema);
+        var administrator = new PGSimpleDataSource();
+        administrator.setURL(POSTGRES.getJdbcUrl());
+        administrator.setUser(POSTGRES.getUsername());
+        administrator.setPassword(POSTGRES.getPassword());
+        authority = PostgresTestDatabases.create(administrator, "directory");
         SchemaMigrationRunner.migrate(authority);
-        worker = source(schema);
-        application = "reader_" + schema;
+        worker = new PGSimpleDataSource();
+        worker.setURL(authority.getURL());
+        worker.setUser(authority.getUser());
+        worker.setPassword(authority.getPassword());
+        application = "reader_" + authority.getCurrentSchema();
         worker.setApplicationName(application);
         spaces = new JdbcFileSpaceRegistry(authority);
         index = new JdbcFileDirectoryIndex(authority);
@@ -272,12 +275,4 @@ class FileDirectorySnapshotIntegrationTest {
                 "files", "", true, "", "owner");
     }
 
-    private static PGSimpleDataSource source(String schema) {
-        var source = new PGSimpleDataSource();
-        source.setURL(POSTGRES.getJdbcUrl());
-        source.setUser(POSTGRES.getUsername());
-        source.setPassword(POSTGRES.getPassword());
-        if (schema != null) source.setCurrentSchema(schema);
-        return source;
-    }
 }

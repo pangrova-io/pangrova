@@ -1,0 +1,96 @@
+package org.pangrova.coordinator.materialization;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import org.pangrova.materialization.api.enums.RefreshMode;
+import org.pangrova.materialization.api.port.MaterializationStatus;
+import org.pangrova.query.api.enums.StatementCategory;
+import org.pangrova.query.dispatch.StatementResult;
+import org.pangrova.types.enums.PangrovaType;
+import org.pangrova.types.value.TypedRow;
+
+/** One explicit status result contract for SHOW and DESCRIBE across materialization kinds. */
+final class MaterializationStatusRows {
+
+    private static final List<String> COLUMNS = List.of(
+            "tenant_id", "kind", "state", "object_revision", "definition_revision", "definer", "security_mode",
+            "requested_refresh_mode", "requested_incremental_strategy",
+            "active_attempt_id", "active_attempt_state", "active_attempt_trigger", "effective_refresh_kind",
+            "active_attempt_definition_revision", "active_attempt_base_object_revision",
+            "active_attempt_matches_current_revision",
+            "published_generation", "published_definition_revision", "published_refresh_kind", "published_table",
+            "published_at", "published_readable", "schedule_state", "schedule_version", "target_lag",
+            "next_due_at", "last_success_at", "consecutive_failures", "created_at", "updated_at");
+
+    private static final Map<String, PangrovaType> TYPED_COLUMNS = Map.of(
+            "object_revision", PangrovaType.BIGINT,
+            "definition_revision", PangrovaType.BIGINT,
+            "active_attempt_definition_revision", PangrovaType.BIGINT,
+            "active_attempt_base_object_revision", PangrovaType.BIGINT,
+            "active_attempt_matches_current_revision", PangrovaType.BOOLEAN,
+            "published_definition_revision", PangrovaType.BIGINT,
+            "published_readable", PangrovaType.BOOLEAN,
+            "schedule_version", PangrovaType.BIGINT,
+            "consecutive_failures", PangrovaType.INTEGER);
+
+    private MaterializationStatusRows() { }
+
+    static StatementResult result(String nameColumn, List<MaterializationStatus> statuses, StatementCategory category) {
+        List<String> columns = new ArrayList<>(COLUMNS.size() + 1);
+        columns.add(nameColumn);
+        columns.addAll(COLUMNS);
+        Map<String, PangrovaType> types = new HashMap<>();
+        for (String column : columns) {
+            types.put(column, TYPED_COLUMNS.getOrDefault(column, PangrovaType.VARCHAR));
+        }
+        return new StatementResult(statuses.stream().map(status -> row(nameColumn, status)).toList(),
+                columns, null, category, types);
+    }
+
+    private static TypedRow row(String nameColumn, MaterializationStatus status) {
+        var object = status.object();
+        var schedule = status.schedule();
+        var active = status.activeRefresh();
+        var published = status.published();
+        return TypedRow.builder()
+                .putString(nameColumn, object.id().name().toString())
+                .putString("tenant_id", object.id().tenant().value())
+                .putString("kind", object.kind().name())
+                .putString("state", object.state().stateName())
+                .putLong("object_revision", object.revision())
+                .putLong("definition_revision", object.definitionRevision())
+                .putString("definer", object.definer().name())
+                .putString("security_mode", object.securityMode().name())
+                .putString("requested_refresh_mode", object.refreshMode().name())
+                .putString("requested_incremental_strategy", object.refreshMode() == RefreshMode.INCREMENTAL
+                        ? object.incrementalStrategy().map(strategy -> strategy.value()).orElse("AUTO") : null)
+                .putString("active_attempt_id", active.map(attempt -> attempt.id().value().toString()).orElse(null))
+                .putString("active_attempt_state", active.map(attempt -> attempt.state().stateName()).orElse(null))
+                .putString("active_attempt_trigger", active.map(attempt -> attempt.trigger().name()).orElse(null))
+                .putString("effective_refresh_kind", active.map(attempt -> attempt.kind().name()).orElse(null))
+                .putRaw("active_attempt_definition_revision",
+                        active.map(attempt -> attempt.definitionRevision()).orElse(null))
+                .putRaw("active_attempt_base_object_revision",
+                        active.map(attempt -> attempt.baseObjectRevision()).orElse(null))
+                .putRaw("active_attempt_matches_current_revision", active.isPresent()
+                        ? status.activeRefreshMatchesCurrentRevision() : null)
+                .putString("published_generation",
+                        published.map(head -> head.generation().value().toString()).orElse(null))
+                .putRaw("published_definition_revision", published.map(head -> head.definitionRevision()).orElse(null))
+                .putString("published_refresh_kind", published.map(head -> head.kind().name()).orElse(null))
+                .putString("published_table", published.map(head -> head.table().qualifiedName()).orElse(null))
+                .putString("published_at", published.map(head -> head.publishedAt().toString()).orElse(null))
+                .putRaw("published_readable", status.readablePublication())
+                .putString("schedule_state", schedule.state().name())
+                .putLong("schedule_version", schedule.version())
+                .putString("target_lag", schedule.targetLag().map(lag -> lag.value().toString()).orElse(null))
+                .putString("next_due_at", schedule.nextDueAt().map(Object::toString).orElse(null))
+                .putString("last_success_at", schedule.lastSuccessAt().map(Object::toString).orElse(null))
+                .putInt("consecutive_failures", schedule.consecutiveFailures())
+                .putString("created_at", object.createdAt().toString())
+                .putString("updated_at", object.updatedAt().toString())
+                .build();
+    }
+}

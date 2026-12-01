@@ -3,16 +3,19 @@ package org.pangrova.connector.paimon.read;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DecimalType;
+import org.pangrova.common.api.annotation.Internal;
 
 /**
  * Extracts typed values from Paimon InternalRow by ordinal and DataType.
  * Centralizes the type-dispatch logic for row field access.
  */
-final class PaimonRowExtractor {
+@Internal
+public final class PaimonRowExtractor {
 
     private PaimonRowExtractor() {}
 
-    static Object getValue(InternalRow row, int ordinal, DataType type) {
+    /** Extracts one exact SDK value without coercing its declared precision. */
+    public static Object getValue(InternalRow row, int ordinal, DataType type) {
         if (row.isNullAt(ordinal)) {
             return null;
         }

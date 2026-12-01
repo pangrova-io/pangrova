@@ -445,6 +445,12 @@
         </dependency>
 
         <!-- Test dependencies -->
+        <!-- Real Java SDK round-trip, scoped to coordinator integration tests. -->
+        <dependency>
+            <groupId>org.pangrova</groupId>
+            <artifactId>pangrova-client-http</artifactId>
+            <scope>test</scope>
+        </dependency>
         <!-- Actual PG + fixed SDK source-authority fixtures; no production connector dependency. -->
         <dependency>
             <groupId>org.pangrova</groupId>

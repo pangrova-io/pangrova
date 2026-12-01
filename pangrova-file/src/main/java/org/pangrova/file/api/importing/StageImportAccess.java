@@ -54,5 +54,32 @@ public final class StageImportAccess {
         }
     }
 
+    /** Original canonical pre-dispatch issuance carried only by the trusted private producer authority. */
+    @org.pangrova.common.api.annotation.Internal
+    public record OriginalIssuance(UUID eventId, String admissionSha256, byte[] admissionSeal) {
+        private static final int MAX_SEAL_BYTES = 65_536;
+
+        public OriginalIssuance {
+            Objects.requireNonNull(eventId);
+            if (!Sha256Digests.isSha256Hex(admissionSha256) || admissionSeal == null
+                    || admissionSeal.length == 0 || admissionSeal.length > MAX_SEAL_BYTES) {
+                throw new IllegalArgumentException("Invalid original Stage issuance evidence");
+            }
+            admissionSeal = admissionSeal.clone();
+        }
+
+        @Override public byte[] admissionSeal() { return admissionSeal.clone(); }
+
+        @Override public boolean equals(Object other) {
+            return other instanceof OriginalIssuance value && eventId.equals(value.eventId)
+                    && admissionSha256.equals(value.admissionSha256)
+                    && java.util.Arrays.equals(admissionSeal, value.admissionSeal);
+        }
+
+        @Override public int hashCode() {
+            return Objects.hash(eventId, admissionSha256, java.util.Arrays.hashCode(admissionSeal));
+        }
+    }
+
     public record Redemption(StageImportManifest manifest, StageImportManifest.Source source) {}
 }

@@ -471,7 +471,13 @@ public final class LanceManagedSourceFixture {
                         .equals(batch.exactReceiptSha256())) {
             throw new IllegalArgumentException("SDK deletion receipt does not match its exact PG cleanup batch");
         }
-        authority.completeCleanup(Optional.ofNullable(reservations.get(execution)).orElseThrow(), batch);
+        var reservation = Optional.ofNullable(reservations.get(execution)).orElseThrow();
+        if (!batch.exactReceiptSha256().isEmpty()) {
+            authority.completeExactCleanup(reservation, batch,
+                    org.pangrova.protocol.source.SourceCleanupCodec.decodeAbsence(batch, result));
+        } else {
+            authority.completeCleanup(reservation, batch);
+        }
     }
 
     private void validateActualWinners(Allocation allocation, List<byte[]> fragments) {

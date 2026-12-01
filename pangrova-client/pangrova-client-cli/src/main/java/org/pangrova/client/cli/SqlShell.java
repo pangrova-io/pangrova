@@ -3,6 +3,7 @@ package org.pangrova.client.cli;
 import org.pangrova.client.cli.exception.QueryTimeoutException;
 import org.pangrova.client.http.QueryClient;
 import org.pangrova.client.http.QueryExecution;
+import org.pangrova.common.client.query.SqlSessionSelection;
 import org.pangrova.common.client.exception.PangrovaClientException;
 import org.pangrova.common.client.query.QueryStatusResponse;
 import org.pangrova.common.enums.ResultDisposition;
@@ -171,11 +172,20 @@ final class SqlShell {
 
     /** Executes one server-parsed statement; failures propagate to batch callers. */
     String execute(String sql) {
+        return execute(sql, null, null);
+    }
+
+    /** Executes an exact selected revision without changing the ordinary result/cancellation owner. */
+    String execute(String sql, SqlSessionSelection selection, String idempotencyKey) {
+        if ((selection == null) != (idempotencyKey == null)) {
+            throw new IllegalArgumentException("Selected SQL session requires both revision and idempotency key");
+        }
         if (sql == null || sql.isBlank()) throw new IllegalArgumentException("SQL must not be blank");
         Map<String, String> sessionProps = new java.util.HashMap<>();
         if (catalog != null) sessionProps.put("catalog", catalog);
         if (schema != null) sessionProps.put("schema", schema);
-        QueryExecution query = client.beginQuery(sql, Map.copyOf(sessionProps));
+        QueryExecution query = selection == null ? client.beginQuery(sql, Map.copyOf(sessionProps))
+                : client.beginSessionQuery(sql, Map.copyOf(sessionProps), selection, idempotencyKey);
         String queryId = query.submission().queryId();
         out.println(style.dim("Query submitted: " + queryId));
         consumeAndComplete(query);

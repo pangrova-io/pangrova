@@ -8,7 +8,6 @@
 #include <stdexcept>
 
 namespace pangrova::resource {
-
 ScopedVersionReadLease ScopedVersionReadLease::open(const protocol::v2::TaskRequest& task,
     size_t splitIndex, std::shared_ptr<StorageReadLease> lease, const Factory& factory) {
   if (!lease || !factory || !task.deadline_epoch_ms() || task.security().tenant_id().empty()
@@ -20,43 +19,55 @@ ScopedVersionReadLease ScopedVersionReadLease::open(const protocol::v2::TaskRequ
   const auto& tenant = task.security().tenant_id();
   const auto& storage = selectWorkerLocalStorageAuthority(task.worker_local_storage_bindings(),
       split.catalog(), tenant);
-  // Provider factory separately verifies its actual transport and original route.
-  auto reader = factory(split, storage, tenant);
-  if (!reader) throw std::invalid_argument("Exact source storage reader unavailable");
-  return ScopedVersionReadLease(std::move(reader), std::move(lease), source.size, task.deadline_epoch_ms());
+  auto deadline = lease->exactReadDeadline(task.deadline_epoch_ms());
+  if (!deadline) throw ScopedRangeReadError(RangeStatus::DEADLINE);
+  const auto until = deadline->callDeadline();
+  if (!until) throw ScopedRangeReadError(RangeStatus::DEADLINE);
+  // Provider factory separately verifies its actual transport and original
+  // route. The local factory must not outlive either task or credential drain.
+  auto reader = lease->openReader(*until, [&] {
+    if (!deadline->callDeadline()) throw ScopedRangeReadError(RangeStatus::DEADLINE);
+    auto opened = factory(split, storage, tenant);
+    // Destroy an expired local reader inside the same active opening fence.
+    if (!deadline->callDeadline()) throw ScopedRangeReadError(RangeStatus::DEADLINE);
+    return opened;
+  });
+  return ScopedVersionReadLease(std::move(reader), std::move(lease), source.size, std::move(deadline));
 }
 
 ScopedVersionReadLease::ScopedVersionReadLease(std::unique_ptr<ScopedObjectVersionReader> reader,
-    std::shared_ptr<StorageReadLease> lease, uint64_t size, uint64_t deadlineEpochMs)
-    : reader_(std::move(reader)), lease_(std::move(lease)), size_(size), deadlineEpochMs_(deadlineEpochMs) {}
+    std::shared_ptr<StorageReadLease> lease, uint64_t size,
+    std::shared_ptr<const ScopedTaskReadDeadline> deadline)
+    : reader_(std::move(reader)), lease_(std::move(lease)), size_(size), deadline_(std::move(deadline)) {}
 
 RangeStatus ScopedVersionReadLease::readAt(uint64_t offset, std::span<uint8_t> destination,
     StorageReadLease::Deadline until) const {
   if (offset > size_ || destination.size() > kExactReadRangeBytes || destination.size() > size_ - offset) {
     return RangeStatus::INVALID_RANGE;
   }
-  const auto epochMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-      std::chrono::system_clock::now().time_since_epoch()).count();
-  if (epochMs < 0 || static_cast<uint64_t>(epochMs) >= deadlineEpochMs_) return RangeStatus::DEADLINE;
-  const auto remaining = std::chrono::milliseconds(
-      std::min<uint64_t>(60000, deadlineEpochMs_ - static_cast<uint64_t>(epochMs)));
-  auto reservation = lease_->admit(destination.size(),
-      std::min(until, StorageReadLease::Clock::now() + remaining));
+  const auto taskUntil = deadline_->callDeadline();
+  if (!taskUntil) return RangeStatus::DEADLINE;
+  auto reservation = lease_->admit(destination.size(), std::min(until, *taskUntil));
   auto status = reservation.status();
   if (status != RangeStatus::OK || destination.empty()) return status;
   ScopedRangeReadContext context;
   context.deadline = reservation.deadline();
   context.stopped = [&] { return reservation.status() != RangeStatus::OK; };
-  context.beforeCall = [&] { reservation.startCall(); };
+  context.beforeCall = [&] {
+    if (!deadline_->callDeadline()) throw ScopedRangeReadError(RangeStatus::DEADLINE);
+    reservation.startCall();
+  };
   try {
     reader_->readRange(offset, destination.size(), reinterpret_cast<char*>(destination.data()), context);
     // Count the genuine completed backend bytes before releasing this drain owner.
     reservation.completeCall(destination.size());
     status = reservation.status();
+    if (status == RangeStatus::OK && !deadline_->callDeadline()) status = RangeStatus::DEADLINE;
     if (status != RangeStatus::OK) std::fill(destination.begin(), destination.end(), uint8_t{0});
     return status;
   } catch (const ScopedRangeReadError& failure) {
     status = reservation.status();
+    if (status == RangeStatus::OK && !deadline_->callDeadline()) status = RangeStatus::DEADLINE;
     return status == RangeStatus::OK ? failure.status() : status;
   }
 }

@@ -1,12 +1,19 @@
 package org.pangrova.protocol.source;
 
 import com.google.protobuf.ByteString;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.file.ExactObjectReclaimEvidence;
+import org.pangrova.common.file.ExactObjectReclaimEvidence.AbsenceReason;
+import org.pangrova.common.file.ExactObjectReclaimEvidence.Observation;
 import org.pangrova.connector.api.enums.SourceObjectPurpose;
+import org.pangrova.connector.api.metadata.SourceCleanupAbsenceProof;
 import org.pangrova.connector.api.metadata.SourceCleanupBatch;
 import org.pangrova.connector.api.metadata.SourceObjectPage;
 import org.pangrova.protocol.storage.ObjectRevisionCodec;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.CleanupSourceObjectsRequest;
+import org.pangrova.protocol.v2.CleanupSourceObjectsResult;
+import org.pangrova.protocol.v2.SourceExactCleanupAbsence;
 import org.pangrova.protocol.v2.SourceExactCleanupReceipt;
 
 import java.util.ArrayList;
@@ -66,6 +73,87 @@ public final class SourceCleanupCodec {
         return new SourceCleanupBatch(request.getExecutionId(), request.getCommitFingerprint(), request.getCleanupId(),
                 request.getDatasetUri(), objects, request.getObjectsSha256().getDigest().toByteArray(),
                 scope, revisions, digest(request.getExactReceiptSha256()));
+    }
+
+    /** Encode only provider observations already joined by the current Worker. */
+    public static void attachAbsence(SourceCleanupBatch batch, SourceCleanupAbsenceProof proof,
+            CleanupSourceObjectsResult.Builder result) {
+        proof.requireMatches(batch);
+        result.setExactAbsenceSha256(checksum(proof.sha256()));
+        for (var evidence : proof.observations()) {
+            result.addExactAbsences(encodeObservation(evidence));
+        }
+    }
+
+    private static SourceExactCleanupAbsence encodeObservation(ExactObjectReclaimEvidence evidence) {
+        var observation = switch (evidence.observation()) {
+            case ALREADY_ABSENT -> SourceExactCleanupAbsence.Observation.OBSERVATION_ALREADY_ABSENT;
+            case AFTER_DELETE_REQUEST -> SourceExactCleanupAbsence.Observation.OBSERVATION_AFTER_DELETE_REQUEST;
+        };
+        var reason = switch (evidence.absenceReason()) {
+            case NO_SUCH_VERSION -> SourceExactCleanupAbsence.AbsenceReason.ABSENCE_NO_SUCH_VERSION;
+            case NO_SUCH_KEY -> SourceExactCleanupAbsence.AbsenceReason.ABSENCE_NO_SUCH_KEY;
+        };
+        return SourceExactCleanupAbsence.newBuilder()
+                .setRetiredObject(SourceExactCleanupReceipt.newBuilder()
+                        .setRevision(ObjectRevisionCodec.encode(evidence.revision()))
+                        .setWinnerSha256(checksum(evidence.checksumSha256())))
+                .setObservation(observation).setAbsenceReason(reason).build();
+    }
+
+    public static boolean hasAbsence(CleanupSourceObjectsResult result) {
+        return result.hasExactAbsenceSha256() || result.getExactAbsencesCount() != 0;
+    }
+
+    /** A typed result cannot acknowledge cleanup by simply echoing the original request digest. */
+    public static SourceCleanupAbsenceProof decodeAbsence(SourceCleanupBatch batch,
+            CleanupSourceObjectsResult result) {
+        if (!result.hasExactAbsenceSha256() || result.getExactAbsencesCount() != batch.exactRevisions().size()
+                || !result.getUnknownFields().asMap().isEmpty()) {
+            throw new IllegalArgumentException("Missing exact provider absence observations");
+        }
+        if (!batch.cleanupId().equals(result.getCleanupId()) || !result.getSdkJoined()
+                || result.getDeletedCount() != batch.objects().size() || !result.hasExactReceiptSha256()
+                || !Sha256Digests.equalSha256(batch.exactReceiptSha256(), digest(result.getExactReceiptSha256()))
+                || !Sha256Digests.equalSha256(HexFormat.of().formatHex(batch.sha256()),
+                        digest(result.getObjectsSha256()))) {
+            throw new IllegalArgumentException("Source absence result differs from its original joined retirement");
+        }
+        var observations = new ArrayList<ExactObjectReclaimEvidence>();
+        for (var actual : result.getExactAbsencesList()) {
+            observations.add(decodeObservation(actual));
+        }
+        var proof = SourceCleanupAbsenceProof.of(batch, observations);
+        if (!Sha256Digests.equalSha256(proof.sha256(), digest(result.getExactAbsenceSha256()))) {
+            throw new IllegalArgumentException("Source absence observations differ from their receipt digest");
+        }
+        return proof;
+    }
+
+    private static ExactObjectReclaimEvidence decodeObservation(SourceExactCleanupAbsence actual) {
+        var retired = actual.getRetiredObject();
+        if (!actual.getUnknownFields().asMap().isEmpty() || !actual.hasRetiredObject()
+                || !retired.getUnknownFields().asMap().isEmpty() || !retired.hasRevision()
+                || !retired.hasWinnerSha256()) {
+            throw new IllegalArgumentException("Incomplete exact provider absence observation");
+        }
+        var observation = switch (actual.getObservation()) {
+            case OBSERVATION_ALREADY_ABSENT -> Observation.ALREADY_ABSENT;
+            case OBSERVATION_AFTER_DELETE_REQUEST -> Observation.AFTER_DELETE_REQUEST;
+            default -> throw new IllegalArgumentException("Unknown exact absence observation");
+        };
+        var reason = switch (actual.getAbsenceReason()) {
+            case ABSENCE_NO_SUCH_VERSION -> AbsenceReason.NO_SUCH_VERSION;
+            case ABSENCE_NO_SUCH_KEY -> AbsenceReason.NO_SUCH_KEY;
+            default -> throw new IllegalArgumentException("Unknown exact provider absence reason");
+        };
+        return new ExactObjectReclaimEvidence(ObjectRevisionCodec.decode(retired.getRevision()),
+                digest(retired.getWinnerSha256()), observation, reason);
+    }
+
+    private static Checksum checksum(String sha256) {
+        return Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                .setDigest(ByteString.copyFrom(HexFormat.of().parseHex(sha256))).build();
     }
 
     private static String digest(Checksum checksum) {

@@ -202,6 +202,60 @@ does not expose a durable upload status/list-parts operation; a local receipt
 does not establish provider- or Worker-restart recovery. A successful response is an exact
 provider version receipt, which the caller may verify using conditional read.
 
+## Run a complete FILE-plane corpus example
+
+Install the base Python SDK; no Arrow, model, training or image-processing
+dependency is needed for this example. Place your approved nonempty local
+files in a source directory. Select exactly the files and MIME types to upload
+in a local JSON manifest (at most 4096 entries and 1 MiB of manifest metadata):
+
+```json
+[
+  {"path": "images/inspection.png", "mimeType": "image/png"},
+  {"path": "documents/report.pdf", "mimeType": "application/pdf"},
+  {"path": "audio/sample.wav", "mimeType": "audio/wav"},
+  {"path": "text/description.txt", "mimeType": "text/plain"}
+]
+```
+
+The Stage must already exist, with authorized write/read/list access and
+reachable signed Worker FILE origins. Use a **new isolated prefix**, private
+receipt directory and new report path:
+
+```bash
+python examples/python/multimodal_corpus.py \
+  --catalog lake --schema media --stage landing \
+  --prefix corpus-new-unique-id --source-dir /approved/media \
+  --manifest /approved/corpus.json --receipt-dir /private/corpus-receipts \
+  --report /private/corpus-report.json \
+  --worker-origin https://worker.example.test:8081
+```
+
+This is a bounded application-side storage workflow, not a batch upload service.
+For each file it uses the same content-bound multipart upload and caller-owned
+receipt as `stream_file.py`, verifies the acknowledged provider version and MIME
+through HEAD, streams the exact current object to recompute SHA-256, and saves
+only metadata in the report. It uses bounded standard-library PCM WAV decoding
+and incremental UTF-8 reading; PNG dimensions and PDF header/trailer are
+inspected with the seekable reader (not full image/PDF decoding). Other explicit
+MIME types receive checksum-only verification. A bounded paginated listing
+checks the isolated corpus paths and sizes; listings do not grant version access.
+
+The report records the exact Stage, prefix, object path, observed provider
+version, size, ETag, MIME and client-verified checksum, with no signed grant or
+upload token. Keep the separate upload receipts private. On failure, do not
+automatically retry or replace a prior upload; use the exact receipt and
+`stream_file.py resume-upload` only for known acknowledged progress. The
+prefix pre-check is not atomic create-if-absent. These are individually
+observed current objects, not a transaction or globally immutable corpus.
+
+The repository test executes this exact example against a local TLS,
+file-backed FILE protocol fixture with real PNG, PDF, WAV and UTF-8 media,
+multipart receipts, conditional range reads and paginated listing. That test
+does not qualify a deployed S3/OSS backend or a managed import. The following
+managed Stage import and SQL steps require the independently deployed cluster
+and Arrow extra, and the existing strict live acceptance gate remains separate.
+
 ## Submit a managed Stage import
 
 An operator provisions an external, versioned S3 Stage and isolated managed
@@ -226,13 +280,13 @@ all object stores.
 import os
 from uuid import uuid4
 from pangrova import Client
-from pangrova.stage import StageClient, StageImportRequest
+from pangrova.stage import StageClient, StageImportRequest, StageSource
 
 with Client(os.environ["PANGROVA_URL"], token=os.environ["PANGROVA_TOKEN"]) as client:
     jobs = StageClient(client)
     # Persist this UUID and exact request before submitting; use the same
     # request for explicit reconciliation of an uncertain acceptance.
-    request = StageImportRequest(
+    request = StageImportRequest.discover_current(
         str(uuid4()), os.environ["PANGROVA_STAGE_ID"],
         os.environ["PANGROVA_DESTINATION_TABLE_ID"],
         ("images/inspection.png", "documents/report.pdf"),
@@ -252,12 +306,91 @@ with Client(os.environ["PANGROVA_URL"], token=os.environ["PANGROVA_TOKEN"]) as c
         assert batches.terminal_status.state == "FINISHED"
 ```
 
+The same request contract has two deliberate selection modes. Use
+`discover_current` when you only have the logical paths: the async importer
+selects a current immutable source by authorized HEAD. When continuing from a
+known upload or previously observed corpus, use `expected_exact` with each
+actual immutable HEAD and its size. For example:
+
+```python
+from pangrova.files import FileLocation
+from pangrova.stage import StageSource, StageImportRequest
+
+# files is an authorized FileClient. Retain the verified upload-version
+# observations, rather than silently refreshing a changed corpus.
+source = StageSource.from_entry(files.metadata(
+    FileLocation("stages", "lake", "media", "landing", "images/inspection.png")))
+request = StageImportRequest.expected_exact(
+    str(uuid4()), stage_id, destination_table_id, (source,))
+```
+
+`EXPECTED_EXACT` requires the current authorized immutable version and size to
+match every supplied source before any copy preparation or child write.
+A positively observed mismatch produces durable `FAILED` with
+`STAGE_SOURCE_VERSION_CHANGED` or `STAGE_SOURCE_SIZE_MISMATCH`; missing,
+transient or unauthorized observations do not prove a mismatch. This is a
+precondition, not arbitrary historical object access. Each successful
+discovery thereafter pins its actual immutable version for the existing copy.
+Persist the original UUID and selection for reconciliation, and compare
+published SQL metadata (MIME, size and checksum) to the report in an isolated
+empty destination. No claim of managed bytes follows from the caller's
+expectation alone.
+
 The job stores immutable source discovery and exact publication evidence. This
 cohort does not synthesize source-lineage columns in the managed table or
 expose a publication snapshot ID in the public job status. Cancellation
 requests are intent acknowledgments rather than physical drain evidence. A
 known child failure is terminal `FAILED` with its bounded failure code; it is
 not a successful partial publication.
+
+## Read governed FILE metadata from Arrow
+
+A managed FILE remains an opaque metadata struct in ordinary SQL results.
+The SDK decoder accepts a complete FILE Arrow column. It validates the canonical
+URI, checksum, MIME type and size one row at a time, preserving SQL `NULL` and
+leaving `created_at` in the original Arrow column. It does not collect rows or
+media payloads:
+
+```python
+from pangrova.files import iter_managed_file_references
+
+with client.submit("SELECT attachment FROM lance.media.imported").batches() as batches:
+    for batch in batches:
+        for reference in iter_managed_file_references(batch.column("attachment")):
+            if reference is not None:
+                print(reference.mime_type, reference.size, reference.checksum)
+    assert batches.terminal_status.state == "FINISHED"
+```
+
+The current Dataset definition admits scalar output columns, not a full FILE
+struct. For a qualified Dataset whose declared schema contains the four scalar
+metadata fields, explicitly select them as `uri`, `mime_type`, `size` and
+`checksum` (VARCHAR, VARCHAR, BIGINT, VARCHAR). Use the same decoder on the
+projected record batch:
+
+```python
+with iter_dataset_range(connect, request) as batches:
+    for start, stop, batch in batches:
+        projection = batch.select(["uri", "mime_type", "size", "checksum"])
+        for reference in iter_managed_file_references(projection):
+            if reference is not None:
+                print(reference.mime_type, reference.size, reference.checksum)
+```
+
+Here `connect` and `request` come from the [Dataset reader](python-training.md);
+choose the exact immutable version and qualified source. An all-null scalar
+projection stays `None`; a partial reference fails validation. This describes
+metadata consumption, not qualification of a retained Lance source or a new
+managed FILE Dataset publication path.
+
+A `ManagedFileReference` is not a `FileLocation` or a provider version receipt.
+Do not reinterpret its opaque URI as a Stage path or signed Worker access grant.
+Structural validation cannot authenticate the embedded capability or prove
+physical availability. The public Stage byte API serves conditional current
+objects; it does not expose arbitrary historical managed FILE payloads. An
+immutable Dataset containing FILE metadata does not confer a new byte-read
+route. External consumers must use a separately authorized and qualified byte
+plane; do not substitute current Stage bytes for a retained managed reference.
 
 ## Run the independent live storage gate
 

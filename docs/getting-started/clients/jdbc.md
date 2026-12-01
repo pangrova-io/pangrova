@@ -82,8 +82,18 @@ and comments are not markers. An invalid index fails immediately with SQLState
 `07009` without changing existing bindings. Setters and `clearParameters()` reject
 a closed statement, as required by the
 [JDK 17 PreparedStatement contract](https://docs.oracle.com/en/java/javase/17/docs/api/java.sql/java/sql/PreparedStatement.html).
-These checks do not add server-side prepared statements or implement unsupported
-typed conversion, batching, or calendar-specific temporal behavior.
+Prepared `executeQuery()`, `executeUpdate()`, and `execute()` use the same
+typed literal renderer, query receipt, cancellation, timeout, and result-kind
+handling as plain statements. Missing parameters fail before a new query is
+submitted. `executeUpdate()` returns the existing Coordinator's affected-row
+count for resultless operations; `execute()` returns whether a result stream
+is available. The vendor prepared statement's explicit selected session query,
+update, and generic execution methods use the chosen durable revision and
+caller-retained key, not connection-local defaults.
+
+This is client-side parameterization. It does not add server-side prepared
+statements, expand supported connector DML, implement batching or unsupported
+typed conversions, or qualify new connector write paths.
 
 ### UUID Result Values
 
@@ -240,7 +250,18 @@ This health check is not proof of query drain or physical socket closure.
 
 ![DriverManager.getConnection(url, props)](../../../website/static/img/diagrams/generated/jdbc-08-934736fcd1.svg)
 
-The connection is lightweight — it holds a reference to the shared `PangrovaRestClient` and the catalog name. Closing a connection does not shut down the shared HTTP client.
+The connection is lightweight and holds a connection-local catalog and schema
+context. The catalog in the JDBC URL sets the initial default. Standard JDBC
+`getCatalog()`, `setCatalog()`, `getSchema()`, and `setSchema()` read or change
+these defaults. Passing `null` clears an explicit default. Each stateless SQL
+submission captures one immutable context; later changes affect only subsequent
+submissions from this connection, not another connection or an in-flight query.
+
+These setters do not execute SQL `SET`, open a durable SQL session, or alter
+the explicit properties of a selected durable revision. See
+[SQL Session](../../sql-reference/session.md) for the separately authorized
+durable lifecycle. Metadata discovery continues using its explicit catalog and
+schema arguments.
 
 ### Best Practices
 
@@ -248,6 +269,6 @@ The connection is lightweight — it holds a reference to the shared `PangrovaRe
 |----------|---------------|
 | Connection pooling | Use HikariCP or similar; Pangrova connections are lightweight |
 | Timeout configuration | Tune `connectTimeoutMs`/`requestTimeoutMs` for production |
-| Catalog selection | Specify catalog in URL to avoid fully-qualified table names |
+| Catalog selection | Use the URL catalog, or JDBC catalog/schema setters for subsequent stateless queries |
 | Error handling | Catch `SQLException` and check `getErrorCode()` for retry logic |
 | SSL in production | Always enable `ssl=true` when security is enabled |

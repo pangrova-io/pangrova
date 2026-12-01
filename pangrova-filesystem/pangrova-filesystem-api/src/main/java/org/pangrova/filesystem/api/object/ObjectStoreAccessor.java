@@ -8,6 +8,7 @@ import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
+import org.pangrova.common.file.ExactObjectReclaimEvidence;
 import org.pangrova.common.file.ExactObjectRevision;
 
 /**
@@ -112,6 +113,31 @@ public interface ObjectStoreAccessor {
     }
 
     /**
+     * Reports that this scoped adapter implements an original single-PUT acknowledgement and
+     * exact reserved-revision verification for the location. This is a local capability check,
+     * not a remote bucket/versioning probe or permission grant. Exact reads, ordinary PUT and
+     * conditional create do not imply this contract. Each operation must still validate the
+     * actual provider configuration and response.
+     */
+    default boolean supportsReservedPut(ObjectLocation location) { return false; }
+
+    /**
+     * Pure local validation of a complete single-PUT target before durable write reservation.
+     * Validate the scoped provider, exact canonical key and applicable provider limits. Never
+     * perform network I/O, reserve an object, or infer a permission from this check. A provider
+     * that only implements exact reads or ordinary PUT does not qualify.
+     */
+    default ExactObjectRevision.Target requireReservedPutTarget(ObjectLocation location, String path, long size) {
+        throw new UnsupportedOperationException("Reservation-addressed PUT target validation is unavailable");
+    }
+
+    /** Bound pure target-validation port for an authority that generates the actual reservation key. */
+    @FunctionalInterface
+    interface TargetPreflight {
+        ExactObjectRevision.Target require(String relativePath, long sizeBytes);
+    }
+
+    /**
      * Submits one PUT to a newly allocated, never-reused reservation key. The caller must enforce
      * single submission durably before invoking. Return only the version acknowledged by this
      * write; never infer authorship from latest HEAD, an ETag, or a byte-identical object. This is
@@ -119,11 +145,63 @@ public interface ObjectStoreAccessor {
      * The input is borrowed and exactly the declared byte window is consumed; no bytes
      * beyond that window may be read and a short input must not yield a receipt.
      * Validate the complete canonical target, scope and length before provider I/O;
-     * only the original acknowledged version is supplied after the write.
+     * only the original acknowledged version is supplied after the write. The returned receipt
+     * proves original authorship, not subsequent readability or the complete configured write
+     * encryption policy. Persist it before any further I/O, then use statReservedRevision and
+     * exact content readback before publishing. A verification failure must not replay the PUT.
      */
     default ExactObjectRevision putReservedRevision(ObjectLocation location, String path, InputStream data,
             long size, String contentType) throws IOException {
         throw new UnsupportedOperationException("Reservation-addressed writes are unavailable");
+    }
+
+    /** Qualified original-ACK multipart capability; generic multipart support does not imply it. */
+    default boolean supportsReservedMultipart(ObjectLocation location) { return false; }
+
+    /** Pure scoped provider size and key validation before reserving a multipart upload. No provider I/O. */
+    default ExactObjectRevision.Target requireReservedMultipartTarget(ObjectLocation location, String path,
+            long sizeBytes) {
+        throw new UnsupportedOperationException("Reservation-addressed multipart target validation is unavailable");
+    }
+
+    /**
+     * Initiates one durable, never-reused reservation. The caller must persist initiation intent
+     * before I/O and retain the originally acknowledged upload identity before sending any part.
+     * Ambiguous initiation cannot be retried on the same reservation.
+     */
+    default ReservedMultipartUpload beginReservedMultipart(ObjectLocation location, String path,
+            long sizeBytes, String contentType) {
+        throw new UnsupportedOperationException("Reservation-addressed multipart uploads are unavailable");
+    }
+
+    /**
+     * Submits one exact byte window to the admitted upload. The caller owns durable per-part intent,
+     * original ACK custody and drained-owner resume. The provider must not replay the input.
+     */
+    default UploadedPart uploadReservedPart(ObjectLocation location, String path, ReservedMultipartUpload upload,
+            int partNumber, InputStream data, long size) throws IOException {
+        throw new UnsupportedOperationException("Reservation-addressed multipart parts are unavailable");
+    }
+
+    /**
+     * Submits completion exactly once with the complete set of originally acknowledged parts.
+     * Caller persists completion intent before I/O. Return only the original provider's immutable
+     * completion version, without HEAD, listing, re-completion, or interpreting an absent upload
+     * as authored success. An uncertain response must leave the reservation held.
+     */
+    default ExactObjectRevision completeReservedMultipart(ObjectLocation location, String path,
+            ReservedMultipartUpload upload, List<UploadedPart> parts) {
+        throw new UnsupportedOperationException("Reservation-addressed multipart completion is unavailable");
+    }
+
+    /**
+     * Positive verification of the already acknowledged reserved revision's exact metadata.
+     * The configured write encryption policy must be established from the original ACK and/or
+     * that exact metadata, never from a mutable key. The input is a durable original reservation
+     * ACK, not an arbitrary observed revision. Verification is separate from original authorship.
+     */
+    default FileStat statReservedRevision(ObjectLocation location, ExactObjectRevision receipt) {
+        throw new UnsupportedOperationException("Reservation-addressed revision verification is unavailable");
     }
 
     /** Writes a complete object and returns its observed metadata. */
@@ -183,6 +261,29 @@ public interface ObjectStoreAccessor {
     default void reclaimRevision(ObjectLocation location, ExactObjectRevision receipt, String sha256)
             throws IOException {
         throw new UnsupportedOperationException("Typed exact object revision reclaim is unavailable");
+    }
+
+    /**
+     * Reclaims the authorized revision and returns the actual provider's exact
+     * absence observation. No default adapter may synthesize evidence from a
+     * successful void operation, generic 404, ETag or latest-key lookup.
+     */
+    default ExactObjectReclaimEvidence reclaimRevisionWithEvidence(ObjectLocation location,
+            ExactObjectRevision receipt, String sha256) throws IOException {
+        throw new UnsupportedOperationException("Exact object absence evidence is unavailable");
+    }
+
+    /**
+     * The existing exact retirement operation with a live owner/deadline checkpoint.
+     * Implementations must invoke the callback before provider I/O, throughout bounded
+     * verification reads, immediately before mutation, and before accepting absence.
+     * Callback failure must stop further mutation and evidence issuance. A provider
+     * without these checkpoints cannot adapt its unchecked legacy operation.
+     * A request already in flight may still require later exact reconciliation.
+     */
+    default ExactObjectReclaimEvidence reclaimRevisionWithEvidence(ObjectLocation location,
+            ExactObjectRevision receipt, String sha256, Runnable requireOwner) throws IOException {
+        throw new UnsupportedOperationException("Owner-checked exact object reclaim is unavailable");
     }
 
     /**

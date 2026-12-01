@@ -1,0 +1,394 @@
+package org.pangrova.persistence.catalog.postgresql.source;
+
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.connector.api.metadata.PreparedSourcePublication;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
+import org.pangrova.connector.api.metadata.SourcePublicationReservation;
+import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
+import org.pangrova.connector.api.metadata.SourceTableState;
+import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
+import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
+import org.pangrova.protocol.catalog.AcceptedSourceClosure;
+import org.pangrova.protocol.catalog.SourceExactClosureAck;
+
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.util.Arrays;
+import java.util.Iterator;
+import java.util.Optional;
+import java.util.function.Consumer;
+
+/**
+ * Private positive exact closure authority on the existing fenced candidate transaction.
+ * No caller is activated until the real Native producer implements the original ACK codec.
+ * Existing scoped sidecar receipts and old accepted snapshots are never promoted or backfilled.
+ */
+final class JdbcSourceExactClosures {
+    private static final int FETCH_SIZE = 512;
+    private static final String RECEIPT_COLUMNS =
+            "provider,scope_sha256,object_key,version_id,size_bytes,content_sha256";
+
+    private JdbcSourceExactClosures() { }
+
+    /** Enrollment occurs before the first producer issuance or registered object. */
+    static void enroll(Connection connection, SourceCatalogDeployment deployment,
+            SourcePublicationReservation reservation) throws SQLException {
+        requireTransaction(connection);
+        requireReservation(connection, deployment, reservation);
+        requireAcceptedBase(connection, reservation);
+        try (var insert = connection.prepareStatement("INSERT INTO managed_source_exact_closure_intents "
+                + "(fingerprint,scope_sha256,base_membership,protocol) VALUES(?,?,?,?) ON CONFLICT DO NOTHING")) {
+            insert.setString(1, reservation.fingerprint());
+            insert.setString(2, reservation.exactRevisionScopeSha256());
+            insert.setString(3, reservation.baseSnapshot().map(AcceptedSourceSnapshot::membershipId).orElse(null));
+            insert.setInt(4, SourceExactClosureAck.PROTOCOL);
+            // ON CONFLICT is insufficient for replay: the BEFORE INSERT pre-issuance guard must not be bypassed.
+            if (!enrolled(connection, reservation)) insert.executeUpdate();
+        }
+    }
+
+    /**
+     * Admits the exact complete closure only after the original response has durably joined. Rows
+     * are consumed incrementally; a failed validation rolls back the entire admission, including any partial rows.
+     */
+    static void admit(Connection connection, SourcePublicationReservation reservation,
+            PreparedSourcePublication prepared,
+            SourcePrepareInvocation invocation, ExactReceipt manifest, long count, String dataSha256,
+            Iterator<Required> selected, Iterator<ExactReceipt> receipts) throws SQLException {
+        requireTransaction(connection);
+        requireReservation(connection, prepared.candidate().deployment(), reservation);
+        requireAcceptedBase(connection, reservation);
+        if (!enrolled(connection, reservation)) throw new IllegalStateException("Exact closure was not enrolled");
+        JdbcSourceObjectRegistrar.requireHeader(connection, reservation, prepared, true);
+        byte[] ack = SourceExactClosureAck.digest(reservation, prepared, invocation, manifest, count, dataSha256);
+        JdbcSourcePreparationInvocations.requireJoinedResponse(connection, invocation, ack);
+        var save = connection.setSavepoint();
+        try {
+            if (alreadySealed(connection, reservation.fingerprint(), invocation, ack)) {
+                // Replay must still verify the same independently decoded closure and admitted manifest.
+                requireReplayedManifest(connection, reservation, manifest);
+                verifyClosure(reservation, selected, receipts, count, dataSha256);
+            } else {
+                String root = reservation.base().datasetUri();
+                insertOwnedReceipt(connection, reservation.fingerprint(), relativePath(root, manifest), manifest);
+                var stored = new Iterator<ExactReceipt>() {
+                    @Override public boolean hasNext() { return receipts.hasNext(); }
+                    @Override public ExactReceipt next() {
+                        var receipt = receipts.next();
+                        try {
+                            registerMember(connection, reservation, receipt);
+                        } catch (SQLException failure) {
+                            throw new IllegalStateException("Exact source receipt admission failed", failure);
+                        }
+                        return receipt;
+                    }
+                };
+                verifyClosure(reservation, selected, stored, count, dataSha256);
+                insertSeal(connection, reservation, invocation, ack, count, dataSha256);
+            }
+            connection.releaseSavepoint(save);
+        } catch (SQLException | RuntimeException failure) {
+            try {
+                connection.rollback(save);
+            } catch (SQLException rollback) {
+                failure.addSuppressed(rollback);
+            }
+            throw failure;
+        }
+    }
+
+    private static void verifyClosure(SourcePublicationReservation reservation, Iterator<Required> selected,
+            Iterator<ExactReceipt> receipts, long count, String expectedDigest) {
+        var scope = scope(reservation);
+        var bounded = new Iterator<Required>() {
+            private long observed;
+            @Override public boolean hasNext() { return selected.hasNext(); }
+            @Override public Required next() {
+                var required = selected.next();
+                if (++observed > SourceExactClosureAck.MAX_DATA_OBJECTS
+                        || !isDataPath(scope.tableRoot(), required.uri())) {
+                    throw new IllegalArgumentException("Unqualified exact source data closure");
+                }
+                return required;
+            }
+        };
+        var actual = CatalogObjectMembership.verifyExact(scope, bounded, receipts);
+        if (actual.objectCount(scope) != count || !Sha256Digests.equalSha256(actual.digest(scope), expectedDigest)) {
+            throw new IllegalArgumentException("Exact source closure differs from original acknowledged seal");
+        }
+    }
+
+    private static boolean isDataPath(String root, String uri) {
+        return uri.startsWith(root + "/") && !uri.startsWith(root + "/_versions/")
+                && !uri.startsWith(root + "/_transactions/") && !uri.startsWith(root + "/_pangrova/prepared/");
+    }
+
+    private static void requireReservation(Connection connection, SourceCatalogDeployment deployment,
+            SourcePublicationReservation reservation) throws SQLException {
+        try (var query = connection.prepareStatement("SELECT * FROM managed_source_publications "
+                + "WHERE fingerprint=? FOR UPDATE")) {
+            query.setString(1, reservation.fingerprint());
+            try (var row = query.executeQuery()) {
+                var base = reservation.base();
+                if (!row.next() || !deployment.catalog().equals(row.getString("catalog_name"))
+                        || !deployment.incarnation().equals(row.getString("catalog_incarnation"))
+                        || deployment.revision() != row.getLong("catalog_revision")
+                        || !reservation.executionId().equals(row.getString("execution_id"))
+                        || !sameBase(base, row)
+                        || !reservation.manifestRelativePath().equals(row.getString("manifest_relative_path"))
+                        || !reservation.exactRevisionScopeSha256().equals(row.getString("exact_revision_scope_sha256"))
+                        || !inherited(reservation).equals(java.util.Objects.toString(
+                                row.getString("inherited_membership"), ""))) {
+                    throw new IllegalArgumentException("Exact source closure differs from original reservation");
+                }
+            }
+        }
+    }
+
+    private static boolean sameBase(SourceTableState base, ResultSet row)
+            throws SQLException {
+        return base.key().tenant().equals(row.getString("tenant_id"))
+                && base.key().table().schema().equals(row.getString("schema_name"))
+                && base.key().table().table().equals(row.getString("table_name"))
+                && base.tableId().equals(row.getString("table_id"))
+                && base.datasetUri().equals(row.getString("dataset_uri"))
+                && base.generation() == row.getLong("generation")
+                && base.version() == row.getLong("base_version")
+                && base.revision() == row.getLong("base_revision")
+                && Arrays.equals(base.schemaSha256(), row.getBytes("schema_sha256"));
+    }
+
+    private static void requireAcceptedBase(Connection connection, SourcePublicationReservation reservation)
+            throws SQLException {
+        if (reservation.baseSnapshot().isPresent()
+                && accepted(connection, reservation.baseSnapshot().orElseThrow()).isEmpty()) {
+            throw new IllegalStateException("Exact closure requires original accepted base evidence");
+        }
+    }
+
+    private static String inherited(SourcePublicationReservation reservation) {
+        return reservation.baseSnapshot().map(AcceptedSourceSnapshot::membershipId).orElse("");
+    }
+
+    /** The existing SDK producer cannot attest a V191 complete exact closure. */
+    static void requireLegacyProducer(Connection connection, SourcePublicationReservation reservation)
+            throws SQLException {
+        if (enrolled(connection, reservation)) {
+            throw new IllegalStateException("Exact closure cohort requires a qualified Native producer");
+        }
+    }
+
+    private static boolean enrolled(Connection connection, SourcePublicationReservation reservation)
+            throws SQLException {
+        try (var query = connection.prepareStatement("SELECT * FROM managed_source_exact_closure_intents "
+                + "WHERE fingerprint=?")) {
+            query.setString(1, reservation.fingerprint());
+            try (var row = query.executeQuery()) {
+                if (!row.next()) return false;
+                if (!reservation.exactRevisionScopeSha256().equals(row.getString("scope_sha256"))
+                        || row.getInt("protocol") != SourceExactClosureAck.PROTOCOL
+                        || !inherited(reservation).equals(java.util.Objects.toString(
+                                row.getString("base_membership"), ""))) {
+                    throw new IllegalArgumentException("Exact closure enrollment replay differs");
+                }
+                return true;
+            }
+        }
+    }
+
+    private static boolean alreadySealed(Connection connection, String fingerprint, SourcePrepareInvocation invocation,
+            byte[] ack) throws SQLException {
+        try (var query = connection.prepareStatement("SELECT invocation_id,response_sha256 "
+                + "FROM managed_source_exact_closure_seals WHERE fingerprint=?")) {
+            query.setString(1, fingerprint);
+            try (var row = query.executeQuery()) {
+                if (!row.next()) return false;
+                if (!invocation.invocationId().equals(row.getString(1)) || !Arrays.equals(ack, row.getBytes(2))) {
+                    throw new IllegalArgumentException("Exact closure replay differs from original seal");
+                }
+                return true;
+            }
+        }
+    }
+
+    private static void registerMember(Connection connection, SourcePublicationReservation reservation,
+            ExactReceipt receipt) throws SQLException {
+        receipt.toMembershipReceipt(scope(reservation));
+        String path = relativePath(reservation.base().datasetUri(), receipt);
+        if (!isDataPath(reservation.base().datasetUri(), receipt.uri())) {
+            throw new IllegalArgumentException("Unexpected exact source control object");
+        }
+        String owner = inheritedOwner(connection, reservation, path, receipt);
+        if (owner == null) {
+            owner = reservation.fingerprint();
+            insertOwnedReceipt(connection, owner, path, receipt);
+        }
+        try (var insert = connection.prepareStatement("INSERT INTO managed_source_exact_closure_members "
+                + "(fingerprint,relative_path,receipt_fingerprint) VALUES(?,?,?)")) {
+            insert.setString(1, reservation.fingerprint());
+            insert.setString(2, path);
+            insert.setString(3, owner);
+            insert.executeUpdate();
+        }
+    }
+
+    private static String inheritedOwner(Connection connection, SourcePublicationReservation reservation, String path,
+            ExactReceipt expected) throws SQLException {
+        if (reservation.baseSnapshot().isEmpty()) return null;
+        try (var query = connection.prepareStatement("SELECT r.*,m.receipt_fingerprint "
+                + "FROM managed_source_exact_closure_members m JOIN managed_source_exact_closure_receipts r "
+                + "ON r.fingerprint=m.receipt_fingerprint AND r.relative_path=m.relative_path "
+                + "WHERE m.fingerprint=? AND m.relative_path=?")) {
+            query.setString(1, reservation.baseSnapshot().orElseThrow().membershipId());
+            query.setString(2, path);
+            try (var row = query.executeQuery()) {
+                if (!row.next()) return null;
+                if (!expected.equals(readReceipt(row, reservation.base().datasetUri()))) {
+                    throw new IllegalStateException(
+                            "Inherited source receipt differs from its original accepted version");
+                }
+                return row.getString("receipt_fingerprint");
+            }
+        }
+    }
+
+    private static void insertOwnedReceipt(Connection connection, String owner, String path, ExactReceipt receipt)
+            throws SQLException {
+        var revision = receipt.revision();
+        try (var insert = connection.prepareStatement("INSERT INTO managed_source_exact_closure_receipts "
+                + "(fingerprint,relative_path," + RECEIPT_COLUMNS + ") VALUES(?,?,?,?,?,?,?,?)")) {
+            int parameter = 1;
+            insert.setString(parameter++, owner);
+            insert.setString(parameter++, path);
+            insert.setString(parameter++, revision.provider().name());
+            insert.setString(parameter++, revision.scopeSha256());
+            insert.setString(parameter++, revision.objectKey());
+            insert.setString(parameter++, revision.versionId());
+            insert.setLong(parameter++, revision.sizeBytes());
+            insert.setString(parameter, receipt.sha256());
+            insert.executeUpdate();
+        }
+    }
+
+    private static void requireReplayedManifest(Connection connection, SourcePublicationReservation reservation,
+            ExactReceipt manifest) throws SQLException {
+        try (var query = connection.prepareStatement("SELECT * FROM managed_source_exact_closure_receipts "
+                + "WHERE fingerprint=? AND relative_path=?")) {
+            query.setString(1, reservation.fingerprint());
+            query.setString(2, reservation.manifestRelativePath());
+            try (var row = query.executeQuery()) {
+                if (!row.next() || !manifest.equals(readReceipt(row, reservation.base().datasetUri()))) {
+                    throw new IllegalArgumentException("Exact closure manifest replay differs");
+                }
+            }
+        }
+    }
+
+    private static void insertSeal(Connection connection, SourcePublicationReservation reservation,
+            SourcePrepareInvocation invocation, byte[] ack, long count, String digest) throws SQLException {
+        try (var insert = connection.prepareStatement("INSERT INTO managed_source_exact_closure_seals "
+                + "(fingerprint,manifest_relative_path,data_count,data_sha256,invocation_id,response_sha256) "
+                + "VALUES(?,?,?,?,?,?)")) {
+            insert.setString(1, reservation.fingerprint());
+            insert.setString(2, reservation.manifestRelativePath());
+            insert.setLong(3, count);
+            insert.setString(4, digest);
+            insert.setString(5, invocation.invocationId());
+            insert.setBytes(6, ack);
+            insert.executeUpdate();
+        }
+    }
+
+    /** Load only the original positive seal of an exact accepted snapshot, never infer missing history. */
+    static Optional<AcceptedSourceClosure> accepted(Connection connection, AcceptedSourceSnapshot reference)
+            throws SQLException {
+        requireTransaction(connection);
+        try (var query = connection.prepareStatement("SELECT p.*,s.data_count,s.data_sha256,r.relative_path,"
+                + "r.provider,r.scope_sha256,r.object_key,r.version_id,r.size_bytes,r.content_sha256 "
+                + "FROM managed_source_publications p JOIN managed_source_exact_closure_seals s USING(fingerprint) "
+                + "JOIN managed_source_exact_closure_receipts r ON r.fingerprint=s.fingerprint "
+                + "AND r.relative_path=s.manifest_relative_path WHERE p.fingerprint=? "
+                + "AND p.state='ACCEPTED' FOR SHARE OF p")) {
+            query.setString(1, reference.membershipId());
+            try (var row = query.executeQuery()) {
+                if (!row.next()) return Optional.empty();
+                requireAcceptedIdentity(reference, row);
+                var receipt = readReceipt(row, reference.datasetUri());
+                receipt.toMembershipReceipt(new CatalogObjectMembership.Scope(reference.exactRevisionScopeSha256(),
+                        reference.datasetUri()));
+                return Optional.of(new AcceptedSourceClosure(SourceRetentionIdentity.from(reference),
+                        receipt, row.getLong("data_count"), row.getString("data_sha256")));
+            }
+        }
+    }
+
+    /** Streams retained normalized exact receipts in canonical key order, without loading a complete object list. */
+    static void visitAcceptedMembers(Connection connection, AcceptedSourceSnapshot reference,
+            Consumer<ExactReceipt> visitor) throws SQLException {
+        var seal = accepted(connection, reference).orElseThrow(() ->
+                new IllegalStateException("Original accepted exact source closure is absent"));
+        long count = 0;
+        try (var query = connection.prepareStatement("SELECT r.* FROM managed_source_exact_closure_members m "
+                + "JOIN managed_source_exact_closure_receipts r "
+                + "ON r.fingerprint=m.receipt_fingerprint AND r.relative_path=m.relative_path "
+                + "WHERE m.fingerprint=? ORDER BY m.relative_path COLLATE \"C\"")) {
+            query.setString(1, reference.membershipId());
+            query.setFetchSize(FETCH_SIZE);
+            try (var rows = query.executeQuery()) {
+                while (rows.next()) {
+                    visitor.accept(readReceipt(rows, reference.datasetUri()));
+                    count++;
+                }
+            }
+        }
+        if (count != seal.dataObjects()) throw new IllegalStateException("Accepted exact closure row count differs");
+    }
+
+    private static void requireAcceptedIdentity(AcceptedSourceSnapshot reference, ResultSet row) throws SQLException {
+        if (!reference.deployment().catalog().equals(row.getString("catalog_name"))
+                || !reference.deployment().incarnation().equals(row.getString("catalog_incarnation"))
+                || reference.acceptedOriginRevision() != row.getLong("catalog_revision")
+                || !reference.tenant().equals(row.getString("tenant_id"))
+                || !reference.tableId().equals(row.getString("table_id"))
+                || !reference.datasetUri().equals(row.getString("dataset_uri"))
+                || reference.generation() != row.getLong("generation")
+                || reference.version() != row.getLong("published_version")
+                || !reference.manifestRelativePath().equals(row.getString("manifest_relative_path"))
+                || !reference.namingScheme().equals(row.getString("naming_scheme"))
+                || reference.manifestSize() != row.getLong("manifest_size")
+                || !Arrays.equals(reference.manifestSha256(), row.getBytes("manifest_sha256"))
+                || !Arrays.equals(reference.schemaSha256(), row.getBytes("schema_sha256"))
+                || !reference.exactRevisionScopeSha256().equals(row.getString("exact_revision_scope_sha256"))) {
+            throw new IllegalArgumentException("Exact closure read differs from original accepted source");
+        }
+    }
+
+    private static CatalogObjectMembership.Scope scope(SourcePublicationReservation reservation) {
+        return new CatalogObjectMembership.Scope(reservation.exactRevisionScopeSha256(),
+                reservation.base().datasetUri());
+    }
+
+    private static String relativePath(String root, ExactReceipt receipt) {
+        if (!receipt.uri().startsWith(root + "/")) throw new IllegalArgumentException("Object outside exact root");
+        return receipt.uri().substring(root.length() + 1);
+    }
+
+    private static ExactReceipt readReceipt(ResultSet row, String root) throws SQLException {
+        return new ExactReceipt(root + "/" + row.getString("relative_path"),
+                new ExactObjectRevision(StorageType.valueOf(row.getString("provider")), row.getString("scope_sha256"),
+                        row.getString("object_key"), row.getString("version_id"), row.getLong("size_bytes")),
+                row.getString("content_sha256"));
+    }
+
+    private static void requireTransaction(Connection connection) throws SQLException {
+        if (connection.getAutoCommit()) {
+            throw new IllegalArgumentException("Exact closure requires its fenced transaction");
+        }
+    }
+}

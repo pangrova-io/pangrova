@@ -6,6 +6,7 @@ A missing live prerequisite is a failure, never a skipped successful test.
 
 import argparse
 from collections import Counter
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from decimal import Decimal
 import json
@@ -18,7 +19,7 @@ from uuid import uuid4
 
 from pangrova import Client
 from pangrova.errors import RequestError
-from pangrova.dataset import DatasetRangeRequest
+from pangrova.dataset import DatasetRangeCheckpoint, DatasetRangeRequest, DatasetSourceVersion
 from pangrova.dataset_client import get_materialized_dataset_manifest, open_dataset_range, iter_dataset_range, get_snapshot_dataset_manifest, open_snapshot_dataset, get_dataset_version_status
 
 
@@ -33,7 +34,7 @@ def identifier(value):
     return value
 
 
-def connect():
+def connect(**limits):
     """Each range page independently obtains current credentials."""
     token = os.environ.get("PANGROVA_TOKEN")
     username = os.environ.get("PANGROVA_USERNAME")
@@ -49,15 +50,22 @@ def connect():
         flight_key_file=os.environ.get("PANGROVA_FLIGHT_KEY"),
         allow_insecure=os.environ.get("PANGROVA_ALLOW_INSECURE") == "1",
         timeout=30, query_timeout=float(os.environ.get("PANGROVA_QUERY_TIMEOUT", "180")),
+        **limits,
     )
 
 
-def read_rows(query):
-    with query.batches() as stream:
-        rows = [row for batch in stream for row in batch.to_pylist()]
-        require(stream.terminal_status.state == "FINISHED", "No successful terminal status after EOF")
-    require(query.wait("DRAINED").drained, "Query did not physically drain")
-    return rows
+def read_rows(query, max_rows=10_000):
+    # This helper is only for bounded control-plane and nine-row fixture
+    # results. The separate high-volume consumer never collects rows.
+    with query:
+        with query.batches() as stream:
+            rows = []
+            for batch in stream:
+                require(len(rows) + batch.num_rows <= max_rows, "Small acceptance fixture exceeded row bound")
+                rows.extend(batch.to_pylist())
+            require(stream.terminal_status.state == "FINISHED", "No successful terminal status after EOF")
+        require(query.wait("DRAINED").drained, "Query did not physically drain")
+        return rows
 
 
 def run_sql(client, statement, parameters=()):
@@ -76,26 +84,71 @@ def dataset_rows(manifest, columns):
     return tuples(values, columns)
 
 
+@dataclass(frozen=True)
+class DeploymentEvidence:
+    image_digest: str
+    worker_ids: frozenset[str]
+
+
 def verify_deployment(path):
     evidence = json.loads(path.read_text(encoding="utf-8"))
-    require(evidence.get("gitRevision") == os.environ["PANGROVA_ACCEPTANCE_REVISION"],
+    revision = os.environ["PANGROVA_ACCEPTANCE_REVISION"]
+    require(re.fullmatch(r"[0-9a-f]{40}", revision) is not None and evidence.get("gitRevision") == revision,
             "Deployment source revision differs from installed wheel checkout")
     require(re.fullmatch(r"sha256:[0-9a-f]{64}", evidence.get("imageDigest", "")) is not None,
             "Deployment image digest is required")
     require(evidence.get("coordinator") == os.environ["PANGROVA_URL"],
             "Deployment evidence does not describe configured Coordinator")
     workers = evidence.get("workers")
-    require(isinstance(workers, list) and len(workers) >= 2,
-            "At least two independent Worker processes are required")
+    require(isinstance(workers, list) and 2 <= len(workers) <= 256
+            and all(isinstance(worker, dict) and all(type(worker.get(field)) is str and worker[field].strip()
+                                                    for field in ("id", "endpoint")) for worker in workers),
+            "Two to 256 independently identified Worker processes are required")
     ids = {worker["id"] for worker in workers}
     endpoints = {worker["endpoint"] for worker in workers}
     require(len(ids) == len(workers) == len(endpoints) and all(ids) and all(endpoints),
             "Worker deployment evidence must have distinct IDs and endpoints")
-    return ids
+    return DeploymentEvidence(evidence["imageDigest"], frozenset(ids))
 
 
 def version_state(client, name, version):
     return get_dataset_version_status(client, *name.split("."), version).state
+
+
+def require_lineage(status, source, snapshot):
+    require(status.source_versions == (DatasetSourceVersion(source, "ICEBERG", snapshot),),
+            "Dataset lineage differs from the exact enrolled Iceberg snapshot")
+
+
+def verify_sql_session(client, namespace, table, expected_rows):
+    """Use the real durable session authority and the normal Native SQL read path."""
+    catalog, schema = namespace
+    defaults = {"catalog": catalog, "schema": schema, "timezone": "UTC"}
+    opened = client.open_sql_session(defaults, 3_600_000, idempotency_key=str(uuid4()))
+    try:
+        require(opened.revision == 0 and dict(opened.properties) == defaults,
+                "SQL session open receipt differs from its exact defaults")
+        mutation = client.submit("SET 'timezone' = 'Europe/Paris'", sql_session=opened.selection,
+                                 idempotency_key=str(uuid4()))
+        require(read_rows(mutation) == [{"session_id": opened.session_id, "revision": 1}],
+                "Selected SET did not return its exact committed revision")
+        receipt = client.get_sql_session_receipt(opened.session_id, mutation.query_id)
+        require(receipt.revision == 1 and dict(receipt.properties) == defaults | {"timezone": "Europe/Paris"},
+                "SQL session assignment receipt differs from the accepted SET")
+        require(client.get_sql_session(opened.session_id) == receipt, "SQL session head differs from accepted revision")
+        selected = client.submit(f"SELECT id, label FROM {table}", sql_session=receipt.selection,
+                                 idempotency_key=str(uuid4()))
+        require(Counter(tuples(read_rows(selected), ("id", "label"))) == Counter(expected_rows),
+                "Selected session did not use the exact persisted catalog/schema defaults")
+    except BaseException:
+        try:
+            client.close_sql_session(opened.session_id)
+        except Exception:
+            print("SQL session cleanup failed; inspect its private expiry", file=sys.stderr)
+        raise
+    client.close_sql_session(opened.session_id)
+    require(client.get_sql_session_receipt(opened.session_id, mutation.query_id) == receipt,
+            "Accepted SET receipt disappeared after logical session close")
 
 
 def create_version(client, name, version, source, snapshot, source_query, retention, strategy="MATERIALIZED"):
@@ -119,6 +172,10 @@ def create_version(client, name, version, source, snapshot, source_query, retent
         require(monotonic() < deadline, "Publication did not converge before deadline")
         sleep(min(0.2, max(0.0, deadline - monotonic())))
     run_sql(client, f"DESCRIBE TRAINING DATASET {name} VERSION {version}")
+    status = get_dataset_version_status(client, *name.split("."), version)
+    require(status.state == "PUBLISHED" and status.read_strategy == strategy,
+            "Dataset status differs from its accepted publication strategy")
+    require_lineage(status, source, snapshot)
 
 
 def main():
@@ -133,7 +190,7 @@ def main():
     parser.add_argument("--deployment-evidence", required=True, type=Path,
                         help="Same-revision deployment evidence (image digest and independent role endpoints)")
     args = parser.parse_args()
-    workers = verify_deployment(args.deployment_evidence)
+    workers = verify_deployment(args.deployment_evidence).worker_ids
     require(1 <= args.retention_hours <= 168, "Retention must be 1–168 hours")
     require(bool(args.snapshot_token.strip()), "Pinned snapshot token is required")
     cancellation_sql = args.cancel_query_file.read_text(encoding="utf-8")
@@ -183,6 +240,9 @@ def main():
                 "Dataset source snapshot absent from real catalog")
         print("PASS authenticated catalog and actual source task attempts", flush=True)
 
+        verify_sql_session(client, namespace, args.source_table, tuples(before, ("id", "label")))
+        print("PASS durable SQL session assignment, selected Native data read and retained receipt", flush=True)
+
         cancelling = client.submit(cancellation_sql)
         require(cancelling.cancel() == "CANCEL_ACCEPTED",
                 "Cancellation query was not active; no cancellation qualification")
@@ -212,26 +272,38 @@ def main():
         print("PASS independently published immutable versions", flush=True)
 
         request = DatasetRangeRequest(v1, 0, v1.row_count, ("id",))
+        checkpoint = DatasetRangeCheckpoint.begin(request)
         # Interrupt an explicitly bounded prefix rather than depending on the
         # server's Arrow batch size; storage cursor belongs to the caller.
         prefix = DatasetRangeRequest(v1, 0, 3, ("id",))
+        first = []
         with iter_dataset_range(connect, prefix) as stream:
-            first = []
-            for _, position, batch in stream:
+            for start, stop, batch in stream:
                 first.extend(tuples(batch.to_pylist(), request.columns))
-        saved = json.loads(json.dumps({"manifestSha256": v1.manifest_sha256, "next": position}))
-        require(saved["manifestSha256"] == v1.manifest_sha256, "Cursor manifest changed")
-        remainder = DatasetRangeRequest(v1, saved["next"], v1.row_count, request.columns)
+                checkpoint = checkpoint.advance(start, stop)
+        require(checkpoint.next_position == prefix.stop, "Prefix checkpoint did not cover its exact range")
+        saved = json.loads(json.dumps(checkpoint.to_dict()))
+        checkpoint = DatasetRangeCheckpoint.from_dict(saved)
+        remainder = checkpoint.remaining_request(request)
+        require(remainder is not None and remainder.start == prefix.stop, "Restored checkpoint changed exact range")
+        remaining = []
         with iter_dataset_range(connect, remainder) as stream:
-            remaining = [row for _, _, batch in stream for row in tuples(batch.to_pylist(), request.columns)]
-        require(Counter(first + remaining) == Counter((index,) for index in range(1, 10)),
-                "Ordinal resume lost or repeated rows")
+            for start, stop, batch in stream:
+                remaining.extend(tuples(batch.to_pylist(), request.columns))
+                checkpoint = checkpoint.advance(start, stop)
+        require(first + remaining == [(value,) for value, _ in ordered],
+                "Ordinal resume lost, repeated or reordered rows")
+        require(checkpoint.complete and checkpoint.remaining_request(request) is None,
+                "Exhausted checkpoint attempted to plan another range")
         print("PASS exact range and caller-owned ordinal resume", flush=True)
 
         create_version(client, fqn, 3, source, args.snapshot_token, source_query, retention, strategy="SNAPSHOT")
         reference = get_snapshot_dataset_manifest(client, *namespace, name, 3)
         with open_snapshot_dataset(client, reference) as stream:
-            direct = [row for batch in stream for row in batch.to_pylist()]
+            direct = []
+            for batch in stream:
+                require(len(direct) + batch.num_rows <= len(ordered), "Snapshot fixture exceeded its exact row bound")
+                direct.extend(batch.to_pylist())
             require(stream.terminal_status.state == "FINISHED", "Snapshot SQL success absent")
         require(Counter(tuples(direct, ("id", "label"))) == Counter(ordered),
                 "Logical snapshot did not return its exact retained source")

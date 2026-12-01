@@ -2,7 +2,6 @@ package org.pangrova.connector.paimon;
 
 import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.connector.api.enums.TableDeclarationEvidence;
-import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 
 import com.google.protobuf.ByteString;
 import org.apache.paimon.catalog.Catalog;
@@ -177,19 +176,7 @@ final class PaimonFilesReadBinder {
     }
 
     private static FileStoreTable load(Catalog catalog, PaimonFilesTableHandle handle) {
-        try {
-            var identifier = PaimonTableIdentity.physicalIdentifier(catalog,
-                    handle.baseTable().schemaName(), handle.baseTable().tableName());
-            catalog.invalidateTable(identifier);
-            var table = PaimonTableIdentity.loadFresh(catalog, identifier);
-            if (!(table instanceof FileStoreTable source)
-                    || !source.location().toString().equals(handle.baseTable().tableLocation())) {
-                throw new IllegalStateException("Paimon file source location changed");
-            }
-            return source;
-        } catch (Catalog.TableNotExistException missing) {
-            throw new IllegalStateException("Paimon file source table is unavailable", missing);
-        }
+        return PaimonMetadataBase.requireCurrent(catalog, handle.baseTable(), false);
     }
 
     private static String identity(FileStoreTable table, List<PaimonFilesTableHandle.Manifest> manifests,

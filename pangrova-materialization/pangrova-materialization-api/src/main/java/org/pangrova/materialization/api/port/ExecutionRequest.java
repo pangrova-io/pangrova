@@ -1,6 +1,8 @@
 package org.pangrova.materialization.api.port;
 
+import java.util.List;
 import java.util.Map;
+import org.pangrova.connector.api.materialization.PinnedSource;
 import java.util.Optional;
 import org.pangrova.materialization.api.domain.DefinitionRevision;
 import org.pangrova.materialization.api.domain.MaterializationWriteCapability;
@@ -26,7 +28,7 @@ public record ExecutionRequest(
         DefinitionRevision definition,
         MaterializationWriteCapability capability,
         Map<String, String> options,
-        Optional<RefreshPlan> plan) {
+        Optional<RefreshPlan> plan, List<PinnedSource> heldSources) {
 
     public ExecutionRequest {
         if (attempt == null || definition == null || capability == null) {
@@ -45,6 +47,13 @@ public record ExecutionRequest(
             throw new IllegalArgumentException("write capability is bound to a different candidate table");
         }
         options = options == null ? Map.of() : Map.copyOf(options);
+        heldSources = List.copyOf(heldSources);
+        for (var held : heldSources) {
+            if (!attempt.object().tenant().value().equals(held.tenant())
+                    || !attempt.id().value().toString().equals(held.pinOwner())) {
+                throw new IllegalArgumentException("Execution input hold belongs to a different attempt");
+            }
+        }
         plan = plan == null ? Optional.empty() : plan;
         plan.ifPresent(resolved -> {
             if (!resolved.kind().equals(attempt.refreshKind())) {
@@ -52,5 +61,11 @@ public record ExecutionRequest(
                         "refresh plan kind " + resolved.kind() + " differs from the reserved attempt");
             }
         });
+    }
+
+    /** Compatibility for ordinary legacy routes whose execution does not consume an exact hold. */
+    public ExecutionRequest(RefreshAttempt attempt, DefinitionRevision definition,
+            MaterializationWriteCapability capability, Map<String, String> options, Optional<RefreshPlan> plan) {
+        this(attempt, definition, capability, options, plan, List.of());
     }
 }

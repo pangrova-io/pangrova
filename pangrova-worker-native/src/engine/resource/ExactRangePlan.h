@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 
 namespace pangrova::resource {
 
@@ -22,14 +23,19 @@ inline void requireExactReadRange(uint64_t size, uint64_t offset, uint64_t count
   }
 }
 template <typename Read>
-void forEachExactReadRange(uint64_t size, uint64_t offset, uint64_t count, Read&& read) {
-  requireExactReadRange(size, offset, count);
+void forEachBoundedReadRange(uint64_t offset, uint64_t count, Read&& read) {
+  exactReadAdd(offset, count);
   while (count != 0) {
     const auto part = std::min(count, kExactReadRangeBytes);
     read(offset, part);
     offset += part;
     count -= part;
   }
+}
+template <typename Read>
+void forEachExactReadRange(uint64_t size, uint64_t offset, uint64_t count, Read&& read) {
+  requireExactReadRange(size, offset, count);
+  forEachBoundedReadRange(offset, count, std::forward<Read>(read));
 }
 
 }  // namespace pangrova::resource

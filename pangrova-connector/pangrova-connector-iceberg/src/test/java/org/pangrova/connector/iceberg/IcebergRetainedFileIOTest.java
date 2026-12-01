@@ -1,0 +1,551 @@
+package org.pangrova.connector.iceberg;
+
+import com.aliyun.sdk.service.oss2.credentials.StaticCredentialsProvider;
+import com.aliyun.sdk.service.oss2.hash.CRC64;
+import org.apache.iceberg.BaseTable;
+import org.apache.iceberg.DataFile;
+import org.apache.iceberg.DataFiles;
+import org.apache.iceberg.LocationProviders;
+import org.apache.iceberg.ManifestFile;
+import org.apache.iceberg.ManifestFiles;
+import org.apache.iceberg.MetadataColumns;
+import org.apache.iceberg.MetricsConfig;
+import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.Schema;
+import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableMetadataParser;
+import org.apache.iceberg.TableOperations;
+import org.apache.iceberg.TableProperties;
+import org.apache.iceberg.data.GenericRecord;
+import org.apache.iceberg.data.Record;
+import org.apache.iceberg.data.parquet.GenericParquetReaders;
+import org.apache.iceberg.data.parquet.GenericParquetWriter;
+import org.apache.iceberg.deletes.EqualityDeleteWriter;
+import org.apache.iceberg.deletes.PositionDelete;
+import org.apache.iceberg.deletes.PositionDeleteWriter;
+import org.apache.iceberg.io.FileIO;
+import org.apache.iceberg.io.InputFile;
+import org.apache.iceberg.io.LocationProvider;
+import org.apache.iceberg.io.OutputFile;
+import org.apache.iceberg.io.PositionOutputStream;
+import org.apache.iceberg.io.SeekableInputStream;
+import org.apache.iceberg.parquet.Parquet;
+import org.apache.iceberg.types.Types;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
+import org.pangrova.filesystem.oss.blob.OssObjectStoreAccessorProvider;
+import org.pangrova.testing.testkit.file.OssVersionedObjectFixture;
+import org.pangrova.testing.testkit.file.OssVersionedObjectFixture.Request;
+import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
+import org.pangrova.testing.testkit.security.TestTlsAuthority;
+
+import javax.net.ssl.SSLContext;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.io.ObjectOutputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class IcebergRetainedFileIOTest {
+    private static final String ROOT = "oss://fixture-bucket/root";
+    private static final String DATA = "data/part.parquet";
+    private static final String MANIFEST = "metadata/manifest.avro";
+    private static final String ACCESS = "fixture-access";
+    private static final String TOKEN = "fixture-token";
+    private static final int WINDOW = 256;
+    private static final Schema SCHEMA = new Schema(
+            Types.NestedField.required(1, "id", Types.LongType.get()),
+            Types.NestedField.optional(2, "label", Types.StringType.get()));
+    private static final PartitionSpec SPEC = PartitionSpec.builderFor(SCHEMA).build();
+
+    @TempDir Path directory;
+
+    @Test
+    @Timeout(90)
+    void actualPinnedManifestAndParquetReadOnlyTheirOriginalOssRevisions() throws Exception {
+        try (var ca = new TestTlsAuthority(directory);
+                var wire = versionedWire(TestHttpsEndpoint.serverContext(
+                        ca.root(), ca.issue("retained-iceberg", "localhost", false)));
+                var provider = provider(TestHttpsEndpoint.trustContext(ca.root()))) {
+            var location = location(wire);
+            var accessor = provider.accessor(location.profile());
+            var parquet = directory.resolve("original.parquet");
+            writeParquet(parquet, 1, 2, 3);
+            var originalData = upload(accessor, location, DATA, parquet);
+            var avro = directory.resolve("original.avro");
+            var manifest = writeManifest(avro, originalData.sizeBytes(), 3, 11);
+            var originalManifest = upload(accessor, location, MANIFEST, avro);
+
+            var replacementData = directory.resolve("replacement.parquet");
+            writeParquet(replacementData, 7, 8, 9);
+            var newerData = replace(accessor, location, DATA, replacementData);
+            var replacementManifest = directory.resolve("replacement.avro");
+            writeManifest(replacementManifest, Files.size(replacementData), 2, 12);
+            var newerManifest = replace(accessor, location, MANIFEST, replacementManifest);
+            assertThat(newerData).isNotEqualTo(originalData.versionId());
+            assertThat(newerManifest).isNotEqualTo(originalManifest.versionId());
+            assertThat(wire.requests().stream().filter(request -> request.method().equals("PUT"))).hasSize(4);
+            assertSignedRequests(wire.requests());
+
+            wire.clearRequests();
+            try (var retained = IcebergRetainedFileIO.open(ROOT, location,
+                    provider(TestHttpsEndpoint.trustContext(ca.root())),
+                    Map.of(ROOT + "/" + DATA, originalData, ROOT + "/" + MANIFEST, originalManifest), WINDOW, 4)) {
+                List<DataFile> files = new ArrayList<>();
+                try (var reader = ManifestFiles.read(manifest, retained, Map.of(SPEC.specId(), SPEC))) {
+                    reader.forEach(file -> files.add(file.copy()));
+                }
+                assertThat(files).singleElement().satisfies(file -> {
+                    assertThat(file.location()).isEqualTo(ROOT + "/" + DATA);
+                    assertThat(file.fileSizeInBytes()).isEqualTo(originalData.sizeBytes());
+                    assertThat(file.recordCount()).isEqualTo(3);
+                });
+                var data = files.get(0);
+                List<Long> ids = new ArrayList<>();
+                try (org.apache.iceberg.io.CloseableIterable<Record> rows = Parquet.read(retained.newInputFile(data.location(), data.fileSizeInBytes()))
+                        .project(SCHEMA).createReaderFunc(schema -> GenericParquetReaders.buildReader(SCHEMA, schema))
+                        .build()) {
+                    for (Record row : rows) {
+                        ids.add((Long) row.getField("id"));
+                        assertThat(row.getField("label")).isEqualTo("row-" + row.getField("id"));
+                    }
+                }
+                assertThat(ids).containsExactly(1L, 2L, 3L);
+                assertThat(wire.requests().stream().filter(req -> req.method().equals("GET")
+                        && req.path().endsWith(MANIFEST)).count()).isGreaterThan(1);
+                assertThat(wire.requests().stream().filter(req -> req.method().equals("GET")
+                        && req.path().endsWith(DATA)).count()).isGreaterThan(1);
+                assertThat(wire.requests()).allSatisfy(request -> {
+                    assertThat(request.method()).isIn("GET", "HEAD");
+                    assertThat(request.authorization()).startsWith("OSS4-HMAC-SHA256").contains(ACCESS, "cn-hangzhou");
+                    assertThat(request.token()).isEqualTo(TOKEN);
+                    String version = request.path().endsWith(DATA) ? originalData.versionId() : originalManifest.versionId();
+                    assertThat(request.query()).isEqualTo("versionId=" + version);
+                    if (request.method().equals("GET")) assertThat(request.bytes()).isBetween(1, WINDOW);
+                });
+
+                int before = wire.requests().size();
+                assertThatThrownBy(() -> retained.newInputFile(ROOT + "/metadata/unadmitted.avro"))
+                        .isInstanceOf(IllegalArgumentException.class);
+                assertThatThrownBy(() -> retained.newInputFile(ROOT + "/" + DATA, originalData.sizeBytes() + 1))
+                        .isInstanceOf(IllegalArgumentException.class);
+                assertThatThrownBy(() -> retained.newOutputFile(ROOT + "/" + DATA))
+                        .isInstanceOf(UnsupportedOperationException.class);
+                assertThatThrownBy(() -> retained.deleteFile(ROOT + "/" + DATA))
+                        .isInstanceOf(UnsupportedOperationException.class);
+                try (var stream = new ObjectOutputStream(new ByteArrayOutputStream())) {
+                    assertThatThrownBy(() -> stream.writeObject(retained))
+                            .isInstanceOf(java.io.NotSerializableException.class);
+                }
+                assertThat(wire.requests()).hasSize(before);
+            }
+        }
+    }
+
+    @Test
+    @Timeout(90)
+    void boundedSeekAndDrainingKeepTheAdmittedStreamOwner() throws Exception {
+        try (var ca = new TestTlsAuthority(directory);
+                var wire = versionedWire(TestHttpsEndpoint.serverContext(
+                        ca.root(), ca.issue("retained-owner", "localhost", false)));
+                var writer = provider(TestHttpsEndpoint.trustContext(ca.root()))) {
+            var location = location(wire);
+            Path stored = directory.resolve("bytes");
+            byte[] bytes = new byte[1025];
+            for (int i = 0; i < bytes.length; i++) bytes[i] = (byte) i;
+            Files.write(stored, bytes);
+            var receipt = upload(writer.accessor(location.profile()), location, DATA, stored);
+            var invalid = provider(TestHttpsEndpoint.trustContext(ca.root()));
+            int before = wire.requests().size();
+            assertThatThrownBy(() -> IcebergRetainedFileIO.open(ROOT, location, invalid,
+                    Map.of(ROOT + "/" + DATA, receipt), 8 * 1024 * 1024, 9))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> invalid.accessor(location.profile())).hasMessageContaining("provider is closed");
+            assertThat(wire.requests()).hasSize(before);
+
+            var owner = provider(TestHttpsEndpoint.trustContext(ca.root()));
+            var retained = IcebergRetainedFileIO.open(ROOT, location, owner,
+                    Map.of(ROOT + "/" + DATA, receipt), 64, 1);
+            try (retained) {
+                var inputFile = retained.newInputFile(ROOT + "/" + DATA);
+                assertThat(inputFile.exists()).isTrue();
+                try (var stream = inputFile.newStream()) {
+                    assertThatThrownBy(inputFile::newStream).hasMessageContaining("stream limit");
+                    stream.seek(1019);
+                    assertThatThrownBy(retained::close).hasMessageContaining("not drained");
+                    assertThatThrownBy(inputFile::newStream).hasMessageContaining("draining");
+                    assertThat(stream.readAllBytes()).isEqualTo(Arrays.copyOfRange(bytes, 1019, bytes.length));
+                }
+            }
+            retained.close();
+            assertThatThrownBy(() -> owner.accessor(location.profile())).hasMessageContaining("provider is closed");
+            assertThat(wire.requests().stream().filter(req -> req.method().equals("GET")
+                    && req.query().startsWith("versionId="))).allSatisfy(req -> assertThat(req.bytes()).isBetween(1, 64));
+            byte[] empty = new byte[0];
+            Path emptyFile = directory.resolve("empty");
+            Files.write(emptyFile, empty);
+            String emptyPath = "metadata/empty";
+            var emptyReceipt = upload(writer.accessor(location.profile()), location, emptyPath, emptyFile);
+            wire.clearRequests();
+            try (var zero = IcebergRetainedFileIO.open(ROOT, location,
+                    provider(TestHttpsEndpoint.trustContext(ca.root())),
+                    Map.of(ROOT + "/" + emptyPath, emptyReceipt), 64, 1)) {
+                var input = zero.newInputFile(ROOT + "/" + emptyPath, 0);
+                assertThat(input.exists()).isTrue();
+                try (var stream = input.newStream()) {
+                    assertThat(stream.read()).isEqualTo(-1);
+                    assertThat(stream.getPos()).isZero();
+                }
+                assertThat(wire.requests()).hasSize(2).allSatisfy(req -> {
+                    assertThat(req.method()).isEqualTo("HEAD");
+                    assertThat(req.query()).isEqualTo("versionId=" + emptyReceipt.versionId());
+                });
+                try (var withdrawn = wire.withdraw("/fixture-bucket/root/" + emptyPath, emptyReceipt.versionId())) {
+                    wire.clearRequests();
+                    assertThat(input.exists()).isFalse();
+                    assertThatThrownBy(input::newStream).isInstanceOf(org.pangrova.common.exception.PangrovaException.class);
+                    assertThat(wire.requests()).hasSize(2).allSatisfy(req -> {
+                        assertThat(req.method()).isEqualTo("HEAD");
+                        assertThat(req.query()).isEqualTo("versionId=" + emptyReceipt.versionId());
+                    });
+                }
+            }
+        }
+    }
+
+    @Test
+    @Timeout(90)
+    void actualIcebergSnapshotListClosesOverExactDataAndDeleteVersions() throws Exception {
+        try (var ca = new TestTlsAuthority(directory);
+                var wire = versionedWire(TestHttpsEndpoint.serverContext(
+                        ca.root(), ca.issue("retained-closure", "localhost", false)));
+                var writer = provider(TestHttpsEndpoint.trustContext(ca.root()));
+                var staging = new StagedFileIO(directory.resolve("sdk-snapshot"))) {
+            var location = location(wire);
+            var fixture = publishSnapshot(staging, writer.accessor(location.profile()), location);
+            wire.clearRequests();
+            try (var io = IcebergRetainedFileIO.open(ROOT, location, provider(TestHttpsEndpoint.trustContext(ca.root())),
+                    fixture.receipts(), WINDOW, 4)) {
+                var evidence = IcebergRetainedSnapshotClosure.verify(fixture.selection(), io);
+                assertThat(evidence.manifests()).isEqualTo(2);
+                assertThat(evidence.dataFiles()).isEqualTo(1);
+                assertThat(evidence.deleteFiles()).isEqualTo(2);
+                assertThat(evidence.dataBytes()).isEqualTo(fixture.receipts().get(ROOT + "/" + DATA).sizeBytes());
+                assertThat(evidence.deleteBytes()).isEqualTo(fixture.receipts().get(fixture.deleteUri()).sizeBytes()
+                        + fixture.receipts().get(fixture.equalityUri()).sizeBytes());
+                assertOriginalContent(io, fixture);
+            }
+            assertRetainedRequests(wire, fixture);
+            verifyMissingDeleteReceipt(ca, wire, location, fixture);
+            verifyUnavailableDeleteVersion(ca, wire, location, fixture);
+        }
+    }
+
+    private void assertOriginalContent(IcebergRetainedFileIO io, SnapshotFixture fixture) throws IOException {
+        List<Long> ids = new ArrayList<>();
+        try (org.apache.iceberg.io.CloseableIterable<Record> rows = Parquet.read(io.newInputFile(ROOT + "/" + DATA))
+                .project(SCHEMA).createReaderFunc(schema -> GenericParquetReaders.buildReader(SCHEMA, schema)).build()) {
+            for (var row : rows) ids.add((Long) row.getField("id"));
+        }
+        assertThat(ids).containsExactly(1L, 2L, 3L);
+
+        var deleteSchema = new Schema(MetadataColumns.DELETE_FILE_PATH, MetadataColumns.DELETE_FILE_POS);
+        List<Long> positions = new ArrayList<>();
+        try (org.apache.iceberg.io.CloseableIterable<Record> rows = Parquet.read(io.newInputFile(fixture.deleteUri()))
+                .project(deleteSchema).createReaderFunc(schema -> GenericParquetReaders.buildReader(deleteSchema, schema))
+                .build()) {
+            for (var row : rows) {
+                assertThat(row.getField("file_path").toString()).isEqualTo(ROOT + "/" + DATA);
+                positions.add((Long) row.getField("pos"));
+            }
+        }
+        assertThat(positions).containsExactly(1L);
+
+        var equalitySchema = SCHEMA.select("id");
+        List<Long> equalities = new ArrayList<>();
+        try (org.apache.iceberg.io.CloseableIterable<Record> rows = Parquet.read(io.newInputFile(fixture.equalityUri()))
+                .project(equalitySchema)
+                .createReaderFunc(schema -> GenericParquetReaders.buildReader(equalitySchema, schema)).build()) {
+            for (var row : rows) equalities.add((Long) row.getField("id"));
+        }
+        assertThat(equalities).containsExactly(3L);
+    }
+
+    private static void assertRetainedRequests(OssVersionedObjectFixture wire, SnapshotFixture fixture) {
+        assertSignedRequests(wire.requests());
+        for (var entry : fixture.receipts().entrySet()) {
+            String path = "/fixture-bucket" + entry.getKey().substring("oss://fixture-bucket".length());
+            var used = wire.requests().stream().filter(request -> request.path().equals(path)).toList();
+            assertThat(used).isNotEmpty().allSatisfy(request -> {
+                assertThat(request.method()).isIn("HEAD", "GET");
+                assertThat(request.query()).isEqualTo("versionId=" + entry.getValue().versionId());
+                if (request.method().equals("GET")) assertThat(request.bytes()).isBetween(1, WINDOW);
+            });
+        }
+        assertThat(wire.requests()).allSatisfy(request -> {
+            assertThat(request.path()).startsWith("/fixture-bucket/");
+            String uri = "oss:/" + request.path();
+            assertThat(fixture.receipts()).containsKey(uri);
+        });
+    }
+
+    private static void verifyMissingDeleteReceipt(TestTlsAuthority ca, OssVersionedObjectFixture wire, ObjectLocation location,
+            SnapshotFixture fixture) throws Exception {
+        var incomplete = new LinkedHashMap<>(fixture.receipts());
+        incomplete.remove(fixture.deleteUri());
+        wire.clearRequests();
+        try (var io = IcebergRetainedFileIO.open(ROOT, location,
+                provider(TestHttpsEndpoint.trustContext(ca.root())), incomplete, WINDOW, 4)) {
+            assertThatThrownBy(() -> IcebergRetainedSnapshotClosure.verify(fixture.selection(), io))
+                    .hasMessageContaining("outside the retained object set");
+        }
+        assertThat(wire.requests()).noneSatisfy(request -> assertThat(request.path()).endsWith("position-delete.parquet"));
+    }
+
+    private static void verifyUnavailableDeleteVersion(TestTlsAuthority ca, OssVersionedObjectFixture wire,
+            ObjectLocation location, SnapshotFixture fixture) throws Exception {
+        var revision = fixture.receipts().get(fixture.deleteUri());
+        String path = "/fixture-bucket/" + revision.objectKey();
+        try (var withdrawn = wire.withdraw(path, revision.versionId())) {
+            wire.clearRequests();
+            try (var io = IcebergRetainedFileIO.open(ROOT, location,
+                    provider(TestHttpsEndpoint.trustContext(ca.root())), fixture.receipts(), WINDOW, 4)) {
+                assertThatThrownBy(() -> IcebergRetainedSnapshotClosure.verify(fixture.selection(), io))
+                        .hasMessageContaining("content version is unavailable");
+            }
+            assertThat(wire.requests().stream().filter(request -> request.path().equals(path))).singleElement()
+                    .satisfies(request -> {
+                        assertThat(request.method()).isEqualTo("HEAD");
+                        assertThat(request.query()).isEqualTo("versionId=" + revision.versionId());
+                    });
+        }
+    }
+
+    private SnapshotFixture publishSnapshot(StagedFileIO staging, ObjectStoreAccessor accessor, ObjectLocation location)
+            throws IOException {
+        var operations = new StagedOperations(staging);
+        var table = new BaseTable(operations, "sdk-retained-closure");
+        String dataUri = ROOT + "/" + DATA;
+        String deleteUri = ROOT + "/data/position-delete.parquet";
+        String equalityUri = ROOT + "/data/equality-delete.parquet";
+        var dataPath = staging.local(dataUri);
+        Files.createDirectories(dataPath.getParent());
+        writeParquet(dataPath, 1, 2, 3);
+        var data = DataFiles.builder(table.spec()).withPath(dataUri).withFormat("PARQUET")
+                .withFileSizeInBytes(Files.size(dataPath)).withRecordCount(3).build();
+        table.newFastAppend().appendFile(data).commit();
+        var first = table.currentSnapshot();
+
+        var deleteWriter = positionWriter(staging.newOutputFile(deleteUri), table.spec());
+        try (deleteWriter) {
+            deleteWriter.write(PositionDelete.<Record>create().set(dataUri, 1));
+        }
+        var equalityWriter = equalityWriter(staging.newOutputFile(equalityUri), table.spec());
+        try (equalityWriter) {
+            var deletion = GenericRecord.create(SCHEMA.select("id"));
+            deletion.setField("id", 3L);
+            equalityWriter.write(deletion);
+        }
+        table.newRowDelta().addDeletes(deleteWriter.toDeleteFile()).addDeletes(equalityWriter.toDeleteFile()).commit();
+        var snapshot = table.currentSnapshot();
+
+        String unretainedUri = ROOT + "/data/unretained-later.parquet";
+        var unretained = staging.local(unretainedUri);
+        writeParquet(unretained, 99);
+        table.newFastAppend().appendFile(DataFiles.builder(table.spec()).withPath(unretainedUri)
+                .withFormat("PARQUET").withFileSizeInBytes(Files.size(unretained)).withRecordCount(1).build()).commit();
+        assertThat(table.currentSnapshot().snapshotId()).isNotEqualTo(snapshot.snapshotId());
+
+        String metadataUri = ROOT + "/metadata/retained.metadata.json";
+        TableMetadataParser.write(operations.current(), staging.newOutputFile(metadataUri));
+
+        Map<String, ExactObjectRevision> receipts = new LinkedHashMap<>();
+        for (String uri : List.of(metadataUri, snapshot.manifestListLocation(), dataUri, deleteUri, equalityUri)) {
+            receipts.put(uri, upload(accessor, location, relative(uri), staging.local(uri)));
+        }
+        for (var manifest : snapshot.allManifests(staging)) {
+            receipts.put(manifest.path(), upload(accessor, location, relative(manifest.path()), staging.local(manifest.path())));
+        }
+        assertThat(receipts).hasSize(7);
+        var selected = new IcebergRetainedSnapshotClosure.Selection(operations.current().uuid(), table.location(),
+                metadataUri, snapshot.snapshotId(), snapshot.sequenceNumber());
+
+        // A later provider version at the selected list key references only the first snapshot's data.
+        // It must never substitute for the original list, which also references the position delete.
+        var newerList = replace(accessor, location, relative(snapshot.manifestListLocation()),
+                staging.local(first.manifestListLocation()));
+        assertThat(newerList).isNotEqualTo(receipts.get(snapshot.manifestListLocation()).versionId());
+        Path newerData = directory.resolve("closure-newer.parquet");
+        writeParquet(newerData, 7, 8, 9);
+        assertThat(replace(accessor, location, relative(dataUri), newerData))
+                .isNotEqualTo(receipts.get(dataUri).versionId());
+        String newerDeleteUri = ROOT + "/data/later-delete.parquet";
+        try (var later = positionWriter(staging.newOutputFile(newerDeleteUri), table.spec())) {
+            later.write(PositionDelete.<Record>create().set(dataUri, 2));
+        }
+        assertThat(replace(accessor, location, relative(deleteUri), staging.local(newerDeleteUri)))
+                .isNotEqualTo(receipts.get(deleteUri).versionId());
+        return new SnapshotFixture(selected, Map.copyOf(receipts), deleteUri, equalityUri);
+    }
+
+    private static PositionDeleteWriter<Record> positionWriter(OutputFile output, PartitionSpec spec) throws IOException {
+        return Parquet.writeDeletes(output).metricsConfig(MetricsConfig.forPositionDelete())
+                .withSpec(spec).buildPositionWriter();
+    }
+
+    private static EqualityDeleteWriter<Record> equalityWriter(OutputFile output, PartitionSpec spec) throws IOException {
+        return Parquet.writeDeletes(output).withSpec(spec).createWriterFunc(GenericParquetWriter::create)
+                .equalityFieldIds(1).rowSchema(SCHEMA.select("id")).buildEqualityWriter();
+    }
+
+    private static String relative(String uri) { return uri.substring(ROOT.length() + 1); }
+
+    private record SnapshotFixture(IcebergRetainedSnapshotClosure.Selection selection,
+            Map<String, ExactObjectRevision> receipts, String deleteUri, String equalityUri) {}
+
+    /** Local test staging only; SDK owns manifest/list/metadata creation, not a fabricated catalog response. */
+    private static final class StagedOperations implements TableOperations {
+        private final StagedFileIO io;
+        private TableMetadata current = TableMetadata.newTableMetadata(SCHEMA, SPEC, ROOT,
+                Map.of(TableProperties.FORMAT_VERSION, "2", TableProperties.MANIFEST_MERGE_ENABLED, "false"));
+
+        private StagedOperations(StagedFileIO io) { this.io = io; }
+        @Override public TableMetadata current() { return current; }
+        @Override public TableMetadata refresh() { return current; }
+        @Override public FileIO io() { return io; }
+        @Override public LocationProvider locationProvider() { return LocationProviders.locationsFor(ROOT, current.properties()); }
+        @Override public String metadataFileLocation(String name) { return ROOT + "/metadata/" + name; }
+        @Override public void commit(TableMetadata base, TableMetadata updated) {
+            if (base != current) throw new IllegalStateException("Staged SDK metadata advanced");
+            current = updated;
+        }
+    }
+
+    private static final class StagedFileIO implements FileIO {
+        private final Path directory;
+
+        private StagedFileIO(Path directory) { this.directory = directory; }
+        private Path local(String uri) { return directory.resolve(relative(uri)); }
+
+        @Override
+        public InputFile newInputFile(String uri) {
+            var file = org.apache.iceberg.Files.localInput(local(uri).toFile());
+            return new InputFile() {
+                @Override public long getLength() { return file.getLength(); }
+                @Override public String location() { return uri; }
+                @Override public boolean exists() { return file.exists(); }
+                @Override public SeekableInputStream newStream() { return file.newStream(); }
+            };
+        }
+
+        @Override
+        public OutputFile newOutputFile(String uri) {
+            var path = local(uri);
+            try {
+                Files.createDirectories(path.getParent());
+            } catch (IOException failure) {
+                throw new UncheckedIOException(failure);
+            }
+            var file = org.apache.iceberg.Files.localOutput(path.toFile());
+            return new OutputFile() {
+                @Override public PositionOutputStream create() { return file.create(); }
+                @Override public PositionOutputStream createOrOverwrite() { return file.createOrOverwrite(); }
+                @Override public String location() { return uri; }
+                @Override public InputFile toInputFile() { return newInputFile(uri); }
+            };
+        }
+
+        @Override
+        public void deleteFile(String uri) {
+            try {
+                Files.deleteIfExists(local(uri));
+            } catch (IOException failure) {
+                throw new UncheckedIOException(failure);
+            }
+        }
+    }
+
+    private static void assertSignedRequests(List<Request> requests) {
+        assertThat(requests).allSatisfy(request -> {
+            assertThat(request.authorization()).startsWith("OSS4-HMAC-SHA256").contains(ACCESS, "cn-hangzhou");
+            assertThat(request.token()).isEqualTo(TOKEN);
+        });
+    }
+
+    static OssObjectStoreAccessorProvider provider(SSLContext tls) {
+        return new OssObjectStoreAccessorProvider(new StaticCredentialsProvider(ACCESS, "fixture-secret", TOKEN), tls);
+    }
+
+    static ObjectLocation location(OssVersionedObjectFixture wire) {
+        return ObjectLocation.forRoot("retained-iceberg", StorageType.OSS, ROOT, wire.endpoint(),
+                "cn-hangzhou", Map.of(), Map.of("path-style-access", "true"));
+    }
+
+    private static ExactObjectRevision upload(ObjectStoreAccessor accessor, ObjectLocation location,
+            String path, Path local) throws IOException {
+        try (var input = Files.newInputStream(local)) {
+            return accessor.putReservedRevision(location, path, input, Files.size(local), "application/octet-stream");
+        }
+    }
+
+    private static String replace(ObjectStoreAccessor accessor, ObjectLocation location, String path, Path local)
+            throws IOException {
+        try (var input = Files.newInputStream(local)) {
+            return accessor.put(location, path, input, Files.size(local), "application/octet-stream").immutableVersionId();
+        }
+    }
+
+    private static void writeParquet(Path path, long... ids) throws IOException {
+        try (var appender = Parquet.write(org.apache.iceberg.Files.localOutput(path.toFile())).schema(SCHEMA)
+                .createWriterFunc(GenericParquetWriter::create).build()) {
+            for (long id : ids) {
+                var row = GenericRecord.create(SCHEMA);
+                row.setField("id", id);
+                row.setField("label", "row-" + id);
+                appender.add(row);
+            }
+        }
+    }
+
+    private static ManifestFile writeManifest(Path path, long size, long rows, long snapshot) throws IOException {
+        var data = DataFiles.builder(SPEC).withPath(ROOT + "/" + DATA).withFormat("PARQUET")
+                .withFileSizeInBytes(size).withRecordCount(rows).build();
+        var writer = ManifestFiles.write(2, SPEC, manifestOutput(path), snapshot);
+        try (writer) {
+            writer.add(data, 1L);
+        }
+        return writer.toManifestFile();
+    }
+
+    private static OutputFile manifestOutput(Path path) {
+        var local = org.apache.iceberg.Files.localOutput(path.toFile());
+        return new OutputFile() {
+            @Override public PositionOutputStream create() { return local.create(); }
+            @Override public PositionOutputStream createOrOverwrite() { return local.createOrOverwrite(); }
+            @Override public String location() { return ROOT + "/" + MANIFEST; }
+            @Override public InputFile toInputFile() { return local.toInputFile(); }
+        };
+    }
+
+    private static OssVersionedObjectFixture versionedWire(SSLContext tls) throws IOException {
+        return new OssVersionedObjectFixture(tls, bytes -> {
+            var crc = new CRC64();
+            crc.update(bytes, 0, bytes.length);
+            return crc.getValue();
+        });
+    }
+}

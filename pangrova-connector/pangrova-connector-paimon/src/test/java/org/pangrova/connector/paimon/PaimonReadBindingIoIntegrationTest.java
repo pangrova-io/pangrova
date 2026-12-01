@@ -124,6 +124,7 @@ class PaimonReadBindingIoIntegrationTest {
             io.snapshotOpens = 0;
             io.snapshotExists = 0;
             assertThat(plan(splits, metadata, binding, session, constraint)).singleElement().satisfies(split -> {
+                assertThat(split.toDataSplit().getSourceId()).isEqualTo("audit.db.history");
                 assertThat(split.snapshotId()).isEqualTo(snapshotId);
                 assertThat(split.rowCount()).isEqualTo(1L);
             });

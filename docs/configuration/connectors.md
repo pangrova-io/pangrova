@@ -71,9 +71,21 @@ read/write and lifecycle qualification on its actual provider.
 
 | Table format | AWS S3 and certified S3-compatible stores | Alibaba Cloud OSS |
 | --- | --- | --- |
-| Iceberg | Scoped JDBC + official pinned Iceberg S3FileIO candidate; exact Native S3 binding. Real provider acceptance is open. Hadoop/REST object warehouse and vended credential paths are separate. | Pinned official scoped Iceberg OSSFileIO metadata candidate uses explicit V4 and region; local exact SDK wire tests pass. Public Native route, real provider read/write and exact retained lifecycle remain gated. |
-| Paimon | Official Paimon 1.4.1 S3 filesystem metadata plugin candidate with explicit warehouse and credentials; Native S3 binding exists, but public object-storage catalog admission remains gated until scoped client lifetime and same-revision remote commit/drain qualification. | Official Paimon 1.4.1 OSS metadata plugin candidate is separate from S3. Actual local SDK wire qualification proves the legacy V1 signer, not V4. Modern signing, client lifetime and Native execution must be corrected; public Native route is not admitted. |
-| Managed Lance | Explicit Native S3 binding with scoped Rust SDK storage and accepted snapshot publication components. End-to-end provider, exact retained membership and cleanup qualification remain open. | Upstream Lance documents native OSS storage options, but the pinned Pangrova Rust FFI binding and exact versioned Native object I/O admit only local/S3 today. OSS is not admitted. |
+| Iceberg | Scoped JDBC and official pinned Iceberg S3FileIO; private original Worker append receipts, exact retained closure and same-database pointer CAS are qualified in file-backed versioned-provider fixtures. Native S3 exists; real provider and packaged lifecycle acceptance remain open. Hadoop/REST object warehouses and vended credentials are separate. | Official pinned Iceberg metadata FileIO and shared OSS Java V2 provider use explicit V4 and region. Private retained closure and original issued Worker append receipts pass actual SDK/TLS and PostgreSQL integration, including an unknown write held without publication. Public Native admission, real cloud and reclamation remain gated. |
+| Paimon | Official Paimon 1.4.1 SDK and shared filesystem FileIO; private catalog CAS, retained append membership and historical reads pass file-backed versioned-provider fixtures. Native S3 exists; public object-storage catalog admission, real provider and distributed commit/drain qualification remain open. | Official Paimon 1.4.1 plus the shared OSS Java V2 provider pass actual V4 SDK/TLS and PostgreSQL integration for partitioned append, immutable receipts, historical reads and exact accepted replay. Native scans, public catalog admission, real cloud and reclamation remain gated. |
+| Managed Lance | Scoped Native Rust SDK S3 storage and accepted snapshot publication components; independent upstream local SDK fixtures do not attest remote object receipts. End-to-end provider, exact retained membership and cleanup qualification remain open. | Independent Java JNI 0.39.0 has an upstream native OSS provider, not the pinned managed writer. Its OSS endpoint/virtual-host behavior is separate from Pangrova's exact versioned Native SPI. The pinned Rust 0.20.0 route still rejects OSS; public admission is disabled. |
+
+The Java provider/format integration evidence above uses an isolated versioned
+HTTPS fixture or file-backed version semantics, not real cloud resources. The
+private Worker receipt and retained-read tests do not install a Native DWIO
+route. Private Paimon current metadata discovery also uses the shared filesystem
+provider with explicit OSS V4 signing, rather than the legacy Paimon Hadoop
+object loaders. It scopes namespace and schema discovery to one configured
+warehouse and opens each object by an observed immutable provider version.
+Current discovery is read-only; it does not establish accepted snapshot
+membership or authorize a catalog write. See the
+[private exact Worker qualification](../architecture/file-storage.md#private-exact-worker-source-qualification)
+for the SDK, write and read evidence and remaining boundaries.
 
 The FILE/Blob layer must also qualify direct S3 and OSS object version,
 checksum, bounded streaming, conditional publication and exact-version
@@ -313,7 +325,23 @@ The Paimon connector supports **filesystem** (default) and **REST** catalog mode
 | `warehouse` | string | `$TMPDIR/paimon-warehouse` | Yes (prod) | Root storage path for Paimon table data |
 | `temp-dir` | string | `$TMPDIR/paimon-temp` | No | Temporary directory for Paimon I/O operations |
 
-All other properties are passed through to Paimon Options (supporting S3, HDFS, OSS, etc.).
+Other properties are passed to Paimon Options for the admitted catalog mode.
+The public connector still rejects S3 and OSS object warehouses until scoped
+Native execution and the authoritative write/retention lifecycle are qualified.
+The private metadata discovery path is not a public connector mode.
+
+The `table$branches` metadata SELECT is qualified only with the official Paimon
+local filesystem branch manager and `LocalFileIO`, using absolute local file
+paths. The Coordinator streams the branch directory instead of materializing
+Paimon's unpaged directory inventory. It captures and rechecks at most 32,768
+entries per bounded pass and 16 MiB of exact UTF-8 identity evidence per selection.
+An over-budget or uncertain directory generation fails without returning a
+partial branch set.
+The selected directory identities remain pinned and produce the existing typed
+Native metadata-directory splits. Later additions do not change an already
+selected view, while a missing or changed pinned directory fails validation.
+This does not qualify `$branches` on object stores, REST catalogs or custom
+filesystem adapters.
 
 #### REST mode properties (`metastore: rest`)
 

@@ -100,6 +100,8 @@ final class PaimonRetainedPublicationTests {
     static void verifyAfterDrop(DataSource db, Held held) throws SQLException {
         var store = new JdbcPaimonRetainedPublications(db);
         assertThatThrownBy(() -> store.validate(held.version(), held.owner())).isInstanceOf(SecurityException.class);
+        assertThatThrownBy(() -> store.restore(held.version().reference(), held.owner()))
+                .isInstanceOf(SecurityException.class);
         store.revoke(held.version(), held.owner());
         store.revoke(held.version(), held.owner());
         try (var c = db.getConnection(); var mutate = c.prepareStatement("""

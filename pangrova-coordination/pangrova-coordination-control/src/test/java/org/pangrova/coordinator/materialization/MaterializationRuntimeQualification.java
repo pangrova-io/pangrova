@@ -1,0 +1,40 @@
+package org.pangrova.coordinator.materialization;
+
+/** Independent actual SDK/control-plane fixture cohorts, never public capabilities. */
+enum MaterializationRuntimeQualification {
+    NONE, FULL, AFFECTED_KEYS, BASE_ONLY, DURABLE_HOLDS,
+    DRAIN_LOCAL, DRAIN_RECOVERED, DRAIN_ZERO, DRAIN_REMOTE_ZERO,
+    DRAIN_JOURNAL_LOCAL, DRAIN_JOURNAL_RECOVERED, RELEASE_ZERO, RELEASE_JOURNAL_RECOVERED, SUSPENDED_DYNAMIC_READ, SUSPENDED_MV_READ,
+    PAUSED_REPLACEMENT_DIRECT, PAUSED_REPLACEMENT_RECOVERY, PAUSED_REPLACEMENT_STALE, SCHEDULE_CLAIM, SCHEDULE_CLAIM_RECOVERY;
+
+    boolean fullRuntime() { return this != NONE && !scheduledClaim() && !suspendedRead() && !pausedReplacement(); }
+
+    boolean affectedRuntime() { return this == AFFECTED_KEYS || this == BASE_ONLY || drainRuntime(); }
+
+    boolean drainRuntime() {
+        return this == DRAIN_LOCAL || this == DRAIN_RECOVERED || this == DRAIN_ZERO || this == DRAIN_REMOTE_ZERO
+                || journalOnly() || releaseRuntime();
+    }
+
+    boolean journalOnly() {
+        return this == DRAIN_JOURNAL_LOCAL || this == DRAIN_JOURNAL_RECOVERED || this == RELEASE_JOURNAL_RECOVERED;
+    }
+
+    boolean recovered() {
+        return this == DRAIN_RECOVERED || this == DRAIN_JOURNAL_RECOVERED || this == RELEASE_JOURNAL_RECOVERED;
+    }
+
+    boolean zeroTasks() { return this == DRAIN_ZERO || this == DRAIN_REMOTE_ZERO || this == RELEASE_ZERO; }
+
+    boolean releaseRuntime() { return this == RELEASE_ZERO || this == RELEASE_JOURNAL_RECOVERED; }
+
+    boolean pausedReplacement() {
+        return this == PAUSED_REPLACEMENT_DIRECT || this == PAUSED_REPLACEMENT_RECOVERY || this == PAUSED_REPLACEMENT_STALE;
+    }
+
+    boolean scheduledClaim() {
+        return this == SCHEDULE_CLAIM || this == SCHEDULE_CLAIM_RECOVERY;
+    }
+
+    boolean suspendedRead() { return this == SUSPENDED_DYNAMIC_READ || this == SUSPENDED_MV_READ; }
+}

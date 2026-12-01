@@ -43,7 +43,6 @@ final class S3ManagedMultipart {
     private static final String MIME = "application/octet-stream";
     private static final int HTTP_PRECONDITION_FAILED = 412;
     private static final int HTTP_SERVER_ERROR = 500;
-    private static final int HTTP_NOT_FOUND = 404;
     private final S3Client client;
     private final S3BlobStorage.Settings settings;
 
@@ -177,31 +176,13 @@ final class S3ManagedMultipart {
     void abort(String key, String uploadId) throws IOException {
         var abort = AbortMultipartUploadRequest.builder().bucket(settings.bucket()).key(key).uploadId(uploadId)
                 .overrideConfiguration(config -> config.addPlugin(S3BlobStorage::withoutHiddenPayloadRetries));
-        var list = ListPartsRequest.builder().bucket(settings.bucket()).key(key).uploadId(uploadId).maxParts(1);
+        var list = ListPartsRequest.builder().bucket(settings.bucket()).key(key).uploadId(uploadId).maxParts(1)
+                .overrideConfiguration(config -> config.addPlugin(S3BlobStorage::withoutHiddenPayloadRetries));
         if (!settings.expectedBucketOwner().isEmpty()) {
             abort.expectedBucketOwner(settings.expectedBucketOwner());
             list.expectedBucketOwner(settings.expectedBucketOwner());
         }
-        try {
-            S3MultipartOperations.abort(client, abort.build());
-        } catch (S3Exception failure) {
-            if (!noSuchUpload(failure)) throw new IOException("Managed multipart abort unknown", failure);
-        } catch (SdkException failure) {
-            throw new IOException("Managed multipart abort unknown", failure);
-        }
-        try {
-            client.listParts(list.build());
-            throw new IOException("Managed multipart upload remains present after abort");
-        } catch (S3Exception failure) {
-            if (!noSuchUpload(failure)) throw new IOException("Managed multipart absence unknown", failure);
-        } catch (SdkException failure) {
-            throw new IOException("Managed multipart absence unknown", failure);
-        }
-    }
-
-    private static boolean noSuchUpload(S3Exception failure) {
-        return failure.statusCode() == HTTP_NOT_FOUND && failure.awsErrorDetails() != null
-                && "NoSuchUpload".equals(failure.awsErrorDetails().errorCode());
+        S3ManagedMultipartAbort.requireAbsent(client, abort.build(), list.build());
     }
 
     /** A seekable bounded local part; no part-sized buffer or whole staged object allocation. */

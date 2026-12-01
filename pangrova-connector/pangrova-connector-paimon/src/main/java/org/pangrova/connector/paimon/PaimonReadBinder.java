@@ -75,7 +75,9 @@ final class PaimonReadBinder {
     }
 
     static void validate(Catalog catalog, ConnectorReadSelection binding) {
-        var handle = (PaimonTableHandle) binding.handle();
+        if (!(binding.handle() instanceof PaimonTableHandle handle)) {
+            throw new IllegalArgumentException("Ordinary Paimon reads require a catalog-selected SDK handle");
+        }
         var table = load(catalog, handle);
         var snapshot = binding.state() == ReadSnapshotState.EMPTY
                 ? null : selectedSnapshot(table, handle);
@@ -139,7 +141,7 @@ final class PaimonReadBinder {
         }
     }
 
-    private static FileStoreTable load(Catalog catalog, PaimonTableHandle handle) {
+    static FileStoreTable load(Catalog catalog, PaimonTableHandle handle) {
         try {
             var table = PaimonTableIdentity.loadPhysical(catalog, handle.schemaName(), handle.tableName());
             if (!(table instanceof FileStoreTable fileStore)) {
@@ -153,7 +155,7 @@ final class PaimonReadBinder {
         }
     }
 
-    private static String identity(FileStoreTable table, Snapshot snapshot) {
+    static String identity(FileStoreTable table, Snapshot snapshot) {
         // The SDK may synthesize uuid() from name and earliest schema time. It is
         // additional evidence, not a replacement for the actual manifest identity.
         return Sha256Digests.sha256Hex(table.uuid() + "\0" + table.location() + "\0"

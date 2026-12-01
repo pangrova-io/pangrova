@@ -469,7 +469,6 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
                         }
                     }
                     if (nativeIndexBuildService != null && stillLeader.getAsBoolean()) {
-                        nativeIndexBuildService.adoptLegacySnapshotPins(stillLeader);
                         if (stillLeader.getAsBoolean()) {
                             nativeIndexBuildService.recoverUnboundSnapshotPins(stillLeader);
                         }

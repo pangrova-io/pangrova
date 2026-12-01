@@ -647,20 +647,14 @@ public class AstBuilder extends PangrovaSqlBaseVisitor<Object> {
         var ss = ctx.setSession();
         String property;
         if (ss.propertyNameStr != null) {
-            // SET 'dotted.key' = value — string literal as property name
-            String raw = ss.propertyNameStr.getText();
-            property = (raw.startsWith("'") && raw.endsWith("'"))
-                    ? raw.substring(1, raw.length() - 1) : raw;
+            property = AstDdlDmlBuilder.stripQuotes(ss.propertyNameStr.getText());
         } else {
             property = ss.propertyName.identifier().stream()
                     .map(this::extractIdentifierText).collect(java.util.stream.Collectors.joining("."));
         }
-        String value = ss.value.getText();
-        // Strip surrounding quotes if present
-        if (value.startsWith("'") && value.endsWith("'")) {
-            value = value.substring(1, value.length() - 1);
-        }
-        return new org.pangrova.parser.api.ast.SetSessionStatement(property, value);
+        boolean stringLiteral = ss.value instanceof PangrovaSqlParser.StringLiteralContext;
+        String value = stringLiteral ? AstDdlDmlBuilder.stripQuotes(ss.value.getText()) : ss.value.getText();
+        return new org.pangrova.parser.api.ast.SetSessionStatement(property, value, stringLiteral);
     }
 
     @Override

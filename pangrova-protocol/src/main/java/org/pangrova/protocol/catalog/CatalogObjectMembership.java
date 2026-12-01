@@ -1,6 +1,7 @@
 package org.pangrova.protocol.catalog;
 
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.file.ExactObjectRevision;
 
 import java.net.URI;
 import java.nio.ByteBuffer;
@@ -9,6 +10,7 @@ import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.Iterator;
+import java.util.Locale;
 import java.util.Objects;
 
 /**
@@ -20,10 +22,12 @@ public final class CatalogObjectMembership {
     private static final int MAX_TEXT = 8192;
     private final Scope scope;
     private final String digest;
+    private final long objectCount;
 
-    private CatalogObjectMembership(Scope scope, String digest) {
+    private CatalogObjectMembership(Scope scope, String digest, long objectCount) {
         this.scope = scope;
         this.digest = digest;
+        this.objectCount = objectCount;
     }
 
     /** Immutable storage deployment identity, excluding renewable credentials, and one exact table directory. */
@@ -56,10 +60,45 @@ public final class CatalogObjectMembership {
         }
     }
 
+    /**
+     * Provider-neutral typed receipt from the shared filesystem SPI plus independently observed content digest.
+     * This adapter validates identities without reading either provider, and confers no publication or deletion right.
+     */
+    public record ExactReceipt(String uri, ExactObjectRevision revision, String sha256) {
+        public ExactReceipt {
+            bytes(uri);
+            Objects.requireNonNull(revision);
+            if (!Sha256Digests.isSha256Hex(sha256)) {
+                throw new IllegalArgumentException("Exact object receipt requires an independent content digest");
+            }
+        }
+
+        /** Convert to the existing canonical v1 membership row only within the exact original storage route. */
+        public Receipt toMembershipReceipt(Scope scope) {
+            String provider = revision.provider().name().toLowerCase(Locale.ROOT);
+            CatalogObjectScope.object(provider, scope.tableRoot(), uri);
+            if (!Sha256Digests.equalSha256(scope.namespaceId(), revision.scopeSha256())
+                    || !("/" + revision.objectKey()).equals(URI.create(uri).getRawPath())) {
+                throw new IllegalArgumentException("Exact object receipt differs from its original route or key");
+            }
+            return new Receipt(scope.namespaceId(), uri, revision.versionId(), revision.sizeBytes(), sha256);
+        }
+    }
+
     /** Only reveal the seal for the same authority and root that supplied the admitted rows. */
     public String digest(Scope expected) {
-        if (!scope.equals(expected)) throw new IllegalArgumentException("Membership belongs to another namespace");
+        requireScope(expected);
         return digest;
+    }
+
+    /** Count of the actual verified stream, not a caller-reported count. */
+    public long objectCount(Scope expected) {
+        requireScope(expected);
+        return objectCount;
+    }
+
+    private void requireScope(Scope expected) {
+        if (!scope.equals(expected)) throw new IllegalArgumentException("Membership belongs to another namespace");
     }
 
     /**
@@ -69,6 +108,16 @@ public final class CatalogObjectMembership {
      */
     public static CatalogObjectMembership verify(Scope scope, Iterator<Required> selected, Iterator<Receipt> trusted) {
         return consume(scope, Objects.requireNonNull(selected), trusted);
+    }
+
+    /** Same canonical digest as v1, with no loss of validation at the typed provider receipt boundary. */
+    public static CatalogObjectMembership verifyExact(Scope scope, Iterator<Required> selected,
+            Iterator<ExactReceipt> trusted) {
+        Objects.requireNonNull(trusted);
+        return verify(scope, selected, new Iterator<Receipt>() {
+            @Override public boolean hasNext() { return trusted.hasNext(); }
+            @Override public Receipt next() { return trusted.next().toMembershipReceipt(scope); }
+        });
     }
 
     /** Recompute the digest of rows retained by the catalog, not a substitute for format closure discovery. */
@@ -85,6 +134,7 @@ public final class CatalogObjectMembership {
         field(hash, bytes(scope.namespaceId()));
         field(hash, bytes(scope.tableRoot()));
         byte[] previous = null;
+        long count = 0;
         while (trusted.hasNext()) {
             if (selected != null && !selected.hasNext()) {
                 throw new IllegalArgumentException("Unselected immutable object receipts");
@@ -104,11 +154,12 @@ public final class CatalogObjectMembership {
             hash.update(ByteBuffer.allocate(Long.BYTES).putLong(member.bytes()).array());
             hash.update(HexFormat.of().parseHex(member.sha256()));
             previous = path;
+            count = Math.addExact(count, 1);
         }
         if (selected != null && selected.hasNext()) {
             throw new IllegalArgumentException("Missing immutable object receipt");
         }
-        return new CatalogObjectMembership(scope, HexFormat.of().formatHex(hash.digest()));
+        return new CatalogObjectMembership(scope, HexFormat.of().formatHex(hash.digest()), count);
     }
 
     private static byte[] bytes(String text) {

@@ -384,6 +384,22 @@ class AstToSqlNodeConverterTest {
     }
 
     @Test
+    void extendedDescribeAddsAnExplicitBooleanOperandOnlyWhenRequested() {
+        var factory = new PangrovaParserFactory();
+        var plain = (SqlCall) factory.parseToSqlNode("DESCRIBE TABLE lake.db.orders");
+        var extended = (SqlCall) factory.parseToSqlNode("DESCRIBE TABLE lake.db.orders EXTENDED");
+        var decorated = (SqlCall) factory.parseToSqlNode("DESCRIBE lake.db.orders$snapshots EXTENDED");
+        assertThat(plain.getOperator()).isEqualTo(extended.getOperator());
+        assertThat(plain.getOperandList()).hasSize(1);
+        assertThat(extended.getOperandList()).hasSize(2);
+        assertThat(((SqlIdentifier) extended.operand(0)).names).containsExactly("lake", "db", "orders");
+        assertThat(((org.apache.calcite.sql.SqlLiteral) extended.operand(1)).booleanValue()).isTrue();
+        assertThat(decorated.getOperandList()).hasSize(3);
+        assertThat(((SqlCharStringLiteral) decorated.operand(1)).getNlsString().getValue()).isEqualTo("snapshots");
+        assertThat(((org.apache.calcite.sql.SqlLiteral) decorated.operand(2)).booleanValue()).isTrue();
+    }
+
+    @Test
     void describePreservesPhysicalIdentitySeparatelyFromMetadataKind() {
         var factory = new PangrovaParserFactory();
         var literal = (SqlCall) factory.parseToSqlNode("DESCRIBE lake.db.\"orders$snapshots\"");

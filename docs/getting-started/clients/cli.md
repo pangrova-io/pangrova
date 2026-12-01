@@ -35,6 +35,13 @@ bin/pangrova-cli.sh --host localhost --port 8080
 | `--file <path>` | — | Execute one complete SQL statement from a UTF-8 file; failures exit nonzero |
 | `--output <path>` | stdout | Write batch results to a new file; requires `--file` |
 | `--execution-receipt <path>` | — | Write a new JSON execution receipt after consuming results and confirming FINISHED; requires `--file` |
+| `--sql-session-action <open/head/receipt/close>` | — | Execute one standalone durable session lifecycle operation; incompatible with SQL batch options |
+| `--sql-session-id <uuid>` | — | Exact session identity for head/receipt/close or selected SQL batch |
+| `--sql-session-revision <revision>` | — | Exact durable revision for selected SQL batch; requires `--file`, session ID and key |
+| `--idempotency-key <key>` | — | Retained caller key for session open or selected SQL batch |
+| `--sql-session-lifetime-ms <integer>` | — | Open-only lifetime, 1,000 through 86,400,000 milliseconds |
+| `--query-id <uuid>` | — | Accepted SET query identity, receipt action only |
+| `--timezone <zone>` / `--locale <tag>` | — | Optional timezone ID and BCP 47 locale, session open only |
 | `--query-timeout <duration>` | `30m` | Query deadline for status and result reads (for example `30s`, `5m`, `1h`) |
 | `--token <token>` | — | Bearer authentication; mutually exclusive with user/password |
 | `--token-env <name>` | — | Read a Bearer token from an existing environment variable; mutually exclusive with other credential sources |
@@ -43,6 +50,12 @@ bin/pangrova-cli.sh --host localhost --port 8080
 | `--ssl-trust-store <path>` / `--ssl-trust-store-password <password>` | — | JKS/PKCS12 trust-store settings for REST HTTPS only |
 | `--result-tls-root-ca <path>` | — | PEM result-channel trust roots; requires the actual endpoint to advertise TLS |
 | `--result-tls-certificate-chain <path>` / `--result-tls-private-key <path>` | — | PEM client certificate and key for result-channel mutual TLS; both and explicit result trust roots are required |
+| `--stage-import-action <submit/status/sources/cancel/await>` | — | Execute one standalone authorized Stage lifecycle action |
+| `--stage-import-request <path>` | — | Submit-only canonical bounded JSON request file |
+| `--stage-import-id <uuid>` | — | Exact Stage job identity for status, sources, cancellation or await |
+| `--stage-source-offset <integer>` | 0 | Sources-only page offset |
+| `--stage-source-limit <integer>` | 64 | Sources-only page size, 1 through 128 |
+| `--stage-import-timeout <duration>` | — | Await-only explicit deadline, without implicit cancellation |
 
 Result-channel PEM settings are independent of REST trust stores and do not
 change the REST URL scheme. Certificate and hostname verification remain enabled;
@@ -99,6 +112,100 @@ detects terminal width, with `COLUMNS` as an optional override. Below 80 columns
 the CLI switches to a compact wordmark. Color is disabled automatically for
 piped or redirected output and whenever `NO_COLOR` is set; `TERM=dumb` also
 disables it.
+
+### Durable SQL session lifecycle
+
+A Coordinator with the [durable Session prerequisites](../../sql-reference/session.md)
+supports four standalone lifecycle actions. Supply the existing REST connection,
+TLS and authentication options. For example, with a configured token environment
+variable:
+
+```bash
+bin/pangrova-cli.sh --host coordinator.example --port 443 --ssl true \
+  --token-env PANGROVA_TOKEN --sql-session-action open \
+  --catalog warehouse --schema sales --timezone UTC --locale zh-CN \
+  --sql-session-lifetime-ms 300000 --idempotency-key open-sales-job
+```
+
+Open emits the server's revision-zero JSON receipt to stdout. Retain the exact key
+and request after an uncertain response. Use the actual returned session UUID, and
+the accepted SET query UUID for a specific assignment receipt:
+
+```bash
+bin/pangrova-cli.sh --host coordinator.example --port 443 --ssl true \
+  --token-env PANGROVA_TOKEN --sql-session-action head --sql-session-id "$SESSION_ID"
+
+bin/pangrova-cli.sh --host coordinator.example --port 443 --ssl true \
+  --token-env PANGROVA_TOKEN --sql-session-action receipt \
+  --sql-session-id "$SESSION_ID" --query-id "$SET_QUERY_ID"
+
+bin/pangrova-cli.sh --host coordinator.example --port 443 --ssl true \
+  --token-env PANGROVA_TOKEN --sql-session-action close --sql-session-id "$SESSION_ID"
+```
+
+Head and receipt emit the corresponding server JSON revision. Close emits a
+client acknowledgement with `session_id` and `closed: true` only after the
+server confirms HTTP 204. Invalid options, HTTP or protocol errors, and output
+failures exit nonzero. Lifecycle actions do not open a shell, submit SQL, select
+a revision, or automatically advance it. They cannot be combined with SQL batch
+or result-channel options; selected batch remains a separate explicit operation.
+
+### Durable Stage import lifecycle
+
+The CLI borrows the same authorized Stage job API as the Java and Python SDKs.
+Submit an explicit JSON file with caller-retained UUIDs and one canonical
+source selection. Current discovery uses `DISCOVER_CURRENT` with null
+expectations; `EXPECTED_EXACT` requires each actual immutable version ID and
+size. The CLI does not infer, upload, or substitute source objects.
+
+```json
+{
+  "importId": "11111111-1111-1111-1111-111111111111",
+  "stageId": "22222222-2222-2222-2222-222222222222",
+  "destinationTableId": "33333333-3333-3333-3333-333333333333",
+  "selection": {
+    "mode": "DISCOVER_CURRENT",
+    "sources": [
+      {"relativePath": "images/example.jpg", "immutableVersionId": null, "sizeBytes": null}
+    ]
+  }
+}
+```
+
+Replace the illustrative IDs with the actual authorized identifiers and save
+the exact request as `stage-request.json`. A bounded regular UTF-8 JSON control
+file is decoded with the same shared request model, never as media payload.
+
+```bash
+bin/pangrova-cli.sh --host coordinator.example --port 443 --ssl true \
+  --token-env PANGROVA_TOKEN --stage-import-action submit \
+  --stage-import-request stage-request.json
+
+bin/pangrova-cli.sh --host coordinator.example --port 443 --ssl true \
+  --token-env PANGROVA_TOKEN --stage-import-action status --stage-import-id "$IMPORT_ID"
+
+bin/pangrova-cli.sh --host coordinator.example --port 443 --ssl true \
+  --token-env PANGROVA_TOKEN --stage-import-action sources --stage-import-id "$IMPORT_ID" \
+  --stage-source-offset 0 --stage-source-limit 64
+
+bin/pangrova-cli.sh --host coordinator.example --port 443 --ssl true \
+  --token-env PANGROVA_TOKEN --stage-import-action cancel --stage-import-id "$IMPORT_ID"
+
+bin/pangrova-cli.sh --host coordinator.example --port 443 --ssl true \
+  --token-env PANGROVA_TOKEN --stage-import-action await --stage-import-id "$IMPORT_ID" \
+  --stage-import-timeout 10m
+```
+
+Each action outputs the exact typed server receipt as JSON, without opening
+a SQL shell. Source observations return one bounded page (maximum 128),
+including its next offset and observed discovery rejection code when present;
+follow the returned continuation explicitly. Cancellation records intent,
+not physical drain. Status and source actions report actual observed state,
+even when a job failed. Await exits zero only for `PUBLISHED`; `FAILED` or
+`ABORTED` emits its terminal receipt and exits nonzero. A timeout does not
+cancel or retry the import. Invalid/incompatible options and transport/output
+failures exit nonzero. Keep the original request and UUID for explicit recovery
+after an uncertain submission.
 
 ### Script Mode
 

@@ -127,17 +127,20 @@ public final class RetrievalFanOutPlanBinder {
     /** Schema transported through the singleton exchange after source tagging. */
     public static NamedStruct candidateSchema(RetrievalTopKSpec binding) {
         try {
-            NamedStruct schema = NamedStruct.parseFrom(binding.candidateSchema());
-            return schema.toBuilder()
-                    .addNames(sourceFieldName(schema))
-                    .setStruct(schema.getStruct().toBuilder().addTypes(
-                            Type.newBuilder().setString(Type.String.newBuilder()
-                                    .setNullability(Type.Nullability
-                                            .NULLABILITY_REQUIRED))))
-                    .build();
+            return candidateSchema(NamedStruct.parseFrom(binding.candidateSchema()));
         } catch (InvalidProtocolBufferException failure) {
             throw new IllegalArgumentException("invalid fan-out candidate schema", failure);
         }
+    }
+
+    /** Appends the sole canonical internal source tag to a producer candidate schema. */
+    public static NamedStruct candidateSchema(NamedStruct schema) {
+        return schema.toBuilder()
+                .addNames(sourceFieldName(schema))
+                .setStruct(schema.getStruct().toBuilder().addTypes(
+                        Type.newBuilder().setString(Type.String.newBuilder()
+                                .setNullability(Type.Nullability.NULLABILITY_REQUIRED))))
+                .build();
     }
 
     /**
@@ -316,7 +319,8 @@ public final class RetrievalFanOutPlanBinder {
                 throw new IllegalArgumentException(
                         "hybrid BM25 retrieval requires a projected score field");
             }
-            Bm25Call match = findPositiveMatch(candidate.getProject().getInput());
+            Rel scoreInput = candidate.getProject().getInput();
+            Bm25Call match = findPositiveMatch(scoreInput, SubstraitRelationLayout.describeTree(scoreInput));
             String query = binding.invocationOptions().stream()
                     .filter(option -> option.getName().equals("query_text"))
                     .map(option -> option.getValue().getStringValue())
@@ -333,7 +337,7 @@ public final class RetrievalFanOutPlanBinder {
                     Expression.ScalarFunction.newBuilder()
                             .setFunctionReference(bm25FunctionAnchor)
                             .addArguments(io.substrait.proto.FunctionArgument.newBuilder()
-                                    .setValue(match.column()))
+                                    .setValue(fieldReference(match.column())))
                             .addArguments(io.substrait.proto.FunctionArgument.newBuilder()
                                     .setValue(Expression.newBuilder().setLiteral(
                                             Expression.Literal.newBuilder()
@@ -345,20 +349,41 @@ public final class RetrievalFanOutPlanBinder {
                             scoreExpression, score)).build();
         }
 
-        private Bm25Call findPositiveMatch(Rel relation) {
+        private Bm25Call findPositiveMatch(Rel relation, SubstraitRelationLayout.LayoutTree layouts) {
+            Bm25Call match;
             if (relation.hasFilter()) {
-                Bm25Call found = findPositiveMatch(
-                        relation.getFilter().getCondition());
-                if (found != null) {
-                    return found;
+                match = findPositiveMatch(relation.getFilter().getCondition());
+                if (match == null) {
+                    match = findPositiveMatch(relation.getFilter().getInput(), layouts);
                 }
-                return findPositiveMatch(relation.getFilter().getInput());
+            } else if (relation.hasProject()) {
+                match = findPositiveMatch(relation.getProject().getInput(), layouts);
+            } else {
+                throw new IllegalArgumentException(
+                        "BM25 fan-out requires MATCH as a positive conjunct");
             }
-            if (relation.hasProject()) {
-                return findPositiveMatch(relation.getProject().getInput());
+            // MATCH is expressed in its filter's input coordinate system.
+            // Each enclosing unary relation must expose the same unmodified
+            // source field in its output, including explicit emit mappings.
+            return new Bm25Call(projectedMatchColumn(relation, layouts.layout(relation), match.column()),
+                    match.queryText());
+        }
+
+        private static int projectedMatchColumn(Rel relation, SubstraitRelationLayout.RelationLayout layout,
+                                                int inputColumn) {
+            int inputFields = layout.expressionSchema().getStruct().getTypesCount();
+            if (inputColumn < 0 || inputColumn >= inputFields) {
+                throw new IllegalArgumentException("MATCH source column is out of bounds");
             }
-            throw new IllegalArgumentException(
-                    "BM25 fan-out requires MATCH as a positive conjunct");
+            for (int output = 0; output < layout.outputMapping().size(); output++) {
+                int direct = layout.outputMapping().get(output);
+                if (direct == inputColumn || (relation.hasProject() && direct >= inputFields
+                        && SubstraitFieldReference.directFieldIndex(
+                                relation.getProject().getExpressions(direct - inputFields)) == inputColumn)) {
+                    return output;
+                }
+            }
+            throw new IllegalArgumentException("BM25 fan-out requires the unmodified MATCH source column");
         }
 
         private Bm25Call findPositiveMatch(Expression expression) {
@@ -384,11 +409,13 @@ public final class RetrievalFanOutPlanBinder {
             }
             Expression column = scalar.getArguments(0).getValue();
             Expression query = scalar.getArguments(1).getValue();
-            if (!query.hasLiteral() || !query.getLiteral().hasString()) {
+            int sourceColumn = SubstraitFieldReference.directFieldIndex(column);
+            if (sourceColumn < 0 || !query.hasLiteral() || !query.getLiteral().hasString()
+                    || query.getLiteral().getString().isBlank()) {
                 throw new IllegalArgumentException(
-                        "MATCH fan-out query must be a string literal");
+                        "MATCH fan-out requires a direct source column and non-empty literal query");
             }
-            return new Bm25Call(column, query.getLiteral().getString());
+            return new Bm25Call(sourceColumn, query.getLiteral().getString());
         }
 
         private Bm25Call findPositiveMatchInArguments(Expression.ScalarFunction scalar) {
@@ -478,5 +505,5 @@ public final class RetrievalFanOutPlanBinder {
         }
     }
 
-    private record Bm25Call(Expression column, String queryText) {}
+    private record Bm25Call(int column, String queryText) {}
 }

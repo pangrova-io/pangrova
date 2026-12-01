@@ -7,7 +7,6 @@ import org.pangrova.metadata.api.catalog.CatalogDeploymentIdentity;
 
 import static org.pangrova.metadata.testinfra.TableStoreFixtures.memoryTableStores;
 
-
 import org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver;
 import org.pangrova.indexing.strategy.IndexEngineRegistry;
 import org.pangrova.indexing.build.IndexBuildContext;
@@ -228,12 +227,12 @@ class IndexCommitHandlerLeaderGateTest {
                 new org.pangrova.coordinator.indexing.ddl.IndexBuildServices(
                         buildCoordinator, null),
                 resolver);
-        var handler = new IndexCommitHandler(
+        var commitHandler = new IndexCommitHandler(
                 deps, null, leaderElection, 8);
         // F-COORD-FEAT-07: wire poller to handler's processTableCommit so the
         // end-to-end path (onCommit → commit log → poller → processing) works.
-        var poller = new CommitLogPoller(deps, leaderElection, 16, handler::processTableCommit);
-        return new TestEnv(handler, poller, store);
+        var commitPoller = new CommitLogPoller(deps, leaderElection, 16, commitHandler::processTableCommit);
+        return new TestEnv(commitHandler, commitPoller, store);
     }
 
     record TestEnv(IndexCommitHandler handler, CommitLogPoller poller, TrackingMetadataStore store) {}
@@ -340,11 +339,9 @@ class IndexCommitHandlerLeaderGateTest {
         @Override public List<IndexFileMapping> getIndexFileMappings(String id) {
             return List.of();
         }
-        @Override public Map<String, Map<String, String>> batchGetIndexFileMappings(
-                List<String> ids, List<String> paths) { return Map.of(); }
+
         @Override public void removeIndexFileMapping(String id, String path) {}
-        @Override public List<String> filterUnindexedFiles(
-                String id, List<String> paths) { return List.of(); }
+
         @Override public void markOrphanedByDataFiles(
                 String id, List<String> paths) {}
         @Override public List<IndexFileMapping> listStaleFileMappings(long ms) {
@@ -412,6 +409,7 @@ class IndexCommitHandlerLeaderGateTest {
         }
 
         private final CatalogDescriptor descriptor;
+
         StubCatalogDeployments(CatalogDescriptor d) { this.descriptor = d; }
 
         @Override public void saveCatalogDescriptor(CatalogDescriptor d) {}

@@ -2,13 +2,15 @@ package org.pangrova.persistence.file.api.importing;
 
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.file.RelativeObjectPath;
+import org.pangrova.common.file.StageDiscoveryFailureCode;
+import org.pangrova.common.file.StageSourceSelection;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.file.api.importing.StageImportRows;
 import org.pangrova.security.api.identity.UserIdentity;
 
 import java.time.Instant;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -21,6 +23,8 @@ public interface StageImportJobStore {
     Job submit(Submission submission, UserIdentity identity);
     /** Resolve only the submitting tenant and principal; callers revalidate current access. */
     Optional<Job> find(UUID importId, String tenantId, String principal);
+    /** A bounded page of positive observations from one consistent metadata snapshot; no execution admission. */
+    Optional<SourcePage> sources(UUID importId, String tenantId, String principal, int offset, int limit);
     /** Persist cancellation intent; it is not proof of physical drain. */
     Job cancel(UUID importId, String tenantId, UserIdentity identity);
     /** Bounded durable runnable jobs; ownership comes from the existing execution authority. */
@@ -29,6 +33,8 @@ public interface StageImportJobStore {
     Job owned(UUID importId, ExecutionAnchor anchor);
     /** Persist a single exact HEAD result without replacing an earlier checkpoint. */
     Job discover(UUID importId, StageImportManifest.Source source, ExecutionAnchor anchor);
+    /** Retains an actual mismatching immutable HEAD before any physical work; not an absence or drain proof. */
+    Job rejectDiscovery(UUID importId, StageImportManifest.Source observed, ExecutionAnchor anchor);
     /** Freeze discovery time and immutable manifest before V160 seal. */
     Job sealDiscovery(UUID importId, ExecutionAnchor anchor);
     /** Durably reserves exact bound child submission only while cancellation is absent. */
@@ -37,6 +43,84 @@ public interface StageImportJobStore {
     Job finish(UUID importId, Terminal terminal, ExecutionAnchor anchor);
     /** Defer a temporarily blocked job without losing its immutable progress. */
     void defer(UUID importId, ExecutionAnchor anchor);
+
+    int MAX_PAGE_SOURCES = 128;
+
+    static void requirePage(int offset, int limit) {
+        if (offset < 0 || offset > StageImportManifest.MAX_SOURCES || limit < 1 || limit > MAX_PAGE_SOURCES) {
+            throw new IllegalArgumentException("Invalid Stage source page bounds");
+        }
+    }
+
+    /** Highest positively observed checkpoint, independent of cancellation and final job status. */
+    enum SourcePhase { DISCOVERY_PENDING, DISCOVERED, PREPARED, VERIFIED, JOINED, PUBLISHED }
+
+    /** Only logical source metadata; never a physical URI, provider version, grant or bearer. */
+    record SourceObservation(int ordinal, String relativePath, SourcePhase phase,
+            String sourceSha256, Long sizeBytes, String contentSha256, String mimeType,
+            StageDiscoveryFailureCode discoveryFailureCode) {
+        public SourceObservation {
+            if (ordinal < 0 || ordinal >= StageImportManifest.MAX_SOURCES) {
+                throw new IllegalArgumentException("Invalid Stage source ordinal");
+            }
+            RelativeObjectPath.require(relativePath);
+            Objects.requireNonNull(phase);
+            requireDiscovery(phase, sourceSha256, sizeBytes, discoveryFailureCode);
+            requireContent(phase, contentSha256, mimeType);
+        }
+
+        private static void requireDiscovery(SourcePhase phase, String digest, Long size,
+                StageDiscoveryFailureCode rejection) {
+            boolean discovered = phase != SourcePhase.DISCOVERY_PENDING;
+            if (discovered && rejection != null) {
+                throw new IllegalArgumentException("A discovered source cannot have a discovery rejection");
+            }
+            if (discovered ? !Sha256Digests.isSha256Hex(digest) || size == null || size < 0
+                    : digest != null || size != null) {
+                throw new IllegalArgumentException("Stage source metadata differs from its discovery checkpoint");
+            }
+        }
+
+        private static void requireContent(SourcePhase phase, String digest, String type) {
+            boolean verified = phase == SourcePhase.VERIFIED || phase == SourcePhase.JOINED
+                    || phase == SourcePhase.PUBLISHED;
+            if (verified ? !Sha256Digests.isSha256Hex(digest) || type == null || type.isBlank()
+                    : digest != null || type != null) {
+                throw new IllegalArgumentException("Stage content metadata requires verified bytes");
+            }
+        }
+    }
+
+    record SourcePage(Job job, int offset, List<SourceObservation> sources) {
+        public SourcePage {
+            Objects.requireNonNull(job);
+            sources = List.copyOf(sources);
+            var paths = job.submission().relativePaths();
+            int total = paths.size();
+            if (offset < 0 || offset > total || sources.size() > MAX_PAGE_SOURCES
+                    || sources.size() > total - offset || sources.isEmpty() && offset != total) {
+                throw new IllegalArgumentException("Invalid Stage source page");
+            }
+            boolean published = job.terminal().filter(value -> value == Terminal.PUBLISHED).isPresent();
+            for (int index = 0; index < sources.size(); index++) {
+                var entry = sources.get(index);
+                int ordinal = offset + index;
+                if (entry.ordinal() != ordinal || !entry.relativePath().equals(paths.get(ordinal))
+                        || (entry.phase() == SourcePhase.PUBLISHED) != published
+                        || !Objects.equals(entry.discoveryFailureCode(), job.discoveryFailure(entry.relativePath()))) {
+                    throw new IllegalArgumentException("Stage source page differs from its exact job observation");
+                }
+            }
+        }
+
+        @Override
+        public List<SourceObservation> sources() { return List.copyOf(sources); }
+
+        public Integer nextOffset() {
+            int next = offset + sources.size();
+            return next == job.submission().relativePaths().size() ? null : next;
+        }
+    }
 
     enum Terminal { PUBLISHED, ABORTED }
 
@@ -52,7 +136,7 @@ public interface StageImportJobStore {
     /** Persist only current immutable scope, never credentials, bearer tokens or login claims. */
     record Submission(UUID importId, String tenantId, String principal, UUID stageId, Instant stageRevision,
                       String profileName, UUID profileIncarnation, long profileRevision,
-                      Destination destination, String backendSha256, List<String> relativePaths) {
+                      Destination destination, String backendSha256, StageSourceSelection selection) {
         public Submission {
             Objects.requireNonNull(importId);
             Objects.requireNonNull(stageId);
@@ -63,29 +147,35 @@ public interface StageImportJobStore {
             if (profileRevision <= 0 || !Sha256Digests.isSha256Hex(backendSha256)) {
                 throw new IllegalArgumentException("Invalid Stage storage scope");
             }
-            if (relativePaths.isEmpty() || relativePaths.size() > StageImportManifest.MAX_SOURCES) {
-                throw new IllegalArgumentException("Stage import needs distinct bounded explicit paths");
-            }
-            var sortedPaths = new ArrayList<>(relativePaths);
-            sortedPaths.sort(String::compareTo);
-            relativePaths = List.copyOf(sortedPaths);
-            if (relativePaths.stream().distinct().count() != relativePaths.size()) {
-                throw new IllegalArgumentException("Stage import needs distinct bounded explicit paths");
-            }
-            relativePaths.forEach(StageImportManifest::requirePath);
+            Objects.requireNonNull(selection, "Stage source selection");
         }
 
-        /** The durable intent never lends a caller a mutable view of its canonical path set. */
-        @Override
-        public List<String> relativePaths() { return List.copyOf(relativePaths); }
+        /** Derived execution view; the durable selection is the sole source of request identity. */
+        public List<String> relativePaths() { return selection.relativePaths(); }
+
+        public Optional<StageSourceSelection.Source> expectation(String path) {
+            var requested = selection.requireSource(path);
+            return selection.mode() == StageSourceSelection.Mode.EXPECTED_EXACT
+                    ? Optional.of(requested) : Optional.empty();
+        }
+
+        /** Checks the caller's requested precondition, never establishes observed identity. */
+        public boolean matchesExpectedSource(StageImportManifest.Source observed) {
+            return expectation(observed.relativePath()).map(expected ->
+                    expected.immutableVersionId().equals(observed.immutableVersion())
+                            && expected.sizeBytes().longValue() == observed.sizeBytes()).orElse(true);
+        }
 
         public String executionId() { return "stage-import:" + importId; }
 
         /** Freezes the complete exact discovery set without substituting source paths. */
         public StageImportManifest manifest(Instant discoveredAt, List<StageImportManifest.Source> sources) {
             if (!sources.stream().map(StageImportManifest.Source::relativePath).sorted().toList()
-                    .equals(relativePaths)) {
+                    .equals(relativePaths())) {
                 throw new IllegalArgumentException("Discovery does not cover the exact explicit paths");
+            }
+            if (!sources.stream().allMatch(this::matchesExpectedSource)) {
+                throw new IllegalArgumentException("Stage discovery differs from the original source selection");
             }
             return new StageImportManifest(importId, tenantId, principal, executionId(), stageId, stageRevision,
                     profileName, profileIncarnation, profileRevision, destination.tableId(), backendSha256,
@@ -93,9 +183,33 @@ public interface StageImportJobStore {
         }
     }
 
+    /** A job's failure is one evidence category, never inferred from unattempted source rows. */
+    sealed interface Failure permits ChildFailure, DiscoveryFailure {
+        String code();
+    }
+
+    record ChildFailure(String code) implements Failure {
+        public ChildFailure {
+            if (code == null || !code.matches("[A-Za-z0-9_.-]{1,128}") || StageDiscoveryFailureCode.matches(code)) {
+                throw new IllegalArgumentException("Invalid Stage child failure code");
+            }
+        }
+    }
+
+    /** Only the logical rejected path and fixed reason are exposed to the observation layer. */
+    record DiscoveryFailure(String relativePath, StageDiscoveryFailureCode failureCode) implements Failure {
+        public DiscoveryFailure {
+            RelativeObjectPath.require(relativePath);
+            Objects.requireNonNull(failureCode);
+        }
+
+        @Override
+        public String code() { return failureCode.name(); }
+    }
+
     record Job(Submission submission, List<StageImportManifest.Source> discovered,
                Optional<StageImportManifest> manifest, boolean cancelRequested, boolean childSubmissionStarted,
-               Optional<Terminal> terminal, String failureCode) {
+               Optional<Terminal> terminal, Failure failure) {
         public Job(Submission submission, List<StageImportManifest.Source> discovered,
                 Optional<StageImportManifest> manifest, boolean cancelRequested, boolean childSubmissionStarted,
                 Optional<Terminal> terminal) {
@@ -107,6 +221,22 @@ public interface StageImportJobStore {
             discovered = List.copyOf(discovered);
             Objects.requireNonNull(manifest);
             Objects.requireNonNull(terminal);
+            if (failure instanceof DiscoveryFailure rejection) {
+                if (terminal.orElse(null) != Terminal.ABORTED || cancelRequested || childSubmissionStarted
+                        || manifest.isPresent() || submission.expectation(rejection.relativePath()).isEmpty()
+                        || discovered.stream().anyMatch(source ->
+                                source.relativePath().equals(rejection.relativePath()))) {
+                    throw new IllegalArgumentException("Stage rejection differs from the original undiscovered source");
+                }
+            }
+        }
+
+        /** Existing job-level status is a projection of the same exact failure evidence. */
+        public String failureCode() { return failure == null ? null : failure.code(); }
+
+        public StageDiscoveryFailureCode discoveryFailure(String path) {
+            return failure instanceof DiscoveryFailure rejection && rejection.relativePath().equals(path)
+                    ? rejection.failureCode() : null;
         }
     }
 

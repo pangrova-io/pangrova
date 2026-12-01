@@ -6,6 +6,7 @@ import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.connector.api.metadata.ConnectorSplit;
 import org.pangrova.connector.api.metadata.ConnectorSplitSource;
+import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -170,6 +171,57 @@ class SplitFetcherInterruptionTest {
         assertThat(second.closeCount).isEqualTo(1);
         assertThat(failure).isInstanceOfSatisfying(PangrovaException.class, exhausted ->
                 assertThat(exhausted.getErrorCode()).isEqualTo(PangrovaErrorCode.CONNECTOR_SPLIT_LIMIT_REACHED));
+    }
+
+    @Test
+    void visitorFailureStopsSourceAndPreservesPrimaryCloseFailure() {
+        var source = new ControlledSource(10, 0);
+        var visitorFailure = new IllegalArgumentException("bounded plan exceeded");
+        source.closeFailure = new IllegalStateException("source close rejected");
+        var visits = new java.util.concurrent.atomic.AtomicInteger();
+        var failure = catchThrowable(() -> SplitFetcher.visitSource(source, 30_000, split -> {
+            visits.incrementAndGet();
+            throw visitorFailure;
+        }));
+        assertThat(failure).isSameAs(visitorFailure);
+        assertThat(failure.getSuppressed()).containsExactly(source.closeFailure);
+        assertThat(visits).hasValue(1);
+        assertThat(source.pagesRead).isOne();
+        assertThat(source.closeCount).isOne();
+    }
+
+    @Test
+    void visitorInterruptionCannotAdmitNextSplitOrPartialSuccess() {
+        var source = new ControlledSource(10, 0);
+        var visits = new java.util.concurrent.atomic.AtomicInteger();
+        assertInterruption(catchThrowable(() -> SplitFetcher.visitSource(source, 30_000, split -> {
+            visits.incrementAndGet();
+            Thread.currentThread().interrupt();
+        })));
+        assertThat(visits).hasValue(1);
+        assertThat(source.pagesRead).isOne();
+        assertThat(source.closeCount).isOne();
+    }
+
+    @Test
+    void boundVisitorHonorsTheCallersExactCapacityAndBindsOnlyAdmittedSplits() {
+        var first = new ControlledSource(2, 0);
+        var excess = new ControlledSource(3, 0);
+        var visited = new ArrayList<ConnectorSplit>();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        var budget = new SplitPlanningBudget(deadline, 2);
+        UnaryOperator<ConnectorSplit> bind = split -> new PageSplit(((PageSplit) split).page() + 10);
+
+        SplitFetcher.visitBoundSource(first, budget, bind, visited::add);
+        assertThat(visited).containsExactly(new PageSplit(11), new PageSplit(12));
+        assertThat(first.closeCount).isOne();
+        visited.clear();
+        var failure = catchThrowable(() -> SplitFetcher.visitBoundSource(excess, budget, bind, visited::add));
+        assertThat(failure).isInstanceOfSatisfying(PangrovaException.class, exhausted ->
+                assertThat(exhausted.getErrorCode()).isEqualTo(PangrovaErrorCode.CONNECTOR_SPLIT_LIMIT_REACHED));
+        assertThat(visited).containsExactly(new PageSplit(11), new PageSplit(12));
+        assertThat(excess.pagesRead).isEqualTo(3);
+        assertThat(excess.closeCount).isOne();
     }
 
     private static void assertInterruption(Throwable failure) {

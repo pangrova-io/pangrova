@@ -352,14 +352,17 @@ artifacts:
       - org.pangrova.client.http.enums
     pomDependencies:
       pangrova-common: compile
+      pangrova-filesystem-api: compile
       pangrova-testing-kit: test
       pangrova-transport-client: compile
     imports:
       main:
         - pangrova-common
+        - pangrova-filesystem-api
         - pangrova-transport-client
       test:
         - pangrova-common
+        - pangrova-filesystem-api
         - pangrova-testing-kit
         - pangrova-transport-client
     exportedPackages:
@@ -411,6 +414,7 @@ artifacts:
       - org.pangrova.common.client.query
       - org.pangrova.common.client.result
       - org.pangrova.common.client.session
+      - org.pangrova.common.client.stage
       - org.pangrova.common.collection
       - org.pangrova.common.concurrency
       - org.pangrova.common.connector
@@ -449,6 +453,7 @@ artifacts:
       - org.pangrova.common.client.query
       - org.pangrova.common.client.result
       - org.pangrova.common.client.session
+      - org.pangrova.common.client.stage
       - org.pangrova.common.collection
       - org.pangrova.common.concurrency
       - org.pangrova.common.connector
@@ -592,6 +597,7 @@ artifacts:
         - pangrova-common
         - pangrova-connector-api
         - pangrova-connector-runtime
+        - pangrova-filesystem-api
         - pangrova-filesystem-oss
         - pangrova-generation-codec
         - pangrova-indexing-api
@@ -605,6 +611,8 @@ artifacts:
       - org.pangrova.connector.iceberg.enums
       - org.pangrova.connector.iceberg.handle
       - org.pangrova.connector.iceberg.index
+      - org.pangrova.connector.iceberg.read
+      - org.pangrova.connector.iceberg.type
       - org.pangrova.connector.iceberg.write
     providers:
       "org.pangrova.connector.api.plugin.ConnectorFactory":
@@ -683,9 +691,12 @@ artifacts:
       pangrova-connector-api: compile
       pangrova-connector-runtime: compile
       pangrova-filesystem-api: compile
+      pangrova-filesystem-oss: test
+      pangrova-filesystem-s3: test
       pangrova-generation-codec: compile
       pangrova-persistence-query-api: compile
       pangrova-protocol: compile
+      pangrova-testing-kit: test
       pangrova-types: compile
     imports:
       main:
@@ -703,14 +714,17 @@ artifacts:
         - pangrova-common
         - pangrova-connector-api
         - pangrova-filesystem-api
+        - pangrova-filesystem-oss
         - pangrova-generation-codec
         - pangrova-persistence-query-api
         - pangrova-protocol
+        - pangrova-testing-kit
         - pangrova-types
     exportedPackages:
       - org.pangrova.connector.paimon
       - org.pangrova.connector.paimon.handle
       - org.pangrova.connector.paimon.index
+      - org.pangrova.connector.paimon.type
       - org.pangrova.connector.paimon.write
       - org.pangrova.testfixtures.tableformat
     providers:
@@ -813,7 +827,6 @@ artifacts:
       - org.pangrova.coordinator.generation.runtime
       - org.pangrova.coordinator.generation.template
       - org.pangrova.coordinator.indexing
-      - org.pangrova.coordinator.indexing.ai.lifecycle
       - org.pangrova.coordinator.indexing.connector
       - org.pangrova.coordinator.indexing.ddl
       - org.pangrova.coordinator.indexing.lifecycle
@@ -897,6 +910,7 @@ artifacts:
       pangrova-indexing-strategies-builtin: test
       pangrova-materialization-api: compile
       pangrova-materialization-lifecycle: compile
+      pangrova-materialization-strategies-builtin: test
       pangrova-metadata-api: compile
       pangrova-metadata-catalog: compile
       pangrova-observability-api: compile
@@ -1045,6 +1059,7 @@ artifacts:
         - pangrova-indexing-strategies-builtin
         - pangrova-materialization-api
         - pangrova-materialization-lifecycle
+        - pangrova-materialization-strategies-builtin
         - pangrova-metadata-api
         - pangrova-metadata-catalog
         - pangrova-observability-api
@@ -1119,7 +1134,6 @@ artifacts:
       - org.pangrova.coordinator.generation
       - org.pangrova.coordinator.generation.read
       - org.pangrova.coordinator.indexing
-      - org.pangrova.coordinator.indexing.ai.lifecycle
       - org.pangrova.coordinator.indexing.connector
       - org.pangrova.coordinator.indexing.ddl
       - org.pangrova.coordinator.indexing.lifecycle
@@ -1873,6 +1887,7 @@ artifacts:
         - pangrova-indexing-api
         - pangrova-indexing-codec
     exportedPackages:
+      - org.pangrova.indexing.strategies.bitmap.provider
       - org.pangrova.indexing.strategies.bloom.data
       - org.pangrova.indexing.strategies.bloom.provider
       - org.pangrova.indexing.strategies.bloom.serializer
@@ -2049,6 +2064,7 @@ artifacts:
       pangrova-execution-api: test
       pangrova-file: test
       pangrova-filesystem-api: test
+      pangrova-filesystem-oss: test
       pangrova-generation-api: compile
       pangrova-generation-codec: compile
       pangrova-generation-workflow: compile
@@ -2113,6 +2129,7 @@ artifacts:
         - pangrova-execution-api
         - pangrova-file
         - pangrova-filesystem-api
+        - pangrova-filesystem-oss
         - pangrova-generation-api
         - pangrova-generation-codec
         - pangrova-generation-workflow
@@ -2154,6 +2171,7 @@ artifacts:
       - org.pangrova.metadata.catalog.registry
       - org.pangrova.metadata.connector
       - org.pangrova.metadata.event
+      - org.pangrova.metadata.file
       - org.pangrova.metadata.governance
       - org.pangrova.metadata.outbox
       - org.pangrova.metadata.relation
@@ -2503,13 +2521,18 @@ artifacts:
         - pangrova-security-api
         - pangrova-security-codec
       test:
+        - pangrova-common
         - pangrova-connector-api
         - pangrova-execution-api
         - pangrova-metadata-api
         - pangrova-persistence-catalog-api
         - pangrova-persistence-jdbc-api
+        - pangrova-persistence-query-api
         - pangrova-persistence-query-postgresql
+        - pangrova-persistence-security-postgresql
+        - pangrova-protocol
         - pangrova-security-api
+        - pangrova-security-codec
         - pangrova-testing-kit
     exportedPackages:
       - org.pangrova.persistence.catalog.postgresql.catalog
@@ -3244,6 +3267,7 @@ artifacts:
       pangrova-persistence-jdbc-support: compile
       pangrova-schema-migrations: test
       pangrova-semantic: compile
+      pangrova-testing-kit: test
     imports:
       main:
         - pangrova-common
@@ -3252,6 +3276,7 @@ artifacts:
       test:
         - pangrova-common
         - pangrova-semantic
+        - pangrova-testing-kit
     exportedPackages:
       - org.pangrova.persistence.semantic.postgresql
     providers:
@@ -4242,6 +4267,7 @@ artifacts:
       pangrova-cache-api: compile
       pangrova-cache-memory: runtime
       pangrova-cache-redis: runtime
+      pangrova-client-http: test
       pangrova-common: compile
       pangrova-config: compile
       pangrova-connector-api: compile
@@ -4419,6 +4445,7 @@ artifacts:
       test:
         - pangrova-ai-control
         - pangrova-cache-api
+        - pangrova-client-http
         - pangrova-common
         - pangrova-config
         - pangrova-connector-api
@@ -4701,6 +4728,7 @@ artifacts:
     pomDependencies:
       pangrova-common: compile
       pangrova-filesystem-api: compile
+      pangrova-filesystem-oss: test
       pangrova-filesystem-s3: runtime
       pangrova-persistence-jdbc-support: compile
       pangrova-protocol: compile
@@ -4717,6 +4745,7 @@ artifacts:
       test:
         - pangrova-common
         - pangrova-filesystem-api
+        - pangrova-filesystem-oss
         - pangrova-filesystem-s3
         - pangrova-protocol
         - pangrova-testing-kit
@@ -5015,6 +5044,7 @@ artifacts:
       pangrova-file: compile
       pangrova-filesystem-api: test
       pangrova-filesystem-local: test
+      pangrova-filesystem-oss: test
       pangrova-filesystem-s3: test
       pangrova-function-api: test
       pangrova-generation-api: test
@@ -5125,6 +5155,7 @@ artifacts:
         - pangrova-file
         - pangrova-filesystem-api
         - pangrova-filesystem-local
+        - pangrova-filesystem-oss
         - pangrova-filesystem-s3
         - pangrova-function-api
         - pangrova-generation-api
@@ -5516,6 +5547,7 @@ artifacts:
       - org.pangrova.worker.bootstrap.phase
       - org.pangrova.worker.bootstrap.registration
       - org.pangrova.worker.catalog
+      - org.pangrova.worker.connector.session
       - org.pangrova.worker.copy
       - org.pangrova.worker.dataset
       - org.pangrova.worker.enums

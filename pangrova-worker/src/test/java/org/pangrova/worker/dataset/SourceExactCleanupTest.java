@@ -5,6 +5,8 @@ import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectReclaimEvidence.AbsenceReason;
+import org.pangrova.common.file.ExactObjectReclaimEvidence.Observation;
 import org.pangrova.connector.api.enums.SourceObjectPurpose;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.SourceCleanupBatch;
@@ -25,6 +27,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CancellationException;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -51,12 +54,56 @@ class SourceExactCleanupTest {
             assertThat(result.getSdkJoined()).isTrue();
             assertThat(result.getExactReceiptSha256()).isEqualTo(fixture.request.getExactReceiptSha256());
             assertThat(result.getDeletedCount()).isOne();
+            var proof = SourceCleanupCodec.decodeAbsence(SourceCleanupCodec.decodeExact(fixture.request), result);
+            assertThat(proof.observations()).singleElement().satisfies(evidence -> {
+                assertThat(evidence.observation()).isEqualTo(Observation.ALREADY_ABSENT);
+                assertThat(evidence.absenceReason()).isEqualTo(AbsenceReason.NO_SUCH_VERSION);
+            });
             assertThat(fixture.calls).containsExactly(
                     "GET versionId=winner-version",
                     "GET versionId=winner-version", "DELETE versionId=winner-version", "GET versionId=winner-version",
                     "GET versionId=winner-version", "DELETE versionId=winner-version", "GET versionId=winner-version",
                     "GET versionId=winner-version");
             assertThat(fixture.otherTouched).isFalse();
+        }
+    }
+
+    @Test
+    void exactProviderResultIsNotAnInputEchoOrSubstitutableObservation() throws Exception {
+        try (var fixture = new Fixture()) {
+            var result = fixture.execute();
+            var batch = SourceCleanupCodec.decodeExact(fixture.request);
+            var proof = SourceCleanupCodec.decodeAbsence(batch, result);
+            assertThat(proof.observations()).singleElement().satisfies(evidence -> {
+                assertThat(evidence.observation()).isEqualTo(Observation.AFTER_DELETE_REQUEST);
+                assertThat(evidence.revision()).isEqualTo(batch.exactRevisions().get(0));
+                assertThat(evidence.checksumSha256()).isEqualTo(fixture.checksum);
+            });
+            var echoOnly = result.toBuilder().clearExactAbsenceSha256().clearExactAbsences().build();
+            assertThatThrownBy(() -> SourceCleanupCodec.decodeAbsence(batch, echoOnly))
+                    .hasMessageContaining("Missing exact provider absence");
+            var changed = result.toBuilder().setExactAbsences(0, result.getExactAbsences(0).toBuilder()
+                    .setObservation(org.pangrova.protocol.v2.SourceExactCleanupAbsence.Observation
+                            .OBSERVATION_ALREADY_ABSENT)).build();
+            assertThatThrownBy(() -> SourceCleanupCodec.decodeAbsence(batch, changed))
+                    .hasMessageContaining("receipt digest");
+            var absent = SourceCleanupCodec.decodeAbsence(batch, fixture.execute());
+            assertThat(absent.observations().get(0).observation()).isEqualTo(Observation.ALREADY_ABSENT);
+            assertThat(absent.sha256()).isNotEqualTo(proof.sha256());
+        }
+    }
+
+    @Test
+    void currentOwnerCancellationStopsExistingCleanupWithoutTerminalEvidence() throws Exception {
+        try (var fixture = new Fixture()) {
+            var cancellation = new CancellationException("owner retired");
+            assertThatThrownBy(() -> SourceExactCleanup.execute(fixture.request, fixture.storage, () -> {
+                if (!fixture.calls.isEmpty()) throw cancellation;
+            })).isSameAs(cancellation);
+            assertThat(fixture.calls).containsExactly("GET versionId=winner-version");
+            assertThat(fixture.present).isTrue();
+            var result = fixture.execute();
+            assertThat(result.getSdkJoined()).isTrue();
         }
     }
 

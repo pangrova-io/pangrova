@@ -57,9 +57,17 @@ public final class ProtectedSourceSchemaVerifier {
     /** Verifies the exact historical declaration already bound by this protected compilation. */
     public static void verifySelected(QualifiedTableName source,
             org.pangrova.connector.api.metadata.table.ConnectorReadSelection selection, AuthorizedRelation compiled) {
+        if (compiled.sourceSchemas().size() != 1) {
+            throw invalid("Authenticated compiler did not provide one exact source scan schema");
+        }
+        verifySelectedMember(source, selection, compiled.sourceSchemas().get(source.toString()));
+    }
+
+    /** Reuses the same exact declaration check for an independently enrolled member of a version vector. */
+    public static void verifySelectedMember(QualifiedTableName source,
+            org.pangrova.connector.api.metadata.table.ConnectorReadSelection selection, byte[] expected) {
         var historical = selection.declaration().metadata();
-        byte[] expected = compiled.sourceSchemas().get(source.toString());
-        if (expected == null || expected.length == 0 || compiled.sourceSchemas().size() != 1
+        if (expected == null || expected.length == 0
                 || selection.declaration().declarationEvidence()
                         != org.pangrova.connector.api.enums.TableDeclarationEvidence.EXACT
                 || !historical.table().equals(new SchemaTableName(source.schema(), source.table()))

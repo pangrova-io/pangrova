@@ -35,8 +35,9 @@ final class JournalEventSql {
     static final String TASK_COLUMNS =
             "event_id, query_id, task_id, worker_id, state, stage_id, report_sequence, timestamp_ms, coordinator_id, "
                     + "worker_host, worker_http_port, owner_incarnation, owner_fencing_token, admission_seal, "
-                    + "physical_write_allocation, managed_source_reads";
-    static final int TASK_PARAMETERS = 16;
+                    + "physical_write_allocation, managed_source_reads, canonical_drain_identity";
+    static final int TASK_PARAMETERS = 17;
+    private static final int MANAGED_SOURCE_READS_PARAMETER = 16;
     private static final int PHYSICAL_WRITE_PARAMETER = 15;
     private static final int ADMISSION_SEAL_PARAMETER = 14;
     private static final int WORKER_HTTP_PORT_PARAMETER = 11;
@@ -68,14 +69,14 @@ final class JournalEventSql {
             """ + FENCED_INSERT_OUTCOME;
     private static final int FENCE_PARAMETERS = 4;
     private static final String TASK_INSERT = "INSERT INTO task_state_journal (" + TASK_COLUMNS
-            + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?::jsonb)"
+            + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, ?::jsonb)"
             + " ON CONFLICT (event_id) DO NOTHING";
     private static final String FENCED_TASK_REPORT_INSERT = LOCK_ACTIVE_GRANT + """
             , inserted AS (
                 INSERT INTO task_state_journal (
             """ + TASK_COLUMNS + """
                 )
-                SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?::jsonb FROM authorized
+                SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, ?::jsonb FROM authorized
                 ON CONFLICT (event_id) DO NOTHING RETURNING 1
             )
             """ + FENCED_INSERT_OUTCOME;
@@ -140,6 +141,10 @@ final class JournalEventSql {
                             : WriteOutcome.WRITTEN;
                 }
                 if (inserted > 0) {
+                    if (event.admissionGrant != null && event.query.terminalOutcome() != null) {
+                        JournalRetainedExecutionDrains.terminal(connection, event.admissionGrant,
+                                event.query.context().eventId(), false);
+                    }
                     appendLineage(connection, event.query);
                     return WriteOutcome.accepted(event.query.acceptance() == null ? null
                             : new QueryAcceptanceAdmission(true, event.query.acceptance()));
@@ -378,8 +383,11 @@ final class JournalEventSql {
         statement.setString(offset + PHYSICAL_WRITE_PARAMETER,
                 issuance == null || issuance.physicalWrite() == null ? null
                         : CanonicalJsonMapper.writeValueAsStringUnchecked(issuance.physicalWrite()));
-        statement.setString(offset + TASK_PARAMETERS, issuance == null || issuance.managedSourceReads() == null ? null
-                : CanonicalJsonMapper.writeValueAsStringUnchecked(issuance.managedSourceReads()));
+        statement.setString(offset + MANAGED_SOURCE_READS_PARAMETER,
+                issuance == null || issuance.managedSourceReads() == null ? null
+                        : CanonicalJsonMapper.writeValueAsStringUnchecked(issuance.managedSourceReads()));
+        statement.setString(offset + TASK_PARAMETERS, issuance == null || issuance.drainIdentity() == null ? null
+                : CanonicalJsonMapper.writeValueAsStringUnchecked(issuance.drainIdentity()));
     }
 
     static QueryStateEvent readQuery(ResultSet rows) throws SQLException {
@@ -421,13 +429,23 @@ final class JournalEventSql {
         TaskIssuance issuance = seal == null ? null
                 : new TaskIssuance(rows.getString("worker_host"), rows.getInt("worker_http_port"),
                         rows.getString("owner_incarnation"), rows.getLong("owner_fencing_token"), seal,
-                        readPhysicalWrite(rows), readManagedSourceReads(rows));
+                        readPhysicalWrite(rows), readManagedSourceReads(rows), readDrainIdentity(rows));
         String incarnation = rows.getString("owner_incarnation");
         var report = seal == null && incarnation != null
                 ? new TaskStateEvent.ReportAuthority(incarnation, rows.getLong("owner_fencing_token")) : null;
         return new TaskStateEvent(context(rows), rows.getString("query_id"), rows.getString("task_id"),
                 rows.getString("worker_id"), rows.getString("state"), rows.getInt("stage_id"),
                 rows.getLong("report_sequence"), issuance, report);
+    }
+
+    private static TaskIssuance.DrainIdentity readDrainIdentity(ResultSet rows) throws SQLException {
+        byte[] json = rows.getBytes("canonical_drain_identity");
+        if (json == null) return null;
+        try {
+            return CanonicalJsonMapper.readValue(json, TaskIssuance.DrainIdentity.class);
+        } catch (IOException failure) {
+            throw new SQLException("Invalid journaled canonical task drain identity", failure);
+        }
     }
 
     private static org.pangrova.query.api.journal.ManagedSourceReadSet readManagedSourceReads(ResultSet rows)

@@ -5,13 +5,14 @@ import static org.pangrova.persistence.jdbc.operation.JdbcOperations.rollbackAft
 import org.pangrova.persistence.jdbc.api.security.policy.CurrentTableAuthorization;
 
 import org.pangrova.persistence.indexing.api.metadata.IndexBuildGenerations.IndexBuildAbandonment;
-import org.pangrova.persistence.indexing.api.metadata.IndexBuildGenerations.IndexBuildCandidate;
 import org.pangrova.persistence.indexing.api.metadata.IndexBuildGenerations.NativeSubmissionCandidate;
 import org.pangrova.persistence.indexing.api.metadata.IndexFileMapping;
 import org.pangrova.persistence.indexing.api.metadata.IndexGenerationFormat;
 import org.pangrova.indexing.api.exception.IndexAlreadyExistsException;
 import org.pangrova.persistence.catalog.api.exception.MetastoreException;
+import org.pangrova.indexing.api.evolution.IndexSchemaRebuildPolicy;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
+import org.pangrova.indexing.api.descriptor.IndexSchemaFingerprint;
 import org.pangrova.indexing.api.enums.IndexState;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
 import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec;
@@ -380,7 +381,8 @@ final class JdbcIndexDescriptorStore extends JdbcIndexMetadataStoreBase {
             }
             if (!lockExpectedDescriptor(
                     conn, request.indexId(), request.expectedUpdatedAt(),
-                    request.expectedState(), request.expectedGeneration())
+                    request.expectedState(), request.expectedGeneration(),
+                    !IndexSchemaFingerprint.isCurrent(request.sourceSchemaFingerprint()))
                     || hasBuildingGeneration(conn, request.indexId())) {
                 conn.rollback();
                 return false;
@@ -551,37 +553,6 @@ final class JdbcIndexDescriptorStore extends JdbcIndexMetadataStoreBase {
             setInstant(statement, 8, failedAt);
             return statement.executeUpdate() == 1;
         }
-    }
-
-    List<IndexBuildCandidate> findIndexBuildRecoveryCandidates() {
-        String sql = """
-                SELECT d.*, COALESCE(b.generation,d.generation) AS recovery_generation,
-                       COALESCE(b.state,'BUILDING') AS recovery_state,
-                       COALESCE(b.updated_at,d.updated_at) AS recovery_updated_at,
-                       c.heartbeat_at AS claim_heartbeat_at
-                FROM index_descriptors d
-                LEFT JOIN index_generation_builds b ON b.index_id=d.index_id AND (
-                    (d.state='BUILDING' AND b.generation=d.generation) OR
-                    (d.state='READY' AND b.generation=d.generation+1) OR
-                    (d.state='STALE' AND (b.generation=d.generation+1 OR
-                        (b.generation=d.generation AND b.state='FAILED'))))
-                LEFT JOIN index_build_claims c ON c.index_id=d.index_id
-                    AND c.generation=COALESCE(b.generation,d.generation)
-                WHERE d.state IN ('BUILDING','READY','STALE')
-                  AND (d.state='BUILDING' OR b.state IN ('BUILDING','FAILED'))
-                ORDER BY COALESCE(b.updated_at,d.updated_at), d.index_id
-                """;
-        return executeQuery(sql, statement -> { }, rows -> {
-            List<IndexBuildCandidate> candidates = new java.util.ArrayList<>();
-            while (rows.next()) {
-                candidates.add(new IndexBuildCandidate(mapDescriptor(rows),
-                        rows.getInt("recovery_generation"), rows.getString("recovery_state"),
-                        getInstant(rows, "recovery_updated_at"),
-                        rows.getTimestamp("claim_heartbeat_at") == null ? null
-                                : rows.getTimestamp("claim_heartbeat_at").toInstant()));
-            }
-            return List.copyOf(candidates);
-        });
     }
 
     Optional<IndexBuildAbandonment> abandonIndexGeneration(
@@ -951,7 +922,13 @@ final class JdbcIndexDescriptorStore extends JdbcIndexMetadataStoreBase {
             Instant expectedUpdatedAt,
             IndexState expectedState,
             int expectedGeneration) throws SQLException {
-        String sql = "SELECT state,generation,updated_at FROM index_descriptors "
+        return lockExpectedDescriptor(connection, indexId, expectedUpdatedAt, expectedState, expectedGeneration, false);
+    }
+
+    private static boolean lockExpectedDescriptor(
+            Connection connection, String indexId, Instant expectedUpdatedAt,
+            IndexState expectedState, int expectedGeneration, boolean rejectSchemaFence) throws SQLException {
+        String sql = "SELECT state,generation,updated_at,stale_reason,source_schema_fingerprint FROM index_descriptors "
                 + "WHERE index_id=? FOR UPDATE";
         try (PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setString(1, indexId);
@@ -959,7 +936,10 @@ final class JdbcIndexDescriptorStore extends JdbcIndexMetadataStoreBase {
                 return result.next()
                         && expectedState.name().equals(result.getString("state"))
                         && expectedGeneration == result.getInt("generation")
-                        && expectedUpdatedAt.equals(getInstant(result, "updated_at"));
+                        && expectedUpdatedAt.equals(getInstant(result, "updated_at"))
+                        && (!rejectSchemaFence || !IndexSchemaRebuildPolicy.requiresExplicitRebuild(
+                                expectedState, result.getString("stale_reason"),
+                                result.getString("source_schema_fingerprint")));
             }
         }
     }
@@ -1125,7 +1105,7 @@ final class JdbcIndexDescriptorStore extends JdbcIndexMetadataStoreBase {
                 var indexes = new ArrayList<IndexDescriptor>();
                 while (rows.next()) {
                     var index = mapDescriptor(rows);
-                    if (IndexGenerationFormat.permitsScalarProjection(index, rows.getString("writer_build_id"))
+                    if (IndexGenerationFormat.permitsScalarSource(index, rows.getString("writer_build_id"))
                             && index.columnNames().stream().anyMatch(columns::contains)) {
                         indexes.add(index);
                     }

@@ -12,6 +12,15 @@ import org.pangrova.protocol.v2.FileFormat;
 import org.pangrova.protocol.v2.FileSplitDetail;
 import org.pangrova.protocol.v2.IcebergReadMode;
 import org.pangrova.protocol.v2.IcebergSplitDetail;
+import org.pangrova.protocol.v2.LsmLevelDetail;
+import org.pangrova.protocol.v2.PaimonChangelogProducer;
+import org.pangrova.protocol.v2.PaimonMergeEngine;
+import org.pangrova.protocol.v2.PaimonMergePolicy;
+import org.pangrova.protocol.v2.PaimonReadMode;
+import org.pangrova.protocol.v2.PaimonSplitDetail;
+import org.pangrova.protocol.v2.PhysicalFileReference;
+import org.pangrova.protocol.v2.PhysicalFileScanDetail;
+import org.pangrova.protocol.v2.SchemaEvolution;
 import org.pangrova.protocol.v2.TaskKind;
 
 import java.util.Map;
@@ -93,6 +102,88 @@ class ExactSourceReadContractTest {
         assertThatThrownBy(() -> CanonicalTaskRequests.validateForAdmission(request.clone()
                 .addSplits(qualified.toBuilder().clearExactSourceRevision()).build()))
                 .hasMessageContaining("lacks its exact");
+    }
+
+    @Test
+    void exactPaimonFileCommitsPhysicalDeclarationButKeepsNativeAdmissionClosed() {
+        var legacy = paimonSplit();
+        var original = revision(StorageType.S3, "version-a");
+        var exact = ExactSourceReadContract.attach(legacy, original);
+        assertThat(DataSplitProtoCodec.requireStableSplitId(exact)).isEqualTo(exact.getSplitId());
+        assertThat(ExactSourceReadContract.require(exact)).isEqualTo(original);
+        assertThat(ExactSourceReadContract.attach(exact, original)).isEqualTo(exact);
+        var detail = exact.getFileDetail();
+        var scan = detail.getPhysicalFileScan();
+        // Changing the otherwise well-shaped physical declaration invalidates
+        // the exact identity, even though the generic physical path is unchanged.
+        var changed = scan.toBuilder().setPhysicalRows(2).setRowEnd(2).build();
+        var level = detail.getPaimon().getLsmLevels(0);
+        var shape = detail.toBuilder().setPhysicalFileScan(changed).setPaimon(detail.getPaimon().toBuilder()
+                .setLsmLevels(0, level.toBuilder().setTotalRecordCount(2)
+                        .setFiles(0, level.getFiles(0).toBuilder().setScan(changed)))).build();
+        assertThatThrownBy(() -> ExactSourceReadContract.require(DataSplitProtoCodec.withFileDetail(exact, shape)))
+                .hasMessageContaining("identity differs");
+        var partition = exact.getPartitionValues(0);
+        var moved = exact.toBuilder().setPartitionValues(0, partition.toBuilder()
+                .setValue(partition.getValue().toBuilder().setStringValue("east"))).build();
+        assertThatThrownBy(() -> ExactSourceReadContract.require(moved)).hasMessageContaining("identity differs");
+        assertThatThrownBy(() -> ExactSourceReadContract.requireOrdinaryReaderSupported(exact))
+                .hasMessageContaining("qualified version-aware Native reader");
+        var request = CanonicalTaskRequestTestFixture.builder("task", "query", TaskKind.TASK_KIND_READ, new byte[]{1});
+        assertThatThrownBy(() -> CanonicalTaskRequests.validateForAdmission(request.clone().addSplits(exact).build()))
+                .hasMessageContaining("qualified version-aware Native reader");
+        assertThatThrownBy(() -> ExactSourceReadContract.requireOrdinaryReaderSupported(
+                exact.toBuilder().clearExactSourceRevision().build())).hasMessageContaining("lacks its exact");
+    }
+
+    @Test
+    void rejectsUnqualifiedPaimonDependentInputsAndReadModes() {
+        var legacy = paimonSplit();
+        var receipt = revision(StorageType.S3, "version-a");
+        var detail = legacy.getFileDetail();
+        var paimon = detail.getPaimon();
+        var scan = detail.getPhysicalFileScan();
+        var level = paimon.getLsmLevels(0);
+        for (var invalid : java.util.List.of(
+                detail.toBuilder().setFileFormat(FileFormat.FILE_FORMAT_ORC).build(),
+                detail.toBuilder().setPaimon(paimon.toBuilder().setNeedsMerge(true)).build(),
+                detail.toBuilder().setPaimon(paimon.toBuilder().setDeletionVectorsEnabled(true)).build(),
+                detail.toBuilder().setPaimon(paimon.toBuilder().setReadMode(
+                        PaimonReadMode.PAIMON_READ_MODE_INCREMENTAL)).build(),
+                detail.toBuilder().setPaimon(paimon.toBuilder().addPrimaryKeys("id")).build(),
+                detail.toBuilder().setPhysicalFileScan(scan.toBuilder().setRowStart(1)).build(),
+                detail.toBuilder().setSchemaDescriptorRef(1).build(),
+                detail.toBuilder().setPaimon(paimon.toBuilder().addLsmLevels(level)).build(),
+                detail.toBuilder().setPaimon(paimon.toBuilder().setLsmLevels(0,
+                        level.toBuilder().setFiles(0, level.getFiles(0).toBuilder()
+                                .setOpaqueLocation("s3://bucket/warehouse/other.parquet")))).build())) {
+            assertThatThrownBy(() -> ExactSourceReadContract.attach(
+                    DataSplitProtoCodec.withFileDetail(legacy, invalid), receipt))
+                    .hasMessageContaining("whole append-only Parquet");
+        }
+        assertThatThrownBy(() -> ExactSourceReadContract.attach(
+                legacy.toBuilder().addPartitionValues(legacy.getPartitionValues(0)).build(), receipt))
+                .hasMessageContaining("whole append-only Parquet");
+        assertThatThrownBy(() -> ExactSourceReadContract.attach(
+                legacy.toBuilder().setCatalog(legacy.getCatalog().toBuilder().setConnectorProvider("iceberg"))
+                        .build(), receipt)).hasMessageContaining("matching catalog deployment");
+    }
+
+    private static DataSplit paimonSplit() {
+        var scan = PhysicalFileScanDetail.newBuilder().setPhysicalRows(1).setRowEnd(1).setFileSchemaId(2)
+                .setSchemaEvolution(SchemaEvolution.getDefaultInstance()).build();
+        var file = PhysicalFileReference.newBuilder().setOpaqueLocation(URI).setFileSize(SIZE)
+                .setFileFormat(FileFormat.FILE_FORMAT_PARQUET).setScan(scan).setMaxSequenceNumber(1);
+        var paimon = PaimonSplitDetail.newBuilder().setReadMode(PaimonReadMode.PAIMON_READ_MODE_APPEND)
+                .setSnapshotId(1).setMergeEngine(PaimonMergeEngine.PAIMON_MERGE_ENGINE_DEDUPLICATE)
+                .setChangelogProducer(PaimonChangelogProducer.PAIMON_CHANGELOG_PRODUCER_NONE)
+                .setMergePolicy(PaimonMergePolicy.getDefaultInstance()).addLsmLevels(
+                        LsmLevelDetail.newBuilder().setLevel(0).setTotalRecordCount(1).addFiles(file));
+        var detail = FileSplitDetail.newBuilder().setFileFormat(FileFormat.FILE_FORMAT_PARQUET)
+                .setPaimon(paimon).setPhysicalFileScan(scan).build();
+        return DataSplitProtoCodec.buildFileSplit(new DataSplitProtoCodec.FileSplitInput(
+                "paimon", "lake.db.records", "1", URI, URI, 0, SIZE, Map.of("region", "west"), detail))
+                .toBuilder().setCatalog(split(URI).getCatalog().toBuilder().setConnectorProvider("paimon")).build();
     }
 
     private static ExactObjectRevision revision(StorageType provider, String version) {

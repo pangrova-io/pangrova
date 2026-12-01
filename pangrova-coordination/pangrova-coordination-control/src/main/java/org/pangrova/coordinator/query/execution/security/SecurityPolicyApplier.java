@@ -110,7 +110,7 @@ public class SecurityPolicyApplier {
                     "Protected compilation requires complete authorization and policy enforcement");
         }
         var physicalToLogical = plan.physicalToLogicalDynamicTables();
-        var authorization = accessControlEnforcer.authorizeReadTables(plan.tableReferences(), session.userIdentity(),
+        var authorization = accessControlEnforcer.authorizeReadRelations(plan.readRelations(), session.userIdentity(),
                 physicalToLogical, session.internalMaterializationExecution());
         ObservedQueryPolicies observations = new ObservedQueryPolicies();
         PlannedQuery protectedPlan = plan

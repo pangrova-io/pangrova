@@ -396,10 +396,25 @@ public final class FileSpaceFileResource implements AutoCloseable {
         FileStat window = new FileStat(stat.path(), requested.length(), stat.lastModified(),
                 stat.etag(), stat.contentType(), stat.providerVersion(), stat.md5());
         require(checked, "read");
-        InputStream stream = accessor.openRange(location, checked.path(), requested.offset(),
-                requested.length(), stat.providerVersion());
+        InputStream stream = openObservedRange(accessor, location, checked.path(), stat, requested);
         return new RangeRead(window, admitRead(checked, stream, reservation),
                 requested.partial(), total, requested.offset());
+    }
+
+    private static InputStream openObservedRange(ObjectStoreAccessor accessor, ObjectLocation location,
+            String path, FileStat stat, FileReadWindow requested) throws IOException {
+        if (accessor.supportsExactVersionReads() && stat.immutableVersionId() != null) {
+            // This request already selected an immutable generation by HEAD and applied its HTTP
+            // conditions. Reuse that exact receipt; never resolve latest a second time.
+            if (!path.equals(stat.path()) || accessor.storageType() != location.profile().type()) {
+                throw new PangrovaException(PangrovaErrorCode.FILE_OBJECT_PRECONDITION_FAILED,
+                        "File metadata differs from the admitted storage path");
+            }
+            var revision = location.exactRevision(stat.path(), stat.immutableVersionId(), stat.size());
+            return accessor.openRevisionRange(location, revision, requested.offset(), requested.length());
+        }
+        // LOCAL and non-versioned backends retain their existing conditional-read contract.
+        return accessor.openRange(location, path, requested.offset(), requested.length(), stat.providerVersion());
     }
 
     /** Takes ownership of a provider stream before any HTTP success metadata is returned. */

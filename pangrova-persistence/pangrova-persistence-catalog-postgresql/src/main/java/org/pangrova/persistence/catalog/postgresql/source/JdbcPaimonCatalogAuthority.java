@@ -249,7 +249,7 @@ public final class JdbcPaimonCatalogAuthority {
 
     /** Retain the originating provider acknowledgement, never a latest-key observation. */
     public void acknowledgeStage(ExecutionAnchor owner, PaimonStagedObject slot, ExactObjectRevision revision) {
-        stage(owner, slot.plan(), c -> {
+        receipt(owner, slot.plan(), c -> {
             JdbcPaimonStagedObjects.acknowledge(c, slot, revision);
             return null;
         });
@@ -257,13 +257,13 @@ public final class JdbcPaimonCatalogAuthority {
 
     /** Recover only the exact acknowledgement already retained for this execution. */
     public ExactObjectRevision observedStage(ExecutionAnchor owner, PaimonStagedObject slot) {
-        return stage(owner, slot.plan(), c -> JdbcPaimonStagedObjects.observed(c, slot));
+        return receipt(owner, slot.plan(), c -> JdbcPaimonStagedObjects.observed(c, slot));
     }
 
     /** A trusted format staging verifier has read and hashed this acknowledgement. */
     public CatalogObjectMembership.Receipt confirmStage(ExecutionAnchor owner, PaimonStagedObject slot,
             ExactObjectRevision revision, String verifiedDigest) {
-        return stage(owner, slot.plan(), c -> JdbcPaimonStagedObjects.verify(c, slot, revision, verifiedDigest));
+        return receipt(owner, slot.plan(), c -> JdbcPaimonStagedObjects.verify(c, slot, revision, verifiedDigest));
     }
 
     @FunctionalInterface private interface StageAction<T> {
@@ -272,9 +272,7 @@ public final class JdbcPaimonCatalogAuthority {
 
     private <T> T stage(ExecutionAnchor owner, PaimonStagedObject.Plan plan, StageAction<T> action) {
         return authorized(owner, (c, intent) -> {
-            if (!plan.fingerprint().equals(intent.commitFingerprint())) {
-                throw new SecurityException("Paimon reservation belongs to another execution");
-            }
+            requireStageIntent(plan, intent);
             requireOriginalParent(c, owner, plan.root(), plan.parentRevision(), plan.parentSnapshot(), intent);
             if (JdbcPaimonCatalogRequests.frozen(c, intent).isPresent()) {
                 throw new IllegalStateException("Paimon already has a sealed preparation");
@@ -283,8 +281,35 @@ public final class JdbcPaimonCatalogAuthority {
         });
     }
 
-    private void requireOriginalParent(Connection c, ExecutionAnchor owner, Root root, UUID plannedRevision,
-            long plannedSnapshot, WriteCommitEntry intent) throws SQLException {
+    /** Physical observations can finish after logical seal or head advance, but never create another submit permit. */
+    private <T> T receipt(ExecutionAnchor owner, PaimonStagedObject.Plan plan, StageAction<T> action) {
+        return authorized(owner, (c, intent) -> {
+            requireStageIntent(plan, intent);
+            requireOriginalPlan(owner, plan.root(), plan.parentSnapshot(), intent);
+            security.plan().verify(intent, descriptor(c), plan.root(), plan.parentSnapshot());
+            // Preserve the exact current table/deployment declaration; only its logical revision may have advanced.
+            try (var lock = c.prepareStatement("SELECT * FROM paimon_catalog_heads "
+                    + "WHERE table_uuid=? AND branch=? FOR SHARE")) {
+                lock.setObject(1, plan.root().tableUuid());
+                lock.setString(2, plan.root().branch());
+                try (var row = lock.executeQuery()) {
+                    if (!row.next() || !plan.root().equals(JdbcPaimonAcceptedRequests.root(row))) {
+                        throw new IllegalStateException("Original Paimon receipt differs from its exact table scope");
+                    }
+                }
+            }
+            // The only allowed actions are exact locked slot ACK/observation/verification; no publication or cleanup.
+            return action.run(c);
+        });
+    }
+
+    private static void requireStageIntent(PaimonStagedObject.Plan plan, WriteCommitEntry intent) {
+        if (!plan.fingerprint().equals(intent.commitFingerprint())) {
+            throw new SecurityException("Paimon reservation belongs to another execution");
+        }
+    }
+
+    private void requireOriginalPlan(ExecutionAnchor owner, Root root, long plannedSnapshot, WriteCommitEntry intent) {
         if (plannedSnapshot < 0 || plannedSnapshot == Long.MAX_VALUE || !deployment.equals(root.deployment())
                 || !intent.tenantId().equals(root.tenant()) || !intent.catalogName().equals(deployment.catalog())
                 || !intent.tableName().equals(root.schema() + "." + root.table())
@@ -292,6 +317,11 @@ public final class JdbcPaimonCatalogAuthority {
                 || !admittedOwner(owner, intent)) {
             throw new SecurityException("Paimon append parent is outside its original fenced intent");
         }
+    }
+
+    private void requireOriginalParent(Connection c, ExecutionAnchor owner, Root root, UUID plannedRevision,
+            long plannedSnapshot, WriteCommitEntry intent) throws SQLException {
+        requireOriginalPlan(owner, root, plannedSnapshot, intent);
         requireWritable(intent, true);
         security.plan().verify(intent, descriptor(c), root, plannedSnapshot);
         try (var lock = c.prepareStatement("SELECT * FROM paimon_catalog_heads "

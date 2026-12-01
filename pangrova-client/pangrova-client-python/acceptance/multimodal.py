@@ -183,10 +183,11 @@ def connect():
                   query_timeout=float(os.environ.get("PANGROVA_QUERY_TIMEOUT", str(PHASE_TIMEOUT))))
 
 
-def read_query(client, statement, parameters=(), *, workers=None):
+def read_query(client, statement, parameters=(), *, workers=None, decode_batch=None):
     query = client.submit(statement, parameters)
     with query.batches() as stream:
-        rows = [row for batch in stream for row in batch.to_pylist()]
+        rows = [row for batch in stream
+                for row in (batch.to_pylist() if decode_batch is None else decode_batch(batch))]
         require(stream.terminal_status.state == "FINISHED", "Terminal SQL success absent after EOF")
     require(query.wait("DRAINED").drained, "Query did not physically drain")
     if workers is not None:
@@ -269,6 +270,8 @@ def source_metadata(client, table, workers):
 
 
 def verify_rows(rows, expected):
+    from pangrova.files import ManagedFileReference
+
     require(len(rows) == len(expected), "Stage import returned unexpected row cardinality")
     by_digest = {item.sha256: item for item in expected}
     observed = {}
@@ -278,17 +281,18 @@ def verify_rows(rows, expected):
         item = by_digest[checksum]
         require(row["mime_type"] == item.mime and row["size_bytes"] == len(item.data),
                 "Managed FILE differs from expected MIME/size/checksum")
-        uri = row["file_uri"]
-        require(isinstance(uri, str) and uri.startswith("pangrova-blob://v2/")
-                and uri.endswith("/" + checksum),
-                "Stage import did not expose a governed checksum-bound FILE identity")
-        observed[checksum] = uri
+        try:
+            reference = ManagedFileReference(row["file_uri"], row["mime_type"], row["size_bytes"], checksum)
+        except ValueError:
+            raise AssertionError("Stage import did not expose a canonical governed FILE identity") from None
+        observed[checksum] = reference.uri
     return observed
 
 
 def verify_source(files, location, item, provider_version, metrics):
-    observed = files.stat(location)
-    require(observed.version == provider_version and observed.size == len(item.data),
+    entry = files.metadata(location)
+    observed = entry.require_version()
+    require(entry.immutable_version_id == provider_version and observed.version == provider_version and observed.size == len(item.data),
             "Stage provider version or size differs from the upload receipt")
     digest = hashlib.sha256()
     transferred = count = maximum = 0
@@ -305,12 +309,12 @@ def verify_source(files, location, item, provider_version, metrics):
     metrics.streams.append({"mediaType": item.mime, "bytes": transferred, "chunks": count,
                             "maxChunkBytes": maximum, "elapsedSeconds": duration,
                             "bytesPerSecond": transferred / duration if duration > 0 else None})
-    return observed
+    return entry
 
 
 def stage_replay(client, args, workers, items, metrics):
-    from pangrova.stage import StageImportRequest
-    from pangrova.files import FileClient, FileLocation
+    from pangrova.stage import StageImportRequest, StageSource
+    from pangrova.files import FileClient, FileLocation, iter_managed_file_references
     files = FileClient(client, worker_origins=args.worker_origin,
                        ca_file=os.environ.get("PANGROVA_FILE_CA"),
                        allow_insecure=os.environ.get("PANGROVA_ALLOW_INSECURE") == "1")
@@ -332,7 +336,8 @@ def stage_replay(client, args, workers, items, metrics):
         with metrics.phase("stage_put"):
             version = put_versioned(files, location(path), item, args.upload_host)
         versions[path] = verify_source(files, location(path), item, version, metrics)
-    request = StageImportRequest(args.run_id, args.stage_id, args.destination_id, tuple(expected))
+    request = StageImportRequest.expected_exact(args.run_id, args.stage_id, args.destination_id,
+                                                tuple(StageSource.from_entry(entry) for entry in versions.values()))
     with metrics.phase("stage_import_publish"):
         manifest = stage_import(client, request)
     with metrics.phase("managed_metadata_sql"):
@@ -341,14 +346,15 @@ def stage_replay(client, args, workers, items, metrics):
     replacement_path = prefix + "/images/red-square.png"
     replacement = Item("images/red-square.png", "image/png", png("green"))
     replacement_version = put_versioned(files, location(replacement_path), replacement, args.upload_host)
-    require(replacement_version != versions[replacement_path].version, "Source overwrite reused an immutable version")
-    verify_source(files, location(replacement_path), replacement, replacement_version, metrics)
+    require(replacement_version != versions[replacement_path].immutable_version_id, "Source overwrite reused an immutable version")
+    replacement_entry = verify_source(files, location(replacement_path), replacement, replacement_version, metrics)
     # Original exact request is an idempotency replay, even after replacement.
     with metrics.phase("stage_import_replay"):
         require(stage_import(client, request) == manifest, "Exact Stage replay changed its manifest")
     _, replayed = source_metadata(client, args.destination, workers)
     require(verify_rows(replayed, items) == identities, "Exact Stage replay changed managed FILE identities")
-    followup = StageImportRequest(args.overwrite_import_id, args.stage_id, args.destination_id, (replacement_path,))
+    followup = StageImportRequest.expected_exact(args.overwrite_import_id, args.stage_id, args.destination_id,
+                                                 (StageSource.from_entry(replacement_entry),))
     with metrics.phase("stage_import_replacement"):
         require(stage_import(client, followup) != manifest, "New source version reused old manifest")
     _, current = source_metadata(client, args.destination, workers)
@@ -359,12 +365,15 @@ def stage_replay(client, args, workers, items, metrics):
             "Stage replay duplicated rows or lost source versions")
 
 
+    expected_metadata = {item.sha256: (item.mime, len(item.data)) for item in (*items, replacement)}
+
     # Same deployed resources, same public SQL and result path. Compare
     # selected fields + server filter to the equivalent client-side subset
     # from a full metadata struct. The tiny diagnostic is not a benchmark.
     for _ in range(args.projection_repeats):
         started = monotonic()
-        _, baseline = read_query(client, f"SELECT attachment FROM {args.destination}", workers=workers)
+        _, baseline = read_query(client, f"SELECT attachment FROM {args.destination}", workers=workers,
+                                 decode_batch=lambda batch: iter_managed_file_references(batch.column("attachment")))
         full_duration = monotonic() - started
         started = monotonic()
         _, selected = read_query(client, f"""SELECT attachment.mime_type AS mime_type,
@@ -372,9 +381,13 @@ def stage_replay(client, args, workers, items, metrics):
             FROM {args.destination} WHERE attachment.mime_type = ?""",
             ["image/png"], workers=workers)
         selected_duration = monotonic() - started
-        expected = Counter((row["attachment"]["mime_type"], row["attachment"]["size"],
-                            row["attachment"]["checksum"])
-                           for row in baseline if row["attachment"]["mime_type"] == "image/png")
+        require(len(baseline) == len(combined) and all(reference is not None for reference in baseline)
+                and {reference.checksum: reference.uri for reference in baseline} == combined
+                and {reference.checksum: (reference.mime_type, reference.size)
+                     for reference in baseline} == expected_metadata,
+                "Full FILE structs differ from projected immutable content identities")
+        expected = Counter((reference.mime_type, reference.size, reference.checksum)
+                           for reference in baseline if reference.mime_type == "image/png")
         actual = Counter((row["mime_type"], row["size_bytes"], row["checksum"]) for row in selected)
         require(actual == expected and len(selected) == 3, "Projection/filter differs from full metadata baseline")
         metrics.projection.append({"baselineRows": len(baseline), "filteredRows": len(selected),

@@ -1,14 +1,14 @@
 package org.pangrova.client.jdbc;
 
 import org.pangrova.common.client.enums.CancelOutcome;
+import org.pangrova.common.client.query.SqlSessionSelection;
+import org.pangrova.common.client.query.SqlSessionIdempotencyKeys;
+import org.pangrova.common.client.query.SubmitQueryResponse;
 
 import org.pangrova.common.client.exception.PangrovaClientException;
-import org.pangrova.common.client.exception.PangrovaConnectionException;
-import org.pangrova.common.client.exception.PangrovaProtocolException;
 import org.pangrova.client.http.PangrovaRestClient;
 import org.pangrova.client.http.QueryExecution;
 import org.pangrova.client.jdbc.exception.QueryCancelledException;
-import org.pangrova.common.client.exception.PangrovaServerException;
 import org.pangrova.common.client.query.QueryStatusResponse;
 import org.pangrova.common.enums.ResultDisposition;
 import org.pangrova.transport.client.ResultCursor;
@@ -28,6 +28,8 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static org.pangrova.client.jdbc.JdbcExceptions.toSqlException;
+
 /**
  * JDBC Statement that submits queries via {@link PangrovaRestClient},
  * polls for completion, fetches Arrow results, and wraps them in {@link PangrovaResultSet}.
@@ -44,6 +46,7 @@ public final class PangrovaStatement implements java.sql.Statement {
     private int fetchSize;
     private ResultSet currentResultSet;
     private int currentUpdateCount = -1;
+    private volatile SubmitQueryResponse lastAcceptedSubmission;
 
     private final AtomicReference<QueryExecution> currentQuery = new AtomicReference<>();
 
@@ -53,24 +56,48 @@ public final class PangrovaStatement implements java.sql.Statement {
 
     @Override
     public ResultSet executeQuery(String sql) throws SQLException {
-        return executeQuerySql(sql, this);
+        return executeQuerySql(() -> sql, this, this::beginStateless);
     }
 
     /** Bound and plain JDBC queries share the same submission, deadline and cancellation owner. */
     ResultSet executeBoundQuery(String sql, Map<Integer, Object> parameters, java.sql.Statement producer)
             throws SQLException {
-        checkOpen();
-        return executeQuerySql(SqlParameterSubstitutor.substitute(sql, parameters), producer);
+        return executeQuerySql(() -> SqlParameterSubstitutor.substitute(sql, parameters), producer,
+                this::beginStateless);
     }
 
-    private ResultSet executeQuerySql(String sql, java.sql.Statement producer) throws SQLException {
+    /** Executes a selected session read with explicit overrides and a stable caller-retained key. */
+    public ResultSet executeSessionQuery(String sql, SqlSessionSelection selection,
+            Map<String, String> overrides, String idempotencyKey) throws SQLException {
+        return executeQuerySql(() -> sql, this, selected(selection, overrides, idempotencyKey));
+    }
+
+    ResultSet executeBoundSessionQuery(String sql, Map<Integer, Object> parameters, java.sql.Statement producer,
+            SqlSessionSelection selection, Map<String, String> overrides, String idempotencyKey) throws SQLException {
+        return executeQuerySql(() -> SqlParameterSubstitutor.substitute(sql, parameters), producer,
+                selected(selection, overrides, idempotencyKey));
+    }
+
+    /** The exact accepted query receipt, if this statement received one during its latest execution. */
+    public java.util.Optional<SubmitQueryResponse> lastAcceptedSubmission() {
+        return java.util.Optional.ofNullable(lastAcceptedSubmission);
+    }
+
+    private ResultSet executeQuerySql(SqlText sql, java.sql.Statement producer, QueryStarter starter)
+            throws SQLException {
+        return executeOwned(sql, starter, (client, query, deadlineMs, ready) ->
+                fetchQueryResult(client, query, deadlineMs, producer, ready));
+    }
+
+    /** All JDBC execution forms borrow the same statement owner and resolve typed parameters before submission. */
+    private <T> T executeOwned(SqlText sql, QueryStarter starter, QueryOperation<T> operation) throws SQLException {
         checkOpen();
         acquireExecution();
         try {
+            String rendered = sql.render();
             closeCurrentResultSet();
             currentUpdateCount = -1;
-            return runQuery(sql, (client, query, deadlineMs, ready) ->
-                    fetchQueryResult(client, query, deadlineMs, producer, ready));
+            return runQuery(rendered, starter, operation);
         } catch (SQLException e) {
             throw e;
         } catch (Exception e) {
@@ -80,14 +107,15 @@ public final class PangrovaStatement implements java.sql.Statement {
         }
     }
 
-    private <T> T runQuery(String sql, QueryOperation<T> operation) throws Exception {
+    private <T> T runQuery(String sql, QueryStarter starter, QueryOperation<T> operation) throws Exception {
         if (currentQuery.get() != null) {
             throw new SQLException("Previous query cancellation is unresolved; call cancel before executing", "HY010");
         }
         PangrovaRestClient client = connection.restClient();
-        Map<String, String> props = buildSessionProperties();
         long deadlineMs = QueryCompletionWaiter.deadlineFor(queryTimeoutSeconds);
-        QueryExecution query = client.beginQuery(sql, props);
+        lastAcceptedSubmission = null;
+        QueryExecution query = starter.begin(client, sql);
+        lastAcceptedSubmission = query.submission();
         currentQuery.set(query);
         submission.get().complete(query);
         LOG.debug("Submitted query queryId={}", query.submission().queryId());
@@ -121,6 +149,32 @@ public final class PangrovaStatement implements java.sql.Statement {
         var completed = submission.getAndSet(null);
         // Also unblock a cancel waiting on an unsuccessful or unconfirmed submission.
         completed.complete(null);
+    }
+
+    private QueryExecution beginStateless(PangrovaRestClient client, String sql) throws SQLException {
+        return client.beginQuery(sql, connection.sessionDefaults());
+    }
+
+    private static QueryStarter selected(SqlSessionSelection selection, Map<String, String> overrides,
+            String idempotencyKey) throws SQLException {
+        try {
+            java.util.Objects.requireNonNull(selection, "SQL session selection");
+            var properties = overrides == null ? Map.<String, String>of() : Map.copyOf(overrides);
+            var key = SqlSessionIdempotencyKeys.requireValid(idempotencyKey);
+            return (client, sql) -> client.beginSessionQuery(sql, properties, selection, key);
+        } catch (RuntimeException invalid) {
+            throw JdbcExceptions.toSqlException(invalid);
+        }
+    }
+
+    @FunctionalInterface
+    private interface SqlText {
+        String render() throws SQLException;
+    }
+
+    @FunctionalInterface
+    private interface QueryStarter {
+        QueryExecution begin(PangrovaRestClient client, String sql) throws SQLException;
     }
 
     @FunctionalInterface
@@ -205,21 +259,7 @@ public final class PangrovaStatement implements java.sql.Statement {
         }
     }
 
-    private static SQLException toSqlException(Exception e) {
-        if (e instanceof PangrovaConnectionException ace) {
-            return new SQLException("[" + ace.errorCode() + "] " + ace.getMessage(), "08001", ace);
-        }
-        if (e instanceof PangrovaProtocolException ape) {
-            return new SQLException("[" + ape.errorCode() + "] " + ape.getMessage(), "08P01", ape);
-        }
-        if (e instanceof PangrovaServerException ase) {
-            return new SQLException("[" + ase.errorCode() + "] " + ase.getMessage(), "HY000", ase);
-        }
-        if (e instanceof PangrovaClientException acl) {
-            return new SQLException("[" + acl.errorCode() + "] " + acl.getMessage(), acl);
-        }
-        return new SQLException("Query execution failed: " + e.getMessage(), e);
-    }
+
 
     @Override
     public void close() throws SQLException {
@@ -248,14 +288,6 @@ public final class PangrovaStatement implements java.sql.Statement {
 
     // --- Internal helpers ---
 
-    private Map<String, String> buildSessionProperties() {
-        String catalog = connection.catalogName();
-        if (catalog != null && !catalog.isEmpty()) {
-            return Map.of("catalog", catalog);
-        }
-        return Map.of();
-    }
-
     private void checkOpen() throws SQLException {
         if (closed || connection.isClosed()) {
             throw new SQLException("Statement is closed");
@@ -266,47 +298,64 @@ public final class PangrovaStatement implements java.sql.Statement {
 
     @Override
     public boolean execute(String sql) throws SQLException {
-        checkOpen();
-        acquireExecution();
-        try {
-            closeCurrentResultSet();
-            currentUpdateCount = -1;
-            return runQuery(sql, (client, query, deadlineMs, ready) -> {
-                if (ready.disposition() == ResultDisposition.STREAM) {
-                    fetchQueryResult(client, query, deadlineMs, this, ready);
-                    return true;
-                }
-                currentUpdateCount = fetchUpdateCount(query, deadlineMs, ready);
-                return false;
-            });
-        } catch (SQLException e) {
-            throw e;
-        } catch (Exception e) {
-            throw toSqlException(e);
-        } finally {
-            releaseExecution();
-        }
+        return executeSql(() -> sql, this, this::beginStateless);
+    }
+
+    boolean executeBound(String sql, Map<Integer, Object> parameters, java.sql.Statement producer)
+            throws SQLException {
+        return executeSql(() -> SqlParameterSubstitutor.substitute(sql, parameters), producer, this::beginStateless);
+    }
+
+    /** Executes one selected session statement using ordinary JDBC result and cancellation ownership. */
+    public boolean executeSession(String sql, SqlSessionSelection selection,
+            Map<String, String> overrides, String idempotencyKey) throws SQLException {
+        return executeSql(() -> sql, this, selected(selection, overrides, idempotencyKey));
+    }
+
+    boolean executeBoundSession(String sql, Map<Integer, Object> parameters, java.sql.Statement producer,
+            SqlSessionSelection selection, Map<String, String> overrides, String idempotencyKey) throws SQLException {
+        return executeSql(() -> SqlParameterSubstitutor.substitute(sql, parameters), producer,
+                selected(selection, overrides, idempotencyKey));
+    }
+
+    private boolean executeSql(SqlText sql, java.sql.Statement producer, QueryStarter starter) throws SQLException {
+        return executeOwned(sql, starter, (client, query, deadlineMs, ready) -> {
+            if (ready.disposition() == ResultDisposition.STREAM) {
+                fetchQueryResult(client, query, deadlineMs, producer, ready);
+                return true;
+            }
+            currentUpdateCount = fetchUpdateCount(query, deadlineMs, ready);
+            return false;
+        });
     }
 
     @Override
     public int executeUpdate(String sql) throws SQLException {
-        checkOpen();
-        acquireExecution();
-        try {
-            closeCurrentResultSet();
-            currentUpdateCount = -1;
-            return runQuery(sql, (client, query, deadlineMs, ready) -> {
-                int count = fetchUpdateCount(query, deadlineMs, ready);
-                currentUpdateCount = count;
-                return count;
-            });
-        } catch (SQLException e) {
-            throw e;
-        } catch (Exception e) {
-            throw toSqlException(e);
-        } finally {
-            releaseExecution();
-        }
+        return executeUpdateSql(() -> sql, this::beginStateless);
+    }
+
+    int executeBoundUpdate(String sql, Map<Integer, Object> parameters) throws SQLException {
+        return executeUpdateSql(() -> SqlParameterSubstitutor.substitute(sql, parameters), this::beginStateless);
+    }
+
+    /** Executes a resultless selected session statement; rejects result streams exactly like executeUpdate. */
+    public int executeSessionUpdate(String sql, SqlSessionSelection selection,
+            Map<String, String> overrides, String idempotencyKey) throws SQLException {
+        return executeUpdateSql(() -> sql, selected(selection, overrides, idempotencyKey));
+    }
+
+    int executeBoundSessionUpdate(String sql, Map<Integer, Object> parameters, SqlSessionSelection selection,
+            Map<String, String> overrides, String idempotencyKey) throws SQLException {
+        return executeUpdateSql(() -> SqlParameterSubstitutor.substitute(sql, parameters),
+                selected(selection, overrides, idempotencyKey));
+    }
+
+    private int executeUpdateSql(SqlText sql, QueryStarter starter) throws SQLException {
+        return executeOwned(sql, starter, (client, query, deadlineMs, ready) -> {
+            int count = fetchUpdateCount(query, deadlineMs, ready);
+            currentUpdateCount = count;
+            return count;
+        });
     }
 
     private int fetchUpdateCount(QueryExecution query, long deadlineMs,

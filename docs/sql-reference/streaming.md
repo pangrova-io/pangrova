@@ -50,11 +50,16 @@ Coordinator never infers write authority from the source format. Missing or
 invalid actions fail before connector allocation. A decoded event outside the declared
 operation set fails the batch without catalog publication or offset advancement.
 Paimon primary-key tables and a bounded subset of Iceberg tables support CDC
-`UPDATE` and `DELETE`. Iceberg mutations require an unpartitioned format v2 table
-with whole Parquet files, Parquet position deletes, and boolean, integer, bigint
-or string columns. Capture complete before and after images. Each before-image
-must identify exactly one visible row, including changes from earlier events in
-the same range. Use a single source partition to preserve that event order.
+`UPDATE` and `DELETE`. Iceberg mutations require a format v2 table that is
+unpartitioned or has one stable identity partition specification, whole Parquet files, Parquet position
+deletes, and boolean, integer, bigint or string columns. An update may change
+identity partition values; the delete uses the exact source file's partition and
+the after-image is written to its new partition. Transformed and evolved
+partition specifications remain unsupported. Before-image scans also validate
+each surviving row against its declared identity partition; inconsistent
+existing data requires an explicit repair before mutation. Capture complete
+before and after images. Each before-image must identify exactly one visible
+row, including changes from earlier events in the same range. Use a single source partition to preserve that event order.
 The connector rejects a mutation scan above 1,024 files, 100,000 records, or
 64 MiB of file data. The ordered CDC range also has a 16 MiB payload limit.
 Append-only Iceberg streams continue to use the append sink.
@@ -293,11 +298,25 @@ ALTER DYNAMIC TABLE prod.analytics.daily_revenue_summary SUSPEND;
 ALTER DYNAMIC TABLE prod.analytics.daily_revenue_summary RESUME;
 ```
 
-`SUSPEND` moves an active object into the durable `SUSPENDED` state and
-suspends its schedule; an explicit `REFRESH` is rejected until `RESUME`
-restores the `ACTIVE` state and the schedule. The published generation stays
-readable while suspended. A manual-only object has no schedule to suspend and
-is left unchanged.
+`SUSPEND` and `RESUME` operate on an active or suspended published
+materialization. The object state, schedule, command receipt and change audit
+commit atomically. Suspension revokes the schedule lease; an explicit
+`REFRESH` is rejected until `RESUME` restores the `ACTIVE` state and the
+schedule. The published generation stays readable while suspended. Replaying
+an already completed command does not change a later pause or resumption.
+A manual-only object has no active schedule to suspend and is left unchanged;
+resuming it requires configuring a target lag. An unpublished or failed object
+cannot be activated by these scheduling commands. Automatic schedule suspension
+from refresh failures is separate from explicitly suspending the object.
+The scheduler carries the original leased schedule, incarnation and head
+revision to durable refresh reservation. A paused, superseded or expired
+claim cannot start a new attempt, even after resumption. Completion only
+updates the exact still-current lease; reclaiming the same due window
+reuses its command identity. Each attempt durably records that original
+command. Recovery publishes under it rather than issuing a new command;
+an admitted command is not a completed result. Scheduler success requires
+the exact positive published attempt and generation receipt, and uses
+the actual publication instant rather than a later retry timestamp.
 
 **REFRESH (manual trigger):**
 
@@ -431,8 +450,12 @@ AS SELECT ...;
 `OR REPLACE` stores a new definition revision and immediately forces a full
 refresh. The previous published generation stays readable until the replacement
 publishes, so a failed replacement never exposes partial data; retrying the same
-command resumes the pending publication. Supplying `TARGET_LAG` also updates the
-schedule, while omitting it keeps the existing schedule. `IF NOT EXISTS` returns
+command resumes the pending publication. A replacement reserved while
+the object is suspended keeps the new published generation suspended; only an
+explicit `RESUME` changes the pause. Any intervening object revision change
+invalidates that attempt's publication rather than rebasing it on a newer head.
+Supplying `TARGET_LAG` also updates the schedule, while omitting it keeps the
+existing schedule. `IF NOT EXISTS` returns
 the existing published object unchanged. The two modifiers are mutually
 exclusive, and `OR REPLACE` requires an existing active or suspended object of
 the same kind.
@@ -453,8 +476,9 @@ ALTER MATERIALIZED VIEW prod.analytics.daily_revenue_mv
 change publishes a forced full generation before the new configuration is
 committed, and a rename preserves definitions, generations, and the schedule
 while rejecting live dependents. `SUSPEND` and `RESUME` also follow the
-dynamic-table contract: a suspended view keeps serving its published head but
-rejects explicit refreshes until resumed.
+dynamic-table contract: a suspended view keeps serving its published head to
+direct SQL readers but rejects explicit refreshes until resumed. A suspended
+view is not eligible for transparent optimizer substitution.
 
 Apart from `CREATE OR REPLACE`, `ALTER` manages scheduling and refresh only; it
 never changes the stored definition. A definition change requires `CREATE OR
@@ -515,10 +539,40 @@ SHOW MATERIALIZATION GC HISTORY FOR prod.analytics.daily_revenue_mv;
 
 | Statement | Columns |
 | --- | --- |
-| `SHOW MATERIALIZATIONS` | `name`, `kind`, `state`, `revision`, `definition_revision`, `published_generation`, `definer`, `security_mode`, `refresh_mode`, `incremental_strategy`, `created_at`, `updated_at` |
+| `SHOW MATERIALIZATIONS` | Materialization status columns (below), with `name` |
 | `SHOW MATERIALIZATION REFRESH HISTORY` | `attempt_id`, `object`, `refresh_kind`, `trigger`, `state`, `error_code`, `definition_revision`, `requesting`, `definer`, `created_at`, `updated_at` |
 | `SHOW MATERIALIZATION DEPENDENCIES` | `downstream`, `downstream_definition_revision`, `upstream`, `kind` |
 | `SHOW MATERIALIZATION GC HISTORY` | `object`, `generation`, `decision`, `state`, `evidence`, `created_at`, `updated_at` |
+
+### Materialization status
+
+`SHOW DYNAMIC TABLES`, `DESCRIBE DYNAMIC TABLE`, `SHOW MATERIALIZED VIEWS`,
+`DESCRIBE MATERIALIZED VIEW`, and `SHOW MATERIALIZATIONS` share one status
+projection from one fresh metadata snapshot. The logical name column is
+`dt_name`, `mv_name`, or `name`, respectively. The kind-specific commands
+show only readable publications; `SHOW MATERIALIZATIONS` also shows objects
+without one. A suspended object remains readable when its previous publication
+is valid.
+
+| Group | Fields |
+| --- | --- |
+| Current definition | `tenant_id`, `kind`, `state`, `object_revision`, `definition_revision`, `definer`, `security_mode`, `created_at`, `updated_at` |
+| Requested configuration | `requested_refresh_mode`, `requested_incremental_strategy` |
+| Reserved execution | `active_attempt_id`, `active_attempt_state`, `active_attempt_trigger`, `effective_refresh_kind`, `active_attempt_definition_revision`, `active_attempt_base_object_revision`, `active_attempt_matches_current_revision` |
+| Published generation | `published_generation`, `published_definition_revision`, `published_refresh_kind`, `published_table`, `published_at`, `published_readable` |
+| Schedule | `schedule_state`, `schedule_version`, `target_lag`, `next_due_at`, `last_success_at`, `consecutive_failures` |
+
+The requested mode is the canonical configured `FULL` or `INCREMENTAL`.
+`AUTO` in the incremental strategy column means a strategy is not pinned;
+for `FULL` that column is null. The effective refresh kind is the strategy
+actually reserved by an unsettled attempt, not a prediction. A false
+`active_attempt_matches_current_revision` means the reserved decision is
+stale; it cannot publish against the newer object revision. When no unsettled
+attempt exists, its fields are null. The published refresh kind and definition
+revision describe only the committed generation currently referenced by the
+head. The first or repair refresh can be `FULL` while the requested mode
+is `INCREMENTAL`. The publication timestamp and schedule deadline do not
+by themselves establish that source snapshots are current.
 
 The four commands require materialization authorization to be configured. Listings show objects the current principal can read. A dependency is visible when the principal can read both endpoints. A scoped request checks access to the named object before reading its history. Refresh and GC history examine the most recent 1000 rows per tenant or scoped object and return the visible rows from that window.
 

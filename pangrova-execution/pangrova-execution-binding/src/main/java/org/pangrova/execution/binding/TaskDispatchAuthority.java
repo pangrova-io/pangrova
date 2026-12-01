@@ -3,6 +3,7 @@ package org.pangrova.execution.binding;
 import java.util.Objects;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
+import org.pangrova.execution.authority.MaterializationScanScope;
 import org.pangrova.protocol.rest.task.ExecutionOwnerIdentity;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.v2.TaskRequest;
@@ -54,6 +55,20 @@ public final class TaskDispatchAuthority {
                         .setExecutionOwner(canonicalOwner));
         bindShuffleExecutionOwner(bound, canonical, canonicalOwner);
         return request.withBoundTask(NativeWriteBinder.bindAttempt(bound.build()));
+    }
+
+    /** Stamps the original admitted materialization owner and term before ordinary transport checks. */
+    public static SubmitTaskRequest bindMaterialization(SubmitTaskRequest incoming, MaterializationScanScope scope) {
+        Objects.requireNonNull(scope, "scope");
+        var bound = bind(incoming, scope::controlEpoch, ignored -> scope.owner());
+        var attempt = bound.taskRequest().getAttempt();
+        if (!scope.executionId().equals(attempt.getQueryOrJobId())
+                || attempt.getControlEpoch() != scope.controlEpoch()
+                || !attempt.hasExecutionOwner()
+                || !scope.owner().equals(ExecutionOwnerIdentity.from(attempt.getExecutionOwner()))) {
+            throw new IllegalStateException("Task attempt differs from the original admitted materialization owner");
+        }
+        return bound;
     }
 
     private static boolean requiresDispatchAuthority(TaskRequest request, LongSupplier controlEpochSupplier,

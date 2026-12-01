@@ -345,13 +345,24 @@ admission and drain; the provider reports actual call start once. A caller
 using this lease must not also reserve the same range through
 `ExactSourceReadFile`. The old arbitrary relative-key/version OSS reader is
 removed, not retained as a second transport. The private OSS implementation
-does not link into the default Worker. A full OSS integration must first qualify
-the same hermetic libcurl/OpenSSL lifecycle as Native, and explicitly model
-custom-domain addressing rather than reinterpret existing literal routes.
+does not link into the default Worker. The shared scoped source factory now
+selects the validated original provider before constructing any Rust S3
+context; OSS requires an explicitly supplied, process-local qualified reader
+capability, with no default or S3 fallback. The pinned
+[OSS C++ SDK lifecycle](https://github.com/aliyun/aliyun-oss-cpp-sdk/blob/1.10.1/sdk/src/OssClient.cc)
+and [libcurl global lifecycle](https://curl.se/libcurl/c/curl_global_cleanup.html)
+must be qualified together with Native so no provider cleanup can outlive or
+interrupt the common process-owned transport. There is no new public Native
+admission or artifact write capability.
 
-The private `ExactSourceReadFile` validates the same framed Java source identity
-against its complete original receipt and separately verifies catalog, tenant
-and warehouse scope at the scoped storage boundary. The identity is disjoint
+The private `ExactSourceReadFile` selects the canonical split, catalog and
+target tenant directly from its original TaskRequest and its unique Worker-local
+storage authority. It validates the same framed Java source identity against
+its complete original receipt and verifies warehouse scope at the scoped
+storage boundary. It passes the original task deadline to the same bounded
+provider call context as the credential-lease qualification. The DWIO-shaped
+candidate keeps exactly one existing task read budget; a local credential
+owner must be separately qualified before admitting this path to the Worker. The identity is disjoint
 from catalog/path-only cache names and includes the original version; it is not
 a retention authorization. Opening the lease is local and never performs HEAD
 or resolves a current key. Each logical read holds one task owner through

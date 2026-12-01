@@ -16,6 +16,7 @@ import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata;
+import org.pangrova.connector.api.metadata.table.FileColumnDeclaration;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.RelationName;
 import org.pangrova.common.api.annotation.Stable;
@@ -117,6 +118,17 @@ public interface ConnectorMetadata
     default ConnectorTableReadMetadata getTableReadMetadata(ConnectorSession session, ConnectorTableHandle table) {
         return new ConnectorTableReadMetadata(getTableMetadata(session, table),
                 TableDeclarationEvidence.UNAVAILABLE);
+    }
+
+    /**
+     * Resolves semantic FILE declarations from the exact selected format metadata, without opening row payloads.
+     * A historical physical STRUCT or an older snapshot summary that did not capture FILE properties
+     * cannot prove declaration absence. Connectors must explicitly adopt this contract.
+     */
+    default List<FileColumnDeclaration> getFileColumnDeclarations(ConnectorSession session,
+            ConnectorTableHandle table) {
+        throw new ConnectorException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
+                "Connector has no exact FILE declaration authority");
     }
 
     /**
@@ -263,6 +275,15 @@ public interface ConnectorMetadata
     }
 
     /**
+     * Changes an exact typed declaration, including its structural column properties.
+     * Existing scalar-only implementations retain the original overload.
+     */
+    default void changeColumnType(ConnectorSession session, ConnectorTableHandle table,
+                                  ConnectorTableMetadata.Column column, Map<String, String> structuralProperties) {
+        changeColumnType(session, table, column.name(), column.type());
+    }
+
+    /**
      * A partition transform definition used in {@link #setPartitionSpec}.
      *
      * <p>Identity transforms use {@code null} as the function name and a single-element
@@ -352,16 +373,6 @@ public interface ConnectorMetadata
      * @return the file system accessor, or empty if not supported
      */
     default java.util.Optional<org.pangrova.connector.api.index.FileSystemAccessor> getFileSystemAccessor() {
-        return java.util.Optional.empty();
-    }
-
-    /**
-     * Returns the column value reader for extracting column data from data files.
-     * Used by the indexing module during index build.
-     *
-     * @return the column value reader, or empty if not supported
-     */
-    default java.util.Optional<org.pangrova.connector.api.index.ColumnValueReader> getColumnValueReader() {
         return java.util.Optional.empty();
     }
 

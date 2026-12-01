@@ -4,8 +4,11 @@
 #include "engine/resource/ExactSourceReadFile.h"
 
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <stdexcept>
+#include <utility>
 
 namespace pangrova::resource::test {
 namespace {
@@ -27,6 +30,68 @@ ObjectStoreExecutionBinding authority(const DataSplit& split) {
   return storage;
 }
 
+ObjectStoreExecutionBinding ossAuthority(const DataSplit& split) {
+  ObjectStoreExecutionBinding storage;
+  *storage.mutable_catalog() = split.catalog();
+  storage.set_tenant_id("tenant");
+  storage.set_warehouse_uri("oss://bucket/warehouse");
+  auto* oss = storage.mutable_oss();
+  oss->set_endpoint("https://127.0.0.1:9000");
+  oss->set_region("cn-hangzhou");
+  oss->set_path_style_access(true);
+  oss->set_tls_enabled(true);
+  oss->set_access_key("fixture");
+  oss->set_secret_key("fixture-secret");
+  return storage;
+}
+
+uint64_t epochMillis() {
+  return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count());
+}
+
+TaskRequest task(const DataSplit& split, const ObjectStoreExecutionBinding& storage,
+    const std::string& tenant = "tenant") {
+  TaskRequest request;
+  *request.add_splits() = split;
+  *request.add_worker_local_storage_bindings() = storage;
+  request.mutable_security()->set_tenant_id(tenant);
+  request.set_deadline_epoch_ms(epochMillis() + 30000);
+  return request;
+}
+
+// Test-only in-process capability; no provider wire or Native OSS SDK claim.
+// It observes the exact local factory selection and the adapter's one budget.
+struct ReaderProbe {
+  unsigned calls = 0;
+  uint64_t bytes = 0;
+  bool destroyed = false;
+  ScopedRangeReadContext::Clock::time_point until{};
+};
+
+class ProbeReader final : public ScopedObjectVersionReader {
+ public:
+  explicit ProbeReader(std::shared_ptr<ReaderProbe> probe) : probe_(std::move(probe)) {}
+  ~ProbeReader() override { probe_->destroyed = true; }
+
+  void readRange(uint64_t, uint64_t count, char* destination,
+      const ScopedRangeReadContext& context) const override {
+    if (!context.stopped || context.stopped() || !context.beforeCall
+        || context.deadline <= ScopedRangeReadContext::Clock::now()
+        || context.deadline == ScopedRangeReadContext::Clock::time_point::max()) {
+      throw std::logic_error("Private reader lacks a live bounded operation");
+    }
+    context.beforeCall();
+    ++probe_->calls;
+    probe_->bytes += count;
+    probe_->until = context.deadline;
+    std::fill_n(destination, count, 'r');
+  }
+
+ private:
+  const std::shared_ptr<ReaderProbe> probe_;
+};
+
 TEST(ExactSourceReadFileTest, PrivateLeaseExposesExactIdentityAndRejectsInvalidReadsBeforeIo) {
   auto split = qualified();
   auto storage = authority(split);
@@ -35,8 +100,13 @@ TEST(ExactSourceReadFileTest, PrivateLeaseExposesExactIdentityAndRejectsInvalidR
   folly::CancellationSource cancelled;
   // Opens a real scoped Native provider lease, but not an object or latest
   // metadata. No server is needed for the rejected admissions below.
-  auto reader = ExactSourceReadFile::open(split, storage.SerializeAsString(), "tenant",
-      budget, pool, cancelled.getToken());
+  int ossOpens = 0;
+  ScopedSourceReaderFactory unused = [&](const DataSplit&, const ObjectStoreExecutionBinding&, const std::string&) {
+    ++ossOpens;
+    return std::unique_ptr<ScopedObjectVersionReader>{};
+  };
+  auto reader = ExactSourceReadFile::open(task(split, storage), 0, budget, pool, cancelled.getToken(), unused);
+  EXPECT_EQ(ossOpens, 0);
   EXPECT_EQ(reader->size(), kSize);
   EXPECT_EQ(reader->getName(), kOriginal);
   EXPECT_FALSE(reader->hasPreadvAsync());
@@ -62,26 +132,111 @@ TEST(ExactSourceReadFileTest, NativeAuthorityCannotSubstituteTenantStorageRouteO
   auto budget = std::make_shared<TaskObjectReadBudget>(8);
   auto pool = pangrova::test::testLeafPool("exact-source-route");
   folly::CancellationSource cancelled;
+  const auto originalTask = task(split, storage);
   auto open = [&](const ObjectStoreExecutionBinding& local, const std::string& tenant) {
-    return ExactSourceReadFile::open(split, local.SerializeAsString(), tenant,
-        budget, pool, cancelled.getToken());
+    auto request = originalTask;
+    *request.mutable_worker_local_storage_bindings(0) = local;
+    request.mutable_security()->set_tenant_id(tenant);
+    return ExactSourceReadFile::open(request, 0, budget, pool, cancelled.getToken());
   };
-  EXPECT_THROW(open(storage, "other"), std::runtime_error);
+  EXPECT_THROW(open(storage, "other"), std::invalid_argument);
   auto changed = storage;
   changed.mutable_s3()->set_region("other-region");
-  EXPECT_THROW(open(changed, "tenant"), std::runtime_error);
+  EXPECT_THROW(open(changed, "tenant"), std::invalid_argument);
   changed = storage;
   changed.mutable_s3()->set_path_style_access(false);
-  EXPECT_THROW(open(changed, "tenant"), std::runtime_error);
+  EXPECT_THROW(open(changed, "tenant"), std::invalid_argument);
   changed = storage;
   changed.set_warehouse_uri("s3://bucket/other");
-  EXPECT_THROW(open(changed, "tenant"), std::runtime_error);
+  EXPECT_THROW(open(changed, "tenant"), std::invalid_argument);
   changed = storage;
   changed.mutable_oss();
   EXPECT_THROW(open(changed, "tenant"), std::invalid_argument);
   EXPECT_EQ(budget->snapshot().payload_calls, 0);
   EXPECT_EQ(budget->snapshot().metadata_calls, 0);
   EXPECT_EQ(budget->activeReads(), 0);
+}
+
+TEST(ExactSourceReadFileTest, OssExactReadRequiresItsLocalCapabilityAndOneOriginalTaskOwner) {
+  const auto split = qualifiedOss();
+  const auto storage = ossAuthority(split);
+  auto request = task(split, storage);
+  auto budget = std::make_shared<TaskObjectReadBudget>(8);
+  auto pool = pangrova::test::testLeafPool("exact-oss-source-read");
+  folly::CancellationSource cancelled;
+  unsigned opens = 0;
+  auto probe = std::make_shared<ReaderProbe>();
+  ScopedSourceReaderFactory provider = [&](const DataSplit& original, const ObjectStoreExecutionBinding& selected,
+      const std::string& tenant) -> std::unique_ptr<ScopedObjectVersionReader> {
+    ++opens;
+    EXPECT_EQ(original.SerializeAsString(), split.SerializeAsString());
+    EXPECT_EQ(selected.SerializeAsString(), storage.SerializeAsString());
+    EXPECT_EQ(tenant, "tenant");
+    EXPECT_EQ(budget->activeReads(), 1);
+    return std::make_unique<ProbeReader>(probe);
+  };
+
+  // No default OSS installation and no implicit S3 or Lance fallback.
+  EXPECT_THROW(ExactSourceReadFile::open(request, 0, budget, pool, cancelled.getToken()), std::invalid_argument);
+  auto duplicate = request;
+  *duplicate.add_worker_local_storage_bindings() = storage;
+  EXPECT_THROW(ExactSourceReadFile::open(duplicate, 0, budget, pool, cancelled.getToken(), provider),
+      std::invalid_argument);
+  auto expired = request;
+  expired.set_deadline_epoch_ms(1);
+  EXPECT_THROW(ExactSourceReadFile::open(expired, 0, budget, pool, cancelled.getToken(), provider),
+      std::invalid_argument);
+  auto expiredBudget = std::make_shared<TaskObjectReadBudget>(8);
+  EXPECT_THROW(ExactSourceReadFile::open(expired, 0, expiredBudget, pool, cancelled.getToken(), provider),
+      ScopedRangeReadError);
+  EXPECT_THROW(ExactSourceReadFile::open(request, 0, expiredBudget, pool, cancelled.getToken(), provider),
+      std::invalid_argument);
+  EXPECT_EQ(expiredBudget->activeReads(), 0);
+  EXPECT_EQ(opens, 0);
+  EXPECT_EQ(budget->snapshot().requested_bytes, 0);
+  EXPECT_EQ(budget->activeReads(), 0);
+
+  ScopedSourceReaderFactory unavailable =
+      [](const DataSplit&, const ObjectStoreExecutionBinding&, const std::string&) {
+        return std::unique_ptr<ScopedObjectVersionReader>{};
+      };
+  EXPECT_THROW(ExactSourceReadFile::open(request, 0, budget, pool, cancelled.getToken(), unavailable),
+      std::invalid_argument);
+  folly::CancellationSource cancelledOpening;
+  auto rejectedProbe = std::make_shared<ReaderProbe>();
+  ScopedSourceReaderFactory interrupted = [&](const DataSplit&, const ObjectStoreExecutionBinding&,
+      const std::string&) -> std::unique_ptr<ScopedObjectVersionReader> {
+    EXPECT_EQ(budget->activeReads(), 1);
+    cancelledOpening.requestCancellation();
+    return std::make_unique<ProbeReader>(rejectedProbe);
+  };
+  EXPECT_THROW(ExactSourceReadFile::open(request, 0, budget, pool, cancelledOpening.getToken(), interrupted),
+      ScopedRangeReadError);
+  EXPECT_TRUE(rejectedProbe->destroyed);
+  EXPECT_EQ(budget->activeReads(), 0);
+  EXPECT_EQ(budget->snapshot().requested_bytes, 0);
+
+  auto reader = ExactSourceReadFile::open(request, 0, budget, pool, cancelled.getToken(), provider);
+  EXPECT_EQ(opens, 1);
+  EXPECT_EQ(reader->size(), kSize);
+  EXPECT_EQ(reader->getName(), kOssOriginal);
+  EXPECT_EQ(reader->pread(0, 4), "rrrr");
+  EXPECT_EQ(probe->calls, 1);
+  EXPECT_EQ(probe->bytes, 4);
+  EXPECT_LE(probe->until, ScopedRangeReadContext::Clock::now() + std::chrono::seconds(30));
+  auto counts = budget->snapshot();
+  EXPECT_EQ(counts.requested_bytes, 4);
+  EXPECT_EQ(counts.returned_bytes, 4);
+  EXPECT_EQ(counts.metadata_calls, 0);
+  EXPECT_EQ(counts.payload_calls, 1);
+  EXPECT_EQ(budget->activeReads(), 0);
+  cancelled.requestCancellation();
+  EXPECT_THROW(reader->pread(4, 1), ScopedRangeReadError);
+  EXPECT_EQ(probe->calls, 1);
+  EXPECT_EQ(budget->snapshot().requested_bytes, 4);
+  reader.reset();
+  EXPECT_TRUE(probe->destroyed);
+  budget->stopAndDrain();
 }
 
 }  // namespace

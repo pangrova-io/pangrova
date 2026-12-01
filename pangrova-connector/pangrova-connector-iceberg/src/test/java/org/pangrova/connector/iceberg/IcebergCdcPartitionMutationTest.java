@@ -1,0 +1,468 @@
+package org.pangrova.connector.iceberg;
+
+import org.apache.hadoop.conf.Configuration;
+import org.apache.iceberg.CatalogUtil;
+import org.apache.iceberg.DataFile;
+import org.apache.iceberg.DeleteFile;
+import org.apache.iceberg.FileContent;
+import org.apache.iceberg.MetadataColumns;
+import org.apache.iceberg.PartitionData;
+import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.Schema;
+import org.apache.iceberg.Table;
+import org.apache.iceberg.util.StructLikeWrapper;
+import org.apache.iceberg.catalog.Catalog;
+import org.apache.iceberg.catalog.Namespace;
+import org.apache.iceberg.catalog.SupportsNamespaces;
+import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.data.GenericRecord;
+import org.apache.iceberg.data.Record;
+import org.apache.iceberg.data.parquet.GenericParquetReaders;
+import org.apache.iceberg.data.parquet.GenericParquetWriter;
+import org.apache.iceberg.hadoop.HadoopCatalog;
+import org.apache.iceberg.io.CloseableIterable;
+import org.apache.iceberg.parquet.Parquet;
+import org.apache.iceberg.types.Types;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.batch.api.page.Page;
+import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
+import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
+import org.pangrova.connector.api.enums.CdcRowKind;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.connector.api.transaction.ConnectorTransactionHandle;
+import org.pangrova.connector.iceberg.handle.IcebergOutputHandleCodec;
+import org.pangrova.connector.iceberg.handle.IcebergOutputTableHandle;
+import org.pangrova.connector.iceberg.write.IcebergPageSinkProvider;
+import org.pangrova.persistence.query.api.commit.CdcSourceIdentity;
+import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
+import org.pangrova.types.value.TypedRow;
+
+import java.io.IOException;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/** Real SDK Parquet, exact position-delete partitions, catalog commit marker and replay. */
+class IcebergCdcPartitionMutationTest {
+    private static final String CATALOG = "cdc";
+    private static final SchemaTableName NAME = new SchemaTableName("db", "events");
+    private static final TableIdentifier IDENTIFIER = TableIdentifier.of("db", "events");
+    private static final Schema SCHEMA = new Schema(
+            Types.NestedField.required(1, "id", Types.LongType.get()),
+            Types.NestedField.optional(2, "region", Types.StringType.get()),
+            Types.NestedField.required(3, "value", Types.IntegerType.get()));
+    private static final Schema DELETE_SCHEMA = new Schema(
+            MetadataColumns.DELETE_FILE_PATH, MetadataColumns.DELETE_FILE_POS);
+    private static final ConnectorTransactionHandle TX = ConnectorTransactionHandle.empty();
+    private static final ConnectorSession SESSION = new ConnectorSession() {
+        @Override public Optional<org.pangrova.connector.api.query.ConnectorQueryAuthority> getQueryAuthority() {
+            return Optional.empty();
+        }
+        @Override public String getUser() { return "cdc-user"; }
+        @Override public Optional<String> getCatalog() { return Optional.of(CATALOG); }
+        @Override public Optional<String> getSchema() { return Optional.of("db"); }
+        @Override public Map<String, String> getProperties() { return Map.of("tenant_id", "cdc-tenant"); }
+    };
+    @TempDir Path warehouse;
+    private Catalog coordinatorCatalog;
+    private Catalog workerCatalog;
+    private IcebergMetadata metadata;
+    private IcebergPageSinkProvider worker;
+
+    @BeforeEach
+    void openCatalogs() {
+        HadoopTestGuard.assumeHadoopCompatible();
+        coordinatorCatalog = new HadoopCatalog(new Configuration(), warehouse.toString());
+        ((SupportsNamespaces) coordinatorCatalog).createNamespace(Namespace.of("db"));
+        workerCatalog = new HadoopCatalog(new Configuration(), warehouse.toString());
+        metadata = new IcebergMetadata(coordinatorCatalog, CATALOG);
+        worker = new IcebergPageSinkProvider(workerCatalog);
+    }
+
+    @AfterEach
+    void closeCatalogs() throws Exception {
+        try {
+            if (workerCatalog instanceof AutoCloseable closeable) closeable.close();
+        } finally {
+            if (coordinatorCatalog instanceof AutoCloseable closeable) closeable.close();
+        }
+    }
+
+    static void verifyJdbc(String url, String user, String password, Path warehouse) throws Exception {
+        var fixture = new IcebergCdcPartitionMutationTest();
+        fixture.warehouse = warehouse;
+        try {
+            String name = "cdc-" + java.util.UUID.randomUUID();
+            var properties = Map.of("type", "jdbc", "uri", url, "warehouse", warehouse.toString(),
+                    "jdbc.user", user, "jdbc.password", password, "jdbc.schema-version", "V1");
+            var config = new Configuration();
+            config.set("fs.file.impl", "org.apache.hadoop.fs.RawLocalFileSystem");
+            config.setBoolean("fs.file.impl.disable.cache", true);
+            fixture.coordinatorCatalog = CatalogUtil.buildIcebergCatalog(name, properties, config);
+            ((SupportsNamespaces) fixture.coordinatorCatalog).createNamespace(Namespace.of("db"));
+            fixture.workerCatalog = CatalogUtil.buildIcebergCatalog(name, properties, config);
+            fixture.metadata = new IcebergMetadata(fixture.coordinatorCatalog, CATALOG);
+            fixture.worker = new IcebergPageSinkProvider(fixture.workerCatalog);
+            fixture.orderedMovesDeletesNullPartitionsAndReplayPreserveExactRows();
+            // Re-use the same physical database and catalog, with a new table lifetime.
+            fixture.coordinatorCatalog.dropTable(IDENTIFIER, true);
+            fixture.conflictAndAmbiguousBeforeImageCannotPublish();
+        } finally {
+            fixture.closeCatalogs();
+        }
+    }
+
+    @Test
+    void orderedMovesDeletesNullPartitionsAndReplayPreserveExactRows() throws IOException {
+        var table = create(PartitionSpec.builderFor(SCHEMA).identity("region").build());
+        Row a = new Row(1, "x", 4);
+        Row b = new Row(2, "x", 8);
+        Row keep = new Row(3, "y", 7);
+        Row nullRegion = new Row(4, null, 1);
+        Row literalNull = new Row(5, "null", 2);
+        Row outside = new Row(6, "z", 11);
+        var initial = List.of(a, b, keep, nullRegion, literalNull, outside);
+        append(initial);
+        table.refresh();
+        long base = table.currentSnapshot().snapshotId();
+        assertThat(read(table, base)).containsExactlyInAnyOrderElementsOf(initial);
+        try (var files = table.newScan().planFiles()) {
+            // NULL and the literal string 'null' have the same display path,
+            // but are two different typed partitions and must have separate files.
+            assertThat(files).hasSize(5);
+        }
+        Row aMoved = new Row(1, "y", 5);
+        Row nMoved = new Row(4, "null", 10);
+        Row lMoved = new Row(5, null, 20);
+        Row cFirst = new Row(7, "transient", 3);
+        Row cFinal = new Row(7, "null", 6);
+        Row cancelled = new Row(8, "cancelled", 42);
+        var output = roundTrip(beginMerge());
+        byte[] fragment = stage(output,
+                change(a, CdcRowKind.UPDATE_BEFORE), change(aMoved, CdcRowKind.UPDATE_AFTER),
+                change(b, CdcRowKind.DELETE),
+                change(nullRegion, CdcRowKind.UPDATE_BEFORE), change(nMoved, CdcRowKind.UPDATE_AFTER),
+                change(literalNull, CdcRowKind.UPDATE_BEFORE), change(lMoved, CdcRowKind.UPDATE_AFTER),
+                change(cFirst, CdcRowKind.INSERT),
+                change(cFirst, CdcRowKind.UPDATE_BEFORE), change(cFinal, CdcRowKind.UPDATE_AFTER),
+                change(cancelled, CdcRowKind.INSERT), change(cancelled, CdcRowKind.DELETE));
+        var files = IcebergFragmentParser.collectAllFragments(table, output, List.of(fragment));
+        assertThat(files.operation()).isEqualTo("CDC_MERGE");
+        assertThat(files.deleteFiles()).hasSize(3);
+        assertThat(files.dataFiles()).hasSize(3);
+        assertDeleteFilePartitions(table, base, files.deleteFiles());
+        table.refresh();
+        assertThat(table.currentSnapshot().snapshotId()).isEqualTo(base);
+        assertThat(read(table, base)).containsExactlyInAnyOrderElementsOf(initial);
+        var context = context(output, List.of(fragment), "range-1", 0, 8);
+        metadata.finishDistributedWrite(SESSION, output, List.of(fragment), context);
+        table.refresh();
+        long committed = table.currentSnapshot().snapshotId();
+        assertThat(table.currentSnapshot().parentId()).isEqualTo(base);
+        assertThat(table.currentSnapshot().summary()).containsEntry(
+                IcebergDistributedCommitMarker.FINGERPRINT, context.commitFingerprint());
+        var expected = List.of(aMoved, keep, nMoved, lMoved, outside, cFinal);
+        assertThat(read(table, committed)).containsExactlyInAnyOrderElementsOf(expected);
+        assertThat(read(table, base)).containsExactlyInAnyOrderElementsOf(initial);
+        var recovered = new IcebergMetadata(coordinatorCatalog, CATALOG);
+        recovered.finishDistributedWrite(SESSION, roundTrip(output), List.of(fragment), context);
+        table.refresh();
+        assertThat(table.currentSnapshot().snapshotId()).isEqualTo(committed);
+        assertThat(read(table, committed)).containsExactlyInAnyOrderElementsOf(expected);
+        // The old x before-image was removed by a prior position delete; it cannot be removed again.
+        var next = roundTrip(beginMerge());
+        assertThatThrownBy(() -> stage(next, change(a, CdcRowKind.DELETE)))
+                .hasMessageContaining("exactly one live row");
+        Row reinserted = new Row(2, "z", 12);
+        byte[] second = stage(next, change(aMoved, CdcRowKind.DELETE), change(reinserted, CdcRowKind.INSERT));
+        metadata.finishDistributedWrite(SESSION, next, List.of(second),
+                context(next, List.of(second), "range-2", 8, 10));
+        table.refresh();
+        assertThat(read(table, table.currentSnapshot().snapshotId()))
+                .containsExactlyInAnyOrder(keep, nMoved, lMoved, outside, cFinal, reinserted);
+        assertThat(read(table, committed)).containsExactlyInAnyOrderElementsOf(expected);
+    }
+
+    @Test
+    void completeCompositeIdentityTupleFollowsTheSourceAndTheAfterImage() throws IOException {
+        var table = create(PartitionSpec.builderFor(SCHEMA)
+                .identity("region").identity("id").identity("value").build());
+        Row original = new Row(1, "x", Integer.MIN_VALUE);
+        Row other = new Row(2, "x", Integer.MIN_VALUE);
+        append(List.of(original, other));
+        table.refresh();
+        long base = table.currentSnapshot().snapshotId();
+        Row moved = new Row(3, null, Integer.MAX_VALUE);
+        var output = roundTrip(beginMerge());
+        byte[] fragment = stage(output, change(original, CdcRowKind.UPDATE_BEFORE),
+                change(moved, CdcRowKind.UPDATE_AFTER));
+        var staged = IcebergFragmentParser.collectAllFragments(table, output, List.of(fragment));
+        assertThat(staged.deleteFiles()).hasSize(1);
+        assertThat(staged.dataFiles()).hasSize(1);
+        assertThat(staged.deleteFiles().get(0).partition().get(0, CharSequence.class).toString()).isEqualTo("x");
+        assertThat(staged.deleteFiles().get(0).partition().get(1, Long.class)).isEqualTo(1L);
+        assertThat(staged.deleteFiles().get(0).partition().get(2, Integer.class)).isEqualTo(Integer.MIN_VALUE);
+        assertThat(staged.dataFiles().get(0).partition().get(0, CharSequence.class)).isNull();
+        assertThat(staged.dataFiles().get(0).partition().get(1, Long.class)).isEqualTo(3L);
+        assertThat(staged.dataFiles().get(0).partition().get(2, Integer.class)).isEqualTo(Integer.MAX_VALUE);
+        metadata.finishDistributedWrite(SESSION, output, List.of(fragment),
+                context(output, List.of(fragment), "composite", 0, 1));
+        table.refresh();
+        assertThat(read(table, table.currentSnapshot().snapshotId())).containsExactlyInAnyOrder(other, moved);
+        assertThat(read(table, base)).containsExactlyInAnyOrder(original, other);
+    }
+
+    @Test
+    void conflictAndAmbiguousBeforeImageCannotPublish() throws IOException {
+        var table = create(PartitionSpec.builderFor(SCHEMA).identity("region").build());
+        Row duplicate = new Row(1, "x", 4);
+        Row unique = new Row(2, "y", 5);
+        append(List.of(duplicate, duplicate, unique));
+        table.refresh();
+        long base = table.currentSnapshot().snapshotId();
+        var rejected = beginMerge();
+        assertThatThrownBy(() -> stage(rejected, change(duplicate, CdcRowKind.DELETE)))
+                .hasMessageContaining("exactly one live row");
+        assertThatThrownBy(() -> stage(rejected, change(unique, CdcRowKind.UPDATE_BEFORE)))
+                .hasMessageContaining("partial");
+        table.refresh();
+        assertThat(table.currentSnapshot().snapshotId()).isEqualTo(base);
+        byte[] staged = stage(rejected, change(unique, CdcRowKind.UPDATE_BEFORE),
+                change(new Row(2, "new", 6), CdcRowKind.UPDATE_AFTER));
+        Row racing = new Row(3, "z", 7);
+        append(List.of(racing));
+        table.refresh();
+        long latest = table.currentSnapshot().snapshotId();
+        assertThatThrownBy(() -> metadata.finishDistributedWrite(SESSION, rejected, List.of(staged),
+                context(rejected, List.of(staged), "conflict", 0, 1)))
+                .hasMessageContaining("CDC base snapshot changed");
+        table.refresh();
+        assertThat(table.currentSnapshot().snapshotId()).isEqualTo(latest);
+        assertThat(read(table, latest)).containsExactlyInAnyOrder(duplicate, duplicate, unique, racing);
+    }
+
+    @Test
+    void transformedAndEvolvedPartitionSpecificationsRemainUnsupported() {
+        var table = create(PartitionSpec.builderFor(SCHEMA).bucket("id", 4).build());
+        assertThatThrownBy(this::beginMerge).isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("stable identity-partitioned");
+        table.updateSpec().removeField("id_bucket").addField("region").commit();
+        table.refresh();
+        assertThat(table.spec().fields()).allSatisfy(field -> assertThat(field.transform().isIdentity()).isTrue());
+        assertThat(table.specs()).hasSizeGreaterThan(1);
+        assertThatThrownBy(this::beginMerge).isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("stable identity-partitioned");
+    }
+
+    @Test
+    void historicalRowOutsideTheDeclaredPartitionRejectsMutationBeforeStaging() throws IOException {
+        var table = create(PartitionSpec.builderFor(SCHEMA).identity("region").build());
+        var partition = new PartitionData(table.spec().partitionType());
+        partition.set(0, "null");
+        var original = new Row(1, null, 4);
+        var row = GenericRecord.create(SCHEMA);
+        row.setField("id", original.id());
+        row.setField("region", original.region());
+        row.setField("value", original.value());
+        var writer = Parquet.writeData(table.io().newOutputFile(table.location() + "/data/historical.parquet"))
+                .schema(SCHEMA).createWriterFunc(GenericParquetWriter::create)
+                .withSpec(table.spec()).withPartition(partition).build();
+        try (writer) {
+            writer.write(row);
+        }
+        table.newAppend().appendFile(writer.toDataFile()).commit();
+        long base = table.currentSnapshot().snapshotId();
+        var output = beginMerge();
+        assertThatThrownBy(() -> stage(output, change(original, CdcRowKind.DELETE)))
+                .hasMessageContaining("outside its declared identity partition");
+        table.refresh();
+        assertThat(table.currentSnapshot().snapshotId()).isEqualTo(base);
+        try (var files = java.nio.file.Files.list(warehouse.resolve("db/events/data"))) {
+            assertThat(files.filter(path -> path.toString().endsWith(".parquet"))).hasSize(1);
+        }
+    }
+
+    @Test
+    void rejectedRowDoesNotAdvanceTheOrderedUpdatePair() throws IOException {
+        var table = create(PartitionSpec.builderFor(SCHEMA).identity("region").build());
+        Row original = new Row(1, "x", 4);
+        Row updated = new Row(1, "y", 5);
+        append(List.of(original));
+        var output = beginMerge();
+        byte[] fragment;
+        try (var sink = worker.createCdcPageSink(TX, SESSION, output)) {
+            var incomplete = TypedRow.builder().putLong("id", 1).putString("region", "x").build();
+            assertThatThrownBy(() -> sink.appendRow(incomplete, CdcRowKind.UPDATE_BEFORE))
+                    .hasMessageContaining("complete row image");
+            sink.appendRow(original.typed(), CdcRowKind.UPDATE_BEFORE);
+            assertThatThrownBy(() -> sink.appendRow(incomplete, CdcRowKind.UPDATE_AFTER))
+                    .hasMessageContaining("complete row image");
+            sink.appendRow(updated.typed(), CdcRowKind.UPDATE_AFTER);
+            fragment = sink.finishWithMetadata();
+        }
+        metadata.finishDistributedWrite(SESSION, output, List.of(fragment),
+                context(output, List.of(fragment), "pair", 0, 1));
+        table.refresh();
+        assertThat(read(table, table.currentSnapshot().snapshotId())).containsExactly(updated);
+    }
+
+    @Test
+    void existingUnpartitionedMutationContractStillUsesExactPositionDeletes() throws IOException {
+        var table = create(PartitionSpec.unpartitioned());
+        Row a = new Row(1, "x", 4);
+        Row keep = new Row(2, null, 5);
+        append(List.of(a, keep));
+        table.refresh();
+        long base = table.currentSnapshot().snapshotId();
+        var output = beginMerge();
+        Row updated = new Row(1, "y", 6);
+        var fragment = stage(output, change(a, CdcRowKind.UPDATE_BEFORE), change(updated, CdcRowKind.UPDATE_AFTER));
+        metadata.finishDistributedWrite(SESSION, output, List.of(fragment),
+                context(output, List.of(fragment), "unpartitioned", 0, 1));
+        table.refresh();
+        assertThat(read(table, table.currentSnapshot().snapshotId())).containsExactlyInAnyOrder(updated, keep);
+        assertThat(read(table, base)).containsExactlyInAnyOrder(a, keep);
+    }
+
+    private Table create(PartitionSpec spec) {
+        return coordinatorCatalog.createTable(IDENTIFIER, SCHEMA, spec, Map.of("format-version", "2"));
+    }
+
+    private void append(List<Row> rows) {
+        var handle = metadata.getTableHandle(SESSION, NAME);
+        var output = metadata.beginInsert(SESSION, handle);
+        byte[] fragment;
+        try (var sink = worker.createPageSink(TX, SESSION, output)) {
+            sink.appendPage(new Page(List.of("id", "region", "value"), rows.stream().map(Row::typed).toList()));
+            fragment = sink.finishWithMetadata();
+        }
+        metadata.finishDistributedWrite(SESSION, output, List.of(fragment));
+    }
+
+    private IcebergOutputTableHandle beginMerge() {
+        return (IcebergOutputTableHandle) metadata.beginCdcMerge(SESSION, metadata.getTableHandle(SESSION, NAME));
+    }
+
+    private static IcebergOutputTableHandle roundTrip(IcebergOutputTableHandle output) {
+        var codec = new IcebergOutputHandleCodec();
+        return (IcebergOutputTableHandle) codec.deserialize(codec.codecVersion(), codec.serialize(output));
+    }
+
+    private byte[] stage(IcebergOutputTableHandle output, Mutation... changes) {
+        try (var sink = worker.createCdcPageSink(TX, SESSION, output)) {
+            for (Mutation change : changes) sink.appendRow(change.row().typed(), change.kind());
+            return sink.finishWithMetadata();
+        }
+    }
+
+    private static Mutation change(Row row, CdcRowKind kind) { return new Mutation(row, kind); }
+
+    private static DistributedWriteCommitContext context(IcebergOutputTableHandle output, List<byte[]> fragments,
+            String execution, long start, long end) {
+        byte[] binding = IcebergCommitHandleFixtures.binding(output);
+        var receipt = IcebergWriteReceiptFixtures.receipt();
+        var journalSource = new CdcSourceIdentity("stream", "owner",
+                List.of(new CdcSourceIdentity.OffsetRange("topic", 0, start, end)));
+        String fingerprint = WriteCommitFingerprint.compute(new WriteCommitFingerprint.Intent(
+                execution, "cdc-tenant", CATALOG, NAME.toString(), output.writeMode(), output.baseSnapshotId(),
+                binding, SESSION.getUser(), receipt, null, journalSource), fragments);
+        var connectorSource = new CdcSourceCommitIdentity("stream", "owner",
+                List.of(new CdcSourceCommitIdentity.OffsetRange("topic", 0, start, end)));
+        return new DistributedWriteCommitContext(execution, "cdc-tenant", output.baseSnapshotId(),
+                binding, fingerprint, SESSION.getUser(), receipt, null, connectorSource);
+    }
+
+    private static void assertDeleteFilePartitions(Table table, long snapshot, List<DeleteFile> deleteFiles)
+            throws IOException {
+        Map<String, DataFile> original = new java.util.HashMap<>();
+        try (var tasks = table.newScan().useSnapshot(snapshot).planFiles()) {
+            for (var task : tasks) original.put(task.file().path().toString(), task.file().copy());
+        }
+        int total = 0;
+        for (var delete : deleteFiles) {
+            assertThat(delete.content()).isEqualTo(FileContent.POSITION_DELETES);
+            try (var records = records(table, delete.path().toString(), DELETE_SCHEMA)) {
+                for (var record : records) {
+                    DataFile source = original.get(record.get(0).toString());
+                    assertThat(source).isNotNull();
+                    assertThat(delete.specId()).isEqualTo(source.specId());
+                    assertThat(StructLikeWrapper.forType(table.spec().partitionType()).set(delete.partition()))
+                            .isEqualTo(StructLikeWrapper.forType(table.spec().partitionType()).set(source.partition()));
+                    assertThat(((Number) record.get(1)).longValue()).isBetween(0L, source.recordCount() - 1L);
+                    total++;
+                }
+            }
+        }
+        assertThat(total).isEqualTo(4);
+    }
+
+    // Independent physical oracle: the SDK chooses files/delete files; read raw Parquet
+    // row positions and independently apply the file-matched position deletes.
+    private static List<Row> read(Table table, long snapshot) throws IOException {
+        List<Row> result = new ArrayList<>();
+        try (var tasks = table.newScan().useSnapshot(snapshot).planFiles()) {
+            for (var task : tasks) {
+                Set<Long> deleted = new HashSet<>();
+                for (var delete : task.deletes()) {
+                    try (var records = records(table, delete.path().toString(), DELETE_SCHEMA)) {
+                        for (var record : records) {
+                            if (record.get(0).toString().equals(task.file().path().toString())) {
+                                deleted.add(((Number) record.get(1)).longValue());
+                                if (task.spec().isPartitioned()) {
+                                    assertThat(StructLikeWrapper.forType(task.spec().partitionType()).set(delete.partition()))
+                                            .isEqualTo(StructLikeWrapper.forType(task.spec().partitionType())
+                                                    .set(task.file().partition()));
+                                }
+                            }
+                        }
+                    }
+                }
+                try (var records = records(table, task.file().path().toString(), SCHEMA)) {
+                    long position = 0;
+                    for (var record : records) {
+                        var row = new Row(((Number) record.getField("id")).longValue(),
+                                Objects.toString(record.getField("region"), null),
+                                ((Number) record.getField("value")).intValue());
+                        for (int i = 0; i < task.spec().fields().size(); i++) {
+                            Object partitionValue = task.file().partition().get(i, Object.class);
+                            switch (task.spec().fields().get(i).sourceId()) {
+                                case 1 -> assertThat(partitionValue).isEqualTo(row.id());
+                                case 2 -> assertThat(Objects.toString(partitionValue, null)).isEqualTo(row.region());
+                                case 3 -> assertThat(partitionValue).isEqualTo(row.value());
+                                default -> throw new AssertionError("unexpected partition source");
+                            }
+                        }
+                        if (!deleted.contains(position)) result.add(row);
+                        position++;
+                    }
+                }
+            }
+        }
+        return result;
+    }
+
+    private static CloseableIterable<Record> records(Table table, String path, Schema schema) {
+        return Parquet.read(table.io().newInputFile(path)).project(schema)
+                .createReaderFunc(fileSchema -> GenericParquetReaders.buildReader(schema, fileSchema)).build();
+    }
+
+    private record Mutation(Row row, CdcRowKind kind) {}
+
+    private record Row(long id, String region, int value) {
+        TypedRow typed() {
+            return TypedRow.builder().putLong("id", id).putString("region", region).putInt("value", value).build();
+        }
+    }
+}

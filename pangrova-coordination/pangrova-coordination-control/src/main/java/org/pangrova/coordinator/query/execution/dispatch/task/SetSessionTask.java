@@ -42,6 +42,10 @@ public final class SetSessionTask implements MetadataTask<SetSessionStatement> {
         }
         var authority = session.queryAuthority().orElseThrow(
                 () -> new IllegalStateException("SET requires an admitted query lifetime"));
+        if (!statement.stringLiteral()) {
+            throw new PangrovaException(PangrovaErrorCode.VALIDATION_INVALID_ARGUMENT,
+                    "Durable SQL session SET requires a string literal");
+        }
         try (var operation = authority.enterOperation()) {
             var mutation = new SqlSessionState.Mutation(context.queryId(), admitted.state().selection(),
                     statement.propertyName(), statement.value());

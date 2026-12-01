@@ -20,7 +20,8 @@ from ._flight import FlightBatchStream, DEFAULT_FLIGHT_MESSAGE_BYTES, MAXIMUM_FL
 from ._http import RestTransport
 from ._sql import bind_parameters
 from .errors import ConnectionError, PangrovaError, ProtocolError, RequestError, QueryError, _close_preserving
-from .models import BranchSelection, QueryHistoryStatus, QueryOwner, QueryStatus, ResultEndpoint, authority, integer, object_value, text
+from .sql_session import SqlSessionSelection, SqlSessionRevision, canonical_id, session_key, session_properties as _sql_properties
+from .models import BranchSelection, ExtendedColumnDescription, QueryHistoryStatus, QueryOwner, QueryStatus, ResultEndpoint, authority, integer, object_value, text
 
 if TYPE_CHECKING:
     from pyarrow import RecordBatch
@@ -311,27 +312,73 @@ class Client:
         """Bounded raw SVG from the authorized live profile endpoint; no rendering."""
         return self._query_profile_svg(query_id)
 
+    def open_sql_session(self, properties: Mapping[str, str], lifetime_ms: int, *,
+                         idempotency_key: str) -> SqlSessionRevision:
+        """Open once for this exact key; retain the key after an uncertain response."""
+        if type(lifetime_ms) is not int or not 1000 <= lifetime_ms <= 86_400_000:
+            raise ValueError("Invalid SQL session lifetime")
+        _, payload = self._request_json("POST", "/v1/sql-sessions",
+            body={"properties": _sql_properties(properties), "lifetime_ms": lifetime_ms},
+            headers={"Idempotency-Key": session_key(idempotency_key)})
+        opened = SqlSessionRevision.from_wire(payload)
+        if opened.revision != 0:
+            raise ProtocolError("Open did not return revision zero")
+        return opened
+
+    def get_sql_session(self, session_id: str) -> SqlSessionRevision:
+        """Read the active head without admitting a query."""
+        return self._sql_session_receipt("/v1/sql-sessions/" + canonical_id(session_id), session_id)
+
+    def get_sql_session_receipt(self, session_id: str, query_id: str) -> SqlSessionRevision:
+        """Recover a specific accepted SET receipt, even on a terminal session."""
+        path = "/v1/sql-sessions/" + canonical_id(session_id) + "/receipts/" + canonical_id(query_id)
+        return self._sql_session_receipt(path, session_id)
+
+    def _sql_session_receipt(self, path: str, session_id: str) -> SqlSessionRevision:
+        _, payload = self._request_json("GET", path)
+        receipt = SqlSessionRevision.from_wire(payload)
+        if receipt.session_id != session_id:
+            raise ProtocolError("SQL session receipt changed identity")
+        return receipt
+
+    def close_sql_session(self, session_id: str) -> None:
+        """Close the durable SQL session, not this SDK connection or admitted queries."""
+        self._request_json("DELETE", "/v1/sql-sessions/" + canonical_id(session_id), accepted=(204,))
+
     def submit(self, sql: str, parameters: Sequence[object] = (), *,
                session_properties: Mapping[str, str] | None = None,
-               idempotency_key: str | None = None) -> Query:
+               idempotency_key: str | None = None,
+               sql_session: SqlSessionSelection | None = None) -> Query:
         rendered = bind_parameters(sql, parameters)
-        properties = self.session_properties
-        properties.update(_properties(session_properties))
+        if sql_session is not None:
+            if not isinstance(sql_session, SqlSessionSelection):
+                raise ValueError("SQL session requires an exact selection")
+            session_key(idempotency_key)
+            if self._branch_routes:
+                raise ValueError("Selected SQL sessions do not support legacy branch routes")
+            # A selected session uses its durable defaults, not legacy connection defaults.
+            properties = _sql_properties(_properties(session_properties))
+        else:
+            properties = self.session_properties
+            properties.update(_properties(session_properties))
         request_id = str(uuid4())
         key = request_id if idempotency_key is None else idempotency_key
         if not isinstance(key, str) or not key or not key.isascii() or not key.isprintable() or any(c.isspace() for c in key):
             raise ValueError("Invalid idempotency key")
-        _, payload = self._request_json("POST", "/v1/query/submit",
-            body={"query": rendered, "session_properties": properties},
+        body = {"query": rendered, "session_properties": properties}
+        if sql_session is not None:
+            body["sql_session"] = sql_session.to_wire()
+        _, payload = self._request_json("POST", "/v1/query/submit", body=body,
             headers={"X-Pangrova-Request-Id": request_id, "Idempotency-Key": key})
         return self.resume_query(payload)
 
     def execute_update(self, sql: str, parameters: Sequence[object] = (), *,
                        session_properties: Mapping[str, str] | None = None,
-                       idempotency_key: str | None = None, timeout: float | None = None) -> int | None:
+                       idempotency_key: str | None = None, timeout: float | None = None,
+                       sql_session: SqlSessionSelection | None = None) -> int | None:
         """Execute one resultless statement; return actual affected rows if supplied."""
         with self.submit(sql, parameters, session_properties=session_properties,
-                         idempotency_key=idempotency_key) as query:
+                         idempotency_key=idempotency_key, sql_session=sql_session) as query:
             return query.update_count(timeout=timeout)
 
     def resume_query(self, receipt: dict) -> Query:
@@ -359,12 +406,17 @@ class Client:
         _close_preserving(stream.close, failure)
         raise failure
 
-    def _metadata_rows(self, sql: str) -> list[dict]:
+    def _metadata_rows(self, sql: str, *, expected_columns: tuple[str, ...] | None = None) -> list[dict]:
         # Native SQL SHOW/DESCRIBE returns the connector metadata under the
         # submitting identity, unlike the simplified open-table REST catalog.
         with self.submit(sql) as query, query.batches() as stream:
             if stream.schema is None:
                 raise ProtocolError("Metadata statement returned no result schema")
+            if expected_columns is not None:
+                import pyarrow as pa
+                if tuple(stream.schema.names) != expected_columns or any(
+                        not pa.types.is_string(field.type) for field in stream.schema):
+                    raise ProtocolError("Metadata statement returned an unexpected result schema")
             return [row for batch in stream for row in batch.to_pylist()]
 
     def list_catalogs(self) -> list[str]:
@@ -401,6 +453,24 @@ class Client:
             text(row.get("data_type"), "column data type")
         return rows
 
+
+    def describe_table_extended(self, namespace: Sequence[str], table: str) -> list[ExtendedColumnDescription]:
+        """Describe columns and exact FILE ownership without changing the legacy description."""
+        if isinstance(namespace, (str, bytes)) or len(namespace) != 2:
+            raise ValueError("Table description requires catalog and schema")
+        rows = self._metadata_rows("DESCRIBE TABLE " + _qualified_name((*namespace, table)) + " EXTENDED",
+                                   expected_columns=("column_name", "data_type", "file_storage"))
+        result: list[ExtendedColumnDescription] = []
+        for row in rows:
+            data_type = text(row.get("data_type"), "column data type")
+            if "file_storage" not in row or row["file_storage"] not in (None, "MANAGED", "EXTERNAL"):
+                raise ProtocolError("Invalid FILE storage declaration")
+            storage = row["file_storage"]
+            if storage is not None and data_type != "STRUCT":
+                raise ProtocolError("FILE storage declaration requires a STRUCT column")
+            result.append(ExtendedColumnDescription(column_name=text(row.get("column_name"), "column name"),
+                data_type=data_type, file_storage=storage))
+        return result
 
     def list_columns(self, namespace: Sequence[str], table: str, *, pattern: str | None = None) -> list[dict]:
         """Filter actual DESCRIBE columns; add no fabricated nullability or JDBC type."""

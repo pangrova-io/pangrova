@@ -425,6 +425,52 @@ class FlightTest(unittest.TestCase):
                 self.assertEqual(client.list_tags(table), [{"name": "stable"}])
         self.assertEqual(len(server.tickets), len(expected))
 
+    def test_extended_description_preserves_legacy_and_requires_exact_result_schema(self):
+        fixture = CoordinatorFixture()
+        with result_server() as server:
+            legacy = pa.record_batch({"column_name": ["id", "media"], "data_type": ["BIGINT", "STRUCT"]})
+            extended = pa.record_batch({"column_name": ["id", "media", "reference", "plain"],
+                "data_type": ["BIGINT", "STRUCT", "STRUCT", "STRUCT"],
+                "file_storage": pa.array([None, "MANAGED", "EXTERNAL", None], type=pa.string())})
+            all_null = pa.record_batch({"column_name": ["id"], "data_type": ["BIGINT"],
+                "file_storage": pa.array([None], type=pa.string())})
+            invalid_mode = pa.record_batch({"column_name": ["id"], "data_type": ["BIGINT"],
+                "file_storage": pa.array(["UNKNOWN"], type=pa.string())})
+            invalid_shape = pa.record_batch({"column_name": ["id"], "data_type": ["BIGINT"],
+                "file_storage": pa.array(["MANAGED"], type=pa.string())})
+            invalid_type = pa.record_batch({"column_name": ["id"], "data_type": ["BIGINT"],
+                "file_storage": pa.array([None], type=pa.int64())})
+            empty_wrong_schema = pa.record_batch({"column_name": pa.array([], type=pa.string()),
+                "data_type": pa.array([], type=pa.string())})
+            replies = iter([legacy, extended, all_null, invalid_mode, invalid_shape, invalid_type, empty_wrong_schema])
+            requests = []
+            cancelled = []
+            def response(method, path, body):
+                if path == "/v1/query/submit":
+                    requests.append(body["query"])
+                    batch = next(replies)
+                    server.schema, server.batches = batch.schema, [batch]
+                    server.eof.clear()
+                    return 200, fixture.receipt(body)
+                if path.endswith("/cancel"):
+                    cancelled.append(path)
+                    status, accepted, outcome = fixture.cancel_outcome
+                    return status, {"query_id": fixture.query_id, "cancelled": accepted, "outcome": outcome}
+                return 200, streaming_status(fixture, server)
+            fixture.override = response
+            with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
+                ns = ("lake", "raw")
+                self.assertEqual(client.describe_table(ns, "sample"), legacy.to_pylist())
+                self.assertEqual(client.describe_table_extended(ns, "sample"), extended.to_pylist())
+                self.assertEqual(client.describe_table_extended(ns, "sample"), all_null.to_pylist())
+                for _ in range(4):
+                    with self.assertRaises(ProtocolError):
+                        client.describe_table_extended(ns, "sample")
+            self.assertEqual(requests, ['DESCRIBE TABLE "lake"."raw"."sample"'] +
+                ['DESCRIBE TABLE "lake"."raw"."sample" EXTENDED'] * 6)
+            # Invalid result schemas are rejected before EOF and abandon their managed query.
+            self.assertEqual(len(cancelled), 2)
+
     def test_catalog_metadata_uses_sql_and_real_flight(self):
         fixture = CoordinatorFixture()
         with result_server() as server:

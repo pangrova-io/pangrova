@@ -566,7 +566,7 @@ describeCatalog
     ;
 
 describeTable
-    : DESCRIBE TABLE? qualifiedName
+    : DESCRIBE TABLE? qualifiedName EXTENDED?
     ;
 
 alterCatalog
@@ -831,7 +831,7 @@ dropIndex
     ;
 
 showIndexes
-    : SHOW INDEXES (FROM | ON) qualifiedName
+    : SHOW INDEXES (FROM | ON) qualifiedName (WITH STATUS)?
     ;
 
 alterIndex
@@ -1357,6 +1357,7 @@ SHOW        : S H O W;
 CATALOGS    : C A T A L O G S;
 CATALOG     : C A T A L O G;
 DESCRIBE    : D E S C R I B E;
+EXTENDED    : E X T E N D E D;
 ALTER       : A L T E R;
 SET         : S E T;
 PROPERTIES  : P R O P E R T I E S;
@@ -1751,7 +1752,7 @@ nonReservedKeyword
     | UNKNOWN | ROLE | TENANT | OPTION | PRIVILEGES | RESTRICT | PRIVILEGE | MUTATION
     | PUBLISH | EXPECTING | EPOCH
     | INCREMENTAL | COMPACT | OPTIMIZE | VACUUM | ANALYZE | COMPUTE | STATISTICS
-    | CATALOG | CATALOGS | DESCRIBE | PROPERTIES | CALL
+    | CATALOG | CATALOGS | DESCRIBE | EXTENDED | PROPERTIES | CALL
     | SYSTEM_TIME | SYSTEM_VERSION | VERSION | SET | WITH | SHOW | LIMIT
     | TABLE | IF | EXISTS | INTO | VALUES | INSERT | PARTITIONED | COMMENT
     | TBLPROPERTIES | BIGINT | INT | VARCHAR | VARBINARY | DOUBLE | BOOLEAN | DATE | OFFSET

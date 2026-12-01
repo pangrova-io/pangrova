@@ -1,5 +1,6 @@
 package org.pangrova.planner.metadata;
 
+import org.pangrova.connector.api.metadata.table.FileColumnDeclaration;
 import org.pangrova.parser.api.enums.FileStorageMode;
 import org.pangrova.parser.api.ast.statement.CreateTableStatement;
 import org.pangrova.parser.api.enums.BaseType;
@@ -11,9 +12,6 @@ import org.pangrova.types.mapping.PangrovaTypeConverter;
 import org.pangrova.types.RowField;
 import org.pangrova.types.RowType;
 import org.pangrova.types.Type;
-import org.pangrova.types.primitive.BigIntType;
-import org.pangrova.types.primitive.VarcharType;
-import org.pangrova.types.primitive.temporal.TimestampType;
 
 import java.util.List;
 import java.util.Map;
@@ -21,12 +19,7 @@ import java.util.Map;
 /** Maps DDL type declarations to connector types and structural properties. */
 public final class DdlTypeMapper {
 
-    private static final RowType FILE_STRUCT_TYPE = new RowType(List.of(
-            new RowField("uri", VarcharType.UNBOUNDED),
-            new RowField("mime_type", VarcharType.UNBOUNDED),
-            new RowField("size", BigIntType.INSTANCE),
-            new RowField("checksum", VarcharType.UNBOUNDED),
-            new RowField("created_at", TimestampType.WITHOUT_TIMEZONE)));
+    private static final Type FILE_STRUCT_TYPE = PangrovaTypeConverter.fromSqlTypeName("FILE");
 
     private DdlTypeMapper() {}
 
@@ -55,9 +48,10 @@ public final class DdlTypeMapper {
             properties.put("pangrova.array.element." + name, array.elementType().toCanonicalString());
         }
         if (type instanceof DataTypeSpec.FileType file) {
-            properties.put("pangrova.file.column." + name, "true");
+            properties.put(FileColumnDeclaration.COLUMN_PREFIX + name, "true");
             if (file.storage() == FileStorageMode.MANAGED) {
-                properties.put("pangrova.file.storage." + name, "MANAGED");
+                properties.put(FileColumnDeclaration.STORAGE_PREFIX + name,
+                        FileColumnDeclaration.StorageMode.MANAGED.name());
             }
         }
         return Map.copyOf(properties);

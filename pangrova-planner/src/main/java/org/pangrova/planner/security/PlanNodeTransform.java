@@ -53,7 +53,6 @@ final class PlanNodeTransform {
      * Extracts a {@link QualifiedTableName} from a Calcite {@link TableScan} node.
      */
     static QualifiedTableName extractTableRef(TableScan scan) {
-        List<String> qn = PlanTable.require(scan).getQualifiedName();
-        return QualifiedTableName.resolve(qn);
+        return PlanTable.requireReadAuthority(scan).display();
     }
 }

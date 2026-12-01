@@ -11,6 +11,8 @@ final class HttpStatusCodes {
     static final int OK = 200;
     /** 202 Accepted. */
     static final int ACCEPTED = 202;
+    /** 204 No Content. */
+    static final int NO_CONTENT = 204;
     /** 300 Multiple Choices — lower bound of the 3xx redirection class. */
     static final int MULTIPLE_CHOICES = 300;
     /** 400 Bad Request — lower bound of the 4xx client error class. */

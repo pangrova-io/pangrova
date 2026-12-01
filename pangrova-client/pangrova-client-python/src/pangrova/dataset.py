@@ -60,6 +60,40 @@ def _check_expiry(expires_at: datetime, clock: Callable[[], datetime] = _now) ->
 
 
 @dataclass(frozen=True, slots=True)
+class DatasetSourceVersion:
+    """One enrolled logical source version; not a physical object or read grant."""
+
+    source_id: str
+    format: str
+    snapshot: str
+
+    def __post_init__(self) -> None:
+        for label, maximum in (("source_id", 2048), ("format", 64), ("snapshot", 1024)):
+            value = getattr(self, label)
+            _text(value, label)
+            if len(value) > maximum:
+                raise ValueError(f"Dataset {label} exceeds its metadata bound")
+        parts = self.source_id.split(".")
+        if len(parts) != 3 or any(not part.strip() for part in parts):
+            raise ValueError("Dataset source version requires a qualified source")
+
+
+_MAX_SOURCE_VERSIONS = 16
+
+
+def _canonical_source_versions(values: Sequence[DatasetSourceVersion]) -> tuple[DatasetSourceVersion, ...]:
+    if not isinstance(values, Sequence) or not 1 <= len(values) <= _MAX_SOURCE_VERSIONS:
+        raise ValueError("Dataset source versions must be a bounded nonempty sequence")
+    versions = tuple(values)
+    if any(not isinstance(version, DatasetSourceVersion) for version in versions):
+        raise ValueError("Invalid Dataset source version")
+    keys = [version.source_id.encode("utf-8") for version in versions]
+    if any(a >= b for a, b in zip(keys, keys[1:])):
+        raise ValueError("Dataset source versions must be unique and canonical")
+    return versions
+
+
+@dataclass(frozen=True, slots=True)
 class DatasetVersionStatus:
     """Exact lifecycle metadata, not authority to open a read."""
 
@@ -78,6 +112,15 @@ class DatasetVersionStatus:
     order_version: str | None = None
     generation: str | None = None
     job_id: str | None = None
+    source_versions: tuple[DatasetSourceVersion, ...] | None = None
+
+    def __post_init__(self) -> None:
+        if self.source_versions is not None:
+            object.__setattr__(self, "source_versions", _canonical_source_versions(self.source_versions))
+
+    @property
+    def retention_until(self) -> datetime:
+        return _epoch_ms(self.retention_until_epoch_ms, "retention_until_epoch_ms")
 
 
 @dataclass(frozen=True, slots=True)

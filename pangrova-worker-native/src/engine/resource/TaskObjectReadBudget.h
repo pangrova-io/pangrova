@@ -6,6 +6,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 
 namespace facebook::velox {
@@ -13,6 +14,8 @@ class IoStats;
 }
 
 namespace pangrova::resource {
+
+class ScopedTaskReadDeadline;
 
 // Atomic grant admission reports a typed refusal without a check-then-charge race.
 class ObjectReadRejected final : public std::runtime_error {
@@ -51,7 +54,10 @@ class TaskObjectReadBudget final : public std::enable_shared_from_this<TaskObjec
     Attempt(Attempt&&) noexcept = default;
     Attempt(const Attempt&) = delete;
     Attempt& operator=(const Attempt&) = delete;
-    void startCall() noexcept { ++calls_; }
+    // Linearizes actual backend starts against task cancellation. Calls within
+    // an admitted multi-range operation remain serial; a started call may
+    // still complete and publish its real byte count after cancellation.
+    void startCall();
     void completeCall(uint64_t bytes);
 
    private:
@@ -67,6 +73,9 @@ class TaskObjectReadBudget final : public std::enable_shared_from_this<TaskObjec
   explicit TaskObjectReadBudget(uint64_t limit);
   ~TaskObjectReadBudget();
   facebook::velox::IoStats* s3IoStats();
+  // One exact task deadline shared across readers, splits and credential rotations.
+  // The first expired admission stays absent; a different epoch is not a new grant.
+  std::shared_ptr<const ScopedTaskReadDeadline> exactReadDeadline(uint64_t deadlineEpochMs);
   Attempt begin(uint64_t requested_bytes, Operation operation = Operation::PAYLOAD);
   void requestCancel();
   bool stopped() const noexcept;
@@ -86,6 +95,8 @@ class TaskObjectReadBudget final : public std::enable_shared_from_this<TaskObjec
   // and drain fence do not depend on a Velox or provider SDK type definition.
   std::shared_ptr<facebook::velox::IoStats> s3_io_stats_;
   std::function<void(Counters&)> s3_metrics_;
+  std::optional<uint64_t> exact_deadline_epoch_ms_;
+  std::shared_ptr<const ScopedTaskReadDeadline> exact_read_deadline_;
   uint64_t active_ = 0;
   std::atomic_bool stopped_{false};
 };

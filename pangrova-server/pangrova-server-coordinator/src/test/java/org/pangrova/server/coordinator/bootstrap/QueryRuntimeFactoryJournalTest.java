@@ -41,7 +41,7 @@ class QueryRuntimeFactoryJournalTest {
         var wiring = new QueryRuntimeFactory(new QueryRuntimeFactory.Dependencies(
                 null, null, null, null, null, null));
 
-        assertThatThrownBy(() -> wiring.buildQueryManager(null, null, null, Optional.empty()))
+        assertThatThrownBy(() -> wiring.buildQueryManager(null, null, null, Optional.empty(), null))
                 .isInstanceOf(NullPointerException.class)
                 .hasMessage("stateJournal must be selected explicitly");
     }

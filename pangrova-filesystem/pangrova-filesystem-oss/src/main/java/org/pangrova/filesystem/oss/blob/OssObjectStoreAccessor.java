@@ -7,16 +7,16 @@ import java.time.Instant;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 
 import com.aliyun.sdk.service.oss2.OSSClient;
 import com.aliyun.sdk.service.oss2.OperationOptions;
 import com.aliyun.sdk.service.oss2.exceptions.ServiceException;
-import com.aliyun.sdk.service.oss2.models.AbortMultipartUploadRequest;
 import com.aliyun.sdk.service.oss2.models.CompleteMultipartUpload;
 import com.aliyun.sdk.service.oss2.models.CompleteMultipartUploadRequest;
+import com.aliyun.sdk.service.oss2.models.CompleteMultipartUploadResult;
 import com.aliyun.sdk.service.oss2.models.DeleteObjectRequest;
 import com.aliyun.sdk.service.oss2.models.GetBucketVersioningRequest;
 import com.aliyun.sdk.service.oss2.models.GetObjectRequest;
@@ -24,6 +24,7 @@ import com.aliyun.sdk.service.oss2.models.GetObjectResult;
 import com.aliyun.sdk.service.oss2.models.HeadObjectRequest;
 import com.aliyun.sdk.service.oss2.models.HeadObjectResult;
 import com.aliyun.sdk.service.oss2.models.InitiateMultipartUploadRequest;
+import com.aliyun.sdk.service.oss2.models.InitiateMultipartUploadResult;
 import com.aliyun.sdk.service.oss2.models.ListObjectsV2Request;
 import com.aliyun.sdk.service.oss2.models.ListObjectsV2Result;
 import com.aliyun.sdk.service.oss2.models.Part;
@@ -33,9 +34,14 @@ import com.aliyun.sdk.service.oss2.transport.BinaryData;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectReclaimEvidence;
+import org.pangrova.common.file.ExactObjectReclaimEvidence.AbsenceReason;
+import org.pangrova.common.file.ExactObjectReclaimEvidence.Observation;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.exception.PangrovaException;
-import org.pangrova.filesystem.api.blob.BlobInputStream;
+import org.pangrova.filesystem.api.object.ExactObjectReadStream;
+import org.pangrova.filesystem.api.object.ExactObjectReclaimVerifier;
+import org.pangrova.filesystem.api.object.ExactObjectReclaimVerifier.DeleteFailure;
 import org.pangrova.filesystem.api.object.ExactUploadStream;
 import org.pangrova.filesystem.api.object.FileListing;
 import org.pangrova.filesystem.api.object.FileStat;
@@ -43,6 +49,7 @@ import org.pangrova.filesystem.api.object.MultipartPartManifest;
 import org.pangrova.filesystem.api.object.MultipartUpload;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
+import org.pangrova.filesystem.api.object.ReservedMultipartUpload;
 import org.pangrova.filesystem.api.object.UploadedPart;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 
@@ -58,7 +65,6 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
     private static final int PARTIAL_CONTENT = 206;
     private static final int NOT_FOUND = 404;
     private static final int PRECONDITION_FAILED = 412;
-    private static final int BUFFER_SIZE = 8192;
     private final OSSClient client;
     private final StorageProfile profile;
     private final OssBlobStorage.Encryption encryption;
@@ -131,6 +137,11 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
     public boolean supportsExactVersionReads() { return true; }
 
     @Override
+    public boolean supportsReservedPut(ObjectLocation location) {
+        return profile.equals(location.profile());
+    }
+
+    @Override
     public FileStat statRevision(ObjectLocation location, ExactObjectRevision receipt) {
         String path = location.requireRevisionPath(storageType(), receipt);
         FileStat observed = stat(location, path, receipt.versionId());
@@ -172,7 +183,6 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
     }
 
     private static InputStream verifiedBody(GetObjectResult result, String version, long size, String contentRange) {
-        var body = new BlobInputStream(Objects.requireNonNull(result.body(), "OSS response body"), result::abort);
         try {
             int expectedStatus = contentRange == null ? SUCCESS : PARTIAL_CONTENT;
             if (result.statusCode() != expectedStatus || !version.equals(result.versionId())
@@ -181,10 +191,10 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
                     || !Objects.equals(contentRange, result.contentRange())) {
                 throw precondition("OSS response did not prove the requested immutable byte window");
             }
-            return new OssExactRangeStream(body, size);
+            return new ExactObjectReadStream(result.body(), result::abort, size);
         } catch (RuntimeException | Error failure) {
             try {
-                body.abort();
+                result.abort();
             } catch (RuntimeException | Error cleanup) {
                 if (cleanup != failure) failure.addSuppressed(cleanup);
             }
@@ -193,20 +203,21 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
     }
 
     @Override
-    public ExactObjectRevision putReservedRevision(ObjectLocation location, String path, InputStream data,
-            long size, String contentType) throws IOException {
+    public ExactObjectRevision.Target requireReservedPutTarget(ObjectLocation location, String path, long size) {
         requireSize(size);
         // Preserve the provider-specific path and byte-limit checks before the shared receipt checks.
         objectKey(location, path);
-        var target = location.exactTarget(path, size);
+        return location.exactTarget(path, size);
+    }
+
+    @Override
+    public ExactObjectRevision putReservedRevision(ObjectLocation location, String path, InputStream data,
+            long size, String contentType) throws IOException {
+        var target = requireReservedPutTarget(location, path, size);
         var result = putOnce(target.objectKey(), data, target.sizeBytes(), contentType);
-        var receipt = target.acknowledged(requireVersion(result.versionId()));
-        // PutObject documents an algorithm acknowledgement, but not the CMK id.
-        // Verify the exact authored generation, never latest, when a specific key is required.
-        if (!encryption.kmsKeyId().isEmpty()) {
-            committed(location, path, receipt.versionId(), result.eTag(), receipt.sizeBytes());
-        }
-        return receipt;
+        // PutObject acknowledges the encryption algorithm, but not the CMK id.
+        // Preserve the original version even if later exact metadata verification is unavailable.
+        return target.acknowledged(requireVersion(result.versionId()));
     }
 
     @Override
@@ -241,22 +252,67 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
     }
 
     @Override
+    public boolean supportsReservedMultipart(ObjectLocation location) {
+        return profile.equals(location.profile());
+    }
+
+    @Override
+    public ExactObjectRevision.Target requireReservedMultipartTarget(ObjectLocation location, String path,
+            long sizeBytes) {
+        ReservedMultipartUpload.requireSize(sizeBytes);
+        objectKey(location, path);
+        return location.exactTarget(path, sizeBytes);
+    }
+
+    @Override
+    public ReservedMultipartUpload beginReservedMultipart(ObjectLocation location, String path,
+            long sizeBytes, String contentType) {
+        var target = requireReservedMultipartTarget(location, path, sizeBytes);
+        String key = target.objectKey();
+        var result = initiateMultipart(key, contentType);
+        var acknowledged = result.initiateMultipartUpload();
+        if (result.statusCode() != SUCCESS || acknowledged == null
+                || !profile.bucket().equals(acknowledged.bucket()) || !key.equals(acknowledged.key())) {
+            throw unavailable("OSS reserved multipart initiation did not acknowledge its exact target", null);
+        }
+        try {
+            return new ReservedMultipartUpload(target, acknowledged.uploadId());
+        } catch (IllegalArgumentException failure) {
+            throw unavailable("OSS reserved multipart initiation has no valid original upload ACK", failure);
+        }
+    }
+
+    @Override
     public MultipartUpload beginMultipart(ObjectLocation location, String path, String contentType) {
         String key = objectKey(location, path);
+        var result = initiateMultipart(key, contentType).initiateMultipartUpload();
+        if (result == null || result.uploadId() == null || result.uploadId().isBlank()) {
+            throw unavailable("OSS returned no upload id", null);
+        }
+        return new MultipartUpload(result.uploadId(), location, path);
+    }
+
+    private InitiateMultipartUploadResult initiateMultipart(String key, String contentType) {
         requireVersionedBucket();
         try {
             var request = InitiateMultipartUploadRequest.newBuilder().bucket(profile.bucket()).key(key)
                     .serverSideEncryption(encryption.algorithm());
             if (contentType != null && !contentType.isBlank()) request.contentType(contentType);
             if (!encryption.kmsKeyId().isEmpty()) request.serverSideEncryptionKeyId(encryption.kmsKeyId());
-            String id = client.initiateMultipartUpload(request.build(), ONCE).initiateMultipartUpload().uploadId();
-            if (id == null || id.isBlank()) throw unavailable("OSS returned no upload id", null);
-            return new MultipartUpload(id, location, path);
+            return client.initiateMultipartUpload(request.build(), ONCE);
         } catch (PangrovaException failure) {
             throw failure;
         } catch (RuntimeException failure) {
             throw translate("OSS multipart initiation unacknowledged", failure);
         }
+    }
+
+    @Override
+    public UploadedPart uploadReservedPart(ObjectLocation location, String path, ReservedMultipartUpload upload,
+            int partNumber, InputStream data, long size) throws IOException {
+        var resolved = upload.resolve(location, path);
+        MultipartPartManifest.requireReservedPart(upload, partNumber, size);
+        return uploadPart(resolved, partNumber, data, size);
     }
 
     @Override
@@ -281,18 +337,63 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
     }
 
     @Override
+    public ExactObjectRevision completeReservedMultipart(ObjectLocation location, String path,
+            ReservedMultipartUpload upload, List<UploadedPart> parts) {
+        var resolved = upload.resolve(location, path);
+        String key = objectKey(location, path);
+        var manifest = MultipartPartManifest.forReservedTarget(upload, parts);
+        CompleteMultipartUploadResult result;
+        try {
+            result = completeMultipartOnce(resolved, key, manifest);
+        } catch (PangrovaException failure) {
+            // A vanished upload or provider failure is not evidence of the exact authored version.
+            throw unavailable("OSS reserved multipart completion ACK unavailable", failure);
+        }
+        var completed = result.completeMultipartUpload();
+        if (result.statusCode() != SUCCESS || completed == null
+                || !profile.bucket().equals(completed.bucket()) || !key.equals(completed.key())
+                || completed.eTag() == null || completed.eTag().isBlank()
+                || !encryption.algorithm().equals(result.headers().get("x-oss-server-side-encryption"))) {
+            throw unavailable("OSS reserved multipart completion did not acknowledge its exact target", null);
+        }
+        // Persist this original provider version before a separately authorized stat/readback.
+        // Specific KMS key identity is checked by statReservedRevision, not inferred from this ACK.
+        try {
+            return upload.target().acknowledged(result.versionId());
+        } catch (IllegalArgumentException failure) {
+            throw unavailable("OSS reserved multipart completion has no valid original version ACK", failure);
+        }
+    }
+
+    @Override
+    public FileStat statReservedRevision(ObjectLocation location, ExactObjectRevision receipt) {
+        String path = location.requireRevisionPath(storageType(), receipt);
+        var observed = stat(location, path, receipt.versionId(), true);
+        if (observed.size() != receipt.sizeBytes()) {
+            throw precondition("Reserved OSS revision size changed");
+        }
+        return observed;
+    }
+
+    @Override
     public FileStat completeMultipart(MultipartUpload upload, List<UploadedPart> parts) {
         String key = objectKey(upload.location(), upload.path());
         var manifest = MultipartPartManifest.of(parts);
+        var result = completeMultipartOnce(upload, key, manifest);
+        var completed = result.completeMultipartUpload();
+        if (completed == null) throw unavailable("OSS multipart completion unacknowledged", null);
+        return committed(upload.location(), upload.path(), result.versionId(), completed.eTag(), manifest.sizeBytes());
+    }
+
+    private CompleteMultipartUploadResult completeMultipartOnce(MultipartUpload upload, String key,
+            MultipartPartManifest manifest) {
         var completed = manifest.parts().stream().map(part -> Part.newBuilder()
                 .partNumber((long) part.partNumber()).eTag(part.etag()).build()).toList();
         requireVersionedBucket();
         try {
-            var result = client.completeMultipartUpload(CompleteMultipartUploadRequest.newBuilder()
+            return client.completeMultipartUpload(CompleteMultipartUploadRequest.newBuilder()
                     .bucket(profile.bucket()).key(key).uploadId(upload.uploadId()).completeMultipartUpload(
                             CompleteMultipartUpload.newBuilder().parts(completed).build()).build(), ONCE);
-            return committed(upload.location(), upload.path(), result.versionId(),
-                    result.completeMultipartUpload().eTag(), manifest.sizeBytes());
         } catch (PangrovaException failure) {
             throw failure;
         } catch (RuntimeException failure) {
@@ -304,8 +405,9 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
     public void abortMultipart(MultipartUpload upload) {
         String key = objectKey(upload.location(), upload.path());
         try {
-            client.abortMultipartUpload(AbortMultipartUploadRequest.newBuilder().bucket(profile.bucket()).key(key)
-                    .uploadId(upload.uploadId()).build(), ONCE);
+            OssMultipartAbort.requireAbsent(client, profile.bucket(), key, upload.uploadId());
+        } catch (PangrovaException failure) {
+            throw failure;
         } catch (RuntimeException failure) {
             throw translate("OSS multipart abort unacknowledged", failure);
         }
@@ -362,8 +464,20 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
     @Override
     public void reclaimRevision(ObjectLocation location, ExactObjectRevision receipt, String sha256)
             throws IOException {
-        String path = location.requireRevisionPath(storageType(), receipt);
-        reclaimExactVersion(location, path, receipt.versionId(), receipt.sizeBytes(), sha256);
+        reclaimRevisionWithEvidence(location, receipt, sha256);
+    }
+
+    @Override
+    public ExactObjectReclaimEvidence reclaimRevisionWithEvidence(ObjectLocation location,
+            ExactObjectRevision receipt, String sha256) throws IOException {
+        return reclaimRevisionWithEvidence(location, receipt, sha256, () -> {});
+    }
+
+    @Override
+    public ExactObjectReclaimEvidence reclaimRevisionWithEvidence(ObjectLocation location,
+            ExactObjectRevision receipt, String sha256, Runnable requireOwner) throws IOException {
+        return reclaimExact(location, location.requireRevisionPath(storageType(), receipt), receipt, sha256,
+                requireOwner);
     }
 
     @Override
@@ -371,51 +485,71 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
                                     String sha256) throws IOException {
         var receipt = location.exactRevision(path, versionId, sizeBytes);
         location.requireRevisionPath(storageType(), receipt);
+        reclaimExact(location, path, receipt, sha256, () -> {});
+    }
+
+    private ExactObjectReclaimEvidence reclaimExact(ObjectLocation location, String path,
+            ExactObjectRevision receipt, String sha256, Runnable requireOwner) throws IOException {
         if (!Sha256Digests.isSha256Hex(sha256)) throw precondition("Invalid OSS byte receipt");
         var request = GetObjectRequest.newBuilder().bucket(profile.bucket())
                 .key(objectKey(location, path)).versionId(receipt.versionId()).build();
-        if (!verifyExactStorageGeneration(request, receipt, sha256)) return;
-        try {
-            deleteExact(location, path, receipt.versionId());
-        } catch (RuntimeException failure) {
-            if (!exactAbsent(failure)) throw failure;
+        ExactObjectReclaimVerifier.checkpoint(requireOwner);
+        var absent = verifyOrObserveAbsence(request, receipt, sha256, requireOwner);
+        ExactObjectReclaimVerifier.checkpoint(requireOwner);
+        if (absent.isPresent()) {
+            return new ExactObjectReclaimEvidence(receipt, sha256, Observation.ALREADY_ABSENT, absent.orElseThrow());
         }
-        confirmExactAbsence(request);
+        var confirmed = ExactObjectReclaimVerifier.deleteAndConfirmAbsence(requireOwner,
+                () -> deleteExact(location, path, receipt.versionId()),
+                OssObjectStoreAccessor::classifyDeleteFailure, () -> confirmExactAbsence(request));
+        return new ExactObjectReclaimEvidence(receipt, sha256, Observation.AFTER_DELETE_REQUEST, confirmed);
     }
 
-    private boolean verifyExactStorageGeneration(GetObjectRequest request, ExactObjectRevision receipt,
-            String sha256) throws IOException {
-        // HEAD 404 may have an empty body; only the exact GET can supply
-        // the provider's explicit absent-object or absent-version error code.
+    private static DeleteFailure classifyDeleteFailure(RuntimeException failure) {
+        if (exactAbsenceReason(failure).isPresent()) return DeleteFailure.EXACT_ABSENCE;
+        return OssMutationOutcome.isAmbiguous(failure) ? DeleteFailure.AMBIGUOUS : DeleteFailure.TERMINAL;
+    }
+
+    private Optional<AbsenceReason> verifyOrObserveAbsence(GetObjectRequest request, ExactObjectRevision receipt,
+            String sha256, Runnable requireOwner) throws IOException {
+        // Only the initial exact GET can provide absence; an error consuming an already
+        // returned body or checking the owner is not a provider absence observation.
+        GetObjectResult result;
         try {
-            var result = client.getObject(request, ONCE);
-            var digest = Sha256Digests.sha256();
-            try (var input = verifiedBody(result, receipt.versionId(), receipt.sizeBytes(), null)) {
-                byte[] buffer = new byte[BUFFER_SIZE];
-                int count;
-                while ((count = input.read(buffer)) != -1) digest.update(buffer, 0, count);
-            }
-            if (!Sha256Digests.equalSha256(HexFormat.of().formatHex(digest.digest()), sha256)) {
-                throw precondition("OSS reclaim digest differs");
-            }
+            result = client.getObject(request, ONCE);
         } catch (RuntimeException failure) {
-            if (exactAbsent(failure)) return false;
+            var absent = exactAbsenceReason(failure);
+            if (absent.isPresent()) return absent;
             if (failure instanceof PangrovaException translated) throw translated;
             throw translate("OSS exact reclaim verification failed", failure);
         }
-        return true;
+        try (var input = verifiedBody(result, receipt.versionId(), receipt.sizeBytes(), null)) {
+            if (!ExactObjectReclaimVerifier.matches(input, receipt.sizeBytes(), sha256, requireOwner)) {
+                throw precondition("OSS reclaim digest differs");
+            }
+        }
+        return Optional.empty();
     }
 
-    private void confirmExactAbsence(GetObjectRequest request) {
+    private AbsenceReason confirmExactAbsence(GetObjectRequest request) {
+        GetObjectResult unexpected;
         try {
-            var unexpected = client.getObject(request, ONCE);
-            unexpected.abort();
-            throw unavailable("Exact OSS storage generation is still present after reclaim", null);
+            unexpected = client.getObject(request, ONCE);
         } catch (RuntimeException failure) {
-            if (exactAbsent(failure)) return;
+            var absent = exactAbsenceReason(failure);
+            if (absent.isPresent()) return absent.orElseThrow();
             if (failure instanceof PangrovaException translated) throw translated;
             throw translate("OSS exact reclaim confirmation failed", failure);
         }
+        // The provider returned a data response, not an exact absence observation.
+        // A failure disposing of that response must never be classified as absence.
+        var present = unavailable("Exact OSS storage generation is still present after reclaim", null);
+        try {
+            unexpected.abort();
+        } catch (RuntimeException cleanup) {
+            present.addSuppressed(cleanup);
+        }
+        throw present;
     }
 
     private void deleteExact(ObjectLocation location, String path, String version) {
@@ -495,16 +629,16 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
         }
     }
 
-    private static boolean exactAbsent(Throwable failure) {
+    private static Optional<AbsenceReason> exactAbsenceReason(Throwable failure) {
         var service = ServiceException.asCause(failure);
         if (service == null || service.statusCode() != NOT_FOUND
                 || service.headers() == null || service.headers().entrySet().stream().anyMatch(entry ->
                         "x-oss-delete-marker".equalsIgnoreCase(entry.getKey())
                                 && "true".equalsIgnoreCase(entry.getValue()))) {
-            return false;
+            return Optional.empty();
         }
         // OSS documents NoSuchKey for an absent requested version as well.
-        return "NoSuchVersion".equals(service.errorCode()) || "NoSuchKey".equals(service.errorCode());
+        return AbsenceReason.fromProviderCode(service.errorCode());
     }
 
     private static PangrovaException translate(String message, RuntimeException failure) {

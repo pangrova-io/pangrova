@@ -1,0 +1,99 @@
+package org.pangrova.coordinator.materialization;
+
+import org.pangrova.connector.api.materialization.PinnedSource;
+import org.pangrova.connector.api.materialization.SourceProvider;
+import org.pangrova.connector.api.materialization.SourceRef;
+import org.pangrova.connector.api.materialization.SourceSnapshotRef;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
+import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds;
+import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Receipt;
+import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Role;
+import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Scope;
+import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Selection;
+import org.pangrova.metadata.catalog.registry.CatalogRegistry;
+import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRetainedReadHoldStore;
+
+import java.util.Objects;
+
+/** Private connector acquisition edge for the durable three-role retained-input cohort. */
+final class CoordinatorRetainedReadHolds {
+    private final CatalogRegistry catalogs;
+    private final MaterializationRetainedReadHoldStore store;
+
+    CoordinatorRetainedReadHolds(CatalogRegistry catalogs, MaterializationRetainedReadHoldStore store) {
+        this.catalogs = Objects.requireNonNull(catalogs, "catalogs");
+        this.store = Objects.requireNonNull(store, "store");
+    }
+
+    /** Captures the actual accepted selector without replacing its original observed source-vector value. */
+    Selection capture(Scope scope, Role role, SourceRef source, SourceSnapshotRef expected,
+            ConnectorReadSelection selected) {
+        var deployment = RetainedCatalogDeployment.open(catalogs, source.catalog(), scope.tenant());
+        var provider = provider(deployment, source);
+        if (!provider.recognizesExactReadToken(expected)) {
+            throw new IllegalArgumentException("Retained reads cannot reinterpret legacy snapshot tokens");
+        }
+        var described = provider.describeAffectedKeySelected(source, scope.tenant(), selected,
+                expected.policyFingerprint());
+        if (!described.snapshotToken().equals(expected.snapshotToken()) || !described.hasSameShape(expected)) {
+            throw new IllegalArgumentException("Retained read differs from the original source-vector selection");
+        }
+        var identity = MaterializationAdmissionEvidence.physical(deployment.fingerprint(),
+                selected.schemaIdentity().orElseThrow().tableIdentity());
+        deployment.verifyCurrent();
+        return new Selection(role, source, expected, selected.snapshotId().orElseThrow(),
+                selected.sourceIdentity(), identity);
+    }
+
+    MaterializationRetainedReadHoldStore.Outcome reserve(MaterializationRetainedReadHolds reservation) {
+        return store.reserve(reservation);
+    }
+
+    /**
+     * Starts physical acquisition only after the durable ACQUIRING transition.
+     * A retry of an uncertain acquisition uses the original tag owner. A HELD
+     * receipt is only re-observed: missing evidence is never recreated from a
+     * later observation.
+     */
+    Receipt acquire(Scope scope, Role role) {
+        var original = store.find(scope.attempt()).orElseThrow().reservation();
+        if (!original.scope().equals(scope)) throw new IllegalArgumentException("Retained read scope changed");
+        var selected = original.selection(role);
+        var state = store.begin(scope, role);
+        var deployment = RetainedCatalogDeployment.open(catalogs, selected.source().catalog(), scope.tenant())
+                .requireExpected(selected.identity().catalogSha256());
+        var provider = provider(deployment, selected.source());
+        if (!provider.recognizesExactReadToken(selected.snapshot())) {
+            throw new IllegalStateException("Durable retained read cannot be resolved by its original connector");
+        }
+        PinnedSource pin = selected.expectedPin(scope);
+        if (state == MaterializationRetainedReadHoldStore.State.ACQUIRING) {
+            pin = provider.pin(selected.source(), scope.tenant(), selected.snapshot(), scope.pinOwner(role));
+        } else if (state != MaterializationRetainedReadHoldStore.State.HELD) {
+            throw new IllegalStateException("Retained read acquisition did not enter ACQUIRING");
+        }
+        if (!pin.equals(selected.expectedPin(scope))) {
+            throw new IllegalStateException("Connector returned a different retained read hold");
+        }
+        var read = provider.resolveAffectedKeySnapshot(pin);
+        var receipt = new Receipt(pin, read.snapshotId().orElseThrow(), read.sourceIdentity(),
+                MaterializationAdmissionEvidence.physical(deployment.fingerprint(),
+                        read.schemaIdentity().orElseThrow().tableIdentity()));
+        deployment.verifyCurrent();
+        if (!receipt.matches(scope, selected)) {
+            throw new IllegalStateException("Confirmed physical read differs from its original reservation");
+        }
+        store.confirm(scope, role, receipt);
+        return receipt;
+    }
+
+    static SourceProvider provider(RetainedCatalogDeployment deployment, SourceRef source) {
+        var provider = deployment.serving().getMaterializationSourceProvider().orElseThrow();
+        if (!source.connectorId().equals(provider.connectorId())) {
+            throw new IllegalArgumentException("Retained read source connector differs from its admitted catalog");
+        }
+        provider.capabilities(source).requireCompatibleVersion();
+        return provider;
+    }
+}

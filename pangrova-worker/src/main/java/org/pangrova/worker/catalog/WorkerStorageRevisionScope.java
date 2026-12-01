@@ -4,6 +4,8 @@ import com.google.protobuf.ByteString;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.enums.StorageAddressingMode;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
+import org.pangrova.protocol.catalog.PaimonRetainedFileRead;
+import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.filesystem.api.object.ObjectLocation;
@@ -53,22 +55,44 @@ public final class WorkerStorageRevisionScope {
 
     /** Private source-file qualification uses the same pure route, never a new provider client or latest HEAD. */
     static ObjectLocation sourceFileLocation(DataSplit split, ObjectStoreExecutionBinding storage) {
+        if (!"iceberg".equals(split.getConnectorId())) {
+            throw new IllegalArgumentException("Paimon exact file requires its original retained publication route");
+        }
+        return sourceFileLocation(split, storage, ExactSourceReadContract.REVISION_PROFILE,
+                storage.getWarehouseUri());
+    }
+
+    /** Private Paimon qualification; never infer an original storage root from a logical name or file path. */
+    static ObjectLocation retainedPaimonFileLocation(DataSplit split, ObjectStoreExecutionBinding storage,
+            PaimonRetainedFileRead retained) {
+        var root = retained.publication().root();
+        if (!retained.candidate().descriptor().equals(split) || !root.tenant().equals(storage.getTenantId())) {
+            throw new SecurityException("Paimon file differs from its retained publication or tenant");
+        }
+        String tableRoot = root.scope().tableRoot();
+        NativeObjectStoreBindingFactory.requireLocation(storage, tableRoot);
+        return sourceFileLocation(split, storage, PaimonRetainedPublication.REVISION_PROFILE, tableRoot);
+    }
+
+    private static ObjectLocation sourceFileLocation(DataSplit split, ObjectStoreExecutionBinding storage,
+            String profile, String root) {
         var revision = ExactSourceReadContract.require(split);
         if (!split.getCatalog().equals(storage.getCatalog()) || storage.getTenantId().isBlank()
-                || storage.hasS3() == storage.hasOss()) {
+                || storage.hasS3() == storage.hasOss() || !storage.getUnknownFields().asMap().isEmpty()) {
             throw new SecurityException("Exact source-file receipt differs from its admitted Worker deployment");
         }
         NativeObjectStoreBindingFactory.requireLocation(storage, split.getOpaqueLocation());
-        String root = storage.getWarehouseUri();
         ObjectLocation route;
         if (revision.provider() == StorageType.S3 && storage.hasS3()) {
             var settings = storage.getS3();
-            route = sourceFileRoute(root, StorageType.S3, settings.getEndpoint(), settings.getRegion(),
+            if (!settings.getUnknownFields().asMap().isEmpty()) throw unknownRoute();
+            route = sourceFileRoute(profile, root, StorageType.S3, settings.getEndpoint(), settings.getRegion(),
                     StorageAddressingMode.legacy(settings.getPathStyleAccess()), settings.getTlsEnabled(),
                     credentials(settings.getAccessKey(), settings.getSecretKey(), settings.getSecurityToken()));
         } else if (revision.provider() == StorageType.OSS && storage.hasOss()) {
             var settings = storage.getOss();
-            route = sourceFileRoute(root, StorageType.OSS, settings.getEndpoint(), settings.getRegion(),
+            if (!settings.getUnknownFields().asMap().isEmpty()) throw unknownRoute();
+            route = sourceFileRoute(profile, root, StorageType.OSS, settings.getEndpoint(), settings.getRegion(),
                     CatalogStorageRoutingContract.ossAddressing(settings), settings.getTlsEnabled(),
                     credentials(settings.getAccessKey(), settings.getSecretKey(), settings.getSecurityToken()));
         } else {
@@ -78,8 +102,12 @@ public final class WorkerStorageRevisionScope {
         return route;
     }
 
-    private static ObjectLocation sourceFileRoute(String root, StorageType provider, String endpoint, String region,
-            StorageAddressingMode mode, boolean tls, Map<String, String> credentials) {
+    private static SecurityException unknownRoute() {
+        return new SecurityException("Exact source-file storage settings contain unknown routing fields");
+    }
+
+    private static ObjectLocation sourceFileRoute(String profile, String root, StorageType provider, String endpoint,
+            String region, StorageAddressingMode mode, boolean tls, Map<String, String> credentials) {
         var origin = java.net.URI.create(endpoint);
         if (origin.getHost() == null || origin.getRawUserInfo() != null || origin.getRawQuery() != null
                 || origin.getRawFragment() != null || !java.util.Set.of("", "/").contains(origin.getRawPath())
@@ -90,8 +118,7 @@ public final class WorkerStorageRevisionScope {
         Map<String, String> options = mode == StorageAddressingMode.CNAME
                 ? Map.of("path-style-access", "false", StorageAddressingMode.OPTION, mode.literal())
                 : Map.of("path-style-access", Boolean.toString(mode.pathStyle()));
-        return ObjectLocation.forRoot(ExactSourceReadContract.REVISION_PROFILE, provider, root, endpoint, region,
-                credentials, options);
+        return ObjectLocation.forRoot(profile, provider, root, endpoint, region, credentials, options);
     }
 
     private static Map<String, String> credentials(String accessKey, String secretKey, String token) {

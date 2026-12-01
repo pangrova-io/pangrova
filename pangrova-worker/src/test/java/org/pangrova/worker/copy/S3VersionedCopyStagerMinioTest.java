@@ -11,6 +11,7 @@ import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.filesystem.s3.object.S3ObjectStoreAccessor;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.filesystem.s3.blob.S3BlobStorage;
 import org.testcontainers.containers.GenericContainer;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
@@ -305,7 +306,7 @@ class S3VersionedCopyStagerMinioTest extends ContainerTestBase {
                 assertThat(gets.get()).isZero();
                 assertThat(denied.requestedBytes()).isZero();
                 assertThatThrownBy(() -> managed(counted, managedBucket).open(new BlobObjectId(staged.tenantScope(),
-                        staged.contentSha256(), 0), denied::reserve))
+                        Sha256Digests.sha256Hex(new byte[0]), 0), denied::reserve))
                         .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("positive byte range");
                 assertThat(gets.get()).isZero();
                 var accepted = new CopyTaskReadBudget(bytes.length);

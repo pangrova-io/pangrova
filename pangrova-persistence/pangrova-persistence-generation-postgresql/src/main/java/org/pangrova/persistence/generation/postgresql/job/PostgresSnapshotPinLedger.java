@@ -45,6 +45,7 @@ final class PostgresSnapshotPinLedger {
              FROM artifact_snapshot_pins p
             LEFT JOIN artifact_build_jobs j ON j.tenant_id=p.tenant_id AND j.job_id=p.job_id
             WHERE p.state IN ('INTENDED','PINNED','RELEASING')
+              AND (p.state<>'INTENDED' OR p.job_id IS NULL)
               AND (p.cleanup_retry_at IS NULL OR p.cleanup_retry_at<=?)
               AND NOT EXISTS (SELECT 1 FROM artifact_snapshot_pin_references r
                   WHERE r.tenant_id=p.tenant_id AND r.pin_owner=p.pin_owner)
@@ -112,11 +113,6 @@ final class PostgresSnapshotPinLedger {
             + UNBOUND_RECOVERY_ELIGIBILITY_SQL + " ORDER BY p.updated_at,p.tenant_id,p.pin_owner LIMIT ?";
     private static final String CLAIM_RECOVERY_SQL = "SELECT 1" + UNBOUND_RECOVERY_ELIGIBILITY_SQL
             + " AND p.tenant_id=? AND p.pin_owner=?";
-    private static final String ADOPT_PINS_SQL = "SELECT " + QUALIFIED_COLUMNS
-            + " FROM artifact_snapshot_pins p "
-            + "JOIN artifact_build_jobs j ON j.tenant_id=p.tenant_id AND j.job_id=p.job_id "
-            + "WHERE p.state='INTENDED' AND p.attempt_id LIKE 'legacy-%' AND j.state='PUBLISHED' "
-            + "ORDER BY p.created_at,p.tenant_id,p.pin_owner LIMIT ?";
     private static final String RETAIN_PIN_SQL = "SELECT p.pin_owner FROM artifact_snapshot_pins p "
             + "JOIN artifact_build_jobs j ON j.tenant_id=p.tenant_id AND j.job_id=p.job_id "
             + "JOIN index_descriptors d ON d.index_id=p.index_id AND d.state<>'DROPPED' "
@@ -165,7 +161,8 @@ final class PostgresSnapshotPinLedger {
             throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(
                 "UPDATE artifact_snapshot_pins SET state='PINNED', pinned_at=COALESCE(pinned_at,?), "
-                        + "updated_at=? WHERE tenant_id=? AND pin_owner=? AND state IN ('INTENDED','PINNED')")) {
+                        + "updated_at=? WHERE tenant_id=? AND pin_owner=? "
+                        + "AND (state='PINNED' OR (state='INTENDED' AND job_id IS NULL))")) {
             setInstant(statement, 1, now);
             setInstant(statement, 2, now);
             statement.setString(3, tenantId);
@@ -179,8 +176,9 @@ final class PostgresSnapshotPinLedger {
     static boolean beginRelease(Connection connection, String tenantId, String pinOwner, Instant now)
             throws SQLException {
         SnapshotPinState state;
+        boolean bound;
         try (PreparedStatement statement = connection.prepareStatement(
-                "SELECT state FROM artifact_snapshot_pins WHERE tenant_id=? AND pin_owner=? FOR UPDATE")) {
+                "SELECT state,job_id FROM artifact_snapshot_pins WHERE tenant_id=? AND pin_owner=? FOR UPDATE")) {
             statement.setString(1, tenantId);
             statement.setString(2, pinOwner);
             try (ResultSet row = statement.executeQuery()) {
@@ -188,9 +186,11 @@ final class PostgresSnapshotPinLedger {
                     return false;
                 }
                 state = SnapshotPinState.valueOf(row.getString("state"));
+                bound = row.getString("job_id") != null;
             }
         }
-        if (state == SnapshotPinState.RELEASED || hasReference(connection, tenantId, pinOwner)) {
+        if (state == SnapshotPinState.RELEASED || (state == SnapshotPinState.INTENDED && bound)
+                || hasReference(connection, tenantId, pinOwner)) {
             return false;
         }
         try (PreparedStatement statement = connection.prepareStatement(
@@ -401,19 +401,6 @@ final class PostgresSnapshotPinLedger {
             statement.executeUpdate();
         }
         return find(connection, tenantId, pinOwner, false);
-    }
-
-    static List<SnapshotPinIntent> listForAdoption(Connection connection, int limit) throws SQLException {
-        try (PreparedStatement statement = connection.prepareStatement(ADOPT_PINS_SQL)) {
-            statement.setInt(1, limit);
-            try (ResultSet result = statement.executeQuery()) {
-                List<SnapshotPinIntent> rows = new ArrayList<>();
-                while (result.next()) {
-                    rows.add(map(result));
-                }
-                return List.copyOf(rows);
-            }
-        }
     }
 
     static void retainForExecution(

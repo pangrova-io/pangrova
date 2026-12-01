@@ -28,7 +28,31 @@ The SDK does not install or import PyTorch.
 the exact public version metadata even during DEFINED/PUBLISHING, FAILED
 or retirement states. It exposes the strategy, capability, schema and
 retention identity, optional manifest/generation/count, and current state.
-Absence of a manifest/count never means an empty published dataset.
+With servers that expose enrolled lineage, `status.source_versions` is an
+immutable tuple of qualified source IDs, storage-format names and exact snapshot
+tokens (strings, not rounded numeric values). When an older server omits
+the field, the SDK reports `None`; absence does not imply an empty source set. A multi-source
+tuple is an explicit version set, not a cross-table transaction cut or a
+promise that a public multi-source read is available. No physical URI or
+execution grant is supplied.
+
+```python
+import os
+from pangrova import Client
+from pangrova.dataset_client import get_dataset_version_status
+
+with Client(os.environ["PANGROVA_URL"], token=os.environ["PANGROVA_TOKEN"]) as client:
+    status = get_dataset_version_status(client, "lake", "analytics", "samples", 1)
+    if status.source_versions is None:
+        print("Enrolled source lineage is unavailable")
+    else:
+        for source in status.source_versions:
+            print(source.source_id, source.format, source.snapshot)
+    print(status.state, status.retention_until)
+```
+
+State and the retention deadline are metadata, not proof that a read can be
+admitted. Absence of a manifest/count never means an empty published dataset.
 The published manifest helpers additionally require PUBLISHED and unexpired
 retention before attempting a read. Lifecycle mutations use the normal
 authorized SQL commands.
@@ -142,10 +166,33 @@ example. Increasing worker count requires explicitly disjoint caller queries
 and appropriate cluster memory/concurrency allocation; the SDK does not
 infer sharding or create identical readers on every worker.
 
-For deterministic materialized data, callers can instead assign separate
-nonoverlapping ordinal ranges through `DatasetRangeRequest`; the application
-owns those assignments and durable consumed positions. A direct snapshot SQL
-read does not promise global order or restart ordinals. Image/audio/document
+For deterministic materialized data, the same external example accepts
+`--dataset`, an exact published `--version` and a JSON array of explicitly
+assigned, nonoverlapping half-open ordinal ranges. For example, for an
+existing 1,000,000-row materialization with BIGINT columns `id` and `feature`:
+
+```json
+[[0, 500000], [500000, 1000000]]
+```
+
+```bash
+python examples/python/pytorch_arrow.py --dataset lake.analytics.samples \
+  --version 1 --ranges /approved/ranges.json \
+  --column id --column feature --workers 2
+```
+
+Each spawned worker owns one declared `DatasetRangeRequest` and fresh
+process-local authenticated Clients for its bounded pages. The example emits
+the exact ordinal interval with each tensor batch, retains BIGINT as int64,
+and does not infer the application's sharding or acknowledge durable progress.
+The application owns its assignment, consumed offsets and checkpoints.
+Choose batch limits compatible with the deployment. Interleaved DataLoader
+output is not global delivery order. The independent high-volume real Arrow
+and PyTorch gate in [Live Python SDK acceptance](python-acceptance.md#high-volume-arrow-and-external-pytorch-consumer)
+validates every row and exact per-range projection against the retained
+materialization; running the example alone does not qualify production.
+
+A direct snapshot SQL read does not promise global order or restart ordinals. Image/audio/document
 bytes should be streamed through the authorized FILE chunk reader into a
 bounded external decoder or sink, not accumulated or converted to a giant
 tensor. Model state, optimizer/checkpoint, shuffle and distributed training

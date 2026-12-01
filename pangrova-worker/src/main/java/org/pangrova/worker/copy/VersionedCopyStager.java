@@ -15,6 +15,7 @@ import java.security.MessageDigest;
 import java.time.Duration;
 import java.util.HexFormat;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.function.Supplier;
 
 import org.pangrova.common.crypto.Sha256Digests;
@@ -28,6 +29,8 @@ import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.security.api.exception.AccessDeniedException;
+import org.pangrova.protocol.v2.ErrorClass;
+import org.pangrova.worker.exception.CopyPreparationHaltedException;
 
 /**
  * Stages immutable source revisions into managed content. The filesystem provider owns
@@ -122,74 +125,194 @@ final class VersionedCopyStager {
             ManagedFileCapabilitySigner signer, StageReceiptSink sink, CopyPreparation budget) throws IOException {
         var entry = scope.source();
         requireRetrySource(profile, sourceUrl, scope.tenantId());
-        if (!profile.name().equals(scope.profileName())
-                || !scope.backendSha256().equals(managedStorage.backendIdentitySha256())
-                || entry.sizeBytes() > maxSourceBytes) {
+        if (!profile.name().equals(scope.profileName())) {
             throw new AccessDeniedException("Managed Stage source differs from its exact manifest");
         }
-        long deadline = System.nanoTime() + maxStageNanos;
-        budget.requireStageCapacity(entry.sizeBytes());
-        budget.requireHeap(StageImportManifest.preparationHeapBytes(entry.sizeBytes(), false));
-        if (prepared != null) {
-            scope.requireReceipt(prepared);
-            if (!prepared.sourceSha256().equals(entry.sha256()) || !prepared.mimeType().equals(mimeType)) {
-                throw new AccessDeniedException("Prepared Stage content differs from retry identity");
-            }
-            // Only explicit provider absence permits source replay. A denied/unknown HEAD holds the receipt.
-            if (managedStorage.probePublication(prepared.object()) == ManagedBlobStorage.PublicationPresence.PRESENT) {
-                return verifyAndMint(prepared, signer, sink, deadline, budget);
-            }
-        }
+        long deadline = beginStage(scope, managedStorage.backendIdentitySha256(),
+                maxSourceBytes, maxStageNanos, budget);
+        var resumed = resumePreparedStage(scope, prepared, mimeType, signer, sink, deadline, budget);
+        if (resumed.isPresent()) return resumed.orElseThrow();
         URI uri = URI.create(sourceUrl);
         String key = uri.getRawPath().substring(1);
         if (!(key.equals(entry.relativePath()) || key.endsWith("/" + entry.relativePath()))) {
             throw new AccessDeniedException("Managed Stage source path differs from sealed relative path");
         }
-        Files.createDirectories(stagingRoot);
-        if (Files.isSymbolicLink(stagingRoot)) throw new AccessDeniedException("Stage draft root is symbolic");
-        Path draft = Files.createTempFile(stagingRoot, "stage-file-", ".part");
-        budget.ownDraft(draft);
         try {
             var location = new ObjectLocation(profile, "");
             var revision = location.exactRevision(key, entry.immutableVersion(), entry.sizeBytes());
-            var source = sourceOwner.get();
+            return withStageDraft(sourceOwner, new DraftSource(location, revision, scope, prepared, mimeType),
+                    stagingRoot, deadline, budget, (receipt, draft) -> {
+                        sink.prepared(receipt);
+                        stageCheckpoint(deadline, budget);
+                        publishStageObject(receipt.object(), draft, sink, deadline, budget);
+                        return verifyAndMint(receipt, signer, sink, deadline, budget);
+                    });
+        } catch (PangrovaException failure) {
+            throw new IOException("Failed to stage exact managed FILE source version", failure);
+        }
+    }
+
+    /** Shared Stage source admission for both managed destination publication cohorts. */
+    static long beginStage(StageImportManifest.CopyScope scope, String backendSha256, long maxSourceBytes,
+            long maxStageNanos, CopyPreparation budget) {
+        var entry = scope.source();
+        if (!scope.backendSha256().equals(backendSha256) || entry.sizeBytes() > maxSourceBytes) {
+            throw new AccessDeniedException("Managed Stage source differs from its exact manifest");
+        }
+        long deadline = System.nanoTime() + maxStageNanos;
+        stageCheckpoint(deadline, budget);
+        budget.requireStageCapacity(entry.sizeBytes());
+        budget.requireHeap(StageImportManifest.preparationHeapBytes(entry.sizeBytes(), false));
+        return deadline;
+    }
+
+    /** The draft's owner and bounded exact read are identical regardless of the destination publication policy. */
+    record DraftSource(ObjectLocation location, ExactObjectRevision revision, StageImportManifest.CopyScope scope,
+                       StageImportManifest.CopyReceipt prepared, String mimeType) {
+        DraftSource {
+            Objects.requireNonNull(location);
+            Objects.requireNonNull(revision);
+            Objects.requireNonNull(scope);
+            Objects.requireNonNull(mimeType);
+        }
+    }
+
+    static <T> T withStageDraft(Supplier<ObjectStoreAccessor> sourceOwner, DraftSource request,
+            Path stagingRoot, long deadline, CopyPreparation budget, StageDraftAction<T> action) throws IOException {
+        var location = request.location();
+        var revision = request.revision();
+        var scope = request.scope();
+        var prepared = request.prepared();
+        var entry = scope.source();
+        if (!location.profile().name().equals(scope.profileName())
+                || !revision.versionId().equals(entry.immutableVersion())
+                || revision.sizeBytes() != entry.sizeBytes()) {
+            throw new AccessDeniedException("Stage draft differs from sealed immutable source");
+        }
+        // The caller supplies the validated exact object location under the original Stage route.
+        String providerPath = location.requireRevisionPath(location.profile().type(), revision);
+        if (!(providerPath.equals(entry.relativePath()) || providerPath.endsWith("/" + entry.relativePath()))) {
+            throw new AccessDeniedException("Stage draft differs from sealed relative source path");
+        }
+        if (prepared != null) {
+            scope.requireReceipt(prepared);
+            if (!request.mimeType().equals(prepared.mimeType())) {
+                throw new AccessDeniedException("Prepared Stage content differs from retry identity");
+            }
+        }
+        stageCheckpoint(deadline, budget);
+        Files.createDirectories(stagingRoot);
+        if (Files.isSymbolicLink(stagingRoot)) throw new AccessDeniedException("Stage draft root is symbolic");
+        Path draft = Files.createTempFile(stagingRoot, "stage-file-", ".part");
+        try (var cleanup = ownStageDraft(budget, draft)) {
+            stageCheckpoint(deadline, budget);
+            var source = Objects.requireNonNull(sourceOwner.get(), "Stage source accessor");
+            if (source.storageType() != location.profile().type()) {
+                throw new AccessDeniedException("Stage source accessor differs from admitted provider");
+            }
             // A zero-length range may do no I/O; prove historical existence and the sealed ETag
             // via an exact-version HEAD even for empty files, never by consulting the latest key.
+            stageCheckpoint(deadline, budget);
             var observed = source.statRevision(location, revision);
-            if (!entry.etag().isEmpty() && !entry.etag().equals(observed.etag())) {
-                throw new IOException("Stage source ETag differs from the admitted immutable version");
-            }
+            stageCheckpoint(deadline, budget);
+            requireStageStat(location, revision, entry, observed);
             String checksum = downloadRevision(source, location, revision, draft, deadline, budget);
             var object = new BlobObjectId(Sha256Digests.sha256Hex(scope.tenantId()), checksum, entry.sizeBytes());
             var receipt = new StageImportManifest.CopyReceipt(entry.sha256(), object,
-                    scope.backendSha256(), mimeType);
+                    scope.backendSha256(), request.mimeType());
             if (prepared != null && !prepared.equals(receipt)) {
                 throw new IOException("Exact Stage source bytes differ from durable prepared content");
             }
-            budget.checkpoint();
-            sink.prepared(receipt);
-            if (object.size() >= MANAGED_RANGE_BYTES) {
-                managedStorage.publishMultipart(object, draft, budget::reserveWrite,
-                        new ManagedBlobStorage.MultipartObserver() {
-                            @Override
-                            public void opened(ManagedBlobStorage.MultipartHandle handle) throws IOException {
-                                sink.multipartOpened(handle);
-                            }
-
-                            @Override
-                            public void resolved(ManagedBlobStorage.MultipartResolution resolution) throws IOException {
-                                sink.multipartResolved(resolution);
-                            }
-                        });
-            } else {
-                managedStorage.publish(object, draft, budget::reserveWrite);
-            }
-            return verifyAndMint(receipt, signer, sink, deadline, budget);
+            stageCheckpoint(deadline, budget);
+            return action.publish(receipt, draft);
         } catch (PangrovaException failure) {
             throw new IOException("Failed to stage exact managed FILE source version", failure);
-        } finally {
-            budget.cleanupDraft();
         }
+    }
+
+    private static DraftCleanup ownStageDraft(CopyPreparation budget, Path draft) throws IOException {
+        try {
+            budget.ownDraft(draft);
+            return budget::cleanupDraft;
+        } catch (RuntimeException | Error failure) {
+            // Only this newly created empty private draft is ours. Never touch another owner.
+            try {
+                Files.deleteIfExists(draft);
+            } catch (IOException cleanup) {
+                failure.addSuppressed(cleanup);
+            }
+            throw failure;
+        }
+    }
+
+    @FunctionalInterface
+    private interface DraftCleanup extends AutoCloseable {
+        @Override
+        void close() throws IOException;
+    }
+
+    @FunctionalInterface
+    interface StageDraftAction<T> {
+        T publish(StageImportManifest.CopyReceipt receipt, Path draft) throws IOException;
+    }
+
+    private static void requireStageStat(ObjectLocation location, ExactObjectRevision revision,
+            StageImportManifest.Source entry, org.pangrova.filesystem.api.object.FileStat observed) throws IOException {
+        if (!location.requireRevisionPath(location.profile().type(), revision).equals(observed.path())
+                || !revision.versionId().equals(observed.immutableVersionId())
+                || revision.sizeBytes() != observed.size()) {
+            throw new IOException("Stage historical stat differs from its sealed immutable source");
+        }
+        if (!entry.etag().isEmpty() && !entry.etag().equals(observed.etag())) {
+            throw new IOException("Stage source ETag differs from the admitted immutable version");
+        }
+    }
+
+    private Optional<StageImportManifest.VerifiedCopy> resumePreparedStage(StageImportManifest.CopyScope scope,
+            StageImportManifest.CopyReceipt prepared, String mimeType, ManagedFileCapabilitySigner signer,
+            StageReceiptSink sink, long deadline, CopyPreparation budget) throws IOException {
+        if (prepared == null) return Optional.empty();
+        scope.requireReceipt(prepared);
+        if (!prepared.sourceSha256().equals(scope.source().sha256()) || !prepared.mimeType().equals(mimeType)) {
+            throw new AccessDeniedException("Prepared Stage content differs from retry identity");
+        }
+        // Only explicit provider absence permits source replay. A denied/unknown HEAD holds the receipt.
+        stageCheckpoint(deadline, budget);
+        var presence = managedStorage.probePublication(prepared.object());
+        stageCheckpoint(deadline, budget);
+        if (presence == ManagedBlobStorage.PublicationPresence.PRESENT) {
+            return Optional.of(verifyAndMint(prepared, signer, sink, deadline, budget));
+        }
+        if (presence != ManagedBlobStorage.PublicationPresence.ABSENT) {
+            throw new IOException("Managed publication probe did not establish definite presence or absence");
+        }
+        return Optional.empty();
+    }
+
+    private void publishStageObject(BlobObjectId object, Path draft, StageReceiptSink sink, long deadline,
+            CopyPreparation budget) throws IOException {
+        java.util.function.LongConsumer writeAdmission = bytes -> {
+            stageCheckpoint(deadline, budget);
+            budget.reserveWrite(bytes);
+        };
+        if (object.size() >= MANAGED_RANGE_BYTES) {
+            managedStorage.publishMultipart(object, draft, writeAdmission, new ManagedBlobStorage.MultipartObserver() {
+                @Override
+                public void opened(ManagedBlobStorage.MultipartHandle handle) throws IOException {
+                    sink.multipartOpened(handle);
+                }
+
+                @Override
+                public void resolved(ManagedBlobStorage.MultipartResolution resolution) throws IOException {
+                    sink.multipartResolved(resolution);
+                }
+            });
+        } else {
+            managedStorage.publish(object, draft, writeAdmission);
+        }
+        // Preserve original opened/resolved upload receipts even when the payload owner retires.
+        // No further verification or FILE capability is admitted until the live checkpoints pass.
+        stageCheckpoint(deadline, budget);
     }
 
     interface StageReceiptSink {
@@ -206,11 +329,13 @@ final class VersionedCopyStager {
     private StageImportManifest.VerifiedCopy verifyAndMint(StageImportManifest.CopyReceipt receipt,
             ManagedFileCapabilitySigner signer, StageReceiptSink sink, long deadline,
             CopyPreparation budget) throws IOException {
+        stageCheckpoint(deadline, budget);
         verifyManagedStageObject(receipt.object(), deadline, budget);
-        budget.checkpoint();
+        stageCheckpoint(deadline, budget);
         var proof = new StageImportManifest.VerifiedCopy(receipt,
                 signer.governedUri(receipt.object(), receipt.mimeType()));
         sink.verified(proof);
+        stageCheckpoint(deadline, budget);
         return proof;
     }
 
@@ -315,6 +440,7 @@ final class VersionedCopyStager {
                 OutputStream output = Channels.newOutputStream(channel)) {
             long size = revision.sizeBytes();
             for (long offset = 0; offset < size;) {
+                requireWithinDeadline(deadline);
                 budget.checkpoint();
                 long length = Math.min(MANAGED_RANGE_BYTES, size - offset);
                 budget.reserveRead(length);
@@ -338,9 +464,12 @@ final class VersionedCopyStager {
         }
         MessageDigest digest = Sha256Digests.sha256();
         for (long offset = 0; offset < object.size();) {
-            budget.checkpoint();
+            stageCheckpoint(deadline, budget);
             long length = Math.min(MANAGED_RANGE_BYTES, object.size() - offset);
-            try (var input = managedStorage.openRange(object, offset, length, budget::reserveRead)) {
+            try (var input = managedStorage.openRange(object, offset, length, bytes -> {
+                stageCheckpoint(deadline, budget);
+                budget.reserveRead(bytes);
+            })) {
                 try {
                     if (transfer(input, OutputStream.nullOutputStream(), digest, length, deadline,
                             budget::checkpoint, ignored -> {}) != length) {
@@ -361,9 +490,12 @@ final class VersionedCopyStager {
     private void verifyManagedObject(String scope, String checksum, long expectedSize,
                                      long deadlineNanos, CopyPreparation budget) throws IOException {
         budget.checkpoint();
+        requireWithinDeadline(deadlineNanos);
         if (expectedSize == 0) {
+            // BlobObjectId has already enforced the one canonical empty-content SHA-256.
             managedStorage.verifyEmptyPublication(new BlobObjectId(scope, checksum, 0));
             budget.checkpoint();
+            requireWithinDeadline(deadlineNanos);
             return;
         }
         MessageDigest digest = Sha256Digests.sha256();
@@ -410,7 +542,7 @@ final class VersionedCopyStager {
             requireWithinDeadline(deadlineNanos);
             if (read == -1) break;
             if (read == 0) {
-                continue;
+                throw new IOException("COPY content stream made no progress");
             }
             try {
                 size = Math.addExact(size, read);
@@ -425,6 +557,14 @@ final class VersionedCopyStager {
             output.write(buffer, 0, read);
         }
         return size;
+    }
+
+    static void stageCheckpoint(long deadlineNanos, CopyPreparation budget) {
+        budget.checkpoint();
+        if (System.nanoTime() - deadlineNanos >= 0) {
+            throw new CopyPreparationHaltedException(ErrorClass.ERROR_CLASS_DEADLINE,
+                    "Managed Stage preparation wall time exceeded");
+        }
     }
 
     private static void requireWithinDeadline(long deadlineNanos) throws IOException {

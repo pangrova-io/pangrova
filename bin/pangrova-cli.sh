@@ -40,6 +40,31 @@ Connection Options:
   --output <path>           New batch result output file (default: stdout)
   --execution-receipt <path> New JSON receipt after FINISHED and result consumption
 
+Durable SQL Session Options:
+  --sql-session-action <open|head|receipt|close>
+                           Execute one standalone lifecycle operation (JSON stdout)
+  --sql-session-id <uuid>  Exact session identity for head, receipt, close or selected SQL
+  --sql-session-lifetime-ms <milliseconds>
+                           Open-only lifetime (1000 through 86400000)
+  --query-id <uuid>        Accepted SET query identity for the receipt action
+  --timezone <zone>        Optional timezone default for open
+  --locale <tag>           Optional locale default for open
+  --idempotency-key <key>  Retained key for open or selected SQL batch
+  --sql-session-revision <revision>
+                           Exact revision for selected SQL; requires --file, session ID and key
+
+Stage Import Options:
+  --stage-import-action <submit|status|sources|cancel|await>
+                           Execute one standalone authorized Stage job action (JSON stdout)
+  --stage-import-request <path>
+                           Submit-only canonical Stage intent JSON file (caller retains exact UUID)
+  --stage-import-id <uuid>  Exact job ID for status, sources, cancel or await
+  --stage-source-offset <n> Source ordinal offset (default: 0)
+  --stage-source-limit <n>  One page (default: 64, maximum: 128)
+  --stage-import-timeout <duration>
+                           Await-only explicit deadline; no implicit cancellation
+
+Lifecycle actions cannot be combined with SQL batch or result-channel options.
 All options are passed through to PangrovaCli.
 
 Environment Variables:
@@ -56,6 +81,8 @@ Examples:
   $(basename "$0") --host localhost --port 8080 --catalog my_iceberg
   $(basename "$0") --catalog my_iceberg --schema main --query-timeout 30m
   $(basename "$0") --file q01.sql --output results.txt --execution-receipt execution.json
+  $(basename "$0") --sql-session-action open --sql-session-lifetime-ms 300000 --idempotency-key open-job
+  $(basename "$0") --sql-session-action head --sql-session-id <session-uuid>
   PANGROVA_COORDINATOR_URL=http://coordinator:8080 $(basename "$0") --catalog my_iceberg
 EOF
     exit 0

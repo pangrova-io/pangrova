@@ -1,4 +1,5 @@
 #include "engine/resource/TaskObjectReadBudget.h"
+#include "engine/resource/ScopedTaskReadDeadline.h"
 
 #include <stdexcept>
 
@@ -6,6 +7,24 @@ namespace pangrova::resource {
 
 TaskObjectReadBudget::TaskObjectReadBudget(uint64_t limit) : limit_(limit) {}
 TaskObjectReadBudget::~TaskObjectReadBudget() = default;
+
+std::shared_ptr<const ScopedTaskReadDeadline> TaskObjectReadBudget::exactReadDeadline(uint64_t deadlineEpochMs) {
+  std::lock_guard lock(mutex_);
+  if (exact_deadline_epoch_ms_) {
+    if (*exact_deadline_epoch_ms_ != deadlineEpochMs) {
+      throw std::invalid_argument("Exact task read deadline changed");
+    }
+    return exact_read_deadline_;
+  }
+  // Record even an expired admission (or allocation failure). Neither another
+  // split nor a wall-clock rollback can create a new task deadline.
+  exact_deadline_epoch_ms_ = deadlineEpochMs;
+  auto admitted = ScopedTaskReadDeadline::admit(deadlineEpochMs);
+  if (admitted) {
+    exact_read_deadline_ = std::make_shared<ScopedTaskReadDeadline>(std::move(*admitted));
+  }
+  return exact_read_deadline_;
+}
 
 TaskObjectReadBudget::Attempt TaskObjectReadBudget::begin(uint64_t bytes, Operation operation) {
   auto owner = shared_from_this();
@@ -38,8 +57,16 @@ TaskObjectReadBudget::Attempt::~Attempt() {
   if (owner_->active_ == 0) owner_->drained_.notify_all();
 }
 
+void TaskObjectReadBudget::Attempt::startCall() {
+  if (!owner_) throw std::logic_error("Backend call lacks an active task read owner");
+  std::lock_guard<std::mutex> lock(owner_->mutex_);
+  if (owner_->stopped_) throw ObjectReadRejected(ObjectReadRejected::Reason::CANCELLED);
+  if (completed_calls_ != calls_) throw std::logic_error("Previous backend read call is not complete");
+  ++calls_;
+}
+
 void TaskObjectReadBudget::Attempt::completeCall(uint64_t bytes) {
-  if (completed_calls_ == calls_ || bytes > reserved_bytes_ - returned_bytes_) {
+  if (!owner_ || completed_calls_ == calls_ || bytes > reserved_bytes_ - returned_bytes_) {
     throw std::runtime_error("Task object read completion exceeds its admitted range or call count");
   }
   returned_bytes_ += bytes;

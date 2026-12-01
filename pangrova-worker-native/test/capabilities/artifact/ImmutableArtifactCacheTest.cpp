@@ -159,6 +159,52 @@ TEST(ImmutableArtifactCacheTest, DoesNotEvictTaskPinnedObject) {
   EXPECT_EQ(ImmutableArtifactCache::instance().usedBytes(), 64u);
 }
 
+TEST(ImmutableArtifactCacheTest, ConflictingSizeAndShutdownCannotRetirePinnedContent) {
+  CacheTestDirectory directory;
+  const std::string contents = "original immutable bytes";
+  auto object = createObject(directory.path() / "source.bin", contents);
+  auto& cache = ImmutableArtifactCache::instance();
+  cache.configure((directory.path() / "cache").string(), contents.size());
+  auto pinned = cache.materialize(object, contents.size());
+  auto conflict = object;
+  conflict.set_size_bytes(contents.size() + 1);
+  EXPECT_THROW(cache.materialize(conflict, contents.size() + 1), std::invalid_argument);
+  EXPECT_EQ(cache.usedBytes(), contents.size());
+  EXPECT_TRUE(std::filesystem::exists(pinned.local_path));
+  EXPECT_THROW(cache.shutdown(), std::logic_error);
+  auto again = cache.materialize(object, 0);
+  EXPECT_EQ(again.local_path, pinned.local_path);
+  EXPECT_EQ(again.downloaded_bytes, 0u);
+  pinned = {};
+  again = {};
+  EXPECT_NO_THROW(cache.shutdown());
+}
+
+TEST(ImmutableArtifactCacheTest, FailedWarmVerificationRetiresOnlyProvenAbsentLocalBytes) {
+  CacheTestDirectory directory;
+  const std::string contents = "canonical contents";
+  auto object = createObject(directory.path() / "source.bin", contents);
+  auto& cache = ImmutableArtifactCache::instance();
+  const auto cachePath = directory.path() / "cache";
+  cache.configure(cachePath.string(), contents.size());
+  auto first = cache.materialize(object, contents.size());
+  const auto path = first.local_path;
+  first = {};
+  cache.shutdown();
+  {
+    std::ofstream corrupt(path, std::ios::binary | std::ios::trunc);
+    corrupt << std::string(contents.size(), 'x');
+  }
+  cache.configure(cachePath.string(), contents.size());
+  EXPECT_EQ(cache.usedBytes(), contents.size());
+  EXPECT_THROW(cache.materialize(object, 0), std::runtime_error);
+  EXPECT_FALSE(std::filesystem::exists(path));
+  EXPECT_EQ(cache.usedBytes(), 0u);
+  auto retry = cache.materialize(object, contents.size());
+  EXPECT_EQ(cache.usedBytes(), contents.size());
+  EXPECT_EQ(retry.downloaded_bytes, contents.size());
+}
+
 TEST(ImmutableArtifactCacheTest, CancelledTaskDoesNotAcquireAnAlreadyVerifiedCacheEntry) {
   CacheTestDirectory directory;
   const std::string contents = "verified immutable artifact";

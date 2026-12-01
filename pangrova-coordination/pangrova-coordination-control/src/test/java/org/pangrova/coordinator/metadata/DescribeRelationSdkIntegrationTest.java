@@ -137,10 +137,15 @@ class DescribeRelationSdkIntegrationTest {
             assertThatThrownBy(() -> describe(registry, both, LITERAL_SQL))
                     .isInstanceOf(AccessDeniedException.class);
 
-            // Metadata of an owned base has no generic captured base identity yet. Do not bypass that owner.
+            // The Paimon typed metadata selector now proves the exact physical base owner.
             var base = connector.getPhysicalTableHandle(session, new SchemaTableName("db", "orders"));
             registry.tableControl().registrations().adopt("lake", "db", "orders", READER.principal(),
                     connector.getTableIdentity(session, base), connector.observeVersion(session, base));
+            assertThat(describe(registry, both, SYSTEM_SQL)).contains("snapshot_id").doesNotContain("literal_id");
+            String originalBaseUuid = sdk.getTable(ORDERS).uuid();
+            sdk.dropTable(ORDERS, false);
+            create(sdk, ORDERS, "replacement_base_id");
+            assertThat(sdk.getTable(ORDERS).uuid()).isNotEqualTo(originalBaseUuid);
             assertThatThrownBy(() -> describe(registry, both, SYSTEM_SQL)).isInstanceOf(AccessDeniedException.class);
         } finally {
             registry.shutdown();

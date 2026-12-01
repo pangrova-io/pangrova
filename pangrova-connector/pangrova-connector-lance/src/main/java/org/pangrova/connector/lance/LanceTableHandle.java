@@ -32,9 +32,7 @@ public record LanceTableHandle(String catalog, String tenantId, SchemaTableName 
         java.util.Objects.requireNonNull(table, "table");
         requireText(table.schema());
         requireText(table.table());
-        if (columns.stream().map(LanceColumn::name).distinct().count() != columns.size()) {
-            throw new IllegalArgumentException("Duplicate Lance columns");
-        }
+        LanceFileDeclaration.requireExact(columns, properties);
     }
 
     @Override public List<LanceColumn> columns() { return List.copyOf(columns); }

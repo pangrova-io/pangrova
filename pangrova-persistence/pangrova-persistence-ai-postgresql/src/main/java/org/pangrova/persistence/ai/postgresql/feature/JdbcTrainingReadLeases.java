@@ -8,6 +8,11 @@ import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadRequest
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadState;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadStrategy;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.State;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.PinState;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SnapshotPlanningReceipt;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SnapshotQualificationReceipt;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SnapshotQualifications;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version;
 import org.pangrova.persistence.jdbc.api.generation.GenerationTransactionAuthority;
 import org.pangrova.persistence.jdbc.api.query.ExecutionTransactionFence;
 
@@ -16,7 +21,11 @@ import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
+import java.util.Objects;
+import java.util.function.Function;
 
 import static org.pangrova.persistence.ai.postgresql.feature.JdbcTrainingDatasetLifecycleStore.columns;
 import static org.pangrova.persistence.ai.postgresql.feature.JdbcTrainingDatasetLifecycleStore.one;
@@ -30,8 +39,11 @@ import static org.pangrova.persistence.jdbc.operation.JdbcOperations.setInstant;
 import static org.pangrova.persistence.jdbc.operation.JdbcOperations.setNullableInstant;
 
 /** Exact, durable read cohort: never infer worker drain from client close or a deadline. */
-final class JdbcTrainingReadLeases {
-    private static final String WHERE_READ = " WHERE tenant_id=? AND read_id=?";
+final class JdbcTrainingReadLeases implements SnapshotQualifications {
+    private enum Purpose { PUBLIC, QUALIFICATION }
+
+    private static final int MAX_RECOVERY_READS = 256;
+    private static final String WHERE_READ = " WHERE tenant_id=? AND read_id=? AND read_purpose=?";
     private final DataSource dataSource;
     private final GenerationTransactionAuthority authority;
     private final ExecutionTransactionFence executionFence;
@@ -71,7 +83,7 @@ final class JdbcTrainingReadLeases {
                 }
                 return lease;
             }
-            insert(connection, request, generation, now);
+            insert(connection, request, generation, now, Purpose.PUBLIC);
             return new ReadLease(request, generation, ReadState.PREPARING);
         });
     }
@@ -85,14 +97,135 @@ final class JdbcTrainingReadLeases {
                 && version.published().isPresent() && request.stop() <= version.published().orElseThrow().rowCount();
     }
 
-    private static void insert(Connection connection, ReadRequest request, String generation, Instant now)
+    @Override
+    public SnapshotQualificationReceipt recordQualification(Key key, Intent intent, Instant now,
+            Function<SnapshotPlanningReceipt, String> inspectCoverage) {
+        Objects.requireNonNull(inspectCoverage, "metadata coverage inspection");
+        return transaction(dataSource, connection -> {
+            authorize(connection, key, intent);
+            var draft = JdbcDatasetSnapshotPlanning.inspect(connection, key, intent, now, receipt ->
+                    new SnapshotQualificationReceipt(receipt.manifestSha256(), inspectCoverage.apply(receipt),
+                            receipt.members().size(), now));
+            authorize(connection, key, intent);
+            return JdbcDatasetSnapshotPlanning.record(connection, key, draft);
+        });
+    }
+
+    @Override
+    public ReadLease prepareQualification(ReadRequest request, Intent intent, Instant now,
+            Function<SnapshotPlanningReceipt, String> inspectCoverage) {
+        Objects.requireNonNull(inspectCoverage, "live metadata coverage inspection");
+        if (request.strategy() != ReadStrategy.SNAPSHOT || !request.principal().equals(intent.principal())) {
+            throw new IllegalArgumentException("Qualification read requires its exact snapshot actor");
+        }
+        return transaction(dataSource, connection -> {
+            authorize(connection, request.key(), intent);
+            requireOwner(connection, request);
+            requireOrdinaryQuerySlot(connection, request);
+            JdbcDatasetSnapshotPlanning.inspect(connection, request.key(), intent, now, receipt -> {
+                requireQualificationShape(receipt.version(), request, now);
+                var frozen = qualification(connection, request.key());
+                if (!receipt.manifestSha256().equals(request.manifestSha256())
+                        || !frozen.manifestSha256().equals(receipt.manifestSha256())) {
+                    throw new IllegalStateException("Qualification read differs from its exact retained vector");
+                }
+                var current = new SnapshotQualificationReceipt(receipt.manifestSha256(),
+                        inspectCoverage.apply(receipt), receipt.members().size(), now);
+                JdbcDatasetSnapshotPlanning.requireSame(frozen, current);
+                return receipt;
+            });
+            // External connector I/O held the parent row. Recheck the current authorities before inserting
+            // a private preparatory lease, never an ACTIVE read or an execution dispatch receipt.
+            authorize(connection, request.key(), intent);
+            requireOwner(connection, request);
+            requireOrdinaryQuerySlot(connection, request);
+            var old = find(connection, request.key().id().tenantId(), request.readId(), true, Purpose.QUALIFICATION);
+            if (old.isPresent()) {
+                var admitted = old.orElseThrow();
+                requireExact(admitted, request);
+                if (admitted.state() != ReadState.PREPARING) {
+                    throw new IllegalStateException("Qualification read identity is no longer preparable");
+                }
+                return admitted;
+            }
+            insert(connection, request, null, now, Purpose.QUALIFICATION);
+            return new ReadLease(request, null, ReadState.PREPARING);
+        });
+    }
+
+    private static SnapshotQualificationReceipt qualification(Connection connection, Key key) {
+        try {
+            return JdbcDatasetSnapshotPlanning.qualification(connection, key).orElseThrow(
+                    () -> new IllegalStateException("Dataset has no immutable metadata qualification"));
+        } catch (SQLException failure) {
+            throw new IllegalStateException("Could not establish immutable Dataset qualification", failure);
+        }
+    }
+
+    private static void requireQualificationShape(Version version, ReadRequest request, Instant now) {
+        if (version.state() != State.PUBLISHING || version.pinState() != PinState.PINNED
+                || version.snapshot().isPresent() || version.definition().strategy() != ReadStrategy.SNAPSHOT
+                || !request.columns().equals(version.definition().columns()) || !request.expiresAt().isAfter(now)
+                || request.expiresAt().isAfter(version.definition().retentionUntil())) {
+            throw new IllegalStateException("Qualification read differs from its live retained candidate");
+        }
+    }
+
+    private static void requireOrdinaryQuerySlot(Connection connection, ReadRequest request) throws SQLException {
+        // The actual execution anchor is already share-locked by requireOwner. Do not invert the
+        // tenant/anchor retirement lock order; the ordinary bound slot and anchor retire atomically.
+        try (var query = connection.prepareStatement("SELECT 1 FROM tenant_concurrency_queries "
+                + "WHERE query_id=? AND tenant_id=? AND execution_bound")) {
+            query.setString(1, request.readId());
+            query.setString(2, request.key().id().tenantId());
+            try (var rows = query.executeQuery()) {
+                if (!rows.next()) {
+                    throw new IllegalStateException("Qualification requires an execution-bound tenant slot");
+                }
+            }
+        }
+    }
+
+    private void authorize(Connection connection, Key key, Intent intent) throws SQLException {
+        authority.requireCurrent(connection, key.id().tenantId(), intent.principal(), intent.authorizationScope());
+    }
+
+    @Override
+    public Optional<ReadLease> findQualification(String tenantId, String readId) {
+        return transaction(dataSource, connection -> find(connection, tenantId, readId, false, Purpose.QUALIFICATION));
+    }
+
+    @Override
+    public boolean closeQualification(ReadRequest request, Instant now) {
+        return transaction(dataSource, connection -> {
+            require(connection, request.key(), true);
+            var existing = find(connection, request.key().id().tenantId(), request.readId(), true,
+                    Purpose.QUALIFICATION);
+            if (existing.isEmpty()) return false;
+            var lease = existing.orElseThrow();
+            requireExact(lease, request);
+            if (lease.state() == ReadState.PREPARING) {
+                updateState(connection, request.key().id().tenantId(), request.readId(),
+                        ReadState.CLOSING, now, Purpose.QUALIFICATION);
+            }
+            return true;
+        });
+    }
+
+    @Override
+    public boolean reconcileQualification(ReadRequest request, Instant now) {
+        return reconcileSnapshot(request, now, Purpose.QUALIFICATION);
+    }
+
+    private static void insert(Connection connection, ReadRequest request, String generation, Instant now,
+            Purpose purpose)
             throws SQLException {
         try (var statement = connection.prepareStatement("""
                 INSERT INTO training_dataset_read_leases (tenant_id,read_id,catalog_name,schema_name,
                     dataset_name,version,generation,read_strategy,manifest_sha256,principal,range_start,range_stop,
                     projection_json,worker_id,worker_incarnation,owner_id,owner_incarnation,owner_fence,
-                    expires_at,created_at,updated_at)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    expires_at,created_at,updated_at,read_purpose,qualification_manifest_sha256)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """)) {
             int i = 1;
             var id = request.key().id();
@@ -116,7 +249,9 @@ final class JdbcTrainingReadLeases {
             statement.setLong(i++, request.ownerFence());
             setInstant(statement, i++, request.expiresAt());
             setInstant(statement, i++, now);
-            setInstant(statement, i, now);
+            setInstant(statement, i++, now);
+            statement.setString(i++, purpose.name());
+            statement.setString(i, purpose == Purpose.QUALIFICATION ? request.manifestSha256() : null);
             one(statement, "prepare read");
         }
     }
@@ -128,7 +263,7 @@ final class JdbcTrainingReadLeases {
     Optional<ReadLease> findByExecution(String readId) {
         return transaction(dataSource, connection -> {
             try (var statement = connection.prepareStatement(
-                    "SELECT * FROM training_dataset_read_leases WHERE read_id=?")) {
+                    "SELECT * FROM training_dataset_read_leases WHERE read_id=? AND read_purpose='PUBLIC'")) {
                 statement.setString(1, readId);
                 try (var rows = statement.executeQuery()) {
                     return rows.next() ? Optional.of(map(rows)) : Optional.empty();
@@ -211,44 +346,100 @@ final class JdbcTrainingReadLeases {
             """;
 
     boolean reconcileSnapshot(ReadRequest request, Instant now) {
+        return reconcileSnapshot(request, now, Purpose.PUBLIC);
+    }
+
+    private boolean reconcileSnapshot(ReadRequest request, Instant now, Purpose purpose) {
         if (request.strategy() != ReadStrategy.SNAPSHOT) {
             throw new IllegalArgumentException("Only a snapshot read uses ordinary query retirement");
         }
         return transaction(dataSource, connection -> {
             require(connection, request.key(), true);
-            var existing = find(connection, request.key().id().tenantId(), request.readId(), true);
+            var existing = find(connection, request.key().id().tenantId(), request.readId(), true, purpose);
             if (existing.isEmpty()) return false;
             requireExact(existing.orElseThrow(), request);
             if (existing.orElseThrow().state() == ReadState.DRAINED) return true;
             try (var statement = connection.prepareStatement("""
                     UPDATE training_dataset_read_leases r SET state='DRAINED',updated_at=?,drained_at=?
-                    WHERE tenant_id=? AND read_id=? AND read_strategy='SNAPSHOT' AND state<>'DRAINED'
+                    WHERE tenant_id=? AND read_id=? AND read_purpose=? AND read_strategy='SNAPSHOT'
+                        AND state<>'DRAINED'
                     """ + QUERY_RETIRED)) {
                 setInstant(statement, 1, now);
                 setInstant(statement, 2, now);
                 statement.setString(3, request.key().id().tenantId());
                 statement.setString(4, request.readId());
+                statement.setString(5, purpose.name());
                 return statement.executeUpdate() == 1;
             }
         });
     }
 
+    /**
+     * Candidate discovery takes no read-row locks: each transition reuses the
+     * established version-row -> exact read-row lock order and repeats the
+     * durable ordinary-query retirement predicate. Multiple coordinators may
+     * discover the same candidate; identical drain is idempotent.
+     */
+    int reconcileRetiredSnapshots(int limit, Instant now) {
+        if (limit < 1 || limit > MAX_RECOVERY_READS) {
+            throw new IllegalArgumentException("Invalid snapshot read recovery batch");
+        }
+        Objects.requireNonNull(now, "snapshot read recovery instant");
+        var candidates = transaction(dataSource, connection -> {
+            var pending = new ArrayList<ReadRequest>();
+            try (var statement = connection.prepareStatement("""
+                    SELECT r.* FROM training_dataset_read_leases r
+                    JOIN training_dataset_lifecycle d
+                    ON (r.tenant_id,r.catalog_name,r.schema_name,r.dataset_name,r.version)=
+                        (d.tenant_id,d.catalog_name,d.schema_name,d.dataset_name,d.version)
+                    WHERE r.read_purpose='PUBLIC' AND r.read_strategy='SNAPSHOT' AND r.state<>'DRAINED'
+                    AND
+                    """ + JdbcTrainingDatasetLifecycleStore.HAS_PRIMARY_HOLD + QUERY_RETIRED
+                    + " ORDER BY r.updated_at,r.read_id LIMIT ?")) {
+                statement.setInt(1, limit);
+                try (var rows = statement.executeQuery()) {
+                    while (rows.next()) pending.add(map(rows).request());
+                }
+            }
+            return List.copyOf(pending);
+        });
+        int reconciled = 0;
+        for (var request : candidates) {
+            if (reconcileSnapshot(request, now)) reconciled++;
+        }
+        return reconciled;
+    }
+
     /** Caller owns the exact version-row lock; admission cannot race retirement. */
     static void reconcileSnapshotVersion(Connection connection, Key key, Instant now) throws SQLException {
+        reconcileSnapshotVersion(connection, key, now, Purpose.PUBLIC);
+    }
+
+    static void reconcileQualificationVersion(Connection connection, Key key, Instant now) throws SQLException {
+        reconcileSnapshotVersion(connection, key, now, Purpose.QUALIFICATION);
+    }
+
+    private static void reconcileSnapshotVersion(Connection connection, Key key, Instant now, Purpose purpose)
+            throws SQLException {
         try (var statement = connection.prepareStatement("""
                 UPDATE training_dataset_read_leases r SET state='DRAINED',updated_at=?,drained_at=?
                 WHERE tenant_id=? AND catalog_name=? AND schema_name=? AND dataset_name=? AND version=?
-                    AND read_strategy='SNAPSHOT' AND state<>'DRAINED'
+                    AND read_purpose=? AND read_strategy='SNAPSHOT' AND state<>'DRAINED'
                 """ + QUERY_RETIRED)) {
             setInstant(statement, 1, now);
             setInstant(statement, 2, now);
-            JdbcTrainingDatasetLifecycleStore.bindKey(statement, key, 3);
+            statement.setString(JdbcTrainingDatasetLifecycleStore.bindKey(statement, key, 3), purpose.name());
             statement.executeUpdate();
         }
     }
 
     private static void updateState(Connection connection, String tenant, String readId, ReadState state, Instant now)
             throws SQLException {
+        updateState(connection, tenant, readId, state, now, Purpose.PUBLIC);
+    }
+
+    private static void updateState(Connection connection, String tenant, String readId,
+            ReadState state, Instant now, Purpose purpose) throws SQLException {
         try (var statement = connection.prepareStatement("UPDATE training_dataset_read_leases SET state=?,"
                 + "updated_at=?,drained_at=?" + WHERE_READ)) {
             statement.setString(1, state.name());
@@ -256,17 +447,24 @@ final class JdbcTrainingReadLeases {
             setNullableInstant(statement, 3, state == ReadState.DRAINED ? now : null);
             statement.setString(4, tenant);
             statement.setString(5, readId);
+            statement.setString(6, purpose.name());
             one(statement, "update read state");
         }
     }
 
     private static Optional<ReadLease> find(Connection connection, String tenant, String readId, boolean lock)
             throws SQLException {
+        return find(connection, tenant, readId, lock, Purpose.PUBLIC);
+    }
+
+    private static Optional<ReadLease> find(Connection connection, String tenant, String readId, boolean lock,
+            Purpose purpose) throws SQLException {
         try (var statement = lock
                 ? connection.prepareStatement("SELECT * FROM training_dataset_read_leases" + WHERE_READ + " FOR UPDATE")
                 : connection.prepareStatement("SELECT * FROM training_dataset_read_leases" + WHERE_READ)) {
             statement.setString(1, tenant);
             statement.setString(2, readId);
+            statement.setString(3, purpose.name());
             try (var rows = statement.executeQuery()) {
                 return rows.next() ? Optional.of(map(rows)) : Optional.empty();
             }

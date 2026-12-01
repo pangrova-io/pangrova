@@ -17,6 +17,8 @@ import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.TreeMap;
 
@@ -53,6 +55,7 @@ final class PaimonAppendManifestClosure {
     private final Budget budget;
     private final TreeMap<String, CatalogObjectMembership.Required> selected =
             new TreeMap<>(PaimonAppendManifestClosure::utf8Order);
+    private final TreeMap<String, DataFile> dataFiles = new TreeMap<>(PaimonAppendManifestClosure::utf8Order);
     private long pathBytes;
     private long encoded;
     private int opens;
@@ -69,9 +72,24 @@ final class PaimonAppendManifestClosure {
     /** Returns a sorted unique complete selection only after the whole traversal succeeded, never a partial result. */
     static Iterator<CatalogObjectMembership.Required> inspect(FileStoreTable table, Snapshot s, FileIO reader,
             Budget budget) throws IOException {
+        return inspectSelection(table, s, reader, budget).objects().iterator();
+    }
+
+    /** The primary data-file subset comes from SDK manifest entries, not filename conventions. */
+    record DataFile(String uri, long bytes, long rows, long schemaId) {}
+
+    record Selection(List<CatalogObjectMembership.Required> objects, Map<String, DataFile> dataFiles) {
+        Selection {
+            objects = List.copyOf(objects);
+            dataFiles = Map.copyOf(dataFiles);
+        }
+    }
+
+    static Selection inspectSelection(FileStoreTable table, Snapshot s, FileIO reader, Budget budget)
+            throws IOException {
         var walk = new PaimonAppendManifestClosure(table, reader, budget);
         walk.inspect(s);
-        return walk.selected.values().iterator();
+        return new Selection(List.copyOf(walk.selected.values()), walk.dataFiles);
     }
 
     private void inspect(Snapshot s) throws IOException {
@@ -148,7 +166,8 @@ final class PaimonAppendManifestClosure {
 
     private void addFile(ManifestEntry entry) {
         var file = entry.file();
-        if (entry.kind() != FileKind.ADD || file.fileSize() < 0 || file.externalPath().isPresent()) throw unsupported();
+        if (entry.kind() != FileKind.ADD || file.fileSize() < 0 || file.rowCount() < 0
+                || file.externalPath().isPresent()) throw unsupported();
         requireCurrentSchema(file.schemaId());
         name(file.fileName());
         if (file.extraFiles().size() > budget.uniqueObjects() - selected.size()) throw unsupported();
@@ -163,6 +182,8 @@ final class PaimonAppendManifestClosure {
                 throw new IllegalArgumentException("Repeated Paimon append file or sidecar");
             }
         }
+        String primary = members.get(0).toString();
+        dataFiles.put(primary, new DataFile(primary, file.fileSize(), file.rowCount(), file.schemaId()));
     }
 
     private void requireCurrentSchema(long id) {

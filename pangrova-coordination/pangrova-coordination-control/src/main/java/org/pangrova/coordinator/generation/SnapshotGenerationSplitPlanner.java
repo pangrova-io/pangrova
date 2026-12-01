@@ -2,13 +2,20 @@ package org.pangrova.coordinator.generation;
 
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
+import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
+import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
 import org.pangrova.coordinator.query.execution.split.NativeSplitAuthorizer;
+import org.pangrova.coordinator.query.execution.split.SplitFetcher;
 import org.pangrova.generation.api.page.GenerationSplit;
 import org.pangrova.metadata.api.catalog.CatalogHandle;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.protocol.source.DataSplitProtoCodec;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.FileSplitDetail;
+import org.pangrova.connector.api.enums.ReadSnapshotState;
+import org.pangrova.connector.api.enums.TableDeclarationEvidence;
+import org.pangrova.connector.api.metadata.SplitPlanningBudget;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.transaction.ConnectorTransactionHandle;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
@@ -85,6 +92,48 @@ public final class SnapshotGenerationSplitPlanner {
         return drain(catalog, session, pinned, snapshotToken);
     }
 
+    /**
+     * Enumerates a protected compilation's exact selected read, never a second logical-name/time-travel lookup.
+     * The caller retains its physical source owner and rechecks that ownership before publishing the job.
+     */
+    public List<GenerationSplit> enumerateSelected(QualifiedTableName table, String snapshotToken,
+            ConnectorSession session, ConnectorReadSelection selected, RetainedCatalogDeployment deployment) {
+        var catalog = deployment.serving();
+        var descriptor = catalog.getDescriptor();
+        if (!table.catalog().equals(session.getCatalog().orElse(null))
+                || !table.schema().equals(session.getSchema().orElse(null))
+                || !table.catalog().equals(descriptor.name())
+                || !selected.declaration().metadata().table().equals(new SchemaTableName(table.schema(), table.table()))
+                || selected.declaration().declarationEvidence() != TableDeclarationEvidence.EXACT
+                || selected.state() != ReadSnapshotState.SNAPSHOT
+                || selected.handle().incrementalRange().isPresent()
+                || !Long.toString(selected.snapshotId().orElseThrow()).equals(snapshotToken)) {
+            throw validation("Protected artifact split selection differs from its exact source snapshot");
+        }
+        deployment.verifyCurrent();
+        var metadata = catalog.getMetadata(session);
+        metadata.validateReadBinding(session, selected);
+        var authorizer = NativeSplitAuthorizer.prepare(catalog, session);
+        var expectedCatalog = CatalogExecutionBindingFactory.from(descriptor);
+        var budget = new SplitPlanningBudget(System.nanoTime() + ENUMERATION_TIMEOUT.toNanos(), MAX_SPLITS);
+        List<GenerationSplit> result = new ArrayList<>();
+        Set<String> objectIds = new HashSet<>();
+        var source = catalog.getSplitManager().getBoundSplits(ConnectorTransactionHandle.empty(), session, metadata,
+                selected, DynamicFilter.ALL, Constraint.EMPTY, budget);
+        SplitFetcher.visitBoundSource(source, budget, authorizer::bind, connectorSplit -> {
+            DataSplit split = canonicalSplit(connectorSplit);
+            if (!split.getSourceId().equals(table.toString())
+                    || !split.getConnectorId().equals(descriptor.provider())
+                    || (split.hasCatalog() && !split.getCatalog().equals(expectedCatalog))) {
+                throw validation("Protected artifact split differs from its exact source deployment");
+            }
+            result.add(validateSplit(split, snapshotToken, objectIds));
+        });
+        metadata.validateReadBinding(session, selected);
+        deployment.verifyCurrent();
+        return List.copyOf(result);
+    }
+
     private static List<GenerationSplit> drain(
             CatalogHandle catalog,
             ConnectorSession session,
@@ -130,12 +179,18 @@ public final class SnapshotGenerationSplitPlanner {
             ConnectorSplit connectorSplit,
             String snapshotToken,
             Set<String> objectIds) {
-        DataSplit split;
+        return validateSplit(canonicalSplit(connectorSplit), snapshotToken, objectIds);
+    }
+
+    private static DataSplit canonicalSplit(ConnectorSplit connectorSplit) {
         try {
-            split = org.pangrova.protocol.source.CanonicalConnectorSplit.from(connectorSplit);
+            return org.pangrova.protocol.source.CanonicalConnectorSplit.from(connectorSplit);
         } catch (IllegalArgumentException failure) {
             throw validation("Connector split has no canonical v2 DataSplit", failure);
         }
+    }
+
+    private static GenerationSplit validateSplit(DataSplit split, String snapshotToken, Set<String> objectIds) {
         if (!split.getUnknownFields().asMap().isEmpty()
                 || split.getSplitId().isBlank()
                 || split.getConnectorId().isBlank()

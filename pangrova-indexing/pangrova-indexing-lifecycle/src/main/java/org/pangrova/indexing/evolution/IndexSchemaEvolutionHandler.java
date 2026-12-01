@@ -1,5 +1,6 @@
 package org.pangrova.indexing.evolution;
 
+import org.pangrova.indexing.api.evolution.IndexSchemaRebuildPolicy;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.indexing.api.descriptor.IndexSchemaFingerprint;
 import org.pangrova.indexing.api.enums.IndexState;
@@ -144,7 +145,8 @@ public final class IndexSchemaEvolutionHandler {
             return false;
         }
         if (source.isEmpty()) {
-            return metadataStore.fenceIndexSchemaMismatch(descriptor, "source_table_missing", Instant.now())
+            return metadataStore.fenceIndexSchemaMismatch(
+                    descriptor, IndexSchemaRebuildPolicy.TABLE_MISSING, Instant.now())
                     .isPresent();
         }
         String fingerprint;
@@ -153,13 +155,13 @@ public final class IndexSchemaEvolutionHandler {
                     descriptor.columnNames(), source.orElseThrow().typedColumns());
         } catch (IllegalArgumentException invalid) {
             String reason = missingExactColumn(descriptor.columnNames(), source.orElseThrow())
-                    ? "indexed_column_missing" : "source_schema_unverifiable";
+                    ? IndexSchemaRebuildPolicy.COLUMN_MISSING : IndexSchemaRebuildPolicy.SCHEMA_UNVERIFIABLE;
             return stillLeader.getAsBoolean() && metadataStore.fenceIndexSchemaMismatch(
                     descriptor, reason, Instant.now()).isPresent();
         }
         if (!fingerprint.equals(descriptor.sourceSchemaFingerprint())) {
             String reason = IndexSchemaFingerprint.isCurrent(descriptor.sourceSchemaFingerprint())
-                    ? "source_schema_mismatch" : "source_schema_fingerprint_v2_required";
+                    ? IndexSchemaRebuildPolicy.SCHEMA_MISMATCH : IndexSchemaRebuildPolicy.FINGERPRINT_V2_REQUIRED;
             return stillLeader.getAsBoolean() && metadataStore.fenceIndexSchemaMismatch(
                     descriptor, reason, Instant.now()).isPresent();
         }
@@ -276,8 +278,8 @@ public final class IndexSchemaEvolutionHandler {
         return new IndexSchemaTransition(
                 descriptor.indexId(), descriptor.catalogName(), descriptor.schemaName(),
                 state, tableName, columns, canonicalBinding ? fingerprint : descriptor.sourceSchemaFingerprint(),
-                state == IndexState.STALE ? (canonicalBinding ? "schema_evolution"
-                        : "source_schema_fingerprint_v2_required") : null,
+                state == IndexState.STALE ? (canonicalBinding ? IndexSchemaRebuildPolicy.EVOLUTION
+                        : IndexSchemaRebuildPolicy.FINGERPRINT_V2_REQUIRED) : null,
                 descriptor.updatedAt(), descriptor.state(), descriptor.generation(), schemaName);
     }
 
@@ -304,7 +306,8 @@ public final class IndexSchemaEvolutionHandler {
         return new IndexSchemaTransition(
                 descriptor.indexId(), descriptor.catalogName(), descriptor.schemaName(), IndexState.STALE,
                 descriptor.tableName(), descriptor.columnNames(), descriptor.sourceSchemaFingerprint(),
-                "schema_identity_unverified", descriptor.updatedAt(), descriptor.state(), descriptor.generation(),
+                IndexSchemaRebuildPolicy.IDENTITY_UNVERIFIED, descriptor.updatedAt(),
+                descriptor.state(), descriptor.generation(),
                 descriptor.schemaName());
     }
 

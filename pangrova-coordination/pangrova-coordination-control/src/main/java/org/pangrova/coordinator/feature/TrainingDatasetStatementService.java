@@ -28,7 +28,6 @@ import org.pangrova.generation.api.job.GenerationJob;
 import org.pangrova.connector.api.exception.SnapshotExpiredException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.pangrova.generation.api.output.GenerationOutput;
 import org.pangrova.generation.api.publication.GenerationManifest;
 import org.pangrova.generation.codec.format.TabularExportManifestCodec;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
@@ -94,7 +93,7 @@ public final class TrainingDatasetStatementService {
         Key key = key(statement.datasetName(), statement.version(), session);
         var id = key.id();
         access.checkCanCreateTable(session.userIdentity(), id.catalogName(), id.schemaName(), id.datasetName());
-        var definition = validator.validateNew(statement.definitionJson());
+        var definition = validator.validate(statement.definitionJson());
         if (!definition.retentionUntil().isAfter(clock.instant())) {
             throw invalid("Training Dataset retention must be in the future");
         }
@@ -110,7 +109,7 @@ public final class TrainingDatasetStatementService {
         Source source = retention.observe(definition.source(), definition.snapshot(), connector,
                 definition.strategy(), selected, sourceDeployment);
         var candidate = new TrainingDatasetVersion(id, key.version(), principal(session),
-                Map.of(source.id(), source.snapshot()), Map.of(), definition.label(), compiled.planBytes(),
+                Map.of(source.id(), source.snapshot()), Map.of(), null, compiled.planBytes(),
                 Sha256Digests.sha256Hex(compiled.planBytes()), FeatureSplitKind.ALL, 0, "{\"kind\":\"ALL\"}",
                 definition.schemaJson(), definition.lineageJson(), definition.canonicalJson(), definition.sha256(),
                 clock.instant());
@@ -185,7 +184,7 @@ public final class TrainingDatasetStatementService {
                             sourceReadIdentity), sourceReadIdentity, clock.instant()), intent, clock.instant());
         }
         var prepared = planner.prepare(exportDefinition, definition.snapshot(), connector,
-                principal(session), compiled);
+                principal(session), compiled, version.definition().sourceCatalogSha256());
         retention.validate(version.definition().source(), version.definition().pinOwner(), connector,
                 version.definition().sourceCatalogSha256());
         return lifecycle.bindExport(key, prepared.request(), prepared.job(), prepared.dispatch(), prepared.pages(),
@@ -193,17 +192,68 @@ public final class TrainingDatasetStatementService {
                 clock.instant());
     }
 
+    /** Public lineage metadata deliberately excludes physical URI, owner, credentials and execution identity. */
+    public record SourceVersion(String sourceId, String format, String snapshot) {
+        private static final int MAX_SOURCE_ID_LENGTH = 2048;
+        private static final int MAX_FORMAT_LENGTH = 64;
+        private static final int MAX_SNAPSHOT_LENGTH = 1024;
+
+        public SourceVersion {
+            // Match the durable source ID/snapshot/format column bounds.
+            if (!bounded(sourceId, MAX_SOURCE_ID_LENGTH) || !bounded(format, MAX_FORMAT_LENGTH)
+                    || !bounded(snapshot, MAX_SNAPSHOT_LENGTH)) {
+                throw new IllegalArgumentException("Invalid Dataset source version");
+            }
+            String[] components = sourceId.split("\\.", -1);
+            if (components.length != 3 || java.util.Arrays.stream(components).anyMatch(String::isBlank)) {
+                throw new IllegalArgumentException("Dataset source version requires a qualified source");
+            }
+        }
+
+        private static boolean bounded(String value, int maximum) {
+            return value != null && !value.isBlank() && value.codePointCount(0, value.length()) <= maximum;
+        }
+
+        private static SourceVersion from(Source source) {
+            return new SourceVersion(source.id(), source.format(), source.snapshot());
+        }
+    }
+
+    /** Authorized logical version and its immutable enrolled source set, never a public read grant. */
+    public record VersionDescription(Version version, List<SourceVersion> sourceVersions) {
+        public VersionDescription {
+            Objects.requireNonNull(version, "Dataset version");
+            sourceVersions = List.copyOf(sourceVersions);
+            if (sourceVersions.isEmpty() || sourceVersions.size() > DatasetSourceHold.MAX_SOURCES
+                    || !sourceVersions.get(0).equals(SourceVersion.from(version.definition().source()))) {
+                throw new IllegalArgumentException("Dataset source version set differs from its definition");
+            }
+            for (int i = 1; i < sourceVersions.size(); i++) {
+                if (org.pangrova.common.text.Utf8Order.compareUnsigned(
+                        sourceVersions.get(i - 1).sourceId(), sourceVersions.get(i).sourceId()) >= 0) {
+                    throw new IllegalArgumentException("Dataset source versions must be unique and canonical");
+                }
+            }
+        }
+    }
+
     /** Inspects a version under its immutable owner and current source/target authority. */
     public Version describe(Key key, QuerySession session) {
+        return describeVersion(key, session).version();
+    }
+
+    /** Inspect every enrolled logical source only after all current SELECT and target ALTER checks succeed. */
+    public VersionDescription describeVersion(Key key, QuerySession session) {
         var candidate = requireOwner(key, session);
         Version version = requireVersion(key);
-        authorizeSource(version, candidate, session);
+        var members = authorizeSource(version, candidate, session);
         authorizeTarget(key, session);
         if (version.export().isPresent()
                 && (version.state() == State.PUBLISHING || version.state() == State.PUBLISHED)) {
             jobs.loadAuthorizedDispatchSpec(key.id().tenantId(), version.export().orElseThrow().jobId());
         }
-        return refresh(version);
+        var sourceVersions = members.stream().map(member -> SourceVersion.from(member.hold().source())).toList();
+        return new VersionDescription(refresh(version), sourceVersions);
     }
 
     /** Revokes new reads while preserving acknowledged retention and physical drain. */
@@ -233,8 +283,7 @@ public final class TrainingDatasetStatementService {
         }
         jobs.loadAuthorizedDispatchSpec(job.tenantId(), job.jobId());
         storageAuthority.requireCurrent(version);
-        retention.validate(source, version.definition().pinOwner(),
-                TrainingDatasetSourceRetention.retainedSession(version), version.definition().sourceCatalogSha256());
+        validateRetainedSource(version);
     }
 
     /** Completes actual generic publications independently of client polling. */
@@ -261,24 +310,7 @@ public final class TrainingDatasetStatementService {
                 Version version = lifecycle.retire(key, now);
                 version.export().ifPresent(export -> jobs.cancelJob(key.id().tenantId(), export.jobId(),
                         "Training Dataset retention elapsed", now));
-                var members = lifecycle.sourceHolds(key);
-                if (members.size() > 1) {
-                    retireMembers(key, members, now);
-                    continue;
-                }
-                if (version.pinState() == TrainingDatasetLifecycleStore.PinState.INTENDED) {
-                    lifecycle.revokeUnconfirmedSource(key, now, claim -> {
-                        requireSourceDeployment(claim);
-                        return retention.revokeUnconfirmed(claim);
-                    });
-                }
-                lifecycle.claimSourceRelease(key, now).ifPresent(claim -> {
-                    requireSourceDeployment(claim);
-                    retention.unpin(claim.definition().source(), claim.definition().pinOwner(),
-                            TrainingDatasetSourceRetention.retainedSession(claim),
-                            claim.definition().sourceCatalogSha256());
-                    lifecycle.markSourceReleased(key, claim.definition().pinOwner(), clock.instant());
-                });
+                releaseSources(version, lifecycle.claimSourceReleases(key, now));
                 var current = requireVersion(key);
                 var receipts = lifecycle.artifactReclaimCandidates(key, 4, clock.instant());
                 if (!receipts.isEmpty() && current.export().isPresent()) {
@@ -307,32 +339,30 @@ public final class TrainingDatasetStatementService {
         }
     }
 
-    private void retireMembers(Key key, List<TrainingDatasetLifecycleStore.SourceHoldStatus> members,
-            java.time.Instant now) {
-        for (var member : members) {
-            if (member.state() == TrainingDatasetLifecycleStore.PinState.RELEASED) continue;
+    private void releaseSources(Version version,
+            List<TrainingDatasetLifecycleStore.SourceReleaseClaim> claims) {
+        for (var claim : claims) {
             try {
-                lifecycle.releaseSourceHold(key, member.hold(), this::releaseMember, now);
+                var hold = claim.hold();
+                DatasetRetainedSourceAuthority.requireOwner(version.definition(), hold);
+                var session = TrainingDatasetSourceRetention.retainedSession(version, hold.source());
+                boolean confirmed;
+                if (claim.action() == TrainingDatasetLifecycleStore.ReleaseAction.REVOKE_UNCERTAIN) {
+                    confirmed = retention.revokeUnconfirmed(hold.source(), hold.owner(), session, hold.catalogSha256());
+                } else {
+                    retention.unpin(hold.source(), hold.owner(), session, hold.catalogSha256());
+                    confirmed = true;
+                }
+                if (confirmed) {
+                    lifecycle.acknowledgeSourceRelease(claim, clock.instant());
+                }
             } catch (RuntimeException unknown) {
-                // One unavailable catalog must not starve the other independently provable releases.
+                // Each exact pending claim can be independently retried; one unavailable provider
+                // does not acknowledge or starve the other source members.
                 LOG.warn("event=dataset_member_retention_retry dataset={} version={}",
-                        key.id().datasetName(), key.version(), unknown);
+                        claim.key().id().datasetName(), claim.key().version(), unknown);
             }
         }
-        if (requireVersion(key).state() != State.RETIRED) {
-            lifecycle.deferRetention(key, now.plusSeconds(RETRY_BACKOFF_SECONDS));
-        }
-    }
-
-    private boolean releaseMember(Version version, TrainingDatasetLifecycleStore.SourceHoldStatus member) {
-        var claim = member.hold();
-        DatasetRetainedSourceAuthority.requireOwner(version.definition(), claim);
-        var session = TrainingDatasetSourceRetention.retainedSession(version, claim.source());
-        if (member.state() == TrainingDatasetLifecycleStore.PinState.INTENDED) {
-            return retention.revokeUnconfirmed(claim.source(), claim.owner(), session, claim.catalogSha256());
-        }
-        retention.unpin(claim.source(), claim.owner(), session, claim.catalogSha256());
-        return true;
     }
 
     private static void requirePersistedDefinition(TrainingDatasetVersion candidate, Version version,
@@ -352,19 +382,12 @@ public final class TrainingDatasetStatementService {
         var definition = current.definition();
         var key = definition.key();
         var members = lifecycle.sourceHolds(key);
-        if (!members.isEmpty()) {
-            if (members.size() != 1) throw invalid("Multi-source Dataset reads are not yet qualified");
-            var expected = new DatasetSourceHold(definition.source(), definition.sourceCatalogSha256(),
-                    readIdentity, definition.pinOwner());
-            if (!members.get(0).hold().equals(expected)) throw invalid("Dataset selected source membership changed");
-        }
+        if (members.size() != 1) throw invalid("Single-source Dataset requires exactly one enrolled source hold");
+        var expected = new DatasetSourceHold(definition.source(), definition.sourceCatalogSha256(),
+                readIdentity, definition.pinOwner());
+        if (!members.get(0).hold().equals(expected)) throw invalid("Dataset selected source membership changed");
         var reserved = lifecycle.reservePublication(key, intent, clock.instant());
         if (reserved.export().isPresent()) return reserved;
-        if (members.isEmpty()) {
-            return lifecycle.markPinned(key, intent,
-                    exact -> retention.pin(exact.source(), exact.pinOwner(), connector, exact.sourceCatalogSha256()),
-                    clock.instant());
-        }
         return lifecycle.confirmSourceHold(key, intent, members.get(0).hold(),
                 member -> retention.pin(member.source(), member.owner(), connector, member.catalogSha256()),
                 clock.instant());
@@ -387,11 +410,7 @@ public final class TrainingDatasetStatementService {
         }
         var page = lifecycle.indexedPage(key, manifest, version.intent().orElseThrow(),
                 start, stop, maxBytes, maxObjects, clock.instant());
-        if (page.ranges().stream().anyMatch(range ->
-                !TrainingDatasetStorageAuthority.ownsObject(storage, range.output().opaqueUri())
-                || (storage.getRequireS3Version() && range.output().s3VersionId().isEmpty()))) {
-            throw invalid("Training Dataset export lacks exact scoped immutable object receipts");
-        }
+        page.ranges().forEach(range -> TrainingDatasetStorageAuthority.requireOutput(storage, range.output()));
         if (!version.definition().retentionUntil().isAfter(clock.instant())) {
             throw invalid("Training Dataset retention promise expired while planning its page");
         }
@@ -410,9 +429,10 @@ public final class TrainingDatasetStatementService {
         var job = jobs.findJob(key.id().tenantId(), export.jobId()).orElseThrow();
         if (job.state() == GenerationJobState.PUBLISHED) {
             validateRetainedSource(version);
+            var storage = storageAuthority.requireCurrent(version);
             var manifest = manifest(version);
-            verifiedObjects(version, manifest);
-            return lifecycle.markPublished(key, manifest, version.intent().orElseThrow(), clock.instant());
+            return lifecycle.markPublished(key, manifest, version.intent().orElseThrow(),
+                    output -> TrainingDatasetStorageAuthority.requireOutput(storage, output), clock.instant());
         }
         if (job.state() == GenerationJobState.FAILED || job.state() == GenerationJobState.CANCELLED) {
             return lifecycle.markFailed(key, job.jobId(), clock.instant());
@@ -421,9 +441,10 @@ public final class TrainingDatasetStatementService {
     }
 
     private void validateRetainedSource(Version version) {
-        requireSourceDeployment(version);
-        retention.validate(version.definition().source(), version.definition().pinOwner(),
-                TrainingDatasetSourceRetention.retainedSession(version), version.definition().sourceCatalogSha256());
+        var hold = DatasetRetainedSourceAuthority.requireSinglePinned(
+                version, lifecycle.sourceHolds(version.definition().key()));
+        retention.validate(hold.source(), hold.owner(),
+                TrainingDatasetSourceRetention.retainedSession(version, hold.source()), hold.catalogSha256());
     }
 
     private void requireSourceDeployment(Version version) {
@@ -473,7 +494,9 @@ public final class TrainingDatasetStatementService {
                         snapshotFingerprint(version.definition(), candidate, intent, sourceIdentity))) {
             throw invalid("Dataset snapshot manifest or policy identity changed");
         }
-        var fence = DatasetRetainedSourceAuthority.pinnedFence(version, candidate, members, compiled);
+        var fence = DatasetRetainedSourceAuthority.pinnedFence(version, candidate, members, compiled,
+                hold -> retention.validate(hold.source(), hold.owner(),
+                        TrainingDatasetSourceRetention.retainedSession(version, hold.source()), hold.catalogSha256()));
         return new SnapshotRead(version, pinnedSession.withSnapshotReadFence(fence), definition.query(), intent);
     }
 
@@ -498,18 +521,6 @@ public final class TrainingDatasetStatementService {
         return TrainingDatasetLifecycleStore.snapshotManifestSha256(definition, catalogVersion, intent.principal(),
                 org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec.sha256(
                         intent.authorizationScope()), sourceReadIdentity);
-    }
-
-    private List<GenerationOutput> verifiedObjects(Version version, GenerationManifest manifest) {
-        var storage = storageAuthority.requireCurrent(version);
-        var objects = TabularExportManifestCodec.verifyAndOrder(manifest,
-                jobs.loadCompleteOutputs(version.definition().key().id().tenantId(), manifest.jobId()));
-        if (objects.isEmpty() || objects.stream().anyMatch(output ->
-                !TrainingDatasetStorageAuthority.ownsObject(storage, output.opaqueUri())
-                || (storage.getRequireS3Version() && output.s3VersionId().isEmpty()))) {
-            throw invalid("Training Dataset export lacks exact scoped immutable object receipts");
-        }
-        return objects;
     }
 
     private GenerationManifest manifest(Version version) {

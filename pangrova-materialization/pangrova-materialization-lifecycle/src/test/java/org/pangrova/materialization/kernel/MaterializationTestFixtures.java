@@ -10,6 +10,7 @@ import java.util.Set;
 import java.util.UUID;
 import org.pangrova.connector.api.enums.MaterializationSourceFailureReason;
 import org.pangrova.materialization.api.domain.AttemptId;
+import org.pangrova.materialization.api.domain.CommandId;
 import org.pangrova.materialization.api.domain.DefinitionFingerprint;
 import org.pangrova.materialization.api.domain.ColumnDefinition;
 import org.pangrova.materialization.api.domain.Dependency;
@@ -219,7 +220,7 @@ public final class MaterializationTestFixtures {
             SourceVector vector,
             Optional<GenerationId> base) {
         return RefreshAttempt.reserve(
-                attemptId,
+                attemptId, new CommandId("attempt-" + attemptId.value()),
                 header(object),
                 definition(object, vector),
                 REQUESTER,

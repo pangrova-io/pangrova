@@ -11,6 +11,7 @@ import io.substrait.proto.Plan;
 import io.substrait.proto.ProjectRel;
 import io.substrait.proto.ReadRel;
 import io.substrait.proto.Rel;
+import io.substrait.proto.RelCommon;
 import io.substrait.proto.SimpleExtensionDeclaration;
 import io.substrait.proto.SortField;
 import io.substrait.proto.SortRel;
@@ -23,6 +24,8 @@ import org.pangrova.protocol.v2.NamedValue;
 import org.pangrova.protocol.v2.RelationDetailEnvelope;
 import org.pangrova.protocol.v2.ScoreDirection;
 import org.pangrova.protocol.v2.TypedValue;
+import org.pangrova.protocol.constants.BuiltInCapabilityIdentifiers;
+import org.pangrova.protocol.substrait.SubstraitRelationLayout;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -76,6 +79,112 @@ class RetrievalFanOutPlanBinderTest {
         assertThat(RetrievalFanOutPlanBinder.candidateSchema(vector).getNamesList())
                 .containsExactly("id", "proj_1",
                         RetrievalFanOutPlanBinder.sourceFieldName(vector));
+    }
+
+    @Test
+    void remapsMatchThroughFilterEmitAndProjectAliasesWithoutDroppingScalarPredicate() throws Exception {
+        NamedStruct schema = candidateSchema();
+        var bound = RetrievalFanOutPlanBinder.bindExecution(
+                projectedProducer(schema, true), fanOut(schema), "projection-qualified");
+        var exchange = Plan.parseFrom(bound.planBytes()).getRelations(0).getRoot().getInput();
+        var branches = exchange.getExchange().getInput().getSet().getInputsList();
+        assertThat(branches).hasSize(2);
+        for (var branch : branches) {
+            var candidate = branch.getProject().getInput().getExtensionSingle().getInput();
+            var innerProject = candidate.getProject().getInput().getProject();
+            var filter = innerProject.getInput().getFilter();
+            var conjuncts = filter.getCondition().getScalarFunction().getArgumentsList();
+            assertThat(conjuncts).hasSize(2);
+            assertThat(conjuncts.get(0).getValue().getLiteral().getBoolean()).isTrue();
+            // The ordinary id > 0 restriction remains exactly the same on both source branches.
+            assertThat(conjuncts.get(1).getValue()).isEqualTo(positiveId());
+            var read = filter.getInput().getRead();
+            assertThat(read.getNamedTable().getNamesList()).containsExactly("catalog", "schema", "docs");
+            if (branch.getProject().getExpressions(2).getLiteral().getString().equals("text")) {
+                assertThat(read.getBaseSchema().getNamesList()).containsExactly("id", "content", "embedding",
+                        BuiltInCapabilityIdentifiers.MATERIALIZED_RETRIEVAL_SCORE_COLUMN);
+                // Materialized score now travels through the filter and projection without
+                // changing original visible ordinals or evaluating a different source.
+                assertThat(SubstraitRelationLayout.describe(candidate).outputSchema()).isEqualTo(schema);
+                assertThat(SubstraitFieldReference.directFieldIndex(
+                        candidate.getProject().getExpressions(1).getCast().getInput())).isEqualTo(3);
+            } else {
+                assertThat(read.getBaseSchema().getNamesList()).containsExactly("id", "content", "embedding");
+                assertThat(candidate.getProject().getExpressions(1).getScalarFunction()
+                        .getFunctionReference()).isEqualTo(2);
+            }
+        }
+        assertThat(SubstraitRelationLayout.describe(exchange).outputSchema())
+                .isEqualTo(RetrievalFanOutPlanBinder.candidateSchema(fanOut(schema).sources().get(0).binding()));
+    }
+
+    @Test
+    void rejectsWhenProjectedMatchSourceIsNoLongerAvailableAsAnUnmodifiedField() throws Exception {
+        NamedStruct schema = candidateSchema();
+        assertThatThrownBy(() -> RetrievalFanOutPlanBinder.bindExecution(
+                projectedProducer(schema, false), fanOut(schema), "projection-unavailable"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("unmodified MATCH source column");
+    }
+
+    private static RetrievalFanOutSpec fanOut(NamedStruct schema) {
+        var vector = RetrievalTopKSpec.exact(1, 40, ScoreDirection.SCORE_DIRECTION_LOWER_IS_BETTER,
+                List.of(0), schema.toByteArray());
+        var text = RetrievalTopKSpec.artifact(1, 10, 80, ScoreDirection.SCORE_DIRECTION_HIGHER_IS_BETTER,
+                List.of(0), schema.toByteArray(), new RetrievalTopKSpec.PublishedGenerationInput(
+                        "catalog.schema.docs", BuiltInCapabilityCatalog.bm25RetrievalPlanRef(), bm25Options(),
+                        ArtifactBinding.getDefaultInstance(), "bm25-shard-exact", 10, 1.0, 10));
+        return new RetrievalFanOutSpec(List.of(new RetrievalFanOutSpec.Source("vector", vector),
+                new RetrievalFanOutSpec.Source("text", text)));
+    }
+
+    private static Expression positiveId() {
+        return call(3, Type.newBuilder().setBool(Type.Boolean.newBuilder()
+                        .setNullability(Type.Nullability.NULLABILITY_REQUIRED)).build(),
+                field(0), Expression.newBuilder().setLiteral(Expression.Literal.newBuilder().setI64(0)).build());
+    }
+
+    private static byte[] projectedProducer(NamedStruct schema, boolean retainText) throws Exception {
+        Plan original = Plan.parseFrom(producerPlan(schema));
+        var root = original.getRelations(0).getRoot();
+        var exchange = root.getInput().getExchange();
+        var fetch = exchange.getInput().getFetch();
+        var sort = fetch.getInput().getSort();
+        var outer = sort.getInput().getProject();
+        var originalFilter = outer.getInput().getFilter();
+        // The filter's condition uses [id, content, embedding], but its output is
+        // [embedding, id, content]. The subsequent projection aliases/reorders again.
+        Rel reordered = Rel.newBuilder().setFilter(originalFilter.toBuilder()
+                .setCommon(RelCommon.newBuilder().setEmit(RelCommon.Emit.newBuilder()
+                        .addAllOutputMapping(List.of(2, 0, 1))))
+                .setCondition(call(4, Type.newBuilder().setBool(Type.Boolean.newBuilder()
+                                .setNullability(Type.Nullability.NULLABILITY_NULLABLE)).build(),
+                        originalFilter.getCondition(), positiveId()))).build();
+        var inner = ProjectRel.newBuilder().setInput(reordered);
+        if (retainText) {
+            inner.addExpressions(field(2)).addExpressions(field(1)).addExpressions(field(0))
+                    .setCommon(RelCommon.newBuilder().setEmit(RelCommon.Emit.newBuilder()
+                            .addAllOutputMapping(List.of(3, 4, 5))));
+        } else {
+            inner.addExpressions(field(1)).addExpressions(field(0))
+                    .setCommon(RelCommon.newBuilder().setEmit(RelCommon.Emit.newBuilder()
+                            .addAllOutputMapping(List.of(3, 4))));
+        }
+        int idField = retainText ? 1 : 0;
+        int vectorField = retainText ? 2 : 1;
+        int inputCount = retainText ? 3 : 2;
+        var projected = Rel.newBuilder().setProject(outer.toBuilder()
+                .setInput(Rel.newBuilder().setProject(inner))
+                .setExpressions(0, field(idField))
+                .setExpressions(1, call(2, fp64(), field(vectorField), stringLiteral("query-vector")))
+                .setCommon(RelCommon.newBuilder().setEmit(RelCommon.Emit.newBuilder()
+                        .addOutputMapping(inputCount).addOutputMapping(inputCount + 1)))).build();
+        var rewritten = Rel.newBuilder().setExchange(exchange.toBuilder().setInput(
+                Rel.newBuilder().setFetch(fetch.toBuilder().setInput(
+                        Rel.newBuilder().setSort(sort.toBuilder().setInput(projected)))))).build();
+        return original.toBuilder().addExtensions(function(3, "gt")).addExtensions(function(4, "and"))
+                .setRelations(0, original.getRelations(0).toBuilder().setRoot(root.toBuilder().setInput(rewritten)))
+                .build().toByteArray();
     }
 
     private static long candidateLimit(Rel branch) {

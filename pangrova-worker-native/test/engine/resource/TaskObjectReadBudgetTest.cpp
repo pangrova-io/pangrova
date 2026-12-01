@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include <openssl/evp.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <filesystem>
@@ -9,8 +10,10 @@
 #include <thread>
 
 #include "TestTempDirectory.h"
+#include "TestMemoryHelper.h"
 #include "folly/CancellationToken.h"
 #include "engine/resource/TaskBudgetReadFile.h"
+#include "engine/resource/ExactRangePlan.h"
 #include "engine/resource/StorageReadLease.h"
 #include "velox/common/file/FileSystems.h"
 
@@ -154,7 +157,8 @@ TEST_F(TaskObjectReadBudgetTest, S3ObservationsStayWithTheExactTaskAndDoNotSpend
 
 TEST_F(TaskObjectReadBudgetTest, ActualDiscontiguousRegionsReadOnlyTheirAdmittedRanges) {
   auto owner = std::make_shared<TaskObjectReadBudget>(8);
-  TaskBudgetReadFile input(open(), owner, {});
+  auto pool = pangrova::test::testLeafPool("owned-read-discontiguous-regions");
+  TaskBudgetReadFile input(open(), owner, {}, nullptr, pool);
   const std::array<facebook::velox::common::Region, 2> regions{{{0, 4}, {24, 4}}};
   std::array<folly::IOBuf, 2> output;
   EXPECT_EQ(input.preadv(folly::Range(regions.data(), regions.size()),
@@ -167,11 +171,16 @@ TEST_F(TaskObjectReadBudgetTest, ActualDiscontiguousRegionsReadOnlyTheirAdmitted
   EXPECT_EQ(owner->snapshot().metadata_calls, 1);
   EXPECT_EQ(owner->snapshot().failed_calls, 0);
   EXPECT_EQ(owner->activeReads(), 0);
+  EXPECT_GE(pool->usedBytes(), 8);
+  output[0] = folly::IOBuf();
+  output[1] = folly::IOBuf();
+  EXPECT_EQ(pool->usedBytes(), 0);
 }
 
 TEST_F(TaskObjectReadBudgetTest, LaterRegionFailurePreservesTheFirstBackendReturn) {
   auto owner = std::make_shared<TaskObjectReadBudget>(8);
-  TaskBudgetReadFile input(open(), owner, {});
+  auto pool = pangrova::test::testLeafPool("owned-read-region-failure");
+  TaskBudgetReadFile input(open(), owner, {}, nullptr, pool);
   const std::array<facebook::velox::common::Region, 2> regions{{{0, 4}, {100, 4}}};
   std::array<folly::IOBuf, 2> output;
   EXPECT_THROW(input.preadv(folly::Range(regions.data(), regions.size()),
@@ -182,6 +191,55 @@ TEST_F(TaskObjectReadBudgetTest, LaterRegionFailurePreservesTheFirstBackendRetur
   EXPECT_EQ(sample.payload_calls, 2);
   EXPECT_EQ(sample.failed_calls, 1);
   EXPECT_EQ(owner->activeReads(), 0);
+  EXPECT_EQ(pool->usedBytes(), 0);
+  EXPECT_EQ(output[0].length(), 0u);
+  EXPECT_EQ(output[1].length(), 0u);
+}
+
+TEST_F(TaskObjectReadBudgetTest, OwningRegionWithoutTheActualPoolCannotSpendTheReadGrant) {
+  auto owner = std::make_shared<TaskObjectReadBudget>(8);
+  TaskBudgetReadFile input(open(), owner, {});
+  const std::array<facebook::velox::common::Region, 1> regions{{{0, 4}}};
+  std::array<folly::IOBuf, 1> output;
+  EXPECT_THROW(input.preadv(folly::Range(regions.data(), regions.size()),
+      folly::Range(output.data(), output.size())), std::invalid_argument);
+  EXPECT_EQ(owner->requestedBytes(), 0);
+  EXPECT_EQ(owner->snapshot().payload_calls, 0);
+  EXPECT_EQ(output[0].length(), 0u);
+}
+
+TEST_F(TaskObjectReadBudgetTest, LargeOwningRegionUsesBoundedCallsAndOneContiguousTaskPoolPayload) {
+  constexpr uint64_t length = kExactReadRangeBytes + 17;
+  {
+    std::ofstream file(path_, std::ios::binary | std::ios::trunc);
+    const std::string block(64 * 1024, 'x');
+    for (uint64_t remaining = length; remaining != 0;) {
+      const auto count = std::min<uint64_t>(block.size(), remaining);
+      file.write(block.data(), static_cast<std::streamsize>(count));
+      remaining -= count;
+    }
+    file.close();
+    ASSERT_TRUE(file.good());
+  }
+  auto owner = std::make_shared<TaskObjectReadBudget>(length);
+  auto pool = pangrova::test::testLeafPool("owned-read-large-contiguous-region");
+  std::array<folly::IOBuf, 1> output;
+  {
+    TaskBudgetReadFile input(open(), owner, {}, nullptr, pool);
+    const std::array<facebook::velox::common::Region, 1> regions{{{0, length}}};
+    EXPECT_EQ(input.preadv(folly::Range(regions.data(), regions.size()),
+        folly::Range(output.data(), output.size())), length);
+  }
+  EXPECT_FALSE(output[0].isChained());
+  EXPECT_EQ(output[0].length(), length);
+  EXPECT_EQ(output[0].data()[0], 'x');
+  EXPECT_EQ(output[0].data()[length - 1], 'x');
+  EXPECT_EQ(owner->requestedBytes(), length);
+  EXPECT_EQ(owner->completedReturnedBytes(), length);
+  EXPECT_EQ(owner->snapshot().payload_calls, 2);
+  EXPECT_GE(pool->usedBytes(), static_cast<int64_t>(length));
+  output[0] = folly::IOBuf();
+  EXPECT_EQ(pool->usedBytes(), 0);
 }
 
 TEST_F(TaskObjectReadBudgetTest, ActualSdkAsyncCompletionReleasesOwnerWithoutConsumerPolling) {

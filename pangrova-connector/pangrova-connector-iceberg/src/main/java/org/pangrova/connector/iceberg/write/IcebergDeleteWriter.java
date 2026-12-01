@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg.write;
 
+import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.MetricsConfig;
@@ -57,6 +58,52 @@ public final class IcebergDeleteWriter {
             return writer.toDeleteFile();
         } catch (IOException e) {
             throw new UncheckedIOException("Failed to write position delete file", e);
+        }
+    }
+
+    /**
+     * Stages a position delete against the exact current-spec source file observed by CDC.
+     * The partition tuple comes from SDK scan metadata, never from a display path or the after-image.
+     */
+    static DeleteFile buildPositionDeleteFile(Table table, DataFile source, List<Long> positions) {
+        if (source.specId() != table.spec().specId() || positions.isEmpty()) {
+            throw new IllegalArgumentException("CDC position deletes require a current-spec source file");
+        }
+        long previous = -1;
+        for (long position : positions) {
+            if (position <= previous || position >= source.recordCount()) {
+                throw new IllegalArgumentException("CDC position deletes require valid ordered source row positions");
+            }
+            previous = position;
+        }
+        OutputFile output = newDeleteOutputFile(table);
+        try {
+            PositionDeleteWriter<Record> writer = java.util.Objects.requireNonNull(Parquet.writeDeletes(output)
+                    .setAll(table.properties())
+                    .metricsConfig(MetricsConfig.forPositionDelete())
+                    .withSpec(table.spec())
+                    .withPartition(source.partition())
+                    .overwrite()
+                    .buildPositionWriter(), "SDK CDC position delete writer");
+            try (writer) {
+                writePositions(writer, source.path().toString(), positions);
+            }
+            return writer.toDeleteFile();
+        } catch (IOException failure) {
+            var wrapped = new UncheckedIOException("Failed to stage CDC position delete file", failure);
+            discardUnpublishedDelete(table, output, wrapped);
+            throw wrapped;
+        } catch (RuntimeException | Error failure) {
+            discardUnpublishedDelete(table, output, failure);
+            throw failure;
+        }
+    }
+
+    private static void discardUnpublishedDelete(Table table, OutputFile output, Throwable failure) {
+        try {
+            table.io().deleteFile(output.location());
+        } catch (RuntimeException cleanup) {
+            failure.addSuppressed(cleanup);
         }
     }
 

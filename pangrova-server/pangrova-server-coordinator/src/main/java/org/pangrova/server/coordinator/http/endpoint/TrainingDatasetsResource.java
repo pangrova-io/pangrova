@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.http.endpoint;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.JsonNode;
 import jakarta.ws.rs.Consumes;
 import jakarta.ws.rs.DELETE;
@@ -20,6 +21,7 @@ import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.State;
 import org.pangrova.coordinator.feature.TrainingDatasetReadService;
+import org.pangrova.coordinator.feature.TrainingDatasetStatementService;
 import org.pangrova.observability.api.tracing.ExecutionTraceContextFactory;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.security.api.exception.AuthenticationRequiredException;
@@ -56,7 +58,17 @@ public final class TrainingDatasetsResource {
     public record VersionMetadata(String catalog, String schema, String name, long version, String state,
             String generation, String manifestSha256, String schemaSha256, List<String> columns,
             Map<String, Long> splitRowCounts, String orderVersion, Integer epoch, long retentionUntilEpochMs,
-            String jobId, String readStrategy, String readCapability) {
+            String jobId, String readStrategy, String readCapability,
+            @JsonInclude(JsonInclude.Include.NON_NULL) List<TrainingDatasetStatementService.SourceVersion> sourceVersions) {
+        public VersionMetadata(String catalog, String schema, String name, long version, String state,
+                String generation, String manifestSha256, String schemaSha256, List<String> columns,
+                Map<String, Long> splitRowCounts, String orderVersion, Integer epoch, long retentionUntilEpochMs,
+                String jobId, String readStrategy, String readCapability) {
+            this(catalog, schema, name, version, state, generation, manifestSha256, schemaSha256, columns,
+                    splitRowCounts, orderVersion, epoch, retentionUntilEpochMs, jobId, readStrategy,
+                    readCapability, null);
+        }
+
         public VersionMetadata(String catalog, String schema, String name, long version, String state,
                 String generation, String manifestSha256, String schemaSha256, List<String> columns,
                 Map<String, Long> splitRowCounts, String orderVersion, int epoch, long retentionUntilEpochMs,
@@ -68,6 +80,7 @@ public final class TrainingDatasetsResource {
         public VersionMetadata {
             columns = List.copyOf(columns);
             splitRowCounts = splitRowCounts == null ? null : Map.copyOf(splitRowCounts);
+            sourceVersions = sourceVersions == null ? null : List.copyOf(sourceVersions);
         }
     }
 
@@ -77,7 +90,7 @@ public final class TrainingDatasetsResource {
             @PathParam("name") String name, @PathParam("version") long version,
             @Context ContainerRequestContext context) {
         var session = session(context);
-        var result = reads.describe(key(session, catalog, schema, name, version), session);
+        var result = reads.describeVersion(key(session, catalog, schema, name, version), session);
         return noStore(Response.ok(metadata(result))).build();
     }
 
@@ -219,7 +232,8 @@ public final class TrainingDatasetsResource {
         return new Key(new TrainingDatasetId(session.tenantId(), catalog, schema, name), version);
     }
 
-    private static VersionMetadata metadata(TrainingDatasetLifecycleStore.Version version) {
+    static VersionMetadata metadata(TrainingDatasetStatementService.VersionDescription description) {
+        var version = description.version();
         var def = version.definition();
         var id = def.key().id();
         var published = version.published().orElse(null);
@@ -231,7 +245,8 @@ public final class TrainingDatasetsResource {
                 published == null ? null : Map.of("all", published.rowCount()),
                 reference ? null : TrainingDatasetLifecycleStore.ORDER_VERSION, reference ? null : 0,
                 def.retentionUntil().toEpochMilli(), job == null ? null : job.jobId(),
-                def.strategy().name(), reference ? "SNAPSHOT_SQL" : "MATERIALIZED_RANGE");
+                def.strategy().name(), reference ? "SNAPSHOT_SQL" : "MATERIALIZED_RANGE",
+                description.sourceVersions());
     }
 
     private static Response.ResponseBuilder noStore(Response.ResponseBuilder builder) {

@@ -2,6 +2,7 @@ package org.pangrova.server.coordinator.bootstrap;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.ai.control.enums.FeatureSplitKind;
+import org.pangrova.ai.control.feature.DatasetSourceHold;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersion;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Definition;
@@ -17,6 +18,10 @@ import org.pangrova.persistence.jdbc.api.generation.GenerationTransactionAuthori
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
 import org.pangrova.query.api.exception.ExecutionOwnerLostException;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope.PolicySnapshot;
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope.TablePermission;
+import org.pangrova.security.api.enums.AuthorizedReadMode;
+import org.pangrova.security.api.enums.Privilege;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 
@@ -25,6 +30,7 @@ import java.time.Instant;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -33,6 +39,15 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /** Exercises the real PostgreSQL query ownership fence in Training Dataset read transactions. */
 class TrainingDatasetReadFenceIntegrationTest extends ContainerTestBase {
     private static final String SHA = "a".repeat(64);
+
+    static DeferredAuthorizationScope protectedScope(String column, String target) {
+        return new DeferredAuthorizationScope(List.of(new TablePermission(
+                new QualifiedTableName("lake", "raw", "source"), Set.of(column), Privilege.SELECT,
+                AuthorizedReadMode.SECURITY_TRANSFORMED,
+                new PolicySnapshot(Optional.empty(), Map.of(column, Optional.empty()))),
+                new TablePermission(new QualifiedTableName("lake", "ml", target), Set.of(), Privilege.ALTER,
+                        AuthorizedReadMode.NONE, PolicySnapshot.empty())), Optional.empty());
+    }
 
     @Test
     void predecessorDrainCannotAuthorizeNewReadOrActivateAStaleDispatch() throws Exception {
@@ -68,22 +83,22 @@ class TrainingDatasetReadFenceIntegrationTest extends ContainerTestBase {
         var key = new Key(id, 1);
         String json = """
                 {"source_snapshots":{"lake.raw.source":"42"},"source_query":"SELECT label FROM lake.raw.source",
-                 "feature_versions":{},"label":"label","split":{"kind":"ALL"},"schema":{"label":"BIGINT"},
-                 "lineage":["lake.raw.source"],"retention_until_epoch_ms":1893456000000}
+                 "schema":{"label":"BIGINT"},
+                 "lineage":["lake.raw.source"],"retention_until_epoch_ms":1893456000000,"read_strategy":"MATERIALIZED"}
                 """;
-        byte[] schema = {1,2,3};
+        byte[] schema = {1, 2, 3};
         var definition = new Definition(key, new Source("lake.raw.source", "42", "ICEBERG", "source-uuid",
                 "file:/fixture", "schema-fingerprint"), List.of("label"), Base64.getEncoder().encodeToString(schema),
-                Sha256Digests.sha256Hex(schema), now.plusSeconds(120), "training-fixture-pin");
-        var intent = new Intent("owner", DeferredAuthorizationScope.raw(
-                new QualifiedTableName("lake", "raw", "source"), Set.of("label"),
-                new QualifiedTableName("lake", "ml", "fenced_training")));
-        lifecycle.create(new TrainingDatasetVersion(id, 1, "owner", Map.of("lake.raw.source", "42"),
-                Map.of(), "label", new byte[]{1}, SHA, FeatureSplitKind.ALL, 0, "{\"kind\":\"ALL\"}",
+                Sha256Digests.sha256Hex(schema), now.plusSeconds(120), "training-fixture-pin",
+                org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadStrategy.MATERIALIZED, SHA);
+        var intent = new Intent("owner", protectedScope("label", "fenced_training"));
+        var hold = new DatasetSourceHold(definition.source(), SHA, "exact-source-selection", definition.pinOwner());
+        lifecycle.createWithSources(new TrainingDatasetVersion(id, 1, "owner", Map.of("lake.raw.source", "42"),
+                Map.of(), null, new byte[]{1}, SHA, FeatureSplitKind.ALL, 0, "{\"kind\":\"ALL\"}",
                 "{\"label\":\"BIGINT\"}", "[\"lake.raw.source\"]", json, SHA, now),
-                definition, false, now);
+                definition, List.of(hold), false, now);
         lifecycle.reservePublication(key, intent, now);
-        lifecycle.markPinned(key, intent, ignored -> {}, now);
+        lifecycle.confirmSourceHold(key, intent, hold, ignored -> {}, now);
         // This is a fixture for the reader-side transaction only. Publication is
         // independently required to validate the actual generic build/manifest.
         try (var connection = dataSource.getConnection(); var statement = connection.createStatement()) {
@@ -112,6 +127,12 @@ class TrainingDatasetReadFenceIntegrationTest extends ContainerTestBase {
         }
         assertThatThrownBy(() -> lifecycle.activateRead(stale, now)).isInstanceOf(ExecutionOwnerLostException.class);
         assertThat(lifecycle.findReadByExecution(stale.readId()).orElseThrow().state()).isEqualTo(ReadState.PREPARING);
+        // Whole-query absence must not become a materialized task drain.
+        try (var connection = dataSource.getConnection(); var statement = connection.createStatement()) {
+            statement.executeUpdate("DELETE FROM execution_anchor WHERE execution_id='training-read-1'");
+        }
+        assertThat(lifecycle.reconcileRetiredSnapshotReads(32, now)).isZero();
+        assertThat(lifecycle.findReadByExecution(stale.readId()).orElseThrow().state()).isEqualTo(ReadState.PREPARING);
         assertThat(lifecycle.recordDrained(stale, now)).isTrue();
 
         var active = read(key, "training-read-2", "current-incarnation", 12, now);
@@ -123,7 +144,7 @@ class TrainingDatasetReadFenceIntegrationTest extends ContainerTestBase {
         lifecycle.retire(key, now);
         assertThatThrownBy(() -> lifecycle.prepareRead(active, intent, now))
                 .hasMessageContaining("live published range");
-        assertThat(lifecycle.claimSourceRelease(key, now.plusSeconds(121))).isEmpty();
+        assertThat(lifecycle.claimSourceReleases(key, now.plusSeconds(121))).isEmpty();
         assertThat(lifecycle.recordDrained(active, now)).isTrue();
         assertThat(lifecycle.findRead(id.tenantId(), active.readId()).orElseThrow().state()).isEqualTo(ReadState.DRAINED);
     }
@@ -155,13 +176,11 @@ class TrainingDatasetReadFenceIntegrationTest extends ContainerTestBase {
         var id = new TrainingDatasetId("tenant-snapshot", "lake", "ml", "reference");
         var key = new Key(id, 1);
         var mode = org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadStrategy.SNAPSHOT;
-        byte[] schema = {1,2,3};
+        byte[] schema = {1, 2, 3};
         var definition = new Definition(key, new Source("lake.raw.source", "42", "ICEBERG", "source-uuid",
                 "file:/fixture", "schema-fingerprint"), List.of("id"), Base64.getEncoder().encodeToString(schema),
                 Sha256Digests.sha256Hex(schema), now.plusSeconds(60), "snapshot-pin", mode, SHA);
-        var intent = new Intent("owner", DeferredAuthorizationScope.raw(
-                new QualifiedTableName("lake", "raw", "source"), Set.of("id"),
-                new QualifiedTableName("lake", "ml", "reference")));
+        var intent = new Intent("owner", protectedScope("id", "reference"));
         String json = """
                 {"source_snapshots":{"lake.raw.source":"42"},"source_query":"SELECT id FROM lake.raw.source",
                  "schema":{"id":"BIGINT"},"lineage":["lake.raw.source"],
@@ -170,9 +189,10 @@ class TrainingDatasetReadFenceIntegrationTest extends ContainerTestBase {
         var logical = new TrainingDatasetVersion(id, 1, "owner", Map.of("lake.raw.source", "42"),
                 Map.of(), null, new byte[]{1}, SHA, FeatureSplitKind.ALL, 0, "{\"kind\":\"ALL\"}",
                 "{\"id\":\"BIGINT\"}", "[\"lake.raw.source\"]", json, SHA, now);
-        lifecycle.create(logical, definition, false, now);
+        var hold = new DatasetSourceHold(definition.source(), SHA, "exact-source-binding", definition.pinOwner());
+        lifecycle.createWithSources(logical, definition, List.of(hold), false, now);
         lifecycle.reservePublication(key, intent, now);
-        lifecycle.markPinned(key, intent, ignored -> {}, now);
+        lifecycle.confirmSourceHold(key, intent, hold, ignored -> {}, now);
         String manifest = org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.snapshotManifestSha256(
                 definition, logical, "owner",
                 org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec.sha256(
@@ -209,21 +229,21 @@ class TrainingDatasetReadFenceIntegrationTest extends ContainerTestBase {
         lifecycle.retire(key, now);
         assertThatThrownBy(() -> lifecycle.recordDrained(request, now)).hasMessageContaining("whole-query retirement");
         assertThat(lifecycle.reconcileSnapshotRead(request, now.plusSeconds(61))).isFalse();
-        assertThat(lifecycle.claimSourceRelease(key, now.plusSeconds(61))).isEmpty();
+        assertThat(lifecycle.claimSourceReleases(key, now.plusSeconds(61))).isEmpty();
         // A test-only partial ordinary retirement: an absent anchor is insufficient while the
         // real execution-bound tenant reservation remains. No per-task synthetic drain is used.
         try (var c = dataSource.getConnection(); var statement = c.createStatement()) {
             statement.executeUpdate("DELETE FROM execution_anchor WHERE execution_id='snapshot-read-1'");
         }
         assertThat(lifecycle.reconcileSnapshotRead(request, now.plusSeconds(61))).isFalse();
-        assertThat(lifecycle.claimSourceRelease(key, now.plusSeconds(61))).isEmpty();
+        assertThat(lifecycle.claimSourceReleases(key, now.plusSeconds(61))).isEmpty();
         try (var c = dataSource.getConnection(); var statement = c.createStatement()) {
             statement.execute("SELECT release_tenant_query_slot('snapshot-read-1','tenant-snapshot',true)");
         }
         assertThat(lifecycle.reconcileSnapshotRead(request, now.plusSeconds(61))).isTrue();
         assertThat(lifecycle.findReadByExecution(execution).orElseThrow().state()).isEqualTo(ReadState.DRAINED);
-        assertThat(lifecycle.claimSourceRelease(key, now.plusSeconds(61))).isPresent();
-        assertThat(lifecycle.markSourceReleased(key, definition.pinOwner(), now.plusSeconds(61)).state().name())
+        var release = lifecycle.claimSourceReleases(key, now.plusSeconds(61)).get(0);
+        assertThat(lifecycle.acknowledgeSourceRelease(release, now.plusSeconds(61)).state().name())
                 .isEqualTo("RETIRED");
         assertThat(lifecycle.artifactReclaimCandidates(key, 1, now.plusSeconds(61))).isEmpty();
     }

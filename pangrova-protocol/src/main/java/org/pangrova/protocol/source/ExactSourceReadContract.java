@@ -71,17 +71,22 @@ public final class ExactSourceReadContract {
 
     private static void requireShape(DataSplit split, ExactObjectRevision revision) {
         var catalog = split.getCatalog();
-        if (!split.hasCatalog() || !"iceberg".equals(split.getConnectorId())
-                || !"iceberg".equals(catalog.getConnectorProvider()) || catalog.getCatalogName().isBlank()
+        if (!split.hasCatalog() || (!"iceberg".equals(split.getConnectorId())
+                && !"paimon".equals(split.getConnectorId()))
+                || !split.getConnectorId().equals(catalog.getConnectorProvider()) || catalog.getCatalogName().isBlank()
                 || catalog.getCatalogIncarnationId().isBlank() || catalog.getCatalogRevision() <= 0
                 || catalog.getConfigurationFingerprint().getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256
                 || catalog.getConfigurationFingerprint().getDigest().size() != 32
                 || !catalog.getConfigurationFingerprint().getUnknownFields().asMap().isEmpty()
                 || split.getSourceId().isBlank() || !split.getUnknownFields().asMap().isEmpty()
                 || !catalog.getUnknownFields().asMap().isEmpty()) {
-            throw new IllegalArgumentException("Exact source-file receipt requires its Iceberg catalog deployment");
+            throw new IllegalArgumentException("Exact source-file receipt requires its matching catalog deployment");
         }
-        requireWholeParquet(split, revision);
+        if ("paimon".equals(split.getConnectorId())) {
+            PaimonExactSourceFileContract.requireShape(split, revision);
+        } else {
+            requireWholeParquet(split, revision);
+        }
         requireCanonicalUri(split.getOpaqueLocation(), revision);
     }
 
@@ -150,6 +155,14 @@ public final class ExactSourceReadContract {
         field(digest, revision.objectKey());
         field(digest, revision.versionId());
         field(digest, Long.toString(revision.sizeBytes()));
+        if ("paimon".equals(split.getConnectorId())) {
+            // Preserve the already committed Iceberg v1 identity. Paimon's new private
+            // cohort also commits its exact physical schema/row/partition declaration.
+            field(digest, "paimon-append-whole-file-v1");
+            field(digest, split.getFileDetail().toByteArray());
+            field(digest, Integer.toString(split.getPartitionValuesCount()));
+            split.getPartitionValuesList().forEach(value -> field(digest, value.toByteArray()));
+        }
         return HexFormat.of().formatHex(digest.digest());
     }
 

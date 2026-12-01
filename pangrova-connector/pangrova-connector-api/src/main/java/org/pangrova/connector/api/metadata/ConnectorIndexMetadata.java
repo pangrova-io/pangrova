@@ -1,7 +1,6 @@
 package org.pangrova.connector.api.metadata;
 
 import org.pangrova.common.api.annotation.Experimental;
-import org.pangrova.connector.api.index.ColumnValueReader;
 import org.pangrova.connector.api.index.ConnectorIndexCapabilities;
 import org.pangrova.connector.api.index.FileSystemAccessor;
 import org.pangrova.connector.api.index.NativeIndexCapability;
@@ -24,11 +23,6 @@ public interface ConnectorIndexMetadata {
 
     /** Returns the file system accessor for reading/writing index files. */
     default Optional<FileSystemAccessor> getFileSystemAccessor() {
-        return Optional.empty();
-    }
-
-    /** Returns the column value reader for extracting column data during index build. */
-    default Optional<ColumnValueReader> getColumnValueReader() {
         return Optional.empty();
     }
 

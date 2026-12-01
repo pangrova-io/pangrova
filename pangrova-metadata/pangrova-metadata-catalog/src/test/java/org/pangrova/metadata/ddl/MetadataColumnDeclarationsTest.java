@@ -28,6 +28,14 @@ class MetadataColumnDeclarationsTest {
     }
 
     @Test
+    void alterDeclarationUsesTheSameExactScalarConversion() {
+        var type = ColumnType.decimal(31, 9);
+        assertThat(MetadataColumnDeclarations.connectorColumn("value", type)).isEqualTo(column(type));
+        assertThatThrownBy(() -> MetadataColumnDeclarations.connectorColumn("value", ColumnType.of("DECIMAL")))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void rejectsMissingOrInvalidParametersInsteadOfSelectingDecimalDefaults() {
         for (var type : List.of(ColumnType.of("DECIMAL"), ColumnType.decimal(39, 0),
                 ColumnType.decimal(2, 3), ColumnType.varchar(-1), new ColumnType("BIGINT", 10, 0, 0),

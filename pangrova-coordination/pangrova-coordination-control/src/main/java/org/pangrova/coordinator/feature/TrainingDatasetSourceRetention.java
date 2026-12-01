@@ -94,11 +94,6 @@ final class TrainingDatasetSourceRetention {
         deployment.verifyCurrent();
     }
 
-    boolean revokeUnconfirmed(Version version) {
-        return revokeUnconfirmed(version.definition().source(), version.definition().pinOwner(),
-                retainedSession(version), version.definition().sourceCatalogSha256());
-    }
-
     boolean revokeUnconfirmed(Source source, String owner, ConnectorSession session, String catalogSha256) {
         var name = name(source);
         var deployment = deployment(name, session, catalogSha256);

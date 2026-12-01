@@ -1,9 +1,12 @@
 package org.pangrova.coordinator.feature;
 
 import org.junit.jupiter.api.Test;
+import org.pangrova.generation.api.enums.GenerationOutputScope;
+import org.pangrova.generation.api.output.GenerationOutput;
 import org.pangrova.protocol.v2.ArtifactStorageAuthority;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class TrainingDatasetStorageAuthorityTest {
@@ -19,6 +22,21 @@ class TrainingDatasetStorageAuthorityTest {
                 "s3://other/warehouse/export/generation/object.bin")).isFalse();
         assertThatThrownBy(() -> TrainingDatasetStorageAuthority.ownsObject(scope,
                 "s3://bucket/warehouse/export/generation/../other.bin")).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void publicationAndReadPageRequireTheSameExactScopedWriteReceipt() {
+        var scope = ArtifactStorageAuthority.newBuilder().setRootUri("s3://bucket/warehouse/export/generation")
+                .setRequireS3Version(true).build();
+        var accepted = new GenerationOutput("object", "s3://bucket/warehouse/export/generation/object.bin",
+                "TABULAR_DATA", "work-unit", 0, GenerationOutputScope.WORK_UNIT, 64, 4,
+                "a".repeat(64), "", "write-version");
+        var unresolved = new GenerationOutput(accepted.objectId(), accepted.opaqueUri(),
+                accepted.objectRole(), accepted.sourceObjectId(), accepted.ordinal(), accepted.scope(),
+                accepted.sizeBytes(), accepted.rowCount(), accepted.checksumSha256(), "");
+        assertThatCode(() -> TrainingDatasetStorageAuthority.requireOutput(scope, accepted)).doesNotThrowAnyException();
+        assertThatThrownBy(() -> TrainingDatasetStorageAuthority.requireOutput(scope, unresolved))
+                .hasMessageContaining("exact scoped immutable object receipts");
     }
 
     @Test

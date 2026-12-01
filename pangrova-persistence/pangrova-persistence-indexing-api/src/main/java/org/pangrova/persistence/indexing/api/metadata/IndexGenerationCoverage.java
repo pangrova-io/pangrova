@@ -13,6 +13,9 @@ public interface IndexGenerationCoverage {
      * Reads source-object identities from the durable artifact publication backing
      * the active Native generation. Zero-row source partitions remain covered.
      * Missing, corrupt or incomplete publication evidence must fail closed.
+     *
+     * @throws NativeIndexCoverageInvalidException when the durable publication evidence
+     *         proves the generation's coverage cannot be trusted
      */
     default Set<String> getNativeIndexSourcePaths(
             IndexDescriptor descriptor, IndexGenerationManifest active) {

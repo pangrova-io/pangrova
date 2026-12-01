@@ -134,7 +134,9 @@ class PaimonScopedSplitExecutionTest {
             } finally {
                 source.close();
             }
-            assertThat(splits).hasSize(2);
+            assertThat(splits).hasSize(2).allSatisfy(split ->
+                    assertThat(org.pangrova.protocol.source.CanonicalConnectorSplit.from(split).getSourceId())
+                            .isEqualTo("rows"));
             var provider = new PaimonPageSourceProvider(registry);
             var columns = List.copyOf(metadata.getColumnHandles(session, binding.handle()).values());
             var actualValues = new ArrayList<Integer>();

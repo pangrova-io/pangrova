@@ -181,6 +181,9 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
             w.state = 'COMMITTED' AND w.deferred_work_acknowledged
             AND NOT EXISTS (SELECT 1 FROM index_commit_log e
                             WHERE e.commit_fingerprint = w.commit_fingerprint AND NOT e.processed)
+            AND NOT EXISTS (SELECT 1 FROM write_commit_reserved_objects s
+                            WHERE s.fingerprint = w.commit_fingerprint
+                              AND s.state IN ('STARTED','ACKNOWLEDGED'))
             """;
     public static final String RETIRABLE_WRITE = ACKNOWLEDGED_WRITE + """
               AND NOT EXISTS (SELECT 1 FROM query_evidence_retention h WHERE h.execution_id = w.query_id)

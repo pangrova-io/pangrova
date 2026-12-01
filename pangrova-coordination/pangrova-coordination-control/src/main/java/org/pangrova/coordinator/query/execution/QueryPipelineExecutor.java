@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.query.execution;
 
+import org.pangrova.coordinator.query.execution.dispatch.MaterializationInsertAdmission;
 import org.pangrova.planner.analysis.AuthorizedRelation;
 import org.pangrova.planner.substrait.CompiledScanSchemas;
 
@@ -230,6 +231,16 @@ final class QueryPipelineExecutor {
      */
     CompletionStage<DispatchResult> startDmlStatement(QueryStateMachine sm,
             org.pangrova.parser.api.ast.Statement stmt, QuerySession session) {
+        return startDmlStatement(sm, stmt, session, java.util.Optional.empty());
+    }
+
+    CompletionStage<DispatchResult> startDmlStatement(QueryStateMachine sm, Statement stmt, QuerySession session,
+            java.util.Optional<MaterializationInsertAdmission> materialization) {
+        if (materialization.isPresent()
+                && !(stmt instanceof org.pangrova.parser.api.ast.statement.dml.InsertSelectStatement insert
+                        && !insert.overwrite())) {
+            throw new IllegalArgumentException("Qualified materialization requires a plain protected INSERT SELECT");
+        }
         SqlCompiler compiler = securityPolicyApplier.getCompiler().forSession(
                 org.pangrova.coordinator.query.session.SessionContextConverter.toConnectorSession(session),
                 session.publicationRevision());
@@ -254,18 +265,24 @@ final class QueryPipelineExecutor {
             }
         }
 
-        var observed = securityPolicyApplier.applyPoliciesObserved(
-                compiler.compileStatementToPlannedQuery(stmt), session);
+        var prepared = compileProtectedDml(securityPolicyApplier, compiler, stmt, session);
+        return schedulingEngine.startQuery(sm, session, prepared.plan(), prepared.context(), stmt,
+                materialization.map(admission -> admission.prepare(session, prepared.plan(), compiler)));
+    }
+
+    record ProtectedDml(PlannedQuery plan, DispatchQueryContext context) {}
+
+    /** Single protected DML compilation used at real dispatch and before obtaining an output reservation. */
+    static ProtectedDml compileProtectedDml(SecurityPolicyApplier security, SqlCompiler compiler,
+            Statement stmt, QuerySession session) {
+        var observed = security.applyPoliciesObserved(compiler.compileStatementToPlannedQuery(stmt), session);
         PlannedQuery plan = observed.plan();
-        // Keep the source dialect in the dispatch context for retries and diagnostics.
         String sqlForRetry = new org.pangrova.parser.format.AstPrinter().print(stmt);
-        DispatchQueryContext ctx = new DispatchQueryContext(
-                Map.of(), sqlForRetry, compiler);
+        DispatchQueryContext ctx = new DispatchQueryContext(Map.of(), sqlForRetry, compiler);
         ctx = enrichWithDmlWriteContext(plan, ctx);
         ctx = withWriteObservation(ctx, WritePolicyObservation.capture(observed, compiler, stmt));
         ctx = adjustNativeDmlWriteMode(stmt, ctx);
-
-        return schedulingEngine.startQuery(sm, session, plan, ctx, stmt);
+        return new ProtectedDml(plan, ctx);
     }
 
     private static DispatchQueryContext adjustNativeDmlWriteMode(

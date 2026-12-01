@@ -10,21 +10,28 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class IndexFileSelectionTest {
 
     @Test
-    void matchesExactGenerationAndOpaqueSnapshot() {
-        IndexFileSelection selection = new IndexFileSelection(7, "snapshot-A9");
+    void requiresExactGenerationOpaqueSnapshotSourceAndCurrentWriter() {
+        var selection = new IndexFileSelection(7, "snapshot-A9", "selected-a");
+        String currentWriter = IndexGenerationFormat.EXACT_SCALAR_SELECTED_SOURCE_WRITER;
+        assertThat(selection.matchesPublication(7, "snapshot-A9", "selected-a", currentWriter)).isTrue();
+        assertThat(selection.matchesPublication(6, "snapshot-A9", "selected-a", currentWriter)).isFalse();
+        assertThat(selection.matchesPublication(7, "snapshot-A10", "selected-a", currentWriter)).isFalse();
+        assertThat(selection.matchesPublication(7, "snapshot-A9", "selected-b", currentWriter)).isFalse();
+        assertThat(selection.matchesPublication(7, "snapshot-A9", "selected-a", "unqualified-writer")).isFalse();
+    }
 
-        assertThat(selection.matches(mapping(7, "object-created-at-A1"))).isTrue();
-        assertThat(selection.matches(mapping(6, "object-created-at-A1"))).isFalse();
-        IndexGenerationFormat format = new IndexGenerationFormat(
-                "format", 1, 0, "b".repeat(64), "writer");
-        IndexGenerationManifest active = new IndexGenerationManifest(
-                "idx", "idx", 7, "snapshot-A9", "VECTOR", format,
-                1, 1, 10, "c".repeat(64), 8, Instant.EPOCH);
-        IndexGenerationManifest wrongSnapshot = new IndexGenerationManifest(
-                "idx", "idx", 7, "snapshot-A10", "VECTOR", format,
-                1, 1, 10, "c".repeat(64), 8, Instant.EPOCH);
-        assertThat(selection.matches(active)).isTrue();
-        assertThat(selection.matches(wrongSnapshot)).isFalse();
+    @Test
+    void incompleteSelectionIsNotRepresentable() {
+        assertThatThrownBy(() -> new IndexFileSelection(-1, "snapshot", "source"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new IndexFileSelection(0, "", "source"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new IndexFileSelection(0, null, "source"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new IndexFileSelection(0, "snapshot", " "))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new IndexFileSelection(0, "snapshot", null))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test
@@ -34,11 +41,5 @@ class IndexFileSelectionTest {
                 1, "snapshot", 0, Instant.EPOCH, 0))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("SHA-256");
-    }
-
-    private static IndexFileMapping mapping(int generation, String snapshot) {
-        return new IndexFileMapping(
-                "idx", "data", "artifact", 1, 10, "a".repeat(64),
-                generation, snapshot, 0, Instant.EPOCH, 0);
     }
 }

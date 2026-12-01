@@ -1,0 +1,133 @@
+package org.pangrova.connector.iceberg;
+
+import org.apache.iceberg.BaseTable;
+import org.apache.iceberg.LocationProviders;
+import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableMetadataParser;
+import org.apache.iceberg.TableOperations;
+import org.apache.iceberg.io.FileIO;
+import org.apache.iceberg.io.LocationProvider;
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.lifecycle.ResourceCloser;
+import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
+import org.pangrova.connector.iceberg.handle.IcebergOutputTableHandle;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
+import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
+import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
+import org.pangrova.protocol.catalog.IcebergCatalogPublication;
+
+import java.io.IOException;
+import java.nio.file.Path;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+
+/** Private coordinator-side SDK append stage. Never commits the external catalog or deletes another physical object. */
+@Internal
+public final class IcebergAppendCandidate {
+    private IcebergAppendCandidate() {}
+
+    /**
+     * Receives the original authority, actual journal winners and their independently verified receipts.
+     * A deterministic per-intent candidate address recovers a previously acknowledged stage without another PUT.
+     */
+    public static IcebergCatalogPublication.Request prepare(WriteCommitEntry intent,
+            SourceCatalogDeclaration declaration, CatalogWriteObjectReservation.Authority authority,
+            String baseUri, Map<String, CatalogObjectMembership.Receipt> admitted,
+            ObjectStoreAccessorProvider owner, Path spool, IcebergReservedFileIO.Limits limits) throws IOException {
+        Objects.requireNonNull(owner);
+        IcebergOutputTableHandle handle;
+        ObjectLocation location;
+        CatalogWriteObjectReservation.Plan plan;
+        try {
+            plan = Objects.requireNonNull(authority).plan();
+            IcebergReservedWritePlan.verify(intent, declaration, plan, baseUri);
+            handle = IcebergReservedWritePlan.verifiedHandle(intent, declaration, plan);
+            location = IcebergReservedWritePlan.location(declaration, plan.scope().tableRoot());
+        } catch (RuntimeException | Error failure) {
+            ResourceCloser.closeOnFailure(failure, owner);
+            throw failure;
+        }
+        try (var io = IcebergReservedFileIO.open(authority, location, owner, spool, limits, admitted)) {
+            var base = IcebergPublicationMetadata.read(io, baseUri);
+            var operations = new CandidateOperations(io, base, candidateUri(plan, base));
+            var table = new BaseTable(new IcebergDeclarationTableOperations(operations, handle),
+                    plan.qualifiedTable());
+            // Force declaration validation before the recovery branch or any SDK metadata write.
+            table.schema();
+            long snapshot = base.currentSnapshot() == null ? -1 : base.currentSnapshot().snapshotId();
+            if (snapshot != plan.baseSnapshot() || !baseUri.equals(base.metadataFileLocation())) {
+                throw new IllegalArgumentException("Iceberg candidate differs from the original exact base");
+            }
+            var winners = IcebergAppendFiles.original(intent, handle, table);
+            requireReceipts(winners, admitted, io);
+            var request = new IcebergCatalogPublication.Request(baseUri, operations.uri);
+            if (admitted.containsKey(operations.uri)) {
+                // A verified candidate is immutable; the publication verifier will reparse its complete closure.
+                io.freeze();
+                return request;
+            }
+            IcebergWriteCommitter.appendFiles(table, handle, winners, intent.commitContext());
+            if (!operations.committed) throw new IllegalStateException("Iceberg SDK did not stage its metadata");
+            io.freeze();
+            return request;
+        }
+    }
+
+    private static String candidateUri(CatalogWriteObjectReservation.Plan plan, TableMetadata base) {
+        long version = base.nextSequenceNumber();
+        if (version <= 0 || version > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("Iceberg SDK candidate metadata sequence is outside its bound");
+        }
+        return plan.scope().tableRoot() + "/metadata/" + String.format(Locale.ROOT, "%05d-%s%s",
+                version, plan.fingerprint(), IcebergPublicationMetadata.extension(base));
+    }
+
+    private static void requireReceipts(java.util.List<org.apache.iceberg.DataFile> winners,
+            Map<String, CatalogObjectMembership.Receipt> admitted, IcebergReservedFileIO io) {
+        for (var winner : winners) {
+            var receipt = admitted.get(winner.location());
+            if (receipt == null || receipt.bytes() != winner.fileSizeInBytes()
+                    || !io.newInputFile(winner.location(), winner.fileSizeInBytes()).exists()) {
+                throw new IllegalArgumentException("Iceberg winner has no admitted exact physical receipt");
+            }
+        }
+    }
+
+    /** The SDK's commit callback authors exactly one immutable candidate, not a catalog pointer. */
+    private static final class CandidateOperations implements TableOperations {
+        private final IcebergReservedFileIO io;
+        private final String uri;
+        private TableMetadata current;
+        private boolean committed;
+
+        CandidateOperations(IcebergReservedFileIO io, TableMetadata base, String uri) {
+            this.io = io;
+            current = base;
+            this.uri = uri;
+        }
+
+        @Override public TableMetadata current() { return current; }
+        @Override public TableMetadata refresh() { return current; }
+        @Override public FileIO io() { return io; }
+        @Override public LocationProvider locationProvider() {
+            return LocationProviders.locationsFor(current.location(), current.properties());
+        }
+        @Override public String metadataFileLocation(String fileName) {
+            return current.location() + "/metadata/" + fileName;
+        }
+
+        @Override
+        public void commit(TableMetadata base, TableMetadata metadata) {
+            if (committed || current != base) {
+                throw new IllegalStateException("Iceberg staged metadata base or ownership changed");
+            }
+            IcebergPublicationMetadata.requireWritable(metadata, uri);
+            TableMetadataParser.write(metadata, io.newOutputFile(uri));
+            current = IcebergPublicationMetadata.read(io, uri);
+            committed = true;
+        }
+    }
+}

@@ -3,9 +3,11 @@ package org.pangrova.connector.lance;
 import org.apache.arrow.memory.RootAllocator;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.common.file.ExactObjectReclaimEvidence.Observation;
 import org.pangrova.connector.api.enums.SourceObjectPurpose;
 import org.pangrova.connector.api.metadata.SourceCleanupBatch;
 import org.pangrova.connector.api.metadata.SourceObjectPage;
+import org.pangrova.protocol.source.SourceCleanupCodec;
 import org.pangrova.protocol.v2.LanceWriteFragment;
 import org.pangrova.protocol.v2.LanceWriteOperation;
 import org.pangrova.protocol.v2.ObjectStoreExecutionBinding;
@@ -103,16 +105,42 @@ class VersionedLanceCleanupIntegrationTest extends ContainerTestBase {
             var result = sdk.cleanupPage(request);
             assertThat(result.getSdkJoined()).isTrue();
             assertThat(result.getDeletedCount()).isEqualTo(1);
+            var firstAbsence = SourceCleanupCodec.decodeAbsence(SourceCleanupCodec.decodeExact(request), result);
+            assertThat(firstAbsence.observations()).singleElement().satisfies(evidence -> {
+                assertThat(evidence.observation()).isEqualTo(Observation.AFTER_DELETE_REQUEST);
+                assertThat(evidence.revision().versionId()).isEqualTo(original);
+            });
             assertThat(versions(minio, path)).containsExactlyInAnyOrderEntriesOf(remaining);
             assertThat(readVersion(minio, path, replacement)).isEqualTo(written);
             // Simulate loss of the first clean-up reply before PostgreSQL acknowledges it.
             var retry = fixture.cleanupRequest(allocation.executionId()).orElseThrow();
             assertThat(retry.getCleanupId()).isEqualTo(request.getCleanupId());
-            fixture.completeCleanup(allocation.executionId(), sdk.cleanupPage(retry));
+            var retried = sdk.cleanupPage(retry);
+            var retryAbsence = SourceCleanupCodec.decodeAbsence(SourceCleanupCodec.decodeExact(retry), retried);
+            assertThat(retryAbsence.observations().get(0).observation()).isEqualTo(Observation.ALREADY_ABSENT);
+            fixture.completeCleanup(allocation.executionId(), retried);
+            requireDurableAbsence(fixture, retry.getCleanupId(), original, retryAbsence.sha256());
             assertThat(fixture.cleanupRequest(allocation.executionId())).isEmpty();
             assertThat(versions(minio, path)).containsExactlyInAnyOrderEntriesOf(remaining);
             try (var allocator = new RootAllocator()) {
                 assertThat(sdk.read(accepted, allocator)).containsExactly(List.of(7), List.of(11));
+            }
+        }
+    }
+
+    private static void requireDurableAbsence(LanceManagedSourceFixture fixture, String cleanupId,
+            String originalVersion, String sha256) throws Exception {
+        try (var connection = fixture.dataSource().getConnection(); var statement = connection.prepareStatement("""
+                SELECT p.absence_sha256,m.version_id,m.observation FROM managed_source_complete_absence_proofs p
+                JOIN managed_source_cleanup_absence_members m USING(cleanup_id) WHERE p.cleanup_id=?
+                """)) {
+            statement.setString(1, cleanupId);
+            try (var result = statement.executeQuery()) {
+                assertThat(result.next()).isTrue();
+                assertThat(result.getString(1)).isEqualTo(sha256);
+                assertThat(result.getString(2)).isEqualTo(originalVersion);
+                assertThat(result.getString(3)).isEqualTo("ALREADY_ABSENT");
+                assertThat(result.next()).isFalse();
             }
         }
     }

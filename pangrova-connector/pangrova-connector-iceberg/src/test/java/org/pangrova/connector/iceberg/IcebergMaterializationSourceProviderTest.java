@@ -145,7 +145,7 @@ class IcebergMaterializationSourceProviderTest {
     }
 
     @Test
-    void verifiesOnlyExactSupportedPlansAndPreservesValidLegacyFingerprints() throws IOException {
+    void verifiesOnlyExactSupportedPlansAndRequiresLegacyReplanning() throws IOException {
         HadoopTestGuard.assumeHadoopCompatible();
         SourceRef source = new SourceRef("iceberg", "lake", "db", "items");
         try (var catalog = catalog()) {
@@ -164,7 +164,7 @@ class IcebergMaterializationSourceProviderTest {
                     + to.snapshot().snapshotToken() + "|APPEND_ONLY|");
             ChangeSetPlan oldPlan = new ChangeSetPlan(source, from.snapshot(), to.snapshot(),
                     ChangeSetMode.APPEND_ONLY, legacy, java.time.Instant.now(), java.util.List.of());
-            assertThat(provider.verify(oldPlan).complete()).isTrue();
+            assertThat(provider.verify(oldPlan).complete()).isFalse();
             ChangeSetPlan wrongFingerprint = new ChangeSetPlan(source, from.snapshot(), to.snapshot(),
                     ChangeSetMode.APPEND_ONLY, "0".repeat(64), java.time.Instant.now(), java.util.List.of());
             assertThat(provider.verify(wrongFingerprint).complete()).isFalse();
@@ -179,6 +179,33 @@ class IcebergMaterializationSourceProviderTest {
             table.refresh();
             table.updateSchema().addColumn("extra", Types.IntegerType.get()).commit();
             assertThat(provider.verify(plan).complete()).isFalse();
+        }
+    }
+
+    @Test
+    void noChangePlanStillRequiresItsRetainedSnapshotToExist() throws IOException {
+        HadoopTestGuard.assumeHadoopCompatible();
+        SourceRef source = new SourceRef("iceberg", "lake", "db", "items");
+        try (var catalog = catalog()) {
+            Table table = partitionedTable(catalog);
+            appendPartition(table, "first", "eu");
+            long firstId = table.currentSnapshot().snapshotId();
+            var provider = new IcebergMaterializationSourceProvider("lake", catalog);
+            var retained = provider.pin(source, "t1", describe(provider, source, table), "attempt-1");
+            var plans = java.util.List.of(
+                    provider.changeSet(retained, retained, ChangeSetMode.APPEND_ONLY),
+                    provider.changeSet(retained, retained, ChangeSetMode.PARTITION_REPLACE));
+            assertThat(plans).allSatisfy(plan -> assertThat(provider.verify(plan).complete()).isTrue());
+            provider.unpin(retained);
+            table.refresh();
+            appendPartition(table, "second", "us");
+            table.expireSnapshots().expireSnapshotId(firstId).cleanExpiredFiles(false).commit();
+            table.refresh();
+            assertThat(table.snapshot(firstId)).isNull();
+            assertThat(plans).allSatisfy(plan -> assertThatThrownBy(() -> provider.verify(plan))
+                    .isInstanceOf(MaterializationSourceException.class)
+                    .extracting(failure -> ((MaterializationSourceException) failure).reason())
+                    .isEqualTo(MaterializationSourceFailureReason.SNAPSHOT_UNAVAILABLE));
         }
     }
 

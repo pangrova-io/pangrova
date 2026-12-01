@@ -276,11 +276,26 @@ or optimal strategy is claimed by this reference.
 
 Combine vector similarity with full-text relevance scoring using `MATCH()`.
 
+The current Native route requires one exact selected physical source and its
+qualified immutable BM25 publication. The score input must meet the compatible
+nullable floating-point contract, and all text predicates must be equivalent
+positive `MATCH` conjuncts on the same direct source column and literal query.
+Additional SQL or row-policy filters are not yet qualified on this bounded
+BM25 path: applying them after candidate truncation could lose eligible rows.
+Such requests fail explicitly instead of reporting incomplete results. The
+ordinary exact SQL vector path remains available independently.
+
+The live compiler defers these logical text markers only for the qualified
+producer. Before dispatch, native artifact binding must resolve them and the
+global hybrid reducer verifies the actual producer's canonical candidate
+schema and internal source tag. This is a control-plane contract, not a
+completed Native recall or production performance qualification.
+
 **Implicit hybrid search** (auto-detected when both vector ORDER BY and MATCH are present):
 
 ```sql
 -- Eligible bound hybrid plans use RRF(k=60) fusion.
-SELECT id, title FROM documents
+SELECT id, title FROM catalog.schema.documents
 WHERE MATCH(content, 'machine learning')
 ORDER BY l2_distance(embedding, ARRAY[0.5, 0.3, 0.2, 0.0]) ASC
 LIMIT 10;
@@ -289,7 +304,7 @@ LIMIT 10;
 **Explicit hybrid search** with RERANK BY:
 
 ```sql
-SELECT id, title FROM documents
+SELECT id, title FROM catalog.schema.documents
 WHERE MATCH(content, 'machine learning')
 ORDER BY l2_distance(embedding, ARRAY[0.5, 0.3, 0.2, 0.0]) ASC
 LIMIT 10

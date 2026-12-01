@@ -22,6 +22,7 @@ public final class PaimonSchemaBuilder {
      * applying primary-key, partition, bucket, and format properties.
      */
     public static Schema buildPaimonSchema(ConnectorTableMetadata metadata) {
+        metadata.fileColumns();
         Schema.Builder builder = Schema.newBuilder();
         for (ConnectorTableMetadata.Column col : metadata.typedColumns()) {
             builder.column(col.name(), toPaimonTypeWithParameterized(col, metadata.properties()));

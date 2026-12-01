@@ -19,6 +19,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 /**
  * Iceberg implementation of {@link SnapshotAwareMetadata}.
@@ -53,16 +55,28 @@ public final class IcebergSnapshotAwareMetadata implements SnapshotAwareMetadata
         Snapshot snapshot = table.currentSnapshot();
         if (snapshot == null) return Optional.empty();
         String snapshotId = Long.toString(snapshot.snapshotId());
-        return Optional.of(new CurrentSnapshotFiles(snapshotId, listFiles(table, snapshotId)));
+        return Optional.of(new CurrentSnapshotFiles(snapshotId, filesAtSnapshot(table, snapshotId)));
     }
 
     @Override
     public List<SnapshotDataFile> listFilesAtSnapshot(String snapshotId) {
-        return listFiles(loadTable(), snapshotId);
+        return filesAtSnapshot(loadTable(), snapshotId);
     }
 
-    private List<SnapshotDataFile> listFiles(Table table, String snapshotId) {
+    /** Complete immutable inventory of a validated table snapshot. */
+    public static List<SnapshotDataFile> filesAtSnapshot(Table table, String snapshotId) {
         return sortedFiles(collectDataFiles(table, snapshotId));
+    }
+
+    /** Proves every requested file fact in the selected manifest without retaining unrelated paths. */
+    public static Map<String, SnapshotDataFile> selectedFiles(
+            Table table, String snapshotId, List<SnapshotDataFile> requested) {
+        var expected = requested.stream().collect(Collectors.toUnmodifiableMap(SnapshotDataFile::path, file -> file));
+        var observed = collectDataFiles(table, snapshotId, expected.keySet());
+        if (!observed.equals(expected)) {
+            throw new IllegalArgumentException("Requested Iceberg scalar files differ from selected manifest facts");
+        }
+        return observed;
     }
 
     private static List<SnapshotDataFile> sortedFiles(Map<String, SnapshotDataFile> files) {
@@ -108,7 +122,12 @@ public final class IcebergSnapshotAwareMetadata implements SnapshotAwareMetadata
                 collectDataFiles(table, fromSnapshotId), collectDataFiles(table, toSnapshotId));
     }
 
-    private Map<String, SnapshotDataFile> collectDataFiles(Table table, String snapshotId) {
+    private static Map<String, SnapshotDataFile> collectDataFiles(Table table, String snapshotId) {
+        return collectDataFiles(table, snapshotId, null);
+    }
+
+    private static Map<String, SnapshotDataFile> collectDataFiles(
+            Table table, String snapshotId, Set<String> requestedPaths) {
         if (snapshotId == null) {
             return Map.of();
         }
@@ -121,6 +140,7 @@ public final class IcebergSnapshotAwareMetadata implements SnapshotAwareMetadata
                          ManifestFiles.read(manifest, table.io())) {
                 for (DataFile dataFile : reader) {
                     String path = dataFile.path().toString();
+                    if (requestedPaths != null && !requestedPaths.contains(path)) continue;
                     SnapshotDataFile previous = files.put(path, new SnapshotDataFile(
                             path, dataFile.recordCount(), dataFile.fileSizeInBytes(),
                             dataFile.format().name().toLowerCase(java.util.Locale.ROOT)));
@@ -138,7 +158,7 @@ public final class IcebergSnapshotAwareMetadata implements SnapshotAwareMetadata
         return Map.copyOf(files);
     }
 
-    private void validateSnapshotExists(Table table, String snapshotId) {
+    private static void validateSnapshotExists(Table table, String snapshotId) {
         if (snapshotId == null) {
             return;
         }
@@ -146,7 +166,7 @@ public final class IcebergSnapshotAwareMetadata implements SnapshotAwareMetadata
         if (table.snapshot(id) == null) {
             throw new SnapshotExpiredException(snapshotId,
                     "Snapshot " + snapshotId + " no longer exists in table "
-                            + schemaName + "." + tableName);
+                            + table.name());
         }
     }
 

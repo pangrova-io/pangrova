@@ -247,11 +247,12 @@ DESCRIBE TRAINING DATASET prod.analytics.event_dataset VERSION 1;
 ALTER TRAINING DATASET prod.analytics.event_dataset RETIRE VERSION 1;
 ```
 
-New definitions require an explicit `read_strategy`: `SNAPSHOT` or
-`MATERIALIZED`. Historical definitions without it retain their original
-materialized interpretation. Source query, exact source snapshot, declared
-output schema, lineage and retention deadline are required; label and
-training split fields are not. The compiler validates the actual source and
+Every definition requires an explicit `read_strategy`: `SNAPSHOT` or
+`MATERIALIZED`, together with source query, exact source snapshot, declared
+output schema, lineage and retention deadline. Training labels, split
+configuration and feature overlays belong to external consumers rather than
+this immutable storage definition. Missing strategy and unsupported fields
+are rejected; the service does not infer a materialized export. The compiler validates the actual source and
 projected schema. Client-supplied execution plans or physical object locations
 are not admitted.
 

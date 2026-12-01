@@ -36,7 +36,6 @@ import org.pangrova.coordinator.streaming.CdcTaskCompletionRegistry;
 import org.pangrova.coordinator.streaming.CdcTaskPlanner;
 import org.pangrova.coordinator.streaming.CdcWriteAuthority;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
-import org.pangrova.persistence.query.api.commit.CdcSourceIdentity;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal;
 import org.pangrova.protocol.rest.data.WriteResultDescriptor;
@@ -66,7 +65,6 @@ import org.pangrova.streaming.coordinator.CdcSourceRegistry;
 import org.pangrova.streaming.worker.CdcWorkerTaskBackend;
 import org.pangrova.streaming.worker.CdcWorkerTaskOptions;
 import org.pangrova.streaming.worker.CdcWorkerTaskResources;
-import org.pangrova.streaming.worker.CdcWorkerTaskResourcesProvider;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.types.value.TypedRow;
 import org.testcontainers.containers.KafkaContainer;
@@ -80,11 +78,9 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.OptionalLong;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -157,7 +153,7 @@ class LiveTwoWorkerCdcAcceptanceTest extends ContainerTestBase {
             assertThatThrownBy(() -> execution(failingFleet, metadata, output,
                     journal, published, acknowledged, Duration.ofSeconds(5))
                     .execute(firstPlan, writePlan, stream(), SESSION,
-                            source(firstPlan), output.baseSnapshotId(), 1_000L,
+                            output.baseSnapshotId(), 1_000L,
                             "coordinator", "process", 7L))
                     .isInstanceOf(IllegalStateException.class)
                     .hasMessageContaining("did not report terminal state");
@@ -172,7 +168,7 @@ class LiveTwoWorkerCdcAcceptanceTest extends ContainerTestBase {
             WriteCommitEntry committed = execution(retryFleet, metadata, output,
                     journal, published, acknowledged, Duration.ofSeconds(30))
                     .execute(retryPlan, writePlan, stream(), SESSION,
-                            source(retryPlan), output.baseSnapshotId(), 2_000L,
+                            output.baseSnapshotId(), 2_000L,
                             "coordinator", "process", 8L);
 
             assertThat(published).containsExactly(committed);
@@ -192,7 +188,7 @@ class LiveTwoWorkerCdcAcceptanceTest extends ContainerTestBase {
             recreateEmptyTopic();
             assertThatThrownBy(() -> execution(retryFleet, metadata, nextOutput, journal,
                     published, acknowledged, Duration.ofSeconds(30))
-                    .execute(nextPlan, nextWrite, stream(), SESSION, source(nextPlan),
+                    .execute(nextPlan, nextWrite, stream(), SESSION,
                             nextOutput.baseSnapshotId(), 3_000L, "coordinator", "process", 9L))
                     .isInstanceOf(IllegalStateException.class).hasMessageContaining("state=FAILED");
             assertThat(retryFleet.lastFailure.get()).contains("source end 0", "admitted end 7");
@@ -249,15 +245,6 @@ class LiveTwoWorkerCdcAcceptanceTest extends ContainerTestBase {
         }
     }
 
-    private CdcSourceIdentity source(CdcTaskPlanner.CdcTaskPlan plan) {
-        List<CdcSourceIdentity.OffsetRange> ranges = new ArrayList<>();
-        plan.tasks().forEach(task -> task.getCdcIngest().getRangesList().forEach(range ->
-                ranges.add(new CdcSourceIdentity.OffsetRange(
-                        range.getTopic(), range.getPartition(),
-                        range.getStartOffset(), range.getEndOffset()))));
-        return new CdcSourceIdentity("stream-live", "epoch-1", ranges);
-    }
-
     private static CdcWriteAuthority.CdcWritePlan writePlan(PaimonOutputTableHandle output) {
         var receipt = new WriteAuthorizationReceipt(new byte[]{1},
                 new WriteDeclarationSnapshot(
@@ -311,20 +298,15 @@ class LiveTwoWorkerCdcAcceptanceTest extends ContainerTestBase {
     }
 
     private void produceRecords(int count) throws Exception {
-        long topicDeadline = System.nanoTime() + Duration.ofSeconds(60).toNanos();
-        while (true) {
-            try (AdminClient admin = AdminClient.create(Map.of(
-                    "bootstrap.servers", KAFKA.getBootstrapServers()))) {
-                admin.createTopics(List.of(new NewTopic(TOPIC, 2, (short) 1)))
-                        .all().get(10, TimeUnit.SECONDS);
-                break;
-            } catch (Exception failure) {
-                if (System.nanoTime() >= topicDeadline) {
-                    throw failure;
-                }
-                Thread.sleep(500L);
-            }
-        }
+        await().ignoreExceptions().pollInterval(Duration.ofMillis(500)).atMost(Duration.ofSeconds(60))
+                .until(() -> {
+                    try (AdminClient admin = AdminClient.create(Map.of(
+                            "bootstrap.servers", KAFKA.getBootstrapServers()))) {
+                        admin.createTopics(List.of(new NewTopic(TOPIC, 2, (short) 1)))
+                                .all().get(10, TimeUnit.SECONDS);
+                        return true;
+                    }
+                });
         appendRecords(count);
     }
 
@@ -495,10 +477,8 @@ class LiveTwoWorkerCdcAcceptanceTest extends ContainerTestBase {
                 CdcWorkerTaskBackend backend,
                 long handle) {
             try {
-                long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
-                while (!backend.isFinished(handle) && System.nanoTime() < deadline) {
-                    Thread.sleep(10L);
-                }
+                await().pollInSameThread().pollInterval(Duration.ofMillis(10)).atMost(Duration.ofSeconds(30))
+                        .until(() -> backend.isFinished(handle));
                 TaskReport canonical = TaskReport.parseFrom(backend.getTaskStatus(handle));
                 boolean finished = canonical.getState() == TaskState.TASK_STATE_FINISHED;
                 if (canonical.getState() == TaskState.TASK_STATE_FAILED) {
@@ -521,10 +501,7 @@ class LiveTwoWorkerCdcAcceptanceTest extends ContainerTestBase {
                         canonical.toByteArray());
                 completions.accept(SubmitTaskRequest.from(request), report, canonical);
                 executedTasks.incrementAndGet();
-            } catch (IOException | InterruptedException failure) {
-                if (failure instanceof InterruptedException) {
-                    Thread.currentThread().interrupt();
-                }
+            } catch (IOException failure) {
                 throw new IllegalStateException("Worker completion failed", failure);
             } finally {
                 backend.release(handle);

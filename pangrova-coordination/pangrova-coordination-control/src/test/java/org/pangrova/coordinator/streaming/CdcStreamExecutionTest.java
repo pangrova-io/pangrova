@@ -42,7 +42,7 @@ class CdcStreamExecutionTest {
         var tracker = new CoordinatorTaskTracker();
         var completions = new CdcTaskCompletionRegistry(tracker);
         var journal = new InMemoryWriteCommitJournal();
-        var source = new CdcSourceIdentity("stream", "epoch-2", List.of(
+        var source = new CdcSourceIdentity("stream", "checkpoint-1", List.of(
                 new CdcSourceIdentity.OffsetRange("orders", 0, 0, 10)));
         var publisher = new java.util.ArrayList<WriteCommitEntry>();
         var acked = new java.util.ArrayList<Map<TopicPartitionOffset, Long>>();
@@ -65,7 +65,7 @@ class CdcStreamExecutionTest {
                 Duration.ofSeconds(2));
 
         WriteCommitEntry intent = execution.execute(plan, writePlan(), stream(),
-                new Session(), source, 42L, 1_000L, "coordinator", "process", 7L);
+                new Session(), 42L, 1_000L, "coordinator", "process", 7L);
 
         assertThat(publisher).containsExactly(intent);
         assertThat(journal.isCommitted(intent.queryId())).isTrue();

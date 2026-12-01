@@ -236,7 +236,18 @@ public final class CoordinatorHttpServer {
             config.register(deps.stageImportsResource());
             config.register(deps.stageImportSourceResource());
         }
+        registerSqlSessionResource(config, deps, queryPeers);
         registerQueryResources(config, deps, statusWaits, ownerEndpoint, queryPeers);
+    }
+
+    private static void registerSqlSessionResource(ResourceConfig config, CoordinatorHttpServerContext deps,
+            QueryPeerRouting queryPeers) {
+        if (deps.sqlSessionResource() == null) return;
+        if (deps.authenticationManager() == null || deps.queryManager() == null || queryPeers == null) {
+            throw new IllegalArgumentException(
+                    "SQL session endpoint requires authenticated tenant query ownership and signed receipts");
+        }
+        config.register(deps.sqlSessionResource());
     }
 
     private static void registerQueryResources(ResourceConfig config, CoordinatorHttpServerContext deps,

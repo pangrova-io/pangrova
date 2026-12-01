@@ -1,6 +1,8 @@
 package org.pangrova.client.cli;
 
 import org.pangrova.client.http.PangrovaRestClient;
+import org.pangrova.common.client.query.SqlSessionSelection;
+import org.pangrova.common.client.query.SqlSessionIdempotencyKeys;
 import org.pangrova.client.http.authentication.ClientAuthentication;
 import org.pangrova.client.http.PangrovaRestClientConfig.TlsSettings;
 import org.pangrova.transport.client.security.ResultTransportSecurity;
@@ -56,13 +58,47 @@ public final class PangrovaCli {
 
     private static void run(String[] args, BufferedReader reader, java.io.PrintStream out, TerminalStyle style) {
         CliArgs parsed = parseArgs(args);
-        if (parsed.batch.file() != null) {
-            runFile(parsed, reader, out);
+        if (parsed.execution instanceof StageRun stage) {
+            runStageCommand(parsed, stage.command(), out);
+            return;
+        }
+        if (parsed.execution instanceof SessionRun session) {
+            runSessionCommand(parsed, session.command(), out);
+            return;
+        }
+        if (parsed.execution instanceof BatchRun batch) {
+            runFile(parsed, batch, reader, out);
             return;
         }
         try (PangrovaRestClient client = createClient(parsed)) {
             new SqlShell(client, reader, out, parsed.queryTimeout,
                     parsed.catalog, parsed.schema, style).run();
+        }
+    }
+
+    private static void runSessionCommand(CliArgs parsed, SqlSessionCommand command, java.io.PrintStream out) {
+        Object receipt;
+        try (PangrovaRestClient client = createClient(parsed)) {
+            receipt = command.execute(client);
+        }
+        writeReceipt(receipt, "SQL session", out);
+    }
+
+    private static void runStageCommand(CliArgs parsed, StageImportCommand command, java.io.PrintStream out) {
+        Object receipt;
+        try (PangrovaRestClient client = createClient(parsed)) {
+            receipt = command.execute(client.stageImports());
+        }
+        writeReceipt(receipt, "Stage import", out);
+        command.requireSuccess(receipt);
+    }
+
+    private static void writeReceipt(Object receipt, String operation, java.io.PrintStream out) {
+        try {
+            out.println(org.pangrova.common.json.JsonMapperFactory.writer().writeValueAsString(receipt));
+            if (out.checkError()) throw new IOException("Failed to write " + operation + " receipt");
+        } catch (IOException failure) {
+            throw new java.io.UncheckedIOException(operation + " output failed", failure);
         }
     }
 
@@ -78,28 +114,36 @@ public final class PangrovaCli {
         return builder.build();
     }
 
-    private static void runFile(CliArgs parsed, BufferedReader reader, java.io.PrintStream out) {
+    private static void runFile(CliArgs parsed, BatchRun batch, BufferedReader reader, java.io.PrintStream out) {
+        var files = batch.files();
+        var selected = batch.selectedSession();
         try {
-            String sql = Files.readString(parsed.batch.file(), StandardCharsets.UTF_8);
+            String sql = Files.readString(files.file(), StandardCharsets.UTF_8);
             if (sql.isBlank()) throw new IllegalArgumentException("SQL file must not be blank");
-            if (parsed.batch.receipt() != null && Files.exists(parsed.batch.receipt())) {
+            if (files.receipt() != null && Files.exists(files.receipt())) {
                 throw new IllegalArgumentException("Execution receipt already exists");
             }
             String queryId;
             try (PangrovaRestClient client = createClient(parsed)) {
-                if (parsed.batch.output() == null) {
-                    queryId = new SqlShell(client, reader, out, parsed.queryTimeout,
-                            parsed.catalog, parsed.schema).execute(sql);
+                if (files.output() == null) {
+                    queryId = executeBatch(selected, new SqlShell(client, reader, out, parsed.queryTimeout,
+                            parsed.catalog, parsed.schema), sql);
                 } else {
-                    queryId = executeToFile(parsed, client, reader, sql);
+                    queryId = executeToFile(parsed, batch, client, reader, sql);
                 }
             }
-            if (parsed.batch.receipt() != null) {
-                String receipt = org.pangrova.common.json.JsonMapperFactory
-                        .writer().writeValueAsString(
-                        java.util.Map.of("queryId", queryId, "state", "FINISHED", "sqlSha256",
-                                org.pangrova.common.crypto.Sha256Digests.sha256Hex(sql), "resultConsumed", true));
-                Files.writeString(parsed.batch.receipt(), receipt, StandardCharsets.UTF_8,
+            if (files.receipt() != null) {
+                var fields = new java.util.HashMap<String, Object>();
+                fields.put("queryId", queryId);
+                fields.put("state", "FINISHED");
+                fields.put("sqlSha256", org.pangrova.common.crypto.Sha256Digests.sha256Hex(sql));
+                fields.put("resultConsumed", true);
+                if (selected != null) {
+                    fields.put("sqlSessionId", selected.selection().sessionId());
+                    fields.put("sqlSessionRevision", selected.selection().revision());
+                }
+                String receipt = org.pangrova.common.json.JsonMapperFactory.writer().writeValueAsString(fields);
+                Files.writeString(files.receipt(), receipt, StandardCharsets.UTF_8,
                         StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
             }
         } catch (IOException failure) {
@@ -107,17 +151,22 @@ public final class PangrovaCli {
         }
     }
 
-    private static String executeToFile(CliArgs parsed, PangrovaRestClient client,
+    private static String executeToFile(CliArgs parsed, BatchRun batch, PangrovaRestClient client,
                                        BufferedReader reader, String sql) throws IOException {
-        var result = new java.io.PrintStream(Files.newOutputStream(parsed.batch.output(),
+        var result = new java.io.PrintStream(Files.newOutputStream(batch.files().output(),
                 StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE), false, StandardCharsets.UTF_8);
         String queryId;
         try (result) {
-            queryId = new SqlShell(client, reader, result, parsed.queryTimeout,
-                    parsed.catalog, parsed.schema).execute(sql);
+            queryId = executeBatch(batch.selectedSession(), new SqlShell(client, reader, result, parsed.queryTimeout,
+                    parsed.catalog, parsed.schema), sql);
         }
         if (result.checkError()) throw new IOException("Failed to close query result output");
         return queryId;
+    }
+
+    private static String executeBatch(SelectedSession selected, SqlShell shell, String sql) {
+        return selected == null ? shell.execute(sql)
+                : shell.execute(sql, selected.selection(), selected.idempotencyKey());
     }
 
     /**
@@ -134,8 +183,34 @@ public final class PangrovaCli {
                 ? parseTimeout(params.get("--query-timeout"))
                 : DEFAULT_QUERY_TIMEOUT;
         return new CliArgs(host, port, catalog, queryTimeout, parseAuthentication(params), parseTls(params),
-                parseResultSecurity(params), params.get("--schema"), new BatchFiles(materialPath(params.get("--file")),
-                materialPath(params.get("--output")), materialPath(params.get("--execution-receipt"))));
+                parseResultSecurity(params), params.get("--schema"), parseExecution(params));
+    }
+
+    private static CliRun parseExecution(java.util.Map<String, String> params) {
+        var stage = StageImportCommand.parse(params);
+        if (stage != null) return new StageRun(stage);
+        var session = SqlSessionCommand.parse(params);
+        if (session != null) return new SessionRun(session);
+        var selected = parseSelectedSession(params);
+        if (!params.containsKey("--file")) return new InteractiveRun();
+        return new BatchRun(new BatchFiles(materialPath(params.get("--file")), materialPath(params.get("--output")),
+                materialPath(params.get("--execution-receipt"))), selected);
+    }
+
+    private static SelectedSession parseSelectedSession(java.util.Map<String, String> params) {
+        String id = params.get("--sql-session-id");
+        String revision = params.get("--sql-session-revision");
+        String key = params.get("--idempotency-key");
+        if (id == null && revision == null && key == null) return null;
+        if (!params.containsKey("--file") || id == null || revision == null || key == null) {
+            throw new IllegalArgumentException(
+                    "Selected SQL session requires --file, ID, revision and idempotency key");
+        }
+        if (!revision.matches("0|[1-9][0-9]*")) {
+            throw new IllegalArgumentException("Invalid exact SQL session revision");
+        }
+        return new SelectedSession(new SqlSessionSelection(id, Long.parseLong(revision)),
+                SqlSessionIdempotencyKeys.requireValid(key));
     }
 
     private static ResultTransportSecurity parseResultSecurity(java.util.Map<String, String> params) {
@@ -197,32 +272,36 @@ public final class PangrovaCli {
      * @throws IllegalArgumentException if the input is blank, negative, zero, or malformed
      */
     static Duration parseTimeout(String input) {
+        return parseTimeout(input, "query");
+    }
+
+    static Duration parseTimeout(String input, String operation) {
         if (input == null || input.isBlank()) {
-            throw new IllegalArgumentException("Query timeout must not be blank");
+            throw new IllegalArgumentException(operation + " timeout must not be blank");
         }
 
         // Try bare number (interpreted as seconds)
         if (input.matches("^-?\\d+$")) {
-            return parseBareSeconds(input);
+            return parseBareSeconds(input, operation);
         }
-        return parseStructuredTimeout(input);
+        return parseStructuredTimeout(input, operation);
     }
 
-    private static Duration parseBareSeconds(String input) {
+    private static Duration parseBareSeconds(String input, String operation) {
         long seconds = Long.parseLong(input);
         if (seconds <= 0) {
             throw new IllegalArgumentException(
-                    "Query timeout must be positive, got " + seconds);
+                    operation + " timeout must be positive, got " + seconds);
         }
         return Duration.ofSeconds(seconds);
     }
 
     /** Parses a structured duration such as {@code 1h30m45s}. */
-    private static Duration parseStructuredTimeout(String input) {
+    private static Duration parseStructuredTimeout(String input, String operation) {
         Matcher matcher = DURATION_PATTERN.matcher(input);
         if (!isStructuredMatch(matcher)) {
             throw new IllegalArgumentException(
-                    "Invalid query timeout format: " + input
+                    "Invalid " + operation + " timeout format: " + input
                     + ". Use formats like 30s, 5m, 2h, 1h30m, or a plain number of seconds");
         }
 
@@ -230,9 +309,15 @@ public final class PangrovaCli {
         long minutes = groupValue(matcher, 2);
         long seconds = groupValue(matcher, 3);
 
-        long totalSeconds = hours * SECONDS_PER_HOUR + minutes * SECONDS_PER_MINUTE + seconds;
+        long totalSeconds;
+        try {
+            totalSeconds = Math.addExact(Math.addExact(Math.multiplyExact(hours, SECONDS_PER_HOUR),
+                    Math.multiplyExact(minutes, SECONDS_PER_MINUTE)), seconds);
+        } catch (ArithmeticException overflow) {
+            throw new IllegalArgumentException(operation + " timeout is too large");
+        }
         if (totalSeconds <= 0) {
-            throw new IllegalArgumentException("Query timeout must be positive");
+            throw new IllegalArgumentException(operation + " timeout must be positive");
         }
         return Duration.ofSeconds(totalSeconds);
     }
@@ -252,11 +337,15 @@ public final class PangrovaCli {
 
     private static java.util.Map<String, String> extractParams(String[] args) {
         java.util.Map<String, String> params = new java.util.HashMap<>();
-        var allowed = java.util.Set.of("--host", "--port", "--catalog", "--schema", "--query-timeout",
+        var allowed = new java.util.HashSet<>(java.util.Set.of(
+                "--host", "--port", "--catalog", "--schema", "--query-timeout",
                 "--token", "--token-env", "--user", "--password", "--ssl", "--ssl-trust-store",
                 "--ssl-trust-store-password",
                 "--result-tls-root-ca", "--result-tls-certificate-chain", "--result-tls-private-key",
-                "--file", "--output", "--execution-receipt");
+                "--file", "--output", "--execution-receipt", "--sql-session-id", "--sql-session-revision",
+                "--idempotency-key", "--sql-session-action", "--sql-session-lifetime-ms", "--query-id",
+                "--timezone", "--locale"));
+        allowed.addAll(StageImportCommand.OPTIONS);
         for (int i = 0; i < args.length; i++) {
             String option = args[i];
             if (!allowed.contains(option)) throw new IllegalArgumentException("Unknown CLI option: " + option);
@@ -304,11 +393,11 @@ public final class PangrovaCli {
         final TlsSettings tls;
         final ResultTransportSecurity resultTransportSecurity;
         final String schema;
-        final BatchFiles batch;
+        final CliRun execution;
 
         CliArgs(String host, int port, String catalog, Duration queryTimeout,
                 ClientAuthentication authentication, TlsSettings tls, ResultTransportSecurity resultTransportSecurity,
-                String schema, BatchFiles batch) {
+                String schema, CliRun execution) {
             this.host = host;
             this.port = port;
             this.catalog = catalog;
@@ -317,13 +406,39 @@ public final class PangrovaCli {
             this.tls = tls;
             this.resultTransportSecurity = resultTransportSecurity;
             this.schema = schema;
-            this.batch = batch;
+            this.execution = java.util.Objects.requireNonNull(execution, "CLI execution mode");
         }
     }
+
+    /** Each invocation owns exactly one execution mode. */
+    sealed interface CliRun permits InteractiveRun, BatchRun, SessionRun, StageRun {}
+
+    record InteractiveRun() implements CliRun {}
+
+    record BatchRun(BatchFiles files, SelectedSession selectedSession) implements CliRun {
+        BatchRun {
+            java.util.Objects.requireNonNull(files, "batch files");
+        }
+    }
+
+    record SessionRun(SqlSessionCommand command) implements CliRun {
+        SessionRun {
+            java.util.Objects.requireNonNull(command, "SQL session command");
+        }
+    }
+
+    record StageRun(StageImportCommand command) implements CliRun {
+        StageRun {
+            java.util.Objects.requireNonNull(command, "Stage import command");
+        }
+    }
+
+    record SelectedSession(SqlSessionSelection selection, String idempotencyKey) {}
 
     /** File identities are checked before any SQL submission can have side effects. */
     record BatchFiles(Path file, Path output, Path receipt) {
         BatchFiles {
+            java.util.Objects.requireNonNull(file, "SQL batch input");
             var paths = new java.util.HashSet<Path>();
             for (Path path : new Path[]{file, output, receipt}) {
                 if (path != null && !paths.add(path.toAbsolutePath().normalize())) {

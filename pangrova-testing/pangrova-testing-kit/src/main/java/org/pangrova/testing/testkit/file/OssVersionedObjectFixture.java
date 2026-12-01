@@ -1,0 +1,249 @@
+package org.pangrova.testing.testkit.file;
+
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpsConfigurator;
+import com.sun.net.httpserver.HttpsServer;
+
+import javax.net.ssl.SSLContext;
+import javax.xml.stream.XMLOutputFactory;
+import javax.xml.stream.XMLStreamException;
+import javax.xml.stream.XMLStreamWriter;
+import java.io.IOException;
+import java.io.StringWriter;
+import java.net.InetSocketAddress;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.ToLongFunction;
+
+/**
+ * Isolated HTTPS object protocol fixture for official OSS SDK users. The client is real; this
+ * server is not a cloud service. By default it accepts only versioned metadata/range reads.
+ */
+public final class OssVersionedObjectFixture implements AutoCloseable {
+    private static final int MAX_FIXTURE_OBJECT_BYTES = 32 * 1024 * 1024;
+    private final HttpsServer server;
+    private final ToLongFunction<byte[]> checksum;
+    private final boolean discovery;
+    private final AtomicInteger sequence = new AtomicInteger();
+    private final Map<Version, byte[]> historical = new ConcurrentHashMap<>();
+    private final Map<String, CurrentObject> current = new ConcurrentHashMap<>();
+    private final ConcurrentLinkedQueue<Request> requests = new ConcurrentLinkedQueue<>();
+    private volatile boolean omitPutVersion;
+
+    public OssVersionedObjectFixture(SSLContext tls, ToLongFunction<byte[]> checksum) throws IOException {
+        this(tls, checksum, false);
+    }
+
+    /** Only the metadata-discovery fixture may select current metadata and list the current namespace. */
+    public static OssVersionedObjectFixture metadataDiscovery(SSLContext tls, ToLongFunction<byte[]> checksum)
+            throws IOException {
+        return new OssVersionedObjectFixture(tls, checksum, true);
+    }
+
+    private OssVersionedObjectFixture(SSLContext tls, ToLongFunction<byte[]> checksum, boolean discovery)
+            throws IOException {
+        this.discovery = discovery;
+        this.checksum = java.util.Objects.requireNonNull(checksum);
+        server = HttpsServer.create(new InetSocketAddress("localhost", 0), 0);
+        server.setHttpsConfigurator(new HttpsConfigurator(tls));
+        server.createContext("/", this::serve);
+        server.start();
+    }
+
+    public String endpoint() { return "https://localhost:" + server.getAddress().getPort(); }
+    public List<Request> requests() { return List.copyOf(requests); }
+    public void clearRequests() { requests.clear(); }
+    public void omitPutVersion(boolean value) { omitPutVersion = value; }
+    public List<CurrentObject> currentObjects() { return List.copyOf(current.values()); }
+
+    /** Independently observes fixture-stored historical bytes without opening a provider route. */
+    public Optional<StoredObject> historicalObject(String path, String version) {
+        byte[] bytes = historical.get(new Version(path, version));
+        return bytes == null ? Optional.empty() : Optional.of(new StoredObject(bytes.length,
+                org.pangrova.common.crypto.Sha256Digests.sha256Hex(bytes)));
+    }
+
+    /** Fixture-only absence of one exact historical version, independently of the current key. */
+    public AutoCloseable withdraw(String path, String version) {
+        var key = new Version(path, version);
+        byte[] bytes = historical.remove(key);
+        if (bytes == null) throw new IllegalArgumentException("Fixture historical version is unavailable");
+        return () -> {
+            if (historical.putIfAbsent(key, bytes) != null) {
+                throw new IllegalStateException("Fixture historical version was recreated");
+            }
+        };
+    }
+
+    private void serve(HttpExchange exchange) throws IOException {
+        try (exchange) {
+            String method = exchange.getRequestMethod();
+            String path = exchange.getRequestURI().getPath();
+            String query = exchange.getRequestURI().getRawQuery();
+            var request = exchange.getRequestHeaders();
+            String range = request.getFirst("Range");
+            int[] bounds = range == null ? null : parseRange(range);
+            int count = bounds == null ? 0 : bounds[1] - bounds[0] + 1;
+            requests.add(new Request(method, path, query, request.getFirst("Authorization"),
+                    request.getFirst("x-oss-security-token"), count));
+            if ("GET".equals(method) && query != null && query.startsWith("versioning")) {
+                sendXml(exchange, 200, "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>");
+            } else if ("PUT".equals(method)) {
+                put(exchange, path);
+            } else if (discovery && "GET".equals(method) && query != null
+                    && "2".equals(parameters(query).get("list-type"))) {
+                listCurrent(exchange, path, parameters(query));
+            } else if (discovery && "HEAD".equals(method) && query == null) {
+                var selected = current.get(path);
+                if (selected == null) sendXml(exchange, 404, "<Error><Code>NoSuchKey</Code></Error>");
+                else read(exchange, method, path, "versionId=" + selected.version(), null);
+            } else {
+                read(exchange, method, path, query, bounds);
+            }
+        }
+    }
+
+    private static Map<String, String> parameters(String query) {
+        var result = new HashMap<String, String>();
+        for (String pair : query.split("&")) {
+            int equals = pair.indexOf('=');
+            if (equals >= 0) {
+                result.put(URLDecoder.decode(pair.substring(0, equals), StandardCharsets.UTF_8),
+                        URLDecoder.decode(pair.substring(equals + 1), StandardCharsets.UTF_8));
+            }
+        }
+        return result;
+    }
+
+    /** Small deterministic current listing for the metadata oracle; never claims pagination qualification. */
+    private void listCurrent(HttpExchange exchange, String path, Map<String, String> params) throws IOException {
+        String bucketPath = path.endsWith("/") ? path : path + "/";
+        String prefix = bucketPath + params.getOrDefault("prefix", "");
+        var entries = current.values().stream().filter(object -> object.path().startsWith(prefix))
+                .sorted(Comparator.comparing(CurrentObject::path)).toList();
+        int limit = Integer.parseInt(params.getOrDefault("max-keys", "1000"));
+        if (entries.size() > limit || params.containsKey("continuation-token")) {
+            throw new IOException("Fixture current listing exceeds its single-page scope");
+        }
+        var xml = new StringWriter();
+        try {
+            var writer = XMLOutputFactory.newFactory().createXMLStreamWriter(xml);
+            writer.writeStartElement("ListBucketResult");
+            element(writer, "IsTruncated", "false");
+            for (var object : entries) {
+                byte[] bytes = historical.get(new Version(object.path(), object.version()));
+                if (bytes == null) throw new IOException("Fixture current version unavailable");
+                writer.writeStartElement("Contents");
+                element(writer, "Key", object.path().substring(bucketPath.length()));
+                element(writer, "LastModified", "2026-11-30T00:00:00.000Z");
+                element(writer, "ETag", etag(bytes));
+                element(writer, "Size", Integer.toString(object.bytes()));
+                writer.writeEndElement();
+            }
+            writer.writeEndElement();
+            writer.close();
+        } catch (XMLStreamException failure) {
+            throw new IOException("Fixture could not serialize current listing", failure);
+        }
+        sendXml(exchange, 200, xml.toString());
+    }
+
+    private static void element(XMLStreamWriter writer, String tag, String value) throws XMLStreamException {
+        writer.writeStartElement(tag);
+        writer.writeCharacters(value);
+        writer.writeEndElement();
+    }
+
+    private void put(HttpExchange exchange, String path) throws IOException {
+        byte[] bytes = exchange.getRequestBody().readNBytes(MAX_FIXTURE_OBJECT_BYTES + 1);
+        var request = exchange.getRequestHeaders();
+        if (bytes.length > MAX_FIXTURE_OBJECT_BYTES
+                || !"AES256".equals(request.getFirst("x-oss-server-side-encryption"))) {
+            throw new IOException("Unexpected fixture upload");
+        }
+        String version = "v" + sequence.incrementAndGet();
+        historical.put(new Version(path, version), bytes);
+        current.put(path, new CurrentObject(path, version, bytes.length));
+        var response = exchange.getResponseHeaders();
+        if (!omitPutVersion) response.set("x-oss-version-id", version);
+        response.set("x-oss-server-side-encryption", "AES256");
+        response.set("x-oss-hash-crc64ecma", Long.toUnsignedString(checksum.applyAsLong(bytes)));
+        response.set("ETag", etag(bytes));
+        exchange.sendResponseHeaders(200, -1);
+    }
+
+    private void read(HttpExchange exchange, String method, String path, String query, int[] bounds)
+            throws IOException {
+        if (query == null || !query.startsWith("versionId=")) {
+            sendXml(exchange, 400, "<Error><Code>InvalidArgument</Code></Error>");
+            return;
+        }
+        String version = query.substring("versionId=".length());
+        byte[] bytes = historical.get(new Version(path, version));
+        if (bytes == null) {
+            sendXml(exchange, 404, "<Error><Code>NoSuchVersion</Code></Error>");
+            return;
+        }
+        var response = exchange.getResponseHeaders();
+        response.set("x-oss-version-id", version);
+        response.set("x-oss-server-side-encryption", "AES256");
+        response.set("Last-Modified", "Mon, 30 Nov 2026 00:00:00 GMT");
+        response.set("ETag", etag(bytes));
+        response.set("Content-Type", "application/octet-stream");
+        if ("HEAD".equals(method)) {
+            response.set("Content-Length", Integer.toString(bytes.length));
+            exchange.sendResponseHeaders(200, -1);
+        } else {
+            if (!"GET".equals(method) || bounds == null
+                    || !"standard".equals(exchange.getRequestHeaders().getFirst("x-oss-range-behavior"))) {
+                throw new IOException("Expected exact bounded SDK read");
+            }
+            int start = bounds[0];
+            int end = bounds[1];
+            if (start < 0 || end >= bytes.length || end < start) throw new IOException("Unexpected range");
+            int count = end - start + 1;
+            response.set("Content-Range", "bytes " + start + "-" + end + "/" + bytes.length);
+            exchange.sendResponseHeaders(206, count);
+            exchange.getResponseBody().write(bytes, start, count);
+        }
+    }
+
+    private static int[] parseRange(String range) {
+        String[] bounds = range.substring("bytes=".length()).split("-");
+        return new int[]{Integer.parseInt(bounds[0]), Integer.parseInt(bounds[1])};
+    }
+
+    private static String etag(byte[] bytes) {
+        return "\"" + Integer.toHexString(Arrays.hashCode(bytes)) + "\"";
+    }
+
+    private static void sendXml(HttpExchange exchange, int status, String xml) throws IOException {
+        byte[] bytes = xml.getBytes(StandardCharsets.UTF_8);
+        exchange.getResponseHeaders().set("Content-Type", "application/xml");
+        if ("HEAD".equals(exchange.getRequestMethod())) {
+            exchange.sendResponseHeaders(status, -1);
+        } else {
+            exchange.sendResponseHeaders(status, bytes.length);
+            exchange.getResponseBody().write(bytes);
+        }
+    }
+
+    @Override public void close() { server.stop(0); }
+
+    private record Version(String path, String version) {}
+
+    public record CurrentObject(String path, String version, int bytes) {}
+
+    public record StoredObject(int bytes, String sha256) {}
+
+    public record Request(String method, String path, String query, String authorization, String token, int bytes) {}
+}

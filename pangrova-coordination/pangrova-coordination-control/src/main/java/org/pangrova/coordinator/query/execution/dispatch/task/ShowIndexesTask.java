@@ -27,6 +27,20 @@ public final class ShowIndexesTask implements MetadataTask<ShowIndexesStatement>
     public StatementResult execute(ShowIndexesStatement statement, StatementExecutionContext context) {
         List<TypedRow> rows = executor.executeShowIndexes(
                 statement, context.session());
+        if (statement.withStatus()) {
+            return new StatementResult(rows, IndexDdlExecutor.SHOW_INDEX_STATUS_COLUMNS, null, StatementCategory.INDEX,
+                    Map.ofEntries(Map.entry("generation", PangrovaType.INTEGER),
+                            Map.entry("current_snapshot_id", PangrovaType.VARCHAR),
+                            Map.entry("publication_generation", PangrovaType.INTEGER),
+                            Map.entry("publication_snapshot_id", PangrovaType.VARCHAR),
+                            Map.entry("published_at", PangrovaType.VARCHAR),
+                            Map.entry("freshness_status", PangrovaType.VARCHAR),
+                            Map.entry("coverage_status", PangrovaType.VARCHAR),
+                            Map.entry("published_source_objects", PangrovaType.BIGINT),
+                            Map.entry("current_files", PangrovaType.BIGINT),
+                            Map.entry("covered_files", PangrovaType.BIGINT),
+                            Map.entry("coverage_ratio", PangrovaType.DOUBLE)));
+        }
         return new StatementResult(rows, IndexDdlExecutor.SHOW_INDEX_COLUMNS, null, StatementCategory.INDEX,
                 Map.of("generation", PangrovaType.INTEGER));
     }

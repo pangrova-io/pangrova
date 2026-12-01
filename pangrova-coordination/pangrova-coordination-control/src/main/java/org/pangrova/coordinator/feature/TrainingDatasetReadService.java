@@ -56,6 +56,7 @@ import java.util.function.Supplier;
 /** Training range admission borrows the normal query owner and exact Worker issuance/drain path. */
 @Internal
 public final class TrainingDatasetReadService {
+    private static final int MAX_RECOVERED_READS_PER_POLL = 32;
     private final TrainingDatasetStatementService statements;
     private final TrainingDatasetLifecycleStore lifecycle;
     private final ReadSubmitter submitRead;
@@ -169,6 +170,11 @@ public final class TrainingDatasetReadService {
 
     public TrainingDatasetLifecycleStore.Version describe(Key key, QuerySession caller) {
         return statements.describe(key, caller);
+    }
+
+    /** Authoritative metadata projection; this does not admit a data read. */
+    public TrainingDatasetStatementService.VersionDescription describeVersion(Key key, QuerySession caller) {
+        return statements.describeVersion(key, caller);
     }
 
     /** Stateless page discovery reauthorizes the exact retained manifest on every request. */
@@ -411,8 +417,26 @@ public final class TrainingDatasetReadService {
         }
     }
 
-    /** The owner also observes remote-coordinator close intents and expired reads. */
+    /** Observes local close intents and recovers durable retired reads after coordinator loss. */
     public void pollCloseRequests() {
+        RuntimeException localFailure = null;
+        try {
+            pollLocalCloseRequests();
+        } catch (RuntimeException failure) {
+            localFailure = failure;
+        }
+        try {
+            // Do not wait for Dataset retirement or rely on in-memory
+            // ownership reconstructed from a previous coordinator process.
+            lifecycle.reconcileRetiredSnapshotReads(MAX_RECOVERED_READS_PER_POLL, clock.instant());
+        } catch (RuntimeException failure) {
+            if (localFailure == null) throw failure;
+            localFailure.addSuppressed(failure);
+        }
+        if (localFailure != null) throw localFailure;
+    }
+
+    private void pollLocalCloseRequests() {
         for (PendingRead pending : localReads.values()) {
             var request = pending.request;
             var lease = lifecycle.findRead(request.key().id().tenantId(), request.readId());

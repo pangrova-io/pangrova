@@ -101,34 +101,29 @@ public final class VectorSearchRewriter {
         }
 
         String tableName = extractTableName(sortNode.getInput());
-        IndexDescriptor matchingIndex = findMatchingIndex(
-                indexLookup, tableName, candidate.call.column, candidate.call.metric);
-
-        if (matchingIndex == null) {
-            // No VECTOR index available — let the query proceed through the
-            // standard native Substrait execution path (ORDER BY + LIMIT).
-            // Native vectorized execution is faster than any Java-side
-            // brute-force scan for unindexed vector queries.
-            return Optional.empty();
-        }
-
         List<String> preFilters = extractPreFilters(sortNode.getInput());
         if (!PhysicalRetrievalIdentityRewriter.supportedInput(sortNode.getInput())) {
             return Optional.empty();
         }
-        var eligible = eligibleRetrieval(matchingIndex, candidate, sortNode.getInput(), preFilters);
-        return eligible.map(retrieval -> new VectorSearchNode(
-                tableName, candidate.call.column, candidate.call.queryVector,
-                candidate.topK, candidate.call.metric,
-                matchingIndex.indexId(),
-                retrieval.capability(),
-                retrieval.searchBudget(),
-                preFilters,
-                new VectorHybridSearchStrategy(HybridSearchMode.ANN_THEN_FILTER, retrieval.candidateLimit()),
-                matchingIndex.generation(),
-                "",
-                "",
-                0));
+        // READY is necessary, not sufficient. Evaluate eligibility before
+        // choosing; an unsupported or over-budget index must not starve an
+        // actually eligible alternative. Stable ID order is deterministic,
+        // not an unmeasured algorithm performance ranking.
+        for (IndexDescriptor index : matchingIndexes(
+                indexLookup, tableName, candidate.call.column, candidate.call.metric)) {
+            var eligible = eligibleRetrieval(index, candidate, sortNode.getInput(), preFilters);
+            if (eligible.isPresent()) {
+                var retrieval = eligible.orElseThrow();
+                return Optional.of(new VectorSearchNode(
+                        tableName, candidate.call.column, candidate.call.queryVector,
+                        candidate.topK, candidate.call.metric, index.indexId(),
+                        retrieval.capability(), retrieval.searchBudget(), preFilters,
+                        new VectorHybridSearchStrategy(HybridSearchMode.ANN_THEN_FILTER, retrieval.candidateLimit()),
+                        index.generation(), "", index.lastIndexedSnapshotId(),
+                        index.updatedAt() == null ? 0 : Math.max(0, index.updatedAt().toEpochMilli())));
+            }
+        }
+        return Optional.empty(); // Ordinary exact SQL remains available.
     }
 
     private static Optional<EligibleRetrieval> eligibleRetrieval(
@@ -444,19 +439,19 @@ public final class VectorSearchRewriter {
         return List.copyOf(filters);
     }
 
-    private static IndexDescriptor findMatchingIndex(
+    private static List<IndexDescriptor> matchingIndexes(
             BiFunction<String, String, List<IndexDescriptor>> indexLookup,
             String tableName, String column, DistanceMetric metric) {
         List<IndexDescriptor> descriptors = indexLookup.apply(tableName, column);
         if (descriptors == null) {
-            return null;
+            return List.of();
         }
         return descriptors.stream()
                 .filter(d -> d.indexType() == IndexType.VECTOR)
                 .filter(d -> d.state() == IndexState.READY)
                 .filter(d -> metricMatches(d, metric))
-                .findFirst()
-                .orElse(null);
+                .sorted(java.util.Comparator.comparing(IndexDescriptor::indexId))
+                .toList();
     }
 
     private static boolean metricMatches(IndexDescriptor descriptor, DistanceMetric metric) {

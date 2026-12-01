@@ -202,7 +202,21 @@ final class TaskLifecycleManager {
         resourceReleaser.releaseAllResources(info, taskId, () -> {
             var executor = writeExecutor;
             if (executor != null) {
-                executor.releaseTask(canonicalWriteTaskId(taskId, info));
+                releaseWriteResources(executor, info, taskId);
+            }
+        });
+    }
+
+    /** The resource releaser calls this only after the actual executor release has joined. */
+    static void releaseWriteResources(org.pangrova.worker.write.NativeWriteExecutor executor,
+            TaskInfo info, String taskId) {
+        executor.releaseTask(canonicalWriteTaskId(taskId, info), fragment -> {
+            var receipt = info.executorReleaseReceipt();
+            var state = info.getState();
+            if (info.isWriteTask() && !info.isWorkerExecuted() && receipt != null
+                    && receipt.report().getState() == org.pangrova.protocol.v2.TaskState.TASK_STATE_FINISHED
+                    && state != TaskState.CANCELLING && state != TaskState.CANCELLED && state != TaskState.FAILED) {
+                info.setCommitMetadata(fragment);
             }
         });
     }

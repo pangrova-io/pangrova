@@ -29,19 +29,25 @@ import org.pangrova.materialization.api.enums.ObjectState;
 import org.pangrova.materialization.api.domain.ReaderId;
 import org.pangrova.materialization.api.domain.ReaderPin;
 import org.pangrova.materialization.api.domain.RefreshAttempt;
+import org.pangrova.materialization.api.domain.ScheduleClaim;
+import org.pangrova.materialization.api.domain.ScheduleSettlement;
 import org.pangrova.materialization.api.domain.Schedule;
 import org.pangrova.materialization.api.domain.SourcePin;
 import org.pangrova.materialization.api.domain.TenantId;
+import org.pangrova.materialization.api.port.SchedulingPauseCommand;
+import org.pangrova.materialization.api.port.AttemptCommandReceipt;
 import org.pangrova.materialization.api.port.CommandRecord;
+import org.pangrova.materialization.api.enums.DefinitionChange;
+import org.pangrova.materialization.api.enums.TriggerKind;
 import org.pangrova.materialization.api.port.GcHistoryEntry;
 import org.pangrova.materialization.api.port.MaterializationEvent;
+import org.pangrova.materialization.api.port.MaterializationStatus;
 import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRepository;
 import org.pangrova.materialization.api.port.PublicationResult;
 import org.pangrova.materialization.api.port.PublishCommand;
 import org.pangrova.materialization.api.port.ReclaimableSourcePin;
 import org.pangrova.connector.api.materialization.CommitEvidence;
 
-import static org.pangrova.persistence.jdbc.operation.JdbcOperations.canonicalInstant;
 import static org.pangrova.persistence.jdbc.operation.JdbcOperations.setInstant;
 import static org.pangrova.persistence.jdbc.operation.JdbcOperations.setJson;
 import static org.pangrova.persistence.jdbc.operation.JdbcOperations.setNullableInstant;
@@ -63,6 +69,7 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
     private final JdbcMaterializationQueries queries;
     private final JdbcMaterializationPublications publications;
     private final JdbcMaterializationReaderPins readerPins;
+    private final JdbcMaterializationScheduling scheduling;
 
     /**
      * Creates the repository over the metadata connection pool.
@@ -78,6 +85,7 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
         this.queries = new JdbcMaterializationQueries(sql);
         this.publications = new JdbcMaterializationPublications(sql, this);
         this.readerPins = new JdbcMaterializationReaderPins(dataSource);
+        this.scheduling = new JdbcMaterializationScheduling(sql);
     }
 
     @Override
@@ -109,8 +117,9 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
             }
             JdbcMaterializationWrites.insertDefinition(connection, object.id(), definition);
             JdbcMaterializationWrites.insertSchedule(connection, schedule);
-            JdbcMaterializationWrites.recordCommand(connection, new CommandRecord(object.id().tenant(), commandId,
-                    JdbcMaterializationRows.objectReference(object.id(), 0, "created"), event.occurredAt()));
+            JdbcMaterializationCommandReceipts.admit(connection, AttemptCommandReceipt.admitted(commandId,
+                    object, event.requesting(), AttemptCommandReceipt.Admission.CREATED, TriggerKind.CREATION),
+                    event.occurredAt());
             JdbcMaterializationWrites.insertEvent(connection, event);
             return true;
         });
@@ -191,8 +200,9 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
             }
             JdbcMaterializationWrites.insertDefinition(connection, replacement.id(), definition);
             JdbcMaterializationWrites.insertSchedule(connection, schedule);
-            JdbcMaterializationWrites.recordCommand(connection, new CommandRecord(replacement.id().tenant(), commandId,
-                    JdbcMaterializationRows.objectReference(replacement.id(), 0, "created"), event.occurredAt()));
+            JdbcMaterializationCommandReceipts.admit(connection, AttemptCommandReceipt.admitted(commandId,
+                    replacement, event.requesting(), AttemptCommandReceipt.Admission.CREATED, TriggerKind.CREATION),
+                    event.occurredAt());
             JdbcMaterializationWrites.insertEvent(connection, event);
             return true;
         });
@@ -255,7 +265,7 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
 
     @Override
     public void replaceDefinition(DefinitionRevision definition, MaterializationObject object,
-            long expectedRevision, CommandId commandId, MaterializationEvent event) {
+            long expectedRevision, CommandId commandId, DefinitionChange change, MaterializationEvent event) {
         JdbcMaterializationRows.requireStorableFingerprint(definition);
         JdbcMaterializationRows.requireMatchingObject(object, definition);
         if (object.revision() != expectedRevision + 1) {
@@ -300,11 +310,16 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
                         "object header for " + object.id().canonicalName()
                                 + " is no longer at revision " + expectedRevision);
             }
-            JdbcMaterializationWrites.recordCommand(connection,
-                    new CommandRecord(object.id().tenant(), commandId,
-                            JdbcMaterializationRows.objectReference(
-                                    object.id(), object.revision(), "redefined"),
-                            event.occurredAt()));
+            if (change == DefinitionChange.REPLACE) {
+                JdbcMaterializationCommandReceipts.admit(connection, AttemptCommandReceipt.admitted(commandId,
+                        object, event.requesting(), AttemptCommandReceipt.Admission.REDEFINED, TriggerKind.REPAIR),
+                        event.occurredAt());
+            } else {
+                JdbcMaterializationWrites.recordCommand(connection,
+                        new CommandRecord(object.id().tenant(), commandId,
+                                JdbcMaterializationRows.objectReference(object.id(), object.revision(), "redefined"),
+                                event.occurredAt()));
+            }
             JdbcMaterializationWrites.insertEvent(connection, event);
             return null;
         });
@@ -313,41 +328,8 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
     @Override
     public void updateObject(MaterializationObject object, long expectedRevision,
             CommandId commandId, MaterializationEvent event) {
-        if (object.revision() != expectedRevision + 1) {
-            throw MaterializationException.invalidDefinition(
-                    "an updated object header must advance exactly one revision");
-        }
         sql.inTransaction("updateObject", connection -> {
-            int updated;
-            try (PreparedStatement statement = connection.prepareStatement(
-                    "UPDATE materialization.objects SET definition_revision=?, revision=?, "
-                            + "published_generation_id=?, state=?, refresh_mode=?, "
-                            + "incremental_strategy=?, updated_at=? "
-                            + "WHERE tenant_id=? AND object_name=? AND revision=?")) {
-                statement.setLong(1, object.definitionRevision());
-                statement.setLong(2, object.revision());
-                if (object.publishedGeneration().isPresent()) {
-                    statement.setObject(3, object.publishedGeneration().orElseThrow().value());
-                } else {
-                    statement.setNull(3, java.sql.Types.OTHER);
-                }
-                statement.setString(4, object.state().name());
-                statement.setString(5, object.refreshMode().name());
-                if (object.incrementalStrategy().isPresent()) {
-                    statement.setString(6, object.incrementalStrategy().orElseThrow().value());
-                } else {
-                    statement.setNull(6, java.sql.Types.VARCHAR);
-                }
-                setInstant(statement, 7, object.updatedAt());
-                JdbcMaterializationRows.bindObjectId(statement, 8, object.id());
-                statement.setLong(10, expectedRevision);
-                updated = statement.executeUpdate();
-            }
-            if (updated != 1) {
-                throw MaterializationException.concurrentPublication(
-                        "object header for " + object.id().canonicalName()
-                                + " is no longer at revision " + expectedRevision);
-            }
+            JdbcMaterializationWrites.updateObjectHeader(connection, object, expectedRevision);
             JdbcMaterializationWrites.recordCommand(connection,
                     new CommandRecord(object.id().tenant(), commandId,
                             JdbcMaterializationRows.objectReference(
@@ -358,14 +340,16 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
         });
     }
     @Override
+    public void controlSchedule(SchedulingPauseCommand command) {
+        scheduling.control(command);
+    }
+
+    @Override
     public void reserveAttempt(RefreshAttempt attempt, Generation candidate, List<SourcePin> sourcePins,
-            MaterializationWriteCapability capability, long expectedObjectRevision,
+            MaterializationWriteCapability capability, Optional<ScheduleClaim> scheduleClaim,
             MaterializationEvent event) {
-        if (attempt.baseObjectRevision() != expectedObjectRevision) {
-            throw MaterializationException.concurrentPublication(
-                    "attempt base revision " + attempt.baseObjectRevision()
-                            + " does not match admission revision " + expectedObjectRevision);
-        }
+        ScheduleClaim.requireForAttempt(attempt, scheduleClaim);
+        JdbcMaterializationRows.requireReservationEvent(attempt, candidate, event);
         Optional<RefreshAttempt> active = queries.findActiveAttempt(attempt.object());
         if (active.isPresent()) {
             throw MaterializationException.concurrentPublication(
@@ -382,6 +366,18 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
                     "attempt and candidate carry different source vectors");
         }
         sql.inTransaction("reserveAttempt", connection -> {
+            MaterializationObject locked = JdbcMaterializationScheduling.lockObject(connection, attempt.object())
+                    .orElseThrow(() -> MaterializationException.notFound(attempt.object().canonicalName()));
+            if (!locked.incarnation().equals(attempt.incarnation())
+                    || locked.revision() != attempt.baseObjectRevision()
+                    || locked.definitionRevision() != attempt.definitionRevision()) {
+                throw MaterializationException.concurrentPublication("attempt no longer matches its original head");
+            }
+            JdbcMaterializationCommandReceipts.reserve(connection, attempt);
+            if (scheduleClaim.isPresent()) {
+                JdbcMaterializationScheduling.requireReservation(
+                        connection, scheduleClaim.orElseThrow(), attempt, locked);
+            }
             try (PreparedStatement statement = connection.prepareStatement(
                     "INSERT INTO materialization.attempts (attempt_id, tenant_id, object_name, "
                             + "incarnation_id, definition_revision, base_object_revision, "
@@ -389,7 +385,7 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
                             + "trigger_kind, requesting_principal, definer_principal, "
                             + "execution_anchor, control_epoch, lease_expires_at, candidate_catalog, "
                             + "candidate_schema, candidate_table, state, error_code, created_at, "
-                            + "updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")) {
+                            + "updated_at, command_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")) {
                 statement.setObject(1, attempt.id().value());
                 JdbcMaterializationRows.bindObjectId(statement, 2, attempt.object());
                 statement.setObject(4, attempt.incarnation().value());
@@ -413,6 +409,7 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
                 statement.setNull(21, java.sql.Types.VARCHAR);
                 setInstant(statement, 22, attempt.createdAt());
                 setInstant(statement, 23, attempt.updatedAt());
+                statement.setString(24, attempt.commandId().value());
                 try {
                     statement.executeUpdate();
                 } catch (SQLException conflict) {
@@ -611,6 +608,10 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
         try (PreparedStatement statement = connection.prepareStatement(
                 "SELECT 1 FROM materialization.reader_pins p "
                         + "WHERE p.generation_id=? AND p.expires_at > clock_timestamp() "
+                        + "UNION ALL SELECT 1 FROM materialization.retained_read_holds h "
+                        + "WHERE h.base_generation_id=? AND h.role='BASE_PHYSICAL' "
+                        + "AND NOT EXISTS (SELECT 1 FROM materialization.retained_read_release_completions c "
+                        + "    WHERE c.attempt_id=h.attempt_id) "
                         + "UNION ALL SELECT 1 FROM materialization.generations d "
                         + "WHERE d.base_generation_id=? "
                         + "AND d.state IN ('CANDIDATE','COMMITTED','PUBLISHED','QUARANTINED') "
@@ -619,8 +620,9 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
                         + "AND o.published_generation_id=? LIMIT 1")) {
             statement.setObject(1, generation.id().value());
             statement.setObject(2, generation.id().value());
-            JdbcMaterializationRows.bindObjectId(statement, 3, generation.object());
-            statement.setObject(5, generation.id().value());
+            statement.setObject(3, generation.id().value());
+            JdbcMaterializationRows.bindObjectId(statement, 4, generation.object());
+            statement.setObject(6, generation.id().value());
             try (ResultSet result = statement.executeQuery()) {
                 return !result.next();
             }
@@ -648,80 +650,21 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
 
     @Override
     public void updateSchedule(Schedule schedule, long expectedVersion) {
-        if (schedule.version() != expectedVersion + 1) {
-            throw MaterializationException.requestRejected(
-                    "an updated schedule must advance exactly one version");
-        }
-        try (Connection connection = dataSource.getConnection();
-             PreparedStatement statement = connection.prepareStatement(
-                     "UPDATE materialization.schedules SET target_lag_ms=?, next_due_at=?, "
-                             + "last_success_at=?, consecutive_failures=?, state=?, lease_owner=?, "
-                             + "lease_expires_at=?, version=? WHERE tenant_id=? AND object_name=? "
-                             + "AND version=?")) {
-            if (schedule.targetLag().isPresent()) {
-                statement.setLong(1, schedule.targetLag().orElseThrow().value().toMillis());
-            } else {
-                statement.setNull(1, java.sql.Types.BIGINT);
-            }
-            setNullableInstant(statement, 2, schedule.nextDueAt().orElse(null));
-            setNullableInstant(statement, 3, schedule.lastSuccessAt().orElse(null));
-            statement.setInt(4, schedule.consecutiveFailures());
-            statement.setString(5, schedule.state().name());
-            if (schedule.lease().isPresent()) {
-                statement.setString(6, schedule.lease().orElseThrow().owner());
-                setInstant(statement, 7, schedule.lease().orElseThrow().expiresAt());
-            } else {
-                statement.setNull(6, java.sql.Types.VARCHAR);
-                statement.setNull(7, java.sql.Types.TIMESTAMP_WITH_TIMEZONE);
-            }
-            statement.setLong(8, schedule.version());
-            JdbcMaterializationRows.bindObjectId(statement, 9, schedule.object());
-            statement.setLong(11, expectedVersion);
-            if (statement.executeUpdate() != 1) {
-                throw MaterializationException.concurrentPublication(
-                        "schedule for " + schedule.object().canonicalName()
-                                + " is no longer at version " + expectedVersion);
-            }
+        try (Connection connection = dataSource.getConnection()) {
+            JdbcMaterializationWrites.updateSchedule(connection, schedule, expectedVersion);
         } catch (SQLException failure) {
             throw MaterializationException.repositoryFailure("updateSchedule failed", failure);
         }
     }
 
     @Override
-    public Optional<Schedule> claimDueSchedule(String owner, Instant now, Duration leaseDuration) {
-        Instant claimedAt = canonicalInstant(now);
-        return sql.inTransaction("claimDueSchedule", connection -> {
-            Schedule schedule;
-            try (PreparedStatement statement = connection.prepareStatement(
-                    "SELECT " + JdbcMaterializationRows.SCHEDULE_COLUMNS + " FROM materialization.schedules "
-                            + "WHERE state='ACTIVE' AND next_due_at<=? "
-                            + "AND (lease_expires_at IS NULL OR lease_expires_at<=?) "
-                            + "ORDER BY next_due_at, object_name LIMIT 1 FOR UPDATE SKIP LOCKED")) {
-                setInstant(statement, 1, claimedAt);
-                setInstant(statement, 2, claimedAt);
-                try (ResultSet result = statement.executeQuery()) {
-                    if (!result.next()) {
-                        return Optional.empty();
-                    }
-                    schedule = JdbcMaterializationRows.mapSchedule(result);
-                }
-            }
-            Schedule claimed = schedule.claim(owner, claimedAt, leaseDuration);
-            try (PreparedStatement statement = connection.prepareStatement(
-                    "UPDATE materialization.schedules SET lease_owner=?, lease_expires_at=?, "
-                            + "version=? WHERE tenant_id=? AND object_name=? AND version=?")) {
-                statement.setString(1, claimed.lease().orElseThrow().owner());
-                setInstant(statement, 2, claimed.lease().orElseThrow().expiresAt());
-                statement.setLong(3, claimed.version());
-                JdbcMaterializationRows.bindObjectId(statement, 4, schedule.object());
-                statement.setLong(6, schedule.version());
-                if (statement.executeUpdate() != 1) {
-                    throw MaterializationException.concurrentPublication(
-                            "schedule claim CAS lost for " + schedule.object().canonicalName());
-                }
-            }
-            return Optional.of(claimed);
-        });
+    public Optional<ScheduleClaim> claimDueSchedule(String owner, Duration leaseDuration) {
+        return scheduling.claimDue(owner, leaseDuration);
+    }
+
+    @Override
+    public boolean settleScheduleClaim(ScheduleClaim claim, ScheduleSettlement settlement) {
+        return scheduling.settle(claim, settlement);
     }
 
     @Override
@@ -749,8 +692,13 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
     }
 
     @Override
-    public List<MaterializationObject> listObjects(TenantId tenant) {
-        return queries.listObjects(tenant);
+    public List<MaterializationStatus> listStatuses(TenantId tenant) {
+        return queries.listStatuses(tenant);
+    }
+
+    @Override
+    public Optional<MaterializationStatus> findStatus(MaterializationId object) {
+        return queries.findStatus(object);
     }
 
     @Override
@@ -832,6 +780,11 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
     @Override
     public Optional<CommandRecord> findCommand(TenantId tenant, CommandId commandId) {
         return queries.findCommand(tenant, commandId);
+    }
+
+    @Override
+    public Optional<AttemptCommandReceipt> findAttemptCommand(TenantId tenant, CommandId commandId) {
+        return queries.findCommand(tenant, commandId).map(JdbcMaterializationCommandReceipts::decode);
     }
 
     @Override

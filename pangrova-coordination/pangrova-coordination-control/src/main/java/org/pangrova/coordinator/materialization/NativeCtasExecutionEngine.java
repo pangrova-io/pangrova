@@ -52,6 +52,7 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
     private final CtasTask ctas;
     private final DataSource metadataDataSource;
     private final java.util.function.Supplier<org.pangrova.planner.analysis.SqlCompiler> compiler;
+    private final MaterializationRetainedAdmission.RuntimeAuthority admissionAuthority;
 
     /**
      * Creates a native CTAS execution engine for one statement.
@@ -64,11 +65,19 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
     public NativeCtasExecutionEngine(StatementExecutionContext context, CatalogRegistry catalogs,
             CtasTask ctas, DataSource metadataDataSource,
             java.util.function.Supplier<org.pangrova.planner.analysis.SqlCompiler> compiler) {
+        this(context, catalogs, ctas, metadataDataSource, compiler, null);
+    }
+
+    NativeCtasExecutionEngine(StatementExecutionContext context, CatalogRegistry catalogs,
+            CtasTask ctas, DataSource metadataDataSource,
+            java.util.function.Supplier<org.pangrova.planner.analysis.SqlCompiler> compiler,
+            MaterializationRetainedAdmission.RuntimeAuthority admissionAuthority) {
         this.context = context;
         this.catalogs = catalogs;
         this.ctas = ctas;
         this.metadataDataSource = metadataDataSource;
         this.compiler = compiler;
+        this.admissionAuthority = admissionAuthority;
     }
 
     @Override
@@ -77,7 +86,9 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
         request.capability().requireValidAt(now);
         request.capability().requireCandidate(request.attempt().candidateTable());
         String catalog = request.attempt().candidateTable().catalog();
-        StatementExecutionContext scoped = scopedContext(request);
+        var qualified = MaterializationRetainedAdmission.selectFull(
+                request, context.session(), catalogs, admissionAuthority);
+        StatementExecutionContext scoped = scopedContext(request, qualified);
         ensureInternalSchema(catalog);
         RefreshPlan plan = request.plan().orElseThrow(() -> MaterializationException.requestRejected(
                 "materialization execution requires a resolved refresh plan"));
@@ -93,7 +104,12 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
         }
         QueryStateMachine state = context.stateMachine();
         state.deferTerminalUntilControlPlaneResult();
-        ctas.execute(new CreateTableAsSelectStatement(candidateIdentifier(request), false, parsed), scoped);
+        var statement = new CreateTableAsSelectStatement(candidateIdentifier(request), false, parsed);
+        if (qualified.isPresent()) {
+            ctas.executeMaterialization(statement, scoped, qualified.orElseThrow());
+        } else {
+            ctas.execute(statement, scoped);
+        }
         QueryState completion = state.nativeWriteCompletionReady()
                 .getNow(QueryState.FAILED);
         if (completion != QueryState.FINISHED) {
@@ -114,10 +130,13 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
      * session properties can never reach these maps: the converter strips both
      * selector prefixes before binding.
      */
-    private StatementExecutionContext scopedContext(ExecutionRequest request) {
+    private StatementExecutionContext scopedContext(ExecutionRequest request,
+            java.util.Optional<MaterializationRetainedAdmission> qualified) {
         Map<SourceRef, ChangeSetPlan> changeSets = request.plan()
                 .map(RefreshPlan::changeSets).orElse(Map.of());
-        Map<String, Long> snapshots = exactSnapshots(request, rangedSources(changeSets));
+        requireQualifiedSelection(changeSets);
+        Map<String, Long> snapshots = qualified.map(MaterializationRetainedAdmission::selectors)
+                .orElseGet(() -> exactSnapshots(request, rangedSources(changeSets)));
         Map<String, SnapshotRange> ranges = incrementalRanges(changeSets);
         UserIdentity definer = new UserIdentity(request.definition().definer().name(),
                 request.definition().definerGroups(), Map.of(), Instant.now());
@@ -133,11 +152,30 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
         return new StatementExecutionContext(context.stateMachine(), context.queryId(), session);
     }
 
+    /** Inventory of scan semantics; a logical key replacement is never an append fragment scan. */
+    static boolean usesAppendRange(ChangeSetMode mode) {
+        return switch (mode) {
+            case APPEND_ONLY -> true;
+            case PARTITION_REPLACE, AFFECTED_KEY -> false;
+            case CDC -> throw MaterializationException.capabilityUnavailable(
+                    "CDC refresh requires its own qualified execution contract");
+        };
+    }
+
+    private static void requireQualifiedSelection(Map<SourceRef, ChangeSetPlan> changeSets) {
+        if (changeSets.values().stream().anyMatch(plan -> plan.mode() == ChangeSetMode.AFFECTED_KEY)) {
+            // Existing Native selectors transport numeric snapshots only. Do not strip the
+            // private exact physical token or substitute a latest/numeric source identity.
+            throw MaterializationException.capabilityUnavailable(
+                    "Affected-key Native target snapshot authority is not qualified");
+        }
+    }
+
     private static java.util.Set<SourceRef> rangedSources(
             Map<SourceRef, ChangeSetPlan> changeSets) {
         java.util.Set<SourceRef> ranged = new java.util.LinkedHashSet<>();
         for (Map.Entry<SourceRef, ChangeSetPlan> entry : changeSets.entrySet()) {
-            if (entry.getValue().mode() != ChangeSetMode.PARTITION_REPLACE) {
+            if (usesAppendRange(entry.getValue().mode())) {
                 ranged.add(entry.getKey());
             }
         }
@@ -150,6 +188,7 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
         for (Map.Entry<SourceRef, SourceSnapshotRef> entry
                 : request.attempt().sourceVector().snapshots().entrySet()) {
             SourceRef source = entry.getKey();
+            MaterializationSourceReadAdmission.requireNativeCtas(source);
             if (rangedSources.contains(source)) {
                 continue;
             }
@@ -174,15 +213,15 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
         Map<String, SnapshotRange> ranges = new LinkedHashMap<>();
         for (Map.Entry<SourceRef, ChangeSetPlan> entry : changeSets.entrySet()) {
             SourceRef source = entry.getKey();
+            MaterializationSourceReadAdmission.requireNativeCtas(source);
             ChangeSetPlan changeSet = entry.getValue();
             if (!changeSet.source().equals(source)) {
                 throw MaterializationException.capabilityUnavailable(
                         "change set does not belong to " + source.canonicalName());
             }
-            if (changeSet.mode() == ChangeSetMode.PARTITION_REPLACE) {
-                // Partition replacement recomputes whole partitions from the
-                // target snapshot; an append range would only expose the files
-                // touched by the interval.
+            if (!usesAppendRange(changeSet.mode())) {
+                // Replacement strategies recompute from the exact complete target
+                // snapshot. An append range would omit unchanged contributing rows.
                 continue;
             }
             requireOwningProvider(source);

@@ -11,6 +11,7 @@ class ConfigBase;
 }
 
 namespace facebook::velox { class ReadFile; }
+namespace facebook::velox::memory { class MemoryPool; }
 namespace pangrova::resource { class TaskObjectReadBudget; }
 
 namespace pangrova::velox {
@@ -26,7 +27,8 @@ class MetadataReadContext final {
  public:
   MetadataReadContext(std::shared_ptr<resource::TaskObjectReadBudget> budget,
       folly::CancellationToken cancellation,
-      std::shared_ptr<const facebook::velox::config::ConfigBase> fileSystemConfig = nullptr);
+      std::shared_ptr<const facebook::velox::config::ConfigBase> fileSystemConfig = nullptr,
+      std::shared_ptr<facebook::velox::memory::MemoryPool> regionPool = nullptr);
   // Standalone format inspection has no executing task. DataSource always uses
   // the admitted constructor above, which rejects a missing task owner.
   static MetadataReadContext unscoped();
@@ -38,6 +40,7 @@ class MetadataReadContext final {
   std::shared_ptr<resource::TaskObjectReadBudget> budget_;
   folly::CancellationToken cancellation_;
   std::shared_ptr<const facebook::velox::config::ConfigBase> file_system_config_;
+  std::shared_ptr<facebook::velox::memory::MemoryPool> region_pool_;
 };
 
 }  // namespace pangrova::velox

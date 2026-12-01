@@ -65,7 +65,6 @@ public final class CdcStreamExecution {
             CdcWriteAuthority.CdcWritePlan writePlan,
             StreamState stream,
             ConnectorSession session,
-            CdcSourceIdentity source,
             long baseSnapshotId,
             long timestampMs,
             String ownerId,
@@ -74,6 +73,7 @@ public final class CdcStreamExecution {
         if (plan.tasks().isEmpty()) {
             throw new IllegalArgumentException("CDC execution has no planned tasks");
         }
+        CdcSourceIdentity source = plan.sourceIdentity(stream);
         List<byte[]> fragments = new ArrayList<>();
         for (TaskRequest task : plan.tasks()) {
             dispatcher.dispatch(task);
@@ -96,7 +96,7 @@ public final class CdcStreamExecution {
                 ownerId, ownerIncarnation, executionFencingToken);
         new CdcWriteCommitCoordinator(journal, publisher,
                 (actualSource, fingerprint) -> offsetCommitter.commit(
-                        actualSource, plan.endOffsets(), fingerprint))
+                        actualSource, plan.acknowledgedOffsets(actualSource), fingerprint))
                 .commit(intent);
         return intent;
     }

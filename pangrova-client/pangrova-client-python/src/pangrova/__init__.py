@@ -3,10 +3,11 @@
 from .client import Client, Query, QueryBatchStream
 from ._flight import FlightBatchStream
 from .errors import ConnectionError, PangrovaError, ProtocolError, QueryError, RequestError
-from .models import BranchSelection, QueryHistoryStatus, QueryStatus, ResultEndpoint
+from .sql_session import SqlSessionSelection, SqlSessionRevision
+from .models import BranchSelection, ExtendedColumnDescription, QueryHistoryStatus, QueryStatus, ResultEndpoint
 
 __all__ = [
     "Client", "Query", "QueryBatchStream", "FlightBatchStream", "QueryStatus",
-    "ResultEndpoint", "BranchSelection", "QueryHistoryStatus", "PangrovaError", "ProtocolError", "ConnectionError",
-    "RequestError", "QueryError",
+    "ResultEndpoint", "BranchSelection", "ExtendedColumnDescription", "QueryHistoryStatus", "PangrovaError", "ProtocolError", "ConnectionError",
+    "RequestError", "QueryError", "SqlSessionSelection", "SqlSessionRevision",
 ]

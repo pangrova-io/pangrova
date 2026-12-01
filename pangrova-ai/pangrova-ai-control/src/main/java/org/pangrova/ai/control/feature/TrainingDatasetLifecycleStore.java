@@ -33,6 +33,21 @@ public interface TrainingDatasetLifecycleStore {
 
     enum PinState { ABSENT, INTENDED, PINNED, RELEASING, RELEASED }
 
+    /** Retrying a revocation of an uncertain acquisition must never become a confirmed unpin. */
+    enum ReleaseAction { UNPIN_CONFIRMED, REVOKE_UNCERTAIN }
+
+    /** Immutable per-source release admission; returned only after all durable read/export fences drain. */
+    record SourceReleaseClaim(Key key, DatasetSourceHold hold, java.util.UUID claimId,
+                              ReleaseAction action, Instant claimedAt) {
+        public SourceReleaseClaim {
+            Objects.requireNonNull(key);
+            Objects.requireNonNull(hold);
+            Objects.requireNonNull(claimId);
+            Objects.requireNonNull(action);
+            Objects.requireNonNull(claimedAt);
+        }
+    }
+
     enum ReadState { PREPARING, ACTIVE, CLOSING, DRAINED }
 
     record Key(TrainingDatasetId id, long version) {
@@ -59,11 +74,6 @@ public interface TrainingDatasetLifecycleStore {
     record Definition(Key key, Source source, List<String> columns, String outputSchemaBase64,
                       String outputSchemaSha256, Instant retentionUntil, String pinOwner,
                       ReadStrategy strategy, String sourceCatalogSha256) {
-        public Definition(Key key, Source source, List<String> columns, String outputSchemaBase64,
-                String outputSchemaSha256, Instant retentionUntil, String pinOwner) {
-            this(key, source, columns, outputSchemaBase64, outputSchemaSha256, retentionUntil, pinOwner,
-                    ReadStrategy.MATERIALIZED, null);
-        }
         public Definition {
             Objects.requireNonNull(key);
             Objects.requireNonNull(source);
@@ -78,9 +88,7 @@ public interface TrainingDatasetLifecycleStore {
             Objects.requireNonNull(retentionUntil);
             requireText(pinOwner, "pin owner");
             Objects.requireNonNull(strategy);
-            if (strategy == ReadStrategy.SNAPSHOT || sourceCatalogSha256 != null) {
-                requireDigest(sourceCatalogSha256);
-            }
+            requireDigest(sourceCatalogSha256);
         }
     }
 
@@ -133,8 +141,11 @@ public interface TrainingDatasetLifecycleStore {
     static String snapshotManifestSha256(Definition definition, TrainingDatasetVersion version,
             String principal, String authorizationSha256, String sourceReadIdentity) {
         if (definition.strategy() != ReadStrategy.SNAPSHOT
-                || !definition.key().equals(new Key(version.id(), version.version()))) {
-            throw new IllegalArgumentException("Snapshot fingerprint requires its exact logical Dataset definition");
+                || !definition.key().equals(new Key(version.id(), version.version()))
+                || !version.sourceSnapshots().equals(
+                        java.util.Map.of(definition.source().id(), definition.source().snapshot()))) {
+            throw new IllegalArgumentException(
+                    "Snapshot fingerprint requires its exact scalar logical Dataset definition");
         }
         requireDigest(authorizationSha256);
         requireText(sourceReadIdentity, "source read identity");
@@ -147,6 +158,42 @@ public interface TrainingDatasetLifecycleStore {
                 version.definitionSha256(), version.normalizedPlanSha256(), principal, authorizationSha256,
                 Long.toString(definition.retentionUntil().toEpochMilli()));
         var digest = org.pangrova.common.crypto.Sha256Digests.sha256();
+        for (String field : fields) {
+            byte[] bytes = field.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            digest.update(java.nio.ByteBuffer.allocate(Integer.BYTES).putInt(bytes.length).array());
+            digest.update(bytes);
+        }
+        return java.util.HexFormat.of().formatHex(digest.digest());
+    }
+
+    /**
+     * Complete logical version-vector identity for internal multi-member planning. This is deliberately
+     * domain-separated from the original scalar publication, and does not assert an atomic cross-table cut.
+     */
+    static String snapshotCandidateManifestSha256(Definition definition, TrainingDatasetVersion version,
+            Intent intent, String authorizationSha256, List<DatasetSourceHold> holds) {
+        if (definition.strategy() != ReadStrategy.SNAPSHOT || holds.size() < 2
+                || !definition.key().equals(new Key(version.id(), version.version()))
+                || !version.ownerPrincipal().equals(intent.principal())
+                || !Sha256Digests.matchesSha256(version.normalizedPlan(), version.normalizedPlanSha256())) {
+            throw new IllegalArgumentException("Planning identity requires an exact immutable multi-source definition");
+        }
+        requireDigest(authorizationSha256);
+        var ordered = DatasetSourceHold.validate(holds, definition, version.sourceSnapshots());
+        DatasetSourceHold.requireAuthority(ordered, definition, intent);
+        var key = definition.key();
+        var fields = new java.util.ArrayList<>(List.of("snapshot-dataset-member-vector-v1",
+                key.id().tenantId(), key.id().catalogName(), key.id().schemaName(), key.id().datasetName(),
+                Long.toString(key.version()), definition.outputSchemaSha256(), version.definitionSha256(),
+                version.normalizedPlanSha256(), intent.principal(), authorizationSha256,
+                Long.toString(definition.retentionUntil().toEpochMilli()), Integer.toString(ordered.size())));
+        for (var hold : ordered) {
+            var source = hold.source();
+            fields.addAll(List.of(source.id(), source.snapshot(), source.format(), source.uuid(),
+                    source.location(), source.schemaFingerprint(), hold.catalogSha256(),
+                    hold.readIdentity(), hold.owner()));
+        }
+        var digest = Sha256Digests.sha256();
         for (String field : fields) {
             byte[] bytes = field.getBytes(java.nio.charset.StandardCharsets.UTF_8);
             digest.update(java.nio.ByteBuffer.allocate(Integer.BYTES).putInt(bytes.length).array());
@@ -239,14 +286,9 @@ public interface TrainingDatasetLifecycleStore {
         }
     }
 
-    /** Creates definition and lifecycle together or returns the identical existing definition. */
-    Version create(TrainingDatasetVersion catalogVersion, Definition definition, boolean ifNotExists, Instant now);
-
-    /** Enrolls source holds atomically with the immutable catalog version; legacy scalar rows stay readable. */
-    default Version createWithSources(TrainingDatasetVersion version, Definition definition,
-            List<DatasetSourceHold> holds, boolean ifNotExists, Instant now) {
-        throw new UnsupportedOperationException("Dataset member enrollment unavailable");
-    }
+    /** Enrolls every retained source atomically with the immutable catalog version. */
+    Version createWithSources(TrainingDatasetVersion version, Definition definition,
+            List<DatasetSourceHold> holds, boolean ifNotExists, Instant now);
 
     record SourceHoldStatus(DatasetSourceHold hold, PinState state) {
         public SourceHoldStatus {
@@ -255,20 +297,81 @@ public interface TrainingDatasetLifecycleStore {
         }
     }
 
-    /** A canonical bounded list. Empty means a legacy scalar version with no manufactured manifest evidence. */
-    default List<SourceHoldStatus> sourceHolds(Key key) { return List.of(); }
+    /** The complete nonempty canonical bounded list of retained sources. */
+    List<SourceHoldStatus> sourceHolds(Key key);
+
+    /** Metadata-only planning receipt reconstructed from one locked, complete retained member set. */
+    record SnapshotPlanningReceipt(Version version, TrainingDatasetVersion logical,
+            List<SourceHoldStatus> members, String manifestSha256) {
+        public SnapshotPlanningReceipt {
+            Objects.requireNonNull(version);
+            Objects.requireNonNull(logical);
+            members = List.copyOf(members);
+            requireDigest(manifestSha256);
+            if (version.state() != State.PUBLISHING || version.definition().strategy() != ReadStrategy.SNAPSHOT
+                    || version.pinState() != PinState.PINNED || version.intent().isEmpty()
+                    || version.snapshot().isPresent() || members.size() < 2
+                    || members.stream().anyMatch(member -> member.state() != PinState.PINNED)) {
+                throw new IllegalStateException("Dataset planning requires every confirmed source hold");
+            }
+            var holds = members.stream().map(SourceHoldStatus::hold).toList();
+            if (!version.definition().key().equals(new Key(logical.id(), logical.version()))
+                    || !DatasetSourceHold.validate(holds, version.definition(), logical.sourceSnapshots())
+                            .equals(holds)) {
+                throw new IllegalStateException("Dataset planning member set is not canonical");
+            }
+        }
+    }
+
+    /**
+     * Inspects metadata while the parent lifecycle lock excludes retirement. The callback is synchronous,
+     * must validate live connector owners, and must not issue data-read tasks. The receipt is neither a
+     * publication nor a durable execution/read lease; it cannot authorize dispatch after this call.
+     */
+    default <T> T inspectSnapshotPlanning(Key key, Intent intent, Instant now,
+            java.util.function.Function<SnapshotPlanningReceipt, T> inspect) {
+        throw new UnsupportedOperationException("Dataset multi-source planning unavailable");
+    }
+
+    /** Immutable private metadata qualification, not a public publication or a Native read receipt. */
+    record SnapshotQualificationReceipt(String manifestSha256, String coverageSha256,
+            int memberCount, Instant plannedAt) {
+        public SnapshotQualificationReceipt {
+            requireDigest(manifestSha256);
+            requireDigest(coverageSha256);
+            if (memberCount < 2 || memberCount > DatasetSourceHold.MAX_SOURCES) {
+                throw new IllegalArgumentException("Invalid qualified Dataset member count");
+            }
+            Objects.requireNonNull(plannedAt);
+        }
+    }
+
+    /** Explicit private qualification port. Public admission, discovery and activation are separate. */
+    interface SnapshotQualifications {
+        /** Runs actual metadata inspection under the original parent lock before recording the vector proof. */
+        SnapshotQualificationReceipt recordQualification(Key key, Intent intent, Instant now,
+                java.util.function.Function<SnapshotPlanningReceipt, String> inspectCoverage);
+
+        /** Rechecks current exact coverage and the actual query owner; a private lease never activates data. */
+        ReadLease prepareQualification(ReadRequest request, Intent intent, Instant now,
+                java.util.function.Function<SnapshotPlanningReceipt, String> inspectCoverage);
+
+        Optional<ReadLease> findQualification(String tenantId, String readId);
+
+        /** Closing is only intent. Actual query retirement is still required. */
+        boolean closeQualification(ReadRequest request, Instant now);
+
+        /** Whole-query durable retirement only. There is deliberately no private activation API. */
+        boolean reconcileQualification(ReadRequest request, Instant now);
+    }
+
+    default SnapshotQualifications snapshotQualifications() {
+        throw new UnsupportedOperationException("Dataset snapshot qualification unavailable");
+    }
 
     /** Holding one source does not make a multi-source publication readable. */
-    default Version confirmSourceHold(Key key, Intent intent, DatasetSourceHold hold,
-            java.util.function.Consumer<DatasetSourceHold> effect, Instant now) {
-        throw new UnsupportedOperationException("Dataset member confirmation unavailable");
-    }
-
-    /** Idempotent per-member cleanup. An uncertain acquisition requires connector terminal-revocation proof. */
-    default boolean releaseSourceHold(Key key, DatasetSourceHold hold,
-            java.util.function.BiPredicate<Version, SourceHoldStatus> effect, Instant now) {
-        return false;
-    }
+    Version confirmSourceHold(Key key, Intent intent, DatasetSourceHold hold,
+            java.util.function.Consumer<DatasetSourceHold> effect, Instant now);
 
     Optional<Version> find(Key key);
 
@@ -322,23 +425,14 @@ public interface TrainingDatasetLifecycleStore {
     /** Bounded expired lifecycle cohort; includes unresolved external effects for operator visibility. */
     List<Key> retentionCandidates(int limit, Instant now);
 
-    /** Transitions after the retention deadline and only when all known read/build ownership has drained. */
-    Optional<Version> claimSourceRelease(Key key, Instant now);
+    /** Claims all eligible source members durably; retry returns their original claim IDs and actions. */
+    List<SourceReleaseClaim> claimSourceReleases(Key key, Instant now);
 
-    /** Applies a terminal connector proof only under the retired, never-published version's row lock. */
-    default boolean revokeUnconfirmedSource(Key key, Instant now,
-            java.util.function.Predicate<Version> terminalRevoke) {
-        return false;
-    }
-
-    /** Records the exact completed source mutation; artifact reclaim remains a separate obligation. */
-    Version markSourceReleased(Key key, String pinOwner, Instant now);
+    /** Acknowledges only the exact completed connector effect; artifact reclaim remains separate. */
+    Version acknowledgeSourceRelease(SourceReleaseClaim claim, Instant now);
 
     /** Persist the exact reauthorized intent before any connector effect. */
     Version reservePublication(Key key, Intent intent, Instant now);
-
-    /** Reauthorize after the connector confirms the pin; stale/retired authority fails closed. */
-    Version markPinned(Key key, Intent intent, java.util.function.Consumer<Definition> pinEffect, Instant now);
 
     /** Atomically binds the exact PINNED intent, generic export job, graph, and catalog association. */
     Version bindExport(Key key, CatalogExportRequest request, GenerationJob job,
@@ -348,8 +442,14 @@ public interface TrainingDatasetLifecycleStore {
     /** Publishes a retained logical source identity without creating a physical realization. */
     Version markSnapshotPublished(Key key, SnapshotPublication publication, Intent intent, Instant now);
 
-    /** Marks the dataset published only if the generic export's immutable publication exists. */
-    Version markPublished(Key key, GenerationManifest manifest, Intent intent, Instant now);
+    /**
+     * Publishes the exact generic manifest and verifies its scoped output receipts while
+     * building the immutable range index under the lifecycle and publication locks.
+     * The validator must be pure (no external calls); already indexed identical
+     * publications do not re-enumerate the receipt cohort.
+     */
+    Version markPublished(Key key, GenerationManifest manifest, Intent intent,
+                          java.util.function.Consumer<GenerationOutput> requireOutput, Instant now);
 
     /** One bounded verified page; offsets are local half-open intervals in exact immutable objects. */
     record IndexedRange(GenerationOutput output, long start, long stop) {
@@ -388,6 +488,13 @@ public interface TrainingDatasetLifecycleStore {
 
     /** Reconciles exact ordinary query retirement; absence only counts after a fenced durable read admission. */
     boolean reconcileSnapshotRead(ReadRequest request, Instant now);
+
+    /**
+     * Bounded recovery of durable public snapshot receipts after ordinary-query retirement.
+     * Returns the number of reconciled candidates, including a concurrent identical drain.
+     * Never reconciles materialized or private qualification reads and never releases a source pin.
+     */
+    int reconcileRetiredSnapshotReads(int limit, Instant now);
 
     /** Internal recovered-drain lookup of the server-generated globally unique execution ID. */
     Optional<ReadLease> findReadByExecution(String readId);

@@ -26,6 +26,11 @@ public final class IcebergPageSink extends AbstractIcebergPageSink {
         super(ctx);
     }
 
+    /** Internal Worker exact pre-issued one-file route; the caller owns its reserved FileIO. */
+    public IcebergPageSink(IcebergWriteContext ctx, String issuedObjectUri) {
+        super(IcebergWriteContext.issuedSingleFile(ctx, issuedObjectUri));
+    }
+
     @Override
     protected byte[] collectCommitMetadata() {
         if (partitioned) {

@@ -19,7 +19,6 @@ import org.apache.paimon.table.system.SchemasTable;
 import org.apache.paimon.table.system.SnapshotsTable;
 import org.apache.paimon.types.RowType;
 import org.pangrova.common.api.annotation.Internal;
-import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
@@ -82,12 +81,7 @@ public final class PaimonCatalogSystemTables {
     private static void streamMetadata(View view, PaimonAcceptedRequest accepted,
             PaimonCatalogAppendSession.AcceptedInput selected, Snapshot snapshot,
             PaimonRetainedSchema.Bound bound, Consumer<InternalRow> consumer, int maxRows) throws Exception {
-        var verified = PaimonSnapshotCommitPolicy.appendSelection(selected.head(), snapshot, bound, selected.io());
-        var scope = accepted.accepted().root().scope();
-        String actual = CatalogObjectMembership.retained(scope, verified.receipts().iterator()).digest(scope);
-        if (!Sha256Digests.equalSha256(actual, accepted.accepted().membershipSha256())) {
-            throw new IOException("Paimon system metadata differs from the accepted manifest closure");
-        }
+        var verified = PaimonCatalogAppendSession.requireAcceptedClosure(accepted, selected, snapshot, bound);
         var coverage = new Coverage(view, selected.head(), snapshot, verified.receipts());
         var table = FileStoreTableFactory.create(selected.io(), new Path(selected.head().tableRoot()),
                 bound.schema(), PaimonCatalogAppendSession.environment(selected.loader(), null));

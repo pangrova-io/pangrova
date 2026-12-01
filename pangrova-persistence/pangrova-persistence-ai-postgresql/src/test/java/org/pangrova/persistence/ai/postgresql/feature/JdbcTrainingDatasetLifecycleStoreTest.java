@@ -1,27 +1,37 @@
 package org.pangrova.persistence.ai.postgresql.feature;
 
 import org.junit.jupiter.api.Test;
+import org.flywaydb.core.Flyway;
 import org.pangrova.ai.control.enums.FeatureSplitKind;
+import org.pangrova.ai.control.feature.DatasetSourceHold;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersion;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Definition;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Intent;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.PinState;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReleaseAction;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SourceReleaseClaim;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.State;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.persistence.jdbc.api.generation.GenerationTransactionAuthority;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope.PolicySnapshot;
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope.TablePermission;
+import org.pangrova.security.api.enums.AuthorizedReadMode;
+import org.pangrova.security.api.enums.Privilege;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
+import org.pangrova.testing.testkit.postgres.SharedPostgres;
 
 import javax.sql.DataSource;
 import java.time.Instant;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -38,7 +48,167 @@ class JdbcTrainingDatasetLifecycleStoreTest extends ContainerTestBase {
     }
 
     // Also used by the Docker-free PostgreSQL 16 validation harness.
-    static void verifyRetention(DataSource source) {
+    static void verifyRetention(DataSource source) throws Exception {
+        var store = store(source);
+        var catalog = new JdbcFeatureCatalogStore(source);
+        var id = new TrainingDatasetId("tenant-a", "lake", "ml", "training");
+        var key = new Key(id, 3);
+        var intent = intent(key);
+        var definition = definition(key);
+        var hold = hold(definition);
+        var version = catalogVersion(id, key.version());
+        assertThat(store.createWithSources(version, definition, List.of(hold), false, NOW).state()).isEqualTo(State.DEFINED);
+        assertThat(store.createWithSources(version, definition, List.of(hold), true, NOW).definition()).isEqualTo(definition);
+        assertThat(catalog.findTrainingDataset(id, key.version())).isPresent();
+        assertThatThrownBy(() -> store.createWithSources(version, definition, List.of(hold), false, NOW))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(store.reservePublication(key, intent, NOW).pinState()).isEqualTo(PinState.INTENDED);
+        assertThatThrownBy(() -> store.confirmSourceHold(key, intent, hold, ignored -> {
+            throw new IllegalStateException("unknown connector result");
+        }, NOW)).isInstanceOf(IllegalStateException.class);
+        assertThat(store.find(key).orElseThrow().pinState()).isEqualTo(PinState.INTENDED);
+        var pinCalls = new AtomicInteger();
+        assertThat(store.confirmSourceHold(key, intent, hold, ignored -> pinCalls.incrementAndGet(), NOW).pinState())
+                .isEqualTo(PinState.PINNED);
+        store.confirmSourceHold(key, intent, hold, ignored -> pinCalls.incrementAndGet(), NOW);
+        assertThat(pinCalls.get()).isEqualTo(1);
+        assertThat(store.retire(key, NOW).state()).isEqualTo(State.RETIRING);
+        assertThat(store.claimSourceReleases(key, NOW)).isEmpty();
+        assertThatThrownBy(() -> store.reservePublication(key, intent, NOW))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(store.retentionCandidates(10, NOW.plusSeconds(61))).contains(key);
+        var claims = store.claimSourceReleases(key, NOW.plusSeconds(61));
+        assertThat(claims).hasSize(1);
+        var claim = claims.get(0);
+        assertThat(claim.action()).isEqualTo(ReleaseAction.UNPIN_CONFIRMED);
+        assertThat(store.find(key).orElseThrow().pinState()).isEqualTo(PinState.RELEASING);
+        var wrong = new SourceReleaseClaim(key, claim.hold(), java.util.UUID.randomUUID(),
+                claim.action(), claim.claimedAt());
+        assertThatThrownBy(() -> store.acknowledgeSourceRelease(wrong, NOW.plusSeconds(61)))
+                .hasMessageContaining("exact durable claim");
+        var alien = new DatasetSourceHold(hold.source(), hold.catalogSha256(), hold.readIdentity(), "wrong-owner");
+        var wrongOwner = new SourceReleaseClaim(key, alien, claim.claimId(), claim.action(), claim.claimedAt());
+        assertThatThrownBy(() -> store.acknowledgeSourceRelease(wrongOwner, NOW.plusSeconds(61)))
+                .hasMessageContaining("exact durable claim");
+        assertThat(store.acknowledgeSourceRelease(claim, NOW.plusSeconds(61)).state()).isEqualTo(State.RETIRED);
+        assertThat(store.claimSourceReleases(key, NOW.plusSeconds(61))).isEmpty();
+
+        var secondId = new TrainingDatasetId("tenant-a", "lake", "ml", "training_pending");
+        var second = new Key(secondId, 4);
+        var secondDefinition = definition(second);
+        store.createWithSources(catalogVersion(secondId, 4), secondDefinition, List.of(hold(secondDefinition)), false, NOW);
+        store.reservePublication(second, intent(second), NOW);
+        store.retire(second, NOW);
+        assertThat(store.claimSourceReleases(second, NOW)).isEmpty();
+        assertThat(store.find(second).orElseThrow().pinState()).isEqualTo(PinState.INTENDED);
+        var afterDeadline = NOW.plusSeconds(61);
+        assertThat(store.retentionCandidates(10, afterDeadline)).contains(second);
+        var uncertain = store.claimSourceReleases(second, afterDeadline).get(0);
+        assertThat(uncertain.action()).isEqualTo(ReleaseAction.REVOKE_UNCERTAIN);
+        // A failed/unknown external operation provides no ACK; recovery retains the exact uncertain action.
+        var restarted = store(source);
+        assertThat(restarted.claimSourceReleases(second, afterDeadline)).containsExactly(uncertain);
+        assertThat(restarted.find(second).orElseThrow().state()).isEqualTo(State.RETIRING);
+        var wrongAction = new SourceReleaseClaim(second, uncertain.hold(), uncertain.claimId(),
+                ReleaseAction.UNPIN_CONFIRMED, uncertain.claimedAt());
+        assertThatThrownBy(() -> restarted.acknowledgeSourceRelease(wrongAction, afterDeadline))
+                .hasMessageContaining("exact durable claim");
+        assertThat(restarted.acknowledgeSourceRelease(uncertain, afterDeadline).state()).isEqualTo(State.RETIRED);
+        assertThat(store.find(second).orElseThrow().state()).isEqualTo(State.RETIRED);
+        assertThat(store.find(new Key(new TrainingDatasetId("tenant-b", "lake", "ml", "training"), 3))).isEmpty();
+        verifyFreshEnrollmentRequired(source);
+    }
+
+    @Test
+    void historicalUnprovenSourceStateIsHeldWithoutReclaim() throws Exception {
+        verifyUpgradeHolds(SharedPostgres.isolatedDataSource());
+    }
+
+    /** Historical rows are inserted at V207 and are never reconstructed by V208. */
+    static void verifyUpgradeHolds(DataSource db) throws Exception {
+        var before = Flyway.configure().dataSource(db).locations("classpath:db/migration").target("207").load();
+        before.migrate();
+        before.validate();
+        var store = store(db);
+        var key = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", "unenrolled"), 5);
+        var definition = definition(key);
+        var logical = catalogVersion(key.id(), key.version());
+        try (var connection = db.getConnection()) {
+            connection.setAutoCommit(false);
+            JdbcFeatureCatalogStore.insertTrainingDataset(connection, logical);
+            JdbcDatasetDefinitions.insertDefinition(connection, definition, NOW);
+            connection.commit();
+        }
+        var previous = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", "old_releasing"), 6);
+        var previousDefinition = definition(previous);
+        var previousHold = hold(previousDefinition);
+        var previousIntent = intent(previous);
+        store.createWithSources(catalogVersion(previous.id(), previous.version()), previousDefinition,
+                List.of(previousHold), false, NOW);
+        store.reservePublication(previous, previousIntent, NOW);
+        store.confirmSourceHold(previous, previousIntent, previousHold, ignored -> {}, NOW);
+        store.retire(previous, NOW);
+        try (var c = db.getConnection(); var update = c.prepareStatement(
+                "UPDATE training_dataset_lifecycle SET pin_state='RELEASING'"
+                        + JdbcTrainingDatasetLifecycleStore.WHERE_KEY)) {
+            JdbcTrainingDatasetLifecycleStore.bindKey(update, previous, 1);
+            assertThat(update.executeUpdate()).isOne();
+        }
+        var current = Flyway.configure().dataSource(db).locations("classpath:db/migration").load();
+        current.migrate();
+        current.validate();
+        assertThat(current.migrate().migrationsExecuted).isZero();
+        assertThatThrownBy(() -> store.claimSourceReleases(previous, NOW.plusSeconds(61)))
+                .hasMessageContaining("durable exact member claim");
+        assertThat(store.find(previous).orElseThrow().pinState()).isEqualTo(PinState.RELEASING);
+        assertThat(store.artifactReclaimCandidates(previous, 10, NOW.plusSeconds(61))).isEmpty();
+        assertThatThrownBy(() -> store.find(key)).hasMessageContaining("no exact enrolled primary");
+        assertThatThrownBy(() -> store.sourceHolds(key)).hasMessageContaining("no exact enrolled primary");
+        assertThatThrownBy(() -> store.createWithSources(logical, definition, List.of(hold(definition)), true, NOW))
+                .hasMessageContaining("no exact enrolled primary");
+        assertThatThrownBy(() -> store.reservePublication(key, intent(key), NOW))
+                .hasMessageContaining("no exact enrolled primary");
+        assertThatThrownBy(() -> store.retire(key, NOW.plusSeconds(61)))
+                .hasMessageContaining("no exact enrolled primary");
+        assertThat(store.retentionCandidates(10, NOW.plusSeconds(61))).doesNotContain(key);
+        try (var connection = db.getConnection(); var statement = connection.prepareStatement(
+                "SELECT state,pin_state FROM training_dataset_lifecycle" + JdbcTrainingDatasetLifecycleStore.WHERE_KEY)) {
+            JdbcTrainingDatasetLifecycleStore.bindKey(statement, key, 1);
+            try (var rows = statement.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getString("state")).isEqualTo("DEFINED");
+                assertThat(rows.getString("pin_state")).isEqualTo("ABSENT");
+            }
+        }
+    }
+
+    private static void verifyFreshEnrollmentRequired(DataSource db) throws Exception {
+        var key = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", "missing_new_member"), 7);
+        try (var c = db.getConnection()) {
+            c.setAutoCommit(false);
+            JdbcFeatureCatalogStore.insertTrainingDataset(c, catalogVersion(key.id(), key.version()));
+            JdbcDatasetDefinitions.insertDefinition(c, definition(key), NOW);
+            assertThatThrownBy(c::commit).hasMessageContaining("complete enrolled primary");
+            c.rollback();
+        }
+        assertThat(store(db).find(key)).isEmpty();
+    }
+
+    private static Intent intent(Key key) {
+        return new Intent("owner", new DeferredAuthorizationScope(List.of(
+                new TablePermission(new QualifiedTableName("lake", "raw", "source"), Set.of("label"), Privilege.SELECT,
+                        AuthorizedReadMode.SECURITY_TRANSFORMED,
+                        new PolicySnapshot(Optional.empty(), Map.of("label", Optional.empty()))),
+                new TablePermission(new QualifiedTableName("lake", "ml", key.id().datasetName()), Set.of(),
+                        Privilege.ALTER, AuthorizedReadMode.NONE, PolicySnapshot.empty())), Optional.empty()));
+    }
+
+    private static DatasetSourceHold hold(Definition definition) {
+        return new DatasetSourceHold(definition.source(), definition.sourceCatalogSha256(),
+                "exact-fixture-selection", definition.pinOwner());
+    }
+
+    private static JdbcTrainingDatasetLifecycleStore store(DataSource source) {
         var authority = new GenerationTransactionAuthority() {
             @Override
             public AuthorizedDispatch authorize(java.sql.Connection c, String tenant, String job) {
@@ -59,71 +229,11 @@ class JdbcTrainingDatasetLifecycleStoreTest extends ContainerTestBase {
                 assertThat(scope.permissions()).hasSize(2);
             }
         };
-        var store = new JdbcTrainingDatasetLifecycleStore(source, (c, job, dispatch, pages) -> {
+        return new JdbcTrainingDatasetLifecycleStore(source, (c, job, dispatch, pages) -> {
             throw new AssertionError("Pin-only lifecycle must not invent an export job");
         }, authority, (c, id, owner, incarnation, fence) -> {
             throw new AssertionError("No read execution in pin-only persistence test");
         });
-        var catalog = new JdbcFeatureCatalogStore(source);
-        var id = new TrainingDatasetId("tenant-a", "lake", "ml", "training");
-        var key = new Key(id, 3);
-        var intent = new Intent("owner", DeferredAuthorizationScope.raw(
-                new QualifiedTableName("lake", "raw", "source"), Set.of("label"),
-                new QualifiedTableName("lake", "ml", "training")));
-        var definition = definition(key);
-        var version = catalogVersion(id, key.version());
-        assertThat(store.create(version, definition, false, NOW).state()).isEqualTo(State.DEFINED);
-        assertThat(store.create(version, definition, true, NOW).definition()).isEqualTo(definition);
-        assertThat(catalog.findTrainingDataset(id, key.version())).isPresent();
-        assertThatThrownBy(() -> store.create(version, definition, false, NOW))
-                .isInstanceOf(IllegalStateException.class);
-        assertThat(store.reservePublication(key, intent, NOW).pinState()).isEqualTo(PinState.INTENDED);
-        assertThatThrownBy(() -> store.markPinned(key, intent, ignored -> {
-            throw new IllegalStateException("unknown connector result");
-        }, NOW)).isInstanceOf(IllegalStateException.class);
-        assertThat(store.find(key).orElseThrow().pinState()).isEqualTo(PinState.INTENDED);
-        var pinCalls = new AtomicInteger();
-        assertThat(store.markPinned(key, intent, ignored -> pinCalls.incrementAndGet(), NOW).pinState())
-                .isEqualTo(PinState.PINNED);
-        store.markPinned(key, intent, ignored -> pinCalls.incrementAndGet(), NOW);
-        assertThat(pinCalls.get()).isEqualTo(1);
-        assertThat(store.retire(key, NOW).state()).isEqualTo(State.RETIRING);
-        assertThat(store.claimSourceRelease(key, NOW)).isEmpty();
-        assertThatThrownBy(() -> store.reservePublication(key, intent, NOW))
-                .isInstanceOf(IllegalStateException.class);
-        assertThat(store.retentionCandidates(10, NOW.plusSeconds(61))).contains(key);
-        assertThat(store.claimSourceRelease(key, NOW.plusSeconds(61)).orElseThrow().pinState())
-                .isEqualTo(PinState.RELEASING);
-        assertThatThrownBy(() -> store.markSourceReleased(key, "wrong-owner", NOW.plusSeconds(61)))
-                .isInstanceOf(IllegalStateException.class);
-        assertThat(store.markSourceReleased(key, definition.pinOwner(), NOW.plusSeconds(61)).state())
-                .isEqualTo(State.RETIRED);
-        assertThat(store.claimSourceRelease(key, NOW.plusSeconds(61))).isEmpty();
-
-        var secondId = new TrainingDatasetId("tenant-a", "lake", "ml", "training_pending");
-        var second = new Key(secondId, 4);
-        store.create(catalogVersion(secondId, 4), definition(second), false, NOW);
-        store.reservePublication(second, intent, NOW);
-        store.retire(second, NOW);
-        assertThat(store.claimSourceRelease(second, NOW.plusSeconds(61))).isEmpty();
-        assertThat(store.find(second).orElseThrow().pinState()).isEqualTo(PinState.INTENDED);
-        var afterDeadline = NOW.plusSeconds(61);
-        assertThat(store.retentionCandidates(10, afterDeadline)).contains(second);
-        assertThat(store.revokeUnconfirmedSource(second, NOW, ignored -> {
-            throw new AssertionError("No revocation before the retention deadline");
-        })).isFalse();
-        assertThat(store.revokeUnconfirmedSource(second, afterDeadline, ignored -> false)).isFalse();
-        assertThatThrownBy(() -> store.revokeUnconfirmedSource(second, afterDeadline, ignored -> {
-            throw new IllegalStateException("unknown connector commit");
-        })).isInstanceOf(IllegalStateException.class);
-        assertThat(store.find(second).orElseThrow().pinState()).isEqualTo(PinState.INTENDED);
-        assertThat(store.revokeUnconfirmedSource(second, afterDeadline, claim -> {
-            assertThat(claim.definition().key()).isEqualTo(second);
-            assertThat(claim.definition().pinOwner()).isEqualTo(definition(second).pinOwner());
-            return true;
-        })).isTrue();
-        assertThat(store.find(second).orElseThrow().state()).isEqualTo(State.RETIRED);
-        assertThat(store.find(new Key(new TrainingDatasetId("tenant-b", "lake", "ml", "training"), 3))).isEmpty();
     }
 
     static Definition definition(Key key) {
@@ -131,17 +241,18 @@ class JdbcTrainingDatasetLifecycleStoreTest extends ContainerTestBase {
         return new Definition(key, new Source("lake.raw.source", "42", "ICEBERG", "source-uuid",
                 "file:/fixture/source", "schema-fingerprint"), List.of("label"),
                 Base64.getEncoder().encodeToString(schema), Sha256Digests.sha256Hex(schema),
-                NOW.plusSeconds(60), "pin-" + key.version());
+                NOW.plusSeconds(60), "pin-" + key.version(),
+                org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadStrategy.MATERIALIZED, SHA);
     }
 
     static TrainingDatasetVersion catalogVersion(TrainingDatasetId id, long version) {
         return new TrainingDatasetVersion(id, version, "owner", Map.of("lake.raw.source", "42"),
-                Map.of(), "label", new byte[] {1}, SHA, FeatureSplitKind.ALL, 0,
+                Map.of(), null, new byte[] {1}, SHA, FeatureSplitKind.ALL, 0,
                 "{\"kind\":\"ALL\"}", "{\"label\":\"BIGINT\"}", "[\"lake.raw.source\"]",
                 """
                 {"source_snapshots":{"lake.raw.source":"42"},"source_query":"SELECT label FROM lake.raw.source",
-                 "feature_versions":{},"label":"label","split":{"kind":"ALL"},"schema":{"label":"BIGINT"},
-                 "lineage":["lake.raw.source"],"retention_until_epoch_ms":1789776060000}
+                 "schema":{"label":"BIGINT"},
+                 "lineage":["lake.raw.source"],"retention_until_epoch_ms":1789776060000,"read_strategy":"MATERIALIZED"}
                 """, SHA, NOW);
     }
 }

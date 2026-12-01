@@ -157,6 +157,16 @@ public interface IndexDescriptors {
             String tenantId, String catalog, String schema, String table,
             List<String> columns, boolean includeStale);
 
+    /**
+     * Exact READY candidates whose active publication belongs to the selected
+     * snapshot. Stores unable to prove this contract fail closed.
+     */
+    default List<PublishedIndexCandidate> findPublishedIndexCandidates(
+            String tenantId, String catalog, String schema, String table,
+            String sourceSnapshot, List<String> columns) {
+        return List.of();
+    }
+
     /** Marks an index as DROPPED. */
     void dropIndex(String indexId, Instant timestamp);
 

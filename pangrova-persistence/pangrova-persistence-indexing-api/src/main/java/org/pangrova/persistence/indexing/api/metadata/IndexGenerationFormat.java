@@ -14,17 +14,13 @@ public record IndexGenerationFormat(
         String schemaSha256,
         String writerBuildId) {
 
-    /** Semantic writer identity: composite scalar keys use the declared index column order. */
-    public static final String ORDERED_SCALAR_WRITER = "pangrova-scalar-declared-projection-v1";
+    /** Current semantic writer: source_id is the connector-selected immutable source identity. */
+    public static final String EXACT_SCALAR_SELECTED_SOURCE_WRITER = "pangrova-scalar-selected-source-v3";
 
-    /** Native retrieval and single-column scalar artifacts do not depend on this guarantee. */
-    public static boolean requiresOrderedWriter(IndexDescriptor descriptor) {
-        return !descriptor.indexType().requiresNativeArtifact() && descriptor.columnNames().size() > 1;
-    }
-
-    /** Unknown or missing writer provenance cannot establish composite scalar key semantics. */
-    public static boolean permitsScalarProjection(IndexDescriptor descriptor, String writerBuildId) {
-        return !requiresOrderedWriter(descriptor) || ORDERED_SCALAR_WRITER.equals(writerBuildId);
+    /** Older or missing scalar writer provenance cannot establish this source/value contract. */
+    public static boolean permitsScalarSource(IndexDescriptor descriptor, String writerBuildId) {
+        return descriptor.indexType().requiresNativeArtifact()
+                || EXACT_SCALAR_SELECTED_SOURCE_WRITER.equals(writerBuildId);
     }
 
     public IndexGenerationFormat {

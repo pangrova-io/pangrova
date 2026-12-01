@@ -17,21 +17,45 @@ import java.time.OffsetDateTime;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 
 import static org.pangrova.persistence.jdbc.operation.JdbcOperations.rollbackAfterFailure;
 
 /** One PostgreSQL head and immutable assignment receipts; no process-local session cache. */
 public final class JdbcSqlSessionStore implements SqlSessionStore {
+    private static final String ACTIVE_QUOTA_SQLSTATE = "P0S01";
     private static final String OPEN = """
             WITH t AS (SELECT clock_timestamp() AS now)
             INSERT INTO sql_sessions(session_id, tenant_id, principal, current_revision, opened_at, expires_at)
             SELECT ?, ?, ?, 0, t.now, t.now + (? * interval '1 millisecond') FROM t RETURNING expires_at
             """;
+    private static final String OPEN_KEYED = """
+            WITH t AS (SELECT clock_timestamp() AS now)
+            INSERT INTO sql_sessions(session_id, tenant_id, principal, current_revision, opened_at, expires_at,
+                                     open_key_sha256, open_lifetime_ms)
+            SELECT ?, ?, ?, 0, t.now, t.now + (? * interval '1 millisecond'), ?, ? FROM t
+            ON CONFLICT (sql_session_open_scope(tenant_id, principal, open_key_sha256))
+                WHERE open_key_sha256 IS NOT NULL DO NOTHING
+            RETURNING expires_at
+            """;
+    private static final String READ_OPEN = """
+            SELECT s.session_id, s.expires_at, s.open_lifetime_ms, r.properties,
+                   sql_session_receipt_replay_allowed(s.receipt_replay_until, clock_timestamp()) AS replay_allowed
+            FROM sql_sessions s JOIN sql_session_revisions r ON r.session_id = s.session_id AND r.revision = 0
+            WHERE s.open_key_sha256 IS NOT NULL
+              AND sql_session_open_scope(s.tenant_id, s.principal, s.open_key_sha256) =
+                  sql_session_open_scope(?, ?, ?)
+              AND s.tenant_id COLLATE "C" = ? AND s.principal COLLATE "C" = ?
+              AND s.open_key_sha256 COLLATE "C" = ?
+            """;
     private static final String LOCK_HEAD = """
-            SELECT current_revision, expires_at, closed_at IS NOT NULL AS closed,
-                   closed_at IS NULL AND expires_at > clock_timestamp() AS active
+            SELECT current_revision, expires_at, closed_at IS NOT NULL AS closed
             FROM sql_sessions WHERE session_id = ? AND tenant_id = ? AND principal = ? FOR UPDATE
+            """;
+    private static final String ACTIVE_UNDER_LOCK = """
+            SELECT expires_at > clock_timestamp() AS active
+            FROM sql_sessions WHERE session_id = ? AND tenant_id = ? AND principal = ? AND closed_at IS NULL
             """;
     private static final String CURRENT = """
             SELECT s.current_revision, s.expires_at, s.closed_at IS NULL
@@ -40,12 +64,20 @@ public final class JdbcSqlSessionStore implements SqlSessionStore {
                  AND r.revision = s.current_revision
             WHERE s.session_id = ? AND s.tenant_id = ? AND s.principal = ?
             """;
+    private static final String READ_RECEIPT = """
+            SELECT s.expires_at, r.revision, r.properties,
+                   sql_session_receipt_replay_allowed(s.receipt_replay_until, clock_timestamp()) AS replay_allowed
+            FROM sql_sessions s JOIN sql_session_revisions r ON r.session_id = s.session_id
+            WHERE s.session_id = ? AND s.tenant_id = ? AND s.principal = ? AND r.operation_id = ?
+            """;
     private static final String READ_REVISION = """
             SELECT properties FROM sql_session_revisions WHERE session_id = ? AND revision = ?
             """;
     private static final String READ_MUTATION = """
-            SELECT revision, properties, property_name, property_value
-            FROM sql_session_revisions WHERE session_id = ? AND operation_id = ?
+            SELECT r.revision, r.properties, r.property_name, r.property_value,
+                   sql_session_receipt_replay_allowed(s.receipt_replay_until, clock_timestamp()) AS replay_allowed
+            FROM sql_session_revisions r JOIN sql_sessions s ON s.session_id = r.session_id
+            WHERE r.session_id = ? AND r.operation_id = ?
             """;
     private static final String APPEND = """
             INSERT INTO sql_session_revisions(session_id, revision, properties, operation_id,
@@ -90,16 +122,102 @@ public final class JdbcSqlSessionStore implements SqlSessionStore {
     }
 
     @Override
-    public SqlSessionState current(SqlSessionState.Owner owner, SqlSessionState.Selection expected) {
+    public SqlSessionState openOrReplay(SqlSessionState.Owner owner, SqlSessionState.Open request) {
         Objects.requireNonNull(owner, "owner");
+        Objects.requireNonNull(request, "open request");
+        UUID candidate = UUID.randomUUID();
+        return transaction(connection -> {
+            // Immutable exact replays need not contend for new-session capacity.
+            var accepted = readOpenReceipt(connection, owner, request);
+            if (accepted.isPresent()) return accepted.orElseThrow();
+            var inserted = insertKeyedHead(connection, owner, request, candidate);
+            if (inserted.isEmpty()) {
+                return readOpenReceipt(connection, owner, request)
+                        .orElseThrow(JdbcSqlSessionStore::openConflict);
+            }
+            var selection = new SqlSessionState.Selection(candidate, 0);
+            append(connection, selection, request.properties(), null);
+            return new SqlSessionState(owner, selection, request.properties(), inserted.orElseThrow());
+        });
+    }
+
+    private static Optional<Instant> insertKeyedHead(Connection connection, SqlSessionState.Owner owner,
+            SqlSessionState.Open request, UUID candidate) throws SQLException {
+        try (var statement = connection.prepareStatement(OPEN_KEYED)) {
+            scope(statement, 1, candidate, owner);
+            statement.setLong(4, request.lifetimeMillis());
+            statement.setString(5, request.keyDigest());
+            statement.setLong(6, request.lifetimeMillis());
+            try (var rows = statement.executeQuery()) {
+                return rows.next() ? Optional.of(instant(rows)) : Optional.empty();
+            }
+        }
+    }
+
+    private static Optional<SqlSessionState> readOpenReceipt(Connection connection, SqlSessionState.Owner owner,
+            SqlSessionState.Open request) throws SQLException {
+        try (var statement = connection.prepareStatement(READ_OPEN)) {
+            openScope(statement, 1, owner, request.keyDigest());
+            openScope(statement, 4, owner, request.keyDigest());
+            try (var rows = statement.executeQuery()) {
+                // The unique scope index is only a lookup accelerator. Complete owner and key
+                // equality are required separately even in the event of a digest collision.
+                if (!rows.next()) return Optional.empty();
+                if (rows.getLong("open_lifetime_ms") != request.lifetimeMillis()) throw openConflict();
+                var properties = properties(rows);
+                if (!properties.equals(request.properties())) throw openConflict();
+                requireReplayAllowed(rows.getBoolean("replay_allowed"));
+                var selection = new SqlSessionState.Selection(rows.getObject("session_id", UUID.class), 0);
+                return Optional.of(new SqlSessionState(owner, selection, properties, instant(rows)));
+            }
+        }
+    }
+
+    @Override
+    public SqlSessionState current(SqlSessionState.Owner owner, SqlSessionState.Selection expected) {
         Objects.requireNonNull(expected, "expected revision");
+        return readActiveHead(owner, expected.sessionId(), java.util.OptionalLong.of(expected.revision()));
+    }
+
+    @Override
+    public SqlSessionState activeHead(SqlSessionState.Owner owner, UUID sessionId) {
+        return readActiveHead(owner, sessionId, java.util.OptionalLong.empty());
+    }
+
+    private SqlSessionState readActiveHead(SqlSessionState.Owner owner, UUID sessionId,
+            java.util.OptionalLong expectedRevision) {
+        Objects.requireNonNull(owner, "owner");
+        Objects.requireNonNull(sessionId, "session ID");
         try (var connection = dataSource.getConnection();
              var statement = connection.prepareStatement(CURRENT)) {
-            scope(statement, 1, expected.sessionId(), owner);
+            scope(statement, 1, sessionId, owner);
             try (var rows = statement.executeQuery()) {
                 if (!rows.next() || !rows.getBoolean("active")) throw unavailable();
-                if (rows.getLong("current_revision") != expected.revision()) throw revisionConflict();
-                return new SqlSessionState(owner, expected, properties(rows), instant(rows));
+                long revision = rows.getLong("current_revision");
+                if (expectedRevision.isPresent() && revision != expectedRevision.getAsLong()) {
+                    throw revisionConflict();
+                }
+                var selection = new SqlSessionState.Selection(sessionId, revision);
+                return new SqlSessionState(owner, selection, properties(rows), instant(rows));
+            }
+        } catch (SQLException failure) {
+            throw failed(failure);
+        }
+    }
+
+    @Override
+    public Optional<SqlSessionState> mutationReceipt(SqlSessionState.Owner owner, SqlSessionState.ReceiptKey key) {
+        Objects.requireNonNull(owner, "owner");
+        Objects.requireNonNull(key, "receipt key");
+        try (var connection = dataSource.getConnection();
+             var statement = connection.prepareStatement(READ_RECEIPT)) {
+            scope(statement, 1, key.sessionId(), owner);
+            statement.setString(4, key.operationId());
+            try (var rows = statement.executeQuery()) {
+                if (!rows.next()) return Optional.empty();
+                requireReplayAllowed(rows.getBoolean("replay_allowed"));
+                var selection = new SqlSessionState.Selection(key.sessionId(), rows.getLong("revision"));
+                return Optional.of(new SqlSessionState(owner, selection, properties(rows), instant(rows)));
             }
         } catch (SQLException failure) {
             throw failed(failure);
@@ -113,9 +231,11 @@ public final class JdbcSqlSessionStore implements SqlSessionStore {
         var expected = mutation.expected();
         return transaction(connection -> {
             Head head = lock(connection, expected.sessionId(), owner);
-            var previous = replay(connection, owner, mutation, head.expiresAt());
+            var previous = replay(connection, owner, mutation, head);
             if (previous != null) return previous;
-            if (!head.active()) throw unavailable();
+            // Evaluate the database clock in a fresh statement after the head lock and exact receipt lookup.
+            // A new mutation is admitted at this point; an accepted historical receipt never needs an active head.
+            if (head.closed() || !activeUnderLock(connection, expected.sessionId(), owner)) throw unavailable();
             if (head.revision() != expected.revision()) throw revisionConflict();
             if (head.revision() == SqlSessionState.MAX_REVISION) {
                 throw new SqlSessionException(SqlSessionException.Reason.REVISION_LIMIT);
@@ -158,14 +278,23 @@ public final class JdbcSqlSessionStore implements SqlSessionStore {
             scope(statement, 1, id, owner);
             try (var rows = statement.executeQuery()) {
                 if (!rows.next()) throw unavailable();
-                return new Head(rows.getLong("current_revision"), instant(rows),
-                        rows.getBoolean("closed"), rows.getBoolean("active"));
+                return new Head(rows.getLong("current_revision"), instant(rows), rows.getBoolean("closed"));
+            }
+        }
+    }
+
+    private static boolean activeUnderLock(Connection connection, UUID id, SqlSessionState.Owner owner)
+            throws SQLException {
+        try (var statement = connection.prepareStatement(ACTIVE_UNDER_LOCK)) {
+            scope(statement, 1, id, owner);
+            try (var rows = statement.executeQuery()) {
+                return rows.next() && rows.getBoolean("active");
             }
         }
     }
 
     private static SqlSessionState replay(Connection connection, SqlSessionState.Owner owner,
-            SqlSessionState.Mutation mutation, Instant expiresAt) throws SQLException {
+            SqlSessionState.Mutation mutation, Head head) throws SQLException {
         try (var statement = connection.prepareStatement(READ_MUTATION)) {
             statement.setObject(1, mutation.expected().sessionId());
             statement.setString(2, mutation.operationId());
@@ -177,9 +306,11 @@ public final class JdbcSqlSessionStore implements SqlSessionStore {
                         || !mutation.value().equals(rows.getString("property_value"))) {
                     throw new SqlSessionException(SqlSessionException.Reason.MUTATION_CONFLICT);
                 }
+                // Observe database time after the row lock, not before a delayed lock acquisition.
+                requireReplayAllowed(rows.getBoolean("replay_allowed"));
                 return new SqlSessionState(owner,
                         new SqlSessionState.Selection(mutation.expected().sessionId(), revision),
-                        properties(rows), expiresAt);
+                        properties(rows), head.expiresAt());
             }
         }
     }
@@ -218,6 +349,13 @@ public final class JdbcSqlSessionStore implements SqlSessionStore {
         statement.setString(start + 2, owner.principal());
     }
 
+    private static void openScope(PreparedStatement statement, int start,
+            SqlSessionState.Owner owner, String keyDigest) throws SQLException {
+        statement.setString(start, owner.tenantId());
+        statement.setString(start + 1, owner.principal());
+        statement.setString(start + 2, keyDigest);
+    }
+
     private static Map<String, String> properties(ResultSet rows) throws SQLException {
         return CanonicalJsonMapper.readObjectTextFields(rows.getString("properties"))
                 .map(SqlSessionProperties::copy)
@@ -248,15 +386,26 @@ public final class JdbcSqlSessionStore implements SqlSessionStore {
         return new SqlSessionException(SqlSessionException.Reason.UNAVAILABLE);
     }
 
+    private static SqlSessionException openConflict() {
+        return new SqlSessionException(SqlSessionException.Reason.OPEN_CONFLICT);
+    }
+
     private static SqlSessionException revisionConflict() {
         return new SqlSessionException(SqlSessionException.Reason.REVISION_CONFLICT);
     }
 
-    private static IllegalStateException failed(SQLException failure) {
+    private static void requireReplayAllowed(boolean allowed) {
+        if (!allowed) throw new SqlSessionException(SqlSessionException.Reason.RECEIPT_EXPIRED);
+    }
+
+    private static RuntimeException failed(SQLException failure) {
+        if (ACTIVE_QUOTA_SQLSTATE.equals(failure.getSQLState())) {
+            return new SqlSessionException(SqlSessionException.Reason.ACTIVE_QUOTA);
+        }
         return new IllegalStateException("Durable SQL session operation failed", failure);
     }
 
-    private record Head(long revision, Instant expiresAt, boolean closed, boolean active) {}
+    private record Head(long revision, Instant expiresAt, boolean closed) {}
 
     @FunctionalInterface
     private interface Transaction<T> {

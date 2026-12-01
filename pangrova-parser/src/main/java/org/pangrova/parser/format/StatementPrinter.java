@@ -217,8 +217,7 @@ final class StatementPrinter {
                 // Index DDL
                 Map.entry(CreateIndexStatement.class, s -> indexPrinter.printCreateIndex((CreateIndexStatement) s)),
                 Map.entry(DropIndexStatement.class, s -> indexPrinter.printDropIndex((DropIndexStatement) s)),
-                Map.entry(ShowIndexesStatement.class, s -> "SHOW INDEXES ON " + printer.printId(((
-                        ShowIndexesStatement) s).tableName())),
+                Map.entry(ShowIndexesStatement.class, s -> printShowIndexes((ShowIndexesStatement) s)),
                 Map.entry(AlterIndexStatement.class, s -> indexPrinter.printAlterIndex((AlterIndexStatement) s)),
                 // Clustering DDL
                 Map.entry(SetClusteringOrderStatement.class, s -> printSetClusteringOrder((
@@ -648,7 +647,12 @@ final class StatementPrinter {
     private String printDescribeTable(DescribeTableStatement statement) {
         String relation = statement.systemTableRef().map(printer::printSystemTableReference)
                 .orElseGet(() -> printer.printId(statement.tableName()));
-        return "DESCRIBE " + relation;
+        return "DESCRIBE " + relation + (statement.extended() ? " EXTENDED" : "");
+    }
+
+    private String printShowIndexes(ShowIndexesStatement statement) {
+        return "SHOW INDEXES ON " + printer.printId(statement.tableName())
+                + (statement.withStatus() ? " WITH STATUS" : "");
     }
 
     private String printShowTables(ShowTablesStatement s) {

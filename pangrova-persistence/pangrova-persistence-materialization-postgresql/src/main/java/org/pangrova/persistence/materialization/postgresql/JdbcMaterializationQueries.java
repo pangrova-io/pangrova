@@ -26,6 +26,7 @@ import org.pangrova.materialization.api.domain.Schedule;
 import org.pangrova.materialization.api.domain.TenantId;
 import org.pangrova.materialization.api.port.CommandRecord;
 import org.pangrova.materialization.api.port.GcHistoryEntry;
+import org.pangrova.materialization.api.port.MaterializationStatus;
 import org.pangrova.materialization.api.port.ReclaimableSourcePin;
 
 import static org.pangrova.persistence.jdbc.operation.JdbcOperations.getInstant;
@@ -83,11 +84,17 @@ final class JdbcMaterializationQueries {
                 QualifiedName.parse(result.getString("downstream_object"))));
     }
 
-    public List<MaterializationObject> listObjects(TenantId tenant) {
-        String sql = "SELECT " + JdbcMaterializationRows.OBJECT_COLUMNS + " FROM materialization.objects "
-                + "WHERE tenant_id=? ORDER BY object_name";
-        return jdbc.queryList("listObjects", sql,
-                statement -> statement.setString(1, tenant.value()), JdbcMaterializationRows::mapObject);
+    public List<MaterializationStatus> listStatuses(TenantId tenant) {
+        return jdbc.queryList("listStatuses",
+                JdbcMaterializationStatusRows.SELECT + " WHERE o.tenant_id=? ORDER BY o.object_name",
+                statement -> statement.setString(1, tenant.value()), JdbcMaterializationStatusRows::map);
+    }
+
+    public Optional<MaterializationStatus> findStatus(MaterializationId object) {
+        return jdbc.queryOne("findStatus",
+                JdbcMaterializationStatusRows.SELECT + " WHERE o.tenant_id=? AND o.object_name=?",
+                statement -> JdbcMaterializationRows.bindObjectId(statement, 1, object),
+                JdbcMaterializationStatusRows::map);
     }
 
     public List<RefreshAttempt> findAttempts(TenantId tenant,
@@ -319,6 +326,10 @@ final class JdbcMaterializationQueries {
                 + ") "
                 + "AND NOT EXISTS (SELECT 1 FROM materialization.reader_pins p "
                 + "  WHERE p.generation_id=g.generation_id AND p.expires_at>?) "
+                + "AND NOT EXISTS (SELECT 1 FROM materialization.retained_read_holds h "
+                + "  WHERE h.base_generation_id=g.generation_id AND h.role='BASE_PHYSICAL' "
+                + "  AND NOT EXISTS (SELECT 1 FROM materialization.retained_read_release_completions c "
+                + "      WHERE c.attempt_id=h.attempt_id)) "
                 + "AND NOT EXISTS (SELECT 1 FROM materialization.generations d "
                 + "  WHERE d.base_generation_id=g.generation_id "
                 + "  AND d.state IN ('CANDIDATE','COMMITTED','PUBLISHED','QUARANTINED')) "

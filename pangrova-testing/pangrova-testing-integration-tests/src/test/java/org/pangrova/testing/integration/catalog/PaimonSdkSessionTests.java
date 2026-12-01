@@ -14,14 +14,19 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.paimon.PaimonAppendAuthority;
 import org.pangrova.connector.paimon.PaimonCatalogAppendSession;
 import org.pangrova.connector.paimon.PaimonCatalogSystemTables;
+import org.pangrova.connector.paimon.PaimonRetainedFileScan;
 import org.pangrova.connector.paimon.PaimonCatalogSystemTables.View;
 import org.pangrova.connector.paimon.PaimonSnapshotCommitPolicy;
 import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
+import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
@@ -40,6 +45,9 @@ import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
 import org.pangrova.protocol.catalog.PaimonCatalogProposal;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonStagedObject;
+import org.pangrova.protocol.source.DataSplitProtoCodec;
+import org.pangrova.protocol.source.ExactSourceReadContract;
+import org.pangrova.protocol.v2.DataSplit;
 
 import javax.sql.DataSource;
 import java.nio.file.Files;
@@ -51,9 +59,13 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 
 /** Single genuine SDK -> filesystem SPI fixture -> PG -> official HTTP -> retained SDK scan qualification. */
 final class PaimonSdkSessionTests {
@@ -65,7 +77,7 @@ final class PaimonSdkSessionTests {
     static void exerciseProvider(DataSource db, String provider) throws Exception {
         var scratch = Files.createTempDirectory("paimon-session-proof-");
         try {
-            verify(db, provider, scratch);
+            verify(db, provider, Files.createDirectory(scratch.resolve("qualified")));
         } finally {
             try (var tree = Files.walk(scratch)) {
                 for (var path : tree.sorted(Comparator.reverseOrder()).toList()) Files.deleteIfExists(path);
@@ -75,11 +87,23 @@ final class PaimonSdkSessionTests {
 
     private static void verify(DataSource db, String provider, Path scratch) throws Exception {
         var type = "s3".equals(provider) ? StorageType.S3 : StorageType.OSS;
+        var objects = new PaimonSdkObjectStoreFixture(type, Files.createDirectory(scratch.resolve("objects")));
+        verify(db, provider, scratch, objects, "https://fixture.invalid", "region");
+    }
+
+    static void exerciseOfficialOss(DataSource db, Path scratch, PaimonSdkStorageProbe storage,
+            String endpoint, String region) throws Exception {
+        verify(db, "oss", Files.createDirectory(scratch.resolve("authoritative")), storage, endpoint, region);
+    }
+
+    private static void verify(DataSource db, String provider, Path scratch,
+            PaimonSdkStorageProbe objects, String endpoint, String region) throws Exception {
         String warehouse = provider + "://session-test/wh";
         String uri = warehouse + "/db/docs";
-        var location = ObjectLocation.forRoot("sdk-session", type, uri, "https://fixture.invalid", "region",
-                Map.of("access-key-id", "fixture", "secret-access-key", "fixture"), Map.of());
-        var objects = new PaimonSdkObjectStoreFixture(type, Files.createDirectory(scratch.resolve("objects")));
+        var location = ObjectLocation.forRoot(PaimonRetainedPublication.REVISION_PROFILE,
+                objects.storageType(), uri, endpoint, region,
+                Map.of("access-key-id", "fixture", "secret-access-key", "fixture"),
+                Map.of("path-style-access", "true"));
         var drafts = Files.createDirectory(scratch.resolve("drafts"));
         var schema = schema(scratch);
         var catalogs = new PostgresCatalogDeploymentRepository(db);
@@ -100,8 +124,8 @@ final class PaimonSdkSessionTests {
         var authority = new JdbcPaimonCatalogAuthority(db, deployment, security);
         var retained = new JdbcPaimonRetainedPublications(db);
         var first = append(db, authority, root, original, schema, location, objects, drafts, 101L, false);
-        int priorPuts = objects.puts();
         objects.replaceCurrent(location);
+        int priorPuts = objects.puts();
         var secondHead = new PaimonSnapshotCommitPolicy.Head(root.tableUuid(), "main", uri,
                 root.scope().namespaceId(), first.revision(), first.snapshot());
         var callerOptions = new java.util.HashMap<>(schema.options());
@@ -113,9 +137,43 @@ final class PaimonSdkSessionTests {
         assertThat(objects.puts()).isGreaterThan(priorPuts);
         assertThat(objects.ranges()).isPositive();
         objects.replaceCurrent(location);
-        assertThat(scan(retained, first, fieldIdenticalButWrongOptions, location, objects)).containsExactly(101L);
-        assertThat(scan(retained, second, fieldIdenticalButWrongOptions, location, objects)).containsExactlyInAnyOrder(101L, 202L);
-        assertThat(catalogs.deleteCatalogDescriptor(descriptor.identity())).isTrue();
+        // Another small file in an existing partition exercises multiple physical
+        // files from one SDK split group. All generations still use immutable objects.
+        var thirdHead = new PaimonSnapshotCommitPolicy.Head(root.tableUuid(), "main", uri,
+                root.scope().namespaceId(), second.revision(), second.snapshot());
+        var third = append(db, authority, root, thirdHead, schema, location, objects, drafts, 303L, false);
+        assertThat(third.snapshot()).isEqualTo(3);
+        objects.replaceCurrent(location);
+        var live = catalogs.getCatalogDescriptor("lake").orElseThrow();
+        var declaration = new SourceCatalogDeclaration(deployment, live.provider(), live.properties(),
+                live.allowedTenants());
+        var historical = scan(db, retained, first, fieldIdenticalButWrongOptions, location, objects,
+                Optional.empty(), declaration);
+        assertThat(historical.rows()).containsExactly(101L);
+        var later = scan(db, retained, second, fieldIdenticalButWrongOptions, location, objects,
+                Optional.of(historical.splits().get(0)), declaration);
+        assertThat(later.rows()).containsExactlyInAnyOrder(101L, 202L);
+        var latest = scan(db, retained, third, schema, location, objects, Optional.of(later.splits().get(0)), declaration);
+        assertThat(latest.rows()).containsExactlyInAnyOrder(101L, 202L, 303L);
+        assertThat(latest.splits()).hasSize(3);
+        assertThat(latest.splits().stream().map(PaimonRetainedFileScan.Split::id)).doesNotContainAnyElementsOf(
+                later.splits().stream().map(PaimonRetainedFileScan.Split::id).toList());
+        // A re-created same-name catalog must never make old retained Dataset evidence current.
+        try (var historicalHold = PaimonDatasetReferenceTests.enroll(db, retained, first)) {
+            assertThat(historicalHold.restore()).isEqualTo(first);
+            assertThat(catalogs.deleteCatalogDescriptor(descriptor.identity())).isTrue();
+            var replacement = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,
+                    Map.of("warehouse", warehouse), "", Set.of("tenant"));
+            catalogs.saveCatalogDescriptor(replacement);
+            try {
+                assertThatThrownBy(historicalHold::restore).isInstanceOf(IllegalStateException.class);
+                assertThatThrownBy(() -> retained.restore(first.reference(), historicalHold.owner()))
+                        .isInstanceOf(SecurityException.class);
+            } finally {
+                retained.revoke(first, historicalHold.owner());
+                assertThat(catalogs.deleteCatalogDescriptor(replacement.identity())).isTrue();
+            }
+        }
         try (var remaining = Files.list(drafts)) {
             assertThat(remaining).isEmpty();
         }
@@ -154,7 +212,7 @@ final class PaimonSdkSessionTests {
 
     private static PaimonRetainedPublication append(DataSource db, JdbcPaimonCatalogAuthority jdbc,
             PaimonRetainedPublication.Root root, PaimonSnapshotCommitPolicy.Head parent, TableSchema schema,
-            ObjectLocation location, PaimonSdkObjectStoreFixture objects, Path drafts, long value, boolean loseReply)
+            ObjectLocation location, PaimonSdkStorageProbe objects, Path drafts, long value, boolean loseReply)
             throws Exception {
         var intent = PaimonCatalogAuthorityIntegrationTest.originalIntent(db, root.deployment(), parent,
                 root.schemaFingerprint(), schema.partitionKeys());
@@ -162,6 +220,31 @@ final class PaimonSdkSessionTests {
         var bound = new Bound(jdbc, intent.owner());
         var port = new PaimonAppendAuthority(bound, bound, bound);
         try (var http = new PaimonCatalogWireHarness(jdbc, intent.owner())) {
+            if (parent.snapshotId() == 0) {
+                int priorPuts = objects.puts();
+                assertThatThrownBy(() -> PaimonCatalogAppendSession.append(plan, schema,
+                        List.<InternalRow>of().iterator(), port, alternateProfile(location, root.scope().tableRoot()),
+                        () -> { throw new AssertionError("Unqualified profile must not open storage"); },
+                        drafts, LIMITS, () -> { throw new AssertionError("Unqualified profile must not open SDK HTTP"); }))
+                        .hasMessageContaining("canonical Paimon retained publication profile");
+                assertThat(jdbc.preparedForReplay(intent.owner())).isEmpty();
+                assertThat(objects.puts()).isEqualTo(priorPuts);
+            }
+            if (parent.snapshotId() == 0 && objects.storageType() == StorageType.OSS) {
+                int putsBefore = objects.puts();
+                assertThatThrownBy(() -> PaimonCatalogAppendSession.append(plan, schema,
+                        List.<InternalRow>of(GenericRow.of(value, BinaryString.fromString("west"))).iterator(),
+                        port, location, () -> org.pangrova.testing.testkit.file.ReadOnlyObjectStoreAccessor.provider(
+                                objects.provider()), drafts, LIMITS, () -> http.transport(root.tableUuid())))
+                        .hasStackTraceContaining("Reservation-addressed PUT target validation is unavailable");
+                try (var c = db.getConnection(); var query = c.prepareStatement(
+                        "SELECT count(*) FROM paimon_reserved_append_objects"); var rows = query.executeQuery()) {
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getLong(1)).isZero();
+                }
+                assertThat(objects.puts()).isEqualTo(putsBefore);
+                assertThat(jdbc.preparedForReplay(intent.owner())).isEmpty();
+            }
             if (loseReply) http.loseNextAcceptedReply();
             try {
                 PaimonCatalogAppendSession.append(plan, schema, List.<InternalRow>of(GenericRow.of(value, BinaryString.fromString(value == 101L ? "west" : "east"))).iterator(),
@@ -198,30 +281,338 @@ final class PaimonSdkSessionTests {
         return new JdbcPaimonRetainedPublications(db).observe(root, revision, parent.snapshotId() + 1);
     }
 
-    private static List<Long> scan(JdbcPaimonRetainedPublications retained, PaimonRetainedPublication proof,
-            TableSchema schema, ObjectLocation location, PaimonSdkObjectStoreFixture storage) throws Exception {
-        var owner = new SnapshotPinOwner(UUID.randomUUID().toString(), 0, "sdk-reader");
-        retained.pin(proof, owner);
-        try {
-            var accepted = retained.acceptedRequest(proof, owner);
-            var members = new ArrayList<CatalogObjectMembership.Receipt>();
-            while (members.size() < proof.memberCount()) {
-                members.addAll(retained.members(proof, owner, members.size(), 64));
+    private record ScanProof(List<Long> rows, List<PaimonRetainedFileScan.Split> splits) {
+        ScanProof {
+            rows = List.copyOf(rows);
+            splits = List.copyOf(splits);
+        }
+    }
+
+    private static ScanProof scan(DataSource db, JdbcPaimonRetainedPublications retained, PaimonRetainedPublication proof,
+            TableSchema schema, ObjectLocation location, PaimonSdkStorageProbe storage,
+            Optional<PaimonRetainedFileScan.Split> foreign, SourceCatalogDeclaration declaration) throws Exception {
+        try (var dataset = PaimonDatasetReferenceTests.enroll(db, retained, proof)) {
+            var owner = dataset.owner();
+            try {
+                var restored = dataset.restore();
+                assertThat(restored).isEqualTo(proof);
+                var accepted = retained.acceptedRequest(restored, owner);
+                var members = new ArrayList<CatalogObjectMembership.Receipt>();
+                while (members.size() < restored.memberCount()) {
+                    members.addAll(retained.members(restored, owner, members.size(), 64));
+                }
+                var retainedContext = new PaimonSdkRetainedWorkerReads.Context(db, retained, owner);
+                verifyUnavailableDataBeforeDelivery(accepted, members, schema, location, storage,
+                        ownerValidator(retainedContext));
+                retained.validate(restored, owner);
+                var result = new ArrayList<Long>();
+                PaimonCatalogAppendSession.read(accepted, members.iterator(), schema, location, storage::provider,
+                        row -> result.add(row.getLong(0)));
+                verifySystemViews(accepted, members, location, storage, result.size());
+                return new ScanProof(result, verifyFileSplits(accepted, members, location, storage, result, foreign,
+                        declaration, retainedContext, dataset.status().hold()));
+            } finally {
+                retained.revoke(proof, owner);
+                assertThatThrownBy(dataset::restore).isInstanceOf(IllegalStateException.class);
+                assertThatThrownBy(() -> retained.acceptedRequest(proof, owner)).isInstanceOf(IllegalStateException.class);
+                assertThatThrownBy(() -> retained.members(proof, owner, 0, 1)).isInstanceOf(IllegalStateException.class);
+                assertThatThrownBy(() -> retained.validate(proof, owner)).isInstanceOf(IllegalStateException.class);
             }
-            var result = new ArrayList<Long>();
-            PaimonCatalogAppendSession.read(accepted, members.iterator(), schema, location, storage::provider,
-                    row -> result.add(row.getLong(0)));
-            verifySystemViews(accepted, members, location, storage, result.size());
-            return result;
+        }
+    }
+
+    private static List<PaimonRetainedFileScan.Split> verifyFileSplits(PaimonAcceptedRequest accepted,
+            List<CatalogObjectMembership.Receipt> members, ObjectLocation location, PaimonSdkStorageProbe store,
+            List<Long> expected, Optional<PaimonRetainedFileScan.Split> foreign, SourceCatalogDeclaration declaration,
+            PaimonSdkRetainedWorkerReads.Context retained,
+            org.pangrova.ai.control.feature.DatasetSourceHold hold) throws Exception {
+        List<PaimonRetainedFileScan.Split> first;
+        org.pangrova.connector.api.metadata.table.ConnectorReadSelection selection;
+        List<DataSplit> nativeDescriptors;
+        var read = new ArrayList<Long>();
+        var firstFile = new ArrayList<Long>();
+        // A single validated session is reused across files; checkpoint only a completed file.
+        var requireOwner = ownerValidator(retained);
+        var foreignLocation = alternateProfile(location, accepted.accepted().root().scope().tableRoot());
+        assertThatThrownBy(() -> PaimonRetainedFileScan.open(accepted, members.iterator(), foreignLocation,
+                () -> { throw new AssertionError("Unqualified profile must not open storage"); },
+                ignored -> { throw new AssertionError("Unqualified profile must not borrow an owner"); }))
+                .hasMessageContaining("canonical Paimon retained publication profile");
+        var reader = PaimonRetainedFileScan.open(accepted, members.iterator(), location, store::provider, requireOwner);
+        try (reader) {
+            first = reader.splits();
+            assertThat(first.stream().mapToLong(PaimonRetainedFileScan.Split::rows).sum()).isEqualTo(expected.size());
+            assertThat(first.stream().map(PaimonRetainedFileScan.Split::id)).doesNotHaveDuplicates();
+            assertThat(first).isNotEmpty();
+            nativeDescriptors = verifyNativeDescriptors(reader, accepted, members, declaration, store, location);
+            selection = PaimonRetainedSelectionTests.verify(
+                    retained.db(), reader, accepted.accepted(), hold, nativeDescriptors);
+            PaimonSdkRetainedWorkerReads.verify(retained, accepted.accepted(), reader,
+                    declaration, store, location);
+            reader.read(first.get(0), row -> {
+                assertThat(DataSplitProtoCodec.stringPartitionValues(nativeDescriptors.get(0)))
+                        .containsEntry("region", row.getString(1).toString());
+                firstFile.add(row.getLong(0));
+            });
+            assertThat(firstFile.size()).isEqualTo(first.get(0).rows());
+        }
+        assertThatThrownBy(reader::splits).hasMessageContaining("closed");
+        assertThatThrownBy(reader::readSelection).hasMessageContaining("closed");
+        assertThatThrownBy(() -> reader.nativeSplit(first.get(0), declaration)).hasMessageContaining("closed");
+        read.addAll(firstFile);
+        // Reopen after process-local state is discarded. The old completed split's identity remains stable.
+        try (var reopened = PaimonRetainedFileScan.open(
+                accepted, members.iterator(), location, store::provider, requireOwner)) {
+            assertThat(reopened.splits()).containsExactlyElementsOf(first);
+            assertThat(reopened.readSelection()).isEqualTo(selection);
+            assertThat(first.stream().map(split -> reopened.nativeSplit(split, declaration)).toList())
+                    .containsExactlyElementsOf(nativeDescriptors);
+            for (int i = 1; i < first.size(); i++) {
+                var split = first.get(i);
+                var fileRows = new ArrayList<Long>();
+                var descriptor = reopened.nativeSplit(split, declaration);
+                reopened.read(split, row -> {
+                    assertThat(DataSplitProtoCodec.stringPartitionValues(descriptor))
+                            .containsEntry("region", row.getString(1).toString());
+                    fileRows.add(row.getLong(0));
+                });
+                assertThat(fileRows.size()).isEqualTo(split.rows());
+                read.addAll(fileRows);
+            }
+            assertThat(read).containsExactlyInAnyOrderElementsOf(expected);
+            var repeat = new ArrayList<Long>();
+            reopened.read(first.get(0), row -> repeat.add(row.getLong(0)));
+            assertThat(repeat).containsExactlyElementsOf(firstFile);
+            var wrong = new PaimonRetainedFileScan.Split("0".repeat(64), 1);
+            assertThatThrownBy(() -> reopened.read(wrong, row -> { throw new AssertionError("Unexpected row"); }))
+                    .hasMessageContaining("not in this accepted");
+            var split = first.get(0);
+            var wrongCount = new PaimonRetainedFileScan.Split(split.id(), split.rows() + 1);
+            assertThatThrownBy(() -> reopened.read(wrongCount, row -> { throw new AssertionError("Unexpected row"); }))
+                    .hasMessageContaining("not in this accepted");
+            if (foreign.isPresent()) {
+                assertThatThrownBy(() -> reopened.nativeSplit(foreign.orElseThrow(), declaration))
+                        .hasMessageContaining("not in this accepted");
+                assertThatThrownBy(() -> reopened.read(foreign.orElseThrow(), row -> {
+                    throw new AssertionError("Unexpected row");
+                })).hasMessageContaining("not in this accepted");
+            }
+            // A callback failure does not complete the file or hide an open reader.
+            assertThatThrownBy(() -> reopened.read(split, row -> { throw new IllegalStateException("consumer stopped"); }))
+                    .hasMessageContaining("consumer stopped");
+            var retry = new ArrayList<Long>();
+            reopened.read(split, row -> retry.add(row.getLong(0)));
+            assertThat(retry).containsExactlyElementsOf(firstFile);
+        }
+        var incomplete = new ArrayList<>(members);
+        incomplete.remove(0);
+        assertThatThrownBy(() -> PaimonRetainedFileScan.open(
+                accepted, incomplete.iterator(), location, store::provider, requireOwner))
+                .isInstanceOf(IllegalArgumentException.class);
+        verifyFailedClose(accepted, members, location, store, requireOwner);
+        verifyRevokedOpen(accepted, members, location, store, retained.store());
+        verifyRevokedReader(accepted, members, location, store, declaration, retained.store());
+        verifyRevokedCompletion(accepted, members, location, store, retained.store());
+        return first;
+    }
+
+    private static ObjectLocation alternateProfile(ObjectLocation location, String root) {
+        var profile = location.profile();
+        return ObjectLocation.forRoot("unqualified-retained-profile", profile.type(), root, profile.endpoint(),
+                profile.region(), profile.credentials(), profile.options());
+    }
+
+    private static Consumer<PaimonRetainedPublication> ownerValidator(PaimonSdkRetainedWorkerReads.Context retained) {
+        return publication -> retained.store().validate(publication, retained.owner());
+    }
+
+    private static void verifyRevokedOpen(PaimonAcceptedRequest accepted,
+            List<CatalogObjectMembership.Receipt> members, ObjectLocation location, PaimonSdkStorageProbe store,
+            JdbcPaimonRetainedPublications retained) throws Exception {
+        var publication = accepted.accepted();
+        var owner = new SnapshotPinOwner(UUID.randomUUID().toString(), 0, "sdk-revoked-open");
+        retained.pin(publication, owner);
+        var checks = new AtomicInteger();
+        var closes = new AtomicInteger();
+        try {
+            assertThatThrownBy(() -> {
+                try (var ignored = PaimonRetainedFileScan.open(accepted, members.iterator(), location, () -> {
+                    var underlying = store.provider();
+                    return new ObjectStoreAccessorProvider() {
+                        @Override public StorageType storageType() { return underlying.storageType(); }
+                        @Override public ObjectStoreAccessor accessor(StorageProfile profile) {
+                            return underlying.accessor(profile);
+                        }
+                        @Override public void close() {
+                            underlying.close();
+                            closes.incrementAndGet();
+                        }
+                    };
+                }, proof -> {
+                    if (checks.incrementAndGet() == 2) retained.revoke(publication, owner);
+                    retained.validate(proof, owner);
+                })) {
+                    throw new AssertionError("Owner lost while planning must not return a reader");
+                }
+            }).hasMessageContaining("terminally revoked");
+            assertThat(checks).hasValue(2);
+            assertThat(closes).hasValue(1);
         } finally {
-            retained.revoke(proof, owner);
-            assertThatThrownBy(() -> retained.acceptedRequest(proof, owner)).isInstanceOf(IllegalStateException.class);
+            retained.revoke(publication, owner);
+        }
+    }
+
+    private static void verifyRevokedReader(PaimonAcceptedRequest accepted,
+            List<CatalogObjectMembership.Receipt> members, ObjectLocation location, PaimonSdkStorageProbe store,
+            SourceCatalogDeclaration declaration, JdbcPaimonRetainedPublications retained) throws Exception {
+        var publication = accepted.accepted();
+        var owner = new SnapshotPinOwner(UUID.randomUUID().toString(), 0, "sdk-revoked-reader");
+        retained.pin(publication, owner);
+        Consumer<PaimonRetainedPublication> requireOwner = proof -> retained.validate(proof, owner);
+        try (var reader = PaimonRetainedFileScan.open(
+                accepted, members.iterator(), location, store::provider, requireOwner)) {
+            var selected = reader.splits().get(0);
+            reader.readSelection();
+            retained.revoke(publication, owner);
+            int before = store.ranges();
+            assertThatThrownBy(reader::readSelection).hasMessageContaining("terminally revoked");
+            assertThatThrownBy(reader::splits).hasMessageContaining("terminally revoked");
+            assertThatThrownBy(() -> reader.nativeSplit(selected, declaration)).hasMessageContaining("terminally revoked");
+            assertThatThrownBy(() -> reader.nativeCandidate(selected, declaration)).hasMessageContaining("terminally revoked");
+            assertThatThrownBy(() -> reader.read(selected, row -> {
+                throw new AssertionError("Revoked owner must not start another read");
+            })).hasMessageContaining("terminally revoked");
+            assertThat(store.ranges()).isEqualTo(before);
+        } finally {
+            retained.revoke(publication, owner);
+        }
+        assertThatThrownBy(() -> {
+            try (var ignored = PaimonRetainedFileScan.open(accepted, members.iterator(), location, () -> {
+                throw new AssertionError("Revoked owner must not open storage");
+            }, requireOwner)) {
+                throw new AssertionError("Revoked owner admitted reader");
+            }
+        }).hasMessageContaining("terminally revoked");
+    }
+
+    private static void verifyRevokedCompletion(PaimonAcceptedRequest accepted,
+            List<CatalogObjectMembership.Receipt> members, ObjectLocation location, PaimonSdkStorageProbe store,
+            JdbcPaimonRetainedPublications retained) throws Exception {
+        var publication = accepted.accepted();
+        var owner = new SnapshotPinOwner(UUID.randomUUID().toString(), 0, "sdk-revoked-completion");
+        retained.pin(publication, owner);
+        var observed = new AtomicBoolean();
+        try (var reader = PaimonRetainedFileScan.open(accepted, members.iterator(), location, store::provider,
+                proof -> retained.validate(proof, owner))) {
+            var selected = reader.splits().get(0);
+            // An in-flight callback can have effects. Owner loss cannot report completed-file progress.
+            assertThatThrownBy(() -> reader.read(selected, row -> {
+                if (observed.compareAndSet(false, true)) retained.revoke(publication, owner);
+            })).hasMessageContaining("terminally revoked");
+            assertThat(observed).isTrue();
+            assertThatThrownBy(reader::splits).hasMessageContaining("terminally revoked");
+        } finally {
+            retained.revoke(publication, owner);
+        }
+    }
+
+    private static List<DataSplit> verifyNativeDescriptors(PaimonRetainedFileScan reader,
+            PaimonAcceptedRequest accepted, List<CatalogObjectMembership.Receipt> members,
+            SourceCatalogDeclaration declaration, PaimonSdkStorageProbe store, ObjectLocation location)
+            throws Exception {
+        int before = store.ranges();
+        var descriptors = reader.splits().stream().map(split -> reader.nativeSplit(split, declaration)).toList();
+        assertThat(store.ranges()).as("Descriptor assembly must not read storage data").isEqualTo(before);
+        var root = accepted.accepted().root();
+        assertThat(descriptors.stream().map(DataSplit::getOpaqueLocation)).containsExactlyInAnyOrderElementsOf(
+                members.stream().map(CatalogObjectMembership.Receipt::uri)
+                        .filter(uri -> uri.endsWith(".parquet")).toList());
+        for (int i = 0; i < descriptors.size(); i++) {
+            var descriptor = descriptors.get(i);
+            assertThat(descriptor.getSourceId()).isEqualTo("lake.db.docs");
+            assertThat(descriptor.getSourceSnapshot()).isEqualTo(Long.toString(accepted.accepted().snapshot()));
+            var revision = ExactSourceReadContract.require(descriptor);
+            var member = members.stream().filter(row -> row.uri().equals(descriptor.getOpaqueLocation()))
+                    .findFirst().orElseThrow();
+            assertThat(revision).isEqualTo(location.exactRevision(
+                    member.uri().substring(root.scope().tableRoot().length() + 1), member.version(), member.bytes()));
+            var physical = descriptor.getFileDetail().getPhysicalFileScan();
+            assertThat(physical.getFileSchemaId()).isEqualTo(root.schemaId());
+            assertThat(physical.getPhysicalRows()).isEqualTo(reader.splits().get(i).rows());
+            assertThat(DataSplitProtoCodec.requireStableSplitId(descriptor)).isEqualTo(descriptor.getSplitId());
+            assertThat(DataSplit.parseFrom(descriptor.toByteArray())).isEqualTo(descriptor);
+            // Independent exact SPI range oracle over actual historical Parquet; current keys were replaced.
+            try (var provider = store.provider();
+                    var input = provider.accessor(location.profile()).openRevisionRange(location, revision, 0, 4)) {
+                assertThat(input.readAllBytes()).containsExactly((byte) 'P', (byte) 'A', (byte) 'R', (byte) '1');
+            }
+            assertThatThrownBy(() -> ExactSourceReadContract.requireOrdinaryReaderSupported(descriptor))
+                    .hasMessageContaining("qualified version-aware Native reader");
+        }
+        var wrong = new SourceCatalogDeclaration(declaration.deployment(), declaration.provider(),
+                Map.of("warehouse", root.scope().tableRoot() + "-other"), declaration.allowedTenants());
+        assertThatThrownBy(() -> reader.nativeSplit(reader.splits().get(0), wrong))
+                .hasMessageContaining("scoped warehouse");
+        var denied = new SourceCatalogDeclaration(declaration.deployment(), declaration.provider(),
+                declaration.properties(), Set.of("other"));
+        assertThatThrownBy(() -> reader.nativeSplit(reader.splits().get(0), denied))
+                .hasMessageContaining("retained catalog authority");
+        return descriptors;
+    }
+
+    private static void verifyFailedClose(PaimonAcceptedRequest accepted,
+            List<CatalogObjectMembership.Receipt> members, ObjectLocation location, PaimonSdkStorageProbe store,
+            Consumer<PaimonRetainedPublication> requireOwner) throws Exception {
+        var reader = PaimonRetainedFileScan.open(accepted, members.iterator(), location, () -> {
+            var underlying = store.provider();
+            return new ObjectStoreAccessorProvider() {
+                @Override public StorageType storageType() { return underlying.storageType(); }
+                @Override public ObjectStoreAccessor accessor(StorageProfile profile) {
+                    return underlying.accessor(profile);
+                }
+                @Override public void close() {
+                    underlying.close();
+                    throw new IllegalStateException("fixture provider retirement failed");
+                }
+            };
+        }, requireOwner);
+        assertThatThrownBy(reader::close).hasMessageContaining("retirement failed");
+        assertThatThrownBy(reader::close).hasMessageContaining("retirement failed");
+        assertThatThrownBy(reader::splits).hasMessageContaining("closed");
+    }
+
+    private static void verifyUnavailableDataBeforeDelivery(PaimonAcceptedRequest accepted,
+            List<CatalogObjectMembership.Receipt> members, TableSchema schema, ObjectLocation location,
+            PaimonSdkStorageProbe storage, Consumer<PaimonRetainedPublication> requireOwner) throws Exception {
+        var data = members.stream().filter(member -> member.uri().endsWith(".parquet")).toList();
+        assertThat(data).isNotEmpty();
+        String root = accepted.accepted().root().scope().tableRoot();
+        // Try each real historical data file, including the second partition. The later current
+        // version remains present. No consumer may see a row while any exact retained member is unavailable.
+        for (var member : data) {
+            var revision = location.exactRevision(member.uri().substring(root.length() + 1),
+                    member.version(), member.bytes());
+            try (var withdrawn = storage.withdrawRevision(location, revision)) {
+                var delivered = new ArrayList<Long>();
+                Throwable failure = catchThrowable(() -> PaimonCatalogAppendSession.read(accepted, members.iterator(), schema,
+                        location, storage::provider, row -> delivered.add(row.getLong(0))));
+                assertThat(delivered).as("Retained version must be available before any row delivery").isEmpty();
+                assertThat(failure).isInstanceOf(java.io.IOException.class)
+                        .hasMessageContaining("Retained Paimon object version is unavailable");
+                assertThatThrownBy(() -> {
+                    try (var ignored = PaimonRetainedFileScan.open(
+                            accepted, members.iterator(), location, storage::provider, requireOwner)) {
+                        throw new AssertionError("Incomplete exact publication must not yield split identities");
+                    }
+                }).isInstanceOf(java.io.IOException.class)
+                        .hasMessageContaining("Retained Paimon object version is unavailable");
+            }
         }
     }
 
     private static void verifySystemViews(PaimonAcceptedRequest accepted,
             List<CatalogObjectMembership.Receipt> members, ObjectLocation location,
-            PaimonSdkObjectStoreFixture storage, long expected) throws Exception {
+            PaimonSdkStorageProbe storage, long expected) throws Exception {
         var incomplete = members.subList(1, members.size());
         assertThatThrownBy(() -> PaimonCatalogSystemTables.read(View.FILES, accepted, incomplete.iterator(),
                 location, storage::provider, row -> { throw new AssertionError("Unqualified partial row"); }))
@@ -274,7 +665,7 @@ final class PaimonSdkSessionTests {
         });
         assertThat(total).hasValue(expected);
         assertThat(fileCount).hasValue(expected);
-        assertThat(regions).hasSize((int) expected);
+        assertThat(regions).hasSize((int) Math.min(expected, 2));
     }
 
     private static int field(View view, String name) {
@@ -283,7 +674,7 @@ final class PaimonSdkSessionTests {
 
     private static void system(View view, PaimonAcceptedRequest accepted,
             List<CatalogObjectMembership.Receipt> members, ObjectLocation location,
-            PaimonSdkObjectStoreFixture storage, java.util.function.Consumer<InternalRow> row) throws Exception {
+            PaimonSdkStorageProbe storage, java.util.function.Consumer<InternalRow> row) throws Exception {
         PaimonCatalogSystemTables.read(view, accepted, members.iterator(), location, storage::provider, row);
     }
 

@@ -1,8 +1,6 @@
 package org.pangrova.generation.publication.read;
 
-
 import org.pangrova.protocol.constants.BuiltInCapabilityIdentifiers;
-import org.pangrova.generation.publication.read.PublishedGenerationBindingResolver;
 import org.pangrova.generation.submission.GenerationDispatchSpecFactory;
 
 import org.junit.jupiter.api.Test;
@@ -439,11 +437,6 @@ class PublishedGenerationBindingResolverTest {
                 claimSnapshotPinRecovery(String tenantId, String pinOwner, Instant retryCutoff, Instant now) {
             throw unsupported();
         }
-        @Override public List<org.pangrova.persistence.generation.api.job.SnapshotPinIntent>
-                listSnapshotPinsForAdoption(int limit) {
-            throw unsupported();
-        }
-
         private static UnsupportedOperationException unsupported() {
             return new UnsupportedOperationException("not used by test");
         }

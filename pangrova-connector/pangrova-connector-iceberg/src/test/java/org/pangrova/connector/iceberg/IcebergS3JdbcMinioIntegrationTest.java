@@ -11,7 +11,6 @@ import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.session.ConnectorSession;
-import org.pangrova.connector.iceberg.fs.IcebergCatalogColumnValueReader;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.MinioContainer;
 import org.pangrova.types.enums.PangrovaType;
@@ -111,82 +110,96 @@ class IcebergS3JdbcMinioIntegrationTest extends ContainerTestBase {
                         Map.entry("native.storage.s3.tls-enabled", "false"),
                         Map.entry("native.storage.s3.access-key", ACCESS_KEY),
                         Map.entry("native.storage.s3.secret-key", SECRET_KEY));
-                String parquetPath;
-                var connector = new IcebergConnectorFactory().create("iceberg", config, Optional::empty);
-                try {
-                    var metadata = (IcebergMetadata) connector.getMetadata(SESSION);
-                    metadata.createSchema(SESSION, "data");
-                    metadata.createTable(SESSION, new ConnectorTableMetadata(new SchemaTableName("data", "events"),
-                            List.of("id"), List.of(new ConnectorTableMetadata.Column("id", PangrovaType.BIGINT)),
-                            Map.of()));
-                    var table = metadata.catalog().loadTable(TableIdentifier.of("data", "events"));
-                    parquetPath = table.location() + "/data/events.parquet";
-                    assertThat(parquetPath).startsWith(warehouse + "/");
-                    var appender = Parquet.write(table.io().newOutputFile(parquetPath))
-                            .schema(table.schema()).createWriterFunc(GenericParquetWriter::create).build();
-                    try (appender) {
-                        GenericRecord record = GenericRecord.create(table.schema());
-                        record.setField("id", 17L);
-                        appender.add(record);
-                    }
-                    table.newAppend().appendFile(DataFiles.builder(table.spec()).withPath(parquetPath)
-                            .withFileSizeInBytes(appender.length()).withRecordCount(1)
-                            .withMetrics(appender.metrics()).build()).commit();
-
-                    var accessor = metadata.getFileSystemAccessor().orElseThrow();
-                    String index = warehouse + "/index/fixture";
-                    try (var output = accessor.openOutputStream(index)) {
-                        output.write("index-bytes".getBytes(StandardCharsets.UTF_8));
-                    }
-                    assertThat(accessor.listFiles(warehouse + "/index")).containsExactly(index);
-                    assertThat(accessor.fileSize(index)).isEqualTo(11);
-                    String sibling = warehouse + "/index-sibling/fixture";
-                    try (var output = accessor.openOutputStream(sibling)) {
-                        output.write(42);
-                    }
-                    var prefixIO = (org.apache.iceberg.io.SupportsPrefixOperations) table.io();
-                    assertThat(prefixIO.listPrefix(warehouse + "/index")).extracting(
-                            org.apache.iceberg.io.FileInfo::location).containsExactly(index);
-                    prefixIO.deletePrefix(warehouse + "/index");
-                    assertThat(accessor.exists(sibling)).isTrue();
-                    assertThat(accessor.exists(index)).isFalse();
-                    try (var output = accessor.openOutputStream(index)) {
-                        output.write("index-bytes".getBytes(StandardCharsets.UTF_8));
-                    }
-                    assertThatThrownBy(() -> accessor.openOutputStream(
-                            "s3://" + bucket + "/warehouse-sibling/sentinel")).isInstanceOf(SecurityException.class);
-                } finally {
-                    connector.shutdown();
-                }
-
-                var reopened = new IcebergConnectorFactory().create("iceberg", config, Optional::empty);
-                try {
-                    var metadata = (IcebergMetadata) reopened.getMetadata(SESSION);
-                    var table = metadata.catalog().loadTable(TableIdentifier.of("data", "events"));
-                    assertThat(table.currentSnapshot()).isNotNull();
-                    try (var reader = new IcebergCatalogColumnValueReader(metadata.catalog(), table.io())) {
-                        var rows = reader.readColumns(parquetPath, List.of("id"));
-                        assertThat(rows.next()).containsExactly(17L);
-                        assertThat(rows.hasNext()).isFalse();
-                    }
-                    try (var input = metadata.getFileSystemAccessor().orElseThrow()
-                            .openInputStream(warehouse + "/index/fixture")) {
-                        assertThat(input.readAllBytes()).isEqualTo("index-bytes".getBytes(StandardCharsets.UTF_8));
-                    }
-                    String key = URI.create(parquetPath).getPath().substring(1);
-                    assertThat(objects.listObjectVersions(request -> request.bucket(bucket).prefix(key)).versions())
-                            .anySatisfy(version -> {
-                                assertThat(version.key()).isEqualTo(key);
-                                assertThat(version.versionId()).isNotBlank();
-                            });
-                    assertThat(objects.getObjectAsBytes(request -> request.bucket(bucket)
-                            .key("warehouse-sibling/sentinel")).asUtf8String()).isEqualTo("untouched");
-                } finally {
-                    reopened.shutdown();
-                }
+                String parquetPath = writeWarehouse(config, warehouse, bucket);
+                verifyReopenedWarehouse(config, warehouse, bucket, parquetPath, objects);
             } finally {
                 statement.execute("DROP SCHEMA " + schema + " CASCADE");
             }
+        }
+    }
+
+    private static String writeWarehouse(Map<String, String> config, String warehouse, String bucket)
+            throws Exception {
+        var connector = new IcebergConnectorFactory().create("iceberg", config, Optional::empty);
+        try {
+            var metadata = (IcebergMetadata) connector.getMetadata(SESSION);
+            metadata.createSchema(SESSION, "data");
+            metadata.createTable(SESSION, new ConnectorTableMetadata(new SchemaTableName("data", "events"),
+                    List.of("id"), List.of(new ConnectorTableMetadata.Column("id", PangrovaType.BIGINT)),
+                    Map.of()));
+            var table = metadata.catalog().loadTable(TableIdentifier.of("data", "events"));
+            String parquetPath = table.location() + "/data/events.parquet";
+            assertThat(parquetPath).startsWith(warehouse + "/");
+            var appender = Parquet.write(table.io().newOutputFile(parquetPath))
+                    .schema(table.schema()).createWriterFunc(GenericParquetWriter::create).build();
+            try (appender) {
+                GenericRecord record = GenericRecord.create(table.schema());
+                record.setField("id", 17L);
+                appender.add(record);
+            }
+            table.newAppend().appendFile(DataFiles.builder(table.spec()).withPath(parquetPath)
+                    .withFileSizeInBytes(appender.length()).withRecordCount(1)
+                    .withMetrics(appender.metrics()).build()).commit();
+
+            var accessor = metadata.getFileSystemAccessor().orElseThrow();
+            String index = warehouse + "/index/fixture";
+            try (var output = accessor.openOutputStream(index)) {
+                output.write("index-bytes".getBytes(StandardCharsets.UTF_8));
+            }
+            assertThat(accessor.listFiles(warehouse + "/index")).containsExactly(index);
+            assertThat(accessor.fileSize(index)).isEqualTo(11);
+            String sibling = warehouse + "/index-sibling/fixture";
+            try (var output = accessor.openOutputStream(sibling)) {
+                output.write(42);
+            }
+            var prefixIO = (org.apache.iceberg.io.SupportsPrefixOperations) table.io();
+            assertThat(prefixIO.listPrefix(warehouse + "/index")).extracting(
+                    org.apache.iceberg.io.FileInfo::location).containsExactly(index);
+            prefixIO.deletePrefix(warehouse + "/index");
+            assertThat(accessor.exists(sibling)).isTrue();
+            assertThat(accessor.exists(index)).isFalse();
+            try (var output = accessor.openOutputStream(index)) {
+                output.write("index-bytes".getBytes(StandardCharsets.UTF_8));
+            }
+            assertThatThrownBy(() -> accessor.openOutputStream(
+                    "s3://" + bucket + "/warehouse-sibling/sentinel")).isInstanceOf(SecurityException.class);
+            return parquetPath;
+        } finally {
+            connector.shutdown();
+        }
+    }
+
+    private static void verifyReopenedWarehouse(Map<String, String> config, String warehouse,
+            String bucket, String parquetPath, S3Client objects) throws Exception {
+        var reopened = new IcebergConnectorFactory().create("iceberg", config, Optional::empty);
+        try {
+            var metadata = (IcebergMetadata) reopened.getMetadata(SESSION);
+            var table = metadata.catalog().loadTable(TableIdentifier.of("data", "events"));
+            assertThat(table.currentSnapshot()).isNotNull();
+            var selection = metadata.bindRead(SESSION, metadata.getPhysicalTableHandle(SESSION,
+                    new SchemaTableName("data", "events")));
+            var support = metadata.getIndexSupport().orElseThrow();
+            var files = support.selectedScalarFiles(selection).orElseThrow();
+            assertThat(files).hasSize(1).allSatisfy(file -> assertThat(file.path()).isEqualTo(parquetPath));
+            try (var reader = support.getColumnValueReader(selection, files).orElseThrow()) {
+                var rows = reader.readColumns(parquetPath, List.of("id"));
+                assertThat(rows.next()).containsExactly(17L);
+                assertThat(rows.hasNext()).isFalse();
+            }
+            try (var input = metadata.getFileSystemAccessor().orElseThrow()
+                    .openInputStream(warehouse + "/index/fixture")) {
+                assertThat(input.readAllBytes()).isEqualTo("index-bytes".getBytes(StandardCharsets.UTF_8));
+            }
+            String key = URI.create(parquetPath).getPath().substring(1);
+            assertThat(objects.listObjectVersions(request -> request.bucket(bucket).prefix(key)).versions())
+                    .anySatisfy(version -> {
+                        assertThat(version.key()).isEqualTo(key);
+                        assertThat(version.versionId()).isNotBlank();
+                    });
+            assertThat(objects.getObjectAsBytes(request -> request.bucket(bucket)
+                    .key("warehouse-sibling/sentinel")).asUtf8String()).isEqualTo("untouched");
+        } finally {
+            reopened.shutdown();
         }
     }
 }

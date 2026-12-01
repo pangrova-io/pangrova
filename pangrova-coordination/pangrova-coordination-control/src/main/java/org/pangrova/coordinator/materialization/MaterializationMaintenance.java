@@ -23,12 +23,12 @@ import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService
 import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.query.dispatch.StatementExecutionContext;
 import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.materialization.api.domain.ScheduleClaim;
 import org.pangrova.materialization.api.domain.CommandId;
 import org.pangrova.materialization.api.domain.DefinitionRevision;
 import org.pangrova.materialization.api.exception.MaterializationException;
 import org.pangrova.materialization.api.domain.MaterializationId;
 import org.pangrova.materialization.api.domain.MaterializationObject;
-import org.pangrova.materialization.api.enums.ObjectState;
 import org.pangrova.materialization.api.enums.TriggerKind;
 import org.pangrova.materialization.api.port.CommitRecovery;
 import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRepository;
@@ -106,8 +106,7 @@ public final class MaterializationMaintenance implements AutoCloseable {
         this.sourcePins = new SourcePinSweeper(repository, dependencies.sourcePinning(),
                 kernels.clock());
         this.settings = dependencies.settings();
-        this.scheduler = new MaterializationScheduler(repository, this::refresh,
-                kernels.clock(), settings.scheduler());
+        this.scheduler = new MaterializationScheduler(repository, this::refresh, settings.scheduler());
         this.ticker = dependencies.ticker();
         this.controlExecutor = dependencies.controlExecutor();
         this.refreshExecutor = dependencies.refreshExecutor();
@@ -268,19 +267,16 @@ public final class MaterializationMaintenance implements AutoCloseable {
     }
 
     /**
-     * Runs one scheduled or manual refresh through the query execution path.
+     * Runs one exact scheduled refresh through the query execution path.
      *
-     * @param object target materialization
-     * @param commandId idempotency key
-     * @param trigger attempt origin
+     * @param claim original durable scheduling claim
      */
-    void refresh(MaterializationId object, CommandId commandId, TriggerKind trigger) {
+    void refresh(ScheduleClaim claim) {
+        MaterializationId object = claim.object();
+        CommandId commandId = claim.commandId();
         MaterializationObject header = repository.findObject(object)
                 .orElseThrow(() -> MaterializationException.notFound(object.canonicalName()));
-        if (header.state() != ObjectState.ACTIVE) {
-            throw MaterializationException.invalidStateTransition(
-                    "refresh requires an active materialization, found " + header.state());
-        }
+        claim.requireHeader(header);
         DefinitionRevision definition = repository
                 .findDefinition(object, header.definitionRevision())
                 .orElseThrow(() -> MaterializationException.notFound(object.canonicalName()));
@@ -301,7 +297,7 @@ public final class MaterializationMaintenance implements AutoCloseable {
             StatementExecutionContext context = new StatementExecutionContext(
                     state, queryId, session);
             kernels.service(context).refresh(new RefreshMaterialization(
-                    object, header.definer(), trigger, commandId));
+                    object, header.definer(), TriggerKind.SCHEDULED, commandId, java.util.Optional.of(claim)));
             // Nothing else owns this query: no StatementDispatcher will publish an
             // acknowledgement, so the refresh itself performs the terminal transition
             // after publication and hands the query to terminal cleanup.

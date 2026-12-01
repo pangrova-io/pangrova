@@ -22,6 +22,8 @@ import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SnapshotPub
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Intent;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.PinState;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReleaseAction;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SourceReleaseClaim;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadStrategy;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.State;
@@ -79,8 +81,6 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
         store.reservePublication(key, intent, NOW);
         assertThat(store.sourceHolds(key)).allMatch(row -> row.state() == PinState.INTENDED);
         var calls = new AtomicInteger();
-        assertThatThrownBy(() -> store.markPinned(key, intent, ignored -> calls.incrementAndGet(), NOW))
-                .isInstanceOf(IllegalStateException.class);
         assertThat(store.confirmSourceHold(key, intent, a, ignored -> calls.incrementAndGet(), NOW).pinState())
                 .isEqualTo(PinState.INTENDED);
         store.confirmSourceHold(key, intent, a, ignored -> calls.incrementAndGet(), NOW);
@@ -95,17 +95,19 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
         assertThat(recovered.sourceHolds(key)).extracting(row -> row.state())
                 .containsExactly(PinState.PINNED, PinState.INTENDED);
         recovered.retire(key, NOW);
-        assertThat(recovered.releaseSourceHold(key, a, (v, row) -> {
-            throw new AssertionError("before deadline");
-        }, NOW)).isFalse();
+        assertThat(recovered.claimSourceReleases(key, NOW)).isEmpty();
         var expired = NOW.plusSeconds(61);
-        assertThat(recovered.claimSourceRelease(key, expired)).isEmpty();
-        assertThat(recovered.revokeUnconfirmedSource(key, expired, ignored -> true)).isFalse();
-        assertThat(recovered.releaseSourceHold(key, b, (v, row) -> false, expired)).isFalse();
-        assertThat(recovered.releaseSourceHold(key, a, (v, row) -> row.state() == PinState.PINNED, expired)).isTrue();
-        assertThat(recovered.find(key).orElseThrow().state()).isEqualTo(State.RETIRING);
-        assertThat(recovered.releaseSourceHold(key, b, (v, row) -> row.state() == PinState.INTENDED, expired)).isTrue();
-        assertThat(recovered.find(key).orElseThrow().state()).isEqualTo(State.RETIRED);
+        var claimed = raceReleaseClaims(db, key, expired);
+        assertThat(claimed).extracting(SourceReleaseClaim::hold).containsExactly(a, b);
+        assertThat(claimed).extracting(SourceReleaseClaim::action)
+                .containsExactly(ReleaseAction.UNPIN_CONFIRMED, ReleaseAction.REVOKE_UNCERTAIN);
+        // No connector ACK: a restarted coordinator observes the same durable actions and identities.
+        assertThat(recovered.claimSourceReleases(key, expired)).isEqualTo(claimed);
+        assertThat(recovered.acknowledgeSourceRelease(claimed.get(0), expired).state()).isEqualTo(State.RETIRING);
+        assertThat(recovered.claimSourceReleases(key, expired)).containsExactly(claimed.get(1));
+        assertThat(recovered.acknowledgeSourceRelease(claimed.get(1), expired).state()).isEqualTo(State.RETIRED);
+        assertThat(recovered.claimSourceReleases(key, expired)).isEmpty();
+        assertThat(recovered.acknowledgeSourceRelease(claimed.get(1), expired).state()).isEqualTo(State.RETIRED);
         assertThat(recovered.sourceHolds(key)).allMatch(row -> row.state() == PinState.RELEASED);
         verifyCompleteAndUnattempted(db, key, first, second, intent);
         verifyEnrolledScalar(db);
@@ -206,7 +208,8 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
             store.createWithSources(catalog(key, first, later), definition, List.of(b, a), false, NOW);
             if (trial == 1) {
                 assertThat(store.retire(key, NOW).state()).isEqualTo(State.RETIRED);
-                assertThat(store.sourceHolds(key)).allMatch(row -> row.state() == PinState.RELEASED);
+                assertThat(store.sourceHolds(key)).allMatch(row -> row.state() == PinState.ABSENT);
+                assertThat(store.claimSourceReleases(key, NOW)).isEmpty();
                 continue;
             }
             store.reservePublication(key, intent, NOW);
@@ -220,12 +223,34 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
             rejectScalar(db, key, "release");
             store.retire(key, NOW);
             Instant expired = NOW.plusSeconds(61);
-            assertThat(store.releaseSourceHold(key, a, (v, row) -> row.state() == PinState.PINNED, expired)).isTrue();
-            assertThat(store.releaseSourceHold(key, b, (v, row) -> row.state() == PinState.PINNED, expired)).isTrue();
+            var claims = store.claimSourceReleases(key, expired);
+            assertThat(claims).extracting(SourceReleaseClaim::hold).containsExactly(a, b);
+            assertThat(claims).allMatch(claim -> claim.action() == ReleaseAction.UNPIN_CONFIRMED);
+            var pool = Executors.newFixedThreadPool(2);
+            try {
+                var firstAck = pool.submit(() -> store(db).acknowledgeSourceRelease(claims.get(0), expired));
+                var secondAck = pool.submit(() -> store(db).acknowledgeSourceRelease(claims.get(1), expired));
+                firstAck.get(10, TimeUnit.SECONDS);
+                secondAck.get(10, TimeUnit.SECONDS);
+            } finally {
+                pool.shutdownNow();
+            }
             assertThat(store.find(key).orElseThrow().state()).isEqualTo(State.RETIRED);
-            assertThat(store.releaseSourceHold(key, b, (v, row) -> {
-                throw new AssertionError("released");
-            }, expired)).isTrue();
+            assertThat(store.acknowledgeSourceRelease(claims.get(1), expired).state()).isEqualTo(State.RETIRED);
+        }
+    }
+
+    private static List<SourceReleaseClaim> raceReleaseClaims(DataSource db, Key key, Instant now)
+            throws Exception {
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var first = pool.submit(() -> store(db).claimSourceReleases(key, now));
+            var second = pool.submit(() -> store(db).claimSourceReleases(key, now));
+            var claims = first.get(10, TimeUnit.SECONDS);
+            assertThat(second.get(10, TimeUnit.SECONDS)).isEqualTo(claims);
+            return claims;
+        } finally {
+            pool.shutdownNow();
         }
     }
 

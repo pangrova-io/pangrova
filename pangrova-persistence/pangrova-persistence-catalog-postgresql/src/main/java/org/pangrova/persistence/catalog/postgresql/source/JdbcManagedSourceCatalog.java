@@ -5,6 +5,8 @@ import static org.pangrova.persistence.jdbc.operation.JdbcOperations.rollbackAft
 import org.pangrova.connector.api.enums.NativeWriteCommitOutcome;
 import org.pangrova.connector.api.exception.SourcePublicationRetryableException;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
+import org.pangrova.connector.api.metadata.SourceCleanupAbsenceProof;
+import org.pangrova.connector.api.metadata.SourceCleanupBatch;
 import org.pangrova.connector.api.metadata.SourceTableState;
 import org.pangrova.connector.api.metadata.ExternalSourceRegistration;
 import org.pangrova.connector.api.metadata.LogicalRowIdRange;
@@ -15,6 +17,8 @@ import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 
 import org.pangrova.connector.api.metadata.SourceSnapshot;
+import org.pangrova.connector.api.metadata.SourceSchemaEvolutionIntent;
+import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
 
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 
@@ -29,6 +33,13 @@ import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
 import org.pangrova.connector.api.commit.NativeWriteFinalization;
 import org.pangrova.connector.api.metadata.PreparedSourcePublication;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
+import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
+import org.pangrova.connector.api.metadata.SourceObjectPage;
+import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
+import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
+import org.pangrova.protocol.catalog.AcceptedSourceClosure;
+import org.pangrova.protocol.catalog.SourceExactClosureAuthority;
+import org.pangrova.protocol.catalog.SourcePreparationReceipt;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
@@ -40,13 +51,15 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
 /** Sole metadata authority for managed immutable source manifests and their durable write intents. */
-public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog {
+public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, SourceExactClosureAuthority {
     private static final String HEAD_KEY = "catalog_name=? AND catalog_incarnation=? AND tenant_id=? "
         + "AND schema_name=? AND table_name=?";
     private static final int RESERVATION_GENERATION_PARAMETER = 11;
@@ -188,9 +201,43 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog {
         if (selector.version() <= 0) throw new IllegalArgumentException("SourceSnapshot requires a positive version");
         return transaction(connection -> {
             guard.requireCatalog(connection, selector.key().tenant());
-            requireIncarnation(head(connection, selector.key(), false), selector);
+            var current = head(connection, selector.key(), false);
+            requireStableIncarnation(current, selector);
+            if (selector.version() > current.version()) {
+                throw new IllegalStateException("Selected source version is not visible");
+            }
             JdbcSourceNamespace.requireCurrent(connection, deployment, selector.datasetUri());
-            return exactSnapshot(connection, selector);
+            var historical = exactSnapshot(connection, selector);
+            requireStableIncarnation(historical.table(), selector);
+            return historical;
+        });
+    }
+
+    @Override public void recordSchemaEvolutionIntent(SourceSchemaEvolutionIntent intent) {
+        var base = intent.base().table();
+        if (!deployment.equals(intent.base().reference().deployment())) {
+            throw new IllegalArgumentException("Schema evolution intent belongs to another catalog deployment");
+        }
+        ExecutionAnchor expected = currentOwner.apply(intent.executionId());
+        if (!expected.executionId().equals(intent.executionId())) {
+            throw new IllegalStateException("Schema evolution intent execution owner differs");
+        }
+        transaction(connection -> {
+            AuthorizationTransactionGate.lockPublication(connection);
+            requireExecutionOwner(connection, expected);
+            guard.requireCatalog(connection, base.key().tenant());
+            var current = head(connection, base.key(), true);
+            requireBase(current, base);
+            JdbcSourceNamespace.requireCurrent(connection, deployment, base.datasetUri());
+            var accepted = exactSnapshot(connection, base);
+            if (!sameReference(accepted.reference(), intent.base().reference())
+                    || accepted.table().revision() != base.revision() || accepted.table().rows() != base.rows()
+                    || current.rows() != base.rows() || !Arrays.equals(accepted.table().payload(), base.payload())) {
+                throw new IllegalStateException("Schema evolution intent differs from the exact accepted base");
+            }
+            JdbcSourceSchemaEvolutionIntents.record(connection, intent, expected);
+            requireExecutionOwner(connection, expected);
+            return null;
         });
     }
 
@@ -236,45 +283,45 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog {
     }
 
     private SourceSnapshot retainedSnapshot(SourceTableKey key, long version,
-            TableIdentity identity,
-            SnapshotPinOwner owner, JdbcRetainedSourceSnapshotAuthority.Operation operation) {
+            TableIdentity identity, SnapshotPinOwner owner, JdbcRetainedSourceSnapshotAuthority.Operation operation) {
         if (version <= 0 || !identity.format().equals("LANCE") || !identity.hasFormatUuid()) {
             throw new IllegalArgumentException("Retained Lance snapshot requires an exact positive version");
         }
         return transaction(connection -> {
             guard.requireCatalog(connection, key.tenant());
-            JdbcSourceNamespace.requireCurrent(connection, deployment, identity.location());
-            // A release is scoped to the persisted physical incarnation even after DROP/recreate.
-            if (operation != JdbcRetainedSourceSnapshotAuthority.Operation.RELEASE) {
-                var live = head(connection, key, false);
-                if (live == null || !live.tableId().equals(identity.formatTableUuid())
-                        || !live.datasetUri().equals(identity.location())) {
-                    throw new IllegalStateException("Retained source incarnation is no longer visible");
-                }
-            }
-            SourceSnapshot accepted;
-            try (var statement = connection.prepareStatement("SELECT * FROM managed_source_publications WHERE "
-                    + HEAD_KEY + " AND table_id=? AND dataset_uri=? AND published_version=? "
-                    + "AND state='ACCEPTED' FOR UPDATE")) {
-                bindKey(statement, key);
-                statement.setString(6, identity.formatTableUuid());
-                statement.setString(7, identity.location());
-                statement.setLong(8, version);
-                try (var result = statement.executeQuery()) {
-                    if (!result.next()) throw new IllegalStateException("Exact retained membership is absent");
-                    accepted = mapSnapshot(result);
-                }
-            }
-            if (operation != JdbcRetainedSourceSnapshotAuthority.Operation.RELEASE) {
-                requireSnapshotScope(connection, accepted);
-            }
-            if (!java.util.HexFormat.of().formatHex(accepted.table().schemaSha256())
-                    .equals(identity.schemaFingerprint())) {
-                throw new IllegalStateException("Retained source schema differs from accepted membership");
-            }
-            JdbcRetainedSourceSnapshotAuthority.apply(connection, accepted, owner, operation);
-            return accepted;
+            return JdbcRetainedSourceSnapshotAuthority.byTable(connection, deployment,
+                    new JdbcRetainedSourceSnapshotAuthority.Hold(key, owner, operation), version, identity,
+                    retainedReads());
         });
+    }
+
+    @Override public SourceSnapshot pinRetainedSnapshot(SourceTableKey key, SourceRetentionIdentity identity,
+            SnapshotPinOwner owner) {
+        return retainedPublication(key, identity, owner, JdbcRetainedSourceSnapshotAuthority.Operation.PIN);
+    }
+
+    @Override public SourceSnapshot validateRetainedSnapshot(SourceTableKey key, SourceRetentionIdentity identity,
+            SnapshotPinOwner owner) {
+        return retainedPublication(key, identity, owner, JdbcRetainedSourceSnapshotAuthority.Operation.VALIDATE);
+    }
+
+    @Override public void unpinRetainedSnapshot(SourceTableKey key, SourceRetentionIdentity identity,
+            SnapshotPinOwner owner) {
+        retainedPublication(key, identity, owner, JdbcRetainedSourceSnapshotAuthority.Operation.RELEASE);
+    }
+
+    private SourceSnapshot retainedPublication(SourceTableKey key, SourceRetentionIdentity expected,
+            SnapshotPinOwner owner, JdbcRetainedSourceSnapshotAuthority.Operation operation) {
+        return transaction(connection -> {
+            guard.requireCatalog(connection, key.tenant());
+            return JdbcRetainedSourceSnapshotAuthority.byPublication(connection, deployment,
+                    new JdbcRetainedSourceSnapshotAuthority.Hold(key, owner, operation), expected, retainedReads());
+        });
+    }
+
+    private JdbcRetainedSourceSnapshotAuthority.ReadAccess retainedReads() {
+        return new JdbcRetainedSourceSnapshotAuthority.ReadAccess(
+                (connection, key) -> head(connection, key, false), this::mapSnapshot, this::requireSnapshotScope);
     }
 
     @Override public Optional<RetainedLogicalRowIdentity> retainedLogicalRowIdentity(SourceTableState base) {
@@ -356,6 +403,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog {
             if (!(state.equals("PREPARING") || state.equals("PREPARED"))) {
                 throw new IllegalStateException("Preparation cannot cross source publication or abort barrier");
             }
+            JdbcSourceExactClosures.requireLegacyProducer(connection, reservation);
             return JdbcSourcePreparationInvocations.issue(connection, reservation,
                 expected, pageIndex, afterPath, workerEndpoint, requestSha256);
         });
@@ -370,6 +418,57 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog {
             JdbcSourcePreparationInvocations.acknowledge(connection, reservation, invocation, responseSha256);
             return null;
         });
+    }
+
+    @Override public void enrollExactClosure(SourcePublicationReservation reservation) {
+        ExecutionAnchor expected = currentOwner.apply(reservation.executionId());
+        preparationTransaction(reservation, expected, connection -> {
+            requireReservation(connection, reservation, false);
+            requireScopedReservation(connection, reservation);
+            requireBase(head(connection, reservation.base().key(), true), reservation.base());
+            JdbcSourceExactClosures.enroll(connection, deployment, reservation);
+            return null;
+        });
+    }
+
+    @Override public void admitExactClosure(SourcePublicationReservation reservation, PreparedSourcePublication prepared,
+            SourcePrepareInvocation invocation, ExactReceipt manifest, long dataCount, String dataSha256,
+            Iterator<Required> selected, Iterator<ExactReceipt> receipts) {
+        requireCandidateReference(reservation, prepared);
+        ExecutionAnchor expected = currentOwner.apply(reservation.executionId());
+        preparationTransaction(reservation, expected, connection -> {
+            requireReservation(connection, reservation, false);
+            requireScopedReservation(connection, reservation);
+            requireBase(head(connection, reservation.base().key(), true), reservation.base());
+            JdbcSourceExactClosures.admit(connection, reservation, prepared, invocation, manifest, dataCount,
+                    dataSha256, selected, receipts);
+            return null;
+        });
+    }
+
+    @Override public Optional<AcceptedSourceClosure> acceptedExactClosure(AcceptedSourceSnapshot reference) {
+        return transaction(connection -> {
+            requireExactClosureRead(connection, reference);
+            return JdbcSourceExactClosures.accepted(connection, reference);
+        });
+    }
+
+    @Override public void visitAcceptedExactMembers(AcceptedSourceSnapshot reference, Consumer<ExactReceipt> visitor) {
+        transaction(connection -> {
+            requireExactClosureRead(connection, reference);
+            JdbcSourceExactClosures.visitAcceptedMembers(connection, reference, visitor);
+            return null;
+        });
+    }
+
+    private void requireExactClosureRead(Connection connection, AcceptedSourceSnapshot reference) throws SQLException {
+        if (!deployment.equals(reference.deployment())) {
+            throw new SecurityException("Exact closure belongs to another catalog deployment");
+        }
+        guard.requireCatalog(connection, reference.tenant());
+        JdbcSourceNamespace.requireCurrent(connection, deployment, reference.datasetUri());
+        JdbcSourceNamespace.requireCurrentScope(connection, deployment, reference.datasetUri(),
+                reference.exactRevisionScopeSha256());
     }
 
     private <T> T preparationTransaction(SourcePublicationReservation reservation, ExecutionAnchor expected,
@@ -391,8 +490,28 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog {
     }
 
     @Override public void registerObjects(SourcePublicationReservation reservation,
-        PreparedSourcePublication publication,
-        org.pangrova.connector.api.metadata.SourceObjectPage page) {
+        PreparedSourcePublication publication, SourceObjectPage page) {
+        registerObjects(reservation, publication, page, (connection, intent) ->
+                JdbcSourcePreparationInvocations.requireJoinedPage(connection, reservation, page));
+    }
+
+    @Override public void registerJoinedObjects(SourcePublicationReservation reservation,
+            PreparedSourcePublication publication, SourceObjectPage page, SourcePrepareInvocation invocation,
+            byte[] joinedResponse) {
+        Objects.requireNonNull(invocation);
+        Objects.requireNonNull(joinedResponse);
+        registerObjects(reservation, publication, page, (connection, intent) ->
+                requireOriginalJoinedPage(connection, reservation, publication, page, invocation,
+                        joinedResponse, intent));
+    }
+
+    @FunctionalInterface
+    private interface SourcePageAuthority {
+        void require(Connection connection, WriteCommitEntry intent) throws SQLException;
+    }
+
+    private void registerObjects(SourcePublicationReservation reservation, PreparedSourcePublication publication,
+            SourceObjectPage page, SourcePageAuthority provenance) {
         requireCandidateReference(reservation, publication);
         ExecutionAnchor expected = currentOwner.apply(reservation.executionId());
         transaction(connection -> {
@@ -410,11 +529,20 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog {
             if (!(state.equals("PREPARING") || state.equals("PREPARED"))) {
                 throw new IllegalStateException("Source object pages require an unpublished candidate");
             }
-            JdbcSourcePreparationInvocations.requireJoinedPage(connection, reservation, page);
+            JdbcSourceExactClosures.requireLegacyProducer(connection, reservation);
+            provenance.require(connection, intent);
             JdbcSourceObjectRegistrar.register(connection, deployment, reservation, publication, page);
             requireExecutionOwner(connection, expected);
             return null;
         });
+    }
+
+    private static void requireOriginalJoinedPage(Connection connection, SourcePublicationReservation reservation,
+            PreparedSourcePublication publication, SourceObjectPage page, SourcePrepareInvocation invocation,
+            byte[] joinedResponse, WriteCommitEntry intent) throws SQLException {
+        byte[] digest = SourcePreparationReceipt.requireJoinedFromOriginalWrite(joinedResponse, invocation,
+                intent.writeOutputBinding(), publication, page);
+        JdbcSourcePreparationInvocations.requireJoinedPage(connection, reservation, page, invocation, digest);
     }
 
     @Override public SourceSnapshot accept(SourcePublicationReservation reservation, PreparedSourcePublication publication,
@@ -503,8 +631,17 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog {
         });
     }
 
-    @Override public void completeCleanup(SourcePublicationReservation reservation,
-        org.pangrova.connector.api.metadata.SourceCleanupBatch batch) {
+    @Override public void completeCleanup(SourcePublicationReservation reservation, SourceCleanupBatch batch) {
+        completeCleanup(reservation, batch, Optional.empty());
+    }
+
+    @Override public void completeExactCleanup(SourcePublicationReservation reservation, SourceCleanupBatch batch,
+            SourceCleanupAbsenceProof proof) {
+        completeCleanup(reservation, batch, Optional.of(proof));
+    }
+
+    private void completeCleanup(SourcePublicationReservation reservation, SourceCleanupBatch batch,
+            Optional<SourceCleanupAbsenceProof> proof) {
         ExecutionAnchor expected = currentOwner.apply(reservation.executionId());
         preparationTransaction(reservation, expected, connection -> {
             String state = requireReservation(connection, reservation, true);
@@ -514,7 +651,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog {
             var authority = JdbcSourceRevisionReceipts.requireAuthority(connection, reservation.fingerprint());
             JdbcSourceNamespace.requireCurrentScope(connection, deployment, reservation.base().datasetUri(),
                     authority.scope());
-            JdbcSourceObjectCleanup.complete(connection, reservation, batch);
+            JdbcSourceObjectCleanup.complete(connection, reservation, batch, proof);
             return null;
         });
     }
@@ -854,9 +991,17 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog {
     }
 
     private static void requireIncarnation(SourceTableState current, SourceTableState expected) {
+        requireStableIncarnation(current, expected);
+        if (!Arrays.equals(current.schemaSha256(), expected.schemaSha256())) {
+            throw new org.pangrova.connector.api.exception.SourceTableUnavailableException(
+                    "Source table was dropped, replaced or changed generation");
+        }
+    }
+
+    /** A historical selector names a generation and version, not the current head's schema. */
+    private static void requireStableIncarnation(SourceTableState current, SourceTableState expected) {
         if (current == null || !current.key().equals(expected.key()) || !current.tableId().equals(expected.tableId())
-            || !current.datasetUri().equals(expected.datasetUri()) || current.generation() != expected.generation()
-            || !Arrays.equals(current.schemaSha256(), expected.schemaSha256())) {
+            || !current.datasetUri().equals(expected.datasetUri()) || current.generation() != expected.generation()) {
             throw new org.pangrova.connector.api.exception.SourceTableUnavailableException(
                     "Source table was dropped, replaced or changed generation");
         }

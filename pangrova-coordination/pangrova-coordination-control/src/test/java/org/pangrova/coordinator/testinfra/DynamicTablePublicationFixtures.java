@@ -14,6 +14,7 @@ import org.pangrova.materialization.api.domain.GenerationId;
 import org.pangrova.materialization.api.domain.InternalNamespace;
 import org.pangrova.materialization.api.domain.MaterializationId;
 import org.pangrova.materialization.api.enums.MaterializationKind;
+import org.pangrova.materialization.api.enums.ObjectState;
 import org.pangrova.materialization.api.domain.OutputSchema;
 import org.pangrova.materialization.api.domain.PhysicalTableRef;
 import org.pangrova.materialization.api.domain.QualifiedName;
@@ -66,6 +67,7 @@ public final class DynamicTablePublicationFixtures {
         return new PublishedMaterialization(
                 object,
                 MaterializationKind.DYNAMIC_TABLE,
+                ObjectState.ACTIVE,
                 new GenerationId(UUID.randomUUID()),
                 physical,
                 revision,

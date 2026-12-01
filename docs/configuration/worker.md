@@ -342,7 +342,13 @@ parts with SHA-256, conditional completion, and exact durable incomplete-upload
 receipts. Both source reads and whole-object verification are bounded ranges;
 the private draft uses disk proportional to the source size, not heap. The
 initial transfer deadline is ten minutes. Configure sufficient Worker spill
-capacity and network throughput for the declared maximum.
+capacity and network throughput for the declared maximum. Empty FILE content
+has one canonical SHA-256 identity and still requires an exact historical source
+stat and managed publication check. An older inconsistent receipt remains held,
+not normalized into a verified object. The Worker checks its admitted owner and
+wall deadline at the source stat, durable prepared receipt, publication and
+readback boundaries; an already acknowledged transfer retains its original
+custody receipt even if the owner can no longer enter the next phase.
 
 Use a managed bucket policy that enforces conditional object creation and
 prevents out-of-band overwrite or expiration of live governed FILE content.
@@ -350,6 +356,11 @@ An incomplete-multipart lifecycle rule may clean up unacknowledged provider
 initiation only; it is not an authority to delete completed objects or table
 snapshot dependencies. Exact acknowledged incomplete upload handles are
 reconciled by the execution owner before retry or terminal cancellation.
+After an ambiguous S3 abort response, only a new exact `ListParts` observation
+of `NoSuchUpload` for the same upload ID, object key and bucket/owner may settle
+that incomplete-upload receipt. Permission failures, generic not-found
+responses, a still-present upload and an uncertain probe remain held. Closed
+upload evidence never proves absence or deletion of completed FILE content.
 
 SQL file spaces discover their own `ObjectStoreAccessorProvider` implementations.
 The standard Worker installs LOCAL and S3 file-space accessors. OSS currently

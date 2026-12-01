@@ -37,7 +37,7 @@ struct ArtifactRetrievalPreparation final {
  */
 class ArtifactRetrievalPlanner final {
  public:
-  // DiskANN preparation runs before the Velox task starts. The factory
+  // ANN preparation runs before the Velox task starts. The factory
   // borrows an admitted scratch owner that outlives this call only.
   using ScratchOwner = std::function<resource::OwnerMemoryResource&()>;
   static std::shared_ptr<ArtifactRetrievalPreparation> prepare(

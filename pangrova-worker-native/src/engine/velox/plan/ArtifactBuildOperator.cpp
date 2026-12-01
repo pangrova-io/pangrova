@@ -8,11 +8,9 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
-#include <fstream>
 #include <limits>
 #include <stdexcept>
 
@@ -30,6 +28,7 @@
 #include "capabilities/capability/FunctionContractEncoding.h"
 
 #include "indexing/text/bm25/Bm25CorpusStats.h"
+#include "vector/ann/RawVectorSidecar.h"
 #include "vector/diskann/DiskAnnBuilder.h"
 #include "engine/velox/plan/OperatorMemoryResource.h"
 #include "vector/hnsw/HnswIndex.h"
@@ -117,26 +116,6 @@ void populateObject(protocol::v2::ArtifactObject* output,
   output->set_s3_version_id(stored.s3_version_id);
 }
 
-void writeRawVectors(const std::string& path,
-                     const std::vector<float>& vectors) {
-  std::ofstream output(path, std::ios::binary | std::ios::trunc);
-  if (!output) {
-    throw std::runtime_error("Failed to create ANN raw-vector sidecar");
-  }
-  for (float value : vectors) {
-    const uint32_t bits = std::bit_cast<uint32_t>(value);
-    std::array<char, sizeof(uint32_t)> bytes{};
-    for (size_t byte = 0; byte < bytes.size(); ++byte) {
-      bytes[byte] = static_cast<char>((bits >> (byte * 8)) & 0xffU);
-    }
-    output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-  }
-  output.flush();
-  if (!output.good()) {
-    throw std::runtime_error("Failed to write ANN raw-vector sidecar");
-  }
-}
-
 }  // namespace
 
 ArtifactBuildOperator::ArtifactBuildOperator(
@@ -145,7 +124,13 @@ ArtifactBuildOperator::ArtifactBuildOperator(
     : Operator(driver_ctx, node->outputType(), operator_id, node->id(),
                "ArtifactBuild"),
       config_(node->config()),
-      export_input_type_(node->sources().at(0)->outputType()) {}
+      export_input_type_(node->sources().at(0)->outputType()),
+      input_owner_(pool()),
+      input_memory_(input_owner_, config_.task.max_input_bytes),
+      row_positions_(resource::OwnerAllocator<uint64_t>(&input_memory_)),
+      vectors_(resource::OwnerAllocator<float>(&input_memory_)),
+      generated_validity_(resource::OwnerAllocator<uint8_t>(&input_memory_)),
+      unique_row_positions_(resource::OwnerAllocator<uint64_t>(&input_memory_)) {}
 
 ArtifactBuildOperator::~ArtifactBuildOperator() {
   export_writer_.reset();
@@ -253,17 +238,13 @@ void ArtifactBuildOperator::addInput(facebook::velox::RowVectorPtr input) {
     }
     input_bytes_ += batch_bytes;
     VELOX_USER_CHECK_LE(
-        bm25_.estimatedMemoryBytes() + row_positions_.size() * sizeof(uint64_t),
-        config_.task.max_input_bytes,
+        bm25_.estimatedMemoryBytes(), input_memory_.availableBytes(),
         "ArtifactBuild BM25 materialized input exceeds memory grant");
     return;
   }
   appendVectors(input);
   input_bytes_ += batch_bytes;
-  const uint64_t materialized_bytes = vectors_.size() * sizeof(float) +
-                                      generated_validity_.size() +
-                                      row_positions_.size() * sizeof(uint64_t);
-  VELOX_USER_CHECK_LE(materialized_bytes, config_.task.max_input_bytes,
+  VELOX_USER_CHECK_LE(input_memory_.liveBytes(), config_.task.max_input_bytes,
                       "ArtifactBuild materialized input exceeds memory grant");
 }
 
@@ -295,16 +276,18 @@ void ArtifactBuildOperator::appendVectors(
       array_base, "ArtifactBuild vector input must decode to ARRAY(REAL)");
   facebook::velox::DecodedVector elements(*array_base->elements());
 
-  if (config_.kind == ArtifactBuildKind::DISKANN) {
-    // Existing admission covers geometric growth and transient overlap.
-    // Reserving exactly one row at a time copied the entire retained source
-    // for every single row, making materialization quadratic on large files.
-    const auto required = vectors_.size() + static_cast<size_t>(input->size()) *
-        static_cast<size_t>(config_.diskann.dimension);
-    if (required > vectors_.capacity()) {
-      vectors_.reserve(std::max(required, vectors_.capacity() * 2));
-    }
-  }
+  const int64_t expected_dimension =
+      config_.kind == ArtifactBuildKind::DISKANN ? config_.diskann.dimension
+      : config_.kind == ArtifactBuildKind::HNSW  ? config_.hnsw.dimension
+      : config_.kind == ArtifactBuildKind::IVF_PQ ? config_.ivf_pq.dimension
+                                                  : config_.generated_value_dimension;
+  VELOX_USER_CHECK_GT(expected_dimension, 0, "ArtifactBuild vector dimension must be positive");
+  // All algorithms use the same bounded batch reservation, including the
+  // canonical zero payload for generated NULL rows. Optional geometric
+  // spare capacity never displaces the exact required batch.
+  const uint64_t next_rows = row_positions_.size() + static_cast<uint64_t>(input->size());
+  input_memory_.reserveDenseRows(vectors_, static_cast<size_t>(input->size()),
+      static_cast<size_t>(expected_dimension), artifactLocatorHeadroom(next_rows));
   for (facebook::velox::vector_size_t row = 0; row < input->size(); ++row) {
     VELOX_USER_CHECK(!row_positions.isNullAt(row),
                      "ArtifactBuild row position must be non-null");
@@ -335,12 +318,6 @@ void ArtifactBuildOperator::appendVectors(
     VELOX_USER_CHECK_GT(size, 0, "ArtifactBuild vector must not be empty");
     if (dimension_ == 0) {
       dimension_ = size;
-      const int64_t expected_dimension =
-          config_.kind == ArtifactBuildKind::DISKANN ? config_.diskann.dimension
-          : config_.kind == ArtifactBuildKind::HNSW  ? config_.hnsw.dimension
-          : config_.kind == ArtifactBuildKind::IVF_PQ
-              ? config_.ivf_pq.dimension
-              : config_.generated_value_dimension;
       VELOX_USER_CHECK_EQ(
           dimension_, expected_dimension,
           "ArtifactBuild vector dimension differs from binding");
@@ -349,9 +326,6 @@ void ArtifactBuildOperator::appendVectors(
                           "ArtifactBuild vectors must have one dimension");
     }
     row_positions_.push_back(row_position);
-    if (config_.kind != ArtifactBuildKind::DISKANN) {
-      vectors_.reserve(vectors_.size() + static_cast<size_t>(size));
-    }
     for (facebook::velox::vector_size_t index = 0; index < size; ++index) {
       const auto element = offset + index;
       VELOX_USER_CHECK(!elements.isNullAt(element),
@@ -621,9 +595,10 @@ void ArtifactBuildOperator::buildAndPublish() {
     const auto elapsed = std::chrono::steady_clock::now() - started;
     report.mutable_usage()->set_cpu_nanos(
         std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
-    report.mutable_usage()->set_peak_native_memory_bytes(
-        bm25_.estimatedMemoryBytes() +
-        row_positions_.size() * sizeof(uint64_t));
+    // BM25's own builder remains estimated; the shared locator allocations
+    // are now observed, including their reallocation/rehash overlap.
+    report.mutable_usage()->set_peak_native_memory_bytes(std::max(
+        input_memory_.peakBytes(), bm25_.estimatedMemoryBytes() + input_memory_.liveBytes()));
     report.mutable_usage()->set_spill_bytes(local_output_bytes);
     report.mutable_usage()->set_object_store_write_bytes(local_output_bytes);
     auto checksum_input = report.SerializeAsString();
@@ -679,9 +654,7 @@ void ArtifactBuildOperator::buildAndPublish() {
     const auto elapsed = std::chrono::steady_clock::now() - started;
     report.mutable_usage()->set_cpu_nanos(
         std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
-    report.mutable_usage()->set_peak_native_memory_bytes(
-        vectors_.size() * sizeof(float) + generated_validity_.size() +
-        row_positions_.size() * sizeof(uint64_t));
+    report.mutable_usage()->set_peak_native_memory_bytes(input_memory_.peakBytes());
     report.mutable_usage()->set_spill_bytes(local_output_bytes);
     report.mutable_usage()->set_object_store_write_bytes(local_output_bytes);
     const auto checksum_input = report.SerializeAsString();
@@ -709,14 +682,17 @@ void ArtifactBuildOperator::buildAndPublish() {
   const auto graph_path = (scratch.path() / ("segment." + algorithm)).string();
   const auto vectors_path = graph_path + ".vecs";
   const auto locators_path = (scratch.path() / "segment.locators").string();
+  const auto raw_vector_checkpoint = [this] {
+    if (taskStopped()) throw std::runtime_error("ANN raw-vector output cancelled or deadline expired");
+  };
 
   if (config_.kind == ArtifactBuildKind::DISKANN) {
     OperatorMemoryResource scratchOwner(operatorCtx_->pool());
-    const uint64_t retainedInput =
-        vectors_.capacity() * sizeof(float) +
-        row_positions_.capacity() * sizeof(uint64_t) +
-        unique_row_positions_.bucket_count() * sizeof(void*) +
-        unique_row_positions_.size() * 64;
+    const uint64_t retainedInput = std::max(input_memory_.liveBytes(),
+        static_cast<uint64_t>(vectors_.capacity() * sizeof(float) +
+            row_positions_.capacity() * sizeof(uint64_t) +
+            unique_row_positions_.bucket_count() * sizeof(void*) +
+            unique_row_positions_.size() * 64));
     vector::diskann::VamanaBuildContext context{scratchOwner, [this] {
       if (taskStopped()) throw std::runtime_error("DiskANN build cancelled or deadline expired");
     }, config_.task.max_input_bytes, retainedInput};
@@ -726,22 +702,25 @@ void ArtifactBuildOperator::buildAndPublish() {
                           dimension_, graph_path, context);
   } else if (config_.kind == ArtifactBuildKind::HNSW) {
     vector::hnsw::HnswIndex index(config_.hnsw);
-    const uint64_t retained_input_bytes =
-        vectors_.capacity() * sizeof(float) +
-        row_positions_.capacity() * sizeof(uint64_t) +
-        unique_row_positions_.size() * 64;
+    const uint64_t retained_input_bytes = std::max(input_memory_.liveBytes(),
+        static_cast<uint64_t>(vectors_.capacity() * sizeof(float) +
+            row_positions_.capacity() * sizeof(uint64_t) +
+            unique_row_positions_.size() * 64));
     index.build(vectors_.data(), static_cast<int64_t>(row_positions_.size()),
                 dimension_, config_.task.max_input_bytes, retained_input_bytes);
     VELOX_USER_CHECK(index.save(graph_path),
                      "Failed to save Native HNSW index");
-    writeRawVectors(vectors_path, vectors_);
+    vector::ann::writeRawVectorSidecar(vectors_path, vectors_, raw_vector_checkpoint);
   } else {
-    vector::ivfpq::IvfPqIndex index(config_.ivf_pq);
-    index.build(vectors_.data(), static_cast<int64_t>(row_positions_.size()),
-                dimension_);
+    vector::ivfpq::IvfPqIndex index(config_.ivf_pq, input_memory_);
+    const vector::ivfpq::IvfPqBuildContext context{
+        [this] {
+          if (taskStopped()) throw std::runtime_error("IVF-PQ build cancelled or deadline expired");
+        }, config_.task.max_input_bytes, input_memory_.liveBytes(), config_.task.max_threads};
+    index.build(vectors_.data(), static_cast<int64_t>(row_positions_.size()), dimension_, context);
     VELOX_USER_CHECK(index.save(graph_path),
                      "Failed to save Native IVF-PQ index");
-    writeRawVectors(vectors_path, vectors_);
+    vector::ann::writeRawVectorSidecar(vectors_path, vectors_, raw_vector_checkpoint);
   }
   artifact::RowLocatorSidecar::writePhysicalRowPositions(locators_path,
                                                          row_positions_);
@@ -755,8 +734,12 @@ void ArtifactBuildOperator::buildAndPublish() {
                       config_.task.max_object_store_write_bytes,
                       "ArtifactBuild output exceeds object-store write grant");
 
-  if (config_.kind == ArtifactBuildKind::DISKANN && taskStopped()) {
-    throw std::runtime_error("DiskANN build cancelled before immutable output write");
+  if (taskStopped()) {
+    throw std::runtime_error(config_.kind == ArtifactBuildKind::DISKANN
+        ? "DiskANN build cancelled before immutable output write"
+        : config_.kind == ArtifactBuildKind::IVF_PQ
+            ? "IVF-PQ build cancelled before immutable output write"
+            : "HNSW build cancelled before immutable output write");
   }
   const auto graph = artifact::ImmutableArtifactWriter::putFile(
       graph_path, config_.output.staging_uri(), index_role);
@@ -787,11 +770,14 @@ void ArtifactBuildOperator::buildAndPublish() {
   const auto elapsed = std::chrono::steady_clock::now() - started;
   report.mutable_usage()->set_cpu_nanos(
       std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
-  report.mutable_usage()->set_peak_native_memory_bytes(
-      vectors_.size() * sizeof(float) +
-      row_positions_.size() * sizeof(uint64_t));
+  // Exact allocation-request peak for retained source input; graph-specific
+  // admission and its existing scratch accounting remain independent.
+  report.mutable_usage()->set_peak_native_memory_bytes(input_memory_.peakBytes());
   report.mutable_usage()->set_spill_bytes(local_output_bytes);
   report.mutable_usage()->set_object_store_write_bytes(local_output_bytes);
+  if (config_.kind == ArtifactBuildKind::IVF_PQ && taskStopped()) {
+    throw std::runtime_error("IVF-PQ build cancelled before terminal receipt");
+  }
   auto checksum_input = report.SerializeAsString();
   report.mutable_report_checksum()->set_algorithm(
       protocol::v2::Checksum::ALGORITHM_SHA256);

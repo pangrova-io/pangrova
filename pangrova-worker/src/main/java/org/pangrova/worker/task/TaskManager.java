@@ -85,9 +85,6 @@ public class TaskManager implements AutoCloseable {
      * Called during bootstrap after the write executor is constructed.
      */
     public void setWriteExecutor(org.pangrova.worker.write.NativeWriteExecutor executor) {
-        if (statusCollector != null) {
-            statusCollector.setWriteExecutor(executor);
-        }
         if (lifecycleManager != null) {
             lifecycleManager.setWriteExecutor(executor);
         }

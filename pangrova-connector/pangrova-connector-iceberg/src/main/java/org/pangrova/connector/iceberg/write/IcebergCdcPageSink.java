@@ -2,11 +2,15 @@ package org.pangrova.connector.iceberg.write;
 
 import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.ContentFileParser;
+import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileContent;
 import org.apache.iceberg.FileFormat;
+import org.apache.iceberg.PartitionKey;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.SchemaParser;
+import org.apache.iceberg.data.Record;
+import org.apache.iceberg.util.StructLikeWrapper;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.types.Type.TypeID;
 import org.pangrova.batch.api.page.Page;
@@ -26,6 +30,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.stream.Collectors;
+import java.util.function.Consumer;
 
 /** Stages ordered before/after images as a single Iceberg v2 position-delete and append fragment. */
 public final class IcebergCdcPageSink implements ConnectorCdcPageSink {
@@ -53,10 +58,11 @@ public final class IcebergCdcPageSink implements ConnectorCdcPageSink {
 
     /** Checks the declaration supported by the mutation sink before source offsets are admitted. */
     public static void requireSupported(Table table, IcebergOutputTableHandle handle) {
-        if (handle.formatVersion() != 2 || table.specs().values().stream().anyMatch(spec -> spec.isPartitioned())
+        if (handle.formatVersion() != 2 || !supportedPartitioning(table)
                 || table.schema().columns().stream().anyMatch(field -> !TYPES.contains(field.type().typeId()))) {
             throw new UnsupportedOperationException(
-                    "Iceberg CDC mutations require unpartitioned v2 tables with boolean, integer or string columns");
+                    "Iceberg CDC mutations require unpartitioned or stable identity-partitioned v2 tables "
+                            + "with boolean, integer, bigint or string columns");
         }
         if (!handle.schemaJson().equals(SchemaParser.toJson(table.schema()))
                 || !handle.partitionSpecJson().equals(org.apache.iceberg.PartitionSpecParser.toJson(table.spec()))) {
@@ -64,36 +70,55 @@ public final class IcebergCdcPageSink implements ConnectorCdcPageSink {
         }
     }
 
+    private static boolean supportedPartitioning(Table table) {
+        if (table.spec().isUnpartitioned()) {
+            // Retain the previous unpartitioned declaration scope.
+            return table.specs().values().stream().noneMatch(spec -> spec.isPartitioned());
+        }
+        // Historical spec evolution and non-identity transforms need a separate
+        // qualification. Only one stable, exact source partition tuple is admitted.
+        return table.specs().size() == 1
+                && table.spec().fields().stream().allMatch(field -> field.transform().isIdentity());
+    }
+
     @Override
     public void appendRow(TypedRow row, CdcRowKind kind) {
         if (stopped || changes.size() >= MAX_IMAGES) {
             throw new IllegalStateException("Iceberg CDC sink is closed or exceeds the row-image limit");
         }
+        java.util.Objects.requireNonNull(kind, "CDC row kind");
         if (awaitingAfter != (kind == CdcRowKind.UPDATE_AFTER)) {
             throw new IllegalArgumentException("Iceberg CDC UPDATE requires adjacent before and after images");
         }
-        awaitingAfter = kind == CdcRowKind.UPDATE_BEFORE;
-        boolean removing = kind == CdcRowKind.DELETE || awaitingAfter;
+        boolean nextAwaitingAfter = kind == CdcRowKind.UPDATE_BEFORE;
+        boolean removing = kind == CdcRowKind.DELETE || nextAwaitingAfter;
+        changes.add(new Change(rowKey(row), removing ? null : row));
+        awaitingAfter = nextAwaitingAfter;
+    }
+
+    private List<Object> rowKey(TypedRow row) {
         if (row.columnCount() != schema.columns().size()) {
             throw new IllegalArgumentException("Iceberg CDC requires a complete row image");
         }
-        List<Object> key = schema.columns().stream().map(field -> {
+        return schema.columns().stream().map(field -> {
             if (!row.containsColumn(field.name())) {
                 throw new IllegalArgumentException("Iceberg CDC row image lacks " + field.name());
             }
-            Object raw = row.getRaw(field.name());
-            if (raw == null && field.isOptional()) return null;
-            return switch (field.type().typeId()) {
-                case BOOLEAN -> raw instanceof Boolean value ? value : invalidValue(field.name());
-                case INTEGER -> raw instanceof Integer || raw instanceof Long
-                        ? Math.toIntExact(((Number) raw).longValue()) : invalidValue(field.name());
-                case LONG -> raw instanceof Integer || raw instanceof Long
-                        ? ((Number) raw).longValue() : invalidValue(field.name());
-                case STRING -> raw instanceof String value ? value : invalidValue(field.name());
-                default -> throw new IllegalStateException("Unsupported Iceberg CDC column: " + field.name());
-            };
+            return normalizeValue(field, row.getRaw(field.name()));
         }).toList();
-        changes.add(new Change(key, removing ? null : row));
+    }
+
+    private static Object normalizeValue(org.apache.iceberg.types.Types.NestedField field, Object raw) {
+        if (raw == null && field.isOptional()) return null;
+        return switch (field.type().typeId()) {
+            case BOOLEAN -> raw instanceof Boolean value ? value : invalidValue(field.name());
+            case INTEGER -> raw instanceof Integer || raw instanceof Long
+                    ? Math.toIntExact(((Number) raw).longValue()) : invalidValue(field.name());
+            case LONG -> raw instanceof Integer || raw instanceof Long
+                    ? ((Number) raw).longValue() : invalidValue(field.name());
+            case STRING -> raw instanceof String value ? value : invalidValue(field.name());
+            default -> throw new IllegalStateException("Unsupported Iceberg CDC column: " + field.name());
+        };
     }
 
     private static Object invalidValue(String column) {
@@ -113,13 +138,14 @@ public final class IcebergCdcPageSink implements ConnectorCdcPageSink {
         stopped = true;
         var matches = new LinkedHashMap<List<Object>, List<Match>>();
         changes.forEach(change -> matches.computeIfAbsent(change.key(), ignored -> new ArrayList<>()));
+        Map<String, DataFile> sourceFiles = new LinkedHashMap<>();
         if (changes.stream().anyMatch(change -> change.after() == null)) {
-            loadMatches(matches);
+            loadMatches(matches, sourceFiles);
         }
         var deletions = applyChanges(matches);
         for (var entry : deletions.entrySet()) {
             deleteFiles.add(IcebergDeleteWriter.buildPositionDeleteFile(
-                    table, entry.getKey(), entry.getValue().stream().sorted().toList()));
+                    table, sourceFiles.get(entry.getKey()), entry.getValue().stream().sorted().toList()));
         }
         List<TypedRow> inserts = matches.values().stream().flatMap(List::stream)
                 .map(Match::after).filter(java.util.Objects::nonNull).toList();
@@ -150,7 +176,7 @@ public final class IcebergCdcPageSink implements ConnectorCdcPageSink {
         return deletes;
     }
 
-    private void loadMatches(Map<List<Object>, List<Match>> matches) {
+    private void loadMatches(Map<List<Object>, List<Match>> matches, Map<String, DataFile> sourceFiles) {
         if (handle.baseSnapshotId() == IcebergOutputTableHandle.NO_SNAPSHOT) return;
         var budget = new ScanBudget();
         try (var tasks = table.newScan().useSnapshot(handle.baseSnapshotId()).planFiles()) {
@@ -170,8 +196,13 @@ public final class IcebergCdcPageSink implements ConnectorCdcPageSink {
                     budget.add(delete);
                 }
                 String path = task.file().path().toString();
+                if (sourceFiles.putIfAbsent(path, task.file().copy()) != null) {
+                    throw new IllegalStateException("Iceberg CDC base scan contains a duplicate source file");
+                }
+                var verifyPartition = partitionVerifier(task.file());
                 IcebergCompactionExecutor.forEachSurvivingRow(table, schema, task,
                         IcebergCompactionExecutor.collectDeletedPositions(table, task), (row, position) -> {
+                            verifyPartition.accept(row);
                             List<Object> key = schema.columns().stream().map(field -> row.getField(field.name()))
                                     .map(value -> value instanceof CharSequence chars ? chars.toString() : value)
                                     .toList();
@@ -182,6 +213,19 @@ public final class IcebergCdcPageSink implements ConnectorCdcPageSink {
         } catch (IOException failure) {
             throw new UncheckedIOException("Failed to scan the Iceberg CDC base snapshot", failure);
         }
+    }
+
+    private Consumer<Record> partitionVerifier(DataFile source) {
+        if (table.spec().isUnpartitioned()) return ignored -> {};
+        var key = new PartitionKey(table.spec(), schema);
+        var lookup = StructLikeWrapper.forType(table.spec().partitionType());
+        var expected = lookup.copyFor(source.partition());
+        return row -> {
+            key.partition(row);
+            if (!expected.equals(lookup.set(key))) {
+                throw new IllegalStateException("Iceberg CDC base row is outside its declared identity partition");
+            }
+        };
     }
 
     private String stageInserts(List<TypedRow> inserts) {

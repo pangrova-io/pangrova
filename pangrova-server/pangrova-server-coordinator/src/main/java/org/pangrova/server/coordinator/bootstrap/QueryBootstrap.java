@@ -1,7 +1,5 @@
 package org.pangrova.server.coordinator.bootstrap;
 
-import org.pangrova.persistence.coordination.postgresql.admission.JdbcClusterConcurrencySlots;
-import org.pangrova.scheduler.admission.TenantQuotaAdmissionController;
 import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
 
@@ -25,6 +23,8 @@ import org.pangrova.planner.analysis.SqlCompiler;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
 import org.pangrova.coordinator.metadata.MetadataBootstrap;
 import org.pangrova.query.runtime.QueryManager;
+import org.pangrova.query.api.session.SqlSessionStore;
+import org.pangrova.server.coordinator.http.endpoint.SqlSessionResource;
 import org.pangrova.query.lifecycle.QueryTimeoutScheduler;
 import org.pangrova.coordinator.query.execution.QueryDispatcher;
 import org.pangrova.coordinator.scheduler.placement.CacheAffinityAssigner;
@@ -113,6 +113,7 @@ final class QueryBootstrap {
     private org.pangrova.observability.sdk.metrics.CoordinatorMetrics coordinatorMetrics;
     private QueryDispatcher queryDispatcher;
     private org.pangrova.persistence.query.api.state.QueryStateJournal stateJournal;
+    private SqlSessionStore sqlSessions;
     private CoordinatorSpeculativeTaskRegistry speculativeTaskRegistry;
     private QueryExecutionBootstrap queryExecutionBootstrap;
     private org.pangrova.coordinator.feature.TrainingDatasetReadService trainingDatasetReads;
@@ -201,7 +202,7 @@ final class QueryBootstrap {
         controlPlaneResultService = startControlPlaneResultTransport();
         cacheAffinityAssigner = new CacheAffinityAssigner();
         workerManager.addTopologyListener(cacheAffinityAssigner);
-        stateJournal = runtimeFactory.createStateJournal(processIdentity);
+        initializeQueryAuthorities(runtimeFactory, processIdentity);
         speculativeTaskRegistry = new CoordinatorSpeculativeTaskRegistry(
                 taskTracker, stateJournal::appendTaskIssuancesSync);
         initSpeculation();
@@ -228,7 +229,7 @@ final class QueryBootstrap {
         var queryManagerResult = runtimeFactory.buildQueryManager(
                 queryDispatcher, stateJournal, auditEmitter,
                 java.util.Optional.ofNullable(readerPinLeases)
-                        .map(org.pangrova.coordinator.materialization.QueryReaderPinLifecycle::new));
+                        .map(org.pangrova.coordinator.materialization.QueryReaderPinLifecycle::new), sqlSessions);
         queryManager = queryManagerResult.queryManager();
         asyncSubmitExecutor = queryManagerResult.asyncExecutor();
         submitDeadlines = queryManagerResult.submitDeadlines();
@@ -265,24 +266,22 @@ final class QueryBootstrap {
                 java.time.Duration.ofSeconds(config.queryCleanupIntervalSeconds()));
         startSpeculationScheduler();
         selfIntelligence = new SelfIntelligenceBootstrap(
-                config, moduleBootstrap, schedulerExecutor(), embeddingModelRegistry);
+                moduleBootstrap, schedulerExecutor(), embeddingModelRegistry);
         selfIntelligence.initialize(queryExecutionBootstrap);
         selfIntelligence.wireIntoQueryDispatcher(queryDispatcher);
-        // P1-5b: enforce tenant budget limits across coordinators on the submission path.
-        if (moduleBootstrap != null && moduleBootstrap.getTenantResolver() != null
-                && moduleBootstrap.getQuotaChecker() != null) {
-            if (metadataDataSource != null) {
-                JdbcClusterConcurrencySlots.verifyAuthority(metadataDataSource);
-                queryManager.enableDurableTenantCapacity();
-            } else {
-                queryManager.setClusterAdmissionController(new TenantQuotaAdmissionController(
-                        workerManager.tenantUsageView(), null));
-            }
-        }
+        runtimeFactory.configureTenantAdmission(queryManager, workerManager);
         durableRecovery.startObservedStaging(catalog);
         LOG.info("event=query_bootstrap_complete speculation={} embedding={}",
                 config.speculationEnabled(),
                 config.embeddingEnabled());
+    }
+
+    private void initializeQueryAuthorities(QueryRuntimeFactory runtimeFactory,
+            org.pangrova.common.lifecycle.ProcessIncarnationStore.Identity processIdentity) {
+        stateJournal = runtimeFactory.createStateJournal(processIdentity);
+        sqlSessions = runtimeFactory.createSqlSessionStore(stateJournal,
+                processIdentity != null && coordinationService != null && accessControl != null
+                        && metadataBootstrap != null);
     }
 
     /** Builds the execution wiring, dispatcher, and speculative dependencies. */
@@ -308,7 +307,7 @@ final class QueryBootstrap {
                 metadataBootstrap, moduleBootstrap, streamingBootstrap, coordinationService,
                 writeCommitTracker, generatedValueMaterialization, semanticViewStore,
                 featureViewService, materializationFactory.createTrainingDataset(catalog), embeddingModelRegistry,
-                durableRecovery::resolveShuffleOwner, metadataDataSource, auditEmitter, modelAuthority);
+                durableRecovery::resolveShuffleOwner, metadataDataSource, auditEmitter, modelAuthority, sqlSessions);
         if (stageImports != null) queryExecutionBootstrap.setStageImportWrites(stageImports.writeAdmission());
         queryDispatcher = queryExecutionBootstrap.buildQueryDispatcher(workerManager, taskTracker,
                 compiler, taskScheduler, indexedReads, resolveCircuitBreaker(),
@@ -321,10 +320,10 @@ final class QueryBootstrap {
                         .compactExecutionDrainReceipt(actual);
                 var attempt = receipt.getAttempt();
                 var owner = attempt.getExecutionOwner();
-                stateJournal.retainManagedSourceTaskDrain(attempt.getQueryOrJobId(), attempt.getTaskId(),
+                stateJournal.retainJoinedTaskDrain(attempt.getQueryOrJobId(), attempt.getTaskId(),
                         owner.getOwnerIncarnation(), owner.getFencingToken(),
                         org.pangrova.common.crypto.Sha256Digests.sha256Hex(attempt.toByteArray()),
-                        org.pangrova.common.crypto.Sha256Digests.sha256Hex(receipt.toByteArray()));
+                        receipt.toByteArray());
             });
         }
         if (speculativeTaskLauncher != null) {
@@ -345,7 +344,7 @@ final class QueryBootstrap {
         var indexing = moduleBootstrap.getIndexingBootstrap();
         if (indexing != null) {
             return new IndexAwareSplitFetcher(catalog, indexing.getSplitFilter(),
-                    indexing.getMetadataStore(), indexing.getAccessorResolver());
+                    indexing.getMetadataStore());
         }
         var queryIndexing = moduleBootstrap.getIndexQueryBootstrap();
         return queryIndexing == null ? null : queryIndexing.createSplitFetcher(catalog);
@@ -715,6 +714,10 @@ final class QueryBootstrap {
     org.pangrova.persistence.query.api.commit.WriteCommitJournal writeCommitJournal() { return writeCommitJournal; }
     MetricsProvider metricsProvider() {
         return metricsProvider;
+    }
+
+    SqlSessionResource sqlSessionResource() {
+        return sqlSessions == null ? null : new SqlSessionResource(sqlSessions, moduleBootstrap.getTenantResolver());
     }
 
     org.pangrova.server.coordinator.http.endpoint.TrainingDatasetsResource trainingDatasetsResource() {

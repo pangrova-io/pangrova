@@ -7,7 +7,6 @@ import org.pangrova.connector.iceberg.handle.IcebergTableHandleFactory;
 import org.pangrova.connector.iceberg.schema.IcebergSchemaBuilder;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.types.enums.PangrovaType;
-import org.pangrova.connector.api.index.ColumnValueReader;
 import org.pangrova.connector.api.index.CommitListener;
 import org.pangrova.connector.api.index.ConnectorIndexCapabilities;
 import org.pangrova.connector.api.index.FileSystemAccessor;
@@ -405,11 +404,6 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     @Override
     public Optional<FileSystemAccessor> getFileSystemAccessor() {
         return indexAccessors.getFileSystemAccessor();
-    }
-
-    @Override
-    public Optional<ColumnValueReader> getColumnValueReader() {
-        return indexAccessors.getColumnValueReader();
     }
 
     @Override

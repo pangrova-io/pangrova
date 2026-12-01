@@ -1,6 +1,7 @@
 package org.pangrova.persistence.file.api.importing;
 
 import org.junit.jupiter.api.Test;
+import org.pangrova.common.file.StageSourceSelection;
 import org.pangrova.file.api.importing.StageImportRows;
 
 import java.time.Instant;
@@ -18,7 +19,8 @@ class StageImportSubmissionTest {
         var target = new StageImportJobStore.Destination("table-id",
                 new StageImportRows.Target("catalog", "schema", "table", "file"), "physical", "catalog-id", 1, 0);
         var intent = new StageImportJobStore.Submission(UUID.randomUUID(), "tenant", "alice", UUID.randomUUID(),
-                Instant.EPOCH, "profile", UUID.randomUUID(), 1, target, "a".repeat(64), paths);
+                Instant.EPOCH, "profile", UUID.randomUUID(), 1, target, "a".repeat(64),
+                        StageSourceSelection.discoverCurrent(paths));
         assertThat(paths).containsExactly("b.jpg", "a.jpg");
         paths.clear();
         assertThat(intent.relativePaths()).containsExactly("a.jpg", "b.jpg");

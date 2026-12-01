@@ -174,6 +174,18 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
         return trackExecution(session.queryId(), () -> pipelineExecutor.startDmlStatement(sm, stmt, authorizedSession));
     }
 
+    /** Internal CTAS entry only; the ordinary client DML route has no admission argument. */
+    public CompletionStage<DispatchResult> startMaterializationInsert(QueryStateMachine sm,
+            org.pangrova.parser.api.ast.Statement stmt, QuerySession session,
+            org.pangrova.coordinator.query.execution.dispatch.MaterializationInsertAdmission admission) {
+        if (!session.internalMaterializationExecution()) {
+            throw new IllegalArgumentException("Materialization INSERT requires the kernel-owned session");
+        }
+        var authorized = bindConnectorAuthority(sm, session);
+        return trackExecution(session.queryId(), () -> pipelineExecutor.startDmlStatement(sm, stmt, authorized,
+                java.util.Optional.of(admission)));
+    }
+
     public QueryLineageInfo removeLineageInfo(String queryId) {
         return lineageCapture.removeLineageInfo(queryId);
     }

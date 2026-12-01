@@ -48,9 +48,13 @@ final class LanceNativeSdkFixture {
     LanceManagedSourceFixture.Allocation allocate(Path stream, String uri, String writeId,
             LanceWriteOperation operation, long version, int partition, org.apache.arrow.vector.types.pojo.Schema schema)
             throws Exception {
+        return catalog.allocate(uri, writeId, operation, version, fingerprint(stream), schema.serializeAsMessage(), partition);
+    }
+
+    byte[] fingerprint(Path stream) throws Exception {
         var hash = path("schema.sha256");
         run("fingerprint", stream.toString(), hash.toString());
-        return catalog.allocate(uri, writeId, operation, version, Files.readAllBytes(hash), schema.serializeAsMessage(), partition);
+        return Files.readAllBytes(hash);
     }
 
     byte[] write(Path stream, LanceManagedSourceFixture.Allocation allocation) throws Exception {
@@ -140,6 +144,7 @@ final class LanceNativeSdkFixture {
         if (!location.revisionScopeSha256().equals(batch.exactRevisionScopeSha256())) {
             throw new SecurityException("Actual MinIO fixture storage differs from PG receipt");
         }
+        var observations = new java.util.ArrayList<org.pangrova.common.file.ExactObjectReclaimEvidence>();
         try (var provider = org.pangrova.filesystem.api.object.ObjectStoreProviders.open(
                 location.profile().type(), getClass().getClassLoader())) {
             var accessor = provider.accessor(location.profile());
@@ -150,13 +155,16 @@ final class LanceNativeSdkFixture {
                         .equals(revision)) {
                     throw new SecurityException("Actual fixture member differs from PG typed receipt");
                 }
-                accessor.reclaimRevision(location, revision, object.winnerChecksumSha256());
+                observations.add(accessor.reclaimRevisionWithEvidence(location, revision, object.winnerChecksumSha256()));
             }
         }
-        return org.pangrova.protocol.v2.CleanupSourceObjectsResult.newBuilder()
+        var result = org.pangrova.protocol.v2.CleanupSourceObjectsResult.newBuilder()
                 .setCleanupId(batch.cleanupId()).setObjectsSha256(request.getObjectsSha256())
                 .setExactReceiptSha256(request.getExactReceiptSha256())
-                .setDeletedCount(batch.objects().size()).setSdkJoined(true).build();
+                .setDeletedCount(batch.objects().size()).setSdkJoined(true);
+        var proof = org.pangrova.connector.api.metadata.SourceCleanupAbsenceProof.of(batch, observations);
+        org.pangrova.protocol.source.SourceCleanupCodec.attachAbsence(batch, proof, result);
+        return result.build();
     }
 
     void cleanup(String execution) throws Exception {

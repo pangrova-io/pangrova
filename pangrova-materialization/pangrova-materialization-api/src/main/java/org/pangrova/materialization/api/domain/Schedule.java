@@ -126,14 +126,18 @@ public record Schedule(
      * Records a failed attempt and schedules a retry.
      *
      * @param retryAt next retry instant
+     * @param maxConsecutiveFailures automatic suspension threshold
      * @return updated schedule with the lease released
      */
-    public Schedule recordFailure(Instant retryAt) {
-        if (retryAt == null) {
-            throw new IllegalArgumentException("retryAt must not be null");
+    public Schedule recordFailure(Instant retryAt, int maxConsecutiveFailures) {
+        if (retryAt == null || maxConsecutiveFailures <= 0) {
+            throw new IllegalArgumentException("retryAt and positive failure threshold are required");
         }
+        int failures = Math.addExact(consecutiveFailures, 1);
+        ScheduleState next = state == ScheduleState.ACTIVE && failures >= maxConsecutiveFailures
+                ? ScheduleState.SUSPENDED : state;
         return new Schedule(object, targetLag, Optional.of(retryAt), lastSuccessAt,
-                consecutiveFailures + 1, state, Optional.empty(), version + 1);
+                failures, next, Optional.empty(), version + 1);
     }
 
     /**

@@ -8,6 +8,9 @@ import org.pangrova.common.concurrency.ExecutorDrain;
 import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.pangrova.common.concurrency.NotThreadSafe;
 import org.pangrova.common.client.result.ResultEndpoint;
+import org.pangrova.common.client.query.SqlSessionSelection;
+import org.pangrova.common.client.query.SubmitQueryRequest;
+import org.pangrova.common.json.JsonMapperFactory;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
@@ -50,7 +53,11 @@ final class StatementCancellationPeer implements AutoCloseable {
             connection = new PangrovaConnection(client, null);
             statement = (PangrovaStatement) connection.createStatement();
         } catch (Exception | Error failure) {
-            try { close(); } catch (Exception cleanup) { failure.addSuppressed(cleanup); }
+            try {
+                close();
+            } catch (Exception cleanup) {
+                failure.addSuppressed(cleanup);
+            }
             throw failure;
         }
     }
@@ -74,31 +81,52 @@ final class StatementCancellationPeer implements AutoCloseable {
 
     Future<SQLException> executePreparedAsync(PangrovaPreparedStatement prepared) {
         return consumers.submit(() -> {
-            try (var result = prepared.executeQuery()) { return null; }
-            catch (SQLException failure) { return failure; }
+            try (var result = prepared.executeQuery()) {
+                return null;
+            } catch (SQLException failure) {
+                return failure;
+            }
         });
     }
 
     Future<SQLException> executeAsync() {
         return consumers.submit(() -> {
-            try (var result = statement.executeQuery("SELECT 42")) { return null; }
-            catch (SQLException failure) { return failure; }
+            try (var result = statement.executeQuery("SELECT 42")) {
+                return null;
+            } catch (SQLException failure) {
+                return failure;
+            }
+        });
+    }
+
+    Future<SQLException> executeSessionAsync(SqlSessionSelection selection, String key) {
+        return consumers.submit(() -> {
+            try (var result = statement.executeSessionQuery("SELECT 42", selection, java.util.Map.of(), key)) {
+                return null;
+            } catch (SQLException failure) {
+                return failure;
+            }
         });
     }
 
     Future<Void> cancelAsync() {
-        return consumers.submit(() -> { statement.cancel(); return null; });
+        return consumers.submit(() -> {
+            statement.cancel();
+            return null;
+        });
     }
 
     private void serve(HttpExchange exchange) throws IOException {
         try (exchange) {
-            exchange.getRequestBody().readAllBytes();
+            byte[] body = exchange.getRequestBody().readAllBytes();
             requests.incrementAndGet();
             String path = exchange.getRequestURI().getPath();
             if (path.equals("/v1/query/submit")) {
                 submits.incrementAndGet();
                 var query = submissions.poll();
                 if (query == null) throw new IllegalStateException("No protocol submission configured");
+                query.submittedRequest.set(JsonMapperFactory.create().readValue(body, SubmitQueryRequest.class));
+                query.submittedKey.set(exchange.getRequestHeaders().getFirst("Idempotency-Key"));
                 var block = query.submitBlock.getAndSet(null);
                 if (block != null) block.await();
                 var submissionFailure = query.submissionFailure.get();
@@ -149,19 +177,31 @@ final class StatementCancellationPeer implements AutoCloseable {
         ExecutorDrain.shutdownAndAwait(consumers, 5_000);
         Exception failure = null;
         for (var prepared : preparedStatements) {
-            try { prepared.close(); } catch (Exception cleanup) {
-                if (failure == null) failure = cleanup; else failure.addSuppressed(cleanup);
+            try {
+                prepared.close();
+            } catch (Exception cleanup) {
+                if (failure == null) failure = cleanup;
+                else failure.addSuppressed(cleanup);
             }
         }
-        try { if (statement != null) statement.close(); } catch (Exception cleanup) {
-            if (failure == null) failure = cleanup; else failure.addSuppressed(cleanup);
+        try {
+            if (statement != null) statement.close();
+        } catch (Exception cleanup) {
+            if (failure == null) failure = cleanup;
+            else failure.addSuppressed(cleanup);
         }
-        try { if (connection != null) connection.close(); } catch (Exception cleanup) {
-            if (failure == null) failure = cleanup; else failure.addSuppressed(cleanup);
+        try {
+            if (connection != null) connection.close();
+        } catch (Exception cleanup) {
+            if (failure == null) failure = cleanup;
+            else failure.addSuppressed(cleanup);
         }
         if (server != null) server.stop(0);
-        try { ExecutorDrain.shutdownAndAwait(http, 5_000); } catch (Exception cleanup) {
-            if (failure == null) failure = cleanup; else failure.addSuppressed(cleanup);
+        try {
+            ExecutorDrain.shutdownAndAwait(http, 5_000);
+        } catch (Exception cleanup) {
+            if (failure == null) failure = cleanup;
+            else failure.addSuppressed(cleanup);
         }
         if (failure != null) throw failure;
     }
@@ -169,6 +209,8 @@ final class StatementCancellationPeer implements AutoCloseable {
     record Reply(int status, String body) {}
 
     static final class Query {
+        final AtomicReference<SubmitQueryRequest> submittedRequest = new AtomicReference<>();
+        final AtomicReference<String> submittedKey = new AtomicReference<>();
         final String id;
         final ResultEndpoint endpoint;
         final AtomicReference<String> state;
@@ -212,6 +254,7 @@ final class StatementCancellationPeer implements AutoCloseable {
     static final class ResponseBlock implements AutoCloseable {
         final CountDownLatch entered = new CountDownLatch(1);
         private final CountDownLatch release = new CountDownLatch(1);
+
         private void await() {
             entered.countDown();
             try {

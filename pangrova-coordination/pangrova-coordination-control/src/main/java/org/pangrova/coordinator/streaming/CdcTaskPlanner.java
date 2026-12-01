@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.streaming;
 
+import org.pangrova.persistence.query.api.commit.CdcSourceIdentity;
 import org.pangrova.protocol.v2.SecurityContext;
 import org.pangrova.protocol.v2.StageResourceGrant;
 import org.pangrova.protocol.v2.TaskAttemptId;
@@ -87,7 +88,7 @@ public final class CdcTaskPlanner {
                     deadlineEpochMs, stream, writePlan, grouped.get(index),
                     targetTableUuid, baseSnapshotId));
         }
-        return new CdcTaskPlan(List.copyOf(tasks), Map.copyOf(admittedEnds));
+        return new CdcTaskPlan(stream, tasks, starts, admittedEnds);
     }
 
     /** One immutable source observation shared by admission and task planning. */
@@ -111,11 +112,91 @@ public final class CdcTaskPlanner {
         }
     }
 
-    /** Planned tasks plus the exact source boundary to acknowledge after publication. */
-    public record CdcTaskPlan(List<TaskRequest> tasks, Map<TopicPartitionOffset, Long> endOffsets) {
-        public CdcTaskPlan {
-            tasks = List.copyOf(tasks);
-            endOffsets = Map.copyOf(endOffsets);
+    /** One immutable task plan and its exact durable checkpoint, derived from the same task intervals. */
+    public static final class CdcTaskPlan {
+        private final List<TaskRequest> tasks;
+        private final Map<TopicPartitionOffset, Long> endOffsets;
+        private final String tenantId;
+        private final long streamEpoch;
+        private final CdcSourceIdentity source;
+
+        private CdcTaskPlan(StreamState stream, List<TaskRequest> tasks,
+                Map<TopicPartitionOffset, Long> starts, Map<TopicPartitionOffset, Long> admittedEnds) {
+            this.tasks = List.copyOf(tasks);
+            this.tenantId = stream.tenantId();
+            this.streamEpoch = stream.epoch();
+            if (tasks.isEmpty()) {
+                if (!starts.isEmpty() || !admittedEnds.isEmpty()) {
+                    throw new IllegalStateException("Empty CDC plan does not cover its admitted intervals");
+                }
+                this.source = null;
+                this.endOffsets = Map.of();
+            } else {
+                this.source = sourceFromTasks(stream, this.tasks);
+                this.endOffsets = Map.copyOf(exactCoverage(source, starts, admittedEnds));
+            }
+        }
+
+        public List<TaskRequest> tasks() { return tasks; }
+        public Map<TopicPartitionOffset, Long> endOffsets() { return endOffsets; }
+
+        /** The checkpoint ID is stable across maintenance-owner revisions; neither is inferred from the other. */
+        public CdcSourceIdentity sourceIdentity(StreamState stream) {
+            if (source == null) throw new IllegalStateException("Empty CDC plan has no durable checkpoint");
+            if (!tenantId.equals(stream.tenantId()) || streamEpoch != stream.epoch()
+                    || !source.streamId().equals(stream.streamName())
+                    || !source.sourceEpoch().equals(stream.checkpointId())) {
+                throw new IllegalStateException("CDC plan belongs to a different stream revision");
+            }
+            return source;
+        }
+
+        /** Resolve the original acknowledgement boundary from the same journaled source, including replay. */
+        public Map<TopicPartitionOffset, Long> acknowledgedOffsets(CdcSourceIdentity committed) {
+            if (source == null || !source.equals(committed)) {
+                throw new IllegalStateException("CDC publication source differs from its admitted plan");
+            }
+            return endOffsets;
+        }
+
+        private static CdcSourceIdentity sourceFromTasks(StreamState stream, List<TaskRequest> tasks) {
+            List<CdcSourceIdentity.OffsetRange> ranges = new ArrayList<>();
+            for (TaskRequest task : tasks) {
+                if (!task.hasCdcIngest()) {
+                    throw new IllegalStateException("CDC task has no admitted source intervals");
+                }
+                var ingest = task.getCdcIngest();
+                if (!ingest.getStreamId().equals(stream.streamName())
+                        || !ingest.getTenantId().equals(stream.tenantId())
+                        || !ingest.getSourceOwnershipEpoch().equals(String.valueOf(stream.epoch()))
+                        || !ingest.getSourceProvider().equals(stream.sourceProvider())
+                        || !ingest.getFormatId().equals(stream.sourceFormat()) || ingest.getRangesCount() == 0) {
+                    throw new IllegalStateException("CDC task belongs to a different stream revision or source");
+                }
+                for (var range : ingest.getRangesList()) {
+                    ranges.add(new CdcSourceIdentity.OffsetRange(range.getTopic(), range.getPartition(),
+                            range.getStartOffset(), range.getEndOffset()));
+                }
+            }
+            return new CdcSourceIdentity(stream.streamName(), stream.checkpointId(), ranges);
+        }
+
+        private static Map<TopicPartitionOffset, Long> exactCoverage(CdcSourceIdentity source,
+                Map<TopicPartitionOffset, Long> starts, Map<TopicPartitionOffset, Long> admittedEnds) {
+            Map<TopicPartitionOffset, Long> covered = new HashMap<>(starts);
+            // The intervals must be contiguous even though the source log's visible records may be sparse.
+            for (var range : source.ranges()) {
+                var partition = new TopicPartitionOffset(range.topic(), range.partition());
+                if (!Objects.equals(covered.get(partition), range.startOffset())) {
+                    throw new IllegalStateException(
+                            "CDC task intervals do not cover the admitted starts: " + partition);
+                }
+                covered.put(partition, range.endOffset());
+            }
+            if (!covered.equals(admittedEnds)) {
+                throw new IllegalStateException("CDC task intervals do not cover the admitted ends");
+            }
+            return covered;
         }
     }
 }

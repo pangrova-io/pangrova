@@ -144,6 +144,17 @@ class JdbcSqlSessionStoreIntegrationTest extends ContainerTestBase {
                 assertThatThrownBy(() -> store.current(ALICE, accepted.selection()))
                         .isInstanceOfSatisfying(SqlSessionException.class, error ->
                                 assertThat(error.reason()).isEqualTo(SqlSessionException.Reason.UNAVAILABLE)));
-        assertThat(new JdbcSqlSessionStore(source).set(ALICE, mutation)).isEqualTo(accepted);
+        var replacement = new JdbcSqlSessionStore(source);
+        var expiredMutation = new SqlSessionState.Mutation(
+                "after-expiry", accepted.selection(), "locale", "en-US");
+        assertThatThrownBy(() -> replacement.set(ALICE, expiredMutation))
+                .isInstanceOfSatisfying(SqlSessionException.class, error ->
+                        assertThat(error.reason()).isEqualTo(SqlSessionException.Reason.UNAVAILABLE));
+        assertThat(replacement.mutationReceipt(ALICE, new SqlSessionState.ReceiptKey(
+                opened.selection().sessionId(), expiredMutation.operationId()))).isEmpty();
+        assertThat(replacement.set(ALICE, mutation)).isEqualTo(accepted);
+        replacement.close(ALICE, opened.selection().sessionId());
+        replacement.close(ALICE, opened.selection().sessionId());
+        assertThat(replacement.set(ALICE, mutation)).isEqualTo(accepted);
     }
 }

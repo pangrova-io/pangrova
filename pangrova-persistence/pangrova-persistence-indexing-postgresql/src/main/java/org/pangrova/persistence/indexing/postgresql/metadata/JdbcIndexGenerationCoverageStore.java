@@ -8,6 +8,7 @@ import org.pangrova.indexing.api.enums.IndexType;
 import org.pangrova.persistence.catalog.api.exception.MetastoreException;
 import org.pangrova.persistence.indexing.api.metadata.IndexGenerationCoverage;
 import org.pangrova.persistence.indexing.api.metadata.IndexGenerationManifest;
+import org.pangrova.persistence.indexing.api.metadata.NativeIndexCoverageInvalidException;
 
 import javax.sql.DataSource;
 import java.nio.ByteBuffer;
@@ -87,7 +88,7 @@ final class JdbcIndexGenerationCoverageStore extends JdbcIndexMetadataStoreBase 
             statement.setString(4, active.sourceSnapshot());
             try (ResultSet result = statement.executeQuery()) {
                 if (!result.next()) {
-                    throw new IllegalStateException(
+                    throw new NativeIndexCoverageInvalidException(
                             "Active Native index generation has no durable publication");
                 }
                 JobRow job = mapJob(result);
@@ -118,7 +119,7 @@ final class JdbcIndexGenerationCoverageStore extends JdbcIndexMetadataStoreBase 
     private static long requiredLong(ResultSet result, String column) throws SQLException {
         long value = result.getLong(column);
         if (result.wasNull()) {
-            throw new IllegalStateException("Published Native artifact counter is missing: " + column);
+            throw new NativeIndexCoverageInvalidException("Published Native artifact counter is missing: " + column);
         }
         return value;
     }
@@ -139,10 +140,12 @@ final class JdbcIndexGenerationCoverageStore extends JdbcIndexMetadataStoreBase 
                 || job.publishedRowCount() != active.rowCount()
                 || job.publishedTotalBytes() != active.totalBytes()
                 || !job.published()) {
-            throw new IllegalStateException("Active Native index manifest differs from its durable publication");
+            throw new NativeIndexCoverageInvalidException(
+                "Active Native index manifest differs from its durable publication");
         }
         if (job.expectedPages() < 0 || job.expectedPages() != job.completedPages()) {
-            throw new IllegalStateException("Published Native artifact has not crossed its all-pages barrier");
+            throw new NativeIndexCoverageInvalidException(
+                "Published Native artifact has not crossed its all-pages barrier");
         }
     }
 
@@ -154,7 +157,7 @@ final class JdbcIndexGenerationCoverageStore extends JdbcIndexMetadataStoreBase 
         if (formatId.equals("pangrova.bm25.segment")) {
             return textContract(job);
         }
-        throw new IllegalStateException("Active Native index generation has an unknown artifact format");
+        throw new NativeIndexCoverageInvalidException("Active Native index generation has an unknown artifact format");
     }
 
     private static boolean isVectorFormat(String formatId) {
@@ -165,7 +168,7 @@ final class JdbcIndexGenerationCoverageStore extends JdbcIndexMetadataStoreBase 
 
     private static FormatContract vectorContract(JobRow job, String formatId) {
         if (!VECTOR_INDEX.equals(job.artifactType())) {
-            throw new IllegalStateException("Native vector format differs from its artifact type");
+            throw new NativeIndexCoverageInvalidException("Native vector format differs from its artifact type");
         }
         String graphRole = switch (formatId) {
             case "pangrova.diskann.segment" -> "DISKANN_GRAPH";
@@ -180,7 +183,7 @@ final class JdbcIndexGenerationCoverageStore extends JdbcIndexMetadataStoreBase 
 
     private static FormatContract textContract(JobRow job) {
         if (!TEXT_INDEX.equals(job.artifactType())) {
-            throw new IllegalStateException("Native text format differs from its artifact type");
+            throw new NativeIndexCoverageInvalidException("Native text format differs from its artifact type");
         }
         return new FormatContract(Map.of(
                 "BM25_POSTINGS", new Role(0, SOURCE_OBJECT),
@@ -199,7 +202,8 @@ final class JdbcIndexGenerationCoverageStore extends JdbcIndexMetadataStoreBase 
         if (job.expectedPages() == 0) {
             if (!pages.isEmpty() || !sourcePages.isEmpty() || !outputs.isEmpty()
                     || !ALLOW_ZERO_ROWS.equals(job.emptyPartitionPolicy())) {
-                throw new IllegalStateException("Empty Native index publication is incomplete or forbidden");
+                throw new NativeIndexCoverageInvalidException(
+                    "Empty Native index publication is incomplete or forbidden");
             }
             validateAggregateAndDigest(job, active, List.of(), 0);
             return Set.of();
@@ -228,7 +232,7 @@ final class JdbcIndexGenerationCoverageStore extends JdbcIndexMetadataStoreBase 
         }
         if (pages.size() != job.expectedPages()
                 || pages.stream().anyMatch(page -> !"SUCCEEDED".equals(page.state()))) {
-            throw new IllegalStateException("Published Native artifact page coverage is incomplete");
+            throw new NativeIndexCoverageInvalidException("Published Native artifact page coverage is incomplete");
         }
         return List.copyOf(pages);
     }
@@ -251,7 +255,7 @@ final class JdbcIndexGenerationCoverageStore extends JdbcIndexMetadataStoreBase 
                     if (!"SOURCE_MAP".equals(pageKinds.get(pageId))
                             || sourceId == null || sourceId.isBlank()
                             || sources.put(pageId, sourceId) != null || !sourceIds.add(sourceId)) {
-                        throw new IllegalStateException("Published Native source allocation is invalid");
+                        throw new NativeIndexCoverageInvalidException("Published Native source allocation is invalid");
                     }
                 }
             }
@@ -260,7 +264,7 @@ final class JdbcIndexGenerationCoverageStore extends JdbcIndexMetadataStoreBase 
                 .filter(page -> "SOURCE_MAP".equals(page.kind()))
                 .map(PageRow::pageId).collect(java.util.stream.Collectors.toSet());
         if (!sources.keySet().equals(sourceMapPages)) {
-            throw new IllegalStateException("Published Native source pages differ from their plan");
+            throw new NativeIndexCoverageInvalidException("Published Native source pages differ from their plan");
         }
         return Map.copyOf(sources);
     }
@@ -284,7 +288,7 @@ final class JdbcIndexGenerationCoverageStore extends JdbcIndexMetadataStoreBase 
                             result.getString(7), result.getLong(8), result.getLong(9),
                             result.getString(10), result.getString("encryption_key_ref"));
                     if (!pageIds.contains(output.pageId())) {
-                        throw new IllegalStateException("Published Native output has no work page");
+                        throw new NativeIndexCoverageInvalidException("Published Native output has no work page");
                     }
                     outputs.add(output);
                 }
@@ -300,7 +304,7 @@ final class JdbcIndexGenerationCoverageStore extends JdbcIndexMetadataStoreBase 
                 java.util.stream.Collectors.groupingBy(OutputRow::pageId, LinkedHashMap::new,
                         java.util.stream.Collectors.toList()));
         if (!byPage.keySet().equals(pages.stream().map(PageRow::pageId).collect(java.util.stream.Collectors.toSet()))) {
-            throw new IllegalStateException("Published Native work pages have missing outputs");
+            throw new NativeIndexCoverageInvalidException("Published Native work pages have missing outputs");
         }
         long finalizers = 0;
         for (PageRow page : pages) {
@@ -310,18 +314,18 @@ final class JdbcIndexGenerationCoverageStore extends JdbcIndexMetadataStoreBase 
                 Role role = expected.get(output.objectRole());
                 validateOutput(job, page.pageId(), sourcePages.get(page.pageId()), output, role);
                 if (actual.put(output.objectRole(), output) != null) {
-                    throw new IllegalStateException("Published Native work page repeats an object role");
+                    throw new NativeIndexCoverageInvalidException("Published Native work page repeats an object role");
                 }
             }
             if (!actual.keySet().equals(expected.keySet())) {
-                throw new IllegalStateException("Published Native work-page roles are incomplete");
+                throw new NativeIndexCoverageInvalidException("Published Native work-page roles are incomplete");
             }
             if ("GENERATION_FINALIZE".equals(page.kind())) {
                 finalizers++;
             }
         }
         if (finalizers != (contract.requiresFinalizer() ? 1 : 0)) {
-            throw new IllegalStateException("Published Native generation finalizer count is invalid");
+            throw new NativeIndexCoverageInvalidException("Published Native generation finalizer count is invalid");
         }
     }
 
@@ -330,14 +334,14 @@ final class JdbcIndexGenerationCoverageStore extends JdbcIndexMetadataStoreBase 
             case "SOURCE_MAP" -> contract.sourceMapRoles();
             case "DEPENDENCY_REDUCE" -> contract.reduceRoles();
             case "GENERATION_FINALIZE" -> contract.finalizeRoles();
-            default -> throw new IllegalStateException("Published Native page kind is invalid");
+            default -> throw new NativeIndexCoverageInvalidException("Published Native page kind is invalid");
         };
     }
 
     private static void validateOutput(
             JobRow job, String pageId, String sourceId, OutputRow output, Role role) {
         if (!matchesRole(job, pageId, sourceId, output, role)) {
-            throw new IllegalStateException("Published Native artifact output identity is invalid");
+            throw new NativeIndexCoverageInvalidException("Published Native artifact output identity is invalid");
         }
         validateOutputContents(job, output);
     }
@@ -351,7 +355,7 @@ final class JdbcIndexGenerationCoverageStore extends JdbcIndexMetadataStoreBase 
             case SOURCE_OBJECT -> sourceId;
             case WORK_UNIT -> pageId;
             case GENERATION -> job.generation();
-            default -> throw new IllegalStateException("Published Native output scope is invalid");
+            default -> throw new NativeIndexCoverageInvalidException("Published Native output scope is invalid");
         };
         return expectedScopeId.equals(output.sourceObjectId());
     }
@@ -364,7 +368,7 @@ final class JdbcIndexGenerationCoverageStore extends JdbcIndexMetadataStoreBase 
                 || output.checksumSha256() == null
                 || !output.checksumSha256().matches("[0-9a-fA-F]{64}")
                 || (output.rowCount() == 0 && !ALLOW_ZERO_ROWS.equals(job.emptyPartitionPolicy()))) {
-            throw new IllegalStateException("Published Native artifact output contents are invalid");
+            throw new NativeIndexCoverageInvalidException("Published Native artifact output contents are invalid");
         }
     }
 
@@ -379,10 +383,10 @@ final class JdbcIndexGenerationCoverageStore extends JdbcIndexMetadataStoreBase 
                         .put(output.objectRole(), output);
             } else if (GENERATION.equals(output.scope())) {
                 if (generation.put(output.objectRole(), output) != null) {
-                    throw new IllegalStateException("Published Native generation repeats an object role");
+                    throw new NativeIndexCoverageInvalidException("Published Native generation repeats an object role");
                 }
             } else {
-                throw new IllegalStateException("Published Native output has an unexpected scope");
+                throw new NativeIndexCoverageInvalidException("Published Native output has an unexpected scope");
             }
         }
         Map<String, Role> sourceRoles = contract.sourceMapRoles().entrySet().stream()
@@ -390,25 +394,26 @@ final class JdbcIndexGenerationCoverageStore extends JdbcIndexMetadataStoreBase 
                 .collect(java.util.stream.Collectors.toUnmodifiableMap(Map.Entry::getKey, Map.Entry::getValue));
         if (!sources.keySet().equals(Set.copyOf(sourcePages.values()))
                 || !generation.keySet().equals(contract.finalizeRoles().keySet())) {
-            throw new IllegalStateException("Published Native source or generation roles are incomplete");
+            throw new NativeIndexCoverageInvalidException("Published Native source or generation roles are incomplete");
         }
         long rows = 0;
         for (Map<String, OutputRow> bundle : sources.values()) {
             if (!bundle.keySet().equals(sourceRoles.keySet())) {
-                throw new IllegalStateException("Published Native source roles are incomplete");
+                throw new NativeIndexCoverageInvalidException("Published Native source roles are incomplete");
             }
             long sourceRows = bundle.values().iterator().next().rowCount();
             for (Map.Entry<String, OutputRow> entry : bundle.entrySet()) {
                 if (entry.getValue().ordinal() != sourceRoles.get(entry.getKey()).ordinal()
                         || entry.getValue().rowCount() != sourceRows) {
-                    throw new IllegalStateException("Published Native source role counters differ");
+                    throw new NativeIndexCoverageInvalidException("Published Native source role counters differ");
                 }
             }
             rows = Math.addExact(rows, sourceRows);
         }
         for (OutputRow output : generation.values()) {
             if (output.rowCount() != rows) {
-                throw new IllegalStateException("Published Native generation row count differs from source coverage");
+                throw new NativeIndexCoverageInvalidException(
+                    "Published Native generation row count differs from source coverage");
             }
         }
         return rows;
@@ -421,11 +426,12 @@ final class JdbcIndexGenerationCoverageStore extends JdbcIndexMetadataStoreBase 
         if (job.publishedObjectCount() != objectCount || active.objectCount() != objectCount
                 || job.publishedRowCount() != rows || active.rowCount() != rows
                 || job.publishedTotalBytes() != totalBytes || active.totalBytes() != totalBytes) {
-            throw new IllegalStateException("Published Native artifact counters differ from its manifest");
+            throw new NativeIndexCoverageInvalidException(
+                "Published Native artifact counters differ from its manifest");
         }
         String digest = manifestDigest(job, outputs);
         if (!digest.equalsIgnoreCase(job.manifestSha256()) || !digest.equalsIgnoreCase(active.manifestSha256())) {
-            throw new IllegalStateException("Published Native artifact manifest digest is corrupt");
+            throw new NativeIndexCoverageInvalidException("Published Native artifact manifest digest is corrupt");
         }
     }
 

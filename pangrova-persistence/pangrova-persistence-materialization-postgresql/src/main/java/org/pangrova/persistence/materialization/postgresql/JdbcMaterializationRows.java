@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import org.pangrova.materialization.api.domain.AttemptId;
+import org.pangrova.materialization.api.domain.CommandId;
 import org.pangrova.materialization.api.enums.AttemptState;
 import org.pangrova.materialization.api.domain.DefinitionFingerprint;
 import org.pangrova.materialization.api.domain.DefinitionRevision;
@@ -45,6 +46,8 @@ import org.pangrova.materialization.api.domain.TargetLag;
 import org.pangrova.materialization.api.domain.TenantId;
 import org.pangrova.materialization.api.enums.TriggerKind;
 import org.pangrova.materialization.api.port.ReclaimableSourcePin;
+import org.pangrova.materialization.api.port.MaterializationEvent;
+import org.pangrova.materialization.api.enums.MaterializationEventType;
 import org.pangrova.connector.api.materialization.CommitEvidence;
 import org.pangrova.connector.api.materialization.SourceRef;
 import org.pangrova.connector.api.materialization.SourceSnapshotRef;
@@ -59,6 +62,8 @@ import static org.pangrova.persistence.jdbc.operation.JdbcOperations.getInstant;
  * corrupted row fails closed instead of becoming a domain object.
  */
 final class JdbcMaterializationRows {
+
+    static final String SCHEDULING_PAUSE_ACTION = "scheduling_pause";
 
     static final String OBJECT_COLUMNS =
             "tenant_id, object_name, object_kind, incarnation_id, definition_revision, revision, "
@@ -77,7 +82,7 @@ final class JdbcMaterializationRows {
                     + "e.committed_at AS evidence_committed_at";
 
     static final String ATTEMPT_COLUMNS =
-            "a.attempt_id, a.tenant_id, a.object_name, a.incarnation_id, a.definition_revision, "
+            "a.attempt_id, a.command_id, a.tenant_id, a.object_name, a.incarnation_id, a.definition_revision, "
                     + "a.base_object_revision, a.base_generation_id, a.refresh_kind, a.source_vector, "
                     + "a.source_vector_hash, a.trigger_kind, a.requesting_principal, "
                     + "a.definer_principal, a.execution_anchor, a.control_epoch, a.lease_expires_at, "
@@ -207,7 +212,7 @@ final class JdbcMaterializationRows {
         }
         return new RefreshAttempt(
                 new AttemptId(result.getObject("attempt_id", UUID.class)),
-                objectId(result),
+                new CommandId(result.getString("command_id")), objectId(result),
                 new IncarnationId(result.getObject("incarnation_id", UUID.class)),
                 result.getLong("definition_revision"),
                 result.getLong("base_object_revision"),
@@ -258,6 +263,10 @@ final class JdbcMaterializationRows {
     }
 
     static Schedule mapSchedule(ResultSet result) throws SQLException {
+        return mapSchedule(result, "state");
+    }
+
+    static Schedule mapSchedule(ResultSet result, String stateColumn) throws SQLException {
         long targetLag = result.getLong("target_lag_ms");
         Optional<TargetLag> lag = result.wasNull()
                 ? Optional.empty() : Optional.of(new TargetLag(Duration.ofMillis(targetLag)));
@@ -270,7 +279,7 @@ final class JdbcMaterializationRows {
                 nextDue == null ? Optional.empty() : Optional.of(nextDue),
                 lastSuccess == null ? Optional.empty() : Optional.of(lastSuccess),
                 result.getInt("consecutive_failures"),
-                ScheduleState.valueOf(result.getString("state")),
+                ScheduleState.valueOf(result.getString(stateColumn)),
                 leaseOwner == null ? Optional.empty()
                         : Optional.of(new ScheduleLease(leaseOwner,
                                 getInstant(result, "lease_expires_at"))),
@@ -393,6 +402,19 @@ final class JdbcMaterializationRows {
                 Optional.of(publishedAt));
     }
 
+    static void requireReservationEvent(RefreshAttempt attempt, Generation generation, MaterializationEvent event) {
+        if (event.eventType() != MaterializationEventType.ATTEMPT_RESERVED
+                || !event.object().equals(attempt.object())
+                || !event.command().equals(Optional.of(attempt.commandId()))
+                || !event.attempt().equals(Optional.of(attempt.id()))
+                || !event.generation().equals(Optional.of(generation.id()))
+                || !event.requesting().equals(attempt.requesting())
+                || !event.effective().equals(attempt.definer())
+                || !event.occurredAt().equals(attempt.createdAt())) {
+            throw MaterializationException.requestRejected("reservation audit does not match the original attempt");
+        }
+    }
+
     static String objectReference(MaterializationId object, long revision, String action) {
         var reference = MaterializationJson.mapper().createObjectNode();
         reference.put("object", object.canonicalName());
@@ -401,21 +423,4 @@ final class JdbcMaterializationRows {
         return reference.toString();
     }
 
-    static String publicationReference(MaterializationId object, GenerationId generation,
-            long revision) {
-        var reference = MaterializationJson.mapper().createObjectNode();
-        reference.put("object", object.canonicalName());
-        reference.put("generation", generation.value().toString());
-        reference.put("revision", revision);
-        return reference.toString();
-    }
-
-    static JsonNode parseCommandReference(String reference) {
-        JsonNode node = MaterializationJson.tree(reference);
-        if (node == null || !node.path("object").isTextual()
-                || !node.path("generation").isTextual()) {
-            throw MaterializationJson.corrupt("recorded publication command is malformed");
-        }
-        return node;
-    }
 }

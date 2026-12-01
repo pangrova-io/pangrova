@@ -67,21 +67,6 @@
             <version>${paimon.version}</version>
         </dependency>
 
-        <!-- Qualification candidates: do not install SDK loaders into the public runtime
-             until scoped client lifetime and Native provider proofs pass. -->
-        <dependency>
-            <groupId>org.apache.paimon</groupId>
-            <artifactId>paimon-s3</artifactId>
-            <version>${paimon.version}</version>
-            <scope>provided</scope>
-        </dependency>
-        <dependency>
-            <groupId>org.apache.paimon</groupId>
-            <artifactId>paimon-oss</artifactId>
-            <version>${paimon.version}</version>
-            <scope>provided</scope>
-        </dependency>
-
         <!-- Apache Hadoop (required by Paimon filesystem catalog) -->
         <dependency>
             <groupId>org.apache.hadoop</groupId>
@@ -108,6 +93,11 @@
         <!-- Test-only catalog transaction conformance; not a production metastore. -->
         <dependency><groupId>org.testcontainers</groupId><artifactId>testcontainers-postgresql</artifactId><scope>test</scope></dependency>
         <dependency><groupId>org.postgresql</groupId><artifactId>postgresql</artifactId><scope>test</scope></dependency>
+
+        <!-- Test-only shared provider discovery and official protocol qualification. -->
+        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-filesystem-s3</artifactId><scope>test</scope></dependency>
+        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-filesystem-oss</artifactId><scope>test</scope></dependency>
+        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-testing-kit</artifactId><scope>test</scope></dependency>
 
         <!-- Test dependencies -->
         <dependency>

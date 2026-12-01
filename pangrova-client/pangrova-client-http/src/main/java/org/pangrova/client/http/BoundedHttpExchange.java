@@ -1,0 +1,159 @@
+package org.pangrova.client.http;
+
+import org.pangrova.common.client.exception.PangrovaConnectionException;
+import org.pangrova.common.client.exception.PangrovaProtocolException;
+
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.io.IOException;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.ByteBuffer;
+import java.time.Duration;
+import java.util.List;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Flow;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.function.Consumer;
+
+/** Bounded, one-shot HTTP exchange; never includes credential-bearing requests/bodies in errors. */
+final class BoundedHttpExchange {
+    private BoundedHttpExchange() {}
+
+    static HttpResponse<byte[]> bytes(HttpClient client, HttpRequest request, int limit, Duration timeout) {
+        return bytes(client, request, limit, timeout, ignored -> {});
+    }
+
+    static HttpResponse<byte[]> bytes(HttpClient client, HttpRequest request, int limit, Duration timeout,
+            Consumer<CompletableFuture<?>> started) {
+        return exchange(client, request, ignored -> new BoundedSubscriber(limit), timeout, started);
+    }
+
+    static HttpResponse<InputStream> stream(HttpClient client, HttpRequest request, Duration timeout) {
+        return exchange(client, request, HttpResponse.BodyHandlers.ofInputStream(), timeout, ignored -> {});
+    }
+
+    private static <T> HttpResponse<T> exchange(HttpClient client, HttpRequest request,
+            HttpResponse.BodyHandler<T> handler, Duration timeout, Consumer<CompletableFuture<?>> started) {
+        CompletableFuture<HttpResponse<T>> future;
+        try {
+            future = client.sendAsync(request, handler);
+        } catch (RuntimeException failure) {
+            throw new PangrovaConnectionException("FILE_REQUEST_FAILED", "FILE request could not start");
+        }
+        try {
+            started.accept(future);
+            return future.get(timeout.toNanos(), TimeUnit.NANOSECONDS);
+        } catch (InterruptedException interrupted) {
+            cancelAndClose(future);
+            Thread.currentThread().interrupt();
+            throw new PangrovaConnectionException("FILE_REQUEST_INTERRUPTED", "FILE request was interrupted");
+        } catch (TimeoutException timeoutFailure) {
+            cancelAndClose(future);
+            throw timeout();
+        } catch (CancellationException cancelled) {
+            throw new PangrovaConnectionException("FILE_REQUEST_INTERRUPTED", "FILE request was cancelled");
+        } catch (ExecutionException failed) {
+            if (containsLimitFailure(failed)) {
+                throw invalidResponse("FILE control response exceeds its byte limit", -1);
+            }
+            throw new PangrovaConnectionException("FILE_REQUEST_FAILED", "FILE request could not complete");
+        }
+    }
+
+    private static void cancelAndClose(CompletableFuture<? extends HttpResponse<?>> future) {
+        if (!future.cancel(true)) {
+            // Completion can win the deadline race after returning a streaming body.
+            future.whenComplete((response, failure) -> {
+                if (response != null && response.body() instanceof InputStream input) {
+                    try {
+                        input.close();
+                    } catch (IOException ignored) {
+                        // The timed-out operation cannot present a valid receipt.
+                    }
+                }
+            });
+        }
+    }
+
+    private static boolean containsLimitFailure(Throwable failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof BodyLimitExceeded) return true;
+        }
+        return false;
+    }
+
+    static PangrovaProtocolException invalidResponse(String message, int httpStatus) {
+        return new PangrovaProtocolException("INVALID_FILE_RESPONSE", message, httpStatus);
+    }
+
+    static PangrovaConnectionException timeout() {
+        return new PangrovaConnectionException("FILE_REQUEST_TIMEOUT", "FILE request deadline expired");
+    }
+
+    private static final class BodyLimitExceeded extends RuntimeException {}
+
+    /** Backpressure one HTTP buffer list at a time; no unbounded body accumulation. */
+    private static final class BoundedSubscriber implements HttpResponse.BodySubscriber<byte[]> {
+        private static final int COPY_BYTES = 8192;
+        private final int limit;
+        private final ByteArrayOutputStream output;
+        private final byte[] scratch = new byte[COPY_BYTES];
+        private final CompletableFuture<byte[]> body = new CompletableFuture<>();
+        private Flow.Subscription subscription;
+
+        BoundedSubscriber(int limit) {
+            if (limit < 1) throw new IllegalArgumentException("Positive HTTP response limit required");
+            this.limit = limit;
+            output = new ByteArrayOutputStream(Math.min(limit, COPY_BYTES));
+        }
+
+        @Override
+        public CompletionStage<byte[]> getBody() {
+            return body;
+        }
+
+        @Override
+        public void onSubscribe(Flow.Subscription subscribed) {
+            if (subscription != null) {
+                subscribed.cancel();
+                return;
+            }
+            subscription = subscribed;
+            subscription.request(1);
+        }
+
+        @Override
+        public void onNext(List<ByteBuffer> buffers) {
+            if (body.isDone()) return;
+            for (ByteBuffer buffer : buffers) {
+                if (buffer.remaining() > limit - output.size()) {
+                    subscription.cancel();
+                    body.completeExceptionally(new BodyLimitExceeded());
+                    return;
+                }
+                while (buffer.hasRemaining()) {
+                    int length = Math.min(buffer.remaining(), scratch.length);
+                    buffer.get(scratch, 0, length);
+                    output.write(scratch, 0, length);
+                }
+            }
+            subscription.request(1);
+        }
+
+        @Override
+        public void onError(Throwable failure) {
+            body.completeExceptionally(failure);
+        }
+
+        @Override
+        public void onComplete() {
+            body.complete(output.toByteArray());
+        }
+    }
+}

@@ -6,10 +6,12 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.file.api.exception.FileStorageException;
+import org.pangrova.file.api.importing.StageExactMultipartPublication;
+import org.pangrova.file.api.importing.StageExactPublication;
 import org.pangrova.file.api.importing.StageImportAccess;
 import org.pangrova.file.api.importing.StageImportManifest;
-import org.pangrova.filesystem.api.blob.BlobObjectId;
 import org.pangrova.filesystem.api.blob.ManagedBlobStorage;
+import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.persistence.file.api.importing.StageImportStore;
 import org.pangrova.persistence.jdbc.api.JdbcConnectionSource;
 import org.pangrova.persistence.jdbc.api.query.ExecutionTransactionFence;
@@ -22,7 +24,6 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Base64;
-import java.util.HashSet;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -33,11 +34,11 @@ import static org.pangrova.persistence.jdbc.operation.JdbcOperations.rollbackAft
 /** Fenced Stage-only preparation, independent of relational COPY execution. */
 public final class JdbcStageImportStore implements StageImportStore {
     private static final ObjectMapper JSON = JsonMapperFactory.create();
-    private static final String HOLD_KIND = "STAGE_IMPORT";
-    private static final int MAX_CONTROL_RESULT_BYTES = 65_536;
+    static final String HOLD_KIND = "STAGE_IMPORT";
     private final JdbcConnectionSource connections;
     private final ExecutionTransactionFence executions;
     private final CurrentAuthority authority;
+    private final Optional<ObjectLocation> exactDestination;
     private final SecureRandom random = new SecureRandom();
 
     /** Mandatory actual authority ports; neither caller booleans nor a one-time login prove current access. */
@@ -46,6 +47,11 @@ public final class JdbcStageImportStore implements StageImportStore {
                 throws SQLException;
         void requireAttempt(Connection connection, StageImportManifest manifest, StageImportAccess.Attempt attempt)
                 throws SQLException;
+        /** Exact pre-I/O scheduled issuance; old/private fixtures without it never enroll late receipt custody. */
+        default Optional<StageImportAccess.OriginalIssuance> originalIssuance(Connection connection,
+                StageImportManifest manifest, StageImportAccess.Attempt attempt) throws SQLException {
+            return Optional.empty();
+        }
         void requireVerified(Connection connection, StageImportManifest manifest, StageImportAccess.Attempt attempt,
                 StageImportManifest.VerifiedCopy receipt) throws SQLException;
         void requireJoined(Connection connection, StageImportManifest manifest, StageImportAccess.Attempt attempt,
@@ -61,9 +67,25 @@ public final class JdbcStageImportStore implements StageImportStore {
 
     public JdbcStageImportStore(DataSource source, ExecutionTransactionFence executions,
             CurrentAuthority authority) {
+        this(source, executions, authority, Optional.empty());
+    }
+
+    /** Explicit private producer assembly; the ordinary Stage runtime never selects this constructor. */
+    public JdbcStageImportStore(DataSource source, ExecutionTransactionFence executions,
+            CurrentAuthority authority, ObjectLocation exactDestination) {
+        this(source, executions, authority, Optional.of(exactDestination));
+        if (exactDestination.baseKey().isEmpty() || !exactDestination.profile().credentials().isEmpty()) {
+            throw new IllegalArgumentException("Stage publication requires a dedicated credential-free managed root");
+        }
+        exactDestination.exactTarget("publication/validation", 0);
+    }
+
+    private JdbcStageImportStore(DataSource source, ExecutionTransactionFence executions,
+            CurrentAuthority authority, Optional<ObjectLocation> exactDestination) {
         this.connections = Objects.requireNonNull(source)::getConnection;
         this.executions = Objects.requireNonNull(executions);
         this.authority = Objects.requireNonNull(authority);
+        this.exactDestination = Objects.requireNonNull(exactDestination);
     }
 
     @Override
@@ -123,7 +145,7 @@ public final class JdbcStageImportStore implements StageImportStore {
                 requireOpen(state);
                 state.manifest().requireSource(sourceSha256);
                 if (state.joinedSources().contains(sourceSha256)
-                        || attempt.cleanupOnly() && pendingMultipart(connection, id).stream()
+                        || attempt.cleanupOnly() && JdbcStageMultipartEvidence.pending(connection, id).stream()
                                 .noneMatch(value -> Sha256Digests.equalSha256(value.sourceSha256(), sourceSha256))) {
                     throw denied();
                 }
@@ -191,29 +213,70 @@ public final class JdbcStageImportStore implements StageImportStore {
             if (request.attempt().cleanupOnly()) throw denied();
             var manifest = admission.state().manifest();
             manifest.requireReceipt(receipt);
-            var existing = prepared(admission.state(), request.sourceSha256());
+            var existing = JdbcStageCopyEvidence.prepared(admission.state(), request.sourceSha256());
             if (existing.isPresent()) {
-                if (!existing.orElseThrow().equals(receipt)) throw denied();
+                if (!existing.orElseThrow().equals(receipt) || JdbcStageExactPublicationRows.exactCohort(
+                        connection, request.importId(), request.sourceSha256())) {
+                    throw denied();
+                }
                 return receipt;
             }
-            try (var insert = connection.prepareStatement("""
-                    INSERT INTO stage_import_copy_receipts
-                        (import_id,tenant_id,source_sha256,blob_tenant_scope,content_sha256,content_bytes,
-                         mime_type,backend_sha256,prepared_nonce_sha256) VALUES(?,?,?,?,?,?,?,?,?)
-                    """)) {
-                insert.setObject(1, request.importId());
-                insert.setString(2, manifest.tenantId());
-                insert.setString(3, receipt.sourceSha256());
-                insert.setString(4, receipt.object().tenantScope());
-                insert.setString(5, receipt.object().checksum());
-                insert.setLong(6, receipt.object().size());
-                insert.setString(7, receipt.mimeType());
-                insert.setString(8, receipt.backendSha256());
-                insert.setString(9, admission.nonceHash());
-                if (insert.executeUpdate() != 1) throw denied();
-            }
+            JdbcStageCopyEvidence.insertPrepared(connection, manifest, receipt, admission.nonceHash(), false);
             return receipt;
         });
+    }
+
+    /** Private exact publication port bound to the existing Stage request, never a public source/reference route. */
+    @org.pangrova.common.api.annotation.Internal
+    public StageExactPublication.Authority exactPublication(StageImportAccess.Request request, UserIdentity identity,
+            ExecutionAnchor anchor) {
+        return new JdbcStageExactPublication(exactDestination.orElseThrow(JdbcStageImportStore::denied),
+                request, exactTransactions(request, identity, anchor));
+    }
+
+    @Override
+    public StageExactPublication.ActiveReceiver activeExactSingle(StageImportAccess.Request request,
+            UserIdentity identity, ExecutionAnchor anchor) {
+        return new JdbcStageExactPublication(exactDestination.orElseThrow(JdbcStageImportStore::denied),
+                request, exactTransactions(request, identity, anchor));
+    }
+
+    /** Private large-object extension of the same Stage prepared and live nonce authority. */
+    @org.pangrova.common.api.annotation.Internal
+    public StageExactMultipartPublication.Authority exactMultipartPublication(StageImportAccess.Request request,
+            UserIdentity identity, ExecutionAnchor anchor) {
+        return new JdbcStageExactMultipartPublication(exactDestination.orElseThrow(JdbcStageImportStore::denied),
+                request, exactTransactions(request, identity, anchor), false);
+    }
+
+    @Override
+    public StageExactMultipartPublication.ActiveReceiver activeExactMultipart(StageImportAccess.Request request,
+            UserIdentity identity, ExecutionAnchor anchor) {
+        return new JdbcStageExactMultipartPublication(exactDestination.orElseThrow(JdbcStageImportStore::denied),
+                request, exactTransactions(request, identity, anchor), true);
+    }
+
+    private JdbcStageExactPublication.Transactions exactTransactions(StageImportAccess.Request request,
+            UserIdentity identity, ExecutionAnchor anchor) {
+        Objects.requireNonNull(identity);
+        Objects.requireNonNull(anchor);
+        return new JdbcStageExactPublication.Transactions() {
+            @Override public <T> T run(JdbcStageExactPublication.Work<T> work) {
+                return transaction(anchor, connection -> {
+                    var admitted = admission(connection, request, identity, anchor, true);
+                    requireRedeemed(admitted, request.sourceSha256(), request);
+                    return work.run(connection, admitted.state(), admitted.nonceHash());
+                });
+            }
+            @Override public Optional<StageImportAccess.OriginalIssuance> originalIssuance(Connection connection,
+                    State state) throws SQLException {
+                return authority.originalIssuance(connection, state.manifest(), request.attempt());
+            }
+            @Override public void retain(JdbcStageOriginalReceipts.Custody custody,
+                    JdbcStageOriginalReceipts.Observation observation) {
+                JdbcStageOriginalReceipts.retain(connections, custody, observation);
+            }
+        };
     }
 
     @Override
@@ -222,12 +285,15 @@ public final class JdbcStageImportStore implements StageImportStore {
         return transaction(anchor, connection -> {
             var admission = admission(connection, request, identity, anchor, true);
             requireRedeemed(admission, receipt.receipt().sourceSha256(), request);
-            if (request.attempt().cleanupOnly() || pendingMultipart(connection, request.importId()).stream()
+            if (request.attempt().cleanupOnly() || JdbcStageExactPublicationRows.exactCohort(
+                    connection, request.importId(), request.sourceSha256())
+                    || JdbcStageMultipartEvidence.pending(connection, request.importId()).stream()
                     .anyMatch(value -> Sha256Digests.equalSha256(
                                         value.sourceSha256(), request.sourceSha256()))) {
                 throw denied();
             }
-            if (!prepared(admission.state(), request.sourceSha256()).filter(receipt.receipt()::equals).isPresent()) {
+            if (!JdbcStageCopyEvidence.prepared(admission.state(), request.sourceSha256())
+                    .filter(receipt.receipt()::equals).isPresent()) {
                 throw denied();
             }
             authority.requireVerified(connection, admission.state().manifest(), request.attempt(), receipt);
@@ -253,8 +319,11 @@ public final class JdbcStageImportStore implements StageImportStore {
         transaction(anchor, connection -> {
             var admission = admission(connection, request, identity, anchor, true);
             requireRedeemed(admission, request.sourceSha256(), request);
-            if (request.attempt().cleanupOnly()) throw denied();
-            requireMultipartObject(admission.state(), request.sourceSha256(), handle);
+            if (request.attempt().cleanupOnly() || JdbcStageExactPublicationRows.exactCohort(
+                    connection, request.importId(), request.sourceSha256())) {
+                throw denied();
+            }
+            JdbcStageMultipartEvidence.requireObject(admission.state(), request.sourceSha256(), handle);
             try (var insert = connection.prepareStatement("""
                     INSERT INTO managed_blob_multipart_transfers
                         (backend_sha256,provider_upload_id,blob_tenant_scope,content_sha256,content_bytes,
@@ -274,7 +343,7 @@ public final class JdbcStageImportStore implements StageImportStore {
                 insert.setString(column++, request.attempt().taskId());
                 insert.setString(column++, admission.nonceHash());
                 if (insert.executeUpdate() == 0) {
-                    var row = multipartRow(connection, request, handle);
+                    var row = JdbcStageMultipartEvidence.requireRow(connection, request, handle);
                     if (!row.originNonce().equals(admission.nonceHash()) || row.disposition() != null) throw denied();
                 }
             }
@@ -289,8 +358,8 @@ public final class JdbcStageImportStore implements StageImportStore {
             var admission = admission(connection, request, identity, anchor, true);
             requireRedeemed(admission, request.sourceSha256(), request);
             var handle = resolution.handle();
-            requireMultipartObject(admission.state(), request.sourceSha256(), handle);
-            var row = multipartRow(connection, request, handle);
+            JdbcStageMultipartEvidence.requireObject(admission.state(), request.sourceSha256(), handle);
+            var row = JdbcStageMultipartEvidence.requireRow(connection, request, handle);
             if (row.disposition() != null) {
                 if (!row.disposition().equals(resolution.disposition().name())
                         || !Objects.equals(row.authoredVersion(), resolution.authoredVersion())
@@ -331,76 +400,19 @@ public final class JdbcStageImportStore implements StageImportStore {
         });
     }
 
-    private record MultipartRow(String originNonce, String disposition, String authoredVersion,
-                                String resolvedTask) {}
-
-    private static MultipartRow multipartRow(Connection connection, StageImportAccess.Request request,
-            ManagedBlobStorage.MultipartHandle handle) throws SQLException {
-        try (var query = connection.prepareStatement("""
-                SELECT origin_nonce_sha256,disposition,authored_version,resolved_task_id
-                FROM managed_blob_multipart_transfers
-                WHERE backend_sha256=? AND provider_upload_id=? AND blob_tenant_scope=? AND content_sha256=?
-                    AND content_bytes=? AND owner_kind=? AND owner_id=? AND source_sha256=?
-                    AND origin_execution_id=? FOR UPDATE
-                """)) {
-            query.setString(1, handle.backendSha256());
-            query.setString(2, handle.uploadId());
-            query.setString(3, handle.object().tenantScope());
-            query.setString(4, handle.object().checksum());
-            query.setLong(5, handle.object().size());
-            query.setString(6, HOLD_KIND);
-            query.setString(7, request.importId().toString());
-            query.setString(8, request.sourceSha256());
-            query.setString(9, request.attempt().executionId());
-            try (var rows = query.executeQuery()) {
-                if (!rows.next()) throw denied();
-                return new MultipartRow(rows.getString(1), rows.getString(2), rows.getString(3), rows.getString(4));
-            }
-        }
-    }
-
-    private static void requireMultipartObject(State state, String source,
-            ManagedBlobStorage.MultipartHandle handle) {
-        var receipt = prepared(state, source).orElseThrow(JdbcStageImportStore::denied);
-        if (!receipt.object().equals(handle.object()) || !receipt.backendSha256().equals(handle.backendSha256())) {
-            throw denied();
-        }
-    }
-
     @Override
     public java.util.List<PendingMultipart> pendingMultipart(UUID id, String digest,
             UserIdentity identity, ExecutionAnchor anchor) {
         return transaction(anchor, connection -> {
             lockedState(connection, id, digest, identity, anchor);
-            return pendingMultipart(connection, id);
+            return JdbcStageMultipartEvidence.pending(connection, id);
         });
-    }
-
-    private static java.util.List<PendingMultipart> pendingMultipart(Connection connection, UUID id)
-            throws SQLException {
-        try (var query = connection.prepareStatement("""
-                SELECT source_sha256,backend_sha256,provider_upload_id,blob_tenant_scope,content_sha256,content_bytes
-                FROM managed_blob_multipart_transfers WHERE owner_kind=? AND owner_id=? AND disposition IS NULL
-                ORDER BY source_sha256
-                """)) {
-            query.setString(1, HOLD_KIND);
-            query.setString(2, id.toString());
-            var pending = new ArrayList<PendingMultipart>();
-            try (var rows = query.executeQuery()) {
-                while (rows.next()) {
-                    pending.add(new PendingMultipart(rows.getString(1), new ManagedBlobStorage.MultipartHandle(
-                            new BlobObjectId(rows.getString(4), rows.getString(5), rows.getLong(6)),
-                            rows.getString(2), rows.getString(3))));
-                }
-            }
-            return java.util.List.copyOf(pending);
-        }
     }
 
     @Override
     public void join(StageImportAccess.Request request, byte[] canonicalResult, boolean succeeded,
             UserIdentity identity, ExecutionAnchor anchor) {
-        byte[] result = boundedResult(canonicalResult);
+        byte[] result = JdbcStageCopyEvidence.boundedResult(canonicalResult);
         String resultSha256 = Sha256Digests.sha256Hex(result);
         transaction(anchor, connection -> {
             var admission = admission(connection, request, identity, anchor, false);
@@ -413,7 +425,7 @@ public final class JdbcStageImportStore implements StageImportStore {
                     result, succeeded);
             if (succeeded) {
                 if (request.attempt().cleanupOnly()
-                        || pendingMultipart(connection, request.importId()).stream()
+                        || JdbcStageMultipartEvidence.pending(connection, request.importId()).stream()
                                 .anyMatch(value -> Sha256Digests.equalSha256(
                                         value.sourceSha256(), request.sourceSha256()))) {
                     throw denied();
@@ -468,7 +480,7 @@ public final class JdbcStageImportStore implements StageImportStore {
     @Override
     public void closePredecessor(UUID id, String digest, StageImportAccess.Attempt predecessor,
             byte[] canonicalDrain, UserIdentity identity, ExecutionAnchor anchor) {
-        byte[] drain = boundedResult(canonicalDrain);
+        byte[] drain = JdbcStageCopyEvidence.boundedResult(canonicalDrain);
         transaction(anchor, connection -> {
             var state = lockedState(connection, id, digest, identity, anchor);
             requireOpen(state);
@@ -513,11 +525,6 @@ public final class JdbcStageImportStore implements StageImportStore {
         });
     }
 
-    private static byte[] boundedResult(byte[] result) {
-        if (result == null || result.length == 0 || result.length > MAX_CONTROL_RESULT_BYTES) throw denied();
-        return result.clone();
-    }
-
     @Override
     public State bindWrite(UUID id, String digest, StageWriteIntent binding, UserIdentity identity,
             ExecutionAnchor anchor) {
@@ -531,7 +538,7 @@ public final class JdbcStageImportStore implements StageImportStore {
             if (state.joinedSources().size() != state.manifest().sources().size()
                     || binding.expectedRows() != state.manifest().sources().size()
                     || !binding.destinationTableId().equals(state.manifest().destinationTableId())) throw denied();
-            if (!pendingMultipart(connection, id).isEmpty()) throw denied();
+            if (!JdbcStageMultipartEvidence.pending(connection, id).isEmpty()) throw denied();
             authority.requireBinding(connection, state, binding, identity);
             try (var insert = connection.prepareStatement("""
                     INSERT INTO stage_import_write_bindings(import_id,child_execution_id,binding_json)
@@ -568,9 +575,9 @@ public final class JdbcStageImportStore implements StageImportStore {
             if (!publication.tableId().equals(binding.destinationTableId())
                     || !Sha256Digests.equalSha256(publication.manifestSha256(), digest)
                     || publication.snapshotVersion() != Math.addExact(binding.baseVersion(), 1)) throw denied();
-            lockTable(connection, state.manifest().tenantId(), publication.tableId());
+            JdbcStageCopyEvidence.lockPublicationTable(connection, state.manifest().tenantId(), publication.tableId());
             authority.requireCommitted(connection, state, publication, identity);
-            retainRoots(connection, state, publication, binding);
+            JdbcStageCopyEvidence.retainSnapshotRoots(connection, state, publication, binding);
             try (var update = connection.prepareStatement("""
                     UPDATE stage_import_manifests
                     SET snapshot_version=?,commit_identity=?,snapshot_manifest_sha256=?
@@ -587,40 +594,12 @@ public final class JdbcStageImportStore implements StageImportStore {
         });
     }
 
-    private static void retainRoots(Connection connection, State state, SnapshotPublication publication,
-            StageWriteIntent binding) throws SQLException {
-        try (var insert = connection.prepareStatement("""
-                INSERT INTO stage_import_snapshot_blob_roots
-                    (import_id,tenant_id,table_id,snapshot_version,blob_tenant_scope,content_sha256,
-                     content_bytes,backend_sha256)
-                SELECT DISTINCT import_id,tenant_id,?,?,blob_tenant_scope,content_sha256,content_bytes,backend_sha256
-                FROM stage_import_copy_receipts WHERE import_id=? AND joined_result_sha256 IS NOT NULL
-                """)) {
-            insert.setString(1, publication.tableId());
-            insert.setLong(2, publication.snapshotVersion());
-            insert.setObject(3, state.manifest().importId());
-            if (insert.executeUpdate() <= 0) throw denied();
-        }
-        try (var inherited = connection.prepareStatement("""
-                INSERT INTO stage_import_snapshot_blob_roots
-                    (import_id,tenant_id,table_id,snapshot_version,blob_tenant_scope,content_sha256,
-                     content_bytes,backend_sha256)
-                SELECT DISTINCT ?,tenant_id,table_id,?,blob_tenant_scope,content_sha256,content_bytes,backend_sha256
-                FROM stage_import_snapshot_blob_roots WHERE tenant_id=? AND table_id=? AND snapshot_version=?
-                ON CONFLICT DO NOTHING
-                """)) {
-            inherited.setObject(1, state.manifest().importId());
-            inherited.setLong(2, publication.snapshotVersion());
-            inherited.setString(3, state.manifest().tenantId());
-            inherited.setString(4, publication.tableId());
-            inherited.setLong(5, binding.baseVersion());
-            inherited.executeUpdate();
-        }
-    }
-
     @Override
     public State abort(UUID id, String digest, UserIdentity identity, ExecutionAnchor anchor) {
         return transaction(anchor, connection -> {
+            // Public cancellation and terminal reconciliation lock the job before its manifest.
+            // Use the same order before the exact unbound-copy retirement witness is recorded.
+            lockPublicJob(connection, id);
             var state = lockedState(connection, id, digest, identity, anchor);
             if (state.aborted()) return state;
             requireOpen(state);
@@ -632,7 +611,7 @@ public final class JdbcStageImportStore implements StageImportStore {
                     if (rows.next()) throw new IllegalStateException("Stage attempt drain is not proved");
                 }
             }
-            if (!pendingMultipart(connection, id).isEmpty()) {
+            if (!JdbcStageMultipartEvidence.pending(connection, id).isEmpty()) {
                 throw new IllegalStateException("Stage managed multipart transfer remains unresolved");
             }
             authority.requireAborted(connection, state, identity);
@@ -647,6 +626,16 @@ public final class JdbcStageImportStore implements StageImportStore {
             if (state.writeBinding().isPresent()) releaseEvidence(connection, id, state.writeBinding().orElseThrow());
             return lockedState(connection, id, digest, identity, anchor);
         });
+    }
+
+    private static void lockPublicJob(Connection connection, UUID id) throws SQLException {
+        try (var query = connection.prepareStatement("SELECT 1 FROM stage_import_jobs WHERE import_id=? FOR UPDATE")) {
+            query.setObject(1, id);
+            try (var rows = query.executeQuery()) {
+                // Internal/legacy preparations may not have a public job and cannot earn the retirement witness.
+                rows.next();
+            }
+        }
     }
 
     /** Retains only the exact terminal child error code before its journal hold is released. */
@@ -699,29 +688,7 @@ public final class JdbcStageImportStore implements StageImportStore {
             }
         }
         requireIdentity(connection, manifest, identity, anchor);
-        var prepared = new ArrayList<StageImportManifest.CopyReceipt>();
-        var verified = new ArrayList<StageImportManifest.VerifiedCopy>();
-        var joined = new HashSet<String>();
-        try (var query = connection.prepareStatement("""
-                SELECT source_sha256,blob_tenant_scope,content_sha256,content_bytes,mime_type,backend_sha256,
-                       governed_file_uri,joined_result_sha256
-                FROM stage_import_copy_receipts WHERE import_id=? ORDER BY source_sha256
-                """)) {
-            query.setObject(1, id);
-            try (var rows = query.executeQuery()) {
-                while (rows.next()) {
-                    var receipt = new StageImportManifest.CopyReceipt(rows.getString(1),
-                            new BlobObjectId(rows.getString(2), rows.getString(3), rows.getLong(4)),
-                            rows.getString(6), rows.getString(5));
-                    manifest.requireReceipt(receipt);
-                    prepared.add(receipt);
-                    if (rows.getString(7) != null) {
-                        verified.add(new StageImportManifest.VerifiedCopy(receipt, rows.getString(7)));
-                    }
-                    if (rows.getString(8) != null) joined.add(receipt.sourceSha256());
-                }
-            }
-        }
+        var copies = JdbcStageCopyEvidence.read(connection, manifest, digest);
         Optional<StageWriteIntent> binding;
         try (var query = connection.prepareStatement("""
                 SELECT binding_json::text FROM stage_import_write_bindings WHERE import_id=?
@@ -732,7 +699,8 @@ public final class JdbcStageImportStore implements StageImportStore {
                         : Optional.empty();
             }
         }
-        return new State(manifest, prepared, verified, joined, binding, publication, aborted);
+        return new State(manifest, copies.prepared(), copies.verified(), copies.joined(),
+                binding, publication, aborted);
     }
 
     private record Admission(String nonceHash, State state, boolean redeemed, String closedDigest,
@@ -795,27 +763,12 @@ public final class JdbcStageImportStore implements StageImportStore {
         if (!admission.redeemed() || !Sha256Digests.equalSha256(source, request.sourceSha256())) throw denied();
     }
 
-    private static Optional<StageImportManifest.CopyReceipt> prepared(State state, String source) {
-        return state.prepared().stream()
-                .filter(receipt -> Sha256Digests.equalSha256(receipt.sourceSha256(), source)).findFirst();
-    }
-
     private static void requireOpen(State state) {
         if (state.aborted() || state.published().isPresent()) throw denied();
     }
 
-    private static AccessDeniedException denied() {
+    static AccessDeniedException denied() {
         return new AccessDeniedException("Stage import exact source, ownership or authority is not established");
-    }
-
-    static void lockTable(Connection connection, String tenantId, String tableId) throws SQLException {
-        try (var lock = connection.prepareStatement("""
-                SELECT pg_advisory_xact_lock(207578819,hashtext(json_build_array(?::text,?::text)::text))
-                """)) {
-            lock.setString(1, tenantId);
-            lock.setString(2, tableId);
-            lock.execute();
-        }
     }
 
     private static String encode(Object value) {

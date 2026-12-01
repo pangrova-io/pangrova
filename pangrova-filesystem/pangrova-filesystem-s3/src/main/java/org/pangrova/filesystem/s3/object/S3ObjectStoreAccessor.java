@@ -5,12 +5,18 @@ import java.io.InputStream;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.regex.Pattern;
 
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectReclaimEvidence;
+import org.pangrova.common.file.ExactObjectReclaimEvidence.AbsenceReason;
+import org.pangrova.common.file.ExactObjectReclaimEvidence.Observation;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.filesystem.api.object.ExactObjectReadStream;
+import org.pangrova.filesystem.api.object.ExactObjectReclaimVerifier;
 import org.pangrova.filesystem.api.object.ExactUploadStream;
 import org.pangrova.filesystem.api.object.FileListing;
 import org.pangrova.filesystem.api.object.FileStat;
@@ -190,6 +196,14 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
     @Override
     public boolean supportsExactVersionReads() { return exactProfile != null; }
 
+    @Override
+    public boolean supportsReservedPut(ObjectLocation location) {
+        if (exactProfile == null || !exactProfile.equals(location.profile())) return false;
+        var options = exactProfile.options();
+        return supportsReservedPutEncryption(options.getOrDefault("sse-type", ""),
+                options.getOrDefault("sse-kms-key-id", ""));
+    }
+
     private void requireExactProfile(ObjectLocation location) {
         if (!supportsExactVersionReads() || !exactProfile.equals(location.profile())) {
             throw precondition("S3 revision requires its own scoped storage accessor");
@@ -223,6 +237,13 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
         } catch (SdkException failure) {
             throw storageFailure("Failed to stat exact S3 revision", failure);
         }
+    }
+
+    @Override
+    public FileStat statReservedRevision(ObjectLocation location, ExactObjectRevision receipt) {
+        // Reserved single PUT verifies the configured encryption policy in its original ACK.
+        // The receipt scope binds that policy; verify only the same immutable generation here.
+        return statRevision(location, receipt);
     }
 
     @Override
@@ -266,7 +287,7 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
                 throw precondition("Exact S3 response was not partial content");
             }
             verifyRangeResponse(stream, current, offset, end, expectedLength);
-            return new S3ObjectReadStream(stream, expectedLength);
+            return new ExactObjectReadStream(stream, stream::abort, expectedLength);
         } catch (S3Exception failure) {
             throw translate("Failed to read '" + path + "'", failure);
         } catch (SdkException failure) {
@@ -379,23 +400,28 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
     }
 
     @Override
-    public ExactObjectRevision putReservedRevision(ObjectLocation location, String path, InputStream data,
-            long size, String contentType) throws IOException {
+    public ExactObjectRevision.Target requireReservedPutTarget(ObjectLocation location, String path, long size) {
         requireExactProfile(location);
         if (size > RESERVED_PUT_LIMIT) {
             throw new IllegalArgumentException("Reservation-addressed S3 objects require a single PUT");
         }
         requireUploadSize(path, size);
         var target = location.exactTarget(path, size);
+        if (!supportsReservedPut(location)) {
+            throw new IllegalArgumentException("Unsupported reserved S3 PUT encryption policy");
+        }
+        return target;
+    }
+
+    @Override
+    public ExactObjectRevision putReservedRevision(ObjectLocation location, String path, InputStream data,
+            long size, String contentType) throws IOException {
+        var target = requireReservedPutTarget(location, path, size);
         var input = new ExactUploadStream(data, target.sizeBytes());
         var request = putRequest(location.profile().bucket(), target.objectKey(), target.sizeBytes(), contentType);
         var options = location.profile().options();
         String encryption = options.getOrDefault("sse-type", "");
         String kmsKey = options.getOrDefault("sse-kms-key-id", "");
-        if (!encryption.isEmpty() && !"AES256".equals(encryption) && !"aws:kms".equals(encryption)
-                || !kmsKey.isEmpty() && !"aws:kms".equals(encryption)) {
-            throw new IllegalArgumentException("Unsupported reserved S3 PUT encryption policy");
-        }
         if (!encryption.isEmpty()) request.serverSideEncryption(encryption);
         if (!kmsKey.isEmpty()) request.ssekmsKeyId(kmsKey);
         requireVersionedBucket(location);
@@ -413,6 +439,11 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
         } catch (SdkException failure) {
             throw storageFailure("Reserved S3 PUT lacks an acknowledged revision for '" + path + "'", failure);
         }
+    }
+
+    private static boolean supportsReservedPutEncryption(String encryption, String kmsKey) {
+        return (encryption.isEmpty() || "AES256".equals(encryption) || "aws:kms".equals(encryption))
+                && (kmsKey.isEmpty() || "aws:kms".equals(encryption));
     }
 
     private static void requireUploadSize(String path, long size) {
@@ -627,9 +658,21 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
     @Override
     public void reclaimRevision(ObjectLocation location, ExactObjectRevision receipt, String sha256)
             throws IOException {
+        reclaimRevisionWithEvidence(location, receipt, sha256);
+    }
+
+    @Override
+    public ExactObjectReclaimEvidence reclaimRevisionWithEvidence(ObjectLocation location,
+            ExactObjectRevision receipt, String sha256) throws IOException {
+        return reclaimRevisionWithEvidence(location, receipt, sha256, () -> {});
+    }
+
+    @Override
+    public ExactObjectReclaimEvidence reclaimRevisionWithEvidence(ObjectLocation location,
+            ExactObjectRevision receipt, String sha256, Runnable requireOwner) throws IOException {
         requireExactProfile(location);
-        String path = location.requireRevisionPath(storageType(), receipt);
-        reclaimExactVersion(location, path, receipt.versionId(), receipt.sizeBytes(), sha256);
+        location.requireRevisionPath(storageType(), receipt);
+        return reclaimExact(location, receipt, sha256, requireOwner);
     }
 
     @Override
@@ -638,14 +681,22 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
         var receipt = location.exactRevision(path, versionId, sizeBytes);
         location.requireRevisionPath(storageType(), receipt);
         if (exactProfile != null) requireExactProfile(location);
+        reclaimExact(location, receipt, sha256, () -> {});
+    }
+
+    private ExactObjectReclaimEvidence reclaimExact(ObjectLocation location,
+            ExactObjectRevision receipt, String sha256, Runnable requireOwner) throws IOException {
         if (!org.pangrova.common.crypto.Sha256Digests.isSha256Hex(sha256)) {
             throw precondition("Exact S3 reclaim requires an immutable byte receipt");
         }
         var request = GetObjectRequest.builder().bucket(location.profile().bucket())
                 .key(receipt.objectKey()).versionId(receipt.versionId())
                 .overrideConfiguration(S3ObjectStoreAccessor::singleAttempt).build();
-        if (!verifyExactStorageGeneration(request, receipt, sha256)) {
-            return;
+        ExactObjectReclaimVerifier.checkpoint(requireOwner);
+        var absent = verifyOrObserveAbsence(request, receipt, sha256, requireOwner);
+        ExactObjectReclaimVerifier.checkpoint(requireOwner);
+        if (absent.isPresent()) {
+            return new ExactObjectReclaimEvidence(receipt, sha256, Observation.ALREADY_ABSENT, absent.orElseThrow());
         }
         try {
             var deleted = client.deleteObject(DeleteObjectRequest.builder().bucket(request.bucket())
@@ -657,51 +708,49 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
                 throw precondition("S3 delete did not acknowledge the requested data version");
             }
         } catch (S3Exception failure) {
-            if (!exactVersionAbsent(failure)) {
+            if (exactAbsenceReason(failure).isEmpty()) {
                 throw translate("Failed to reclaim exact S3 storage generation", failure);
             }
         } catch (SdkException failure) {
             throw storageFailure("Failed to reclaim exact S3 storage generation", failure);
         }
-        confirmExactAbsence(request);
+        ExactObjectReclaimVerifier.checkpoint(requireOwner);
+        var confirmed = confirmExactAbsence(request);
+        ExactObjectReclaimVerifier.checkpoint(requireOwner);
+        return new ExactObjectReclaimEvidence(receipt, sha256, Observation.AFTER_DELETE_REQUEST, confirmed);
     }
 
-    private boolean verifyExactStorageGeneration(GetObjectRequest request, ExactObjectRevision receipt,
-            String sha256) throws IOException {
+    private Optional<AbsenceReason> verifyOrObserveAbsence(GetObjectRequest request, ExactObjectRevision receipt,
+            String sha256, Runnable requireOwner) throws IOException {
+        // Only the initial exact GET may prove absence. Owner cancellation or an
+        // error reading an already returned response cannot stand in for this observation.
+        ResponseInputStream<GetObjectResponse> data;
         try {
-            var data = client.getObject(request);
-            var response = data.response();
-            if (response.sdkHttpResponse().statusCode() != HTTP_OK || response.contentRange() != null
-                    || Boolean.TRUE.equals(response.deleteMarker())
-                    || !receipt.versionId().equals(realVersionId(response.versionId()))
-                    || !java.util.Objects.equals(response.contentLength(), receipt.sizeBytes())) {
-                abort(data);
-                throw precondition("Exact S3 reclaim object version or size differs");
-            }
-            try (var stream = new S3ObjectReadStream(data, receipt.sizeBytes())) {
-                var digest = org.pangrova.common.crypto.Sha256Digests.sha256();
-                byte[] buffer = new byte[64 * 1024];
-                int read;
-                while ((read = stream.read(buffer)) != -1) {
-                    digest.update(buffer, 0, read);
-                }
-                if (!org.pangrova.common.crypto.Sha256Digests.equalSha256(
-                        java.util.HexFormat.of().formatHex(digest.digest()), sha256)) {
-                    throw precondition("Exact S3 reclaim object checksum differs");
-                }
-            }
+            data = client.getObject(request);
         } catch (S3Exception failedRead) {
-            if (exactVersionAbsent(failedRead)) {
-                return false;
-            }
+            var absent = exactAbsenceReason(failedRead);
+            if (absent.isPresent()) return absent;
             throw translate("Failed to verify exact S3 storage generation", failedRead);
         } catch (SdkException failure) {
             throw storageFailure("Failed to verify exact S3 storage generation", failure);
         }
-        return true;
+        var response = data.response();
+        if (response.sdkHttpResponse().statusCode() != HTTP_OK || response.contentRange() != null
+                || Boolean.TRUE.equals(response.deleteMarker())
+                || !receipt.versionId().equals(realVersionId(response.versionId()))
+                || !java.util.Objects.equals(response.contentLength(), receipt.sizeBytes())) {
+            abort(data);
+            throw precondition("Exact S3 reclaim object version or size differs");
+        }
+        try (var stream = new ExactObjectReadStream(data, data::abort, receipt.sizeBytes())) {
+            if (!ExactObjectReclaimVerifier.matches(stream, receipt.sizeBytes(), sha256, requireOwner)) {
+                throw precondition("Exact S3 reclaim object checksum differs");
+            }
+        }
+        return Optional.empty();
     }
 
-    private void confirmExactAbsence(GetObjectRequest request) {
+    private AbsenceReason confirmExactAbsence(GetObjectRequest request) {
         // A HEAD 404 has no provider error body. Use the exact GET and abort immediately
         // if any object is returned; never consume the full object a second time.
         try {
@@ -709,27 +758,25 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
             data.abort();
             throw storageFailure("Exact S3 storage generation is still present after reclaim", null);
         } catch (S3Exception failure) {
-            if (!exactVersionAbsent(failure)) {
-                throw translate("Failed to confirm exact S3 storage generation reclaim", failure);
-            }
+            return exactAbsenceReason(failure).orElseThrow(() ->
+                    translate("Failed to confirm exact S3 storage generation reclaim", failure));
         } catch (SdkException failure) {
             throw storageFailure("Failed to confirm exact S3 storage generation reclaim", failure);
         }
     }
 
-    private static boolean exactVersionAbsent(S3Exception failure) {
+    private static Optional<AbsenceReason> exactAbsenceReason(S3Exception failure) {
         if (failure.statusCode() != NOT_FOUND) {
-            return false;
+            return Optional.empty();
         }
         var details = failure.awsErrorDetails();
         if (details == null || details.sdkHttpResponse() == null
                 || details.sdkHttpResponse().firstMatchingHeader("x-amz-delete-marker")
                         .map("true"::equalsIgnoreCase).orElse(false)) {
-            return false;
+            return Optional.empty();
         }
         // An exact GET must not acknowledge latest-key absence due to a delete marker.
-        String code = details.errorCode();
-        return "NoSuchVersion".equals(code) || "NoSuchKey".equals(code);
+        return AbsenceReason.fromProviderCode(details.errorCode());
     }
 
     private HeadObjectResponse headObject(ObjectLocation location, String key) {

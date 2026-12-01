@@ -8,8 +8,10 @@ description: "Qualify an installed Python wheel against a same-revision distribu
 This is the opt-in P1 acceptance procedure, separate from the Python SDK and
 Dataset range contract-fixture tests in the source repository. It requires a real
 Pangrova Coordinator, at least two independent Worker processes, native
-execution and durable Training Dataset lifecycle storage. It does not create or
-start infrastructure or substitute a loopback Flight server for Pangrova.
+execution, durable Training Dataset lifecycle storage and the prerequisites
+for [durable SQL sessions](../../sql-reference/session.md) (PostgreSQL metadata,
+authenticated tenancy, signed query peers and persistent admission ownership).
+It does not create or start infrastructure or substitute a loopback Flight server for Pangrova.
 
 ## Prepare a dedicated acceptance deployment
 
@@ -38,8 +40,8 @@ JSON file, for example:
 
 Replace all placeholders with actual deployment evidence. The script checks
 the revision and origin against the checkout/configuration, validates distinct
-Worker IDs/endpoints and checks executed source-query task attempts against
-those Worker IDs. The evidence file is operator-provided provenance; the script
+Worker IDs/endpoints (two to 256 declared roles) and checks executed
+source-query task attempts against those Worker IDs. The evidence file is operator-provided provenance; the script
 does not independently prove that containers occupy different hosts, nor
 require that this tiny source query executes on both Workers.
 
@@ -100,19 +102,124 @@ The driver uses the actual authenticated SQL and Flight entry points to verify:
 - Typed SQL values, acceptance receipt resume, Arrow EOF, successful terminal
   state and physical drain.
 - Catalog/schema/table/column discovery and actual Native task attempt telemetry.
+- Durable selected SQL session: revision-zero receipt, accepted SET assignment
+  through real Flight, exact persisted defaults used by a Native table read,
+  logical session close and retrieval of the immutable accepted receipt.
 - Active query cancellation and eventual physically drained CANCELLED status.
 - Asynchronous Training Dataset publication through SQL and independently
   authorized manifest and range reads; exact row count, row order and projection.
 - A second immutable published version with a different row subset, without
-  changing or losing the first version.
-- Caller-owned ordinal resume across independently authenticated bounded ranges,
-  with exact duplicate-free coverage.
+  changing or losing the first version. Each published version reports the exact
+  enrolled Iceberg source version via the installed SDK.
+- Caller-owned `DatasetRangeCheckpoint` serialization and restore across
+  independently authenticated bounded ranges, with exact order as well as
+  duplicate-free coverage; completed progress is local.
 - A third logical retained snapshot read, ordinary query terminal success,
   retirement and rejection of further snapshot reads; no ordinal guarantee.
 - Retirement of the two materialized versions and rejection of further range reads.
 
 Only `LIVE P1 ACCEPTANCE PASSED` with a successful process exit constitutes
-a complete harness pass; dependency installation or fixture tests alone do not.
+a pass of this nine-row lifecycle harness; dependency installation or local
+contract fixtures alone do not. The following distinct scale and external
+consumer gate is additionally required for high-volume P1 consumption.
+
+## High-volume Arrow and external PyTorch consumer
+
+The same launcher has an explicit `--consumer` mode. It requires the operator
+to provision a **dedicated** Iceberg source with the following schema and
+independently generated deterministic rows. It does not allocate infrastructure,
+create/export a large Dataset, generate artificial load, change source data or
+run model training.
+
+```sql
+CREATE TABLE acceptance_catalog.acceptance_schema.consumer_source
+  (id BIGINT, feature BIGINT, payload VARCHAR);
+```
+
+For the example acceptance run, independently populate exactly 1,000,000 rows
+with ID 0 through 999,999, `feature = id % 4096` and `payload` containing exactly
+1,024 ASCII `p` characters. Record the exact resulting Iceberg snapshot ID
+with `SHOW SNAPSHOTS FROM acceptance_catalog.acceptance_schema.consumer_source`.
+Use your established fixture ingestion path, and do not mutate or expire that
+snapshot during acceptance. The required input bounds are 1,000,000 to
+16,777,216 rows, 1 to 4,096 payload bytes each and at least 512 MiB total logical
+payload. They are fixture requirements, not production SLOs.
+
+Explicitly create and publish a **MATERIALIZED** Dataset with the same retained
+source and `SELECT id, feature, payload FROM ... WHERE id >= 0 AND id < 1000000`.
+Use the existing [Dataset SQL](../../sql-reference/versioning.md#dataset-versions)
+definition, the recorded snapshot token, exact declared `BIGINT, BIGINT,
+VARCHAR` schema and a future retention deadline appropriate for the run.
+The operator must wait until the exact version reaches PUBLISHED independently;
+the consumer gate only reads it. Neither the source nor the Dataset's published
+artifact order is inferred from a mutable latest name.
+
+For actual external PyTorch consumption, supply an operator-approved local
+wheelhouse containing the exact PyTorch build and dependencies appropriate for
+this Linux host. The launcher installs PyTorch only from that wheelhouse, into
+its isolated installed-SDK environment:
+
+```bash
+export PANGROVA_ACCEPTANCE_TORCH_WHEELHOUSE=/approved/pytorch-wheelhouse
+export PANGROVA_ACCEPTANCE_TORCH_VERSION='<exact approved version>'
+export PANGROVA_QUERY_TIMEOUT=1800  # choose a deadline for the admitted workload
+
+./pangrova-client/pangrova-client-python/acceptance/run.sh --consumer \
+  --catalog acceptance_catalog --schema acceptance_schema \
+  --source-table consumer_source --snapshot-token '<recorded snapshot>' \
+  --dataset-name consumer_dataset --dataset-version 1 \
+  --rows 1000000 --payload-bytes 1024 \
+  --rss-limit-mib '<approved main process limit>' \
+  --child-rss-limit-mib '<approved per-child limit>' \
+  --torch-workers 2 \
+  --deployment-evidence /path/to/deployment-evidence.json \
+  --metrics /path/to/new-consumer-evidence.json
+```
+
+Supply real positive integer memory limits based on the host, installed runtime
+and workload. The default maximum client batch is 65,536 rows and 64 MiB of
+retained Arrow buffers; tighten with `--max-batch-rows` and
+`--max-batch-bytes` only when the deployed result protocol supports them.
+The gate checks the actual bounds instead of clamping or materializing the
+result in client memory.
+
+The consumer reads the exact pinned source using public SQL/Flight, validates
+all rows in explicit ID order against the independently known formula, observes
+successful terminal status and physical drain, and checks the actual Native
+Worker task IDs. It then reads the complete materialized Dataset through
+public bounded ranges, serializes and restores the original
+`DatasetRangeCheckpoint`, validates every ID, feature and payload exactly once
+and records per-range numeric projection digests in the published ordinal
+order (which is not assumed to be source ID order). The bitmap for duplicate
+detection is bounded to 2 MiB; only one Arrow batch is converted at a time.
+
+The final phase uses the documented external
+`examples/python/pytorch_arrow.py` Dataset range loader with two to eight
+explicit disjoint ranges, independent spawned DataLoader workers, one-batch
+prefetch and exact BIGINT tensors. Every returned interval must advance its
+own range, and its numeric projection digest must equal the prior Arrow
+observation for that range. Worker interleaving does not establish global
+delivery order. No training, model or framework scheduler is embedded in
+Pangrova.
+
+The fresh evidence file includes the exact revision, installed wheel SHA-256,
+actual library versions, row and logical byte counts, batches, maximum retained
+batch bytes/rows, elapsed time and verified digests. Linux process RSS high-water
+measurements include native allocations and runtime imports. The largest
+terminated child RSS is not simultaneous aggregate process-tree memory; it
+and the parent are checked against the explicit limits. Throughput here
+includes validation time and logical data bytes, not object-store/network
+physical bytes or an industry performance comparison. Independently observe
+cluster resource usage through the production acceptance campaign.
+
+A missing prerequisite, wrong source/schema, duplicate/missing row, wrong
+ordinal, incomplete terminal result or exceeded bound fails the run. Only exit
+0 with `LIVE ARROW AND PYTORCH CONSUMER ACCEPTANCE PASSED` and its evidence
+file qualifies this exact external consumer run. Use `--arrow-only` to run
+an explicitly partial gate without PyTorch; its different success banner and
+evidence scope do not qualify the external framework. The gate does not claim
+Lance/Paimon, independent-cloud, multi-host placement or physical Dataset
+pin/drain qualification.
 
 ## Cleanup and limitations
 
@@ -128,3 +235,22 @@ until the deployment has verified retention expiry, physical read drain and
 pin release. Cross-host placement, provider object lifecycle, representative
 data scale, recovery, upgrade/rollback and GC qualification remain separate
 P0/P1 production gates.
+
+## Independent large FILE acceptance
+
+The SDK FILE range checkpoint and seekable adapter have local actual file-backed
+TLS range evidence at offsets greater than 100 GiB. These are **not** full
+100 GiB transfers or real S3/OSS evidence. For release qualification, provision
+a dedicated actual provider object with independently known immutable version,
+length of at least 100 GiB and expected SHA-256. Use the public signed FILE
+range API with the original `FileRangeCheckpoint` identity, bounded fresh
+windows, and an application-owned durable sink/checkpoint. Exit one consumer
+process after a confirmed nonempty prefix; a second independently authenticated
+process must resume the original version. Require complete byte coverage and
+the expected full digest, record actual process RSS and provider/network bytes,
+and separately verify a current-version replacement fails instead of continuing
+from new content. The external sink and checkpoint must be reconciled by the
+application. Repeat only for genuinely enabled provider/file-space cohorts;
+conditionally available FILE routes are not qualified simply by a connector's
+existence. Do not remove the old object or declare physical GC safe as a
+consequence of this client read acceptance.

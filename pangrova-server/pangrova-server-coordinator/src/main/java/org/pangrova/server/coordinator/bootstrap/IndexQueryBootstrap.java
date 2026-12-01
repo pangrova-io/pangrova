@@ -3,7 +3,6 @@ package org.pangrova.server.coordinator.bootstrap;
 import org.pangrova.indexing.evaluation.IndexEvalMetrics;
 import org.pangrova.indexing.pruning.IndexEvalConfig;
 import org.pangrova.indexing.pruning.IndexSplitFilter;
-import org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver;
 import org.pangrova.generation.api.job.GenerationJob;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
@@ -29,7 +28,6 @@ public final class IndexQueryBootstrap implements AutoCloseable {
 
     private final IndexSplitFilter splitFilter;
     private final IndexMetadataStore metadataStore;
-    private final ConnectorAccessorResolver accessorResolver;
     private final Consumer<GenerationJob> snapshotValidator;
 
     IndexQueryBootstrap(IndexMetadataStore metadataStore,
@@ -43,8 +41,7 @@ public final class IndexQueryBootstrap implements AutoCloseable {
                     "IndexQueryBootstrap requires metadataStore but received null");
         }
         this.metadataStore = metadataStore;
-        this.accessorResolver = new ConnectorAccessorResolver(
-                java.util.Objects.requireNonNull(catalogs, "catalogs"));
+        java.util.Objects.requireNonNull(catalogs, "catalogs");
         this.snapshotValidator = java.util.Objects.requireNonNull(
                 snapshotValidator, "snapshotValidator");
         IndexEvalMetrics evalMetrics = metricsProvider != null
@@ -69,7 +66,7 @@ public final class IndexQueryBootstrap implements AutoCloseable {
     org.pangrova.coordinator.indexing.IndexAwareSplitFetcher createSplitFetcher(
             org.pangrova.metadata.catalog.registry.CatalogRegistry catalogs) {
         return new org.pangrova.coordinator.indexing.IndexAwareSplitFetcher(
-                catalogs, splitFilter, metadataStore, accessorResolver);
+                catalogs, splitFilter, metadataStore);
     }
 
     @Override

@@ -132,7 +132,9 @@ class IndexBuildSnapshotPinTest {
 
     @Test
     void successfulNonemptyBuildSealsSourceCursorAndPartialBuildCannotProveDrain() {
-        for (boolean complete : List.of(true, false)) {
+        for (var scenario : List.of("complete", "partial-strategy", "short-source", "extra-source")) {
+            boolean consume = !"partial-strategy".equals(scenario);
+            boolean complete = "complete".equals(scenario);
             var provider = new DurableRecordingPinProvider();
             var captured = new AtomicReference<Iterator<List<Comparable<?>>>>();
             var delegate = new BloomFilterStrategyProvider();
@@ -141,7 +143,7 @@ class IndexBuildSnapshotPinTest {
                 @Override public TypeSerializer<?> payloadSerializer() { return delegate.payloadSerializer(); }
                 @Override public IndexData build(Iterator<List<Comparable<?>>> rows, Map<String, String> props) {
                     captured.set(rows);
-                    return delegate.build(complete ? rows : List.<List<Comparable<?>>>of().iterator(), props);
+                    return delegate.build(consume ? rows : List.<List<Comparable<?>>>of().iterator(), props);
                 }
                 @Override public IndexEvalResult evaluate(IndexData data, IndexPredicate predicate) {
                     return delegate.evaluate(data, predicate);
@@ -154,7 +156,12 @@ class IndexBuildSnapshotPinTest {
                     null, null, provider, null);
             var reader = new ColumnValueReader() {
                 @Override public Iterator<List<Comparable<?>>> readColumns(String path, List<String> columns) {
-                    return List.<List<Comparable<?>>>of(List.of(1L), List.of(2L)).iterator();
+                    return switch (scenario) {
+                        case "short-source" -> List.<List<Comparable<?>>>of(List.of(1L)).iterator();
+                        case "extra-source" -> List.<List<Comparable<?>>>of(List.of(1L), List.of(2L), List.of(3L))
+                                .iterator();
+                        default -> List.<List<Comparable<?>>>of(List.of(1L), List.of(2L)).iterator();
+                    };
                 }
                 @Override public void close() { throw new AssertionError("Borrowed reader must not be closed"); }
             };
@@ -162,7 +169,7 @@ class IndexBuildSnapshotPinTest {
                 var result = builder.submitBuildTask(descriptor("42"),
                         List.of(new DataFileInfo("file", 2, 10, "test")),
                         new LocalFileSystemAccessor(), reader).join();
-                assertThat(result.isFullySuccessful()).isEqualTo(complete);
+                assertThat(result.isFullySuccessful()).as(scenario).isEqualTo(complete);
                 assertThat(provider.drainedOwner != null).isEqualTo(complete);
                 assertThatThrownBy(() -> captured.get().hasNext()).hasMessageContaining("cursor has been sealed");
             }

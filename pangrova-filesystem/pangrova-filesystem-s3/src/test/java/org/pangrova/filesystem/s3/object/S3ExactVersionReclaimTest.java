@@ -4,6 +4,8 @@ import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectReclaimEvidence.AbsenceReason;
+import org.pangrova.common.file.ExactObjectReclaimEvidence.Observation;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
@@ -35,6 +37,27 @@ class S3ExactVersionReclaimTest {
                     fixture.data.length, Sha256Digests.sha256Hex(fixture.data));
             assertThat(fixture.calls).hasSize(4);
             assertThat(fixture.calls.get(3)).isEqualTo("GET versionId=old-version");
+        }
+    }
+
+    @Test
+    void returnsActualExplicitExactAbsenceAfterDeleteAndRetry() throws Exception {
+        try (var fixture = new Fixture()) {
+            var accessor = fixture.scopedAccessor();
+            var revision = fixture.location.exactRevision("data", "old-version", fixture.data.length);
+            String checksum = Sha256Digests.sha256Hex(fixture.data);
+            var first = accessor.reclaimRevisionWithEvidence(fixture.location, revision, checksum);
+            assertThat(first.revision()).isEqualTo(revision);
+            assertThat(first.checksumSha256()).isEqualTo(checksum);
+            assertThat(first.observation()).isEqualTo(Observation.AFTER_DELETE_REQUEST);
+            assertThat(first.absenceReason()).isEqualTo(AbsenceReason.NO_SUCH_VERSION);
+            fixture.missingCode = "NoSuchKey";
+            var retry = accessor.reclaimRevisionWithEvidence(fixture.location, revision, checksum);
+            assertThat(retry.observation()).isEqualTo(Observation.ALREADY_ABSENT);
+            assertThat(retry.absenceReason()).isEqualTo(AbsenceReason.NO_SUCH_KEY);
+            assertThat(fixture.calls).containsExactly("GET versionId=old-version", "DELETE versionId=old-version",
+                    "GET versionId=old-version", "GET versionId=old-version");
+            assertThat(fixture.replacementExists).isTrue();
         }
     }
 

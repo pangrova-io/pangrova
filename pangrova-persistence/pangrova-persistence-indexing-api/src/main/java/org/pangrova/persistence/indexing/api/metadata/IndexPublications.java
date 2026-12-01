@@ -13,8 +13,9 @@ import java.util.Optional;
 public interface IndexPublications {
     /**
      * Reads mappings and their ACTIVE manifests from one consistent database snapshot.
-     * A selection matches its exact generation and, when supplied, the opaque manifest
-     * source snapshot. An immutable file may have been copied from an earlier generation.
+     * A selection matches its exact generation, selected source identity, opaque snapshot
+     * and current scalar writer. An immutable artifact may have been reused from an
+     * earlier generation under the publication's proven value contract.
      * Missing or superseded selections return no mappings. This read grants no retention lease.
      */
     default Map<String, Map<String, IndexFileMapping>> batchGetIndexArtifacts(

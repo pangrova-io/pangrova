@@ -183,15 +183,61 @@ table records a successful run without publishing a snapshot.
 RECLUSTER TABLE prod.analytics.events;
 ```
 
-**Planned partition filtering:**
+**Partition filtering (Iceberg v2):**
 
-The task component rejects a `WHERE` predicate until it can bind and publish
-a constrained connector rewrite.
+The connector admits exact constraints on current identity partition columns:
+typed equality, `IS NULL`, and ordered integer, long, date, decimal or
+timezone-free microsecond TIMESTAMP bounds (`<`, `<=`, `>`, `>=`, or `BETWEEN`).
+Conjunctions may use at most one lower and one upper bound per column. Identity
+timestamps retain exact signed microseconds, including pre-epoch values. A
+non-null timestamp identity predicate can be combined with other qualified
+identity terms; it cannot be mixed with transformed-range scopes.
+
+A DATE or timezone-free microsecond TIMESTAMP source with a single Iceberg
+year, month or day transform also supports a nonempty half-open interval
+(`>=` and `<`, with matching typed literals) when both bounds are exactly
+aligned to that transform. The actual SDK must prove
+identical strict and inclusive partition cutoffs. Negative historical transformed
+ranges, non-aligned bounds, conservative historical projections, other transforms,
+and timezone-bearing or nanosecond timestamp predicates fail closed. Hour
+transforms are not admitted because their integer partition values can wrap
+across the supported timestamp domain. For example, on a table partitioned by
+`MONTH(event_date)`:
 
 ```sql
 RECLUSTER TABLE prod.analytics.events
-WHERE event_time >= TIMESTAMP '2024-06-01 00:00:00';
+WHERE event_date >= DATE '2024-06-01'
+  AND event_date < DATE '2024-07-01';
+
+-- For a table partitioned by DAY(event_time):
+RECLUSTER TABLE prod.analytics.events
+WHERE event_time >= TIMESTAMP '2024-06-01 00:00:00'
+  AND event_time < TIMESTAMP '2024-06-02 00:00:00';
+
+-- For an identity partition on event_time:
+RECLUSTER TABLE prod.analytics.events
+WHERE event_time >= TIMESTAMP '1969-12-31 23:59:59.999999'
+  AND event_time <= TIMESTAMP '1970-01-01 00:00:00.000001';
 ```
+
+Only whole selected partitions are rewritten; unproved historical partition
+specs are rejected. Unmatched partitions and historical snapshots are
+unchanged. A qualified range matching no files is a successful no-op.
+
+Identity range revisions use version p2; aligned transformed DATE ranges
+use p3; aligned transformed timezone-free microsecond TIMESTAMP ranges use p4.
+Non-null timezone-free microsecond TIMESTAMP identity constraints use p5, including
+equality. The original p1 through p4 layouts remain unchanged: other equality-only
+revisions and `IS NULL` retain p1. Older Workers that do not understand a revision
+reject the attempt rather than rewriting the whole table. Bring the Coordinator and Workers to a compatible
+version before range maintenance. Before rollback, resolve all pending range
+runs using a compatible Coordinator; older Coordinators cannot confirm
+unknown revisions and leave such runs pending. The integration suite verifies
+normal independent JVM exit and recovery at the staged/unpublished and
+published/unacknowledged gaps using local Iceberg Parquet and PostgreSQL
+maintenance history and lease epochs. Abnormal termination, independent
+hosts, authenticated Worker HTTP, mixed-version rollout and cloud deployments
+remain separate release qualification.
 
 ### SHOW CLUSTERING STATUS
 

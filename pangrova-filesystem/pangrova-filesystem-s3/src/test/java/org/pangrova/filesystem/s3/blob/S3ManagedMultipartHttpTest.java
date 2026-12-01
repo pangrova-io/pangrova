@@ -92,6 +92,21 @@ class S3ManagedMultipartHttpTest {
     }
 
     @Test
+    void ambiguousAbortWithDefinitiveUploadAbsenceRetainsOnlyTerminalTransferResolution() throws Exception {
+        try (var fixture = new Fixture(directory)) {
+            fixture.rejectPart = true;
+            fixture.ambiguousAbort = true;
+            assertThatThrownBy(() -> fixture.storage.publishMultipart(fixture.object, fixture.draft,
+                    fixture.admitted::addAndGet, fixture)).isInstanceOf(IOException.class);
+            assertThat(fixture.opened).isNotNull();
+            assertThat(fixture.abort).isEqualTo(1);
+            assertThat(fixture.list).isEqualTo(1);
+            assertThat(fixture.resolutions).containsExactly(new ManagedBlobStorage.MultipartResolution(fixture.opened,
+                    ManagedBlobStorage.MultipartDisposition.ABORTED, null));
+        }
+    }
+
+    @Test
     void partChecksumsDoNotSubstituteForTheWholeContentIdentity() throws Exception {
         try (var fixture = new Fixture(directory, true)) {
             assertThatThrownBy(() -> fixture.storage.publishMultipart(fixture.object, fixture.draft,
@@ -118,6 +133,7 @@ class S3ManagedMultipartHttpTest {
         boolean present;
         boolean rejectPart;
         boolean rejectAbort;
+        boolean ambiguousAbort;
         boolean conflict;
         int complete;
         int abort;
@@ -204,8 +220,7 @@ class S3ManagedMultipartHttpTest {
                             + "</CompleteMultipartUploadResult>");
                 } else if ("DELETE".equals(method)) {
                     abort++;
-                    if (rejectAbort) xml(exchange, 403, "<Error><Code>AccessDenied</Code></Error>");
-                    else exchange.sendResponseHeaders(204, -1);
+                    abortResponse(exchange);
                 } else if ("GET".equals(method) && query.contains("uploadId")) {
                     list++;
                     xml(exchange, 404, "<Error><Code>NoSuchUpload</Code></Error>");
@@ -215,9 +230,22 @@ class S3ManagedMultipartHttpTest {
             }
         }
 
+        private void abortResponse(HttpExchange exchange) throws IOException {
+            if (rejectAbort) {
+                xml(exchange, 403, "<Error><Code>AccessDenied</Code></Error>");
+            } else if (ambiguousAbort) {
+                xml(exchange, 500, "<Error><Code>InternalError</Code></Error>");
+            } else {
+                exchange.sendResponseHeaders(204, -1);
+            }
+        }
+
         @Override public void opened(ManagedBlobStorage.MultipartHandle handle) { opened = handle; }
         @Override public void resolved(ManagedBlobStorage.MultipartResolution resolution) { resolutions.add(resolution); }
-        @Override public void close() { client.close(); server.stop(0); }
+        @Override public void close() {
+            client.close();
+            server.stop(0);
+        }
     }
 
     private static void xml(HttpExchange exchange, int status, String value) throws IOException {

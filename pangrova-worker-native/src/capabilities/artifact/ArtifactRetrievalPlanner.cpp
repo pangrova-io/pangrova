@@ -5,10 +5,10 @@
 #include "capabilities/artifact/ArtifactRetrievalPlanner.h"
 
 #include <algorithm>
-#include <bit>
+#include <array>
 #include <cmath>
-#include <fstream>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <unordered_set>
@@ -17,6 +17,7 @@
 
 #include "capabilities/artifact/RowLocatorSidecar.h"
 #include "capabilities/artifact/ArtifactVectorSearch.h"
+#include "capabilities/artifact/VectorCandidateRescorer.h"
 #include "capabilities/capability/NativeCapabilityCatalog.h"
 #include "pangrova/protocol/v2/plan_extension.pb.h"
 #include "substrait/algebra.pb.h"
@@ -25,7 +26,6 @@
 #include "indexing/text/bm25/Bm25CorpusStatsCache.h"
 #include "indexing/text/bm25/Bm25SegmentCache.h"
 #include "vector/VectorDistance.h"
-#include "vector/VectorTopKHeap.h"
 #include "vector/hnsw/HnswIndex.h"
 #include "vector/ivfpq/IvfPqIndex.h"
 
@@ -355,41 +355,6 @@ Bm25Artifacts buildBm25Artifacts(
   return result;
 }
 
-std::vector<float> readRawVector(
-    std::ifstream& input,
-    int64_t node_id,
-    int64_t dimension) {
-  if (node_id < 0 || dimension <= 0 ||
-      static_cast<uint64_t>(node_id) >
-          std::numeric_limits<uint64_t>::max() /
-              static_cast<uint64_t>(dimension) / sizeof(float)) {
-    return {};
-  }
-  const uint64_t offset = static_cast<uint64_t>(node_id) *
-      static_cast<uint64_t>(dimension) * sizeof(float);
-  input.clear();
-  input.seekg(static_cast<std::streamoff>(offset));
-  if (!input) {
-    return {};
-  }
-  std::vector<float> result(static_cast<size_t>(dimension));
-  std::array<unsigned char, sizeof(uint32_t)> bytes{};
-  for (float& value : result) {
-    input.read(reinterpret_cast<char*>(bytes.data()), bytes.size());
-    if (!input) {
-      return {};
-    }
-    uint32_t bits = 0;
-    for (size_t byte = 0; byte < bytes.size(); ++byte) {
-      bits |= static_cast<uint32_t>(bytes[byte]) << (byte * 8);
-    }
-    value = std::bit_cast<float>(bits);
-    if (!std::isfinite(value)) {
-      return {};
-    }
-  }
-  return result;
-}
 
 }  // namespace
 
@@ -520,6 +485,11 @@ ArtifactRetrievalPlanner::prepare(
             "BM25 corpus statistics differ from their immutable binding");
       }
       auto& bundles = bm25_artifacts.bundles;
+      std::optional<text::bm25::Bm25PreparedQuery> prepared_query;
+      if (bundles.size() > 1) {
+        prepared_query.emplace(text::bm25::Bm25PreparedQuery::prepare(
+            query.tokens, query.k1, query.b, corpus_stats));
+      }
       for (auto& split : node_splits) {
         if (split.table_name != artifact.source_id() ||
             split.source_snapshot != artifact.source_snapshot()) {
@@ -550,20 +520,12 @@ ArtifactRetrievalPlanner::prepare(
         }
         auto row_positions = RowLocatorSidecar::readPhysicalRowPositions(
             locators.local_path, bundle.locators->row_count());
-        if (row_positions.size() != segment->documentCount()) {
-          throw std::runtime_error(
-              "BM25 row locator count differs from document count");
-        }
-        std::unordered_set<uint64_t> unique_positions;
-        for (uint64_t position : row_positions) {
-          if (!unique_positions.emplace(position).second) {
-            throw std::runtime_error("BM25 row locators are not unique");
-          }
-        }
-
-        auto candidates = segment->search(
-            query.tokens, detail.exact_rescore_limit(), query.k1, query.b,
-            *corpus_stats);
+        auto candidates = prepared_query
+            ? segment->searchPhysicalRows(
+                *prepared_query, detail.exact_rescore_limit(), row_positions)
+            : segment->searchPhysicalRows(
+                query.tokens, detail.exact_rescore_limit(), query.k1, query.b,
+                *corpus_stats, row_positions);
         split.row_position_filter_enabled = true;
         split.materialized_retrieval_score_enabled = true;
         split.row_position_allowlist.clear();
@@ -679,6 +641,10 @@ ArtifactRetrievalPlanner::prepare(
         bundles.erase(bundle_it);
         continue;
       }
+      if (!scratchOwner || !checkpoint) {
+        throw std::runtime_error("ANN exact rescore requires an admitted scratch owner and liveness");
+      }
+      checkpoint();
       uint64_t remaining = max_object_store_read_bytes -
           std::min(max_object_store_read_bytes, preparation->downloaded_bytes);
       auto graph = ImmutableArtifactCache::instance().materialize(
@@ -731,51 +697,15 @@ ArtifactRetrievalPlanner::prepare(
           candidate_nodes.push_back(candidate.node_id);
         }
       }
-      const uint64_t expected_vector_bytes =
-          static_cast<uint64_t>(node_count) *
-          static_cast<uint64_t>(dimension) * sizeof(float);
-      if (vectors.size_bytes != expected_vector_bytes) {
-        throw std::runtime_error("ANN raw vector object has an invalid size");
-      }
-      auto row_positions = RowLocatorSidecar::readPhysicalRowPositions(
-          locators.local_path, bundle.locators->row_count());
-      if (row_positions.size() != static_cast<size_t>(node_count)) {
-        throw std::runtime_error("ANN row locator count differs from index nodes");
-      }
-      std::unordered_set<uint64_t> unique_positions;
-      for (uint64_t position : row_positions) {
-        if (!unique_positions.emplace(position).second) {
-          throw std::runtime_error("ANN row locators are not unique");
-        }
-      }
-
-      auto raw_input = std::make_shared<std::ifstream>(
-          vectors.local_path, std::ios::binary);
-      if (!*raw_input) {
-        throw std::runtime_error("Cannot open cached ANN raw vectors");
-      }
-      vector::VectorTopKHeap exact(detail.exact_rescore_limit());
-      for (int64_t node : candidate_nodes) {
-        auto value = readRawVector(*raw_input, node, dimension);
-        if (value.empty()) {
-          throw std::runtime_error(
-              "ANN full-precision rescore could not read a candidate vector");
-        }
-        exact.push(
-            node, vector::metricDistance(
-                metric, query.data(), value.data(), static_cast<size_t>(dimension)));
-      }
-      auto candidates = exact.drainSorted();
+      auto candidates = VectorCandidateRescorer::select(
+          vectors.local_path, locators.local_path, static_cast<uint64_t>(node_count),
+          vectors.size_bytes, candidate_nodes, query, metric, detail.exact_rescore_limit(),
+          scratchOwner(), checkpoint);
       split.row_position_filter_enabled = true;
       split.row_position_allowlist.clear();
       split.row_position_allowlist.reserve(candidates.size());
       for (const auto& candidate : candidates) {
-        if (candidate.rowId < 0 ||
-            static_cast<size_t>(candidate.rowId) >= row_positions.size()) {
-          throw std::runtime_error("ANN candidate node has no row locator");
-        }
-        split.row_position_allowlist.push_back(
-            row_positions[static_cast<size_t>(candidate.rowId)]);
+        split.row_position_allowlist.push_back(static_cast<uint64_t>(candidate.rowId));
       }
       std::sort(
           split.row_position_allowlist.begin(),

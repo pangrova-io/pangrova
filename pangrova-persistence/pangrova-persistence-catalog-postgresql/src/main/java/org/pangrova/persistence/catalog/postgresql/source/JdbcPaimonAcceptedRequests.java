@@ -35,16 +35,35 @@ final class JdbcPaimonAcceptedRequests {
 
     static PaimonRetainedPublication requirePublication(Connection c, Root expected, UUID revision,
             long snapshot) throws SQLException {
+        var publication = requirePublication(c, expected.tableUuid(), expected.branch(), revision, snapshot);
+        if (!expected.equals(publication.root())) {
+            throw new IllegalStateException("No exact accepted Paimon publication in this physical scope");
+        }
+        return publication;
+    }
+
+    static PaimonRetainedPublication requirePublication(Connection c, PaimonRetainedPublication.Reference expected)
+            throws SQLException {
+        var publication = requirePublication(c, expected.tableUuid(), expected.branch(),
+                expected.revision(), expected.snapshot());
+        if (!expected.equals(publication.reference())) {
+            throw new IllegalStateException("No exact accepted Paimon publication in this physical scope");
+        }
+        return publication;
+    }
+
+    private static PaimonRetainedPublication requirePublication(Connection c, UUID tableUuid, String branch,
+            UUID revision, long snapshot) throws SQLException {
         try (var query = c.prepareStatement(SELECTED)) {
-            query.setObject(1, expected.tableUuid());
-            query.setString(2, expected.branch());
+            query.setObject(1, tableUuid);
+            query.setString(2, branch);
             query.setObject(3, revision);
             query.setLong(4, snapshot);
             try (var row = query.executeQuery()) {
-                if (!row.next() || !expected.equals(root(row))) {
+                if (!row.next()) {
                     throw new IllegalStateException("No exact accepted Paimon publication in this physical scope");
                 }
-                return new PaimonRetainedPublication(expected, revision, snapshot, row.getString("fingerprint"),
+                return new PaimonRetainedPublication(root(row), revision, snapshot, row.getString("fingerprint"),
                         HexFormat.of().formatHex(row.getBytes("request_digest")),
                         HexFormat.of().formatHex(row.getBytes("membership_digest")),
                         row.getLong("member_count"));

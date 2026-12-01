@@ -133,6 +133,36 @@ class S3ExactConditionalCreateTest {
     }
 
     @Test
+    void reservedPutRequiresItsScopedAdapterAndSupportedEncryptionPolicy() throws Exception {
+        try (var fixture = new Fixture(true)) {
+            assertThat(fixture.accessor.supportsReservedPut(fixture.location)).isTrue();
+            assertThat(fixture.accessor.requireReservedPutTarget(fixture.location, "op", OLD.length))
+                    .isEqualTo(fixture.location.exactTarget("op", OLD.length));
+            assertThatThrownBy(() -> fixture.accessor.requireReservedPutTarget(fixture.location, "op",
+                    5L * 1024 * 1024 * 1024 + 1)).isInstanceOf(IllegalArgumentException.class);
+            for (var options : List.of(Map.of("sse-type", "unsupported"),
+                    Map.of("sse-type", "AES256", "sse-kms-key-id", "unexpected-key"))) {
+                var profile = new StorageProfile("other", StorageType.S3, "bucket", "root",
+                        fixture.location.profile().endpoint(), "us-east-1", Map.of(), options);
+                var location = new ObjectLocation(profile, "root");
+                var accessor = fixture.provider.accessor(profile);
+                assertThat(accessor.supportsExactVersionReads()).isTrue();
+                assertThat(accessor.supportsReservedPut(location)).isFalse();
+                assertThat(fixture.accessor.supportsReservedPut(location)).isFalse();
+                assertThatThrownBy(() -> accessor.requireReservedPutTarget(location, "op", 1))
+                        .hasMessageContaining("encryption");
+            }
+            try (var client = S3Client.builder().region(Region.US_EAST_1)
+                    .endpointOverride(URI.create(fixture.location.profile().endpoint()))
+                    .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create("fixture", "secret")))
+                    .build()) {
+                assertThat(new S3ObjectStoreAccessor(client).supportsReservedPut(fixture.location)).isFalse();
+            }
+            assertThat(fixture.calls).isEmpty();
+        }
+    }
+
+    @Test
     void reservedWritesFailClosedIfExplicitKmsIdentityIsNotAcknowledged() throws Exception {
         try (var fixture = new Fixture(true)) {
             String kms = "arn:aws:kms:us-east-1:111122223333:key/test-key";
@@ -141,11 +171,14 @@ class S3ExactConditionalCreateTest {
                     "sse-type", "aws:kms", "sse-kms-key-id", kms));
             var location = new ObjectLocation(profile, "root");
             var storage = fixture.provider.accessor(profile);
+            assertThat(storage.supportsReservedPut(location)).isTrue();
             assertThatThrownBy(() -> storage.putReservedRevision(location, "op", new ByteArrayInputStream(OLD),
                     OLD.length, null)).hasMessageContaining("encryption");
             fixture.acknowledgeSse = true;
-            assertThat(storage.putReservedRevision(location, "other-op", new ByteArrayInputStream(OLD), OLD.length,
-                    null).versionId()).isEqualTo(VERSION);
+            var receipt = storage.putReservedRevision(location, "other-op",
+                    new ByteArrayInputStream(OLD), OLD.length, null);
+            assertThat(receipt.versionId()).isEqualTo(VERSION);
+            assertThat(storage.statReservedRevision(location, receipt).immutableVersionId()).isEqualTo(VERSION);
         }
     }
 

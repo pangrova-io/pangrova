@@ -18,6 +18,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectReclaimEvidence.AbsenceReason;
+import org.pangrova.common.file.ExactObjectReclaimEvidence.Observation;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.filesystem.api.object.ObjectLocation;
@@ -155,7 +157,7 @@ class OssObjectStoreAccessorHttpTest {
     }
 
     @Test
-    void kmsReservedPutVerifiesOnlyTheOriginalVersionWhenKeyIdIsNotInPutAck() throws Exception {
+    void kmsReservedPutReturnsOriginalAckBeforeIndependentlyVerifyingTheRetainedKey() throws Exception {
         var profile = new StorageProfile("files", StorageType.OSS, "test-bucket", "files",
                 http.endpoint.toString(), "cn-hangzhou", Map.of(),
                 Map.of("path-style-access", "true", "sse-type", "KMS", "sse-kms-key-id", "exact-key"));
@@ -163,16 +165,28 @@ class OssObjectStoreAccessorHttpTest {
         try (var provider = provider()) {
             var accessor = provider.accessor(profile);
             http.putVersion = "kms-version";
-            assertThat(accessor.putReservedRevision(location, "encrypted",
-                    new ByteArrayInputStream(new byte[]{1}), 1, null))
-                    .isEqualTo(location.exactRevision("encrypted", "kms-version", 1));
+            http.headErrorStatus = 503;
+            var receipt = accessor.putReservedRevision(location, "encrypted",
+                    new ByteArrayInputStream(new byte[]{1}), 1, null);
+            assertThat(receipt).isEqualTo(location.exactRevision("encrypted", "kms-version", 1));
+            assertThat(http.heads).hasValue(0);
+            assertThat(http.puts).hasValue(1);
+            assertThatThrownBy(() -> accessor.statReservedRevision(location, receipt))
+                    .isInstanceOf(PangrovaException.class);
             assertThat(http.heads).hasValue(1);
             assertThat(http.lastHeadVersion).isEqualTo("kms-version");
+            http.headErrorStatus = 0;
+            assertThat(accessor.statReservedRevision(location, receipt).immutableVersionId()).isEqualTo("kms-version");
+            assertThat(http.puts).hasValue(1);
             http.putVersion = "wrong-key-version";
             http.wrongStoredKmsKey = true;
-            assertThatThrownBy(() -> accessor.putReservedRevision(location, "wrong-key",
-                    new ByteArrayInputStream(new byte[]{2}), 1, null)).isInstanceOf(PangrovaException.class);
+            var wrongKey = accessor.putReservedRevision(location, "wrong-key",
+                    new ByteArrayInputStream(new byte[]{2}), 1, null);
+            assertThat(wrongKey.versionId()).isEqualTo("wrong-key-version");
             assertThat(http.heads).hasValue(2);
+            assertThatThrownBy(() -> accessor.statReservedRevision(location, wrongKey))
+                    .isInstanceOf(PangrovaException.class);
+            assertThat(http.heads).hasValue(3);
             assertThat(http.lastHeadVersion).isEqualTo("wrong-key-version");
             assertThat(http.puts).hasValue(2);
         }
@@ -278,8 +292,16 @@ class OssObjectStoreAccessorHttpTest {
             assertThatThrownBy(() -> accessor.reclaimExactVersion(location, "part",
                     original.immutableVersionId(), 4, digest(second))).isInstanceOf(PangrovaException.class);
             assertThat(http.deletes).hasValue(0);
-            accessor.reclaimExactVersion(location, "part", original.immutableVersionId(), 4, digest(first));
-            accessor.reclaimExactVersion(location, "part", original.immutableVersionId(), 4, digest(first));
+            var revision = location.exactRevision("part", original.immutableVersionId(), 4);
+            var deleted = accessor.reclaimRevisionWithEvidence(location, revision, digest(first));
+            assertThat(deleted.revision()).isEqualTo(revision);
+            assertThat(deleted.checksumSha256()).isEqualTo(digest(first));
+            assertThat(deleted.observation()).isEqualTo(Observation.AFTER_DELETE_REQUEST);
+            assertThat(deleted.absenceReason()).isEqualTo(AbsenceReason.NO_SUCH_VERSION);
+            http.missingVersionCode = "NoSuchKey";
+            var retry = accessor.reclaimRevisionWithEvidence(location, revision, digest(first));
+            assertThat(retry.observation()).isEqualTo(Observation.ALREADY_ABSENT);
+            assertThat(retry.absenceReason()).isEqualTo(AbsenceReason.NO_SUCH_KEY);
             assertThat(http.deletes).hasValue(1);
             assertThat(accessor.head(location, "part").immutableVersionId()).isEqualTo("second-version");
             try (var input = accessor.openRange(location, "part", 0, -1, replacement.immutableVersionId())) {

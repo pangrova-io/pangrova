@@ -74,22 +74,6 @@ class IndexCommitSnapshotIdentityTest {
     }
 
     @Test
-    @DisplayName("filterUnindexedFiles returns all paths when not all covered")
-    void filterUnindexedFilesReturnsAllWhenNotCovered() {
-        RecordingStore store = new RecordingStore(List.of());
-        List<String> paths = List.of("a.parquet", "b.parquet");
-        assertThat(store.filterUnindexedFiles("idx-1", paths)).isEqualTo(paths);
-    }
-
-    @Test
-    @DisplayName("filterUnindexedFiles returns empty when all covered")
-    void filterUnindexedFilesReturnsEmptyWhenAllCovered() {
-        RecordingStore store = new RecordingStore(List.of());
-        store.markAllAsCovered = true;
-        assertThat(store.filterUnindexedFiles("idx-1", List.of("a.parquet"))).isEmpty();
-    }
-
-    @Test
     @DisplayName("Index descriptor with READY state is findable by table")
     void readyIndexIsFindableByTable() {
         IndexDescriptor idx = readyIndex("idx-ready");
@@ -115,7 +99,6 @@ class IndexCommitSnapshotIdentityTest {
     static final class RecordingStore implements IndexMetadataStore {
         final CopyOnWriteArrayList<SnapUpdate> snapshotUpdates = new CopyOnWriteArrayList<>();
         private final List<IndexDescriptor> indexes;
-        volatile boolean markAllAsCovered = false;
 
         RecordingStore(List<IndexDescriptor> indexes) {
             this.indexes = indexes;
@@ -131,10 +114,6 @@ class IndexCommitSnapshotIdentityTest {
             return indexes;
         }
 
-        @Override
-        public List<String> filterUnindexedFiles(String indexId, List<String> paths) {
-            return markAllAsCovered ? List.of() : paths;
-        }
 
         // -- No-op remainder --
         @Override public void registerIndex(IndexDescriptor d) {}
@@ -155,8 +134,7 @@ class IndexCommitSnapshotIdentityTest {
             return Set.of();
         }
         @Override public List<IndexFileMapping> getIndexFileMappings(String id) { return List.of(); }
-        @Override public Map<String, Map<String, String>> batchGetIndexFileMappings(
-                List<String> ids, List<String> paths) { return Map.of(); }
+
         @Override public void removeIndexFileMapping(String id, String path) {}
         @Override public void markOrphanedByDataFiles(String id, List<String> paths) {}
         @Override public List<IndexFileMapping> listStaleFileMappings(long ms) { return List.of(); }

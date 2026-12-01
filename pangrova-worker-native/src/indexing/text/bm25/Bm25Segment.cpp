@@ -7,9 +7,9 @@
 #include <cmath>
 #include <fstream>
 #include <limits>
-#include <queue>
 #include <stdexcept>
 #include <unordered_set>
+#include <utility>
 
 #include "indexing/text/bm25/Bm25Analyzer.h"
 #include "indexing/text/bm25/Bm25CorpusStats.h"
@@ -71,6 +71,280 @@ uint64_t readU64(std::istream& input, const char* context) {
   return value;
 }
 
+// The serialized writer appends one posting per term per document, in
+// strictly increasing document order. Each cursor retains only a term's
+// current posting, end and immutable corpus contribution.
+struct PostingCursor final {
+  uint64_t offset;
+  uint64_t end;
+  double idf;
+};
+
+struct PhysicalRankOrder final {
+  std::span<const uint64_t> row_positions;
+  uint64_t key(uint32_t document) const {
+    return row_positions.empty() ? document : row_positions[document];
+  }
+  bool operator()(const Bm25SearchResult& left, const Bm25SearchResult& right) const {
+    return left.score > right.score ||
+        (left.score == right.score && key(left.document) < key(right.document));
+  }
+};
+
+// A single bounded ranking owner shared by both posting traversal paths.
+class PostingTopK final {
+ public:
+  PostingTopK(uint64_t limit, std::span<const uint64_t> row_positions)
+      : limit_(limit), better_{row_positions} {}
+
+  void retain(uint32_t document, double score) {
+    Bm25SearchResult candidate{document, score};
+    if (top_.size() < limit_) {
+      top_.push_back(candidate);
+      std::push_heap(top_.begin(), top_.end(), better_);
+    } else if (better_(candidate, top_.front())) {
+      std::pop_heap(top_.begin(), top_.end(), better_);
+      top_.back() = candidate;
+      std::push_heap(top_.begin(), top_.end(), better_);
+    }
+  }
+
+  std::vector<Bm25SearchResult> finish() {
+    // The heap already contains the complete bounded result. Order that
+    // storage in place instead of extracting and then sorting a second vector.
+    std::sort(top_.begin(), top_.end(), better_);
+    return std::move(top_);
+  }
+
+ private:
+  uint64_t limit_;
+  PhysicalRankOrder better_;
+  std::vector<Bm25SearchResult> top_;
+};
+
+double normalizedLength(double length, double b, double average_length) {
+  return 1.0 - b + b * length / average_length;
+}
+
+void addPostingContribution(double& score, const Bm25Posting& posting,
+    double idf, double k1, double normalization) {
+  const double frequency = posting.term_frequency;
+  const double factor = k1 >= 1.0
+      ? frequency * (1.0 + 1.0 / k1) / (frequency / k1 + normalization)
+      : frequency * (k1 + 1.0) / (frequency + k1 * normalization);
+  // Keep the original arithmetic, zero initialization and contribution order.
+  score += idf * factor;
+  if (!std::isfinite(score)) {
+    throw std::runtime_error("BM25 score is not finite");
+  }
+}
+
+std::vector<Bm25SearchResult> searchSinglePosting(
+    const PostingCursor& cursor, const std::vector<Bm25Posting>& postings,
+    const std::vector<uint32_t>& lengths, uint64_t limit,
+    double k1, double b, double average_length, std::span<const uint64_t> row_positions) {
+  PostingTopK top(limit, row_positions);
+  // Each document appears once in this sorted term stream. No window scratch
+  // or second pass over touched rows is required before bounded Top-K.
+  for (uint64_t offset = cursor.offset; offset < cursor.end; ++offset) {
+    const auto& posting = postings.at(offset);
+    double score = 0.0;
+    addPostingContribution(score, posting, cursor.idf, k1,
+        normalizedLength(lengths.at(posting.document), b, average_length));
+    top.retain(posting.document, score);
+  }
+  return top.finish();
+}
+
+template <bool ReuseNormalization>
+std::vector<Bm25SearchResult> searchPostingWindows(
+    std::vector<PostingCursor> cursors, const std::vector<Bm25Posting>& postings,
+    const std::vector<uint32_t>& lengths, uint64_t limit,
+    double k1, double b, double average_length, std::span<const uint64_t> row_positions) {
+  constexpr size_t kDocumentWindow = 4096;
+  const size_t window_size = std::min(kDocumentWindow, lengths.size());
+  std::vector<double> scores(window_size);
+  std::vector<uint8_t> present(window_size);
+  std::vector<uint32_t> touched;
+  touched.reserve(window_size);
+  std::vector<double> normalized_lengths;
+  if constexpr (ReuseNormalization) {
+    normalized_lengths.resize(window_size);
+  }
+  PostingTopK top(limit, row_positions);
+  // Complete every matching term in the original iteration order. Fixed
+  // scratch holds one window and sorted postings skip empty document gaps.
+  while (!cursors.empty()) {
+    uint32_t begin = std::numeric_limits<uint32_t>::max();
+    for (const auto& cursor : cursors) {
+      begin = std::min(begin, postings.at(cursor.offset).document);
+    }
+    const uint64_t end = static_cast<uint64_t>(begin) + window_size;
+    for (auto& cursor : cursors) {
+      for (; cursor.offset < cursor.end; ++cursor.offset) {
+        const auto& posting = postings.at(cursor.offset);
+        if (posting.document >= end) break;
+        const uint32_t index = posting.document - begin;
+        if (!present[index]) {
+          present[index] = 1;
+          scores[index] = 0.0;
+          touched.push_back(index);
+          if constexpr (ReuseNormalization) {
+            normalized_lengths[index] = normalizedLength(lengths.at(posting.document), b, average_length);
+          }
+        }
+        double normalization;
+        if constexpr (ReuseNormalization) {
+          normalization = normalized_lengths[index];
+        } else {
+          normalization = normalizedLength(lengths.at(posting.document), b, average_length);
+        }
+        addPostingContribution(scores[index], posting, cursor.idf, k1, normalization);
+      }
+    }
+    for (const uint32_t index : touched) {
+      top.retain(begin + index, scores[index]);
+      present[index] = 0;
+    }
+    touched.clear();
+    // Stable compaction preserves the original term iteration order.
+    std::erase_if(cursors, [](const PostingCursor& cursor) {
+      return cursor.offset == cursor.end;
+    });
+  }
+  return top.finish();
+}
+
+void requireScoringParameters(double k1, double b) {
+  if (!std::isfinite(k1) || k1 <= 0 || !std::isfinite(b) || b < 0 || b > 1) {
+    throw std::invalid_argument("BM25 search parameters are outside safe bounds");
+  }
+}
+
+template <typename Visitor, typename Reserve>
+void visitUniqueQueryTerms(const std::vector<std::string>& tokens,
+    Visitor visit, Reserve reserve) {
+  if (tokens.size() == 1) {
+    visit(tokens.front());
+    return;
+  }
+  // Keep the original deduplication and iteration order. Changing to sorted
+  // terms would change document score bits for multi-term contributions.
+  std::unordered_set<std::string> unique(tokens.begin(), tokens.end());
+  reserve(unique.size());
+  for (const auto& term : unique) visit(term);
+}
+
+std::pair<double, double> corpusTermWeight(
+    const Bm25CorpusStats& corpus, const std::string& term) {
+  const double df = corpus.documentFrequency(term);
+  const double idf = std::log1p(
+      (corpus.documentCount() - df + 0.5) / (df + 0.5));
+  return {df, idf};
+}
+
+struct CorpusScoring final {
+  uint64_t document_count;
+  uint64_t total_document_length;
+  double average_length;
+  double k1;
+  double b;
+};
+
+std::span<const uint64_t> physicalRankKeys(
+    size_t document_count, std::span<const uint64_t> row_positions) {
+  if (row_positions.size() != document_count) {
+    throw std::runtime_error("BM25 row locator count differs from document count");
+  }
+  bool increasing = true;
+  for (size_t index = 0; index < row_positions.size(); ++index) {
+    if (row_positions[index] > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+      throw std::runtime_error("BM25 physical row position exceeds signed range");
+    }
+    if (index != 0 && row_positions[index - 1] >= row_positions[index]) {
+      increasing = false;
+    }
+  }
+  // The common ordered scan proves uniqueness without allocation. Legacy
+  // unordered locators are legal; a compact temporary sort (released before
+  // scoring) proves exact uniqueness without one hash-table node per row.
+  if (!increasing) {
+    std::vector<uint64_t> ordered(row_positions.begin(), row_positions.end());
+    std::sort(ordered.begin(), ordered.end());
+    if (std::adjacent_find(ordered.begin(), ordered.end()) != ordered.end()) {
+      throw std::runtime_error("BM25 row locators are not unique");
+    }
+  }
+  // A proven strictly increasing physical locator has exactly the ordinal
+  // ordering. Keep arbitrary legacy locators on the physical-key path.
+  return increasing ? std::span<const uint64_t>{} : row_positions;
+}
+
+template <typename VisitTerms>
+std::vector<Bm25SearchResult> searchWithWeights(
+    const std::vector<Bm25Segment::TermEntry>& dictionary,
+    const std::vector<Bm25Posting>& postings,
+    const std::vector<uint32_t>& lengths,
+    uint64_t segment_total_length,
+    const CorpusScoring& scoring,
+    bool query_empty,
+    uint64_t limit,
+    std::span<const uint64_t> row_positions,
+    VisitTerms visit_terms) {
+  if (limit == 0) {
+    throw std::invalid_argument("BM25 search parameters are outside safe bounds");
+  }
+  requireScoringParameters(scoring.k1, scoring.b);
+  if (lengths.empty() || query_empty) {
+    return {};
+  }
+  if (scoring.document_count < lengths.size() ||
+      scoring.total_document_length < segment_total_length) {
+    throw std::invalid_argument(
+        "BM25 corpus statistics contain fewer documents or tokens than the segment");
+  }
+  std::vector<PostingCursor> cursors;
+  const auto append = [&](const std::string& query, auto load_weight) {
+    auto term = std::lower_bound(
+        dictionary.begin(), dictionary.end(), query,
+        [](const Bm25Segment::TermEntry& entry, const std::string& value) {
+          return entry.term < value;
+        });
+    if (term == dictionary.end() || term->term != query) return;
+    const auto [df, idf] = load_weight();
+    if (df < term->posting_count || df > scoring.document_count) {
+      throw std::runtime_error(
+          "BM25 corpus statistics differ from the postings segment");
+    }
+    // A positive posting requires positive corpus token statistics, even
+    // when the generation's precomputed query weight has no local postings.
+    if (!std::isfinite(scoring.average_length) || scoring.average_length <= 0) {
+      throw std::runtime_error("BM25 matching postings require positive corpus token statistics");
+    }
+    cursors.push_back(PostingCursor{
+        term->posting_offset, term->posting_offset + term->posting_count, idf});
+  };
+  visit_terms(append, [&](size_t count) {
+    cursors.reserve(std::min(count, dictionary.size()));
+  });
+  if (cursors.empty()) return {};
+  if (cursors.size() == 1) {
+    return searchSinglePosting(cursors.front(), postings, lengths,
+        limit, scoring.k1, scoring.b, scoring.average_length, row_positions);
+  }
+  uint64_t matching_postings = 0;
+  for (const auto& cursor : cursors) matching_postings += cursor.end - cursor.offset;
+  // At least four contributions per possible document prove high overlap
+  // independently of distribution; only then reuse <=32 KiB normalization.
+  constexpr uint64_t kNormalizationReuseMultiplicity = 4;
+  if (matching_postings / lengths.size() >= kNormalizationReuseMultiplicity) {
+    return searchPostingWindows<true>(std::move(cursors), postings, lengths,
+        limit, scoring.k1, scoring.b, scoring.average_length, row_positions);
+  }
+  return searchPostingWindows<false>(std::move(cursors), postings, lengths,
+      limit, scoring.k1, scoring.b, scoring.average_length, row_positions);
+}
+
 struct Header final {
   uint64_t document_count;
   uint64_t term_count;
@@ -117,27 +391,39 @@ void Bm25SegmentBuilder::addDocument(std::string_view text) {
   if (document_lengths_.size() >= std::numeric_limits<uint32_t>::max()) {
     throw std::runtime_error("BM25 segment document count exceeds uint32 range");
   }
-  auto tokens = Bm25Analyzer::tokenize(text);
-  if (tokens.size() > std::numeric_limits<uint32_t>::max()) {
-    throw std::runtime_error("BM25 document token count exceeds uint32 range");
-  }
-  const uint32_t document = static_cast<uint32_t>(document_lengths_.size());
-  document_lengths_.push_back(static_cast<uint32_t>(tokens.size()));
-  std::unordered_map<std::string, uint32_t> frequencies;
-  for (auto& token : tokens) {
-    auto [entry, inserted] = frequencies.try_emplace(std::move(token), 0);
-    if (entry->second == std::numeric_limits<uint32_t>::max()) {
-      throw std::runtime_error("BM25 term frequency exceeds uint32 range");
+  struct DocumentTerms {
+    uint32_t token_count{0};
+    uint64_t token_bytes{0};
+    std::unordered_map<std::string, uint32_t> frequencies;
+  } staged;
+  // Stage only distinct terms and their counts, rather than retaining every
+  // token occurrence until the document finishes. Validation failures leave
+  // all previously committed document ordinals and postings unchanged.
+  Bm25Analyzer::visitTokens(text, [&staged](std::string&& token) {
+    if (staged.token_count == std::numeric_limits<uint32_t>::max()) {
+      throw std::runtime_error("BM25 document token count exceeds uint32 range");
     }
-    ++entry->second;
+    ++staged.token_count;
+    // try_emplace consumes the token only when a distinct term is inserted.
+    // On a duplicate it leaves the reusable tokenizer string untouched.
+    auto [entry, inserted] = staged.frequencies.try_emplace(std::move(token), 0);
+    ++entry->second;  // The checked total token count also bounds frequency.
     if (inserted) {
-      token_bytes_ = checkedAdd(token_bytes_, entry->first.size(), "tokens");
+      staged.token_bytes =
+          checkedAdd(staged.token_bytes, entry->first.size(), "tokens");
     }
+  });
+  const auto next_token_bytes = checkedAdd(token_bytes_, staged.token_bytes, "tokens");
+  const auto next_posting_count =
+      checkedAdd(posting_count_, staged.frequencies.size(), "posting count");
+
+  const uint32_t document = static_cast<uint32_t>(document_lengths_.size());
+  document_lengths_.push_back(staged.token_count);
+  for (const auto& [term, frequency] : staged.frequencies) {
+    postings_[term].push_back({document, frequency});
   }
-  for (auto& [term, frequency] : frequencies) {
-    postings_[std::move(term)].push_back({document, frequency});
-    posting_count_ = checkedAdd(posting_count_, 1, "posting count");
-  }
+  token_bytes_ = next_token_bytes;
+  posting_count_ = next_posting_count;
 }
 
 void Bm25SegmentBuilder::write(const std::string& path) const {
@@ -275,14 +561,22 @@ Bm25Segment Bm25Segment::load(
     throw std::runtime_error("BM25 segment resident-size declaration is invalid");
   }
   result.postings_.reserve(header.posting_count);
-  for (uint64_t index = 0; index < header.posting_count; ++index) {
-    Bm25Posting posting{readU32(input, "posting document"),
-                        readU32(input, "posting frequency")};
-    if (posting.document >= header.document_count ||
-        posting.term_frequency == 0) {
-      throw std::runtime_error("BM25 posting value is invalid");
+  // Verify the writer's existing posting-order contract while reading
+  // each list. Without this proof a document-at-a-time merge cannot safely
+  // combine all contributions. Never silently reorder legacy input.
+  for (const auto& term : result.terms_) {
+    uint32_t previous_document = 0;
+    for (uint64_t index = 0; index < term.posting_count; ++index) {
+      Bm25Posting posting{readU32(input, "posting document"),
+                          readU32(input, "posting frequency")};
+      if (posting.document >= header.document_count ||
+          posting.term_frequency == 0 ||
+          (index != 0 && posting.document <= previous_document)) {
+        throw std::runtime_error("BM25 posting value or order is invalid");
+      }
+      previous_document = posting.document;
+      result.postings_.push_back(posting);
     }
-    result.postings_.push_back(posting);
   }
   if (input.peek() != std::char_traits<char>::eof()) {
     throw std::runtime_error("BM25 segment contains trailing bytes");
@@ -304,89 +598,89 @@ std::vector<Bm25SearchResult> Bm25Segment::search(
     double k1,
     double b,
     const Bm25CorpusStats& corpus_stats) const {
-  if (limit == 0 || !std::isfinite(k1) || k1 <= 0 ||
-      !std::isfinite(b) || b < 0 || b > 1) {
-    throw std::invalid_argument("BM25 search parameters are outside safe bounds");
+  return searchRanked(query_tokens, limit, k1, b, corpus_stats, {});
+}
+
+Bm25PreparedQuery Bm25PreparedQuery::prepare(
+    const std::vector<std::string>& query_tokens,
+    double k1,
+    double b,
+    std::shared_ptr<const Bm25CorpusStats> corpus_stats) {
+  requireScoringParameters(k1, b);
+  if (!corpus_stats) {
+    throw std::invalid_argument("BM25 prepared query requires retained corpus statistics");
   }
-  if (document_lengths_.empty() || query_tokens.empty()) {
-    return {};
-  }
-  if (corpus_stats.documentCount() < document_lengths_.size() ||
-      corpus_stats.totalDocumentLength() < total_document_length_) {
-    throw std::invalid_argument(
-        "BM25 corpus statistics contain fewer documents or tokens than the segment");
-  }
-  const double average_length = corpus_stats.averageDocumentLength();
-  std::unordered_map<uint32_t, double> scores;
-  std::unordered_set<std::string> unique_terms(query_tokens.begin(), query_tokens.end());
-  for (const auto& query : unique_terms) {
-    auto term = std::lower_bound(
-        terms_.begin(), terms_.end(), query,
-        [](const TermEntry& entry, const std::string& value) {
-          return entry.term < value;
-        });
-    if (term == terms_.end() || term->term != query) {
-      continue;
-    }
-    const double document_frequency = corpus_stats.documentFrequency(query);
-    if (document_frequency < term->posting_count ||
-        document_frequency > corpus_stats.documentCount()) {
-      throw std::runtime_error(
-          "BM25 corpus statistics differ from the postings segment");
-    }
-    // Empty documents legitimately make the generation average smaller than
-    // one. A positive posting requires a positive, finite average; an all-empty
-    // generation has no matching postings and remains a legal empty result.
-    if (!std::isfinite(average_length) || average_length <= 0) {
-      throw std::runtime_error("BM25 matching postings require positive corpus token statistics");
-    }
-    const double idf = std::log1p(
-        (corpus_stats.documentCount() - document_frequency + 0.5) /
-        (document_frequency + 0.5));
-    for (uint64_t index = 0; index < term->posting_count; ++index) {
-      const auto& posting = postings_.at(term->posting_offset + index);
-      const double frequency = posting.term_frequency;
-      const double length = document_lengths_.at(posting.document);
-      const double normalization = 1.0 - b + b * length / average_length;
-      // Divide numerator and denominator by k1 when it is large. This preserves
-      // the original BM25 formula without finite k1 overflowing both to infinity.
-      const double factor = k1 >= 1.0
-          ? frequency * (1.0 + 1.0 / k1) / (frequency / k1 + normalization)
-          : frequency * (k1 + 1.0) / (frequency + k1 * normalization);
-      auto& score = scores[posting.document];
-      score += idf * factor;
-      if (!std::isfinite(score)) {
-        throw std::runtime_error("BM25 score is not finite");
-      }
-    }
-  }
-  auto worse = [](const Bm25SearchResult& left, const Bm25SearchResult& right) {
-    return left.score > right.score ||
-        (left.score == right.score && left.document < right.document);
-  };
-  std::priority_queue<
-      Bm25SearchResult, std::vector<Bm25SearchResult>, decltype(worse)> top(worse);
-  for (const auto& [document, score] : scores) {
-    Bm25SearchResult candidate{document, score};
-    if (top.size() < limit) {
-      top.push(candidate);
-    } else if (score > top.top().score ||
-               (score == top.top().score && document < top.top().document)) {
-      top.pop();
-      top.push(candidate);
-    }
-  }
-  std::vector<Bm25SearchResult> result;
-  result.reserve(top.size());
-  while (!top.empty()) {
-    result.push_back(top.top());
-    top.pop();
-  }
-  std::sort(result.begin(), result.end(), [](const auto& left, const auto& right) {
-    return left.score > right.score ||
-        (left.score == right.score && left.document < right.document);
+  Bm25PreparedQuery query;
+  query.corpus_ = std::move(corpus_stats);
+  query.document_count_ = query.corpus_->documentCount();
+  query.total_document_length_ = query.corpus_->totalDocumentLength();
+  query.average_length_ = query.document_count_ == 0 ? 0.0 : query.corpus_->averageDocumentLength();
+  query.k1_ = k1;
+  query.b_ = b;
+  visitUniqueQueryTerms(query_tokens, [&](const std::string& term) {
+    query.terms_.push_back(Term{term, std::nullopt});
+  }, [&](size_t count) {
+    query.terms_.reserve(count);
   });
-  return result;
+  return query;
+}
+
+std::vector<Bm25SearchResult> Bm25Segment::searchPhysicalRows(
+    const std::vector<std::string>& query_tokens,
+    uint64_t limit,
+    double k1,
+    double b,
+    const Bm25CorpusStats& corpus_stats,
+    std::span<const uint64_t> row_positions) const {
+  return searchRanked(query_tokens, limit, k1, b, corpus_stats,
+      physicalRankKeys(document_lengths_.size(), row_positions));
+}
+
+std::vector<Bm25SearchResult> Bm25Segment::searchPhysicalRows(
+    Bm25PreparedQuery& query,
+    uint64_t limit,
+    std::span<const uint64_t> row_positions) const {
+  if (!query.corpus_) {
+    throw std::invalid_argument("BM25 prepared query has no retained corpus statistics");
+  }
+  const auto keys = physicalRankKeys(document_lengths_.size(), row_positions);
+  return searchWithWeights(terms_, postings_, document_lengths_, total_document_length_,
+      CorpusScoring{query.document_count_, query.total_document_length_,
+          query.average_length_, query.k1_, query.b_},
+      query.terms_.empty(), limit, keys,
+      [&](auto append, auto reserve) {
+        reserve(query.terms_.size());
+        for (auto& term : query.terms_) {
+          append(term.text, [&] {
+            if (!term.weight) {
+              // Only a segment containing this term requires the corpus
+              // lookup. No absent-only query pays a full dictionary scan.
+              const auto [df, idf] = corpusTermWeight(*query.corpus_, term.text);
+              term.weight.emplace(Bm25PreparedQuery::TermWeight{df, idf});
+            }
+            return *term.weight;
+          });
+        }
+      });
+}
+
+std::vector<Bm25SearchResult> Bm25Segment::searchRanked(
+    const std::vector<std::string>& query_tokens,
+    uint64_t limit,
+    double k1,
+    double b,
+    const Bm25CorpusStats& corpus_stats,
+    std::span<const uint64_t> row_positions) const {
+  // Retain lazy corpus lookup for one source object (including absent terms).
+  return searchWithWeights(terms_, postings_, document_lengths_, total_document_length_,
+      CorpusScoring{corpus_stats.documentCount(), corpus_stats.totalDocumentLength(),
+          corpus_stats.documentCount() == 0 ? 0.0 : corpus_stats.averageDocumentLength(), k1, b},
+      query_tokens.empty(), limit, row_positions,
+      [&](auto append, auto reserve) {
+        visitUniqueQueryTerms(query_tokens, [&](const std::string& term) {
+          append(term, [&] { return corpusTermWeight(corpus_stats, term); });
+        }, reserve);
+      });
 }
 
 uint64_t Bm25Segment::documentCount() const {

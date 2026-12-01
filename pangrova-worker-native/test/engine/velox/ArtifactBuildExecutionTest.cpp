@@ -172,15 +172,21 @@ TEST_F(ArtifactBuildExecutionTest, BuildsImmutableHnswAndIvfPqWorkPages) {
           vector::DistanceMetric::INNER_PRODUCT}) {
       pangrova::test::TestTempDirectory directory;
       facebook::velox::test::VectorMaker maker(pool_.get());
-      auto input = maker.rowVector(
+      auto first = maker.rowVector(
           {std::string(kPhysicalRowPositionColumnName), "embedding"},
-          {maker.flatVector<int64_t>({10, 20, 30, 40}),
-           maker.arrayVector<float>({{1.0F, 0.0F, 0.0F, 0.0F},
-                                     {0.0F, 1.0F, 0.0F, 0.0F},
-                                     {0.0F, 0.0F, 1.0F, 0.0F},
-                                     {0.0F, 0.0F, 0.0F, 1.0F}})});
+          {maker.flatVector<int64_t>({10}),
+           maker.arrayVector<float>({{1.0F, 0.0F, 0.0F, 0.0F}})});
+      auto second = maker.rowVector(
+          {std::string(kPhysicalRowPositionColumnName), "embedding"},
+          {maker.flatVector<int64_t>({20, 30}),
+           maker.arrayVector<float>({{0.0F, 1.0F, 0.0F, 0.0F},
+                                     {0.0F, 0.0F, 1.0F, 0.0F}})});
+      auto third = maker.rowVector(
+          {std::string(kPhysicalRowPositionColumnName), "embedding"},
+          {maker.flatVector<int64_t>({40}),
+           maker.arrayVector<float>({{0.0F, 0.0F, 0.0F, 1.0F}})});
       auto values = std::make_shared<facebook::velox::core::ValuesNode>(
-          "artifact-values", std::vector<facebook::velox::RowVectorPtr>{input},
+          "artifact-values", std::vector<facebook::velox::RowVectorPtr>{first, second, third},
           true);
 
       ArtifactBuildConfig config;
@@ -242,6 +248,8 @@ TEST_F(ArtifactBuildExecutionTest, BuildsImmutableHnswAndIvfPqWorkPages) {
                 hnsw ? "HNSW_GRAPH" : "IVF_PQ_INDEX");
       EXPECT_EQ(report->outputs(1).object_role(), "RAW_VECTORS");
       EXPECT_EQ(report->outputs(2).object_role(), "ROW_LOCATORS");
+      EXPECT_GE(report->usage().peak_native_memory_bytes(), 4 * 4 * sizeof(float));
+      EXPECT_LE(report->usage().peak_native_memory_bytes(), config.task.max_input_bytes);
       EXPECT_EQ(artifact::RowLocatorSidecar::readPhysicalRowPositions(
                     report->outputs(2).opaque_uri(), 4),
                 (std::vector<uint64_t>{10, 20, 30, 40}));
@@ -271,14 +279,18 @@ TEST_F(ArtifactBuildExecutionTest, BuildsImmutableGeneratedValuesAndLocators) {
         : "source-file-9";
     pangrova::test::TestTempDirectory directory;
     facebook::velox::test::VectorMaker maker(pool_.get());
-    auto input = maker.rowVector(
+    auto first = maker.rowVector(
         {std::string(kPhysicalRowPositionColumnName), "generated_value"},
-        {maker.flatVector<int64_t>({3, 8}),
-         maker.arrayVector<float>({{1.0F, 2.0F}, {3.0F, 4.0F}})});
-    input->childAt(1)->setNull(0, validity[0] == 0);
-    input->childAt(1)->setNull(1, validity[1] == 0);
+        {maker.flatVector<int64_t>({3}),
+         maker.arrayVector<float>({{1.0F, 2.0F}})});
+    auto second = maker.rowVector(
+        {std::string(kPhysicalRowPositionColumnName), "generated_value"},
+        {maker.flatVector<int64_t>({8}),
+         maker.arrayVector<float>({{3.0F, 4.0F}})});
+    first->childAt(1)->setNull(0, validity[0] == 0);
+    second->childAt(1)->setNull(0, validity[1] == 0);
     auto values = std::make_shared<facebook::velox::core::ValuesNode>(
-        "generated-values", std::vector<facebook::velox::RowVectorPtr>{input},
+        "generated-values", std::vector<facebook::velox::RowVectorPtr>{first, second},
         true);
 
     ArtifactBuildConfig config;
@@ -365,6 +377,8 @@ TEST_F(ArtifactBuildExecutionTest, BuildsImmutableGeneratedValuesAndLocators) {
                   report->outputs(1).opaque_uri(), 2),
               (std::vector<uint64_t>{3, 8}));
     EXPECT_EQ(report->report_checksum().digest().size(), 32);
+    EXPECT_GE(report->usage().peak_native_memory_bytes(), 2 * 2 * sizeof(float));
+    EXPECT_LE(report->usage().peak_native_memory_bytes(), config.task.max_input_bytes);
   }
 }
 

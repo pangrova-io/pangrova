@@ -10,6 +10,7 @@
 #include <charconv>
 #include <future>
 #include <iostream>
+#include <thread>
 #include <vector>
 
 namespace pb = pangrova::protocol::v2;
@@ -50,8 +51,10 @@ pb::TaskRequest fixture(std::string endpoint, bool pathStyle, std::string name, 
     uint64_t size, std::string token = "fixture-sts",
     pb::OssExecutionSettings::AddressingMode mode = pb::OssExecutionSettings::ADDRESSING_MODE_UNSPECIFIED) {
   pb::TaskRequest task;
-  task.set_deadline_epoch_ms(std::chrono::duration_cast<std::chrono::milliseconds>(
-      (std::chrono::system_clock::now() + 2min).time_since_epoch()).count());
+  // All fixture splits that share one TaskObjectReadBudget are one task.
+  static const auto admittedDeadline = std::chrono::duration_cast<std::chrono::milliseconds>(
+      (std::chrono::system_clock::now() + 2min).time_since_epoch()).count();
+  task.set_deadline_epoch_ms(admittedDeadline);
   task.mutable_security()->set_tenant_id("tenant");
   auto& split = *task.add_splits();
   auto& storage = *task.add_worker_local_storage_bindings();
@@ -131,6 +134,34 @@ int main(int argc, char** argv) {
     return fixture(endpoint, true, std::move(name), "version+/=7", kSize);
   };
   const std::string_view operation = argc == 4 ? argv[3] : "";
+  // No provider factory (and therefore no signing) may be entered for
+  // an expired task or a revoked credential generation.
+  auto openingTask = original("valid");
+  auto openingBudget = std::make_shared<TaskObjectReadBudget>(4);
+  auto openingLease = std::make_shared<StorageReadLease>(openingBudget, Clock::now() + 10s, 1, 4);
+  auto checkOpen = [&](RangeStatus expected) {
+    bool entered = false;
+    try {
+      (void)ScopedVersionReadLease::open(openingTask, 0, openingLease,
+          [&](const auto&, const auto&, const auto&) -> std::unique_ptr<ScopedObjectVersionReader> {
+            entered = true;
+            throw std::logic_error("Invalid opening reached provider");
+          });
+    } catch (const ScopedRangeReadError& error) {
+      return !entered && error.status() == expected && openingBudget->activeReads() == 0;
+    }
+    return false;
+  };
+  const auto liveDeadline = openingTask.deadline_epoch_ms();
+  openingTask.set_deadline_epoch_ms(1);
+  if (!checkOpen(RangeStatus::DEADLINE)) return 41;
+  openingTask.set_deadline_epoch_ms(liveDeadline);
+  if (!rejected([&] { (void)make(openingTask, openingLease); })) return 43;
+  // A distinct task may be revoked; the expired task cannot be renewed.
+  openingBudget = std::make_shared<TaskObjectReadBudget>(4);
+  openingLease = std::make_shared<StorageReadLease>(openingBudget, Clock::now() + 10s, 1, 4);
+  openingLease->revokeAndDrain();
+  if (!checkOpen(RangeStatus::REVOKED)) return 42;
   if (operation == "lifecycle" || operation == "task-cancel"
       || operation == "cname-lifecycle" || operation == "cname-task-cancel") {
     const bool cancel_task = operation.ends_with("task-cancel");
@@ -282,11 +313,17 @@ int main(int argc, char** argv) {
       || dst != std::array<uint8_t,4>{'n','e','w','!'}) return 32;
   if (historical.readAt(0, dst, deadline()) != RangeStatus::OK
       || dst != std::array<uint8_t,4>{'o','l','d','!'}) return 33;
-  auto past = fixture(endpoint, true, "expired-task", "old", 4);
-  past.set_deadline_epoch_ms(1);
+  auto expiring = fixture(endpoint, true, "expired-task", "old", 4);
+  const auto expires = std::chrono::system_clock::now() + 1s;
+  expiring.set_deadline_epoch_ms(std::chrono::duration_cast<std::chrono::milliseconds>(
+      expires.time_since_epoch()).count());
+  auto expiringBudget = std::make_shared<TaskObjectReadBudget>(4);
+  auto expiringLease = std::make_shared<StorageReadLease>(expiringBudget, Clock::now() + 10s, 1, 4);
+  auto expiredReader = make(expiring, expiringLease);
+  std::this_thread::sleep_until(expires);
   const auto before = budget->requestedBytes();
-  if (make(past, lease).readAt(0, dst, deadline()) != RangeStatus::DEADLINE
-      || budget->requestedBytes() != before) return 16;
+  if (expiredReader.readAt(0, dst, deadline()) != RangeStatus::DEADLINE
+      || expiringBudget->requestedBytes() != 0 || budget->requestedBytes() != before) return 16;
   auto object = make(original("unused"), lease);
   if (object.readAt(kSize, {}, deadline()) != RangeStatus::OK
       || object.readAt(kSize-3, dst, deadline()) != RangeStatus::INVALID_RANGE

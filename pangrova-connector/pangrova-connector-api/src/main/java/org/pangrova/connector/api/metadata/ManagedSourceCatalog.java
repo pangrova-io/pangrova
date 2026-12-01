@@ -26,6 +26,11 @@ public interface ManagedSourceCatalog {
         throw new UnsupportedOperationException("Unpublished source schema evolution is unsupported");
     }
 
+    /** Retains an exact requested schema transition; neither prepares nor publishes a physical manifest. */
+    default void recordSchemaEvolutionIntent(SourceSchemaEvolutionIntent intent) {
+        throw new UnsupportedOperationException("Managed source schema evolution intent is unsupported");
+    }
+
     /** Metadata only; the connector must supply actual exact-version Native observation before calling. */
     default void registerExternal(ExternalSourceRegistration registration) {
         throw new UnsupportedOperationException("External source registration is unsupported");
@@ -59,6 +64,23 @@ public interface ManagedSourceCatalog {
         throw new UnsupportedOperationException("Managed source durable holds are unsupported");
     }
 
+    /** Holds the exact immutable accepted membership, not a lookup by a mutable table incarnation/name. */
+    default SourceSnapshot pinRetainedSnapshot(SourceTableKey key, SourceRetentionIdentity identity,
+            org.pangrova.connector.api.index.SnapshotPinOwner owner) {
+        throw new UnsupportedOperationException("Exact accepted-publication holds are unsupported");
+    }
+
+    default SourceSnapshot validateRetainedSnapshot(SourceTableKey key, SourceRetentionIdentity identity,
+            org.pangrova.connector.api.index.SnapshotPinOwner owner) {
+        throw new UnsupportedOperationException("Exact accepted-publication holds are unsupported");
+    }
+
+    /** Terminally releases only the selected historical accepted membership, even after a same-name replacement. */
+    default void unpinRetainedSnapshot(SourceTableKey key, SourceRetentionIdentity identity,
+            org.pangrova.connector.api.index.SnapshotPinOwner owner) {
+        throw new UnsupportedOperationException("Exact accepted-publication holds are unsupported");
+    }
+
     /** Returns the exact current accepted identity only for a qualified, already activated epoch. */
     default Optional<org.pangrova.connector.api.metadata.table.RetainedLogicalRowIdentity>
             retainedLogicalRowIdentity(SourceTableState base) {
@@ -87,6 +109,12 @@ public interface ManagedSourceCatalog {
     void registerObjects(SourcePublicationReservation reservation, PreparedSourcePublication publication,
             SourceObjectPage page);
 
+    /** Registers a page only from its exact previously joined SDK response and original issuance. */
+    default void registerJoinedObjects(SourcePublicationReservation reservation, PreparedSourcePublication publication,
+            SourceObjectPage page, SourcePrepareInvocation invocation, byte[] joinedResponse) {
+        throw new UnsupportedOperationException("Exact joined source registration is unsupported");
+    }
+
     /** Atomically accepts the prepared manifest, advances the head and commits the exact redo journal. */
     SourceSnapshot accept(SourcePublicationReservation reservation, PreparedSourcePublication publication,
             SourceTableState next);
@@ -100,6 +128,12 @@ public interface ManagedSourceCatalog {
 
     /** Acknowledges actual joined idempotent storage deletion of the exact reserved batch. */
     void completeCleanup(SourcePublicationReservation reservation, SourceCleanupBatch batch);
+
+    /** Requires joined exact provider observations in addition to the original typed retirement grant. */
+    default void completeExactCleanup(SourcePublicationReservation reservation, SourceCleanupBatch batch,
+            SourceCleanupAbsenceProof proof) {
+        throw new UnsupportedOperationException("Exact source absence acknowledgement is unavailable");
+    }
 
     /** Establishes an exact unpublished barrier; retained objects remain held until producer drain is proved. */
     DistributedWriteAbortReceipt abort(SourcePublicationReservation reservation);

@@ -50,6 +50,18 @@ class PaimonSharedObjectFileIOTest {
         assertThat(owner.store.heads).isEqualTo(1);
         assertThatThrownBy(io::close).hasMessageContaining("active streams");
         assertThat(owner.closes).isZero();
+        assertThatThrownBy(() -> io.newInputStream(path(owner, "schema"))).hasMessageContaining("draining");
+        assertThatThrownBy(() -> io.getFileStatus(path(owner, "schema"))).hasMessageContaining("draining");
+        assertThatThrownBy(() -> io.listFilesIterative(path(owner, ""), true)).hasMessageContaining("draining");
+        assertThatThrownBy(() -> io.tryToWriteAtomic(path(owner, "other"), "value")).hasMessageContaining("draining");
+        assertThat(owner.store.heads).isEqualTo(1);
+        assertThat(owner.store.lists).isZero();
+        assertThat(owner.store.createCalls).isZero();
+        // The existing stream retains its original lease and version, even
+        // when another bounded range must be opened after admission closes.
+        read.seek(0);
+        assertThat(read.readAllBytes()).containsExactly(1, 2, 3, 4, 5);
+        assertThat(owner.store.ranges).containsExactly("first:0:5", "first:3:2", "first:0:5");
         read.close();
         io.close();
         io.close();
@@ -68,9 +80,48 @@ class PaimonSharedObjectFileIOTest {
         assertThatThrownBy(read::close).hasMessageContaining("uncertain close");
         assertThatThrownBy(io::close).hasMessageContaining("active streams");
         assertThat(owner.closes).isZero();
+        assertThatThrownBy(() -> io.newInputStream(path(owner, "schema"))).hasMessageContaining("draining");
         read.close();
         io.close();
         assertThat(owner.closes).isEqualTo(1);
+    }
+
+    @Test
+    void concurrentRetirementRetriesDoNotReadmitOrCloseOwnedProviderTwice() throws Exception {
+        var owner = new Owner(StorageType.OSS, false);
+        owner.store.replace("schema", "original", new byte[]{3, 4});
+        var io = fileIO(owner, 8);
+        var executor = java.util.concurrent.Executors.newFixedThreadPool(2);
+        try (var read = io.newInputStream(path(owner, "schema"))) {
+            var retirement = executor.submit(() ->
+                    assertThatThrownBy(io::close).hasMessageContaining("active streams"));
+            retirement.get(5, java.util.concurrent.TimeUnit.SECONDS);
+            var rejected = executor.submit(() ->
+                    assertThatThrownBy(() -> io.newInputStream(path(owner, "schema"))).hasMessageContaining("draining"));
+            rejected.get(5, java.util.concurrent.TimeUnit.SECONDS);
+            assertThat(read.readAllBytes()).containsExactly(3, 4);
+            assertThat(owner.closes).isZero();
+        } finally {
+            executor.shutdown();
+            assertThat(executor.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+        }
+        var closePool = java.util.concurrent.Executors.newFixedThreadPool(2);
+        var barrier = new java.util.concurrent.CyclicBarrier(2);
+        try {
+            java.util.concurrent.Callable<Void> finish = () -> {
+                barrier.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                io.close();
+                return null;
+            };
+            var first = closePool.submit(finish);
+            var second = closePool.submit(finish);
+            first.get(5, java.util.concurrent.TimeUnit.SECONDS);
+            second.get(5, java.util.concurrent.TimeUnit.SECONDS);
+            assertThat(owner.closes).isEqualTo(1);
+            assertThatThrownBy(() -> io.newInputStream(path(owner, "schema"))).hasMessageContaining("closed");
+        } finally {
+            closePool.shutdownNow();
+        }
     }
 
     @Test
@@ -153,7 +204,9 @@ class PaimonSharedObjectFileIOTest {
         var io = fileIO(owner, 8);
         assertThatThrownBy(io::close).hasMessageContaining("retirement failed");
         assertThatThrownBy(io::close).hasMessageContaining("retirement failed");
+        assertThatThrownBy(() -> io.newInputStream(path(owner, "schema"))).hasMessageContaining("retirement failed");
         assertThat(owner.closes).isEqualTo(1);
+        assertThat(owner.store.heads).isZero();
     }
 
     @Test
@@ -243,13 +296,30 @@ class PaimonSharedObjectFileIOTest {
             var sdkPath = java.nio.file.Path.of(selected.next().uri());
             String key = java.nio.file.Path.of(table.location().toString()).relativize(sdkPath).toString();
             byte[] source = java.nio.file.Files.readAllBytes(sdkPath);
-            var slot = writer.reserve(rootUri + "/" + key, source.length,
-                    org.pangrova.common.crypto.Sha256Digests.sha256Hex(source));
+            String uri = rootUri + "/" + key;
+            String sha = org.pangrova.common.crypto.Sha256Digests.sha256Hex(source);
+            int reserved = journal.slots.size();
+            int started = journal.started.size();
+            int puts = owner.store.reservedPuts;
+            owner.store.reservedPutSupported = false;
+            assertThatThrownBy(() -> writer.reserve(uri, source.length, sha))
+                    .isInstanceOf(UnsupportedOperationException.class);
+            assertThat(journal.slots).hasSize(reserved);
+            owner.store.reservedPutSupported = true;
+            var slot = writer.reserve(uri, source.length, sha);
+            owner.store.reservedPutSupported = false;
+            assertThatThrownBy(() -> writer.submit(slot, new ByteArrayInputStream(source)))
+                    .isInstanceOf(UnsupportedOperationException.class);
+            assertThat(journal.started).hasSize(started);
+            assertThat(owner.store.reservedPuts).isEqualTo(puts);
+            owner.store.reservedPutSupported = true;
             writer.submit(slot, new ByteArrayInputStream(source));
             owner.store.replace(key, java.util.UUID.randomUUID().toString(), new byte[source.length]);
-            // Verify using a newly constructed writer exactly as if restarted, with the original provider ACK.
+            // A recovered read-only adapter is sufficient for the already acknowledged exact version.
+            owner.store.reservedPutSupported = false;
             var restart = new PaimonReservedObjectWriter(plan, journal, owner.store, location);
             var verified = restart.verify(slot);
+            owner.store.reservedPutSupported = true;
             assertThat(verified.sha256()).isEqualTo(slot.sha256());
             receipts.put(slot.uri(), new PaimonRetainedObjects.Member(slot.scope(), journal.observed(slot), slot.sha256()));
         }
@@ -406,6 +476,29 @@ class PaimonSharedObjectFileIOTest {
             assertThat(owner.store.createCalls).isZero();
             assertThat(owner.store.exactStats).isGreaterThanOrEqualTo(expected);
             assertThat(owner.store.ranges).isNotEmpty().allMatch(r -> r.startsWith("old-"));
+            requireHistoricalDrain(io, owner, resolved.receipts().stream()
+                    .filter(r -> r.uri().endsWith(".parquet")).findFirst().orElseThrow().uri());
+        }
+        assertThat(owner.closes).isEqualTo(1);
+    }
+
+    private static void requireHistoricalDrain(PaimonSharedObjectFileIO io, Owner owner, String parquet)
+            throws Exception {
+        // A real official Paimon SDK-produced Parquet file, whose current key
+        // already contains different same-length bytes. Its retained reader
+        // may finish; no new exact receipt or provider scope can be admitted.
+        var path = new Path(parquet);
+        try (var existing = io.newInputStream(path)) {
+            assertThat(existing.readNBytes(4)).containsExactly((byte) 'P', (byte) 'A', (byte) 'R', (byte) '1');
+            assertThatThrownBy(io::close).hasMessageContaining("active streams");
+            int stats = owner.store.exactStats;
+            assertThatThrownBy(() -> io.newInputStream(path)).hasMessageContaining("draining");
+            assertThatThrownBy(() -> io.getFileStatus(path)).hasMessageContaining("draining");
+            assertThat(owner.store.exactStats).isEqualTo(stats);
+            existing.seek(0);
+            assertThat(existing.readNBytes(4)).containsExactly((byte) 'P', (byte) 'A', (byte) 'R', (byte) '1');
+            assertThat(owner.store.ranges).allMatch(range -> range.startsWith("old-"));
+            assertThat(owner.closes).isZero();
         }
     }
 
@@ -515,6 +608,7 @@ class PaimonSharedObjectFileIOTest {
         int heads;
         int createCalls;
         int reservedPuts;
+        boolean reservedPutSupported = true;
         boolean losePutReply;
         private boolean failCloseOnce;
 
@@ -558,6 +652,14 @@ class PaimonSharedObjectFileIOTest {
             throw new AssertionError("Mutable range path must not be used");
         }
         @Override public boolean supportsExactVersionReads() { return true; }
+        @Override public boolean supportsReservedPut(ObjectLocation location) {
+            return reservedPutSupported && location.profile().type() == type;
+        }
+        @Override public ExactObjectRevision.Target requireReservedPutTarget(ObjectLocation location, String path,
+                long size) {
+            if (!supportsReservedPut(location)) throw new UnsupportedOperationException();
+            return location.exactTarget(path, size);
+        }
         @Override public InputStream openExactVersionRange(ObjectLocation location, FileStat admitted,
                 long offset, long length) {
             throw new AssertionError("Untyped historical range must not be used");
@@ -570,6 +672,9 @@ class PaimonSharedObjectFileIOTest {
                 throw new PangrovaException(PangrovaErrorCode.FILE_OBJECT_NOT_FOUND, "missing retained version");
             }
             return prior;
+        }
+        @Override public FileStat statReservedRevision(ObjectLocation location, ExactObjectRevision admitted) {
+            return statRevision(location, admitted);
         }
         @Override public InputStream openRevisionRange(ObjectLocation location, ExactObjectRevision admitted,
                 long offset, long length) {

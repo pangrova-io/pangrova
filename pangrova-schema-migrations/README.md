@@ -63,3 +63,176 @@ read roots and freezes the irreversible reader drain ledger. Recovery checks
 the retained exact roots before reusing a cached drain confirmation. Missing
 pre-upgrade issuance is not reconstructed from expiry, journal absence or a
 logical terminal event; it remains held. This enables no physical deletion.
+
+V186 retains the qualified typed source cleanup's original ordered immutable
+revision and byte receipt together with each joined provider exact absence
+observation. New typed deletion completion requires the complete evidence in
+the same transaction. Pre-upgrade completed batches remain historically
+unqualified; no absence receipt is fabricated for them.
+
+V188 adds the immutable, owner-scoped retry key digest and opening lifetime to
+new keyed SQL sessions. The existing revision-zero row is the exact open receipt;
+the fixed-size scope index is derived from length-framed owner bytes and the
+key digest. Legacy unkeyed sessions remain unchanged, and terminal receipts are
+retained without reopening a session. The internal authority can also recover an
+active head or a specific accepted assignment receipt. No authentication or
+public client session route is enabled by this migration.
+
+V189 retains exact, owner-fenced requested published source schema transitions
+from the current accepted base. The first cohort is a proposed top-level column
+rename with its specified field ID and distinct target definition/schema digest.
+This append-only intent does not publish, authorize or pin a physical object.
+Actual Native field-ID/manifest/object proof, producer drain and atomic target
+publication remain required; old accepted publication bytes are unchanged.
+
+V190 bounds active SQL sessions by owner and tenant and records an immutable
+replay horizon for newly keyed open receipts. Existing legacy receipts retain
+their original semantics; expiry does not delete history or reopen sessions.
+
+V191 reserves a private pre-issuance exact source closure cohort. It retains
+original physical object receipts once, references inherited accepted receipts
+without rewriting them, and gates acceptance on a sealed manifest and complete
+data dependency membership tied to the original joined producer ACK. Existing
+publications are not backfilled. The private contract requires a qualified
+Native producer before activation; it grants no physical cleanup authority.
+
+V192 adds private physical object slots to the existing write commit journal.
+A slot is reserved before the original write, preserves the original provider
+acknowledgement, and requires exact verification before it can be considered
+complete. Unknown writes are not retried or deleted. This does not enable a
+public Iceberg commit route or grant cleanup authority.
+
+V193 preserves immutable private metadata qualification of a complete retained
+source vector and purpose-isolated preparatory leases. Existing reads remain
+PUBLIC. Private leases cannot become ACTIVE; complete ordinary query
+retirement is required before source release. No historical backfill or public
+activation is performed.
+
+V194 keeps an immutable private Iceberg catalog publication linked to the
+existing commit journal and original verified physical object receipts. The
+same PostgreSQL transaction advances the exact current SDK-compatible metadata
+pointer and records the accepted publication. Historical replay does not rewind
+the pointer. This does not activate a public Native write or cleanup route.
+
+V195 preserves original accepted source owner pins and their irreversible
+terminal release tombstones. New pins must identify an accepted membership and
+exact owner; a retained historical manifest/schema identity cannot change once
+any pin or tombstone refers to it. Release does not authorize physical cleanup,
+and obsolete or unqualified evidence is not backfilled or reinterpreted.
+
+V196 permits the private Iceberg publication authority to adopt original
+versioned Worker append receipts already linked to an issued physical write.
+The original owner and complete object receipt remain required for atomic
+publication; missing or unqualified receipts remain held. No public Native
+write route or physical cleanup authority is enabled.
+
+V197 records retirement of a newly aborted Stage Import's own positive root
+only after its exact public job and read/multipart ownership have converged.
+It preserves historical roots, shared content references and unknown evidence;
+it does not authorize physical garbage collection.
+
+V198 indexes outstanding PUBLIC SNAPSHOT read receipts for bounded recovery
+after Coordinator loss. Only the existing whole-query retirement predicate
+(execution anchor and execution-bound tenant reservation both absent) may mark
+a read DRAINED under the version and read locks. It does not infer drain from
+TTL, touch materialized or private qualification reads, or release a physical
+source pin.
+
+V199 adds a private, single-assignment plan-admission receipt to an existing materialization
+attempt. It retains the protected read scope and plan hashes, origin owner, actual preissued
+output identity and authorization/binding digests. An enrolled write must match the original
+redo. Affected-key admission also requires a previously enrolled published base. Legacy full
+refresh remains unchanged; no receipt is backfilled from post-commit evidence and no Native
+route is enabled by this migration.
+
+V200 retains the private Stage exact single-object publication cohort. A new
+prepared root and exact physical target are reserved under the original live
+nonce; original provider ACK, historical byte verification, and the selected
+revision are distinct append-only facts. Existing content-only references and
+pre-upgrade prepared roots remain legacy. The private cohort cannot mint a
+content-only FILE URI, dispatch a child write, or earn the older unbound root
+retirement marker. No public activation, historical ACK inference or physical
+cleanup authority.
+V201 extends the private V200 exact publication authority to deterministic
+large-object multipart reservations. All existing reservations remain SINGLE.
+The original upload ID, successive drained-owner custody, per-window issue and
+original part ACK, and once-only complete intent are immutable facts. Missing
+original provider acknowledgement never becomes authored success through
+listing or HEAD. Verified historical bytes alone may enter the existing exact
+selection ledger; the LEGACY content-only route, public FILE/child activation,
+and all physical cleanup gates remain unchanged.
+
+V202 retains original late Stage provider observations independently of V200/V201
+active ACKs. Only a newly pre-enrolled reservation/custody with the real canonical
+issued task evidence can retain its definitive original joined response after
+the originating admission is no longer current. The immutable observation does
+not permit a new upload, readback, selection, custody change, lease revival,
+public reference, retirement or physical cleanup. Historical reservations stay
+unenrolled; missing evidence cannot be backfilled.
+
+V203 reserves the private exact affected-key retained read set as three typed
+roles, with each original owner and physical identity retained independently of
+legacy pins. The physical base must match the original admitted publication.
+The existing base reader is protected from expiry and legacy cleanup while the
+new holds remain unresolved, and new collectors check the same generation
+fence before physical drop. Only exact positive SDK acquisitions become HELD.
+No public strategy, dispatch, terminal release, legacy re-interpretation, or
+new physical cleanup authority is enabled.
+
+V204 enrolls only a new private affected-key plan with its original three held
+roles and positive Coordinator work reservation, before original task issuance.
+Each issued canonical task, first compact positive exit receipt, owned terminal
+and actual completed anchor retirement are retained independently of mutable
+journal history. Remote exchange use also requires proven exact revocation
+convergence; no allocation is distinct from a pending cleanup intent. Historical
+plans and old-version retirements never gain a synthesized drain receipt. This
+migration preserves the V203 SDK holds and protected base reader indefinitely;
+it does not authorize any release, public dispatch or physical cleanup.
+
+V205 is a companion release protocol for the original V203 three-role held
+inputs and the positive V204 execution retirement. An immutable release intent
+precedes connector I/O; each receipt confirms the original owner, snapshot,
+catalog and physical table identity and an exact metadata observation. Only a
+settled attempt with resolved publication can enter release. All three exact
+receipts are required before the original protected base reader is removed
+atomically under the generation lock. Historical acquisition and drain
+receipts remain unchanged, so older collectors conservatively retain the base.
+There is no legacy backfill, implicit absence-of-execution release, or new
+physical-drop or public affected-key authority.
+
+V206 extends the existing immutable Lance schema-evolution intent to a
+top-level user-column removal. Its target name is absent; the original
+rename shape and ownership checks remain unchanged. The private candidate
+must preserve all other field identities and the complete original data
+dependency membership. It does not publish a new snapshot, release the
+retained original membership, or grant physical cleanup authority.
+
+V207 establishes one immutable typed Stage source selection for both current
+discovery and expected exact current-version discovery. Only an actual
+positive mismatching immutable HEAD can record a pre-copy terminal rejection.
+The original job intent, matching discovery observations, and negative
+precondition result remain independent durable facts. This does not infer
+absence from transient or unauthorized reads, authorize arbitrary historical
+access, widen any provider, table format, managed FILE or physical cleanup
+route, or reinterpret obsolete prototype request data.
+
+V208 makes enrolled Dataset source members the sole durable acquisition and
+release authority. Exact confirmed-unpin and uncertain-revocation claims follow
+ordinary/qualification reader drain, terminal export execution, and immutable
+manifest retirement. Connector effects are outside the parent row transaction;
+an unchanged claim can be retried and all member ACKs are required before
+artifact reclaim. Parent state is a checked aggregate, not a mirror that can
+create member proof. Unattempted or unidentified historical physical claims are
+not implicitly released. No multi-source public dispatch or physical GC route
+is enabled.
+
+V209 preserves explicit SUSPEND during committed generation publication and
+requires the producing COMMITTED attempt's original base object revision,
+exact object/definition/incarnation, and existing durable commit evidence for
+every head advance. The paired generation transition accepts the same
+ACTIVE/SUSPENDED readable heads. No new tables or public Native capability.
+
+V210 persists each attempt's original command id and exact typed
+admission/publication lifecycle. It normalizes prior records only from
+uniquely proven reservation and commit evidence, rejects unknown origins
+atomically, and preserves terminal receipts.

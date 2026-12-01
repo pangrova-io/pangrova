@@ -36,13 +36,14 @@ final class ReservedShuffleObjects {
     }
 
     Slot reserve(UUID intent, String shuffle, String logical, long size, String digest) {
-        return ledger.reserve(intent, shuffle, logical, location, size, digest);
+        return ledger.reserve(intent, shuffle, logical, location, size, digest, this::requireWritableTarget);
     }
 
     /** The caller owns the input. Failure after start is ambiguous: never retransmit on this slot. */
     void submit(Slot slot, InputStream input) throws IOException {
         Objects.requireNonNull(input);
         requireRoute(slot);
+        requireWritableTarget(slot.path(), slot.size());
         ledger.start(slot);
         ExactObjectRevision receipt = storage.putReservedRevision(location, slot.path(), input,
                 slot.size(), "application/octet-stream");
@@ -58,7 +59,7 @@ final class ReservedShuffleObjects {
     }
 
     private Winner verify(Slot slot, ExactObjectRevision receipt) throws IOException {
-        var stat = storage.statRevision(location, receipt);
+        var stat = storage.statReservedRevision(location, receipt);
         if (!slot.path().equals(stat.path()) || stat.size() != slot.size()
                 || !receipt.versionId().equals(stat.immutableVersionId())) {
             throw new IOException("Provider did not verify exact submission identity");
@@ -84,6 +85,14 @@ final class ReservedShuffleObjects {
             offset += range;
         }
         return ledger.publishVerified(slot, receipt, HexFormat.of().formatHex(digest.digest()));
+    }
+
+    private ExactObjectRevision.Target requireWritableTarget(String path, long size) {
+        var target = location.exactTarget(path, size);
+        if (!target.equals(storage.requireReservedPutTarget(location, path, size))) {
+            throw new IllegalArgumentException("Shuffle reserved target differs from the validated provider route");
+        }
+        return target;
     }
 
     private void requireRoute(Slot slot) {

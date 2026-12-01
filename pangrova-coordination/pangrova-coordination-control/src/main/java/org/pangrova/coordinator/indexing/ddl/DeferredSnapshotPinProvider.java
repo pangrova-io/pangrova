@@ -57,31 +57,27 @@ public final class DeferredSnapshotPinProvider implements ScalarSnapshotPinLifec
                               SnapshotPinOwner owner) {
         var descriptor = requireDescriptor(owner.indexId());
         var provider = requireProvider(catalog, schema, table, descriptor);
-        if (builds != null && descriptor.indexType().requiresNativeArtifact()) {
-            var intent = builds.findSnapshotPin(descriptor.tenantId(), owner.id());
-            if (intent.isPresent()) {
-                if (!intent.get().sourceSnapshot().equals(snapshot)) {
-                    throw new IllegalStateException("Native snapshot pin differs from its durable source snapshot");
-                }
-                releaseDurablePin(descriptor, intent.get(), provider, catalog, schema, table, snapshot, owner);
-                return;
+        if (IndexDdlExecutor.requiresNativeArtifact(descriptor.indexType())) {
+            if (builds == null) {
+                throw new IllegalStateException("Native snapshot pin requires its durable owner ledger");
             }
-        }
-        if (!IndexDdlExecutor.requiresNativeArtifact(descriptor.indexType())) {
-            var scalar = indexes.findScalarSnapshotPin(owner);
-            if (scalar.isPresent()) {
-                ScalarPin pin = scalar.orElseThrow();
-                requireExactScalarScope(pin, descriptor, snapshot);
-                if ("RELEASED".equals(pin.state())) {
-                    return;
-                }
-                ScalarPin claimed = indexes.claimScalarSnapshotPinCleanup(owner, Instant.now()).orElseThrow(
-                        () -> new IllegalStateException("Scalar snapshot pin lacks durable drain/terminal proof"));
-                releaseClaimedScalarPin(claimed, provider);
-                return;
+            var intent = builds.findSnapshotPin(descriptor.tenantId(), owner.id()).orElseThrow(
+                    () -> new IllegalStateException("Native snapshot pin has no durable owner: " + owner.id()));
+            if (!intent.sourceSnapshot().equals(snapshot)) {
+                throw new IllegalStateException("Native snapshot pin differs from its durable source snapshot");
             }
+            releaseDurablePin(descriptor, intent, provider, catalog, schema, table, snapshot, owner);
+            return;
         }
-        provider.unpinSnapshot(catalog, schema, table, snapshot, owner);
+        ScalarPin pin = indexes.findScalarSnapshotPin(owner).orElseThrow(
+                () -> new IllegalStateException("Scalar snapshot pin has no durable owner: " + owner.id()));
+        requireExactScalarScope(pin, descriptor, snapshot);
+        if ("RELEASED".equals(pin.state())) {
+            return;
+        }
+        ScalarPin claimed = indexes.claimScalarSnapshotPinCleanup(owner, Instant.now()).orElseThrow(
+                () -> new IllegalStateException("Scalar snapshot pin lacks durable drain/terminal proof"));
+        releaseClaimedScalarPin(claimed, provider);
     }
 
     @Override

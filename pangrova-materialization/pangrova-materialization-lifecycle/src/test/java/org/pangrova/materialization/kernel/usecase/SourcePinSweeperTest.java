@@ -178,7 +178,7 @@ class SourcePinSweeperTest {
                 .map(entry -> SourcePin.acquired(
                         attemptId, entry.getKey(), entry.getValue(), expiresAt))
                 .toList();
-        repository.reserveAttempt(attempt, generation, durable, capability, 0,
+        repository.reserveAttempt(attempt, generation, durable, capability, Optional.empty(),
                 new MaterializationEvent(UUID.randomUUID().toString(),
                         MaterializationEventType.ATTEMPT_RESERVED, object, Optional.empty(),
                         Optional.of(attemptId), Optional.of(generationId), Optional.empty(),
@@ -199,8 +199,8 @@ class SourcePinSweeperTest {
             this.now = now;
         }
 
-        private void set(Instant now) {
-            this.now = now;
+        private void set(Instant instant) {
+            this.now = instant;
         }
 
         @Override

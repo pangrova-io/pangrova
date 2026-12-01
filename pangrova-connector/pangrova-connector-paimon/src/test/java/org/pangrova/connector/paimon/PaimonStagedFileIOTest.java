@@ -245,19 +245,20 @@ class PaimonStagedFileIOTest {
                 @Override public CatalogLoader catalogLoader() { return catalog.catalogLoader(); }
                 @Override public void close() { }
             };
-            var callback = new PaimonPreparedAppendCommit(new PaimonPreparedAppendCommit.Plan(
+            try (var callback = new PaimonPreparedAppendCommit(new PaimonPreparedAppendCommit.Plan(
                     head, root.schemaFingerprint(), fingerprint, closure), sdk -> {
                         capture.inventory = staged.freezeStagedMembers();
                         return PaimonSharedObjectFileIO.retained(root.scope().tableRoot(), location,
                                 new PaimonSharedObjectFileIOTest.Owner(fixture.storageType(), fixture.store),
                                 capture.inventory);
                     }, capture, new CatalogSnapshotCommit(endpoint, Identifier.create("db", "events"),
-                            root.tableUuid().toString()));
-            var env = PaimonCatalogAppendSession.environment(parent, callback);
-            var remote = FileStoreTableFactory.create(staged, new Path(root.scope().tableRoot()), schema.schema(), env);
-            try (var writer = remote.newWrite(fingerprint); var commit = remote.newCommit(fingerprint)) {
-                writer.write(GenericRow.of(value));
-                commit.commit(writer.prepareCommit());
+                            root.tableUuid().toString()))) {
+                var env = PaimonCatalogAppendSession.environment(parent, callback);
+                var remote = FileStoreTableFactory.create(staged, new Path(root.scope().tableRoot()), schema.schema(), env);
+                try (var writer = remote.newWrite(fingerprint); var commit = remote.newCommit(fingerprint)) {
+                    writer.write(GenericRow.of(value));
+                    commit.commit(writer.prepareCommit());
+                }
             }
             assertThatThrownBy(() -> staged.newOutputStream(new Path(root.scope().tableRoot() + "/after"), false))
                     .hasMessageContaining("no longer admits");

@@ -5,7 +5,7 @@ import java.sql.SQLException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.function.BiPredicate;
+import java.util.Optional;
 import java.util.function.Consumer;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Intent;
@@ -31,7 +31,7 @@ final class JdbcDatasetSourceHolds {
     private JdbcDatasetSourceHolds() {}
 
     static void insert(Connection connection, Key key, List<DatasetSourceHold> members) throws SQLException {
-        if (members.isEmpty()) return;
+        if (members.isEmpty()) throw new IllegalArgumentException("Dataset source enrollment must not be empty");
         try (var query = connection.prepareStatement("INSERT INTO " + TABLE + " (tenant_id,catalog_name,schema_name,"
                 + "dataset_name,version,ordinal,source_id,source_snapshot,source_format,source_uuid,source_location,"
                 + "source_schema_fingerprint,source_catalog_sha256,source_identity,pin_owner,pin_state) "
@@ -71,15 +71,34 @@ final class JdbcDatasetSourceHolds {
                             rows.getString("source_identity"), rows.getString("pin_owner"));
                     members.add(new SourceHoldStatus(hold, PinState.valueOf(rows.getString("pin_state"))));
                 }
+                if (members.isEmpty()) throw new IllegalStateException("Dataset has no enrolled source holds");
                 return List.copyOf(members);
             }
         }
     }
 
+    /** The current qualified single-source path uses the actual enrolled receipt, not synthetic scalar evidence. */
+    static SourceHoldStatus requireSingle(Connection connection, Version version) throws SQLException {
+        return single(connection, version).orElseThrow(
+                () -> new IllegalStateException("Dataset multi-source reads not qualified"));
+    }
+
+    static Optional<SourceHoldStatus> single(Connection connection, Version version) throws SQLException {
+        var members = find(connection, version.definition().key());
+        if (members.size() != 1) return Optional.empty();
+        var member = members.get(0);
+        var definition = version.definition();
+        if (!member.hold().source().equals(definition.source())
+                || !member.hold().catalogSha256().equals(definition.sourceCatalogSha256())
+                || !member.hold().owner().equals(definition.pinOwner()) || member.state() != version.pinState()) {
+            throw new IllegalStateException("Dataset primary source hold differs from its exact lifecycle");
+        }
+        return Optional.of(member);
+    }
+
     static void reserve(Connection connection, Version version, Intent intent) throws SQLException {
         var key = version.definition().key();
         var members = find(connection, key);
-        if (members.isEmpty()) return;
         DatasetSourceHold.requireAuthority(members.stream().map(SourceHoldStatus::hold).toList(),
                 version.definition(), intent);
         try (var query = connection.prepareStatement("UPDATE " + TABLE + " SET pin_state='INTENDED' "
@@ -102,36 +121,9 @@ final class JdbcDatasetSourceHolds {
         effect.accept(member.hold());
         transition(connection, key, member, PinState.PINNED);
         if (find(connection, key).stream().allMatch(row -> row.state() == PinState.PINNED)) {
-            updateParent(connection, key, false, now);
+            confirmParent(connection, key, now);
         }
         return require(connection, key, false);
-    }
-
-    static boolean release(Connection connection, Key key, DatasetSourceHold hold,
-            BiPredicate<Version, SourceHoldStatus> effect, Instant now) throws SQLException {
-        var version = require(connection, key, true);
-        var members = find(connection, key);
-        if (members.size() < 2) return false;
-        var member = exact(members, hold);
-        if (member.state() == PinState.RELEASED && version.state() == State.RETIRED) return true;
-        if (version.state() != State.RETIRING || version.definition().retentionUntil().isAfter(now)
-                || version.export().isPresent() || version.snapshot().isPresent() || version.intent().isEmpty()) {
-            return false;
-        }
-        if (member.state() == PinState.RELEASED) return true;
-        if (member.state() != PinState.PINNED && member.state() != PinState.INTENDED) return false;
-        try (var query = connection.prepareStatement("SELECT 1 FROM training_dataset_read_leases " + WHERE_KEY)) {
-            bindKey(query, key, 1);
-            try (var rows = query.executeQuery()) {
-                if (rows.next()) return false;
-            }
-        }
-        if (!effect.test(version, member)) return false;
-        transition(connection, key, member, PinState.RELEASED);
-        if (find(connection, key).stream().allMatch(row -> row.state() == PinState.RELEASED)) {
-            updateParent(connection, key, true, now);
-        }
-        return true;
     }
 
     private static SourceHoldStatus exact(List<SourceHoldStatus> members, DatasetSourceHold expected) {
@@ -152,11 +144,9 @@ final class JdbcDatasetSourceHolds {
         }
     }
 
-    private static void updateParent(Connection connection, Key key, boolean retired, Instant now)
-            throws SQLException {
-        String sql = retired ? "UPDATE training_dataset_lifecycle SET pin_state='RELEASED',state='RETIRED',updated_at=?"
-                + WHERE_KEY : "UPDATE training_dataset_lifecycle SET pin_state='PINNED',updated_at=?" + WHERE_KEY;
-        try (var query = connection.prepareStatement(sql)) {
+    private static void confirmParent(Connection connection, Key key, Instant now) throws SQLException {
+        try (var query = connection.prepareStatement(
+                "UPDATE training_dataset_lifecycle SET pin_state='PINNED',updated_at=?" + WHERE_KEY)) {
             setInstant(query, 1, now);
             bindKey(query, key, 2);
             one(query, "advance complete member receipts");

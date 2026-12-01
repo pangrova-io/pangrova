@@ -103,6 +103,28 @@ class VectorSearchRewriterEligibilityTest {
         assertThat(rewrite("unknown-legacy", Map.of(), 10, "")).isEmpty();
     }
 
+    @Test
+    void ineligibleFirstCandidatesCannotStarveAnEligibleAlternative() {
+        var compiled = compiler().compileForPolicyApplication(sql(10, ""));
+        var sort = PhysicalRetrievalIdentityRewriter.retrievalSort(compiled.plan()).orElseThrow();
+        var unsupported = index("a-unsupported", "unknown-legacy", Map.of(), "17");
+        var wrongDimension = index("b-wrong-dimension", "HNSW", Map.of("dimension", "3"), "17");
+        var overBudget = index("c-over-budget", "HNSW", Map.of("ef_search", "100001"), "17");
+        var good = index("d-good", "HNSW", Map.of("ef_search", "64"), "17");
+        var otherGood = index("z-good", "HNSW", Map.of("ef_search", "64"), "17");
+        for (var candidates : List.of(List.of(unsupported, wrongDimension, overBudget, good, otherGood),
+                List.of(otherGood, overBudget, good, wrongDimension, unsupported))) {
+            assertThat(VectorSearchRewriter.tryRewrite(sort, (table, column) -> candidates))
+                    .hasValueSatisfying(node -> {
+                        assertThat(node.indexId()).isEqualTo("d-good");
+                        assertThat(node.indexSnapshot()).isEqualTo("17");
+                        assertThat(node.indexGeneration()).isEqualTo(1);
+                    });
+        }
+        assertThat(VectorSearchRewriter.tryRewrite(sort, (table, column) ->
+                List.of(unsupported, wrongDimension, overBudget))).isEmpty();
+    }
+
     private static Optional<VectorSearchNode> rewrite(
             String algorithm, Map<String, String> properties, int k, String predicate) {
         var compiled = compiler().compileForPolicyApplication(sql(k, predicate));
@@ -124,11 +146,15 @@ class VectorSearchRewriterEligibilityTest {
     }
 
     private static IndexDescriptor index(String algorithm, Map<String, String> overrides) {
+        return index("idx", algorithm, overrides, null);
+    }
+
+    private static IndexDescriptor index(String id, String algorithm, Map<String, String> overrides, String snapshot) {
         var properties = new HashMap<>(Map.of("algorithm", algorithm, "metric", "L2", "dimension", "2"));
         properties.putAll(overrides);
         Instant created = Instant.parse("2026-01-01T00:00:00Z");
-        return new IndexDescriptor("idx", "idx", "catalog", "schema", "items", List.of("embedding"),
-                IndexType.VECTOR, properties, IndexState.READY, null, 1, "snapshot", null, created, created, "tenant");
+        return new IndexDescriptor(id, id, "catalog", "schema", "items", List.of("embedding"),
+                IndexType.VECTOR, properties, IndexState.READY, null, 1, "snapshot", snapshot, created, created, "tenant");
     }
 
     private static SqlCompiler compiler() {

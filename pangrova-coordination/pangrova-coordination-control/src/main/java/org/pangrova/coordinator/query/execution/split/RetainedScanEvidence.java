@@ -2,6 +2,7 @@ package org.pangrova.coordinator.query.execution.split;
 
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.planner.analysis.PlannedQuery;
 import org.pangrova.planner.analysis.SplitSourceDescriptor;
@@ -20,6 +21,20 @@ public final class RetainedScanEvidence {
         if (!fence.planSha256().equals(Sha256Digests.sha256Hex(plan.serializeValidated(compiler)))) {
             throw new IllegalStateException("Immutable snapshot read plan or selected source changed");
         }
+    }
+
+    /** Captures only the actual protected INSERT read input, against previously retained source identities. */
+    public static SnapshotReadFence captureInsertInput(Map<String, RetainedReadSelection> retained,
+            PlannedQuery protectedInsert, SqlCompiler compiler) {
+        PlannedQuery input = protectedInsert.insertReadInput();
+        var fence = SnapshotReadFence.forSources(retained, Sha256Digests.sha256Hex(input.serializeValidated(compiler)));
+        requireComplete(fence, input.splitSources());
+        return fence;
+    }
+
+    /** Rechecks the same protected INSERT input at dispatch; a DML plan is not an ordinary SELECT plan. */
+    public static void requireInsertInput(SnapshotReadFence fence, PlannedQuery protectedInsert, SqlCompiler compiler) {
+        requirePlan(fence, protectedInsert.insertReadInput(), compiler);
     }
 
     /** The complete physical plan must have exactly one immutable scan per enrolled source. */

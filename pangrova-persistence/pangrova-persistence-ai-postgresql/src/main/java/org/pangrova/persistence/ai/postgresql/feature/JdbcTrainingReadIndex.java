@@ -6,6 +6,8 @@ import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.IndexedPage
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.IndexedRange;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Intent;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.PinState;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Published;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.State;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version;
 import org.pangrova.generation.api.enums.GenerationOutputScope;
@@ -26,6 +28,13 @@ import java.util.HashMap;
 import java.util.List;
 
 import static org.pangrova.persistence.jdbc.operation.JdbcOperations.getInstant;
+import static org.pangrova.persistence.jdbc.operation.JdbcOperations.setInstant;
+import static org.pangrova.persistence.ai.postgresql.feature.JdbcTrainingDatasetLifecycleStore.WHERE_KEY;
+import static org.pangrova.persistence.ai.postgresql.feature.JdbcTrainingDatasetLifecycleStore.bindKey;
+import static org.pangrova.persistence.ai.postgresql.feature.JdbcTrainingDatasetLifecycleStore.one;
+import static org.pangrova.persistence.ai.postgresql.feature.JdbcTrainingDatasetLifecycleStore.require;
+import static org.pangrova.persistence.ai.postgresql.feature.JdbcTrainingDatasetLifecycleStore.requireIntent;
+import static org.pangrova.persistence.ai.postgresql.feature.JdbcTrainingDatasetLifecycleStore.requireUnexpired;
 
 final class JdbcTrainingReadIndex {
     private JdbcTrainingReadIndex() {}
@@ -53,11 +62,55 @@ final class JdbcTrainingReadIndex {
             requirePublishedIdentity(connection, key, version,
                     version.export().orElseThrow(), manifest);
             if (header == null) {
-                header = build(connection, version, manifest);
+                header = build(connection, version, manifest, ignored -> {});
                 recordHeader(connection, version, header);
             }
             return page(connection, version, manifest, header, start, stop, maxBytes, maxObjects);
         });
+    }
+
+    /**
+     * Completes the catalog publication and immutable index in one transaction.
+     * The caller has reauthorized the intent; this acquires the lifecycle lock.
+     */
+    static Version publish(Connection connection, Key key, GenerationManifest manifest, Intent intent,
+            java.util.function.Consumer<GenerationOutput> requireOutput, Instant now) throws SQLException {
+        Version version = require(connection, key, true);
+        requireIntent(version, intent);
+        requireUnexpired(version, now);
+        var export = version.export().orElseThrow();
+        requirePublishedIdentity(connection, key, version, export, manifest);
+        var publication = new Published(manifest.manifestSha256(), version.definition().outputSchemaSha256(),
+                manifest.rowCount(), manifest.objectCount(), manifest.totalBytes(), manifest.publishedAt());
+        if (version.state() == State.PUBLISHED) {
+            if (!version.published().orElseThrow().equals(publication)) {
+                throw new IllegalStateException("Published Training Dataset manifest changed");
+            }
+            if (header(connection, version, Lock.NONE) == null) {
+                recordHeader(connection, version,
+                        build(connection, version, manifest, requireOutput));
+            }
+            return version;
+        }
+        if (version.state() != State.PUBLISHING || version.pinState() != PinState.PINNED) {
+            throw new IllegalStateException("Training Dataset cannot publish without its live confirmed pin");
+        }
+        var index = build(connection, version, manifest, requireOutput);
+        try (var statement = connection.prepareStatement("UPDATE training_dataset_lifecycle SET state='PUBLISHED',"
+                + "manifest_sha256=?,manifest_schema_sha256=?,manifest_row_count=?,manifest_object_count=?,"
+                + "manifest_total_bytes=?,published_at=?,updated_at=?" + WHERE_KEY)) {
+            statement.setString(1, publication.manifestSha256());
+            statement.setString(2, publication.schemaSha256());
+            statement.setLong(3, publication.rowCount());
+            statement.setLong(4, publication.objectCount());
+            statement.setLong(5, publication.totalBytes());
+            setInstant(statement, 6, publication.publishedAt());
+            setInstant(statement, 7, now);
+            bindKey(statement, key, 8);
+            one(statement, "publish Training Dataset");
+        }
+        recordHeader(connection, version, index);
+        return require(connection, key, false);
     }
 
     enum Lock { NONE, UPDATE, SHARE }
@@ -130,8 +183,31 @@ final class JdbcTrainingReadIndex {
                 && manifest.publishedAt().equals(getInstant(rows, "published_at"));
     }
 
+    /**
+     * Preserve the generic all-pages barrier within the already locked publication.
+     * It is needed once when admitting the complete range index, not on each indexed read.
+     */
+    private static void requireCompletePages(Connection connection, Version version) throws SQLException {
+        try (var statement = connection.prepareStatement("""
+                SELECT j.expected_pages, (
+                    SELECT COUNT(*) FROM artifact_build_pages p
+                    WHERE p.tenant_id=j.tenant_id AND p.job_id=j.job_id AND p.state='SUCCEEDED')
+                FROM artifact_build_jobs j
+                WHERE j.tenant_id=? AND j.job_id=? AND j.state='PUBLISHED'
+                """)) {
+            bind(statement, version);
+            try (var rows = statement.executeQuery()) {
+                if (!rows.next() || rows.getLong(1) != rows.getLong(2)) {
+                    throw new IllegalStateException("Training Dataset generic export has incomplete work pages");
+                }
+            }
+        }
+    }
+
     /** Caller holds lifecycle write lock and exact active generic publication locks. */
-    static Header build(Connection connection, Version version, GenerationManifest manifest) throws SQLException {
+    static Header build(Connection connection, Version version, GenerationManifest manifest,
+            java.util.function.Consumer<GenerationOutput> requireOutput) throws SQLException {
+        requireCompletePages(connection, version);
         var outputs = new ArrayList<GenerationOutput>();
         var pages = new HashMap<String, String>();
         try (var query = connection.prepareStatement("""
@@ -143,10 +219,14 @@ final class JdbcTrainingReadIndex {
             try (var rows = query.executeQuery()) {
                 while (rows.next()) {
                     var output = output(rows);
+                    requireOutput.accept(output);
                     outputs.add(output);
                     pages.put(output.objectId(), rows.getString("page_id"));
                 }
             }
+        }
+        if (outputs.isEmpty()) {
+            throw new IllegalStateException("Training Dataset complete export has no output receipts");
         }
         if (outputs.size() > TabularOutputCohortContract.MAX_MANIFEST_OBJECTS) {
             throw new IllegalStateException("Training Dataset index exceeds manifest limit");

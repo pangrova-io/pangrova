@@ -7,6 +7,7 @@ import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.source.SourceWinnerChecksums;
+import org.pangrova.protocol.catalog.SourcePreparationReceipt;
 import org.pangrova.protocol.source.SourceCleanupCodec;
 
 import org.pangrova.coordinator.exception.NativeDatasetControlRpcException;
@@ -43,6 +44,7 @@ import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
 import org.pangrova.connector.api.metadata.NativeWritePreparation;
 import org.pangrova.connector.api.metadata.PreparedSourcePublication;
 import org.pangrova.connector.api.metadata.SourceObjectPage;
+import org.pangrova.connector.api.metadata.SourceCleanupAbsenceProof;
 import org.pangrova.connector.api.metadata.SourceCleanupBatch;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
@@ -93,17 +95,19 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     static final class SourcePublicationOperations {
         private final Function<SourcePublicationReservation, Optional<SourceCleanupBatch>> cleanupReservation;
         private final BiConsumer<SourcePublicationReservation, SourceCleanupBatch> cleanupCompletion;
+        private final ExactCleanupCompletion exactCleanupCompletion;
         private final PreparationIssuer preparationIssuer;
         private final PreparationAcknowledger preparationAcknowledger;
-        private final ObjectRegistrar objectRegistrar;
+        private final JoinedObjectRegistrar joinedObjectRegistrar;
 
         SourcePublicationOperations(ManagedSourceCatalog authority) {
             Objects.requireNonNull(authority);
             cleanupReservation = authority::reserveCleanup;
             cleanupCompletion = authority::completeCleanup;
+            exactCleanupCompletion = authority::completeExactCleanup;
             preparationIssuer = authority::issuePreparation;
             preparationAcknowledger = authority::acknowledgePreparation;
-            objectRegistrar = authority::registerObjects;
+            joinedObjectRegistrar = authority::registerJoinedObjects;
         }
 
         Optional<SourceCleanupBatch> reserveCleanup(SourcePublicationReservation reservation) {
@@ -112,6 +116,11 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
 
         void completeCleanup(SourcePublicationReservation reservation, SourceCleanupBatch batch) {
             cleanupCompletion.accept(reservation, batch);
+        }
+
+        void completeExactCleanup(SourcePublicationReservation reservation, SourceCleanupBatch batch,
+                SourceCleanupAbsenceProof proof) {
+            exactCleanupCompletion.complete(reservation, batch, proof);
         }
 
         SourcePrepareInvocation issuePreparation(SourcePublicationReservation reservation, int pageIndex,
@@ -124,10 +133,16 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             preparationAcknowledger.acknowledge(reservation, invocation, responseSha256);
         }
 
-        void registerObjects(SourcePublicationReservation reservation, PreparedSourcePublication publication,
-                SourceObjectPage page) {
-            objectRegistrar.register(reservation, publication, page);
+        void registerJoinedObjects(SourcePublicationReservation reservation, PreparedSourcePublication publication,
+                SourceObjectPage page, SourcePrepareInvocation invocation, byte[] joinedResponse) {
+            joinedObjectRegistrar.register(reservation, publication, page, invocation, joinedResponse);
         }
+    }
+
+    @FunctionalInterface
+    private interface ExactCleanupCompletion {
+        void complete(SourcePublicationReservation reservation, SourceCleanupBatch batch,
+                SourceCleanupAbsenceProof proof);
     }
 
     @FunctionalInterface
@@ -143,9 +158,9 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     }
 
     @FunctionalInterface
-    private interface ObjectRegistrar {
+    private interface JoinedObjectRegistrar {
         void register(SourcePublicationReservation reservation, PreparedSourcePublication publication,
-                SourceObjectPage page);
+                SourceObjectPage page, SourcePrepareInvocation invocation, byte[] joinedResponse);
     }
 
     private static final long REQUEST_TIMEOUT_MS = 60_000;
@@ -250,7 +265,16 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                     throw new IllegalArgumentException(
                             "Source cleanup response differs from its authoritative deletion set");
                 }
-                sourceOperations.completeCleanup(reservation, batch);
+                requireOwner(dependencies.fencer().get(), anchor, reservation.executionId());
+                if (!batch.exactReceiptSha256().isEmpty()) {
+                    sourceOperations.completeExactCleanup(reservation, batch,
+                            SourceCleanupCodec.decodeAbsence(batch, result));
+                } else {
+                    if (SourceCleanupCodec.hasAbsence(result)) {
+                        throw new IllegalArgumentException("Legacy cleanup cannot adopt typed provider observations");
+                    }
+                    sourceOperations.completeCleanup(reservation, batch);
+                }
             } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
                 throw new IllegalArgumentException("Source cleanup response is malformed", malformed);
             }
@@ -293,6 +317,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                     ProtocolChecksums.sha256(pageRequest.toByteArray()).getDigest().toByteArray());
             pageRequest = pageRequest.toBuilder().setInvocationId(invocation.invocationId()).build();
             PreparationPage page;
+            byte[] joinedResponse;
             try {
                 var response = client.call(worker,
                         command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_PREPARE_DISTRIBUTED_WRITE, pageRequest),
@@ -312,8 +337,9 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 if (page != null) {
                     requireIssuedPage(page.objects(), pageIndex, after);
                 }
+                joinedResponse = evidence.toByteArray();
                 sourceOperations.acknowledgePreparation(reservation, invocation,
-                        ProtocolChecksums.sha256(evidence.toByteArray()).getDigest().toByteArray());
+                        ProtocolChecksums.sha256(joinedResponse).getDigest().toByteArray());
             } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
                 throw new IllegalArgumentException("Preparation join response is malformed", malformed);
             } catch (NativeDatasetControlRpcException uncertain) {
@@ -332,7 +358,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 requireSamePreparation(first, page.publication());
             }
             var objects = receiptAdmission.apply(page.objects());
-            sourceOperations.registerObjects(reservation, page.publication(), objects);
+            sourceOperations.registerJoinedObjects(reservation, page.publication(), objects,
+                    invocation, joinedResponse);
             if (page.objects().last()) {
                 return new NativeWritePreparation(NativeWritePreparationOutcome.PREPARED,
                         java.util.Optional.of(page.publication()));
@@ -504,89 +531,15 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             RuntimeCommandResponse response, String fingerprint, CatalogExecutionBinding catalog) {
         try {
             var result = response.getPayload().unpack(PrepareDistributedWriteResult.class);
-            if (!result.getUnknownFields().asMap().isEmpty()
-                    || !fingerprint.equals(result.getCommitFingerprint())) {
-                throw new IllegalArgumentException("Preparation fingerprint differs");
-            }
-            if (!isPreparedOutcome(result)) {
-                return null;
-            }
-            var header = result.getPublication();
-            if (!header.getUnknownFields().asMap().isEmpty()) {
-                throw new IllegalArgumentException("Unknown source preparation header fields");
-            }
-            requireSha256(header.getObjectsSha256());
-            var reference = org.pangrova.protocol.source.SourceSnapshotCodec.decode(header.getCandidate(), catalog);
-            if (!reference.membershipId().equals(fingerprint)
-                    || reference.acceptedOriginRevision() != catalog.getCatalogRevision()) {
-                throw new IllegalArgumentException("Candidate membership differs");
-            }
-            var publication = new PreparedSourcePublication(reference, header.getRowCount(), header.getObjectsCount(),
-                    header.getObjectsSha256().getDigest().toByteArray(), header.getInheritedMembership());
-            var page = result.getObjectPage();
-            if (!page.getUnknownFields().asMap().isEmpty() || page.getObjectsList().stream()
-                    .anyMatch(object -> !object.getUnknownFields().asMap().isEmpty())) {
-                throw new IllegalArgumentException("Unknown source object page fields");
-            }
-            requireSha256(page.getSha256());
-            var objects = new SourceObjectPage(page.getPageIndex(), page.getAfterPath(),
-                    page.getObjectsList().stream()
-                            .map(object -> new SourceObjectPage.ObjectReference(
-                                    object.getRelativePath(), object.getSizeBytes(),
-                                    objectPurpose(object.getPurpose()), object.getS3VersionId()))
-                            .toList(),
-                    page.getSha256().getDigest().toByteArray(), page.getIsLast());
-            return new PreparationPage(publication, objects);
+            return SourcePreparationReceipt.decode(result, fingerprint, catalog)
+                    .map(page -> new PreparationPage(page.publication(), page.objects())).orElse(null);
         } catch (com.google.protobuf.InvalidProtocolBufferException | IllegalArgumentException malformed) {
             throw new NativeDatasetControlRpcException("Native preparation response is unconfirmed", malformed);
         }
     }
 
-    private static boolean isPreparedOutcome(PrepareDistributedWriteResult result) {
-        if (result.getOutcome()
-                == org.pangrova.protocol.v2.WritePreparationOutcome.WRITE_PREPARATION_OUTCOME_UNKNOWN) {
-            if (result.hasPublication() || result.hasObjectPage()) {
-                throw new IllegalArgumentException("UNKNOWN has no prepared evidence");
-            }
-            return false;
-        }
-        if (result.getOutcome()
-                != org.pangrova.protocol.v2.WritePreparationOutcome.WRITE_PREPARATION_OUTCOME_PREPARED
-                || !result.hasPublication() || !result.hasObjectPage()) {
-            throw new IllegalArgumentException("Missing SDK preparation evidence");
-        }
-        return true;
-    }
-
     private static void requireSamePreparation(PreparedSourcePublication first, PreparedSourcePublication next) {
-        var left = first.candidate();
-        var right = next.candidate();
-        if (!sameCandidateAuthority(left, right) || !sameCandidateFiles(left, right)
-                || first.rows() != next.rows() || first.objectsCount() != next.objectsCount()
-                || !Arrays.equals(first.objectsSha256(), next.objectsSha256())
-                || !first.inheritedMembership().equals(next.inheritedMembership())) {
-            throw new IllegalArgumentException("SDK preparation header changed across pages");
-        }
-    }
-
-    private static boolean sameCandidateAuthority(AcceptedSourceSnapshot left, AcceptedSourceSnapshot right) {
-        return left.deployment().equals(right.deployment())
-                && left.acceptedOriginRevision() == right.acceptedOriginRevision()
-                && left.tenant().equals(right.tenant())
-                && left.tableId().equals(right.tableId())
-                && left.generation() == right.generation()
-                && left.datasetUri().equals(right.datasetUri())
-                && left.exactRevisionScopeSha256().equals(right.exactRevisionScopeSha256())
-                && left.version() == right.version();
-    }
-
-    private static boolean sameCandidateFiles(AcceptedSourceSnapshot left, AcceptedSourceSnapshot right) {
-        return left.manifestRelativePath().equals(right.manifestRelativePath())
-                && Arrays.equals(left.manifestSha256(), right.manifestSha256())
-                && Arrays.equals(left.schemaSha256(), right.schemaSha256())
-                && left.manifestSize() == right.manifestSize()
-                && left.namingScheme().equals(right.namingScheme())
-                && left.membershipId().equals(right.membershipId());
+        SourcePreparationReceipt.requireSamePublication(first, next);
     }
 
     private SecurityContext security(ConnectorSession session) {
@@ -636,13 +589,6 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 || digest.getDigest().size() != 32) {
             throw new IllegalArgumentException("Native metadata requires exact SHA-256 evidence");
         }
-    }
-    private static SourceObjectPurpose objectPurpose(org.pangrova.protocol.v2.SourceObjectPurpose value) {
-        return switch (value) {
-            case SOURCE_OBJECT_PURPOSE_SOURCE -> SourceObjectPurpose.SOURCE;
-            case SOURCE_OBJECT_PURPOSE_WINNER_SIDECAR -> SourceObjectPurpose.WINNER_SIDECAR;
-            default -> throw new IllegalArgumentException("SDK object purpose is absent or unknown");
-        };
     }
 
 }

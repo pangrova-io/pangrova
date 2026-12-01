@@ -104,7 +104,7 @@ class IndexCommitHistoryReconciliationIntegrationTest {
             var c = file(table, "c", 31);
             table.newAppend().appendFile(c).commit();
             String base = snapshot(table);
-            seed(indexes, claims, updated, base);
+            seed(indexes, claims, updated, base, table.schema());
 
             var connector = new IcebergConnector("cat", catalog, new HadoopFileIO(new Configuration()), Set.of());
             var registry = new CatalogRegistry(memoryTableStores(), new PostgresCatalogDeploymentRepository(db),
@@ -276,10 +276,12 @@ class IndexCommitHistoryReconciliationIntegrationTest {
     }
 
     private static void seed(JdbcIndexMetadataStore indexes, JdbcIndexBuildClaimRepository claims,
-                             DataFile data, String snapshot) {
+                             DataFile data, String snapshot, Schema schema) {
         Instant created = Instant.parse("2026-01-01T00:00:00Z");
         var descriptor = new IndexDescriptor(INDEX, INDEX, "cat", "db", "items", List.of("id"),
-                IndexType.BTREE, Map.of(), IndexState.BUILDING, null, 0, snapshot, null, created, created, TENANT);
+                IndexType.BTREE, Map.of(), IndexState.BUILDING, null, 0, snapshot, null, created, created, TENANT)
+                .withSourceSchemaFingerprint(org.pangrova.indexing.api.descriptor.IndexSchemaFingerprint.of(
+                        List.of("id"), org.pangrova.connector.iceberg.type.IcebergTypeMapper.toPangrovaColumns(schema)));
         indexes.registerIndexWithBuildAuthority(descriptor, "builder");
         assertThat(claims.tryClaim(INDEX, 0, "legacy-writer", Instant.now())).isTrue();
         indexes.registerIndexFile("legacy-writer", new IndexFileMapping(INDEX, data.location(), "legacy:" + INDEX,

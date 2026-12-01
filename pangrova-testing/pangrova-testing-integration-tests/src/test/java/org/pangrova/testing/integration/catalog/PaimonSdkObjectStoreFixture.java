@@ -1,6 +1,8 @@
 package org.pangrova.testing.integration.catalog;
 
+import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.filesystem.api.object.FileListing;
 import org.pangrova.filesystem.api.object.FileStat;
@@ -23,7 +25,7 @@ import java.util.Map;
 import java.util.UUID;
 
 /** Actual file-backed versioned SPI test fixture. No provider SDK or real cloud environment is implied. */
-final class PaimonSdkObjectStoreFixture implements ObjectStoreAccessor {
+final class PaimonSdkObjectStoreFixture implements ObjectStoreAccessor, PaimonSdkStorageProbe {
     private final StorageType type;
     private final Path directory;
     private final Map<ExactObjectRevision, Path> versions = new HashMap<>();
@@ -36,7 +38,7 @@ final class PaimonSdkObjectStoreFixture implements ObjectStoreAccessor {
         this.directory = directory;
     }
 
-    ObjectStoreAccessorProvider provider() {
+    @Override public ObjectStoreAccessorProvider provider() {
         return new ObjectStoreAccessorProvider() {
             @Override public StorageType storageType() { return type; }
             @Override public ObjectStoreAccessor accessor(StorageProfile profile) {
@@ -49,6 +51,11 @@ final class PaimonSdkObjectStoreFixture implements ObjectStoreAccessor {
 
     @Override public StorageType storageType() { return type; }
     @Override public boolean supportsExactVersionReads() { return true; }
+    @Override public boolean supportsReservedPut(ObjectLocation location) { return location.profile().type() == type; }
+    @Override public ExactObjectRevision.Target requireReservedPutTarget(ObjectLocation location, String path, long size) {
+        if (!supportsReservedPut(location)) throw new UnsupportedOperationException();
+        return location.exactTarget(path, size);
+    }
 
     @Override public synchronized ExactObjectRevision putReservedRevision(ObjectLocation location, String path,
             InputStream data, long size, String contentType) throws IOException {
@@ -65,9 +72,15 @@ final class PaimonSdkObjectStoreFixture implements ObjectStoreAccessor {
 
     @Override public synchronized FileStat statRevision(ObjectLocation location, ExactObjectRevision receipt) {
         String path = location.requireRevisionPath(type, receipt);
-        if (!versions.containsKey(receipt)) throw new AssertionError("Missing exact acknowledged version");
+        if (!versions.containsKey(receipt)) {
+            throw new PangrovaException(PangrovaErrorCode.FILE_OBJECT_NOT_FOUND, "Exact acknowledged version unavailable");
+        }
         return new FileStat(path, receipt.sizeBytes(), Instant.EPOCH, "ignored", null, receipt.versionId(),
                 null, receipt.versionId());
+    }
+
+    @Override public synchronized FileStat statReservedRevision(ObjectLocation location, ExactObjectRevision receipt) {
+        return statRevision(location, receipt);
     }
 
     @Override public synchronized InputStream openRevisionRange(ObjectLocation location, ExactObjectRevision receipt,
@@ -107,7 +120,7 @@ final class PaimonSdkObjectStoreFixture implements ObjectStoreAccessor {
     }
 
     /** Introduce later versions at every same physical current name, without changing earlier acknowledged versions. */
-    synchronized void replaceCurrent(ObjectLocation location) throws IOException {
+    @Override public synchronized void replaceCurrent(ObjectLocation location) throws IOException {
         for (var item : current.entrySet()) {
             var prior = item.getValue();
             var replaced = location.exactRevision(item.getKey(), UUID.randomUUID().toString(), prior.sizeBytes());
@@ -120,8 +133,22 @@ final class PaimonSdkObjectStoreFixture implements ObjectStoreAccessor {
         }
     }
 
-    int puts() { return puts; }
-    int ranges() { return ranges; }
+    /** Model one exact retained version being unavailable, without substituting its current replacement. */
+    @Override public synchronized AutoCloseable withdrawRevision(ObjectLocation location, ExactObjectRevision receipt) {
+        location.requireRevisionPath(type, receipt);
+        Path file = versions.remove(receipt);
+        if (file == null) throw new AssertionError("Version already unavailable");
+        return () -> {
+            synchronized (this) {
+                if (versions.putIfAbsent(receipt, file) != null) {
+                    throw new AssertionError("Withdrawn revision unexpectedly recreated");
+                }
+            }
+        };
+    }
+
+    @Override public int puts() { return puts; }
+    @Override public int ranges() { return ranges; }
 
     @Override public FileStat head(ObjectLocation location, String path) { throw forbidden(); }
     @Override public InputStream openRange(ObjectLocation location, String path, long offset, long length,

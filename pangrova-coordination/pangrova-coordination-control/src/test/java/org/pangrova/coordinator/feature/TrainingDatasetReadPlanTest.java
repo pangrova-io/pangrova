@@ -213,7 +213,8 @@ class TrainingDatasetReadPlanTest {
         var source = new TrainingDatasetLifecycleStore.Source("cat.db.source", "5", "ICEBERG", "source-uuid",
                 "s3://acceptance/source", "e".repeat(64));
         var def = new TrainingDatasetLifecycleStore.Definition(key, source, List.of("id", "label"),
-                Base64.getEncoder().encodeToString(schema.toByteArray()), schemaSha, NOW.plusSeconds(3600), "pin");
+                Base64.getEncoder().encodeToString(schema.toByteArray()), schemaSha, NOW.plusSeconds(3600), "pin",
+                TrainingDatasetLifecycleStore.ReadStrategy.MATERIALIZED, "e".repeat(64));
         var intent = new TrainingDatasetLifecycleStore.Intent("trainer", DeferredAuthorizationScope.raw(
                 new QualifiedTableName("cat", "db", "source"), Set.of("id", "label"),
                 new QualifiedTableName("cat", "db", "dataset")));

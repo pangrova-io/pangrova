@@ -48,6 +48,19 @@ record IcebergReadSchema(Schema schema, String schemaJson, Optional<Map<String, 
         return selected(schema, creationProperties(table, snapshot, captured), captured, currentSchemaJson);
     }
 
+    /**
+     * Older engine summaries capture generated/vector declarations, not FILE properties.
+     * Explicit FILE semantic lookup must independently prove the original adjacent metadata commit.
+     */
+    static IcebergReadSchema resolveFileDeclaration(IcebergTableHandle handle, Table table) {
+        var captured = currentMetadata(table);
+        requireLocation(handle, table);
+        var snapshot = historicalSchemaSnapshot(handle, captured);
+        if (snapshot == null) return resolve(handle, table, captured, null);
+        var schema = selectedSchema(handle, captured, snapshot);
+        return selected(schema, exactCreationProperties(table, snapshot, captured), captured, null);
+    }
+
     /** Selects the physical projection after split admission has checked the live snapshot. */
     static Schema scanSchema(IcebergTableHandle handle, Table table) {
         var captured = currentMetadata(table);
@@ -106,6 +119,11 @@ record IcebergReadSchema(Schema schema, String schemaJson, Optional<Map<String, 
 
     private static Optional<Map<String, String>> creationProperties(Table table, Snapshot snapshot,
             TableMetadata captured) {
+        return exactCreationProperties(table, snapshot, captured).map(IcebergSnapshotDeclarations::properties);
+    }
+
+    private static Optional<Map<String, String>> exactCreationProperties(Table table, Snapshot snapshot,
+            TableMetadata captured) {
         var current = captured;
         String uuid = current.uuid();
         var visited = new HashSet<String>();
@@ -127,7 +145,7 @@ record IcebergReadSchema(Schema schema, String schemaJson, Optional<Map<String, 
             if (predecessor.snapshot(snapshot.snapshotId()) == null) {
                 // Only an adjacent persisted predecessor proves where this snapshot was introduced.
                 // Choosing a file by timestamp or the earliest retained log entry is not sufficient.
-                return Optional.of(IcebergSnapshotDeclarations.properties(current.properties()));
+                return Optional.of(Map.copyOf(current.properties()));
             }
             current = predecessor;
         }

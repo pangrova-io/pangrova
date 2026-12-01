@@ -9,9 +9,8 @@ class TrainingDatasetDefinitionValidatorTest {
     private static final String DEFINITION = """
             {"source_snapshots":{"lake.raw.source":"42"},
              "source_query":"SELECT id,label FROM lake.raw.source",
-             "feature_versions":{},"label":"label","split":{"kind":"ALL"},
              "schema":{"id":"BIGINT","label":"VARCHAR"},
-             "lineage":["lake.raw.source"],"retention_until_epoch_ms":1893456000000}
+             "lineage":["lake.raw.source"],"retention_until_epoch_ms":1893456000000,"read_strategy":"MATERIALIZED"}
             """;
     private final TrainingDatasetDefinitionValidator validator = new TrainingDatasetDefinitionValidator();
 
@@ -56,22 +55,15 @@ class TrainingDatasetDefinitionValidatorTest {
     }
 
     @Test
-    void newDatasetRequiresExplicitStrategyButNoTrainingLabelOrSplit() {
-        String definition = """
-                {"source_snapshots":{"lake.raw.source":"42"},
-                 "source_query":"SELECT id FROM lake.raw.source",
-                 "schema":{"id":"BIGINT"},"lineage":["lake.raw.source"],
-                 "retention_until_epoch_ms":1893456000000,"read_strategy":"SNAPSHOT"}
-                """;
-        var selected = validator.validateNew(definition);
-        assertThat(selected.label()).isNull();
-        assertThat(selected.strategy().name()).isEqualTo("SNAPSHOT");
-        assertThat(validator.validateNew(definition.replace("SNAPSHOT", "MATERIALIZED")).strategy().name())
-                .isEqualTo("MATERIALIZED");
-        assertThatThrownBy(() -> validator.validateNew(DEFINITION)).hasMessageContaining("explicit read_strategy");
-        // Historical metadata retains its canonical JSON/digest; no strategy is added implicitly on re-read.
+    void oneDefinitionShapeRequiresAnExplicitReadStrategy() {
         assertThat(validator.validate(DEFINITION).strategy().name()).isEqualTo("MATERIALIZED");
-        assertThat(validator.validate(DEFINITION).canonicalJson()).doesNotContain("read_strategy");
+        assertThat(validator.validate(DEFINITION.replace("MATERIALIZED", "SNAPSHOT")).strategy().name())
+                .isEqualTo("SNAPSHOT");
+        assertThatThrownBy(() -> validator.validate(DEFINITION.replace(",\"read_strategy\":\"MATERIALIZED\"", "")))
+                .hasMessageContaining("explicit read_strategy");
+        assertThatThrownBy(() -> validator.validate(DEFINITION.replace("MATERIALIZED", "UNKNOWN")))
+                .hasMessageContaining("Unsupported Dataset read_strategy");
+        assertThat(validator.validate(DEFINITION).canonicalJson()).contains("\"read_strategy\"");
     }
 
     @Test
@@ -85,25 +77,27 @@ class TrainingDatasetDefinitionValidatorTest {
     }
 
     @Test
-    void unsupportedSplitFeatureOverlayAndUntrustedPhysicalFieldsAreRejected() {
-        assertThatThrownBy(() -> validator.validate(DEFINITION.replace("\"ALL\"", "\"RANDOM\"")))
-                .hasMessageContaining("explicit ALL split");
-        assertThatThrownBy(() -> validator.validate(DEFINITION.replace("\"feature_versions\":{}",
-                "\"feature_versions\":{\"other\":2}")))
-                .hasMessageContaining("feature version overlays");
-        assertThatThrownBy(() -> validator.validate(DEFINITION.replace("\"lineage\":",
-                "\"artifactUri\":\"s3://object/foreign\",\"lineage\":")))
-                .hasMessageContaining("supported fields");
+    void oldTrainingFieldsAndUntrustedPhysicalFieldsAreRejected() {
+        for (String extra : java.util.List.of(
+                "\"feature_versions\":{},",
+                "\"label\":\"label\",",
+                "\"split\":{\"kind\":\"ALL\"},",
+                "\"artifactUri\":\"s3://object/foreign\",")) {
+            assertThatThrownBy(() -> validator.validate(DEFINITION.replace("\"lineage\":", extra + "\"lineage\":")))
+                    .hasMessageContaining("supported fields");
+        }
     }
 
     @Test
-    void duplicateKeysTrailingJsonAndMissingLabelRejectBeforePlanning() {
-        assertThatThrownBy(() -> validator.validate(DEFINITION.replace("\"label\":\"label\"",
-                "\"label\":\"label\",\"label\":\"id\"")))
+    void duplicateKeysTrailingJsonAndInvalidSchemaRejectBeforePlanning() {
+        assertThatThrownBy(() -> validator.validate(DEFINITION.replace("\"read_strategy\":\"MATERIALIZED\"",
+                "\"read_strategy\":\"MATERIALIZED\",\"read_strategy\":\"SNAPSHOT\"")))
                 .hasMessageContaining("strict JSON");
         assertThatThrownBy(() -> validator.validate(DEFINITION + "{}"))
                 .hasMessageContaining("strict JSON");
-        assertThatThrownBy(() -> validator.validate(DEFINITION.replace("\"label\":\"VARCHAR\"",
-                "\"different\":\"VARCHAR\""))).hasMessageContaining("label column");
+        assertThatThrownBy(() -> validator.validate(DEFINITION.replace(
+                "\"id\":\"BIGINT\",\"label\":\"VARCHAR\"", "")))
+                .hasMessageContaining("schema must be nonempty");
     }
+
 }

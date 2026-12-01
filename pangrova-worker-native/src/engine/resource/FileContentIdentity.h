@@ -1,0 +1,62 @@
+// Copyright (c) Pangrova contributors. All rights reserved.
+// Licensed under the Apache License, Version 2.0.
+
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <iosfwd>
+#include <memory>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+
+#include <openssl/evp.h>
+
+namespace pangrova::resource {
+
+// An unconfirmed content identity must not be converted into an acknowledgment
+// by a generic provider-create/retry recovery path.
+class FileContentError final : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
+};
+
+struct FileContentIdentity {
+  std::string sha256;
+  uint64_t size;
+  bool operator==(const FileContentIdentity&) const = default;
+};
+
+// Incremental identity of precisely the bytes returned to a caller. Backend
+// acknowledgments and version ownership remain with their provider adapter.
+class FileContentDigest final {
+ public:
+  FileContentDigest();
+  void append(std::string_view bytes);
+  void appendExact(std::string_view bytes, uint64_t expectedSize);
+  FileContentIdentity finish();
+
+ private:
+  std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> context_;
+  uint64_t size_ = 0;
+};
+
+// The caller owns the opened source and bounded scratch. Only a clean EOF
+// completes inspection. No whole-file allocation or provider I/O.
+FileContentIdentity inspectFileContent(std::istream& source, std::span<char> scratch);
+
+// A second pass uses the same open source rather than reopening its name.
+void rewindFileContent(std::istream& source);
+
+// Fill exactly the caller-owned payload and prove a clean EOF. The provider
+// must still check the payload's expected digest before physical publication.
+void readExactFileBytes(std::istream& source, std::span<char> destination);
+
+// Stream no more than the previously inspected length, and only succeed if
+// every byte, length and clean EOF still match the original identity.
+void copyExactFileContent(std::istream& source, const FileContentIdentity& expected,
+    std::span<char> scratch, const std::function<void(std::string_view)>& consume);
+
+}  // namespace pangrova::resource

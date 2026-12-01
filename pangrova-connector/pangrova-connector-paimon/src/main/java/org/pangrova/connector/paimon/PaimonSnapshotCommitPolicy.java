@@ -108,22 +108,25 @@ public final class PaimonSnapshotCommitPolicy {
     static AppendSelection appendSelection(Head head, Snapshot snapshot, PaimonRetainedSchema.Bound bound,
             PaimonSharedObjectFileIO historical) throws IOException {
         historical.requireRetainedScope(head.scope());
-        var selected = PaimonAppendManifestClosure.inspect(bound.table(), snapshot, historical, bound.remaining());
+        var selected = PaimonAppendManifestClosure.inspectSelection(
+                bound.table(), snapshot, historical, bound.remaining());
         var exact = new java.util.ArrayList<CatalogObjectMembership.Receipt>();
-        var required = new java.util.ArrayList<CatalogObjectMembership.Required>();
-        while (selected.hasNext()) {
-            var object = selected.next();
+        for (var object : selected.objects()) {
             var member = historical.admittedMember(object.uri());
             var revision = member.revision();
             exact.add(new CatalogObjectMembership.Receipt(member.namespace(), object.uri(), revision.versionId(),
                     revision.sizeBytes(), member.sha256()));
-            required.add(object);
         }
-        return new AppendSelection(verifySelection(head, snapshot, required.iterator(), exact.iterator()), exact);
+        return new AppendSelection(verifySelection(head, snapshot, selected.objects().iterator(), exact.iterator()),
+                exact, selected.dataFiles());
     }
 
-    record AppendSelection(Membership membership, java.util.List<CatalogObjectMembership.Receipt> receipts) {
-        AppendSelection { receipts = java.util.List.copyOf(receipts); }
+    record AppendSelection(Membership membership, java.util.List<CatalogObjectMembership.Receipt> receipts,
+            Map<String, PaimonAppendManifestClosure.DataFile> dataFiles) {
+        AppendSelection {
+            receipts = java.util.List.copyOf(receipts);
+            dataFiles = Map.copyOf(dataFiles);
+        }
     }
 
     /** Preserve independent lengths from format traversal, including non-root manifests and individual data files. */

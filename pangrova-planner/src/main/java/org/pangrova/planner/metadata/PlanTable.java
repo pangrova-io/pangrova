@@ -7,6 +7,9 @@ import org.apache.calcite.rel.core.TableScan;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.planner.metadata.catalog.MetadataResolvedTable;
+import org.pangrova.planner.metadata.catalog.PlanningRelationAuthority;
 
 /** Validates compiled table identity before metadata, policy, rewrite or serialization access. */
 @Internal
@@ -30,6 +33,25 @@ public final class PlanTable {
             throw invalid("Compiled table identity is absent: " + relation.getRelTypeName());
         }
         return table;
+    }
+
+    /** Uses the typed relation captured by the compiled table, not a decorated-name parser. */
+    public static PlanningRelationAuthority requireReadAuthority(TableScan scan) {
+        var table = require(scan);
+        var display = QualifiedTableName.resolve(table.getQualifiedName());
+        var resolved = table instanceof org.apache.calcite.prepare.RelOptTableImpl
+                ? table.unwrap(MetadataResolvedTable.class) : null;
+        if (resolved != null && resolved.relationAuthority().isPresent()) {
+            var authority = resolved.relationAuthority().orElseThrow();
+            if (!authority.display().equals(display)) {
+                throw invalid("Compiled relation does not match its typed authority");
+            }
+            return authority;
+        }
+        if (display.table().indexOf('$') >= 0) {
+            throw invalid("Metadata relation requires compiled typed authority");
+        }
+        return PlanningRelationAuthority.physical(display);
     }
 
     private static PangrovaException invalid(String message) {

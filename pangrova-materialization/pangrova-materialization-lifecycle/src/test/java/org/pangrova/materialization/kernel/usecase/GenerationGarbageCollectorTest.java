@@ -17,6 +17,7 @@ import org.junit.jupiter.api.Test;
 import org.pangrova.materialization.kernel.InMemoryMaterializationRepository;
 import org.pangrova.materialization.kernel.MaterializationTestFixtures;
 import org.pangrova.materialization.api.domain.AttemptId;
+import org.pangrova.materialization.api.domain.CommandId;
 import org.pangrova.materialization.api.domain.GcLedgerEntry;
 import org.pangrova.materialization.api.domain.Generation;
 import org.pangrova.materialization.api.domain.GenerationId;
@@ -36,7 +37,6 @@ import org.pangrova.materialization.api.port.Clock;
 import org.pangrova.materialization.api.port.MaterializationEvent;
 import org.pangrova.materialization.api.enums.MaterializationEventType;
 import org.pangrova.materialization.api.port.PhysicalGenerationStore;
-import org.pangrova.materialization.api.domain.MaterializationId;
 import org.pangrova.materialization.usecase.GcPolicy;
 import org.pangrova.materialization.usecase.GcReport;
 import org.pangrova.materialization.usecase.GenerationGarbageCollector;
@@ -271,7 +271,7 @@ class GenerationGarbageCollectorTest {
     }
 
     private RefreshAttempt attempt(AttemptId attemptId, PhysicalTableRef table) {
-        return RefreshAttempt.reserve(attemptId, object,
+        return RefreshAttempt.reserve(attemptId, new CommandId("attempt-" + attemptId.value()), object,
                 MaterializationTestFixtures.definition(object.id(), VECTOR),
                 MaterializationTestFixtures.REQUESTER,
                 new RefreshAttempt.AttemptScope(Optional.empty(), RefreshKind.FULL, VECTOR,

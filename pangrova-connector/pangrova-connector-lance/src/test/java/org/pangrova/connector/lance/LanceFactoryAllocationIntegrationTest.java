@@ -60,7 +60,7 @@ class LanceFactoryAllocationIntegrationTest extends ContainerTestBase {
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("incarnation");
     }
     @Test
-    void emptyDefinitionChangesKeepParameterizedTypesPropertiesAndPinnedReaders() {
+    void emptyDefinitionChangesKeepParameterizedTypesPropertiesAndRejectUnretainedReaders() {
         String name = "evolution_" + UUID.randomUUID();
         var fixture = new LanceManagedSourceFixture(name, warehouse);
         var metadata = new LanceMetadata(name, warehouse.toString(), fixture::store, Optional.of(schemaPort()));
@@ -71,6 +71,8 @@ class LanceFactoryAllocationIntegrationTest extends ContainerTestBase {
                 new org.pangrova.connector.api.metadata.table.ConnectorTableMetadata(tableName, List.of("id"),
                         List.of(new org.pangrova.connector.api.metadata.table.ConnectorTableMetadata.Column(
                                 "id", PangrovaType.INTEGER)), Map.of()));
+        assertThat(metadata.getTableMetadata(session, original.table()).columns()).containsExactly("id");
+        var initialSelection = metadata.bindRead(session, original.table());
         var decimal = new org.pangrova.types.primitive.DecimalType(31, 9);
         var declaration = new org.pangrova.connector.api.metadata.table.ConnectorTableMetadata.Column(
                 "price", PangrovaType.DECIMAL, java.util.OptionalInt.empty(), decimal);
@@ -78,11 +80,16 @@ class LanceFactoryAllocationIntegrationTest extends ContainerTestBase {
         var added = metadata.getTableHandle(session, tableName);
         assertThat(metadata.getTableMetadata(session, added).typedColumns().get(1).parameterizedType())
                 .isEqualTo(decimal);
-        assertThat(metadata.getTableMetadata(session, original.table()).columns()).containsExactly("id");
+        // Earlier replaced, unpublished definitions have no durable historical declaration.
+        // Only the exact definition preceding first publication remains a valid EMPTY snapshot.
+        assertThatThrownBy(() -> metadata.getTableMetadata(session, original.table()))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("exact durable evidence");
+        assertThatThrownBy(() -> metadata.validateReadBinding(session, initialSelection))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("exact durable evidence");
         assertThatThrownBy(() -> metadata.beginInsert(session, original.table()))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("stale");
         assertThatThrownBy(() -> metadata.dropColumn(session, original.table(), "id"))
-                .isInstanceOf(IllegalArgumentException.class);
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("exact durable evidence");
         metadata.renameColumn(session, added, "price", "amount");
         var renamed = metadata.getTableHandle(session, tableName);
         assertThat(metadata.getTableMetadata(session, renamed).columns()).containsExactly("id", "amount");
@@ -103,6 +110,8 @@ class LanceFactoryAllocationIntegrationTest extends ContainerTestBase {
         var finalDefinition = metadata.getTableHandle(session, tableName);
         assertThat(metadata.getTableMetadata(session, finalDefinition).properties())
                 .doesNotContainKey("pangrova.array.element.labels");
+        assertThatThrownBy(() -> metadata.dropColumn(session, finalDefinition, "id"))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("non-final");
         assertThatThrownBy(() -> metadata.addColumn(session, finalDefinition, "with_default", PangrovaType.INTEGER, 1))
                 .isInstanceOf(UnsupportedOperationException.class);
         assertThatThrownBy(() -> metadata.renameColumn(session, finalDefinition, "id", "_pangrova_logical_row_id"))

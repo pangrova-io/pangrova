@@ -26,6 +26,13 @@ source's qualified name, format, table incarnation, schema, deployment, selected
 identity and connector owner. The two source sets must match exactly. They are not a
 promise of ordered output or permission to bypass current source policies.
 
+Public version metadata projects only the canonical qualified source IDs,
+format names and exact snapshot tokens after every enrolled source's current
+SELECT and the Dataset target's ALTER checks succeed. Physical locations,
+incarnations, deployment digests, connector retention owners and execution
+receipts stay internal. The logical version set is explicit lineage, not one
+atomic cross-provider transaction or evidence of an available read route.
+
 | Enrollment | Lifecycle in this revision | Public read contract |
 |---|---|---|
 | Existing scalar version | Preserve its previous proof; never synthesize historical manifest evidence. | Unchanged. |
@@ -59,12 +66,83 @@ provider-qualified exact-object reads, catalog-exclusive physical DROP/expiry an
 independently fenced Native reads still need acceptance. Existing append-only
 publication roots remain permanent, and no owner tombstone grants physical GC.
 
+For append-only Paimon Parquet without merges, delete vectors, external files,
+sidecars or schema evolution, the private SDK file scan can prepare the existing
+typed Native file split directly from the complete accepted membership and SDK
+file selection. Each descriptor carries the exact original object revision,
+physical rows, schema ID and canonical text partition values. The same
+catalog deployment and full physical declaration enter its immutable identity.
+The descriptor is not a publication receipt: the caller still owns the
+accepted V178/V180 reference and physical drain. The original table-root
+storage scope is preserved rather than changed to an ordinary warehouse route.
+The sole canonical `paimon-retained-source-v1` table-root profile is required
+for retained append and SDK reads before any owner or storage operation. The
+accepted SDK selection can carry its canonical membership ordinal to the PostgreSQL retention authority.
+That authority confirms the exact immutable row and current catalog declaration
+under the original owner lock. The private Worker range adapter reconstructs
+the original table-root route from that proof and its own admitted local
+deployment, checks the scope before provider I/O, and reads bounded exact-version
+ranges. Unqualified profiles are rejected; no alternate prototype read path
+is installed. The caller still retains the original owner
+until read drain; the proof is not execution admission.
+The internal Dataset membership receipt now retains the selected accepted reference
+revision and publication fingerprint in its existing read identity. Reopening a
+confirmed V177 source member uses the exact tenant-visible catalog deployment,
+immutable table UUID, root, schema and snapshot to restore the V178 publication
+under its existing V180 owner. It reads the full authority record instead of
+reconstructing a mutable table handle or taking a new tag. The persisted source
+hold is still distinct from authorization, execution admission and drain. Local
+PostgreSQL and the official Paimon SDK verify the historical data and the
+persisted, restarted owner across three independent accepted publications. A
+revoked owner or a replacement same-name catalog cannot reopen that reference.
+This is private Dataset qualification only and does not activate a public
+Paimon Dataset reader, authorize physical expiry, or assert cross-provider
+transactional order.
+
+The same private retained SDK scan can expose its exact selected schema as the
+existing immutable connector read selection, preserving SDK field IDs and options
+from the accepted schema object while using the V178 physical root UUID and
+publication identity, rather than a synthesized SDK handle UUID. The retained
+selector has no mutable re-selection, incremental or ordinary connector dispatch
+capability. Selected metadata is borrowed only while the original V180 owner
+remains current. Existing V193 per-member planning now checks the compiled
+selected physical identity as well as the source token and canonical descriptor
+metadata. Neither a compiled declaration nor a split descriptor replaces the
+format's exact membership and owner proof. This remains private metadata
+qualification; the ordinary accepted-publication Paimon planner/runtime and
+mixed-format SQL execution are not public capabilities.
+
+The ordinary Native task gate still rejects every exact revision descriptor.
+The local SDK/PG and separate actual provider-wire qualifications are not
+Native/Flight or cloud provider qualification.
+
+Every Dataset version enrolls at least one exact, canonical source member in the
+same transaction as its immutable definition. A single source uses the same
+member acquisition and owner validation as a multi-source candidate. No scalar
+prototype row without enrolled evidence can be opened, published, or retired by
+the ordinary lifecycle; its physical claims are preserved, never guessed or
+released. The same member-owned durable release claim now covers single- and
+multi-source retirement. After exact public/qualification query drain, materialized
+read drain, terminal export execution and immutable manifest retirement, each member
+receives a stable claim identity and one action: confirmed unpin or terminal
+revocation of an uncertain acquisition. Connector operations run outside the
+PostgreSQL lifecycle lock; retries reuse the exact action and identity. Only a
+positive completed connector operation is acknowledged, and all member ACKs are
+required before the parent release aggregate and artifact reclaim become eligible.
+An unattempted definition retires without manufacturing a physical release receipt.
+A receipt-less historical release remains held. Iceberg uncertain acquisition stays
+held without terminal revocation proof; Lance can persist the existing exact owner
+tombstone, including on late acquisition. This is not public multi-source qualification.
+
 Multi-member retention preparation uses the exact persisted catalog/source map,
 each independently derived owner, every current source SELECT obligation, and
 the protected compilation's exact per-source identities and policy. The
 coordinator can assemble an internal candidate read fence only after all
-members are durably confirmed; an incomplete or ambiguous member set cannot
-fall back to the primary source. This does not grant multi-source publication,
+members are durably confirmed and their exact connector owner is verified
+again after the protected compilation. A stale SQL confirmation is not
+proof that an external snapshot pin is still present. An incomplete,
+ambiguous, or physically unpinned member set cannot fall back to the primary
+source. This does not grant multi-source publication,
 SQL execution, or public read admission; the existing lifecycle barrier remains
 closed until that execution cohort is independently qualified.
 
@@ -97,14 +175,24 @@ descriptor or change to another revision. Candidate plan commitments created
 before this typed identity are not reusable checkpoints. It reuses ordinary guarded
 whole-object enumeration; list order cannot change identity, while a changed
 version, schema mapping, split descriptor or source selection changes it. It
-has explicit descriptor, member count and metadata byte budgets.
+has explicit descriptor, member count and metadata byte budgets. Preparation
+visits admitted connector splits in bounded batches, qualifying and charging each
+exact receipt before retaining it. The plan is sealed only after enumeration
+and connector close succeed; exceeding the budget cannot trigger resolution of
+the remaining source receipts or publish a partial plan.
 
 Within one exact admitted object, the private plan prepends the Native physical
 locator, applies an exclusive keyset predicate, and requests an ascending
 bounded TopN page (no global ordinal or OFFSET). This first strategy may reread the
 file on resume; neither random-access efficiency nor provider performance is implied.
-A short successful page proves
-exhaustion; a full page must be probed again. Physical gaps due to protection or
+A short or empty successful page proves
+member exhaustion; a full page must be probed again. The application-owned
+checkpoint persists that terminal marker using the same canonical versioned
+opaque token in the Coordinator and Python client. Restoration validates the
+complete plan and member before resuming. Only a confirmed exhausted member
+advances to the next canonical plan member; an empty plan or the final
+exhausted member has no further read. The token is not a server receipt,
+authorization or global row order. Physical gaps due to protection or
 filtering are valid. The client verifies exact Arrow schema, strict locator
 progress and the complete bounded page, including clean EOF and terminal success,
 before returning a candidate checkpoint (memory is at most one bounded page
@@ -244,6 +332,25 @@ verified immutable tabular objects, but does not redefine a v1 checkpoint.
 - Dataset retirement immediately fences new reads; retention deadlines,
   source pins and accepted execution roots remain binding until their own
   conditions converge. Snapshot mode has no output objects to reclaim.
+
+### Recovery of public snapshot read receipts
+
+A Coordinator's local read map is a cancellation aid, not the durable read
+authority. V198 indexes outstanding public snapshot receipts and lets the
+existing read maintenance loop recover a bounded batch after Coordinator loss,
+independently of Dataset version retirement. Candidate discovery does not lock
+read rows ahead of their parent version. Each transition locks the version and
+the exact receipt again and requires the ordinary query's execution anchor and
+execution-bound tenant reservation to be absent. An expired deadline, a close
+intent, a terminal result or the loss of only one of those durable records is
+not sufficient evidence of drain. Concurrent Coordinators may discover the
+same receipt; identical reconciliation is idempotent.
+
+Marking that receipt DRAINED does not retire a published Dataset, release a
+source pin, delete data or authorize a new read. Materialized reads still need
+their exact physical task-drain proof, and private qualification receipts retain
+their separate lifecycle. The public close operation continues to acknowledge
+only intent; callers do not receive a premature physical-drain guarantee.
 
 ## Phased migration and acceptance
 

@@ -139,9 +139,15 @@ final class ExtensionStatementSqlNodeConverter {
 
     private SqlNode convertDescribeTable(DescribeTableStatement statement) {
         SqlNode base = id(statement.tableName());
+        if (!statement.extended()) {
+            return statement.systemTableRef().map(ref ->
+                    ext(PangrovaOperatorTable.DESCRIBE_TABLE, base, str(ref.systemTableName())))
+                    .orElseGet(() -> ext(PangrovaOperatorTable.DESCRIBE_TABLE, base));
+        }
+        SqlNode extended = SqlLiteral.createBoolean(true, POS);
         return statement.systemTableRef().map(ref ->
-                ext(PangrovaOperatorTable.DESCRIBE_TABLE, base, str(ref.systemTableName())))
-                .orElseGet(() -> ext(PangrovaOperatorTable.DESCRIBE_TABLE, base));
+                ext(PangrovaOperatorTable.DESCRIBE_TABLE, base, str(ref.systemTableName()), extended))
+                .orElseGet(() -> ext(PangrovaOperatorTable.DESCRIBE_TABLE, base, extended));
     }
 
     private SqlNode convertDelete(DeleteStatement d) {

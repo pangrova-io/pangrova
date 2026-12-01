@@ -479,6 +479,21 @@ public final class IcebergCompactionExecutor {
     private static void readPositionDeletePositions(
             Table table, DeleteFile deleteFile, String dataFilePath,
             Set<Long> positions) {
+        readPositionDeletePositions(table, deleteFile, dataFilePath, positions, false);
+    }
+
+    static Set<Long> collectExactPositionDeletes(Table table, FileScanTask task) {
+        Set<Long> positions = new HashSet<>();
+        for (DeleteFile file : task.deletes()) {
+            readPositionDeletePositions(table, file, task.file().path().toString(), positions, true);
+        }
+        return positions;
+    }
+
+    private static void readPositionDeletePositions(
+            Table table, DeleteFile deleteFile, String dataFilePath,
+            Set<Long> positions, boolean exact) {
+        long count = 0;
         try (CloseableIterable<Record> reader = Parquet
                 .read(table.io().newInputFile(deleteFile.path().toString()))
                 .project(POS_DELETE_SCHEMA)
@@ -490,10 +505,17 @@ public final class IcebergCompactionExecutor {
                 // Position delete records: field 0 = file_path, field 1 = pos
                 Object pathObj = record.get(0, Object.class);
                 Object posObj = record.get(1, Object.class);
+                if (exact && (++count > deleteFile.recordCount() || pathObj == null
+                        || !(posObj instanceof Long position) || position < 0)) {
+                    throw new IllegalStateException("Position-delete record lacks complete row evidence");
+                }
                 if (pathObj != null && posObj != null
                         && pathObj.toString().equals(dataFilePath)) {
                     positions.add(((Number) posObj).longValue());
                 }
+            }
+            if (exact && count != deleteFile.recordCount()) {
+                throw new IllegalStateException("Position-delete record count differs from exact file evidence");
             }
         } catch (IOException e) {
             throw new UncheckedIOException(
@@ -511,6 +533,11 @@ public final class IcebergCompactionExecutor {
 
     static void forEachSurvivingRow(Table table, Schema schema, FileScanTask task,
             Set<Long> deletedPositions, ObjLongConsumer<Record> consumer) {
+        scanSurvivingRows(table, schema, task, deletedPositions, consumer, false);
+    }
+
+    static long scanSurvivingRows(Table table, Schema schema, FileScanTask task,
+            Set<Long> deletedPositions, ObjLongConsumer<Record> consumer, boolean exact) {
         try (CloseableIterable<Record> reader = Parquet
                 .read(table.io().newInputFile(task.file().path().toString()))
                 .project(schema)
@@ -520,11 +547,15 @@ public final class IcebergCompactionExecutor {
 
             long position = task.start();
             for (Record row : reader) {
+                if (exact && position >= task.file().recordCount()) {
+                    throw new IllegalStateException("Logical scan exceeded exact physical file row count");
+                }
                 if (!deletedPositions.contains(position)) {
                     consumer.accept(row, position);
                 }
                 position++;
             }
+            return position - task.start();
         } catch (IOException e) {
             throw new UncheckedIOException(
                     "Failed to read data file: " + task.file().path(), e);

@@ -72,7 +72,7 @@ class DdlExecutorAlterTableTest {
     }
 
     @Test
-    void addColumn_callsConnectorMetadataAddColumn() {
+    void addColumnCallsConnectorMetadataAddColumn() {
         AlterTableStatement stmt = new AlterTableStatement.AddColumn(
                 Identifier.of("test_cat", "default", "users"),
                 "email", org.pangrova.parser.build.type.RawSqlTypeParser.parse("VARCHAR"));
@@ -100,7 +100,7 @@ class DdlExecutorAlterTableTest {
     }
 
     @Test
-    void dropColumn_callsConnectorMetadataDropColumn() {
+    void dropColumnCallsConnectorMetadataDropColumn() {
         AlterTableStatement stmt = new AlterTableStatement.DropColumn(
                 Identifier.of("test_cat", "default", "users"), "name");
 
@@ -113,7 +113,7 @@ class DdlExecutorAlterTableTest {
     }
 
     @Test
-    void dropColumn_fencesIndexesBeforeConnectorMutationAndCommitsAfterward() {
+    void dropColumnFencesIndexesBeforeConnectorMutationAndCommitsAfterward() {
         var observed = new AtomicReference<SchemaChangeEvent>();
         ddlExecutor.setSchemaEvolutionHandler(schemaHandler(recordingMetadata.operations, observed, null));
         AlterTableStatement stmt = new AlterTableStatement.DropColumn(
@@ -277,7 +277,7 @@ class DdlExecutorAlterTableTest {
     }
 
     @Test
-    void renameColumn_callsConnectorMetadataRenameColumn() {
+    void renameColumnCallsConnectorMetadataRenameColumn() {
         AlterTableStatement stmt = new AlterTableStatement.RenameColumn(
                 Identifier.of("test_cat", "default", "users"), "name", "full_name");
 
@@ -291,7 +291,7 @@ class DdlExecutorAlterTableTest {
     }
 
     @Test
-    void changeColumnType_callsConnectorMetadataChangeColumnType() {
+    void changeColumnTypeCallsConnectorMetadataChangeColumnType() {
         AlterTableStatement stmt = new AlterTableStatement.ChangeColumnType(
                 Identifier.of("test_cat", "default", "users"), "id", org.pangrova.parser.build.type.RawSqlTypeParser.parse("BIGINT"));
 
@@ -301,6 +301,35 @@ class DdlExecutorAlterTableTest {
         assertThat(recordingMetadata.operations.get(0))
                 .isEqualTo("changeColumnType(id, BIGINT)");
         assertThat(recordingMetadata.columns.get("id")).isEqualTo("BIGINT");
+    }
+
+    @Test
+    void changeColumnTypePreservesExactParametersAndStructuralProperties() {
+        var parser = new AntlrSqlParser();
+        ddlExecutor.executeAlterTable((AlterTableStatement) parser.parse(
+                "ALTER TABLE test_cat.default.users ALTER COLUMN id TYPE DECIMAL(18, 4)"), statementSession());
+        assertThat(recordingMetadata.typeDeclaration.parameterizedType())
+                .isEqualTo(new org.pangrova.types.primitive.DecimalType(18, 4));
+        assertThat(recordingMetadata.typeProperties).isEmpty();
+        ddlExecutor.executeAlterTable((AlterTableStatement) parser.parse(
+                "ALTER TABLE test_cat.default.users ALTER COLUMN name TYPE FILE MANAGED"), statementSession());
+        assertThat(recordingMetadata.typeDeclaration.parameterizedType())
+                .isEqualTo(org.pangrova.types.mapping.PangrovaTypeConverter.fromSqlTypeName("FILE"));
+        assertThat(recordingMetadata.typeProperties).containsOnly(
+                Map.entry("pangrova.file.column.name", "true"),
+                Map.entry("pangrova.file.storage.name", "MANAGED"));
+        ddlExecutor.executeAlterTable((AlterTableStatement) parser.parse(
+                "ALTER TABLE test_cat.default.users ALTER COLUMN id TYPE VECTOR(128, DOUBLE)"), statementSession());
+        assertThat(recordingMetadata.typeDeclaration.parameterizedType()).isEqualTo(
+                new org.pangrova.types.VectorType(128, org.pangrova.types.enums.VectorElementType.DOUBLE));
+        assertThat(recordingMetadata.typeProperties).containsOnly(Map.entry("pangrova.vector.dimension.id", "128"));
+        ddlExecutor.executeAlterTable((AlterTableStatement) parser.parse(
+                "ALTER TABLE test_cat.default.users ALTER COLUMN id TYPE ARRAY(BIGINT)"), statementSession());
+        assertThat(recordingMetadata.typeDeclaration.parameterizedType()).isEqualTo(
+                new org.pangrova.types.ArrayType(org.pangrova.types.primitive.BigIntType.INSTANCE));
+        assertThat(recordingMetadata.typeProperties).containsOnly(Map.entry("pangrova.array.element.id", "BIGINT"));
+        assertThat(recordingMetadata.operations).containsExactly("changeColumnType(id, DECIMAL)",
+                "changeColumnType(name, STRUCT)", "changeColumnType(id, VECTOR)", "changeColumnType(id, ARRAY)");
     }
 
     // ── Test infrastructure ──
@@ -337,6 +366,8 @@ class DdlExecutorAlterTableTest {
         final List<String> operations = new CopyOnWriteArrayList<>();
         final Map<String, Object> defaults = new LinkedHashMap<>();
         RuntimeException dropFailure;
+        ConnectorTableMetadata.Column typeDeclaration;
+        Map<String, String> typeProperties;
         boolean tablePresent = true;
         final java.util.ArrayDeque<org.pangrova.connector.api.metadata.table.TableIdentity> identities =
                 new java.util.ArrayDeque<>();
@@ -425,6 +456,14 @@ class DdlExecutorAlterTableTest {
 
         @Override
         public void changeColumnType(ConnectorSession session, ConnectorTableHandle table,
+                ConnectorTableMetadata.Column column, Map<String, String> structuralProperties) {
+            typeDeclaration = column;
+            typeProperties = Map.copyOf(structuralProperties);
+            ConnectorMetadata.super.changeColumnType(session, table, column, structuralProperties);
+        }
+
+        @Override
+        public void changeColumnType(ConnectorSession session, ConnectorTableHandle table,
                                      String columnName, PangrovaType newType) {
             operations.add("changeColumnType(" + columnName + ", " + newType + ")");
             columns.put(columnName, newType.name());
@@ -432,6 +471,7 @@ class DdlExecutorAlterTableTest {
     }
 
     private record TestTableHandle(String schema, String table) implements ConnectorTableHandle {}
+
     private record TestColumnHandle(String name) implements ColumnHandle {
         @Override public String columnName() { return name; }
     }

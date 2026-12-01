@@ -89,6 +89,20 @@ new opens. The Coordinator's query operation stays active until previously
 admitted backend calls and streams close. Paimon planning uses the existing
 SDK scan and its worker pool.
 
+The public `$snapshots`, `$tags`, `$schemas`, and `$options` metadata selectors
+retain exact raw document identities before dispatch. History selection bounds
+Coordinator-owned work to 32,768 documents, 64 MiB for each document, 256 MiB
+of aggregate encoded documents and 16 MiB of object-path/tag identity bytes.
+Excess history rejects the selection before emission, rather than returning a
+truncated view. Schema history enumerates SDK schema IDs without first decoding
+all historical JSON. `$options` selects the freshly loaded table schema and
+reports one physical metadata work unit, not one result row. The limit applies after resolving the SDK table and its current schema. The
+SDK's current `FileIO.listStatus` returns an unpaged directory inventory, so the
+initial table lookup and provider listing are not themselves bounded by this
+history allowance. Exact evidence and split wire are
+unchanged; authority-backed public history and real cloud qualification remain
+separate work.
+
 ### Physical file formats
 
 Native scan splits retain the Paimon SDK's exact snapshot ID, physical file
@@ -299,7 +313,7 @@ views on the append-only subset:
   SDK result cannot complete successfully. Rows are streamed, but the
   official SDK may materialize the already bounded metadata plan.
 
-The two-generation integrated test checks every view on a real partitioned
+The three-generation integrated test checks every view on a real partitioned
 Paimon table backed by both provider SPI fixtures, after replacing mutable
 current object versions. It also compares every directly mapped snapshot and
 schema field with the original SDK system-table layout. These are internal
@@ -307,6 +321,18 @@ inspection contracts, not activated SQL routes: full authority-backed history,
 branch/tag/consumer/audit state, external-catalog semantics, real cloud
 qualification, and public column/option visibility policies remain distinct
 acceptance work.
+
+### Stable retained whole-file checkpoints (internal)
+
+The private retained append reader can also enumerate stable whole-file splits.
+Each opaque split identity binds the accepted catalog publication, immutable
+object receipt and exact row count. The SDK plan must reconcile every primary
+data file with the retained manifest, including sizes, schema and row coverage,
+before any split is returned or rows are delivered. Its execution-local scan
+reuses that plan across all files, without re-enumerating manifests for each
+split. A consumer may checkpoint a successfully completed file and reopen the
+remaining exact files. This is not a global SQL row order, row-offset seek, or
+public Dataset admission.
 
 ### File metadata snapshot evidence
 

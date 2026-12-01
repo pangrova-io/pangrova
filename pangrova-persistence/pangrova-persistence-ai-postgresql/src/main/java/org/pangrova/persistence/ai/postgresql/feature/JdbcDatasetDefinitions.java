@@ -7,6 +7,7 @@ import java.util.List;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersion;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Definition;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SourceHoldStatus;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version;
 
@@ -25,10 +26,7 @@ final class JdbcDatasetDefinitions {
             boolean ifNotExists) throws SQLException {
         var storedHolds = JdbcDatasetSourceHolds.find(connection, definition.key()).stream()
                 .map(SourceHoldStatus::hold).toList();
-        // IF NOT EXISTS on an older scalar version is a no-op, not authorization to backfill evidence.
-        boolean compatibleLegacy = storedHolds.isEmpty() && holds.size() <= 1;
-        if (!ifNotExists || !existing.definition().equals(definition)
-                || (!compatibleLegacy && !storedHolds.equals(holds))) {
+        if (!ifNotExists || !existing.definition().equals(definition) || !storedHolds.equals(holds)) {
             throw new IllegalStateException("Training Dataset version already exists with different content");
         }
         try (var statement = connection.prepareStatement(
@@ -76,6 +74,16 @@ final class JdbcDatasetDefinitions {
             statement.setString(i++, definition.pinOwner());
             setInstant(statement, i, now);
             one(statement, "create Training Dataset lifecycle");
+        }
+    }
+
+    static TrainingDatasetVersion requireLogical(Connection connection, Key key) throws SQLException {
+        try (var statement = connection.prepareStatement("SELECT * FROM training_dataset_versions" + WHERE_KEY)) {
+            bindKey(statement, key, 1);
+            try (var rows = statement.executeQuery()) {
+                if (!rows.next()) throw new IllegalStateException("Logical Dataset definition disappeared");
+                return JdbcFeatureCatalogStore.mapDataset(rows);
+            }
         }
     }
 }

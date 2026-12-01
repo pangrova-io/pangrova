@@ -47,8 +47,31 @@ final class OssHttpFixture implements AutoCloseable {
     volatile boolean absentDeleteMarker;
     volatile String missingVersionCode = "NoSuchVersion";
     final Map<String, Map<Integer, byte[]>> multipart = new ConcurrentHashMap<>();
+    private final Map<String, MultipartAdmission> multipartAdmissions = new ConcurrentHashMap<>();
+    final AtomicInteger multipartInitiations = new AtomicInteger();
+    final AtomicInteger multipartParts = new AtomicInteger();
+    final AtomicInteger multipartCompletions = new AtomicInteger();
+    volatile String lastCompletionBody;
+    volatile String lastCompletedUpload;
+    volatile boolean omitMultipartCompletionVersion;
+    volatile boolean loseMultipartCompletionResponse;
     final AtomicInteger abortedUploads = new AtomicInteger();
+    final AtomicInteger abortRequests = new AtomicInteger();
+    final AtomicInteger multipartProbes = new AtomicInteger();
+    volatile int multipartAbortStatus = 204;
+    volatile String multipartAbortCode;
+    volatile boolean retainMultipart;
+    volatile boolean loseAbortResponse;
+    volatile int multipartProbeStatus;
+    volatile String multipartProbeCode;
+    volatile MultipartControl lastAbort;
+    volatile MultipartControl lastProbe;
     volatile String deleteVersion;
+    volatile int exactDeleteStatus = 204;
+    volatile String exactDeleteCode;
+    volatile boolean loseExactDeleteResponse;
+    final AtomicInteger exactGetRequests = new AtomicInteger();
+    volatile String lastExactGetVersion;
     final AtomicInteger puts = new AtomicInteger();
     final AtomicInteger gets = new AtomicInteger();
     final AtomicInteger heads = new AtomicInteger();
@@ -65,6 +88,7 @@ final class OssHttpFixture implements AutoCloseable {
     volatile boolean streamPut;
     volatile long streamedBytes;
     volatile String streamedSha256;
+    volatile int headErrorStatus;
     volatile String lastHeadVersion;
     volatile String lastHeadAuthorization;
     volatile boolean badUploadCrc;
@@ -115,8 +139,31 @@ final class OssHttpFixture implements AutoCloseable {
         absentDeleteMarker = false;
         missingVersionCode = "NoSuchVersion";
         multipart.clear();
+        multipartAdmissions.clear();
+        multipartInitiations.set(0);
+        multipartParts.set(0);
+        multipartCompletions.set(0);
+        lastCompletionBody = null;
+        lastCompletedUpload = null;
+        omitMultipartCompletionVersion = false;
+        loseMultipartCompletionResponse = false;
         abortedUploads.set(0);
+        abortRequests.set(0);
+        multipartProbes.set(0);
+        multipartAbortStatus = 204;
+        multipartAbortCode = null;
+        retainMultipart = false;
+        loseAbortResponse = false;
+        multipartProbeStatus = 0;
+        multipartProbeCode = null;
+        lastAbort = null;
+        lastProbe = null;
         deleteVersion = null;
+        exactDeleteStatus = 204;
+        exactDeleteCode = null;
+        loseExactDeleteResponse = false;
+        exactGetRequests.set(0);
+        lastExactGetVersion = null;
         puts.set(0);
         gets.set(0);
         heads.set(0);
@@ -132,6 +179,7 @@ final class OssHttpFixture implements AutoCloseable {
         streamPut = false;
         streamedBytes = 0;
         streamedSha256 = null;
+        headErrorStatus = 0;
         lastHeadVersion = null;
         lastHeadAuthorization = null;
         badUploadCrc = false;
@@ -150,18 +198,7 @@ final class OssHttpFixture implements AutoCloseable {
         try (exchange) {
             if (exchange.getRequestURI().getRawQuery() != null
                     && exchange.getRequestURI().getRawQuery().contains("versioning")) {
-                versions.incrementAndGet();
-                if (onVersioning != null) onVersioning.run();
-                BodyBlock block = controlBlock;
-                if (block != null) {
-                    exchange.sendResponseHeaders(200, 64 * 1024 + 2);
-                    exchange.getResponseBody().write(new byte[1024]);
-                    exchange.getResponseBody().flush();
-                    block.awaitRelease();
-                    return;
-                }
-                String status = versioning == null ? "" : "<Status>" + versioning + "</Status>";
-                send(exchange, 200, "<VersioningConfiguration>" + status + "</VersioningConfiguration>");
+                sendVersioning(exchange);
                 return;
             }
             String key = exchange.getRequestURI().getRawPath();
@@ -177,58 +214,101 @@ final class OssHttpFixture implements AutoCloseable {
                 exactDelete(exchange, key, version);
                 return;
             }
+            recordExactGet(exchange, version);
             Stored object = versionedMode && version != null
                     ? immutableVersions.get(key + "#" + version) : objects.get(key);
             if (object == null) {
                 missingObject(exchange, version);
                 return;
             }
-            object.metadata().forEach((name, value) -> exchange.getResponseHeaders().set("x-oss-meta-" + name, value));
-            exchange.getResponseHeaders().set("Content-Length", Long.toString(object.length()));
-            exchange.getResponseHeaders().set("Last-Modified", "Mon, 30 Nov 2026 00:00:00 GMT");
-            exchange.getResponseHeaders().set("ETag", etag(object.bytes()));
-            exchange.getResponseHeaders().set("Content-Type", "application/octet-stream");
-            if (object.encryption() != null) {
-                exchange.getResponseHeaders().set("x-oss-server-side-encryption", object.encryption());
-            }
-            if (object.kmsKey() != null) {
-                exchange.getResponseHeaders().set("x-oss-server-side-encryption-key-id", object.kmsKey());
-            }
-            if (object.version() != null) exchange.getResponseHeaders().set("x-oss-version-id", object.version());
-            if ("HEAD".equals(exchange.getRequestMethod())) {
-                heads.incrementAndGet();
-                lastHeadVersion = version;
-                lastHeadAuthorization = exchange.getRequestHeaders().getFirst("Authorization");
-                exchange.sendResponseHeaders(200, -1);
-            } else {
-                gets.incrementAndGet();
-                String range = exchange.getRequestHeaders().getFirst("Range");
-                if (filePlaneMode && range != null) {
-                    if (!"standard".equals(exchange.getRequestHeaders().getFirst("x-oss-range-behavior"))) {
-                        throw new IOException("OSS bounded range requires standard behavior");
-                    }
-                    String[] bounds = range.substring("bytes=".length()).split("-");
-                    int start = Integer.parseInt(bounds[0]);
-                    int end = Integer.parseInt(bounds[1]);
-                    byte[] slice = Arrays.copyOfRange(object.bytes(), start, end + 1);
-                    exchange.getResponseHeaders().set("Content-Length", Integer.toString(slice.length));
-                    exchange.getResponseHeaders().set("Content-Range",
-                            "bytes " + start + "-" + end + "/" + object.length());
-                    exchange.sendResponseHeaders(forgedRangeStatus ? 200 : 206, slice.length);
-                    exchange.getResponseBody().write(slice);
-                    return;
-                }
-                exchange.sendResponseHeaders(200, object.length() == 0 ? -1 : object.length());
-                BodyBlock block = bodyBlock;
-                if (block != null) block.awaitRelease();
-                exchange.getResponseBody().write(object.bytes());
-            }
+            serveStored(exchange, object, version);
         }
+    }
+
+    private void recordExactGet(HttpExchange exchange, String version) {
+        if (versionedMode && version != null && "GET".equals(exchange.getRequestMethod())) {
+            exactGetRequests.incrementAndGet();
+            lastExactGetVersion = version;
+        }
+    }
+
+    private void sendVersioning(HttpExchange exchange) throws IOException {
+        versions.incrementAndGet();
+        if (onVersioning != null) onVersioning.run();
+        BodyBlock block = controlBlock;
+        if (block != null) {
+            exchange.sendResponseHeaders(200, 64 * 1024 + 2);
+            exchange.getResponseBody().write(new byte[1024]);
+            exchange.getResponseBody().flush();
+            block.awaitRelease();
+            return;
+        }
+        String status = versioning == null ? "" : "<Status>" + versioning + "</Status>";
+        send(exchange, 200, "<VersioningConfiguration>" + status + "</VersioningConfiguration>");
+    }
+
+    private void serveStored(HttpExchange exchange, Stored object, String version) throws IOException {
+        if ("HEAD".equals(exchange.getRequestMethod())) {
+            heads.incrementAndGet();
+            lastHeadVersion = version;
+            lastHeadAuthorization = exchange.getRequestHeaders().getFirst("Authorization");
+            if (headErrorStatus != 0) {
+                exchange.sendResponseHeaders(headErrorStatus, -1);
+                return;
+            }
+            setStoredHeaders(exchange, object);
+            exchange.sendResponseHeaders(200, -1);
+        } else {
+            setStoredHeaders(exchange, object);
+            gets.incrementAndGet();
+            String range = exchange.getRequestHeaders().getFirst("Range");
+            if (filePlaneMode && range != null) {
+                if (!"standard".equals(exchange.getRequestHeaders().getFirst("x-oss-range-behavior"))) {
+                    throw new IOException("OSS bounded range requires standard behavior");
+                }
+                String[] bounds = range.substring("bytes=".length()).split("-");
+                int start = Integer.parseInt(bounds[0]);
+                int end = Integer.parseInt(bounds[1]);
+                byte[] slice = Arrays.copyOfRange(object.bytes(), start, end + 1);
+                exchange.getResponseHeaders().set("Content-Length", Integer.toString(slice.length));
+                exchange.getResponseHeaders().set("Content-Range",
+                        "bytes " + start + "-" + end + "/" + object.length());
+                exchange.sendResponseHeaders(forgedRangeStatus ? 200 : 206, slice.length);
+                exchange.getResponseBody().write(slice);
+                return;
+            }
+            exchange.sendResponseHeaders(200, object.length() == 0 ? -1 : object.length());
+            BodyBlock block = bodyBlock;
+            if (block != null) block.awaitRelease();
+            exchange.getResponseBody().write(object.bytes());
+        }
+    }
+
+    private static void setStoredHeaders(HttpExchange exchange, Stored object) throws IOException {
+        object.metadata().forEach((name, value) -> exchange.getResponseHeaders().set("x-oss-meta-" + name, value));
+        exchange.getResponseHeaders().set("Content-Length", Long.toString(object.length()));
+        exchange.getResponseHeaders().set("Last-Modified", "Mon, 30 Nov 2026 00:00:00 GMT");
+        exchange.getResponseHeaders().set("ETag", etag(object.bytes()));
+        exchange.getResponseHeaders().set("Content-Type", "application/octet-stream");
+        if (object.encryption() != null) {
+            exchange.getResponseHeaders().set("x-oss-server-side-encryption", object.encryption());
+        }
+        if (object.kmsKey() != null) {
+            exchange.getResponseHeaders().set("x-oss-server-side-encryption-key-id", object.kmsKey());
+        }
+        if (object.version() != null) exchange.getResponseHeaders().set("x-oss-version-id", object.version());
     }
 
     private void exactDelete(HttpExchange exchange, String key, String version) throws IOException {
         deletes.incrementAndGet();
-        if (!ignoreExactDelete) immutableVersions.remove(key + "#" + version);
+        if (!ignoreExactDelete && (exactDeleteStatus == 204 || exactDeleteStatus >= 500)) {
+            immutableVersions.remove(key + "#" + version);
+        }
+        if (loseExactDeleteResponse) return;
+        if (exactDeleteStatus != 204) {
+            error(exchange, exactDeleteStatus, exactDeleteCode);
+            return;
+        }
         exchange.getResponseHeaders().set("x-oss-version-id", deleteVersion == null ? version : deleteVersion);
         exchange.sendResponseHeaders(204, -1);
     }
@@ -320,18 +400,38 @@ final class OssHttpFixture implements AutoCloseable {
         if (params.containsKey("uploads") && "POST".equals(method)) {
             String id = UUID.randomUUID().toString();
             multipart.put(id, new ConcurrentHashMap<>());
+            multipartInitiations.incrementAndGet();
+            var headers = exchange.getRequestHeaders();
+            multipartAdmissions.put(id, new MultipartAdmission(key,
+                    headers.getFirst("x-oss-server-side-encryption"),
+                    headers.getFirst("x-oss-server-side-encryption-key-id")));
             send(exchange, 200, "<InitiateMultipartUploadResult><Bucket>test-bucket</Bucket><Key>"
-                    + key + "</Key><UploadId>" + id + "</UploadId></InitiateMultipartUploadResult>");
+                    + multipartObjectKey(key) + "</Key><UploadId>" + id + "</UploadId></InitiateMultipartUploadResult>");
             return true;
         }
         if (params.containsKey("uploadId")) {
             String id = params.get("uploadId");
+            if ("POST".equals(method)) multipartCompletions.incrementAndGet();
             var parts = multipart.get(id);
+            if ("DELETE".equals(method)) {
+                multipartAbort(exchange, key, id, parts != null);
+                return true;
+            }
+            if ("GET".equals(method)) {
+                multipartProbe(exchange, key, id, params.get("max-parts"), parts != null);
+                return true;
+            }
             if (parts == null) {
                 error(exchange, 404, "NoSuchUpload");
                 return true;
             }
+            var admitted = multipartAdmissions.get(id);
+            if (admitted == null || !admitted.key().equals(key)) {
+                error(exchange, 404, "NoSuchUpload");
+                return true;
+            }
             if ("PUT".equals(method)) {
+                multipartParts.incrementAndGet();
                 byte[] bytes = exchange.getRequestBody().readAllBytes();
                 parts.put(Integer.parseInt(params.get("partNumber")), bytes);
                 exchange.getResponseHeaders().set("ETag", etag(bytes));
@@ -339,22 +439,8 @@ final class OssHttpFixture implements AutoCloseable {
                 crc.update(bytes, 0, bytes.length);
                 exchange.getResponseHeaders().set("x-oss-hash-crc64ecma", Long.toUnsignedString(crc.getValue()));
                 exchange.sendResponseHeaders(200, -1);
-            } else if ("DELETE".equals(method)) {
-                multipart.remove(id);
-                abortedUploads.incrementAndGet();
-                exchange.sendResponseHeaders(204, -1);
             } else {
-                exchange.getRequestBody().readAllBytes();
-                var buffer = new java.io.ByteArrayOutputStream();
-                for (var part : new java.util.TreeMap<>(parts).values()) buffer.write(part);
-                byte[] data = buffer.toByteArray();
-                var stored = new Stored(data, data.length, Map.of(), "AES256", null, putVersion);
-                objects.put(key, stored);
-                immutableVersions.put(key + "#" + putVersion, stored);
-                multipart.remove(id);
-                exchange.getResponseHeaders().set("x-oss-version-id", putVersion);
-                send(exchange, 200, "<CompleteMultipartUploadResult><Bucket>test-bucket</Bucket><Key>"
-                        + key + "</Key><ETag>" + etag(data) + "</ETag></CompleteMultipartUploadResult>");
+                completeFileMultipart(exchange, key, id, parts, admitted);
             }
             return true;
         }
@@ -373,6 +459,73 @@ final class OssHttpFixture implements AutoCloseable {
         }
         return false;
     }
+
+    private record MultipartAdmission(String key, String encryption, String kmsKey) {}
+
+    private static String multipartObjectKey(String key) {
+        return URI.create(key).getPath().substring("/test-bucket/".length())
+                .replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
+    }
+
+    private void completeFileMultipart(HttpExchange exchange, String key, String id,
+            Map<Integer, byte[]> parts, MultipartAdmission admitted) throws IOException {
+        lastCompletedUpload = id;
+        lastCompletionBody = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+        var buffer = new java.io.ByteArrayOutputStream();
+        for (var part : new java.util.TreeMap<>(parts).values()) buffer.write(part);
+        byte[] data = buffer.toByteArray();
+        var stored = new Stored(data, data.length, Map.of(), admitted.encryption(),
+                wrongStoredKmsKey ? "wrong-key" : admitted.kmsKey(), putVersion);
+        objects.put(key, stored);
+        immutableVersions.put(key + "#" + putVersion, stored);
+        multipart.remove(id);
+        multipartAdmissions.remove(id);
+        if (loseMultipartCompletionResponse) return;
+        if (!omitMultipartCompletionVersion && putVersion != null) {
+            exchange.getResponseHeaders().set("x-oss-version-id", putVersion);
+        }
+        exchange.getResponseHeaders().set("x-oss-server-side-encryption", admitted.encryption());
+        send(exchange, 200, "<CompleteMultipartUploadResult><Bucket>test-bucket</Bucket><Key>"
+                + multipartObjectKey(key) + "</Key><ETag>" + etag(data) + "</ETag></CompleteMultipartUploadResult>");
+    }
+
+    private void multipartAbort(HttpExchange exchange, String key, String id, boolean exists) throws IOException {
+        abortRequests.incrementAndGet();
+        lastAbort = new MultipartControl(key, id, null, exchange.getRequestHeaders().getFirst("Authorization"));
+        if (!exists) {
+            error(exchange, 404, "NoSuchUpload");
+            return;
+        }
+        if (!retainMultipart && (multipartAbortStatus == 204 || multipartAbortStatus >= 500)) {
+            multipart.remove(id);
+            multipartAdmissions.remove(id);
+            abortedUploads.incrementAndGet();
+        }
+        if (loseAbortResponse) return;
+        if (multipartAbortStatus == 204) {
+            exchange.sendResponseHeaders(204, -1);
+        } else {
+            error(exchange, multipartAbortStatus, multipartAbortCode);
+        }
+    }
+
+    private void multipartProbe(HttpExchange exchange, String key, String id, String maxParts, boolean exists)
+            throws IOException {
+        multipartProbes.incrementAndGet();
+        lastProbe = new MultipartControl(key, id, maxParts, exchange.getRequestHeaders().getFirst("Authorization"));
+        if (multipartProbeStatus != 0) {
+            error(exchange, multipartProbeStatus, multipartProbeCode);
+        } else if (!exists) {
+            error(exchange, 404, "NoSuchUpload");
+        } else {
+            send(exchange, 200, "<ListPartsResult><Bucket>test-bucket</Bucket><Key>" + key
+                    + "</Key><UploadId>" + id + "</UploadId><MaxParts>1</MaxParts><IsTruncated>false</IsTruncated>"
+                    + "</ListPartsResult>");
+        }
+    }
+
+    record MultipartControl(String key, String uploadId, String maxParts, String authorization) { }
+
 
     private static String etag(byte[] bytes) {
         return "\"" + Integer.toHexString(Arrays.hashCode(bytes)) + "\"";

@@ -1,6 +1,12 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
+import org.pangrova.common.file.ExactObjectReclaimEvidence;
+import org.pangrova.common.file.ExactObjectReclaimEvidence.Observation;
+import org.pangrova.common.file.ExactObjectReclaimEvidence.AbsenceReason;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.connector.api.metadata.SourceCleanupAbsenceProof;
 import org.pangrova.connector.api.enums.SourceObjectPurpose;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.PreparedSourcePublication;
@@ -15,6 +21,7 @@ import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelSnapshot;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
+import org.pangrova.testing.testkit.postgres.SharedPostgres;
 
 import javax.sql.DataSource;
 import java.sql.Connection;
@@ -109,6 +116,10 @@ class JdbcSourceRevisionReceiptIntegrationTest {
     }
 
     static void exerciseWinnerCleanup(DataSource source) throws Exception {
+        exerciseWinnerCleanup(source, false);
+    }
+
+    private static CompletedCleanup exerciseWinnerCleanup(DataSource source, boolean historical) throws Exception {
         var deployment = new SourceCatalogDeployment("source-scope", "source-instance", 1);
         var key = new SourceTableKey("tenant", new SchemaTableName("db", "records"));
         var base = new SourceTableState(key, "table-id", ROOT, 1, 1, 0, 0, SHA, new byte[]{1});
@@ -177,8 +188,13 @@ class JdbcSourceRevisionReceiptIntegrationTest {
             assertThatThrownBy(() -> JdbcSourceObjectCleanup.reserve(connection, reservation, true))
                     .hasMessageContaining("original winner byte proof");
             connection.rollback(save);
-            JdbcSourceObjectCleanup.complete(connection, reservation, batch); // joined provider receipt test seam
-            JdbcSourceObjectCleanup.complete(connection, reservation, batch);
+            var proof = syntheticProof(batch, Observation.AFTER_DELETE_REQUEST, AbsenceReason.NO_SUCH_VERSION);
+            if (historical) {
+                // Actual V185 schema allowed the old echo-only completion.
+                JdbcSourceObjectCleanup.markDeleted(connection, reservation, batch);
+            } else {
+                verifyAbsenceProof(connection, reservation, batch, proof);
+            }
             assertThat(JdbcSourceObjectCleanup.reserve(connection, reservation, true)).isEmpty();
             assertThat(holdReason(connection, sidecar)).isEmpty();
             assertThat(holdReason(connection, unknownSidecar)).contains("MISSING_STORAGE_GENERATION");
@@ -196,6 +212,103 @@ class JdbcSourceRevisionReceiptIntegrationTest {
                 assertThat(result.next()).isFalse();
             }
             connection.commit();
+            return new CompletedCleanup(reservation, batch, proof);
+        }
+    }
+
+    private record CompletedCleanup(SourcePublicationReservation reservation, SourceCleanupBatch batch,
+            SourceCleanupAbsenceProof proof) {}
+
+    private static SourceCleanupAbsenceProof syntheticProof(SourceCleanupBatch batch, Observation observation,
+            AbsenceReason reason) {
+        // DB-only fixture, no claim of an actual provider observation or business deletion.
+        return SourceCleanupAbsenceProof.of(batch, java.util.stream.IntStream.range(0, batch.objects().size())
+                .mapToObj(index -> new ExactObjectReclaimEvidence(batch.exactRevisions().get(index),
+                        batch.objects().get(index).winnerChecksumSha256(), observation, reason)).toList());
+    }
+
+    private static void verifyAbsenceProof(Connection connection, SourcePublicationReservation reservation,
+            SourceCleanupBatch batch, SourceCleanupAbsenceProof proof) throws Exception {
+        assertThatThrownBy(() -> JdbcSourceObjectCleanup.complete(connection, reservation, batch))
+                .hasMessageContaining("joined provider absence");
+        var first = batch.exactRevisions().get(0);
+        var wrong = new ExactObjectRevision(first.provider(), first.scopeSha256(), first.objectKey(),
+                "different-version", first.sizeBytes());
+        var substitute = new SourceCleanupAbsenceProof(batch.exactReceiptSha256(), List.of(
+                new ExactObjectReclaimEvidence(wrong, proof.observations().get(0).checksumSha256(),
+                        Observation.AFTER_DELETE_REQUEST, AbsenceReason.NO_SUCH_VERSION)));
+        assertThatThrownBy(() -> JdbcSourceObjectCleanup.complete(connection, reservation, batch,
+                Optional.of(substitute))).hasMessageContaining("substitutes a retired revision");
+        var save = connection.setSavepoint();
+        assertThatThrownBy(() -> {
+            try (var statement = connection.createStatement()) {
+                statement.executeUpdate("UPDATE managed_source_objects SET deleted_at=clock_timestamp() "
+                        + "WHERE cleanup_id IS NOT NULL");
+            }
+        }).hasMessageContaining("complete provider absence proof");
+        connection.rollback(save);
+        JdbcSourceObjectCleanup.complete(connection, reservation, batch, Optional.of(proof));
+        var retry = syntheticProof(batch, Observation.ALREADY_ABSENT, AbsenceReason.NO_SUCH_KEY);
+        JdbcSourceObjectCleanup.complete(connection, reservation, batch, Optional.of(retry));
+        try (var statement = connection.createStatement(); var result = statement.executeQuery(
+                "SELECT p.absence_sha256,m.observation,m.absence_reason,m.version_id "
+                        + "FROM managed_source_complete_absence_proofs p "
+                        + "JOIN managed_source_cleanup_absence_members m USING(cleanup_id)")) {
+            assertThat(result.next()).isTrue();
+            assertThat(result.getString(1)).isEqualTo(proof.sha256());
+            assertThat(result.getString(2)).isEqualTo("AFTER_DELETE_REQUEST");
+            assertThat(result.getString(3)).isEqualTo("NO_SUCH_VERSION");
+            assertThat(result.getString(4)).isEqualTo(first.versionId());
+            assertThat(result.next()).isFalse();
+        }
+        save = connection.setSavepoint();
+        assertThatThrownBy(() -> {
+            try (var statement = connection.createStatement()) {
+                statement.executeUpdate("UPDATE managed_source_cleanup_absence_members SET version_id='replacement'");
+            }
+        }).hasMessageContaining("immutable");
+        connection.rollback(save);
+        save = connection.setSavepoint();
+        assertThatThrownBy(() -> {
+            try (var statement = connection.createStatement()) {
+                statement.executeUpdate("UPDATE managed_source_objects SET deleted_at=NULL WHERE cleanup_id IS NOT NULL");
+            }
+        }).hasMessageContaining("immutable");
+        connection.rollback(save);
+    }
+
+    @Test
+    void upgradeDoesNotFabricateAbsenceForPreviouslyCompletedTypedBatch() throws Exception {
+        exerciseUpgradeAbsence(SharedPostgres.isolatedDataSource());
+    }
+
+    static void exerciseUpgradeAbsence(DataSource source) throws Exception {
+        Flyway.configure().dataSource(source).locations("classpath:db/migration").target("185").load().migrate();
+        var historical = exerciseWinnerCleanup(source, true);
+        var migrate = Flyway.configure().dataSource(source).locations("classpath:db/migration").target("186").load();
+        assertThat(migrate.migrate().migrationsExecuted).isOne();
+        assertThat(migrate.validateWithResult().validationSuccessful).isTrue();
+        assertThat(migrate.migrate().migrationsExecuted).isZero();
+        try (var connection = source.getConnection()) {
+            connection.setAutoCommit(false);
+            assertThatThrownBy(() -> JdbcSourceObjectCleanup.complete(connection, historical.reservation(),
+                    historical.batch(), Optional.of(historical.proof())))
+                    .hasMessageContaining("lacks qualified provider absence proof");
+            var save = connection.setSavepoint();
+            assertThatThrownBy(() -> {
+                try (var statement = connection.createStatement()) {
+                    statement.executeUpdate("UPDATE managed_source_cleanup_batches SET state='DELETING',deleted_at=NULL");
+                }
+            }).hasMessageContaining("immutable");
+            connection.rollback(save);
+            try (var statement = connection.createStatement(); var result = statement.executeQuery(
+                    "SELECT (SELECT count(*) FROM managed_source_cleanup_absence_proofs),"
+                            + "(SELECT count(*) FROM managed_source_cleanup_batches WHERE state='DELETED')")) {
+                assertThat(result.next()).isTrue();
+                assertThat(result.getLong(1)).isZero();
+                assertThat(result.getLong(2)).isOne();
+            }
+            connection.rollback();
         }
     }
 

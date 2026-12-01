@@ -2,9 +2,16 @@ package org.pangrova.persistence.catalog.postgresql.source;
 
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.SourceTableState;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.util.HexFormat;
 import java.sql.SQLException;
 
 /** Exact immutable accepted-membership holds, isolated from catalog head and write publication logic. */
@@ -12,6 +19,115 @@ final class JdbcRetainedSourceSnapshotAuthority {
     enum Operation { PIN, VALIDATE, RELEASE }
 
     private JdbcRetainedSourceSnapshotAuthority() {}
+
+    record Hold(SourceTableKey key, SnapshotPinOwner owner, Operation operation) {
+        boolean releasing() { return operation == Operation.RELEASE; }
+    }
+
+    @FunctionalInterface
+    interface HeadReader {
+        SourceTableState read(Connection c, SourceTableKey key) throws SQLException;
+    }
+
+    @FunctionalInterface
+    interface SnapshotReader {
+        SourceSnapshot read(ResultSet row) throws SQLException;
+    }
+
+    @FunctionalInterface
+    interface ScopeVerifier {
+        void require(Connection c, SourceSnapshot snapshot) throws SQLException;
+    }
+
+    record ReadAccess(HeadReader head, SnapshotReader snapshot, ScopeVerifier scope) {}
+
+    /** Existing physical-table selector. Acquisition locks its live incarnation before the publication. */
+    static SourceSnapshot byTable(Connection c, SourceCatalogDeployment deployment, Hold hold, long version,
+            TableIdentity identity, ReadAccess reads) throws SQLException {
+        JdbcSourceNamespace.requireCurrent(c, deployment, identity.location());
+        var live = hold.releasing() ? null : reads.head().read(c, hold.key());
+        if (!hold.releasing()) {
+            requireVisible(live, identity.formatTableUuid(), identity.location());
+        }
+        SourceSnapshot accepted;
+        try (var query = c.prepareStatement("SELECT * FROM managed_source_publications WHERE "
+                + "catalog_name=? AND catalog_incarnation=? AND tenant_id=? AND schema_name=? AND table_name=? "
+                + "AND table_id=? AND dataset_uri=? AND published_version=? AND state='ACCEPTED' FOR UPDATE")) {
+            bindScope(query, deployment, hold.key());
+            query.setString(6, identity.formatTableUuid());
+            query.setString(7, identity.location());
+            query.setLong(8, version);
+            accepted = selected(query, reads.snapshot());
+        }
+        if (!hold.releasing()) requireVisibleVersion(live, accepted.table());
+        if (!HexFormat.of().formatHex(accepted.table().schemaSha256()).equals(identity.schemaFingerprint())) {
+            throw new IllegalStateException("Retained source schema differs from accepted membership");
+        }
+        return applyScoped(c, hold, accepted, reads);
+    }
+
+    /** Exact immutable publication selector; all proof/scope checks precede the owner mutation. */
+    static SourceSnapshot byPublication(Connection c, SourceCatalogDeployment deployment, Hold hold,
+            SourceRetentionIdentity expected, ReadAccess reads) throws SQLException {
+        // Same head-before-publication lock order as the physical-table acquisition. Release never selects HEAD.
+        var live = hold.releasing() ? null : reads.head().read(c, hold.key());
+        SourceSnapshot accepted;
+        try (var query = c.prepareStatement("SELECT * FROM managed_source_publications WHERE "
+                + "catalog_name=? AND catalog_incarnation=? AND tenant_id=? AND schema_name=? AND table_name=? "
+                + "AND fingerprint=? AND published_version=? AND state='ACCEPTED' FOR UPDATE")) {
+            bindScope(query, deployment, hold.key());
+            query.setString(6, expected.membershipId());
+            query.setLong(7, expected.version());
+            accepted = selected(query, reads.snapshot());
+        }
+        if (!expected.equals(SourceRetentionIdentity.from(accepted.reference()))) {
+            throw new IllegalStateException("Exact retained publication proof differs from accepted membership");
+        }
+        var table = accepted.table();
+        if (!hold.releasing()) {
+            JdbcSourceNamespace.requireCurrent(c, deployment, table.datasetUri());
+            requireVisibleVersion(live, table);
+        }
+        // Exact owner release is metadata-only after upper-level drain. The original accepted
+        // membership and guarded catalog/tenant remain authoritative even if its route changed.
+        return applyScoped(c, hold, accepted, reads);
+    }
+
+    private static void requireVisible(SourceTableState live, String tableId, String location) {
+        if (live == null || !live.tableId().equals(tableId) || !live.datasetUri().equals(location)) {
+            throw new IllegalStateException("Retained source incarnation is no longer visible");
+        }
+    }
+
+    private static void requireVisibleVersion(SourceTableState live, SourceTableState accepted) {
+        requireVisible(live, accepted.tableId(), accepted.datasetUri());
+        if (live.generation() != accepted.generation() || live.version() < accepted.version()) {
+            throw new IllegalStateException("Retained source incarnation is no longer visible");
+        }
+    }
+
+    private static void bindScope(PreparedStatement query, SourceCatalogDeployment deployment, SourceTableKey key)
+            throws SQLException {
+        query.setString(1, deployment.catalog());
+        query.setString(2, deployment.incarnation());
+        query.setString(3, key.tenant());
+        query.setString(4, key.table().schema());
+        query.setString(5, key.table().table());
+    }
+
+    private static SourceSnapshot selected(PreparedStatement query, SnapshotReader reader) throws SQLException {
+        try (var row = query.executeQuery()) {
+            if (!row.next()) throw new IllegalStateException("Exact retained membership is absent");
+            return reader.read(row);
+        }
+    }
+
+    private static SourceSnapshot applyScoped(Connection c, Hold hold, SourceSnapshot accepted, ReadAccess reads)
+            throws SQLException {
+        if (!hold.releasing()) reads.scope().require(c, accepted);
+        apply(c, accepted, hold.owner(), hold.operation());
+        return accepted;
+    }
 
     static void apply(Connection connection, SourceSnapshot accepted, SnapshotPinOwner owner, Operation operation)
             throws SQLException {

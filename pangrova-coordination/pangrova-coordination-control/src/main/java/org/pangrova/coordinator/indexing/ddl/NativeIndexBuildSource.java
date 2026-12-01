@@ -1,0 +1,66 @@
+package org.pangrova.coordinator.indexing.ddl;
+
+import org.pangrova.common.enums.PangrovaErrorCode;
+import org.pangrova.common.exception.PangrovaException;
+import org.pangrova.connector.api.enums.ReadSnapshotState;
+import org.pangrova.connector.api.metadata.ConnectorMetadata;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner;
+import org.pangrova.indexing.api.descriptor.IndexDescriptor;
+import org.pangrova.indexing.api.descriptor.IndexSchemaFingerprint;
+
+/** The exact retained read declaration used by both Native build shape and source enumeration. */
+final class NativeIndexBuildSource {
+
+    private NativeIndexBuildSource() {}
+
+    static ConnectorReadSelection select(QualifiedTableName table, String snapshot,
+            ConnectorSession session, ConnectorMetadata metadata) {
+        var name = new SchemaTableName(table.schema(), table.table());
+        var current = metadata.getPhysicalTableHandle(session, name);
+        if (current == null) {
+            throw validation("Native index source table disappeared: " + table);
+        }
+        boolean empty = SnapshotGenerationSplitPlanner.EMPTY_SNAPSHOT.equals(snapshot);
+        var selector = empty ? current : current.withTimeTravelSnapshot(snapshot);
+        if (!empty && selector == current) {
+            throw validation("Connector cannot select the exact Native index source snapshot");
+        }
+        var selected = metadata.bindRead(session, selector);
+        boolean matches = empty ? selected.state() == ReadSnapshotState.EMPTY
+                : selected.state() == ReadSnapshotState.SNAPSHOT
+                        && snapshot.equals(Long.toString(selected.snapshotId().orElseThrow()));
+        if (!matches || !name.equals(selected.declaration().metadata().table())
+                || selected.handle().incrementalRange().isPresent()
+                || selected.schemaIdentity().isEmpty()) {
+            throw validation("Native index build requires an exact selected source snapshot and schema");
+        }
+        return selected;
+    }
+
+    static ConnectorTableMetadata.Column resolveColumn(
+            IndexDescriptor descriptor, String columnName, ConnectorReadSelection selected) {
+        var fields = selected.schemaIdentity().orElseThrow().fields();
+        try {
+            if (!IndexSchemaFingerprint.of(descriptor.columnNames(), fields)
+                    .equals(descriptor.sourceSchemaFingerprint())) {
+                throw validation("Native index selected schema differs from its persisted declaration");
+            }
+            return IndexSchemaFingerprint.resolveExactColumn(columnName, fields);
+        } catch (IllegalArgumentException failure) {
+            throw validation("Index column binding is unavailable: " + columnName, failure);
+        }
+    }
+
+    private static PangrovaException validation(String message) {
+        return new PangrovaException(PangrovaErrorCode.METADATA_INDEX_VALIDATION_ERROR, message);
+    }
+
+    private static PangrovaException validation(String message, Throwable cause) {
+        return new PangrovaException(PangrovaErrorCode.METADATA_INDEX_VALIDATION_ERROR, message, cause);
+    }
+}

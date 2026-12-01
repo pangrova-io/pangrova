@@ -1,6 +1,8 @@
 package org.pangrova.connector.iceberg;
 
 import org.pangrova.connector.api.enums.TableDeclarationEvidence;
+import org.pangrova.common.enums.PangrovaErrorCode;
+import org.pangrova.connector.api.exception.ConnectorException;
 import org.pangrova.connector.iceberg.handle.IcebergColumnHandle;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandle;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandleFactory;
@@ -9,6 +11,7 @@ import org.pangrova.connector.api.metadata.table.ColumnHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata;
+import org.pangrova.connector.api.metadata.table.FileColumnDeclaration;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.Schema;
@@ -93,6 +96,15 @@ final class IcebergCatalogTables {
     /** Builds the connector table metadata for the given handle. */
     ConnectorTableMetadata getTableMetadata(IcebergTableHandle handle) {
         return getTableReadMetadata(handle).requireExactDeclaration();
+    }
+
+    List<FileColumnDeclaration> getFileColumnDeclarations(IcebergTableHandle handle) {
+        var evidence = IcebergReadSchema.resolveFileDeclaration(handle, resolveTable(handle));
+        var name = new SchemaTableName(handle.schemaName(), handle.tableName());
+        var properties = evidence.declarationProperties().orElseThrow(() ->
+                new ConnectorException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
+                        "Historical FILE declaration evidence is unavailable for " + name));
+        return declaration(name, evidence.schema(), properties).fileColumns();
     }
 
     ConnectorTableReadMetadata getTableReadMetadata(IcebergTableHandle handle) {

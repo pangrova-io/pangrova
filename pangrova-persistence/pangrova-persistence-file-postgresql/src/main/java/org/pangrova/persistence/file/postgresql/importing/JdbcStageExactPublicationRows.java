@@ -1,0 +1,225 @@
+package org.pangrova.persistence.file.postgresql.importing;
+
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.util.UUID;
+
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.file.api.importing.StageExactPublication;
+import org.pangrova.file.api.importing.StageImportManifest;
+import org.pangrova.security.api.exception.AccessDeniedException;
+
+/** Durable append-only physical publication facts; the caller owns the existing Stage transaction and nonce fence. */
+final class JdbcStageExactPublicationRows {
+    private JdbcStageExactPublicationRows() {}
+
+    /** Also works against a pre-V200 schema during legacy upgrade and existing receipt replay. */
+    static boolean exactCohort(Connection connection, UUID importId, String sourceSha256) throws SQLException {
+        try (var query = connection.prepareStatement("""
+                SELECT COALESCE(to_jsonb(r)->>'exact_publication_cohort','false')::boolean
+                FROM stage_import_copy_receipts r WHERE import_id=? AND source_sha256=?
+                """)) {
+            query.setObject(1, importId);
+            query.setString(2, sourceSha256);
+            try (var rows = query.executeQuery()) {
+                return rows.next() && rows.getBoolean(1);
+            }
+        }
+    }
+
+    static void reserve(Connection connection, StageImportManifest manifest, String nonceHash,
+            StageExactPublication.Reservation reservation, boolean retainLate) throws SQLException {
+        // A lost reservation response is not permission to reuse the physical target. One nonce, one attempt.
+        String sql = retainLate ? """
+                INSERT INTO stage_import_exact_publication_reservations(
+                    publication_id,import_id,source_sha256,tenant_id,blob_tenant_scope,content_sha256,
+                    content_bytes,backend_sha256,origin_nonce_sha256,provider,scope_sha256,object_key,
+                    late_receipt_cohort)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,TRUE) ON CONFLICT(origin_nonce_sha256) DO NOTHING
+                """ : """
+                INSERT INTO stage_import_exact_publication_reservations(
+                    publication_id,import_id,source_sha256,tenant_id,blob_tenant_scope,content_sha256,
+                    content_bytes,backend_sha256,origin_nonce_sha256,provider,scope_sha256,object_key)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(origin_nonce_sha256) DO NOTHING
+                """;
+        try (var insert = connection.prepareStatement(sql)) {
+            bindReservation(insert, manifest, nonceHash, reservation);
+            if (insert.executeUpdate() != 1) throw denied();
+        }
+    }
+
+    static int bindReservation(java.sql.PreparedStatement insert, StageImportManifest manifest, String nonceHash,
+            StageExactPublication.Reservation reservation) throws SQLException {
+        var receipt = reservation.content();
+        var target = reservation.target();
+        int column = 1;
+        insert.setObject(column++, reservation.publicationId());
+        insert.setObject(column++, manifest.importId());
+        insert.setString(column++, receipt.sourceSha256());
+        insert.setString(column++, manifest.tenantId());
+        insert.setString(column++, receipt.object().tenantScope());
+        insert.setString(column++, receipt.object().checksum());
+        insert.setLong(column++, receipt.object().size());
+        insert.setString(column++, receipt.backendSha256());
+        insert.setString(column++, nonceHash);
+        insert.setString(column++, target.provider().name());
+        insert.setString(column++, target.scopeSha256());
+        insert.setString(column++, target.objectKey());
+        return column;
+    }
+
+    static void requireReservation(Connection connection, StageImportManifest manifest, String nonceHash,
+            StageExactPublication.Reservation reservation) throws SQLException {
+        var receipt = reservation.content();
+        var target = reservation.target();
+        try (var query = connection.prepareStatement("""
+                SELECT 1 FROM stage_import_exact_publication_reservations
+                WHERE publication_id=? AND import_id=? AND source_sha256=? AND tenant_id=?
+                  AND blob_tenant_scope=? AND content_sha256=? AND content_bytes=? AND backend_sha256=?
+                  AND origin_nonce_sha256=? AND provider=? AND scope_sha256=? AND object_key=?
+                """)) {
+            int column = 1;
+            query.setObject(column++, reservation.publicationId());
+            query.setObject(column++, manifest.importId());
+            query.setString(column++, receipt.sourceSha256());
+            query.setString(column++, manifest.tenantId());
+            query.setString(column++, receipt.object().tenantScope());
+            query.setString(column++, receipt.object().checksum());
+            query.setLong(column++, receipt.object().size());
+            query.setString(column++, receipt.backendSha256());
+            query.setString(column++, nonceHash);
+            query.setString(column++, target.provider().name());
+            query.setString(column++, target.scopeSha256());
+            query.setString(column++, target.objectKey());
+            try (var rows = query.executeQuery()) {
+                if (!rows.next()) throw denied();
+            }
+        }
+    }
+
+    static void acknowledge(Connection connection, StageExactPublication.OriginalAcknowledgement acknowledgement)
+            throws SQLException {
+        acknowledge(connection, acknowledgement.reservation(), acknowledgement.revision());
+    }
+
+    static void acknowledge(Connection connection, StageExactPublication.Reservation reservation,
+            ExactObjectRevision revision) throws SQLException {
+        requireExactRevision(reservation, revision);
+        var id = reservation.publicationId();
+        try (var insert = connection.prepareStatement("""
+                INSERT INTO stage_import_exact_publication_acks(publication_id,version_id)
+                VALUES(?,?) ON CONFLICT(publication_id) DO NOTHING
+                """)) {
+            insert.setObject(1, id);
+            insert.setString(2, revision.versionId());
+            insert.executeUpdate();
+        }
+        requireAcknowledgement(connection, reservation, revision);
+    }
+
+    private static void requireExactRevision(StageExactPublication.Reservation reservation,
+            ExactObjectRevision revision) {
+        if (!reservation.target().acknowledged(revision.versionId()).equals(revision)) throw denied();
+    }
+
+    private static void requireAcknowledgement(Connection connection,
+            StageExactPublication.Reservation reservation, ExactObjectRevision revision) throws SQLException {
+        try (var query = connection.prepareStatement("""
+                SELECT version_id FROM stage_import_exact_publication_acks WHERE publication_id=?
+                """)) {
+            query.setObject(1, reservation.publicationId());
+            try (var rows = query.executeQuery()) {
+                if (!rows.next() || !revision.versionId().equals(rows.getString(1))) throw denied();
+            }
+        }
+    }
+
+    static StageExactPublication.Selection select(Connection connection, StageImportManifest manifest,
+            StageExactPublication.VerifiedReadback verified) throws SQLException {
+        var ack = verified.acknowledged();
+        return select(connection, manifest, ack.reservation(), ack.revision(), verified.sha256());
+    }
+
+    static StageExactPublication.Selection select(Connection connection, StageImportManifest manifest,
+            StageExactPublication.Reservation reservation, ExactObjectRevision revision, String verifiedSha256)
+            throws SQLException {
+        requireExactRevision(reservation, revision);
+        var receipt = reservation.content();
+        if (!receipt.object().checksum().equals(verifiedSha256)) throw denied();
+        requireAcknowledgement(connection, reservation, revision);
+        try (var insert = connection.prepareStatement("""
+                INSERT INTO stage_import_exact_publication_verifications(publication_id,content_sha256)
+                VALUES(?,?) ON CONFLICT(publication_id) DO NOTHING
+                """)) {
+            insert.setObject(1, reservation.publicationId());
+            insert.setString(2, verifiedSha256);
+            insert.executeUpdate();
+        }
+        try (var query = connection.prepareStatement("""
+                SELECT 1 FROM stage_import_exact_publication_verifications
+                WHERE publication_id=? AND content_sha256=?
+                """)) {
+            query.setObject(1, reservation.publicationId());
+            query.setString(2, verifiedSha256);
+            try (var rows = query.executeQuery()) {
+                if (!rows.next()) throw denied();
+            }
+        }
+        try (var insert = connection.prepareStatement("""
+                INSERT INTO managed_file_exact_publication_selection(tenant_id,blob_tenant_scope,content_sha256,
+                    content_bytes,backend_sha256,publication_id)
+                VALUES(?,?,?,?,?,?) ON CONFLICT(tenant_id,blob_tenant_scope,content_sha256,content_bytes,backend_sha256)
+                DO NOTHING
+                """)) {
+            bindContent(insert, manifest, reservation);
+            insert.setObject(6, reservation.publicationId());
+            insert.executeUpdate();
+        }
+        return selected(connection, manifest, reservation);
+    }
+
+    // The original prepared root is permanent under V187 and excluded from retirement by V200.
+    // Retain that positive witness explicitly; this private selection is not a future GC reader lease.
+    private static StageExactPublication.Selection selected(Connection connection, StageImportManifest manifest,
+            StageExactPublication.Reservation reservation) throws SQLException {
+        try (var query = connection.prepareStatement("""
+                SELECT s.publication_id,r.provider,r.scope_sha256,r.object_key,a.version_id,r.content_bytes
+                FROM managed_file_exact_publication_selection s
+                JOIN stage_import_exact_publication_reservations r ON r.publication_id=s.publication_id
+                JOIN stage_import_exact_publication_acks a ON a.publication_id=r.publication_id
+                JOIN stage_import_exact_publication_verifications v ON v.publication_id=r.publication_id
+                    AND v.content_sha256=s.content_sha256
+                JOIN stage_import_copy_receipts p ON p.import_id=r.import_id AND p.source_sha256=r.source_sha256
+                    AND p.tenant_id=s.tenant_id AND p.blob_tenant_scope=s.blob_tenant_scope
+                    AND p.content_sha256=s.content_sha256 AND p.content_bytes=s.content_bytes
+                    AND p.backend_sha256=s.backend_sha256 AND p.exact_publication_cohort
+                WHERE s.tenant_id=? AND s.blob_tenant_scope=? AND s.content_sha256=?
+                    AND s.content_bytes=? AND s.backend_sha256=?
+                    AND NOT EXISTS(SELECT 1 FROM stage_import_copy_root_retirements t WHERE t.import_id=r.import_id)
+                """)) {
+            bindContent(query, manifest, reservation);
+            try (var rows = query.executeQuery()) {
+                if (!rows.next()) throw denied();
+                var revision = new ExactObjectRevision(StorageType.valueOf(rows.getString(2)), rows.getString(3),
+                        rows.getString(4), rows.getString(5), rows.getLong(6));
+                return new StageExactPublication.Selection(rows.getObject(1, UUID.class),
+                        reservation.content().object(), reservation.content().backendSha256(), revision);
+            }
+        }
+    }
+
+    private static void bindContent(java.sql.PreparedStatement statement, StageImportManifest manifest,
+            StageExactPublication.Reservation reservation) throws SQLException {
+        var receipt = reservation.content();
+        statement.setString(1, manifest.tenantId());
+        statement.setString(2, receipt.object().tenantScope());
+        statement.setString(3, receipt.object().checksum());
+        statement.setLong(4, receipt.object().size());
+        statement.setString(5, receipt.backendSha256());
+    }
+
+    private static AccessDeniedException denied() {
+        return new AccessDeniedException("Stage exact publication lacks its original durable reservation or ACK");
+    }
+}

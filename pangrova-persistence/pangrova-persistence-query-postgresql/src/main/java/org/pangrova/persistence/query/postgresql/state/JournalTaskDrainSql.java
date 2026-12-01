@@ -167,8 +167,9 @@ final class JournalTaskDrainSql {
                     SELECT 1 FROM query_state_journal q WHERE q.query_id = s.execution_id
                     AND q.state IN ('FINISHED', 'FAILED', 'CANCELLED')
                 )
+                RETURNING event_id
             )
-            SELECT state FROM outcome
+            SELECT state,(SELECT event_id FROM terminal) AS terminal_event_id FROM outcome
             """;
 
     private static final String RETAIN = """
@@ -256,15 +257,21 @@ final class JournalTaskDrainSql {
                     return RecoveredTaskDrainOutcome.LOST_CLAIM;
                 }
             }
+            RecoveredTaskDrainOutcome outcome;
+            java.util.UUID terminalEvent;
             try (var statement = connection.prepareStatement(CONFIRM)) {
                 bindClaim(statement, claim);
                 try (var rows = statement.executeQuery()) {
                     if (!rows.next()) throw new SQLException("Task drain proof returned no outcome");
-                    var outcome = RecoveredTaskDrainOutcome.valueOf(rows.getString(1));
-                    connection.commit();
-                    return outcome;
+                    outcome = RecoveredTaskDrainOutcome.valueOf(rows.getString(1));
+                    terminalEvent = rows.getObject("terminal_event_id", java.util.UUID.class);
                 }
             }
+            if (terminalEvent != null) {
+                JournalRetainedExecutionDrains.terminal(connection, claim, terminalEvent, true);
+            }
+            connection.commit();
+            return outcome;
         } catch (SQLException | RuntimeException failure) {
             try {
                 connection.rollback();

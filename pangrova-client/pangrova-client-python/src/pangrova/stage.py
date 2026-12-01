@@ -2,17 +2,33 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
+from enum import Enum
 from re import fullmatch
 from time import monotonic, sleep
 from uuid import UUID
 
+from ._file_identity import bounded_identity_text, relative_object_path
 from .client import Client, _positive
 from .errors import ProtocolError
-from .files import FileLocation
-from .models import integer
+from .files import FileEntry
+from .models import integer, object_value
 
 _STATES = frozenset({"DISCOVERING", "PREPARING", "WRITING", "CANCEL_REQUESTED", "PUBLISHED", "ABORTED", "FAILED"})
+_SOURCE_PHASES = frozenset({"DISCOVERY_PENDING", "DISCOVERED", "PREPARED", "VERIFIED", "JOINED", "PUBLISHED"})
+_VERIFIED_PHASES = frozenset({"VERIFIED", "JOINED", "PUBLISHED"})
+_MAX_SOURCE_PAGE = 128
+_MAX_SOURCES = 4096
+
+
+def _source_bounds(offset: int, limit: int) -> None:
+    if type(offset) is not int or not 0 <= offset <= _MAX_SOURCES or type(limit) is not int or not 1 <= limit <= _MAX_SOURCE_PAGE:
+        raise ValueError("Stage source offset or page size is out of bounds")
+
+
+def _digest(value: object) -> bool:
+    return isinstance(value, str) and fullmatch(r"[0-9a-f]{64}", value) is not None
 
 
 def _uuid(value: str) -> str:
@@ -21,30 +37,119 @@ def _uuid(value: str) -> str:
     return value
 
 
+class StageSelectionMode(str, Enum):
+    DISCOVER_CURRENT = "DISCOVER_CURRENT"
+    EXPECTED_EXACT = "EXPECTED_EXACT"
+
+
+class StageDiscoveryFailureCode(str, Enum):
+    STAGE_SOURCE_VERSION_CHANGED = "STAGE_SOURCE_VERSION_CHANGED"
+    STAGE_SOURCE_SIZE_MISMATCH = "STAGE_SOURCE_SIZE_MISMATCH"
+
+
+_DISCOVERY_FAILURE_CODES = frozenset(code.value for code in StageDiscoveryFailureCode)
+
+
+@dataclass(frozen=True, slots=True)
+class StageSource:
+    """One requested logical path, optionally constrained to a positively observed immutable version."""
+
+    relative_path: str
+    immutable_version_id: str | None = None
+    size_bytes: int | None = None
+
+    def __post_init__(self) -> None:
+        if not relative_object_path(self.relative_path):
+            raise ValueError("Stage source path must be a bounded normalized relative key")
+        if (self.immutable_version_id is None) != (self.size_bytes is None):
+            raise ValueError("Expected Stage source requires both immutable version and byte size")
+        if self.immutable_version_id is not None and (
+                not bounded_identity_text(self.immutable_version_id) or self.immutable_version_id == "null"
+                or type(self.size_bytes) is not int or not 0 <= self.size_bytes <= (1 << 63) - 1):
+            raise ValueError("Expected Stage source requires an immutable version and nonnegative 64-bit size")
+
+    @classmethod
+    def from_entry(cls, entry: FileEntry) -> StageSource:
+        """Use actual authorized HEAD metadata, never a listing or merely conditional current version."""
+        if (not isinstance(entry, FileEntry) or entry.location.kind != "stages" or not entry.head_observed
+                or entry.immutable_version_id is None or entry.immutable_version_id != entry.provider_version):
+            raise ValueError("An authorized immutable Stage HEAD observation is required")
+        return cls(entry.location.path, entry.immutable_version_id, entry.size)
+
+    def to_wire(self) -> dict:
+        return {"relativePath": self.relative_path, "immutableVersionId": self.immutable_version_id,
+                "sizeBytes": self.size_bytes}
+
+
+@dataclass(frozen=True, slots=True)
+class StageSourceSelection:
+    """One coherent selection mode for every source in the same Stage."""
+
+    mode: StageSelectionMode
+    sources: tuple[StageSource, ...]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.mode, StageSelectionMode):
+            raise ValueError("A typed Stage selection mode is required")
+        if (not isinstance(self.sources, Sequence) or isinstance(self.sources, (str, bytes))
+                or not 1 <= len(self.sources) <= _MAX_SOURCES):
+            raise ValueError("Stage sources must be an explicit sequence")
+        sources = tuple(self.sources)
+        if not 1 <= len(sources) <= _MAX_SOURCES or any(not isinstance(source, StageSource) for source in sources):
+            raise ValueError("Stage sources must be nonempty, explicit and bounded")
+        if len({source.relative_path for source in sources}) != len(sources):
+            raise ValueError("Stage source paths must be distinct")
+        exact = self.mode == StageSelectionMode.EXPECTED_EXACT
+        if any((source.immutable_version_id is not None) != exact for source in sources):
+            raise ValueError("Stage selection cannot mix current discovery with exact expectations")
+        # Java String lexical order is the server's immutable source order.
+        object.__setattr__(self, "sources", tuple(sorted(
+            sources, key=lambda source: source.relative_path.encode("utf-16-be"))))
+
+    @classmethod
+    def discover_current(cls, paths: Sequence[str]) -> StageSourceSelection:
+        if (not isinstance(paths, Sequence) or isinstance(paths, (str, bytes))
+                or not 1 <= len(paths) <= _MAX_SOURCES):
+            raise ValueError("Stage paths must be an explicit sequence")
+        return cls(StageSelectionMode.DISCOVER_CURRENT, tuple(StageSource(path) for path in paths))
+
+    @classmethod
+    def expected_exact(cls, sources: Sequence[StageSource]) -> StageSourceSelection:
+        if (not isinstance(sources, Sequence) or isinstance(sources, (str, bytes))
+                or not 1 <= len(sources) <= _MAX_SOURCES):
+            raise ValueError("Stage sources must be nonempty, explicit and bounded")
+        return cls(StageSelectionMode.EXPECTED_EXACT, tuple(sources))
+
+    def to_wire(self) -> dict:
+        return {"mode": self.mode.value, "sources": [source.to_wire() for source in self.sources]}
+
+
 @dataclass(frozen=True, slots=True)
 class StageImportRequest:
     import_id: str
     stage_id: str
     destination_table_id: str
-    paths: tuple[str, ...]
+    selection: StageSourceSelection
 
     def __post_init__(self) -> None:
         for value in (self.import_id, self.stage_id, self.destination_table_id):
             _uuid(value)
-        if isinstance(self.paths, (str, bytes)):
-            raise ValueError("Stage paths must be an explicit sequence")
-        paths = tuple(self.paths)
-        if not 1 <= len(paths) <= 4096:
-            raise ValueError("Stage paths must be nonempty and bounded to 4096 entries")
-        for path in paths:
-            FileLocation("stages", "catalog", "schema", "stage", path)
-        if len(set(paths)) != len(paths):
-            raise ValueError("Stage paths must be distinct")
-        object.__setattr__(self, "paths", paths)
+        if not isinstance(self.selection, StageSourceSelection):
+            raise ValueError("One typed Stage source selection is required")
+
+    @classmethod
+    def discover_current(cls, import_id: str, stage_id: str, destination_table_id: str,
+                         paths: Sequence[str]) -> StageImportRequest:
+        return cls(import_id, stage_id, destination_table_id, StageSourceSelection.discover_current(paths))
+
+    @classmethod
+    def expected_exact(cls, import_id: str, stage_id: str, destination_table_id: str,
+                       sources: Sequence[StageSource]) -> StageImportRequest:
+        return cls(import_id, stage_id, destination_table_id, StageSourceSelection.expected_exact(sources))
 
     def to_wire(self) -> dict:
         return {"importId": self.import_id, "stageId": self.stage_id,
-                "destinationTableId": self.destination_table_id, "paths": list(self.paths)}
+                "destinationTableId": self.destination_table_id, "selection": self.selection.to_wire()}
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,7 +174,7 @@ class StageImportStatus:
         requested = integer(body.get("requestedSources"), "Stage requested sources")
         discovered = integer(body.get("discoveredSources"), "Stage discovered sources")
         digest = body.get("manifestSha256")
-        if not 1 <= requested <= 4096 or not 0 <= discovered <= requested:
+        if not 1 <= requested <= _MAX_SOURCES or not 0 <= discovered <= requested:
             raise ProtocolError("Invalid Stage import source counts")
         if digest is not None and (not isinstance(digest, str) or fullmatch(r"[0-9a-f]{64}", digest) is None):
             raise ProtocolError("Invalid Stage import manifest digest")
@@ -83,7 +188,98 @@ class StageImportStatus:
             raise ProtocolError("Failed Stage import requires its failure code")
         if state not in {"FAILED", "ABORTED"} and failure is not None:
             raise ProtocolError("Unexpected Stage import failure code")
+        if failure in _DISCOVERY_FAILURE_CODES and (
+                state != "FAILED" or digest is not None or discovered == requested):
+            raise ProtocolError("Exact Stage discovery rejection differs from job evidence")
         return cls(import_id, state, requested, discovered, digest, failure)
+
+
+@dataclass(frozen=True, slots=True)
+class StageImportSource:
+    """Logical positive import checkpoint; not a physical object reference or read grant."""
+
+    ordinal: int
+    relative_path: str
+    phase: str
+    source_sha256: str | None
+    size_bytes: int | None
+    content_sha256: str | None
+    mime_type: str | None
+    discovery_failure_code: StageDiscoveryFailureCode | None
+
+    @classmethod
+    def from_wire(cls, body: object, ordinal: int, published: bool) -> StageImportSource:
+        body = object_value(body, "Stage source observation")
+        path = body.get("relativePath")
+        phase = body.get("phase")
+        if (integer(body.get("ordinal"), "Stage source ordinal") != ordinal
+                or not relative_object_path(path)
+                or type(phase) is not str or phase not in _SOURCE_PHASES
+                or (phase == "PUBLISHED") != published):
+            raise ProtocolError("Stage source identity or positive checkpoint differs")
+        source, size = body.get("sourceSha256"), body.get("sizeBytes")
+        content, mime = body.get("contentSha256"), body.get("mimeType")
+        if phase == "DISCOVERY_PENDING":
+            if source is not None or size is not None:
+                raise ProtocolError("Undiscovered Stage source has discovery metadata")
+        elif not _digest(source) or integer(size, "Stage source size") < 0:
+            raise ProtocolError("Discovered Stage source lacks immutable identity")
+        if "discoveryFailureCode" not in body:
+            raise ProtocolError("Stage source lacks its explicit discovery failure field")
+        failure = body["discoveryFailureCode"]
+        if failure is not None and (type(failure) is not str or failure not in _DISCOVERY_FAILURE_CODES
+                                    or phase != "DISCOVERY_PENDING"):
+            raise ProtocolError("Stage source discovery failure differs from positive evidence")
+        if phase in _VERIFIED_PHASES:
+            if not _digest(content) or not bounded_identity_text(mime):
+                raise ProtocolError("Verified Stage source lacks content metadata")
+        elif content is not None or mime is not None:
+            raise ProtocolError("Unverified Stage source has content metadata")
+        return cls(ordinal, path, phase, source, size, content, mime,
+                   StageDiscoveryFailureCode(failure) if failure is not None else None)
+
+
+@dataclass(frozen=True, slots=True)
+class StageImportSourcePage:
+    """A bounded live page and its consistent job status; no cross-page frozen snapshot."""
+
+    status: StageImportStatus
+    offset: int
+    next_offset: int | None
+    sources: tuple[StageImportSource, ...]
+
+    @classmethod
+    def from_wire(cls, body: dict, import_id: str, offset: int, limit: int) -> StageImportSourcePage:
+        status = StageImportStatus.from_wire(object_value(body.get("status"), "Stage job status"), import_id)
+        entries = body.get("sources")
+        remaining = status.requested_sources - offset
+        if (integer(body.get("offset"), "Stage source offset") != offset or remaining < 0
+                or not isinstance(entries, list) or len(entries) != min(limit, remaining)):
+            raise ProtocolError("Stage source page does not cover its exact requested range")
+        expected_next = offset + len(entries) if len(entries) < remaining else None
+        next_offset = body.get("nextOffset")
+        if next_offset is not None:
+            integer(next_offset, "Stage next source offset")
+        if next_offset != expected_next:
+            raise ProtocolError("Stage source page has an invalid continuation")
+        sources = tuple(StageImportSource.from_wire(item, offset + index, status.state == "PUBLISHED")
+                        for index, item in enumerate(entries))
+        # Match Java String.compareTo ordering, including supplementary Unicode names.
+        order = tuple(source.relative_path.encode("utf-16-be") for source in sources)
+        if tuple(sorted(set(order))) != order:
+            raise ProtocolError("Stage source page order differs from the immutable requested order")
+        observed = sum(source.phase != "DISCOVERY_PENDING" for source in sources)
+        if not observed <= status.discovered_sources <= observed + status.requested_sources - len(sources):
+            raise ProtocolError("Stage source page and discovery count disagree")
+        rejected = tuple(source for source in sources if source.discovery_failure_code is not None)
+        if len(rejected) > 1 or any(
+                status.state != "FAILED" or status.manifest_sha256 is not None
+                or source.discovery_failure_code.value != status.failure_code for source in rejected):
+            raise ProtocolError("Stage source rejection differs from its job status")
+        if (offset == 0 and remaining == len(sources) and status.failure_code in _DISCOVERY_FAILURE_CODES
+                and len(rejected) != 1):
+            raise ProtocolError("Complete Stage source page lacks its single observed rejection")
+        return cls(status, offset, next_offset, sources)
 
 
 class StageClient:
@@ -97,13 +293,70 @@ class StageClient:
         _, response = self._client._request_json("POST", "/v1/stage-imports",
                                                  body=request.to_wire(), accepted=(202,))
         result = StageImportStatus.from_wire(response, request.import_id)
-        if result.requested_sources != len(request.paths):
+        if result.requested_sources != len(request.selection.sources):
             raise ProtocolError("Stage import response source count differs from the exact request")
         return result
 
     def status(self, import_id: str, *, timeout: float | None = None) -> StageImportStatus:
         _, response = self._client._request_json("GET", "/v1/stage-imports/" + _uuid(import_id), timeout=timeout)
         return StageImportStatus.from_wire(response, import_id)
+
+    def source_page(self, import_id: str, *, offset: int = 0, limit: int = 64,
+                    timeout: float | None = None) -> StageImportSourcePage:
+        """Read one live metadata-only page without fetching media, issuing a grant or taking an owner lease."""
+        _source_bounds(offset, limit)
+        path = f"/v1/stage-imports/{_uuid(import_id)}/sources?offset={offset}&limit={limit}"
+        _, response = self._client._request_json("GET", path, timeout=timeout)
+        return StageImportSourcePage.from_wire(response, import_id, offset, limit)
+
+    def iter_sources(self, import_id: str, *, page_size: int = 64,
+                     timeout: float | None = None) -> Iterator[StageImportSource]:
+        """Visit all immutable requested names once; positive phases may advance on later pages."""
+        _source_bounds(0, page_size)
+        offset = 0
+        total: int | None = None
+        manifest: str | None = None
+        previous_path: bytes | None = None
+        discovered = 0
+        terminal_state: str | None = None
+        terminal_failure: str | None = None
+        initial_rejection = False
+        rejection_count = 0
+        while True:
+            page = self.source_page(import_id, offset=offset, limit=page_size, timeout=timeout)
+            if total is None:
+                initial_rejection = page.status.failure_code in _DISCOVERY_FAILURE_CODES
+            if total is not None and total != page.status.requested_sources:
+                raise ProtocolError("Stage requested source count changed during enumeration")
+            total = page.status.requested_sources
+            if manifest is not None and manifest != page.status.manifest_sha256:
+                raise ProtocolError("Stage immutable manifest changed during enumeration")
+            manifest = page.status.manifest_sha256
+            if page.status.discovered_sources < discovered or (
+                    terminal_state is not None and (page.status.state != terminal_state
+                                                    or page.status.failure_code != terminal_failure)):
+                raise ProtocolError("Stage positive job evidence regressed during enumeration")
+            discovered = page.status.discovered_sources
+            if page.status.terminal:
+                terminal_state = page.status.state
+                terminal_failure = page.status.failure_code
+            for source in page.sources:
+                order = source.relative_path.encode("utf-16-be")
+                if previous_path is not None and order <= previous_path:
+                    raise ProtocolError("Stage source order changed during enumeration")
+                previous_path = order
+                if source.discovery_failure_code is not None:
+                    rejection_count += 1
+                    if rejection_count > 1:
+                        raise ProtocolError("Stage enumeration reported more than one discovery rejection")
+                yield source
+            if page.next_offset is None:
+                # The failure may first become visible only after we passed its source.
+                # A traversal already terminal at its first page has a fixed rejection.
+                if initial_rejection and rejection_count != 1:
+                    raise ProtocolError("Stage terminal enumeration lacks its single observed rejection")
+                return
+            offset = page.next_offset
 
     def cancel(self, import_id: str) -> StageImportStatus:
         """Request cancellation intent only; do not infer physical drain."""

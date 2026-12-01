@@ -115,6 +115,15 @@ speculative winner may replace the original physical task and retire that
 task's execution evidence before this continuation resumes; waiting on the
 original task ID would incorrectly fail a committed write.
 
+The Worker stages the original opaque write fragment under the canonical task ID.
+The actual Native join and connector resource release transfer that fragment to
+the task's retained completion record, not to the status poller. A failed release
+or transfer is retryable without repeating the writer's finish. Successful terminal
+delivery retries reuse the retained exact fragment; unsuccessful logical terminal
+outcomes discard their transient JVM fragment, including cancellation after a
+successful physical write. This does not release or delete any durable issued
+object, establish catalog publication, or prove physical garbage collection.
+
 Current implementation anchors:
 
 | Area | Status | Code anchor |
@@ -151,6 +160,31 @@ is recorded, recovery requires the exact published snapshot marker. If the
 marker is absent, the intent remains pending for reconciliation. An abort
 receipt establishes the logical outcome and leaves physical object cleanup to
 its own authority.
+
+The private authoritative Paimon SDK append session owns the one original
+catalog transport outside the SDK's writer/commit lifetime. The SDK receives a
+borrowed snapshot callback: Paimon 1.4.1 quietly closes that callback during
+`FileStoreCommitImpl.close`, so the borrowed close must not close the actual
+catalog transport or swallow its failure. Entered prepare/commit and sealed-wire
+replay complete under the host owner; once host close starts, no new callback,
+commit or replay is admitted. Host close joins entered work once and preserves
+its failure for repeated close. Reconciliation uses a newly authorized owner and
+the exact durable sealed request, not a reopened SDK callback or new physical
+write. This lifecycle proof alone does not qualify Native or real object-cloud
+publication.
+
+A Paimon physical submission is distinct from its logical snapshot outcome.
+Reservation and first-submit authorization still require the unsealed pending
+append under the original current parent. A genuine provider acknowledgement
+may arrive after its preparation seals or a competing publication advances the
+head. The original receipt can still be retained, observed and independently
+verified under the same authoritative journal operation, currently fenced and
+authorized execution, exact table deployment/root and locked reservation. This
+records only the original immutable version and digest; it does not change the
+sealed membership, publish or rebase the logical snapshot, issue another PUT,
+or grant physical cleanup. An unknown started submission without the original
+acknowledgement remains held. A moved deployment, revoked authorization or
+untrusted owner still cannot establish a receipt.
 
 For a Native physical Paimon append, the Coordinator resolves the table and
 durable binding once. Before a replacement attempt is issued, the Coordinator

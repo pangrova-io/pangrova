@@ -14,20 +14,19 @@ public final class IndexTypeCompatibility {
 
     private IndexTypeCompatibility() {}
 
-    private static final Set<String> NUMERIC_TYPES = Set.of(
-            "INT", "INTEGER", "BIGINT", "SMALLINT", "TINYINT",
-            "FLOAT", "DOUBLE", "DECIMAL", "REAL");
+    private static final Set<String> NON_DECIMAL_NUMERIC_TYPES = Set.of(
+            "INT", "INTEGER", "BIGINT", "SMALLINT", "TINYINT", "FLOAT", "DOUBLE", "REAL");
+    private static final Set<String> NUMERIC_TYPES = union(NON_DECIMAL_NUMERIC_TYPES, Set.of("DECIMAL"));
 
     private static final Set<String> STRING_TYPES = Set.of(
             "VARCHAR", "CHAR", "STRING", "TEXT");
 
-    private static final Set<String> TEMPORAL_TYPES = Set.of(
-            "DATE", "TIMESTAMP", "TIME");
-
-    private static final Set<String> ORDERED_TYPES = union(NUMERIC_TYPES, STRING_TYPES, TEMPORAL_TYPES);
-
-    private static final Set<String> EQUALITY_TYPES = union(
-            ORDERED_TYPES, Set.of("BOOLEAN", "BINARY", "VARBINARY"));
+    // The selected reader and the JVM key format must both preserve values.
+    // Temporal, binary and array representations remain unqualified rather
+    // than being converted to null or a display string.
+    private static final Set<String> ORDERED_TYPES = union(NUMERIC_TYPES, STRING_TYPES);
+    private static final Set<String> NON_DECIMAL_ORDERED_TYPES = union(NON_DECIMAL_NUMERIC_TYPES, STRING_TYPES);
+    private static final Set<String> EQUALITY_TYPES = union(ORDERED_TYPES, Set.of("BOOLEAN"));
 
     /** Single-column-only index types (multi-column not allowed). */
     public static final Set<IndexType> SINGLE_COLUMN_ONLY = Set.of(
@@ -39,13 +38,13 @@ public final class IndexTypeCompatibility {
             Map.entry(IndexType.BTREE, ORDERED_TYPES),
             Map.entry(IndexType.HASH, EQUALITY_TYPES),
             Map.entry(IndexType.BLOOM_FILTER, EQUALITY_TYPES),
-            Map.entry(IndexType.BITMAP, union(NUMERIC_TYPES, STRING_TYPES, Set.of("BOOLEAN"))),
-            Map.entry(IndexType.SPARSE, ORDERED_TYPES),
+            Map.entry(IndexType.BITMAP, ORDERED_TYPES),
+            Map.entry(IndexType.SPARSE, NON_DECIMAL_ORDERED_TYPES),
             Map.entry(IndexType.INVERTED, STRING_TYPES),
             Map.entry(IndexType.PREFIX, STRING_TYPES),
             Map.entry(IndexType.NGRAM_BLOOM_FILTER, STRING_TYPES),
-            Map.entry(IndexType.R_TREE, NUMERIC_TYPES),
-            Map.entry(IndexType.GIN, union(STRING_TYPES, Set.of("ARRAY"))),
+            Map.entry(IndexType.R_TREE, NON_DECIMAL_NUMERIC_TYPES),
+            Map.entry(IndexType.GIN, STRING_TYPES),
             Map.entry(IndexType.VECTOR, Set.of("VECTOR"))
     );
 

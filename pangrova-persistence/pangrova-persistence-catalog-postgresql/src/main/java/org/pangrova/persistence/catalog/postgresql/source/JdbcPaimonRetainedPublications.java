@@ -8,7 +8,10 @@ import java.util.UUID;
 import javax.sql.DataSource;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
+import org.pangrova.protocol.catalog.PaimonRetainedFileRead;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication.Root;
@@ -36,6 +39,16 @@ public final class JdbcPaimonRetainedPublications {
         return transaction(c -> {
             requireCurrent(c, root);
             return requirePublication(c, root, revision, snapshot);
+        });
+    }
+
+    /** Restore an already pinned immutable publication without capturing current HEAD or acquiring a new hold. */
+    public PaimonRetainedPublication restore(PaimonRetainedPublication.Reference reference, SnapshotPinOwner owner) {
+        return transaction(c -> {
+            requireCurrent(c, reference.deployment(), reference.tenant());
+            var accepted = requirePublication(c, reference);
+            requireOwner(c, accepted, owner, false);
+            return accepted;
         });
     }
 
@@ -86,6 +99,25 @@ public final class JdbcPaimonRetainedPublications {
         });
     }
 
+    /** Confirm the SDK-selected immutable receipt at its canonical ordinal under the retained owner. */
+    public PaimonRetainedFileRead requireFile(PaimonRetainedPublication expected, SnapshotPinOwner owner,
+            PaimonRetainedFileRead.Candidate candidate) {
+        if (candidate.ordinal() >= expected.memberCount()) {
+            throw new IllegalArgumentException("Paimon selected file ordinal is outside the accepted publication");
+        }
+        return transaction(c -> {
+            requireReadable(c, expected, owner);
+            var declaration = JdbcCatalogWriteGuard.currentDeclaration(c, expected.root().deployment());
+            if (!CatalogDeploymentFingerprint.matches(candidate.descriptor().getCatalog().getConfigurationFingerprint(),
+                    declaration)) {
+                throw new SecurityException(
+                        "Paimon selected file differs from the current retained catalog declaration");
+            }
+            var member = JdbcPaimonAcceptedRequests.members(c, expected, candidate.ordinal(), 1).get(0);
+            return new PaimonRetainedFileRead(expected, candidate, member);
+        });
+    }
+
     /** Exact admitted SDK request bytes independent of the live head. */
     public byte[] requestWire(PaimonRetainedPublication expected, SnapshotPinOwner owner) {
         return acceptedRequest(expected, owner).original().requestWire();
@@ -113,13 +145,18 @@ public final class JdbcPaimonRetainedPublications {
     }
 
     private static void requireCurrent(Connection c, Root root) throws SQLException {
+        requireCurrent(c, root.deployment(), root.tenant());
+    }
+
+    private static void requireCurrent(Connection c, SourceCatalogDeployment deployment, String tenant)
+            throws SQLException {
         try (var query = c.prepareStatement("SELECT 1 FROM catalog_definitions WHERE name=? AND incarnation_id=? "
                 + "AND revision=? AND provider='paimon' AND state='ACTIVE' "
                 + "AND (allowed_tenants IS NULL OR allowed_tenants='[]'::jsonb OR allowed_tenants ?? ?) FOR SHARE")) {
-            query.setString(1, root.deployment().catalog());
-            query.setString(2, root.deployment().incarnation());
-            query.setLong(3, root.deployment().revision());
-            query.setString(4, root.tenant());
+            query.setString(1, deployment.catalog());
+            query.setString(2, deployment.incarnation());
+            query.setLong(3, deployment.revision());
+            query.setString(4, tenant);
             try (var row = query.executeQuery()) {
                 if (!row.next()) {
                     throw new SecurityException("Paimon catalog deployment or tenant is no longer current");

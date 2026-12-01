@@ -3,6 +3,8 @@ package org.pangrova.persistence.file.api.importing;
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.file.api.importing.StageExactMultipartPublication;
+import org.pangrova.file.api.importing.StageExactPublication;
 import org.pangrova.file.api.importing.StageImportAccess;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.security.api.identity.UserIdentity;
@@ -31,6 +33,12 @@ public interface StageImportStore {
     State current(StageImportAccess.Request request, UserIdentity identity, ExecutionAnchor anchor);
     /** Holds the content identity before managed object publication. */
     StageImportManifest.CopyReceipt prepare(StageImportAccess.Request request, StageImportManifest.CopyReceipt receipt,
+            UserIdentity identity, ExecutionAnchor anchor);
+    /** Private active single PUT channel; the existing current task and original issuance own all operations. */
+    StageExactPublication.ActiveReceiver activeExactSingle(StageImportAccess.Request request, UserIdentity identity,
+            ExecutionAnchor anchor);
+    /** Private active multipart channel under the same current originally issued Stage task. */
+    StageExactMultipartPublication.ActiveReceiver activeExactMultipart(StageImportAccess.Request request,
             UserIdentity identity, ExecutionAnchor anchor);
     /** Records actual managed readback and governed FILE mint proof. */
     StageImportManifest.VerifiedCopy verify(StageImportAccess.Request request, StageImportManifest.VerifiedCopy receipt,

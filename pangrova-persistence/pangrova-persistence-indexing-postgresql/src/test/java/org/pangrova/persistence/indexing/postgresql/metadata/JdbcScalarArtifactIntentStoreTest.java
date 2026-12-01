@@ -71,7 +71,7 @@ class JdbcScalarArtifactIntentStoreTest extends ContainerTestBase {
         var claims = new JdbcIndexBuildClaimRepository(source);
         store.registerIndex(new IndexDescriptor("index", "idx", "lake", "raw", "events", List.of("value"),
                 IndexType.HASH, Map.of(), IndexState.BUILDING, null, 0, "snapshot-0", null,
-                START, START, "tenant"));
+                START, START, "tenant").withSourceSchemaFingerprint("v2:" + "5".repeat(64)));
         String oldOwner = UUID.randomUUID().toString();
         String newOwner = UUID.randomUUID().toString();
         var uncertain = intent(0, oldOwner, "uncertain");

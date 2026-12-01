@@ -497,9 +497,21 @@ public class CoordinatorTaskTracker {
         var fact = taskIdentityStore.scheduledEvent(seal.getAttempt().getTaskId());
         var issuance = new TaskIssuance(worker.host(), worker.httpPort(), owner.getOwnerIncarnation(),
                 owner.getFencingToken(), seal.toByteArray(), physicalWrite(request.taskRequest()),
-                managedSourceReads(request.taskRequest()));
+                managedSourceReads(request.taskRequest()), canonicalDrainIdentity(request.taskRequest(), seal));
         return new TaskStateEvent(fact.context(), fact.queryId(), fact.taskId(), fact.workerId(),
                 fact.state(), fact.stageId(), fact.reportSequence(), issuance);
+    }
+
+    static TaskIssuance.DrainIdentity canonicalDrainIdentity(org.pangrova.protocol.v2.TaskRequest request,
+            org.pangrova.protocol.v2.TaskAdmissionSealRequest seal) {
+        var shuffle = request.getExecutionOptions().getShuffle();
+        boolean remote = shuffle.hasExecutionBinding()
+                || shuffle.getPersistenceMode()
+                    == org.pangrova.protocol.v2.ShufflePersistenceMode.SHUFFLE_PERSISTENCE_MODE_MEMORY_AND_REMOTE
+                || request.getExchangeInputsList().stream()
+                        .anyMatch(org.pangrova.protocol.v2.ExchangeInputBinding::hasExternal);
+        return new TaskIssuance.DrainIdentity(
+                org.pangrova.common.crypto.Sha256Digests.sha256Hex(seal.getAttempt().toByteArray()), remote);
     }
 
     static org.pangrova.query.api.journal.ManagedSourceReadSet managedSourceReads(

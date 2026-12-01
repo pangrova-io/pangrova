@@ -3,6 +3,7 @@ package org.pangrova.execution.stage;
 import java.util.List;
 import java.util.Map;
 import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.execution.authority.MaterializationScanScope;
 import org.pangrova.execution.authority.StageExecutionContext;
 import org.pangrova.execution.stage.binding.RerankIntent;
 import org.pangrova.execution.stage.binding.RetrievalGenerationIntent;
@@ -42,11 +43,30 @@ public record QueryExecutionScope(
         retrievalMerge = retrievalMerge != null
                 ? retrievalMerge : java.util.Optional.empty();
         rerank = rerank != null ? rerank : java.util.Optional.empty();
+        requireMaterializationScope(execution, writeConfig, retrievalArtifacts, retrievalMerge, rerank);
         if (!(execution instanceof StageExecutionContext.Live)
                 && (originalSql != null || writeConfig != null || !retrievalArtifacts.isEmpty()
                         || retrievalMerge.isPresent() || rerank.isPresent())) {
             throw new IllegalArgumentException("Durable DAG consumes its immutable envelope, not live binding or SQL");
         }
+    }
+
+    private static void requireMaterializationScope(StageExecutionContext execution,
+            org.pangrova.protocol.rest.config.WriteConfig writeConfig,
+            List<RetrievalGenerationIntent> retrievalArtifacts,
+            java.util.Optional<RetrievalMergeIntent> retrievalMerge, java.util.Optional<RerankIntent> rerank) {
+        if (execution instanceof StageExecutionContext.Live live && live.materializationScan().isPresent()) {
+            if (!retrievalArtifacts.isEmpty() || retrievalMerge.isPresent() || rerank.isPresent()) {
+                throw new IllegalArgumentException("Materialization admission requires an ordinary live write stage");
+            }
+            live.materializationScan().orElseThrow().requireWrite(live.session(), writeConfig);
+        }
+    }
+
+    /** Separately admitted internal live write, not a client session read fence. */
+    public java.util.Optional<MaterializationScanScope> materializationScan() {
+        return execution instanceof StageExecutionContext.Live live
+                ? live.materializationScan() : java.util.Optional.empty();
     }
 
     /** Creates a context for read-only queries with no overrides. */

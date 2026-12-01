@@ -12,6 +12,9 @@ import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 @Internal
 public record PaimonRetainedPublication(Root root, UUID revision, long snapshot,
         String fingerprint, String requestSha256, String membershipSha256, long memberCount) {
+    /** Canonical table-root route for retained SDK and private Native file preparation. */
+    public static final String REVISION_PROFILE = "paimon-retained-source-v1";
+
     private static final long MAX_MEMBERS = 1_048_576;
     public static final int MAX_SDK_INVENTORY_OBJECTS = 32768;
     public static final long MAX_SDK_IDENTITY_BYTES = 16L * 1024 * 1024;
@@ -31,6 +34,54 @@ public record PaimonRetainedPublication(Root root, UUID revision, long snapshot,
                 || !Sha256Digests.isSha256Hex(fingerprint) || !Sha256Digests.isSha256Hex(requestSha256)
                 || !Sha256Digests.isSha256Hex(membershipSha256)) {
             throw new IllegalArgumentException("Invalid accepted Paimon publication evidence");
+        }
+    }
+
+    /** Narrow durable locator; complete accepted membership and root are always restored by the authority. */
+    public Reference reference() {
+        return new Reference(root.deployment(), root.tenant(), root.tableUuid(), root.branch(), root.schema(),
+                root.table(), root.scope().tableRoot(), root.schemaFingerprint(), revision, snapshot, fingerprint);
+    }
+
+    public record Reference(SourceCatalogDeployment deployment, String tenant, UUID tableUuid, String branch,
+            String schema, String table, String tableRoot, String schemaFingerprint, UUID revision, long snapshot,
+            String fingerprint) {
+        private static final String PREFIX = "paimon-publication-v1:";
+
+        public Reference {
+            Objects.requireNonNull(deployment);
+            Objects.requireNonNull(tableUuid);
+            Objects.requireNonNull(revision);
+            if (!"main".equals(branch) || tenant == null || tenant.isBlank()
+                    || schema == null || schema.isBlank() || table == null || table.isBlank()
+                    || tableRoot == null || tableRoot.isBlank() || schemaFingerprint == null
+                    || schemaFingerprint.isBlank() || snapshot <= 0 || !Sha256Digests.isSha256Hex(fingerprint)) {
+                throw new IllegalArgumentException("Invalid Paimon retained publication reference");
+            }
+            CatalogObjectScope.canonical(URI.create(tableRoot).getScheme(), tableRoot);
+            if (tableRoot.endsWith("/")) throw new IllegalArgumentException("Expected an exact table directory");
+        }
+
+        /** Persist in the existing source read identity; this token alone grants no read authority. */
+        public String readIdentity() {
+            return PREFIX + revision + ":" + fingerprint;
+        }
+
+        /** Reconstruct the exact locator using the separately retained physical and deployment identities. */
+        public static Reference fromReadIdentity(SourceCatalogDeployment deployment, String tenant, UUID tableUuid,
+                String schema, String table, String tableRoot, String schemaFingerprint, long snapshot,
+                String readIdentity) {
+            if (readIdentity == null || !readIdentity.startsWith(PREFIX)) {
+                throw new IllegalArgumentException("Expected a retained publication identity");
+            }
+            String[] parts = readIdentity.substring(PREFIX.length()).split(":", -1);
+            if (parts.length != 2) throw new IllegalArgumentException("Invalid retained publication identity");
+            var reference = new Reference(deployment, tenant, tableUuid, "main", schema, table, tableRoot,
+                    schemaFingerprint, UUID.fromString(parts[0]), snapshot, parts[1]);
+            if (!reference.readIdentity().equals(readIdentity)) {
+                throw new IllegalArgumentException("Noncanonical retained publication identity");
+            }
+            return reference;
         }
     }
 

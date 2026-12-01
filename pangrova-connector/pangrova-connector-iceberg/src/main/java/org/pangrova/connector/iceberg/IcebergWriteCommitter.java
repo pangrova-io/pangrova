@@ -110,10 +110,7 @@ final class IcebergWriteCommitter {
             throw new IllegalStateException("Required nonempty write has no exact published snapshot marker");
         }
         commitExecutor.executeIdempotently(table, context, () -> {
-            var append = IcebergDeclarationCommit.bind(catalog, table, handle).newAppend();
-            IcebergDistributedCommitMarker.apply(append, context);
-            IcebergSnapshotDeclarations.apply(append, handle);
-            append.commit();
+            appendFiles(IcebergDeclarationCommit.bind(catalog, table, handle), handle, List.of(), context);
         });
         return notifyAfterCommit(table, handle, List.of(), CommitEventType.APPEND, tenant, context);
     }
@@ -294,19 +291,23 @@ final class IcebergWriteCommitter {
             return;
         }
         commitExecutor.executeIdempotently(icebergTable, context, () -> {
-            var append = IcebergDeclarationCommit.bind(catalog, icebergTable, handle).newAppend();
-            for (DataFile df : dataFiles) {
-                append.appendFile(df);
-            }
-            IcebergDistributedCommitMarker.apply(append, context);
-            IcebergSnapshotDeclarations.apply(append, handle);
-            append.commit();
+            appendFiles(IcebergDeclarationCommit.bind(catalog, icebergTable, handle), handle, dataFiles, context);
         });
         LOG.info("event=distributed_append_committed table={}.{} files={}",
                 handle.schemaName(), handle.tableName(), dataFiles.size());
 
         notifyAfterCommit(
                 icebergTable, handle, dataFiles, CommitEventType.APPEND, tenantId, context);
+    }
+
+    /** Shared SDK append semantics; the supplied TableOperations determines staging versus external commit. */
+    static void appendFiles(Table table, IcebergOutputTableHandle handle, List<DataFile> files,
+            DistributedWriteCommitContext context) {
+        var append = table.newAppend();
+        files.forEach(append::appendFile);
+        IcebergDistributedCommitMarker.apply(append, context);
+        IcebergSnapshotDeclarations.apply(append, handle);
+        append.commit();
     }
 
     private void commitAtomicOverwrite(Table icebergTable,

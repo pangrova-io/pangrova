@@ -1,6 +1,7 @@
 package org.pangrova.file.access;
 
 import org.pangrova.file.api.access.FileAccessGrant;
+import org.pangrova.file.api.access.FileStorageRoute;
 
 import java.time.Duration;
 import java.util.Base64;
@@ -12,6 +13,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.pangrova.common.enums.PangrovaErrorCode;
@@ -218,11 +220,14 @@ public final class FileSpaceAccessService {
         new ObjectLocation(profile, baseKey).key(normalizedPath);
         String workerUrl = selectWorker();
         long expiresAt = context.clock().getAsLong() + context.ttl().toMillis();
+        var route = FileStorageRoute.fromProfile(profile);
+        // A legacy consumer cannot silently reinterpret an explicit CNAME as a virtual-hosted endpoint.
+        String legacyEndpoint = route == null ? profile.endpoint() : "";
         String encoded = encode(new FileAccessDescriptorPayload(profile.name(), profile.type(),
-                profile.bucket(), profile.prefix(), profile.endpoint(), profile.region(),
+                profile.bucket(), profile.prefix(), legacyEndpoint, profile.region(),
                 profile.isPathStyleAccess(), baseKey, normalizedPath, normalizedOperation.wireName(),
                 expiresAt, space.id().toString(), principal.principal(), tenantId(principal),
-                revision.incarnationId(), revision.revision()));
+                revision.incarnationId(), revision.revision(), route));
         String signature = FileAccessSignature.sign(context.signingSecret(), encoded);
         return new Resolved(space, principal, new FileAccessGrant(workerUrl, encoded, signature,
                 normalizedOperation.wireName(), normalizedPath, expiresAt));
@@ -389,7 +394,8 @@ public final class FileSpaceAccessService {
             org.pangrova.common.enums.StorageType type, String bucket, String prefix,
             String endpoint, String region, boolean pathStyleAccess, String baseKey,
             String path, String operation, long expiresAtEpochMillis, String spaceId,
-            String subject, String tenantId, String profileIncarnationId, long profileRevision) {
+            String subject, String tenantId, String profileIncarnationId, long profileRevision,
+            @JsonInclude(JsonInclude.Include.NON_NULL) FileStorageRoute route) {
     }
 
     private record Resolved(FileSpace space, UserIdentity principal, FileAccessGrant grant) {

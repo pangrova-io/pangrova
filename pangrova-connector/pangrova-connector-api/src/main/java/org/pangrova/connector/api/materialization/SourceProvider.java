@@ -3,6 +3,7 @@ package org.pangrova.connector.api.materialization;
 import org.pangrova.connector.api.enums.MaterializationSourceFailureReason;
 import org.pangrova.connector.api.enums.ChangeSetMode;
 import org.pangrova.connector.api.exception.MaterializationSourceException;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 
 import org.pangrova.common.api.annotation.Stable;
 
@@ -72,6 +73,20 @@ public interface SourceProvider {
             SourceRef source, String tenant, String snapshotToken, String policyFingerprint);
 
     /**
+     * Describe an already selected planner handle. Connectors whose numeric versions may be reused
+     * across incarnations must verify the actual selected physical identity instead of re-resolving a name.
+     * The default preserves the historic numeric selector contract for existing providers.
+     */
+    default SourceSnapshotRef describeSelected(SourceRef source, String tenant, ConnectorReadSelection selected,
+            String policyFingerprint) {
+        if (selected.snapshotId().isEmpty()) {
+            throw new MaterializationSourceException(MaterializationSourceFailureReason.SNAPSHOT_UNAVAILABLE,
+                    "Source has no selected data snapshot");
+        }
+        return describe(source, tenant, Long.toString(selected.snapshotId().getAsLong()), policyFingerprint);
+    }
+
+    /**
      * Describes a source that has no data snapshot yet.
      *
      * <p>An empty source can be materialized in full but has no interval to
@@ -131,6 +146,47 @@ public interface SourceProvider {
      * @return change proof; callers must check {@link ChangeProof#complete()}
      */
     ChangeProof verify(ChangeSetPlan plan);
+
+    /**
+     * Connector-specific selected physical endpoint for a candidate affected-key strategy.
+     * Capability advertisement and qualified execution are independently gated.
+     */
+    default SourceSnapshotRef describeAffectedKeySelected(SourceRef source, String tenant,
+            ConnectorReadSelection selected, String policyFingerprint) {
+        throw new MaterializationSourceException(MaterializationSourceFailureReason.CHANGESET_UNSUPPORTED,
+                "Connector cannot describe an affected-key endpoint");
+    }
+
+    /** Recognizes an exact retained read token without interpreting or reopening legacy numeric tokens. */
+    default boolean recognizesExactReadToken(SourceSnapshotRef snapshot) { return false; }
+
+    /** Reopens a held affected-key endpoint as its exact connector read selection. */
+    default ConnectorReadSelection resolveAffectedKeySnapshot(PinnedSource source) {
+        throw new MaterializationSourceException(MaterializationSourceFailureReason.CHANGESET_UNSUPPORTED,
+                "Connector cannot reopen an affected-key endpoint");
+    }
+
+    /** Plans typed grouping-key changes with independent holds for both exact endpoints. */
+    default ChangeSetPlan affectedKeyChangeSet(PinnedSource from, PinnedSource to, java.util.List<String> grouping) {
+        throw new MaterializationSourceException(MaterializationSourceFailureReason.CHANGESET_UNSUPPORTED,
+                "Connector cannot plan affected-key membership");
+    }
+
+    /** Recomputes complete membership of the exact pinned interval, not merely its endpoint IDs. */
+    default ChangeProof verifyAffectedKeys(PinnedSource from, PinnedSource to, ChangeSetPlan plan) {
+        throw new MaterializationSourceException(MaterializationSourceFailureReason.CHANGESET_UNSUPPORTED,
+                "Connector cannot verify affected-key membership");
+    }
+
+    /**
+     * Private positive retained-role release. The caller must persist the exact
+     * release intent after proven execution drain before invoking this method.
+     * Missing or changed source identity is not an absence acknowledgement.
+     */
+    default RetainedReadRelease.Receipt releaseRetainedRead(RetainedReadRelease.Request request) {
+        throw new MaterializationSourceException(MaterializationSourceFailureReason.PIN_UNSUPPORTED,
+                "Connector cannot verify exact retained read release");
+    }
 
     /**
      * Releases a previously pinned snapshot. Calling this for a snapshot that

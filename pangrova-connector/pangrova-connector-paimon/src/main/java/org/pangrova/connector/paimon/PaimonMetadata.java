@@ -25,6 +25,7 @@ import org.pangrova.connector.api.metadata.table.ColumnHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata;
+import org.pangrova.connector.api.metadata.table.FileColumnDeclaration;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
@@ -107,13 +108,29 @@ public class PaimonMetadata implements ConnectorMetadata,
     @Override
     public Optional<TableIdentity> getTableIdentity(
             ConnectorSession session, ConnectorTableHandle table) {
-        if (!(table instanceof PaimonTableHandle handle)) {
+        if (table instanceof PaimonTableHandle handle) {
+            FileStoreTable fileStore = loadFileStore(handle);
+            return Optional.of(new TableIdentity(
+                    "PAIMON", fileStore.uuid(), fileStore.location().toString(),
+                    PaimonMaterializationSourceProvider.schemaFingerprint(fileStore.schema())));
+        }
+        PaimonTableHandle base;
+        boolean unbound;
+        if (table instanceof PaimonSystemTableHandle system) {
+            base = system.baseTable();
+            unbound = !system.bound();
+        } else if (table instanceof PaimonFilesTableHandle files) {
+            base = files.baseTable();
+            unbound = !files.bound();
+        } else if (table instanceof PaimonBranchTableHandle branches) {
+            base = branches.baseTable();
+            unbound = !branches.bound();
+        } else {
             return Optional.empty();
         }
-        FileStoreTable fileStore = loadFileStore(handle);
-        return Optional.of(new TableIdentity(
-                "PAIMON", fileStore.uuid(), fileStore.location().toString(),
-                PaimonMaterializationSourceProvider.schemaFingerprint(fileStore.schema())));
+        var source = PaimonMetadataBase.requireCurrent(catalog, base, unbound);
+        return Optional.of(new TableIdentity("PAIMON", source.uuid(), source.location().toString(),
+                PaimonTableIdentity.schemaFingerprint(source.schema())));
     }
 
     @Override
@@ -262,6 +279,11 @@ public class PaimonMetadata implements ConnectorMetadata,
                 .toList();
         SchemaTableName name = new SchemaTableName(handle.schemaName(), handle.tableName());
         return new ConnectorTableMetadata(name, columnNames, typedColumns, schema.options());
+    }
+
+    @Override
+    public List<FileColumnDeclaration> getFileColumnDeclarations(ConnectorSession session, ConnectorTableHandle table) {
+        return getTableReadMetadata(session, table).requireExactDeclaration().fileColumns();
     }
 
     @Override
@@ -568,11 +590,6 @@ public class PaimonMetadata implements ConnectorMetadata,
                     filesystemCatalog.fileIO()));
         }
         return Optional.empty();
-    }
-
-    @Override
-    public Optional<org.pangrova.connector.api.index.ColumnValueReader> getColumnValueReader() {
-        return Optional.of(new PaimonCatalogColumnValueReader(catalog));
     }
 
     @Override

@@ -212,15 +212,6 @@ public final class PostgresGenerationJobStore extends PostgresGenerationJobStore
     }
 
     @Override
-    public List<SnapshotPinIntent> listSnapshotPinsForAdoption(int limit) {
-        if (limit <= 0) {
-            throw new IllegalArgumentException("limit must be positive");
-        }
-        return inTransaction("list legacy snapshot pin adoption", connection ->
-                PostgresSnapshotPinLedger.listForAdoption(connection, limit));
-    }
-
-    @Override
     public void retainSnapshotPinForExecution(
             String tenantId, String artifactId, String generation,
             String sourceSnapshot, String executionId) {

@@ -13,6 +13,9 @@ import org.pangrova.common.exception.PangrovaException;
 @Experimental
 public final class MultipartPartManifest {
     private static final int MAX_PARTS = 10_000;
+    // Conservative common limits across versioned S3 and OSS; the last part can be smaller.
+    private static final long MIN_NONFINAL_BYTES = 5L * 1024 * 1024;
+    private static final long MAX_PART_BYTES = 5L * 1024 * 1024 * 1024;
     private final List<UploadedPart> parts;
     private final long sizeBytes;
 
@@ -37,6 +40,29 @@ public final class MultipartPartManifest {
             throw invalid();
         }
         return new MultipartPartManifest(ordered, bytes);
+    }
+
+    /** Pure shared part-window validation before any provider upload request. */
+    public static void requireReservedPart(ReservedMultipartUpload upload, int partNumber, long sizeBytes) {
+        Objects.requireNonNull(upload, "upload");
+        if (partNumber < 1 || partNumber > MAX_PARTS || sizeBytes <= 0
+                || sizeBytes > MAX_PART_BYTES || sizeBytes > upload.target().sizeBytes()) {
+            throw invalid();
+        }
+    }
+
+    /** Exact reservation completion requires every byte and positive provider part lengths. */
+    public static MultipartPartManifest forReservedTarget(ReservedMultipartUpload upload,
+            List<UploadedPart> supplied) {
+        Objects.requireNonNull(upload);
+        var manifest = of(supplied);
+        if (manifest.sizeBytes != upload.target().sizeBytes()) throw invalid();
+        for (int i = 0; i < manifest.parts.size(); i++) {
+            var part = manifest.parts.get(i);
+            requireReservedPart(upload, part.partNumber(), part.size());
+            if (i + 1 < manifest.parts.size() && part.size() < MIN_NONFINAL_BYTES) throw invalid();
+        }
+        return manifest;
     }
 
     public List<UploadedPart> parts() { return List.copyOf(parts); }

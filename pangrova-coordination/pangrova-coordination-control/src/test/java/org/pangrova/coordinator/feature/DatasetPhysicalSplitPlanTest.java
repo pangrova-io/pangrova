@@ -44,6 +44,7 @@ import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.source.DataSplitProtoCodec;
 import org.pangrova.protocol.source.ExactSourceReadContract;
+import org.pangrova.protocol.source.CanonicalConnectorSplit;
 import org.pangrova.generation.api.page.GenerationSplit;
 import org.pangrova.protocol.v2.FileFormat;
 import org.pangrova.protocol.v2.FileSplitDetail;
@@ -143,6 +144,124 @@ class DatasetPhysicalSplitPlanTest {
     }
 
     @Test
+    void boundedPreparationStopsBeforeEnumeratingOrResolvingRemainingReceipts() {
+        var route = ObjectLocation.forRoot(ExactSourceReadContract.REVISION_PROFILE, StorageType.S3,
+                "s3://bucket/table", "https://storage.example.com", "region", Map.of(), Map.of());
+        var context = new Context(SHA, SHA, SHA, "lake.raw.source", "17", "selection-id",
+                Sha256Digests.sha256Hex(CATALOG.toByteArray()), route.revisionScopeSha256());
+        var a = new QualifiedFile(split("s3", "a0.parquet", false), route.exactRevision("a0.parquet", "v1", 100));
+        var b = new QualifiedFile(split("s3", "a1.parquet", false), route.exactRevision("a1.parquet", "v1", 100));
+        long one = (long) a.encoded().canonicalSplitBase64().length() * Character.BYTES
+                + a.revision().objectKey().getBytes(java.nio.charset.StandardCharsets.UTF_8).length
+                + a.revision().versionId().getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+        var enumerated = new java.util.concurrent.atomic.AtomicInteger();
+        var receipts = new java.util.concurrent.atomic.AtomicInteger();
+        assertThatThrownBy(() -> DatasetPhysicalSplitPlan.prepareIncrementally(context, route, one, visitor -> {
+            for (int i = 0; i < 10; i++) {
+                String name = "a" + i + ".parquet";
+                enumerated.incrementAndGet();
+                visitor.accept((CanonicalConnectorSplit) () -> split("s3", name, false));
+            }
+        }, descriptor -> {
+            receipts.incrementAndGet();
+            return route.exactRevision(descriptor.getOpaqueLocation().substring("s3://bucket/table/".length()),
+                    "v1", 100);
+        })).hasMessageContaining("oversized");
+        assertThat(enumerated).hasValue(2);
+        assertThat(receipts).hasValue(2);
+        var exact = DatasetPhysicalSplitPlan.prepareIncrementally(context, route, one * 2, visitor -> {
+            visitor.accept((CanonicalConnectorSplit) () -> split("s3", "a1.parquet", false));
+            visitor.accept((CanonicalConnectorSplit) () -> split("s3", "a0.parquet", false));
+        }, descriptor -> route.exactRevision(
+                descriptor.getOpaqueLocation().substring("s3://bucket/table/".length()), "v1", 100));
+        var original = DatasetPhysicalSplitPlan.prepare(context, route, List.of(a, b));
+        assertThat(exact.sha256()).isEqualTo(original.sha256());
+        assertThat(exact.members()).containsExactlyElementsOf(original.members());
+    }
+
+    @Test
+    void partialQualificationOrCloseFailureCanNeverProduceAPlan() {
+        var route = ObjectLocation.forRoot(ExactSourceReadContract.REVISION_PROFILE, StorageType.S3,
+                "s3://bucket/table", "https://storage.example.com", "region", Map.of(), Map.of());
+        var context = new Context(SHA, SHA, SHA, "lake.raw.source", "17", "selection-id",
+                Sha256Digests.sha256Hex(CATALOG.toByteArray()), route.revisionScopeSha256());
+        var a = (CanonicalConnectorSplit) () -> split("s3", "a.parquet", false);
+        var receipts = new java.util.concurrent.atomic.AtomicInteger();
+        var close = new IllegalStateException("source close was not confirmed");
+        assertThatThrownBy(() -> DatasetPhysicalSplitPlan.prepareIncrementally(context, route, 4096, visitor -> {
+            visitor.accept(a);
+            throw close;
+        }, raw -> {
+            receipts.incrementAndGet();
+            return route.exactRevision("a.parquet", "v1", 100);
+        })).isSameAs(close);
+        assertThat(receipts).hasValue(1);
+
+        // Even an incorrect internal enumerator which swallows a qualification
+        // failure must not seal its already admitted prefix.
+        assertThatThrownBy(() -> DatasetPhysicalSplitPlan.prepareIncrementally(context, route, 4096, visitor -> {
+            visitor.accept(a);
+            Throwable refused = org.assertj.core.api.Assertions.catchThrowable(() -> visitor.accept(a));
+            assertThat(refused).hasMessageContaining("repeats");
+        }, raw -> route.exactRevision("a.parquet", "v1", 100)))
+                .hasMessageContaining("failed qualification");
+    }
+
+    @Test
+    void exactCheckpointTokenReplaysTheSameMemberOrAdvancesOnlyAfterConfirmedExhaustion() {
+        var route = ObjectLocation.forRoot(ExactSourceReadContract.REVISION_PROFILE, StorageType.S3,
+                "s3://bucket/table", "https://storage.example.com", "region", Map.of(), Map.of());
+        var context = new Context(SHA, SHA, SHA, "lake.raw.source", "17", "selection-id",
+                Sha256Digests.sha256Hex(CATALOG.toByteArray()), route.revisionScopeSha256());
+        var a = new QualifiedFile(split("s3", "a.parquet", false), route.exactRevision("a.parquet", "v1", 100));
+        var b = new QualifiedFile(split("s3", "b.parquet", false), route.exactRevision("b.parquet", "v1", 100));
+        var plan = DatasetPhysicalSplitPlan.prepare(context, route, List.of(b, a));
+        var reopened = DatasetPhysicalSplitPlan.prepare(context, route, List.of(a, b));
+        var start = plan.begin().orElseThrow();
+        assertThat(start.confirmedPosition()).isEqualTo(-1);
+        assertThat(start.exhausted()).isFalse();
+        assertThat(start.memberId()).isEqualTo(plan.members().get(0).id());
+
+        var partial = new DatasetPhysicalSplitPlan.Checkpoint(plan.sha256(), start.memberId(), 99);
+        var restored = DatasetPhysicalSplitPlan.Checkpoint.fromToken(partial.token());
+        assertThat(reopened.resume(restored)).contains(partial);
+        var completed = new DatasetPhysicalSplitPlan.Checkpoint(plan.sha256(), start.memberId(), 99, true);
+        var next = reopened.resume(DatasetPhysicalSplitPlan.Checkpoint.fromToken(completed.token())).orElseThrow();
+        assertThat(next.memberId()).isEqualTo(plan.members().get(1).id());
+        assertThat(next.confirmedPosition()).isEqualTo(-1);
+        assertThat(next.exhausted()).isFalse();
+        var emptyLast = new DatasetPhysicalSplitPlan.Checkpoint(plan.sha256(), next.memberId(), -1, true);
+        assertThat(reopened.resume(DatasetPhysicalSplitPlan.Checkpoint.fromToken(emptyLast.token()))).isEmpty();
+        assertThat(DatasetPhysicalSplitPlan.prepare(context, route, List.of()).begin()).isEmpty();
+        var changedFile = new QualifiedFile(split("s3", "a.parquet", false),
+                route.exactRevision("a.parquet", "v2", 100));
+        var changed = DatasetPhysicalSplitPlan.prepare(context, route, List.of(changedFile, b));
+        assertThatThrownBy(() -> changed.resume(restored)).hasMessageContaining("another Dataset plan");
+        assertThatThrownBy(() -> plan.resume(new DatasetPhysicalSplitPlan.Checkpoint(
+                plan.sha256(), SHA, -1, true))).hasMessageContaining("admitted member");
+    }
+
+    @Test
+    void physicalCheckpointTokenRequiresExactCanonicalSigned64BitPositionAndExhaustedMarker() {
+        String member = "b".repeat(64);
+        String prefix = "physical-locator-checkpoint-v1:" + SHA + ":" + member + ":";
+        var initial = new DatasetPhysicalSplitPlan.Checkpoint(SHA, member, -1);
+        assertThat(initial.token()).isEqualTo(prefix + "-1:0");
+        var last = new DatasetPhysicalSplitPlan.Checkpoint(SHA, member, Long.MAX_VALUE, true);
+        assertThat(last.token()).isEqualTo(prefix + "9223372036854775807:1");
+        assertThat(DatasetPhysicalSplitPlan.Checkpoint.fromToken(last.token())).isEqualTo(last);
+        assertThat(DatasetPhysicalSplitPlan.Checkpoint.fromToken(prefix + "-1:1").exhausted()).isTrue();
+        for (String invalid : List.of("+1:0", "01:0", "-0:0", "-2:0", "9223372036854775808:0",
+                "1:true", "1:2", "1:0:", "1:0\n", "1", "1:00")) {
+            assertThatThrownBy(() -> DatasetPhysicalSplitPlan.Checkpoint.fromToken(prefix + invalid))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        assertThatThrownBy(() -> DatasetPhysicalSplitPlan.Checkpoint.fromToken(
+                prefix.replace(SHA, SHA.toUpperCase(java.util.Locale.ROOT)) + "1:0"))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void actualIcebergHistoricalSelectorAndRealCompiledPlanMustMatchBeforePagePreparation() throws Exception {
         verifySelection(warehouse);
     }
@@ -193,6 +312,10 @@ class DatasetPhysicalSplitPlanTest {
             var fetch = org.pangrova.protocol.substrait.SubstraitPlanCodec.parse(page.planBytes())
                     .getRelations(0).getRoot().getInput().getFetch();
             assertThat(fetch.getCountExpr().getLiteral().getI64()).isEqualTo(3);
+            var complete = DatasetPhysicalSplitPlan.Checkpoint.fromToken(new DatasetPhysicalSplitPlan.Checkpoint(
+                    physical.sha256(), checkpoint.memberId(), 9, true).token());
+            assertThat(physical.resume(complete)).isEmpty();
+            assertThatThrownBy(() -> physical.preparePage(complete, relation, 3)).hasMessageContaining("exhausted");
             table.newAppend().commit();
             var changed = metadata.bindRead(session,
                     metadata.getTableHandle(session, new SchemaTableName("raw", "source")));

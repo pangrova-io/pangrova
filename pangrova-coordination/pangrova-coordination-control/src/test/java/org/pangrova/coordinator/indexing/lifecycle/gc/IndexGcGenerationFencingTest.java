@@ -28,7 +28,14 @@ import org.junit.jupiter.api.io.TempDir;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -419,7 +426,10 @@ class IndexGcGenerationFencingTest {
             return removeOrphanMappings(id, IndexState.DROPPED, expectedGeneration, mappings)
                     .mappingsRemoved() == mappings.size();
         }
-        @Override public void purgeIndex(String id) { purgedIndexes.add(id); descriptors.remove(id); }
+        @Override public void purgeIndex(String id) {
+            purgedIndexes.add(id);
+            descriptors.remove(id);
+        }
         @Override public void batchRegisterIndexFiles(String owner, List<IndexFileMapping> m) {}
         @Override public Set<String> getIndexedDataFilePaths(String id, int generation) {
             return staleMappings.stream()
@@ -430,8 +440,7 @@ class IndexGcGenerationFencingTest {
             mappingReadCalls++;
             return staleMappings.stream().filter(mapping -> id.equals(mapping.indexId())).toList();
         }
-        @Override public Map<String, Map<String, String>> batchGetIndexFileMappings(
-                List<String> ids, List<String> paths) { return Map.of(); }
+
         @Override public void removeIndexFileMapping(String id, String path) {
             removedMappings.add(id + ":" + path);
         }
@@ -473,7 +482,7 @@ class IndexGcGenerationFencingTest {
         @Override public boolean hasPendingMappedArtifactRetirements(String indexId) {
             return pendingRetirements.values().stream().anyMatch(item -> item.indexId().equals(indexId));
         }
-        @Override public List<String> filterUnindexedFiles(String id, List<String> paths) { return List.of(); }
+
         @Override public void markOrphanedByDataFiles(String id, List<String> paths) {}
         @Override public List<IndexFileMapping> listStaleFileMappings(long ms) {
             return List.copyOf(staleMappings);

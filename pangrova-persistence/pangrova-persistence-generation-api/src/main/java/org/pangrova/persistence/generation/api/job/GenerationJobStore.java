@@ -72,9 +72,6 @@ public interface GenerationJobStore {
     Optional<SnapshotPinIntent> claimSnapshotPinRecovery(
             String tenantId, String pinOwner, Instant retryCutoff, Instant now);
 
-    /** Lists adopted legacy jobs that still need their real connector snapshot pin. */
-    List<SnapshotPinIntent> listSnapshotPinsForAdoption(int limit);
-
     /** Retains a published pin for one exact live execution that may hydrate source rows. */
     void retainSnapshotPinForExecution(
             String tenantId, String artifactId, String generation,

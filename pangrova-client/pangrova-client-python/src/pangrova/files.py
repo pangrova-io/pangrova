@@ -80,6 +80,87 @@ class _ListingPrefix(FileSpace):
 
 
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+_MANAGED_FILE_URI = re.compile(r"pangrova-blob://v2/[0-9a-f]{64}/[0-9a-f]{64}/([0-9a-f]{64})")
+_MANAGED_MIME = re.compile(r"[a-z0-9][a-z0-9!#$&^_.+-]*/[a-z0-9][a-z0-9!#$&^_.+-]*")
+_MANAGED_FILE_FIELDS = ("uri", "mime_type", "size", "checksum", "created_at")
+
+
+@dataclass(frozen=True, slots=True)
+class ManagedFileReference:
+    """Governed FILE metadata, not a Stage location or object-read authorization.
+
+    This validates the canonical content identity emitted by the Worker, not
+    the opaque capability's authenticity, retention, or physical availability.
+    Only the service may resolve a managed URI to storage. Keep it private.
+    """
+
+    uri: str = field(repr=False)
+    mime_type: str
+    size: int
+    checksum: str
+
+    def __post_init__(self) -> None:
+        if type(self.checksum) is not str or not _SHA256_HEX.fullmatch(self.checksum.lower()):
+            raise ValueError("Managed FILE checksum must be a SHA-256 hex digest")
+        checksum = self.checksum.lower()
+        match = _MANAGED_FILE_URI.fullmatch(self.uri) if type(self.uri) is str else None
+        if match is None or match.group(1) != checksum:
+            raise ValueError("Managed FILE URI must be canonical and match its checksum")
+        mime_type = self.mime_type.strip().lower() if type(self.mime_type) is str else ""
+        if not _MANAGED_MIME.fullmatch(mime_type):
+            raise ValueError("Managed FILE MIME type must be canonical")
+        if type(self.size) is not int or not 0 <= self.size <= (1 << 63) - 1:
+            raise ValueError("Managed FILE size must be a nonnegative signed 64-bit integer")
+        object.__setattr__(self, "checksum", checksum)
+        object.__setattr__(self, "mime_type", mime_type)
+
+
+def _managed_reference(values) -> ManagedFileReference:
+    try:
+        return ManagedFileReference(*values)
+    except ValueError:
+        # Do not display or chain a malformed opaque governed URI.
+        raise ProtocolError("Invalid managed FILE reference metadata") from None
+
+
+def iter_managed_file_references(values) -> Iterator[ManagedFileReference | None]:
+    """Decode one Arrow FILE reference per row without collecting or fetching bytes.
+
+    Accept the full FILE struct column from SQL, or a RecordBatch with exactly
+    four scalar columns (uri, mime_type, size, checksum) for a declared scalar
+    Dataset projection. A full parent-null struct or an all-null projection
+    maps to None; partial reference metadata fails. created_at is retained by
+    the original Arrow representation, not part of content identity.
+    """
+    import pyarrow as pa
+
+    projected = isinstance(values, pa.RecordBatch)
+    if projected:
+        if tuple(values.schema.names) != _MANAGED_FILE_FIELDS[:4]:
+            raise ProtocolError("Expected the exact managed FILE scalar projection")
+        types = tuple(field.type for field in values.schema)
+    else:
+        if (not isinstance(values, (pa.Array, pa.ChunkedArray))
+                or not pa.types.is_struct(values.type)
+                or tuple(field.name for field in values.type) != _MANAGED_FILE_FIELDS):
+            raise ProtocolError("Expected the full managed FILE Arrow struct")
+        types = tuple(field.type for field in values.type)
+    if (not all(pa.types.is_string(types[index]) or pa.types.is_large_string(types[index])
+                for index in (0, 1, 3)) or not pa.types.is_int64(types[2])
+            or (not projected and not pa.types.is_timestamp(types[4]))):
+        raise ProtocolError("Managed FILE Arrow field types differ from the SQL schema")
+    if projected:
+        for row in zip(*values.columns):
+            if all(not scalar.is_valid for scalar in row):
+                yield None
+            else:
+                yield _managed_reference(scalar.as_py() for scalar in row)
+    else:
+        for scalar in values:
+            if not scalar.is_valid:
+                yield None
+            else:
+                yield _managed_reference(scalar[index].as_py() for index in range(4))
 
 
 @dataclass(frozen=True, slots=True)

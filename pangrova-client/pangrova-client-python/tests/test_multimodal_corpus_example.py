@@ -1,0 +1,306 @@
+"""Execute the real public corpus example against a TLS, file-backed loopback FILE fixture.
+
+This does not run a deployed Stage importer, Native execution, or Arrow Flight.
+"""
+
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from urllib.parse import parse_qs, urlsplit
+
+from test_client import CoordinatorFixture, coordinator
+from test_seekable_file import media_corpus
+
+
+class CorpusHttpFixture:
+    def __init__(self, directory: Path):
+        self.directory = directory
+        self.grants = {}
+        self.uploads = {}
+        self.objects = {}
+        self.upload_counter = 0
+        self.ranges = 0
+        self.part_count = 0
+        self.list_calls = 0
+        self.auth_forwarded = False
+
+    def coordinator(self, origin: str):
+        fixture = CoordinatorFixture()
+
+        def response(method, path, body):
+            if method != "POST" or not path.endswith("/files/access"):
+                return 404, {}
+            token = f"grant-{len(self.grants)+1}"
+            self.grants[token] = (body["path"], body["operation"])
+            return 200, {"workerUrl": origin, "descriptor": token, "signature": "fixture-signature",
+                         "path": body["path"], "operation": body["operation"],
+                         "expiresAtEpochMillis": int((datetime.now(timezone.utc)
+                                                      + timedelta(minutes=5)).timestamp() * 1000)}
+        fixture.override = response
+        return fixture
+
+    @contextmanager
+    def worker(self, tls):
+        owner = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def send_json(self, body, status=200):
+                data = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def request_body(self):
+                return json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+
+            def require_grant(self, fields, operation):
+                if self.headers.get("Authorization") is not None:
+                    owner.auth_forwarded = True
+                    raise AssertionError("Coordinator auth sent to Worker")
+                if fields.get("signature") != "fixture-signature":
+                    raise AssertionError("Missing fixture data-plane signature")
+                path, actual = owner.grants[fields["descriptor"]]
+                if actual != operation:
+                    raise AssertionError("Wrong FILE grant operation")
+                return path
+
+            def query(self):
+                route = urlsplit(self.path)
+                return route.path, {k: v[0] for k, v in parse_qs(route.query).items()}
+
+            def do_POST(self):
+                route, query = self.query()
+                if route == "/v1/file-space/head":
+                    path = self.require_grant(query, "head")
+                    self.send_json(owner.objects[path]["metadata"])
+                    return
+                body = self.request_body()
+                if route == "/v1/file-space/list":
+                    prefix = self.require_grant(body, "list")
+                    owner.list_calls += 1
+                    keys = sorted(key for key in owner.objects if key == prefix or key.startswith(prefix + "/"))
+                    start = 0 if body["pageToken"] is None else int(body["pageToken"])
+                    # Force actual multi-page listing of even this tiny corpus.
+                    count = min(body["pageSize"], 2)
+                    selected = keys[start:start+count]
+                    next_token = str(start+count) if start+count < len(keys) else None
+                    self.send_json({"files": [owner.objects[key]["metadata"] for key in selected],
+                                    "nextPageToken": next_token})
+                    return
+                if route == "/v1/file-space/multipart/begin":
+                    path = self.require_grant(body, "write")
+                    owner.upload_counter += 1
+                    upload_id = f"fixture-upload-{owner.upload_counter}"
+                    owner.uploads[upload_id] = {"path": path, "mime": body["contentType"], "parts": []}
+                    self.send_json({"uploadId": upload_id, "descriptor": body["descriptor"],
+                                    "signature": body["signature"], "partSize": 64*1024,
+                                    "expiresAtEpochMillis": int((datetime.now(timezone.utc)
+                                                                   + timedelta(hours=1)).timestamp()*1000)})
+                    return
+                if route == "/v1/file-space/multipart/complete":
+                    path = self.require_grant(body, "write")
+                    upload = owner.uploads[body["uploadId"]]
+                    if upload["path"] != path or body["parts"] != [part["receipt"] for part in upload["parts"]]:
+                        raise AssertionError("Multipart completion differs from actual acknowledged parts")
+                    target = owner.directory / (body["uploadId"] + ".object")
+                    digest, total = hashlib.sha256(), 0
+                    with target.open("wb") as output:
+                        for part in upload["parts"]:
+                            with part["local"].open("rb") as source:
+                                while chunk := source.read(64*1024):
+                                    output.write(chunk)
+                                    digest.update(chunk)
+                                    total += len(chunk)
+                    metadata = {"path": path, "size": total, "providerVersion": f"object-version-{owner.upload_counter}",
+                                "etag": '"' + digest.hexdigest() + '"', "contentType": upload["mime"],
+                                "lastModified": "2026-11-30T00:00:00Z"}
+                    owner.objects[path] = {"local": target, "metadata": metadata}
+                    self.send_json(metadata)
+                    return
+                self.send_error(404)
+
+            def do_PUT(self):
+                route, query = self.query()
+                if route != "/v1/file-space/multipart/part":
+                    self.send_error(404)
+                    return
+                path = self.require_grant(query, "write")
+                upload_id = query["uploadId"]
+                upload = owner.uploads[upload_id]
+                length = int(self.headers["Content-Length"])
+                part_number = int(query["partNumber"])
+                if (path != upload["path"] or length != int(query["length"])
+                        or part_number != len(upload["parts"]) + 1 or not 0 < length <= 64*1024):
+                    raise AssertionError("Multipart part differs from requested exact order/length")
+                target = owner.directory / f"{upload_id}-{part_number}.part"
+                digest = hashlib.sha256()
+                remaining = length
+                with target.open("wb") as output:
+                    while remaining:
+                        chunk = self.rfile.read(min(16*1024, remaining))
+                        if not chunk:
+                            raise AssertionError("Premature fixture upload EOF")
+                        output.write(chunk)
+                        digest.update(chunk)
+                        remaining -= len(chunk)
+                receipt = {"partNumber": part_number, "etag": digest.hexdigest(), "size": length}
+                upload["parts"].append({"local": target, "receipt": receipt})
+                owner.part_count += 1
+                self.send_json(receipt)
+
+            def do_GET(self):
+                route, query = self.query()
+                if route != "/v1/file-space/object":
+                    self.send_error(404)
+                    return
+                path = self.require_grant(query, "read")
+                obj = owner.objects[path]
+                metadata = obj["metadata"]
+                if query.get("version") != metadata["providerVersion"] or self.headers["If-Match"] != metadata["etag"]:
+                    self.send_error(412)
+                    return
+                first, last = self.headers["Range"].removeprefix("bytes=").split("-")
+                start, stop = int(first), int(last)+1
+                if not 0 <= start < stop <= metadata["size"]:
+                    self.send_error(416)
+                    return
+                owner.ranges += 1
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{stop-1}/{metadata['size']}")
+                self.send_header("Content-Length", str(stop-start))
+                self.send_header("ETag", metadata["etag"])
+                self.end_headers()
+                with obj["local"].open("rb") as source:
+                    source.seek(start)
+                    remaining = stop-start
+                    while remaining:
+                        chunk = source.read(min(64*1024, remaining))
+                        if not chunk:
+                            raise AssertionError("Premature fixture range EOF")
+                        self.wfile.write(chunk)
+                        remaining -= len(chunk)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(*tls)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield f"https://localhost:{server.server_port}"
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+
+
+class MultimodalCorpusExampleTest(unittest.TestCase):
+    def test_real_example_uploads_four_media_types_and_checks_current_content_through_tls(self):
+        root = Path(__file__).resolve().parents[3]
+        example = root / "examples/python/multimodal_corpus.py"
+        tls_dir = root / "pangrova-testing/pangrova-testing-integration-tests/src/test/resources/shuffle-fixture/tls"
+        tls = (str(tls_dir / "localhost-cert.pem"), str(tls_dir / "localhost-key.pem"))
+        acceptance = Path(__file__).resolve().parents[1] / "acceptance"
+        sys.path.insert(0, str(acceptance))
+        try:
+            from multimodal import png, pdf
+        finally:
+            sys.path.remove(str(acceptance))
+        data = {"images/inspection.png": ("image/png", png("red")),
+                "documents/report.pdf": ("application/pdf", pdf("Inspection report. Red square.")),
+                "text/description.txt": ("text/plain", "数据存储和音频。\n".encode()),
+                "audio/sample.wav": ("audio/wav", media_corpus()["audio/sample.wav"])}
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            sources = directory / "sources"
+            sources.mkdir()
+            for name, (_, blob) in data.items():
+                target = sources / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(blob)
+            manifest = directory / "manifest.json"
+            manifest.write_text(json.dumps([{"path": name, "mimeType": mime} for name, (mime, _) in data.items()]))
+            storage = directory / "storage"
+            storage.mkdir()
+            receipts = directory / "receipts"
+            report = directory / "report.json"
+            fixture = CorpusHttpFixture(storage)
+            with fixture.worker(tls) as worker:
+                coord = fixture.coordinator(worker)
+                with coordinator(coord, tls) as url:
+                    env = dict(os.environ, PANGROVA_URL=url, PANGROVA_TOKEN="fixture-token",
+                               PANGROVA_REST_CA=tls[0], PANGROVA_FILE_CA=tls[0])
+                    args = [sys.executable, str(example), "--catalog", "lake", "--schema", "media",
+                            "--stage", "landing", "--prefix", "isolated-corpus",
+                            "--source-dir", str(sources), "--manifest", str(manifest),
+                            "--receipt-dir", str(receipts), "--report", str(report), "--worker-origin", worker]
+                    complete = subprocess.run(args, env=env, capture_output=True, text=True, timeout=90)
+                    self.assertEqual(complete.returncode, 0, (complete.stdout, complete.stderr))
+                    self.assertIn("Verified 4 current-version FILE objects", complete.stdout)
+                    self.assertTrue(all(request[2].get("Authorization") == "Bearer fixture-token"
+                                        for request in coord.requests))
+                    # A second run cannot silently replace an existing corpus prefix.
+                    uploads = fixture.upload_counter
+                    repeated = list(args)
+                    repeated[repeated.index(str(receipts))] = str(directory / "repeat-receipts")
+                    repeated[repeated.index(str(report))] = str(directory / "repeat-report.json")
+                    again = subprocess.run(repeated, env=env, capture_output=True, text=True, timeout=20)
+                    self.assertNotEqual(again.returncode, 0)
+                    self.assertEqual(fixture.upload_counter, uploads)
+                    self.assertFalse((directory / "repeat-receipts").exists())
+
+                    calls = len(coord.requests)
+                    # Local explicit manifest traversal rejection happens before any grant.
+                    manifest.write_text(json.dumps([{"path": "../outside.txt", "mimeType": "text/plain"}]))
+                    bad = list(args)
+                    bad[bad.index(str(receipts))] = str(directory / "bad-receipts")
+                    bad[bad.index(str(report))] = str(directory / "bad-report.json")
+                    failed = subprocess.run(bad, env=env, capture_output=True, text=True, timeout=20)
+                    self.assertNotEqual(failed.returncode, 0)
+                    self.assertEqual(len(coord.requests), calls)
+            observed = json.loads(report.read_text())
+            self.assertEqual(observed["qualification"], "verified-conditional-current-file-plane")
+            self.assertEqual(observed["stage"], "lake.media.landing")
+            self.assertEqual(len(observed["objects"]), len(data))
+            self.assertGreater(fixture.part_count, len(data))
+            self.assertGreaterEqual(fixture.list_calls, 3)
+            self.assertGreater(fixture.ranges, len(data))
+            self.assertFalse(fixture.auth_forwarded)
+            self.assertNotIn("fixture-upload-", report.read_text())
+            self.assertNotIn("uploadId", report.read_text())
+            self.assertNotIn("descriptor", report.read_text())
+            if os.name == "posix":
+                self.assertEqual(report.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(receipts.stat().st_mode & 0o777, 0o700)
+                self.assertTrue(all(path.stat().st_mode & 0o777 == 0o600 for path in receipts.iterdir()))
+            for number, item in enumerate(observed["objects"], 1):
+                relative = item["path"].removeprefix("isolated-corpus/")
+                mime, expected = data[relative]
+                self.assertEqual(item["mimeType"], mime)
+                self.assertEqual(item["size"], len(expected))
+                self.assertEqual(item["sha256"], hashlib.sha256(expected).hexdigest())
+                self.assertEqual(item["etag"], fixture.objects[item["path"]]["metadata"]["etag"])
+                self.assertEqual(fixture.objects[item["path"]]["local"].read_bytes(), expected)
+                receipt = json.loads((receipts / f"{number:04d}.json").read_text())
+                self.assertEqual(receipt["sourceManifest"]["sha256"], item["sha256"])
+                self.assertTrue(receipt["completionAttempted"])
+                self.assertTrue(all("sourceSha256" in part for part in receipt["parts"]))
+            kinds = {item["mimeType"]: item["inspection"] for item in observed["objects"]}
+            self.assertEqual(kinds["image/png"], {"kind": "png-header", "width": 224, "height": 224})
+            self.assertEqual(kinds["application/pdf"]["kind"], "pdf-header-trailer")
+            self.assertEqual(kinds["text/plain"]["kind"], "utf8-text")
+            self.assertEqual(kinds["audio/wav"]["frames"], 262144)

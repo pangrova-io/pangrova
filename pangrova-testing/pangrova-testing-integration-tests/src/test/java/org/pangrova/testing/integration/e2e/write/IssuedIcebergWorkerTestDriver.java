@@ -1,0 +1,81 @@
+package org.pangrova.testing.integration.e2e.write;
+
+import org.apache.iceberg.jdbc.JdbcCatalog;
+import org.pangrova.connector.api.data.ConnectorPageSink;
+import org.pangrova.connector.api.data.ConnectorPageSinkProvider;
+import org.pangrova.connector.iceberg.IcebergMetadata;
+import org.pangrova.connector.iceberg.handle.IcebergOutputTableHandle;
+import org.pangrova.protocol.v2.TaskRequest;
+import org.pangrova.worker.catalog.CatalogResourceResolver;
+import org.pangrova.worker.connector.session.TaskConnectorSession;
+import org.pangrova.worker.enums.DmlOperation;
+import org.pangrova.worker.write.NativeWriteExecutor;
+import org.pangrova.worker.write.WriteDescriptor;
+
+import java.io.IOException;
+import java.util.List;
+import java.util.Map;
+import java.util.function.Supplier;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/** Exercises the real JVM side of the Native JNI write adapter with an explicitly qualified private sink. */
+public final class IssuedIcebergWorkerTestDriver {
+    private IssuedIcebergWorkerTestDriver() {}
+
+    /** The actual Arrow IPC batch and actual Worker session publish only the opaque sink-produced receipt. */
+    public static byte[] produce(TaskRequest request, IcebergOutputTableHandle handle,
+            Supplier<ConnectorPageSink> open, long value) throws IOException {
+        String task = request.getAttempt().getTaskId();
+        var session = TaskConnectorSession.from(request.getSecurity(), request.getAttempt(), "lake", Map.of());
+        ConnectorPageSinkProvider sinkProvider = (transaction, current, output) -> {
+            if (!handle.equals(output) || !session.equals(current)) {
+                throw new IllegalStateException("Worker test private sink lost original task authority");
+            }
+            return open.get();
+        };
+        var resources = new CatalogResourceResolver.CatalogResources(new IcebergMetadata(new JdbcCatalog(), "lake"),
+                sinkProvider, session, handle, List.of("id"));
+        var resolver = new CatalogResourceResolver() {
+            private boolean bound;
+
+            @Override public CatalogResources resolve(String taskId) {
+                if (!bound || !task.equals(taskId)) throw new IllegalStateException("No original bound Worker task");
+                return resources;
+            }
+
+            @Override public void bindTask(String taskId, TaskRequest original) {
+                if (bound || !task.equals(taskId) || !request.equals(original)) {
+                    throw new IllegalStateException("Worker task binding differs");
+                }
+                bound = true;
+            }
+
+            @Override public void releaseTask(String taskId) {
+                if (!task.equals(taskId)) throw new IllegalStateException("Worker task release differs");
+                bound = false;
+            }
+        };
+        try (var executor = new NativeWriteExecutor(resolver)) {
+            executor.bindTask(task, request);
+            try {
+                long write = executor.beginWrite(new WriteDescriptor(DmlOperation.INSERT,
+                        List.of(new WriteDescriptor.ColumnSchema("id", "BIGINT")),
+                        Map.of("taskId", task, WriteDescriptor.FILE_FORMAT_PROPERTY, "PARQUET")));
+                byte[] arrow = NativeWriteBatchStreams.integers("id", 1, value);
+                executor.appendDirectBatch(write, NativeWriteBatchStreams.range(arrow, true), 1, 1);
+                var result = executor.commitWrite(write);
+                assertThat(result.rowsWritten()).isEqualTo(1);
+                var retained = new java.util.concurrent.atomic.AtomicReference<byte[]>();
+                executor.releaseTask(task, retained::set);
+                byte[] receipt = retained.get();
+                assertThat(receipt).containsExactly(result.commitMetadata());
+                assertThat(executor.drainCommitMetadataForTask(task)).isEmpty();
+                assertThat(executor.activeSessionCount()).isZero();
+                return receipt;
+            } finally {
+                executor.releaseTask(task);
+            }
+        }
+    }
+}

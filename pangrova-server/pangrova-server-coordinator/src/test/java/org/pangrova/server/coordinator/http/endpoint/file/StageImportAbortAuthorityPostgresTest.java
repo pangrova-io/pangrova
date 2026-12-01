@@ -1,12 +1,15 @@
 package org.pangrova.server.coordinator.http.endpoint.file;
 
 import org.junit.jupiter.api.Test;
+import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.ResultDisposition;
+import org.pangrova.common.file.StageSourceSelection;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.file.api.importing.StageImportRows;
 import org.pangrova.filesystem.api.blob.BlobObjectId;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
+import org.pangrova.persistence.file.api.importing.StageImportJobStore;
 import org.pangrova.persistence.file.api.importing.StageImportStore;
 import org.pangrova.persistence.query.api.state.StateJournalConfig;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
@@ -54,18 +57,29 @@ class StageImportAbortAuthorityPostgresTest {
                 plan.sqlSha256(), plan.expectedRows());
         var state = new StageImportStore.State(manifest, List.of(receipt), List.of(verified), Set.of(source.sha256()),
                 Optional.of(binding), Optional.empty(), false);
-        try (var c = db.getConnection(); var job = c.prepareStatement("""
-                INSERT INTO stage_import_jobs(import_id,tenant_id,principal,execution_id,submission_json,
-                    discovered_at,manifest_sha256,child_submission_started)
-                VALUES(?,?,?,?,'{}'::jsonb,clock_timestamp(),?,TRUE)
-                """); var hold = c.prepareStatement("""
-                INSERT INTO query_evidence_retention(execution_id,owner_kind,owner_id) VALUES(?,'STAGE_IMPORT',?)
-                """)) {
+        var destination = new StageImportJobStore.Destination(manifest.destinationTableId(),
+                new StageImportRows.Target("catalog", "schema", "table", "file"), "physical", "catalog-incarnation",
+                1, 7);
+        var submission = new StageImportJobStore.Submission(id, manifest.tenantId(), manifest.principal(),
+                manifest.stageId(), manifest.stageRevision(), manifest.profileName(), manifest.profileIncarnation(),
+                manifest.profileRevision(), destination, manifest.backendSha256(),
+                StageSourceSelection.discoverCurrent(List.of(source.relativePath())));
+        try (var c = db.getConnection();
+                var job = c.prepareStatement("""
+                        INSERT INTO stage_import_jobs(import_id,tenant_id,principal,execution_id,submission_json,
+                            discovered_at,manifest_sha256,child_submission_started)
+                        VALUES(?,?,?,?,?::jsonb,clock_timestamp(),?,TRUE)
+                        """);
+                var hold = c.prepareStatement("""
+                        INSERT INTO query_evidence_retention(execution_id,owner_kind,owner_id)
+                        VALUES(?,'STAGE_IMPORT',?)
+                        """)) {
             job.setObject(1, id);
             job.setString(2, manifest.tenantId());
             job.setString(3, manifest.principal());
             job.setString(4, manifest.executionId());
-            job.setString(5, manifest.sha256());
+            job.setString(5, JsonMapperFactory.create().writeValueAsString(submission));
+            job.setString(6, manifest.sha256());
             job.executeUpdate();
             hold.setString(1, plan.childExecutionId());
             hold.setString(2, id.toString());

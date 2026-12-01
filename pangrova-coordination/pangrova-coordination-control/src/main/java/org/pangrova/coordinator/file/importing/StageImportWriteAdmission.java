@@ -1,6 +1,7 @@
 package org.pangrova.coordinator.file.importing;
 
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
+import org.pangrova.connector.api.metadata.table.FileColumnDeclaration;
 import org.pangrova.file.api.importing.StageImportRows;
 import org.pangrova.parser.api.ast.InsertStatement;
 import org.pangrova.persistence.file.api.importing.StageImportJobStore;
@@ -82,9 +83,14 @@ public final class StageImportWriteAdmission {
     private static void requireManagedColumn(ConnectorTableMetadata metadata, String column,
                                              StageImportStore.State state) {
         var properties = metadata.properties();
-        if (!"MANAGED".equalsIgnoreCase(properties.get("pangrova.file.storage." + column))
-                || !"true".equalsIgnoreCase(properties.get("pangrova.file.column." + column))
-                || !metadata.columns().contains(column)) throw denied();
+        try {
+            if (!metadata.columns().contains(column) || !metadata.fileColumns().contains(
+                    new FileColumnDeclaration(column, FileColumnDeclaration.StorageMode.MANAGED))) {
+                throw denied();
+            }
+        } catch (IllegalArgumentException malformedDeclaration) {
+            throw denied();
+        }
         String allowed = properties.get("pangrova.file.allowed_types");
         if (allowed == null || allowed.isBlank()) return;
         var whitelist = Arrays.stream(allowed.split(",")).map(String::trim)

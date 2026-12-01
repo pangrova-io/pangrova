@@ -8,7 +8,6 @@ import org.pangrova.query.dispatch.StatementExecutionContext;
 import org.pangrova.query.dispatch.StatementResult;
 import org.pangrova.materialization.api.domain.Dependency;
 import org.pangrova.materialization.api.domain.MaterializationId;
-import org.pangrova.materialization.api.domain.MaterializationObject;
 import org.pangrova.materialization.api.domain.RefreshAttempt;
 import org.pangrova.materialization.api.domain.TenantId;
 import org.pangrova.materialization.api.port.GcHistoryEntry;
@@ -30,11 +29,6 @@ import org.pangrova.security.api.authorization.AccessControl;
 public final class KernelMaterializationObservabilityService {
 
     private static final int HISTORY_LIMIT = 1000;
-
-    private static final List<String> OBJECT_COLUMNS = List.of(
-            "name", "kind", "state", "revision", "definition_revision",
-            "published_generation", "definer", "security_mode", "refresh_mode",
-            "incremental_strategy", "created_at", "updated_at");
 
     private static final List<String> ATTEMPT_COLUMNS = List.of(
             "attempt_id", "object", "refresh_kind", "trigger", "state", "error_code",
@@ -71,12 +65,7 @@ public final class KernelMaterializationObservabilityService {
      */
     public StatementResult listObjects(ShowMaterializationsStatement statement,
             StatementExecutionContext context) {
-        var authorizer = new CoordinatorMaterializationAuthorizer(context.session(), accessControl);
-        List<TypedRow> rows = repository.listObjects(tenant(context)).stream()
-                .filter(object -> authorizer.mayRead(object.id()))
-                .map(KernelMaterializationObservabilityService::objectRow)
-                .toList();
-        return new StatementResult(rows, OBJECT_COLUMNS, null, StatementCategory.SHOW);
+        return new MaterializationStatusReader(repository, accessControl).all(context);
     }
 
     /**
@@ -146,25 +135,6 @@ public final class KernelMaterializationObservabilityService {
             authorizer.requireRead(object, MaterializationKernelFactory.principal(context));
             return object;
         });
-    }
-
-    private static TypedRow objectRow(MaterializationObject object) {
-        return TypedRow.builder()
-                .putString("name", object.id().name().toString())
-                .putString("kind", object.kind().name())
-                .putString("state", object.state().stateName())
-                .putLong("revision", object.revision())
-                .putLong("definition_revision", object.definitionRevision())
-                .putString("published_generation", object.publishedGeneration()
-                        .map(generation -> generation.value().toString()).orElse(""))
-                .putString("definer", object.definer().name())
-                .putString("security_mode", object.securityMode().name())
-                .putString("refresh_mode", object.refreshMode().name())
-                .putString("incremental_strategy", object.incrementalStrategy()
-                        .map(strategy -> strategy.value()).orElse(""))
-                .putString("created_at", object.createdAt().toString())
-                .putString("updated_at", object.updatedAt().toString())
-                .build();
     }
 
     private static TypedRow attemptRow(RefreshAttempt attempt) {

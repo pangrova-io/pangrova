@@ -32,6 +32,15 @@ class IndexSnapshotCoverageTest {
     }
 
     @Test
+    void completeCoverageRequiresExactMembershipNotOnlyAFullRatio() {
+        var extra = new IndexSnapshotCoverage(files(1), Set.of("0", "1"));
+        assertThat(extra.ratio()).isEqualTo(1.0);
+        assertThat(extra.exact()).isFalse();
+        assertThat(extra.replacement().removed()).containsExactlyInAnyOrder("0", "1");
+        assertThat(new IndexSnapshotCoverage(files(1), Set.of("0")).exact()).isTrue();
+    }
+
+    @Test
     void samePathChangedFactsAreRemovedAndReaddedAndCannotBeForged() {
         var old = files(1).get(0);
         var changed = new SnapshotDataFile(old.path(), 9, 230, "parquet");

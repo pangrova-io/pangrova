@@ -415,7 +415,7 @@ Index descriptor caching, mapping persistence orchestration and evaluation metri
 now belong to Indexing Core; the catalog-scoped connector access adapter is separate
 from DDL command handling.
 
-### Durable client SQL session authority (internal qualification)
+### Durable client SQL session authority
 
 SQL session defaults are not authentication sessions or tenant-wide preferences.
 An explicitly opened client session has a server-issued UUID, authenticated
@@ -427,7 +427,7 @@ assignment against the same revision fails; a retry with the same query ID and
 assignment returns the original revision, even after a later assignment or
 closure. No closed identity is reopened.
 
-The private QueryManager admission accepts an explicit session revision. It
+QueryManager admission accepts an explicit session revision. It
 resolves current authenticated tenant membership, reads that exact active
 revision, and freezes the effective properties (stored defaults overridden by
 the qualified per-request values) before dispatch. The durable query acceptance
@@ -439,12 +439,37 @@ properties are `catalog`, `schema`, `timezone`, and `locale`. Generic or
 authority-bearing request properties are not persisted. `SET` is a distinct
 session operation, not catalog DDL or a cluster-wide cache invalidation.
 
-This is an internal qualified implementation, not a public server-side session
-API. REST/JDBC/Python/CLI open, revision propagation, closure and retry contract,
-terminal revision retention/GC, and multi-Coordinator fault qualification
-remain required before public activation. Stateless submissions retain their
-previous behavior, including the explicit unsupported response for server-side
-`SET`.
+The query composition root creates one PostgreSQL session authority only when
+metadata, authenticated tenant resolution, signed peer routing and the durable
+statement process owner are present. It shares that authority across exact
+query admission, the SET metadata task and the HTTP lifecycle resource.
+New active heads are serialized under tenant quota locks; exact open replay
+and immutable assignment receipts do not consume capacity. A bounded logical
+replay deadline retains historical identity markers rather than reissuing keys.
+
+Local integration executes real HTTP and Coordinator Arrow Flight SET results
+with two signed, authenticated Coordinators and durable execution retirement.
+Stateless SET retains its original explicit unsupported response. Physical
+receipt compaction, independent-host/crash behavior and Native data execution
+with selected sessions remain release qualification work.
+
+### Typed physical and metadata relation authority
+
+The query-local table resolver retains the physical catalog/schema/table
+identity and typed metadata leaf together. Calcite's display spelling
+(such as `orders$snapshots`) is not a physical owner identifier. The
+resolved planning table carries this authority into compiled scan policy
+evaluation and split descriptors. Ordinary physical scan compatibility
+does not infer metadata from a decorated string.
+
+Policy evaluation uses the captured physical base for metadata authorization;
+the split descriptor requires the already-selected metadata declaration,
+and constraint replacement or deduplication retains the same authority.
+The existing canonical Native split wire still uses the qualified relation
+display and selected metadata object receipts. Local actual Paimon 1.4.1,
+Calcite, RBAC and Coordinator split enumeration verify this handoff. Literal
+dollar-bearing SELECT relations and new catalog-owned/cloud metadata routes
+remain gated pending the distinct identity and Native execution qualification.
 
 ## 2. Calcite Integration
 

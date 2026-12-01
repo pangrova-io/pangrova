@@ -1,66 +1,69 @@
 #include "engine/resource/ExactSourceReadFile.h"
 #include "engine/resource/ExactRangePlan.h"
+#include "engine/resource/TaskReadBuffer.h"
+#include "engine/resource/WorkerStorageAuthority.h"
 
 #include <stdexcept>
-#include <sys/uio.h>
-#include "velox/common/memory/MemoryPool.h"
+#include <utility>
 
 namespace pangrova::resource {
-namespace {
-// Region-returning DWIO reads allocate only admitted task-pool payloads.
-// Ownership travels with IOBuf until the actual consumer releases it.
-struct RegionPayload {
-  std::shared_ptr<facebook::velox::memory::MemoryPool> pool;
-  void* data = nullptr;
-  int64_t size = 0;
-  ~RegionPayload() noexcept {
-    if (data) {
-      try { pool->free(data, size); }
-      catch (...) { std::terminate(); }
-    }
-  }
-};
-}  // namespace
-
-std::shared_ptr<ExactSourceReadFile> ExactSourceReadFile::open(const protocol::v2::DataSplit& split,
-    const std::string& canonicalStorage, const std::string& tenant,
-    std::shared_ptr<TaskObjectReadBudget> budget,
-    std::shared_ptr<facebook::velox::memory::MemoryPool> pool, folly::CancellationToken cancellation) {
-  if (!budget || !pool || cancellation.isCancellationRequested()) {
+std::shared_ptr<ExactSourceReadFile> ExactSourceReadFile::open(const protocol::v2::TaskRequest& task,
+    size_t splitIndex, std::shared_ptr<TaskObjectReadBudget> budget,
+    std::shared_ptr<facebook::velox::memory::MemoryPool> pool, folly::CancellationToken cancellation,
+    const ScopedSourceReaderFactory& ossProvider) {
+  if (!budget || !pool || cancellation.isCancellationRequested() || task.security().tenant_id().empty()
+      || splitIndex >= static_cast<size_t>(task.splits_size())) {
     throw std::invalid_argument("Exact source requires an admitted, live task owner");
   }
-  auto source = pangrova::split::requireExactSourceIdentity(split);
-  // No network call at opening; hold the task owner's drain fence while
-  // establishing the scoped transport, including cancellation and failure.
+  const auto& selected = task.splits(static_cast<int>(splitIndex));
+  auto source = split::requireExactSourceIdentity(selected);
+  const auto& tenant = task.security().tenant_id();
+  const auto& storage = selectWorkerLocalStorageAuthority(task.worker_local_storage_bindings(),
+      selected.catalog(), tenant);
+  auto deadline = budget->exactReadDeadline(task.deadline_epoch_ms());
+  if (!deadline || !deadline->callDeadline()) throw ScopedRangeReadError(RangeStatus::DEADLINE);
+  // No network call at opening; keep the same task's drain fence through
+  // provider construction and the final authority/deadline checkpoint.
   auto opening = budget->begin(0, TaskObjectReadBudget::Operation::METADATA);
-  ScopedArtifactStorage authority(canonicalStorage);
-  auto reader = authority.openSourceReader(source, tenant);
+  if (cancellation.isCancellationRequested() || budget->stopped()) {
+    throw ScopedRangeReadError(RangeStatus::REVOKED);
+  }
+  if (!deadline->callDeadline()) throw ScopedRangeReadError(RangeStatus::DEADLINE);
+  auto reader = ScopedArtifactStorage::openSourceReader(selected, storage, tenant, ossProvider);
   auto result = std::shared_ptr<ExactSourceReadFile>(new ExactSourceReadFile(
-      std::move(reader), std::move(source.read_name), source.size, std::move(budget), std::move(pool), std::move(cancellation)));
+      std::move(reader), std::move(source.read_name), source.size, std::move(budget), std::move(pool),
+      std::move(cancellation), std::move(deadline)));
   result->checkpoint();
   return result;
 }
 
 ExactSourceReadFile::ExactSourceReadFile(std::unique_ptr<ScopedObjectVersionReader> reader,
     std::string name, uint64_t size, std::shared_ptr<TaskObjectReadBudget> budget,
-    std::shared_ptr<facebook::velox::memory::MemoryPool> pool, folly::CancellationToken cancellation)
-    : reader_(std::move(reader)), name_(std::move(name)), size_(size), budget_(std::move(budget)),
-      pool_(std::move(pool)), cancellation_(std::move(cancellation)) {}
+    std::shared_ptr<facebook::velox::memory::MemoryPool> pool, folly::CancellationToken cancellation,
+    std::shared_ptr<const ScopedTaskReadDeadline> deadline)
+    : reader_(std::move(reader)), name_(std::move(name)), size_(size), deadline_(std::move(deadline)),
+      budget_(std::move(budget)), pool_(std::move(pool)), cancellation_(std::move(cancellation)) {}
 
-void ExactSourceReadFile::checkpoint() const {
+ScopedTaskReadDeadline::Deadline ExactSourceReadFile::checkpoint() const {
   if (cancellation_.isCancellationRequested() || budget_->stopped()) {
-    throw std::runtime_error("Exact task source read cancelled");
+    throw ScopedRangeReadError(RangeStatus::REVOKED);
   }
+  const auto until = deadline_->callDeadline();
+  if (!until) throw ScopedRangeReadError(RangeStatus::DEADLINE);
+  return *until;
 }
 
 uint64_t ExactSourceReadFile::getNaturalReadSize() const { return kExactReadRangeBytes; }
 
 void ExactSourceReadFile::readChunk(uint64_t offset, uint64_t length, char* destination,
     TaskObjectReadBudget::Attempt& attempt) const {
-  checkpoint();
   ScopedRangeReadContext context;
+  context.deadline = checkpoint();
   context.stopped = [this] { return cancellation_.isCancellationRequested() || budget_->stopped(); };
-  context.beforeCall = [&attempt] { attempt.startCall(); };
+  context.beforeCall = [this, &attempt] {
+    checkpoint();
+    attempt.startCall();
+  };
   reader_->readRange(offset, length, destination, context);
   attempt.completeCall(length);
   checkpoint();
@@ -147,26 +150,20 @@ uint64_t ExactSourceReadFile::preadv(folly::Range<const facebook::velox::common:
     checkpoint();
     std::unique_ptr<folly::IOBuf> output;
     forEachExactReadRange(size_, region.offset, region.length, [&](uint64_t offset, uint64_t count) {
-      auto owner = std::make_unique<RegionPayload>();
-      owner->pool = pool_;
-      owner->size = static_cast<int64_t>(count);
-      owner->data = pool_->allocate(owner->size);
-      readChunk(offset, count, static_cast<char*>(owner->data), attempt);
-      const iovec view{owner->data, static_cast<size_t>(count)};
-      // The out-of-line IOV API keeps the allocator ABI inside Folly, as
-      // in the existing Flight page lifetime adapter.
-      auto part = folly::IOBuf::takeOwnershipIov(&view, 1, [](void*, void* context) {
-        delete static_cast<RegionPayload*>(context);
-      }, owner.get(), false);
-      owner.release();
+      auto owner = std::make_unique<TaskReadBuffer>(pool_, count);
+      readChunk(offset, count, owner->data(), attempt);
+      auto part = takeTaskReadBuffer(std::move(owner));
       if (!output) output = std::move(part);
       else output->appendToChain(std::move(part));
     });
     completed.push_back(output ? std::move(output) : folly::IOBuf::create(0));
   }
+  // The final pre-publication checkpoint is this successful batch's
+  // linearization point; moving the already complete outputs cannot fail.
   checkpoint();
-  for (size_t index = 0; index < completed.size(); ++index) buffers[index] = std::move(*completed[index]);
-  checkpoint();
+  if (!publishCompletedReadBuffers(buffers, completed)) {
+    throw std::logic_error("Incomplete task read output batch");
+  }
   return payload;
 }
 

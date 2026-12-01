@@ -6,7 +6,6 @@ import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService
 import org.pangrova.query.dispatch.StatementExecutionContext;
 import org.pangrova.coordinator.query.execution.dispatch.task.CtasTask;
 import org.pangrova.materialization.api.exception.MaterializationException;
-import org.pangrova.materialization.api.domain.MaterializationId;
 import org.pangrova.materialization.api.domain.Principal;
 import org.pangrova.materialization.api.domain.TenantId;
 import org.pangrova.materialization.api.port.Clock;
@@ -17,6 +16,7 @@ import org.pangrova.materialization.usecase.MaterializationService;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.persistence.materialization.api.publication.MaterializationCatalog;
 import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRepository;
+import org.pangrova.persistence.materialization.api.lifecycle.MaterializationPlanAdmissionStore;
 import org.pangrova.planner.analysis.SqlCompiler;
 import org.pangrova.security.api.authorization.AccessControl;
 
@@ -30,6 +30,7 @@ import org.pangrova.security.api.authorization.AccessControl;
 public final class MaterializationKernelFactory {
 
     private final MaterializationExtensionRegistry extensions;
+    private final MaterializationPlanAdmissionStore planAdmissions;
     private final MaterializationRepository repository;
     private final MaterializationCatalog catalog;
     private final CatalogRegistry catalogs;
@@ -54,8 +55,10 @@ public final class MaterializationKernelFactory {
             MaterializationCatalog catalog, CatalogRegistry catalogs,
             HighAvailabilityCoordinationService coordination, CtasTask ctas,
             DataSource metadataDataSource, AccessControl accessControl,
-            java.util.function.Supplier<SqlCompiler> compiler, MaterializationExtensionRegistry extensions) {
+            java.util.function.Supplier<SqlCompiler> compiler, MaterializationExtensionRegistry extensions,
+            MaterializationPlanAdmissionStore planAdmissions) {
         this.extensions = Objects.requireNonNull(extensions, "extensions");
+        this.planAdmissions = Objects.requireNonNull(planAdmissions, "planAdmissions");
         this.repository = Objects.requireNonNull(repository, "repository");
         this.catalog = Objects.requireNonNull(catalog, "catalog");
         this.catalogs = Objects.requireNonNull(catalogs, "catalogs");
@@ -82,7 +85,9 @@ public final class MaterializationKernelFactory {
                 repository,
                 catalog,
                 planner,
-                new NativeCtasExecutionEngine(context, catalogs, ctas, metadataDataSource, compiler),
+                new NativeCtasExecutionEngine(context, catalogs, ctas, metadataDataSource, compiler,
+                        new MaterializationRetainedAdmission.RuntimeAuthority(planAdmissions,
+                                coordination::requireExecutionAnchor, coordination::validateDurableExecutionToken)),
                 new CoordinatorSourceSnapshotPinner(catalogs),
                 new CoordinatorMaterializationAuthorizer(context.session(), accessControl),
                 fence,
@@ -126,26 +131,8 @@ public final class MaterializationKernelFactory {
         return new CoordinatorClock();
     }
 
-    /**
-     * Rejects metadata inspection when the session may not read the object.
-     *
-     * @param context statement execution context
-     * @param object materialization identity
-     */
-    public void requireRead(StatementExecutionContext context, MaterializationId object) {
-        new CoordinatorMaterializationAuthorizer(context.session(), accessControl)
-                .requireRead(object, principal(context));
-    }
-
-    /**
-     * Returns whether the session may read the object, for row filtering.
-     *
-     * @param context statement execution context
-     * @param object materialization identity
-     * @return true when the object is visible to the session
-     */
-    public boolean mayRead(StatementExecutionContext context, MaterializationId object) {
-        return new CoordinatorMaterializationAuthorizer(context.session(), accessControl).mayRead(object);
+    MaterializationStatusReader statusReader() {
+        return new MaterializationStatusReader(repository, accessControl);
     }
 
     /**

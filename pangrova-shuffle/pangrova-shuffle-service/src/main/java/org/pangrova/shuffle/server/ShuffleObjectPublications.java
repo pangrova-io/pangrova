@@ -12,6 +12,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 
 import static org.pangrova.shuffle.server.persistence.JdbcTransactions.read;
 import static org.pangrova.shuffle.server.persistence.JdbcTransactions.transaction;
@@ -56,7 +57,8 @@ final class ShuffleObjectPublications {
 
     ShuffleObjectPublications(DataSource db) { this.db = Objects.requireNonNull(db); }
 
-    Slot reserve(UUID owner, String shuffle, String logical, ObjectLocation location, long size, String sha) {
+    Slot reserve(UUID owner, String shuffle, String logical, ObjectLocation location, long size, String sha,
+            ObjectStoreAccessor.TargetPreflight preflight) {
         if (size < 0 || !Sha256Digests.isSha256Hex(sha) || shuffle == null
                 || !ShuffleAccessControl.validShuffleId(shuffle) || logical == null
                 || !logical.startsWith(shuffle + "/")) {
@@ -66,7 +68,12 @@ final class ShuffleObjectPublications {
         var id = UUID.randomUUID();
         return transaction(db, c -> {
             var admission = authority(c, owner, shuffle, logical, true);
-            String key = location.key(physicalPath(admission.allocation(), owner, id, TRACKED_VERIFICATION));
+            String path = physicalPath(admission.allocation(), owner, id, TRACKED_VERIFICATION);
+            var target = location.exactTarget(path, size);
+            if (!target.equals(preflight.require(path, size))) {
+                throw new IllegalArgumentException("Shuffle reservation differs from the validated provider target");
+            }
+            String key = target.objectKey();
             var slot = new Slot(id, owner, admission, shuffle, logical, location.profile().type(),
                     location.revisionScopeSha256(), key, size, sha, TRACKED_VERIFICATION);
             requireRoute(c, slot);

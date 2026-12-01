@@ -3,10 +3,18 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal, TypedDict
 from urllib.parse import urlsplit
 
 from .errors import ProtocolError
+
+class ExtendedColumnDescription(TypedDict):
+    """Exact SQL FILE ownership for one selected column; non-FILE columns have None."""
+
+    column_name: str
+    data_type: str
+    file_storage: Literal["MANAGED", "EXTERNAL"] | None
+
 
 TERMINAL = frozenset({"FINISHED", "FAILED", "CANCELLED"})
 STATES = TERMINAL | {"QUEUED", "PLANNING", "SCHEDULING", "RUNNING", "FINISHING"}

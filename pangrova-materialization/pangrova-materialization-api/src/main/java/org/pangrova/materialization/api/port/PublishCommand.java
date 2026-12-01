@@ -1,7 +1,6 @@
 package org.pangrova.materialization.api.port;
 
 import org.pangrova.materialization.api.domain.AttemptId;
-import org.pangrova.materialization.api.domain.CommandId;
 import org.pangrova.materialization.api.domain.ExecutionFence;
 import org.pangrova.materialization.api.domain.Generation;
 import org.pangrova.materialization.api.domain.MaterializationId;
@@ -14,33 +13,27 @@ import org.pangrova.connector.api.materialization.CommitEvidence;
  * <p>One repository transaction must verify the fence and evidence, advance
  * the object head with CAS, mark the generation published, retire the previous
  * head, settle the attempt, record the command receipt, and append the outbox
- * event. A lost CAS is not retried implicitly; the caller reconciles.
+ * event. The original attempt's immutable base object revision is the sole
+ * publication CAS authority. A lost CAS is not retried against a newer head.
  *
  * @param object owning object
- * @param expectedObjectRevision head revision observed before publication
  * @param generation candidate generation
  * @param attempt attempt that produced the generation
  * @param evidence exact commit evidence
  * @param fence live publication fence; the reservation fence on the synchronous
  *     path, a fresh fence under the reconciler's authority on recovery
- * @param commandId command idempotency key
  */
 public record PublishCommand(
         MaterializationId object,
-        long expectedObjectRevision,
         Generation generation,
         RefreshAttempt attempt,
         CommitEvidence evidence,
-        ExecutionFence fence,
-        CommandId commandId) {
+        ExecutionFence fence) {
 
     public PublishCommand {
         if (object == null || generation == null || attempt == null || evidence == null
-                || fence == null || commandId == null) {
+                || fence == null) {
             throw new IllegalArgumentException("publication fields must not be null");
-        }
-        if (expectedObjectRevision < 0) {
-            throw new IllegalArgumentException("expectedObjectRevision must not be negative");
         }
         if (!object.equals(generation.object()) || !object.equals(attempt.object())) {
             throw new IllegalArgumentException("publication entities belong to different objects");

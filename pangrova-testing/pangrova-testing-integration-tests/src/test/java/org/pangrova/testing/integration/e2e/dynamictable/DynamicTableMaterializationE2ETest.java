@@ -451,7 +451,8 @@ class DynamicTableMaterializationE2ETest extends SqlE2ETestBase {
             assertIds(logical, 17L);
             assertThat(sqlRunner.execute("SHOW DYNAMIC TABLES")).anySatisfy(row -> {
                 assertThat(row.getString("dt_name")).isEqualTo(logical);
-                assertThat(row.getString("refresh_mode")).isEqualTo("FULL");
+                assertThat(row.getString("requested_refresh_mode")).isEqualTo("FULL");
+                assertThat(row.getString("published_refresh_kind")).isEqualTo("FULL");
                 assertThat(row.getString("schedule_state")).isEqualTo("ACTIVE");
                 assertThat(row.getString("target_lag")).isEqualTo("PT2M");
             });
@@ -516,7 +517,8 @@ class DynamicTableMaterializationE2ETest extends SqlE2ETestBase {
         List<TypedRow> shown = sqlRunner.execute("SHOW DYNAMIC TABLES");
         assertThat(shown).anySatisfy(row -> {
             assertThat(row.getString("dt_name")).isEqualTo(logical);
-            assertThat(row.getString("refresh_mode")).isEqualTo("FULL");
+            assertThat(row.getString("requested_refresh_mode")).isEqualTo("FULL");
+            assertThat(row.getString("published_refresh_kind")).isEqualTo("FULL");
             assertThat(row.getString("schedule_state")).isEqualTo("ACTIVE");
             assertThat(row.getString("target_lag")).isEqualTo("PT2M");
         });

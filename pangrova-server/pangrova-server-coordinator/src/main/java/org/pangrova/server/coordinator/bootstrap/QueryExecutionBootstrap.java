@@ -61,6 +61,7 @@ final class QueryExecutionBootstrap {
     private final HighAvailabilityCoordinationService coordinationService;
     private final org.pangrova.shuffle.api.ShuffleExecutionOwnerResolver shuffleOwnerResolver;
     private final javax.sql.DataSource metadataDataSource;
+    private final org.pangrova.query.api.session.SqlSessionStore sqlSessions;
     private final org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker writeCommitTracker;
     private final org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator
             generatedValueMaterialization;
@@ -115,7 +116,8 @@ final class QueryExecutionBootstrap {
                          org.pangrova.shuffle.api.ShuffleExecutionOwnerResolver shuffleOwnerResolver,
                          javax.sql.DataSource metadataDataSource,
                          org.pangrova.security.audit.AuditEventEmitter auditEmitter,
-                         CurrentModelAuthority modelAuthority) {
+                         CurrentModelAuthority modelAuthority,
+                         org.pangrova.query.api.session.SqlSessionStore sqlSessions) {
         this.config = config;
         this.tracingProvider = tracingProvider;
         this.accessControl = accessControl;
@@ -125,6 +127,7 @@ final class QueryExecutionBootstrap {
         this.coordinationService = coordinationService;
         this.shuffleOwnerResolver = shuffleOwnerResolver;
         this.metadataDataSource = metadataDataSource;
+        this.sqlSessions = sqlSessions;
         this.writeCommitTracker = writeCommitTracker;
         this.generatedValueMaterialization = generatedValueMaterialization;
         var catalogs = metadataBootstrap == null ? null : metadataBootstrap.catalogRegistry();
@@ -251,15 +254,7 @@ final class QueryExecutionBootstrap {
         // because QueryDispatcher is constructed after StatementDispatcher.
         // Uses startDmlStatement() to bypass StatementDispatchPhase and
         // convert AST → SqlNode → RelNode directly without SQL string round-trip.
-        org.pangrova.coordinator.query.execution.dispatch.NativeDmlCompileFunction dmlDispatch =
-                (sm, session, stmt) -> {
-                    QueryDispatcher qd = queryDispatcherRef.get();
-                    if (qd == null) {
-                        throw new IllegalStateException(
-                                "QueryDispatcher not initialized");
-                    }
-                    return qd.startDmlStatement(sm, stmt, session);
-                };
+        var dmlDispatch = nativeDmlDispatch(queryDispatcherRef);
 
         var ddlExecutor = new org.pangrova.coordinator.query.statement.DdlExecutor(
                 catalog, null,
@@ -352,6 +347,17 @@ final class QueryExecutionBootstrap {
                 metadataDataSource == null ? null : deps.stateJournal()::reserveCoordinatorStatement);
     }
 
+    private static org.pangrova.coordinator.query.execution.dispatch.NativeDmlCompileFunction nativeDmlDispatch(
+            AtomicReference<QueryDispatcher> dispatcherRef) {
+        return org.pangrova.coordinator.query.execution.dispatch.NativeDmlCompileFunction.withMaterialization(
+                (state, session, statement) -> Objects.requireNonNull(dispatcherRef.get(),
+                                "QueryDispatcher not initialized")
+                        .startDmlStatement(state, statement, session),
+                (state, session, statement, admission) -> Objects.requireNonNull(dispatcherRef.get(),
+                                "QueryDispatcher not initialized")
+                        .startMaterializationInsert(state, statement, session, admission));
+    }
+
     /** Registers metadata tasks whose wiring depends on optional modules. */
     private void registerOptionalMetadataTasks(IndexingBootstrap indexing,
             org.pangrova.coordinator.query.execution.dispatch.NativeDmlCompileFunction dmlDispatch,
@@ -432,7 +438,8 @@ final class QueryExecutionBootstrap {
         tasks.put(org.pangrova.parser.api.ast.statement.AlterTableStatement.Unlink.class, alterTableTask);
         tasks.put(org.pangrova.parser.api.ast.statement.CreateSchemaStatement.class, createSchemaTask);
         CatalogStatementTasks.register(tasks, ddlExecutor, showDescribeExecutor);
-        tasks.put(SetSessionStatement.class, new SetSessionTask());
+        tasks.put(SetSessionStatement.class,
+                sqlSessions == null ? new SetSessionTask() : new SetSessionTask(sqlSessions));
         // CTAS: create table from derived schema, then INSERT SELECT via native DML pipeline
         tasks.put(org.pangrova.parser.api.ast.statement.CreateTableAsSelectStatement.class,
                 new org.pangrova.coordinator.query.execution.dispatch.task.CtasTask(

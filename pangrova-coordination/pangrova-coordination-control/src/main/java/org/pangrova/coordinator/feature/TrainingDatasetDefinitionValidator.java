@@ -27,26 +27,16 @@ final class TrainingDatasetDefinitionValidator {
     private static final ObjectMapper STRICT = new ObjectMapper()
             .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
-    private static final Set<String> LEGACY_FIELDS = Set.of("source_snapshots", "source_query", "feature_versions",
-            "label", "schema", "split", "lineage", "retention_until_epoch_ms");
     private static final Set<String> DATASET_FIELDS = Set.of("source_snapshots", "source_query", "schema",
             "lineage", "retention_until_epoch_ms", "read_strategy");
 
-    record Definition(QualifiedTableName source, String snapshot, String query, String label,
+    record Definition(QualifiedTableName source, String snapshot, String query,
                       String schemaJson, String lineageJson, Instant retentionUntil, String canonicalJson,
                       String sha256, ReadStrategy strategy) {}
 
     record OutputSchema(String base64, String sha256) {}
 
-    Definition validateNew(String raw) {
-        return validate(raw, true);
-    }
-
     Definition validate(String raw) {
-        return validate(raw, false);
-    }
-
-    private Definition validate(String raw, boolean requireExplicitStrategy) {
         if (raw == null || raw.isBlank() || raw.getBytes(StandardCharsets.UTF_8).length > MAX_BYTES) {
             throw invalid("Training Dataset definition must be non-empty and at most 1 MiB");
         }
@@ -57,23 +47,21 @@ final class TrainingDatasetDefinitionValidator {
             }
             var fields = new HashSet<String>();
             root.fieldNames().forEachRemaining(fields::add);
-            var legacyFields = new HashSet<>(fields);
-            legacyFields.remove("read_strategy");
-            boolean legacy = LEGACY_FIELDS.equals(legacyFields);
-            if (!DATASET_FIELDS.equals(fields) && !legacy) {
+            if (!fields.contains("read_strategy")) {
+                throw invalid("Dataset requires explicit read_strategy SNAPSHOT or MATERIALIZED");
+            }
+            if (!DATASET_FIELDS.equals(fields)) {
                 throw invalid("Dataset definition must contain only and all supported fields");
             }
-            var strategy = strategy(root, requireExplicitStrategy);
+            var strategy = strategy(root);
             var selected = requireSource(root);
             String query = text(root, "source_query");
-            String label = legacy ? text(root, "label") : null;
-            if (legacy) requireSplit(root);
-            requireSchema(root.path("schema"), label);
+            requireSchema(root.path("schema"));
             requireLineage(root.path("lineage"), selected.name());
             Instant deadline = retentionDeadline(root.path("retention_until_epoch_ms"));
             JsonNode canonical = canonicalize(root);
             String canonicalJson = CanonicalJsonMapper.writeValueAsString(canonical);
-            return new Definition(selected.name(), selected.snapshot(), query, label,
+            return new Definition(selected.name(), selected.snapshot(), query,
                     canonical.path("schema").toString(),
                     canonical.path("lineage").toString(), deadline,
                     canonicalJson, Sha256Digests.sha256Hex(canonicalJson), strategy);
@@ -82,14 +70,7 @@ final class TrainingDatasetDefinitionValidator {
         }
     }
 
-    private static ReadStrategy strategy(
-            JsonNode root, boolean requireExplicitStrategy) {
-        if (!root.has("read_strategy")) {
-            if (requireExplicitStrategy) {
-                throw invalid("Dataset requires explicit read_strategy SNAPSHOT or MATERIALIZED");
-            }
-            return ReadStrategy.MATERIALIZED;
-        }
+    private static ReadStrategy strategy(JsonNode root) {
         try {
             return ReadStrategy.valueOf(
                     text(root, "read_strategy"));
@@ -113,20 +94,9 @@ final class TrainingDatasetDefinitionValidator {
         return new SourceSelector(new QualifiedTableName(parts[0], parts[1], parts[2]), text(sources, sourceName));
     }
 
-    private static void requireSplit(JsonNode root) {
-        var features = root.path("feature_versions");
-        if (!features.isObject() || !features.isEmpty()) {
-            throw invalid("Phase-one Training Dataset does not accept feature version overlays");
-        }
-        var split = root.path("split");
-        if (!split.isObject() || split.size() != 1 || !text(split, "kind").equals("ALL")) {
-            throw invalid("Phase-one Training Dataset supports only the explicit ALL split");
-        }
-    }
-
-    private static void requireSchema(JsonNode schema, String label) {
-        if (!schema.isObject() || schema.isEmpty() || (label != null && !schema.has(label))) {
-            throw invalid("Dataset schema must be nonempty and include any declared label column");
+    private static void requireSchema(JsonNode schema) {
+        if (!schema.isObject() || schema.isEmpty()) {
+            throw invalid("Dataset schema must be nonempty");
         }
         schema.fields().forEachRemaining(field -> {
             if (field.getKey().isBlank() || !field.getValue().isTextual()) {
