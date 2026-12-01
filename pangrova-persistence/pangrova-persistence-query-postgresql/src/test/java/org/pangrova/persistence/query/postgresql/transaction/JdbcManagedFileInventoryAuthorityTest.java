@@ -13,6 +13,8 @@ import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
+import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
+import org.pangrova.persistence.jdbc.api.query.ExecutionTransactionFence;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
 import org.pangrova.security.api.enums.AuthorizedReadMode;
 import org.pangrova.security.api.enums.Privilege;
@@ -33,6 +35,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Real PG durability; observations are synthetic fixture evidence, not a qualified Native producer. */
 class JdbcManagedFileInventoryAuthorityTest {
+    private static final ExecutionTransactionFence EXECUTION_FENCE = new JdbcExecutionTransactionFence();
     private static final String TENANT = "tenant";
     private static final String SCOPE = Sha256Digests.sha256Hex(TENANT);
     private static final String A = "a".repeat(64);
@@ -63,7 +66,10 @@ class JdbcManagedFileInventoryAuthorityTest {
         try (var connection = source.getConnection()) {
             connection.setAutoCommit(false);
             assertThatThrownBy(() -> JdbcManagedFileInventoryAuthority.recordVerified(
-                    connection, stale, first.entry().commitFingerprint(), firstInventory))
+                    connection, null, first.owner(), first.entry().commitFingerprint(), firstInventory))
+                    .isInstanceOf(NullPointerException.class);
+            assertThatThrownBy(() -> JdbcManagedFileInventoryAuthority.recordVerified(
+                    connection, EXECUTION_FENCE, stale, first.entry().commitFingerprint(), firstInventory))
                     .isInstanceOf(RuntimeException.class);
             connection.rollback();
         }
@@ -302,7 +308,7 @@ class JdbcManagedFileInventoryAuthorityTest {
             connection.setAutoCommit(false);
             try {
                 JdbcManagedFileInventoryAuthority.recordVerified(
-                        connection, intent.owner(), intent.entry().commitFingerprint(), inventory);
+                        connection, EXECUTION_FENCE, intent.owner(), intent.entry().commitFingerprint(), inventory);
                 connection.commit();
             } catch (RuntimeException | SQLException failure) {
                 connection.rollback();

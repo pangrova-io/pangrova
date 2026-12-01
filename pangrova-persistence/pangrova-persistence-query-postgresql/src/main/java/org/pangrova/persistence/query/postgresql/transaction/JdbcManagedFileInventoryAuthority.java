@@ -4,7 +4,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
-import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
+import org.pangrova.persistence.jdbc.api.query.ExecutionTransactionFence;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -16,6 +16,7 @@ import java.util.Comparator;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Objects;
 import java.util.TreeMap;
 
 /**
@@ -72,13 +73,16 @@ final class JdbcManagedFileInventoryAuthority {
         }
     }
 
-    /** Only a future qualified ingress may call this in its current owner transaction. */
-    static void recordVerified(Connection connection, ExecutionAnchor owner, String fingerprint,
-            VerifiedInventory inventory) throws SQLException {
+    /**
+     * Only a future qualified ingress may call this in its current owner
+     * transaction, supplying the composition-owned execution fence.
+     */
+    static void recordVerified(Connection connection, ExecutionTransactionFence fence, ExecutionAnchor owner,
+            String fingerprint, VerifiedInventory inventory) throws SQLException {
+        Objects.requireNonNull(fence, "executionFence");
         if (connection.getAutoCommit()) {
             throw new IllegalArgumentException("Managed FILE inventory requires a caller-owned transaction");
         }
-        var fence = new JdbcExecutionTransactionFence();
         fence.requireCurrent(connection, owner.executionId(), owner.ownerId(), owner.ownerIncarnation(),
                 owner.fencingToken());
         var intent = JdbcWriteCommitJournal.lockIntent(connection, owner.executionId());

@@ -47,9 +47,8 @@ arrow::Result<ResultPayloadQueue::FrameSource> ResultBatchCursor::makeSource(
     ownership->releaseBatch();
     throw;
   }
-  std::shared_ptr<ResultBatchCursor> shared(std::move(cursor));
   return ResultPayloadQueue::FrameSource(
-      [shared = std::move(shared)](int64_t availableBytes) { return shared->next(availableBytes); });
+      [cursor = std::move(cursor)](int64_t availableBytes) { return cursor->next(availableBytes); });
 }
 
 arrow::Result<ResultPayloadQueue::Step> ResultBatchCursor::next(int64_t availableBytes) {

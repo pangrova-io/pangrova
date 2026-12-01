@@ -566,3 +566,56 @@ backends, SQL integration and performance. Reused readers currently
 revalidate receipts per page and use bounded fully decoded file metadata;
 this is deliberately not a production-scale performance claim, modern
 write activation, overlay support, or physical GC.
+
+### Single managed writer SDK qualification
+
+The next qualification target is the official **14.0.3** release, not a
+second production path. [14.0.0](https://github.com/lance-format/lance/releases/tag/v14.0.0)
+introduced non-reusable field IDs;
+[14.0.3](https://github.com/lance-format/lance/releases/tag/v14.0.3) includes
+Blob 2.2 read/write fixes. The newly released
+[15.0.0](https://github.com/lance-format/lance/releases/tag/v15.0.0) changes
+the transaction vocabulary and must be assessed separately rather than
+combined with this upgrade. This is a selected engineering target, not a
+claim that the production archive already contains or qualifies it.
+
+A local test with the actual current Java SDK 0.39.0 demonstrates an important
+distinction: adding an all-null column requires no new data carriers, but
+after dropping that unmaterialized field, the SDK can reuse its field ID for
+a different type. A clean managed dataset therefore requires the official
+non-reusable allocator before its first accepted publication.
+[Upstream change #8658](https://github.com/lance-format/lance/pull/8658)
+introduces the Rust-only `migrate_to_non_reusable_field_ids` operation; Java
+and Python honor the allocator after activation. The initial creation and
+activation must be fenced and counted explicitly in the existing publication
+protocol. Every later accepted manifest must retain the writer feature bit
+and monotonic `max_allocated_field_id`. A schema addition allocates through
+the format writer, never a caller-supplied ID or a scan of current field IDs.
+There is no alternate legacy allocator, hidden-field workaround, or
+unqualified public ADD COLUMN path.
+
+The official stable-row write oracle
+`LanceStableAppendLifecycleSdkTest` independently prepares two batches
+against one exact base after deletion of the highest allocated row ID and
+compaction. The prepared fragments do not contain stable row identity
+metadata. The commit allocates new identities above the retired ID; the
+second official SDK append from the original base may rebase and allocate
+after the first. Prior retained versions remain readable with their original
+identities. The rebased result is an SDK operation, **not** a successful
+Pangrova publication: both the existing reserved candidate check and the
+catalog CAS require the original base and exact next visible version.
+
+Qualify the following as one replacement cohort:
+
+| Area | Required implementation and evidence |
+| --- | --- |
+| Dependency and provenance | Align the production `lance-ffi/Cargo.toml`, lock, `rust-toolchain.toml`, the modern-catalog test graph (currently 14.0.2), and the schema-fence Arrow graph on a single exact release. The [14.0.3 Rust workspace](https://github.com/lance-format/lance/blob/v14.0.3/Cargo.toml) requires Rust 1.94 or newer, Arrow 58, Object Store 0.14.2 and Prost 0.14.1. Pin the complete verified dependency graph. Revise `prepare-lance-sdk.sh`, `.cargo/owned-lance-sdk.toml`, `build-lance-ffi.sh` and `lance-ffi-provenance.py`; the old 0.20 writer-drain patch must not be applied blindly to new source. Re-prove actual write drain and failure ownership before replacing it. |
+| Java and native ABI | The [14.0.3 Java POM](https://github.com/lance-format/lance/blob/v14.0.3/java/pom.xml) changes the test SDK to `org.lance:lance-core:14.0.3`, package `org.lance`, and Arrow Java 18.3.0. Update the Lance connector and coordination-control test dependencies and all SDK fixture imports together. Qualify Java Arrow 20 mediation and Arrow C Data transfer/release on actual packages; do not mix Arrow Java versions in the product. If not compatible, keep only the official fixture process isolated. Build and verify the one archive/header through `FindLanceCFFI.cmake`, `lance_c_ffi.h`, `LanceBatchReader`, `LanceBatchWriter`, `LanceDatasetPublication`, `LancePhysicalBatchWriter` and `LanceStorageContext`; require the full Native library and JNI/Flight regression. |
+| Storage and publication | Reuse `modern_read.rs` and the exact Object Store adapter as the reader seam. Replace, rather than broaden, the old S3-specific `storage.rs`, `managed.rs`, `preparation.rs`, `cleanup.rs` and physical/dataset FFI paths with one qualified provider-neutral scope. The format SDK receives the existing filesystem authority, selected immutable versions and bounded readers; original reserved write acknowledgements and content checks flow to the existing write journal and V191 exact closure. No ambient credentials, parallel signer, current-key discovery, generic SDK cleanup, or independent SDK head publication. |
+| Stable identities and schema operations | The official commit must allocate row IDs from its selected manifest's high-water state; Worker preparation must not invent them. Admit only the exact manifest/transaction for the original current reservation, with complete object receipts, immutable field allocation, stable row lineage, deletion visibility and matching schema semantics. Qualify create/activation, append, update/delete/reinsert, compaction, schema-only add/drop/re-add without ID reuse, rename and retained reads after each operation. A conflicting attempt must prepare anew under a new authorized base, never accept an SDK-produced rebase as the old result. |
+| Release gate | Fetch the genuine same-version SDK artifacts, verify checksums and complete builds, repeat bounded local SDK tests, shared versioned S3 and OSS transport tests, PG ownership/replay tests, and packaged Native plus real cloud read/write/retention/large-object acceptance. Keep all stable-row mutation, schema addition and Blob 2.2 publication gates closed until these pass. Once the single modern path qualifies, remove the unshipped legacy implementation and dependency overrides; no new parallel compatibility route. |
+
+The public upstream release, Rust source and Java POM establish the candidate
+coordinates and semantics. The 14.0.3 packages and full Native build are not
+available in the current qualification environment, so no dependency
+replacement or positive modern allocator test is claimed yet.

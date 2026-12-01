@@ -217,6 +217,11 @@ class PangrovaVeloxDataSource : public facebook::velox::connector::DataSource {
   std::optional<facebook::velox::RowVectorPtr> nextFromMergeReader(
       uint64_t batchSize);
 
+  // Restore the logical order of a Parquet reader projection after its generated
+  // row index was relocated behind physical file fields.
+  facebook::velox::RowVectorPtr restoreParquetReaderProjection(
+      facebook::velox::RowVectorPtr rows);
+
   // Apply deletes to a contiguous batch starting at the original file row.
   facebook::velox::RowVectorPtr applyDeleteFilter(
       facebook::velox::RowVectorPtr rowVector,
@@ -233,6 +238,8 @@ class PangrovaVeloxDataSource : public facebook::velox::connector::DataSource {
   facebook::velox::RowTypePtr output_type_;
   facebook::velox::RowTypePtr scan_schema_;
   facebook::velox::RowTypePtr current_reader_output_type_;
+  // Present only when the internal Parquet reader moved a generated row index.
+  facebook::velox::RowTypePtr parquet_requested_reader_type_;
   facebook::velox::RowTypePtr lance_data_output_type_;
   facebook::velox::RowTypePtr file_evolution_output_type_;
   uint64_t completed_rows_ = 0;

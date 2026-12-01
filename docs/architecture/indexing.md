@@ -312,37 +312,26 @@ all new reservations and retained artifact references before restoring the
 previous schema and binary.
 
 
-Snapshot holds in Iceberg and Paimon use a persistent versioned tag namespace.
-New holds use `pangrova_index_<sha256-index-id>_v3_<generation>_<hex-attempt>_<hex-token>`,
-with UTF-8 lowercase hexadecimal fields. Existing v2 holds (original padded
-Base64, and the interim hex encoding used on the development branch) are read
-without renaming; ambiguous or malformed v2 names require explicit reconciliation
-and must never be automatically released. Repeated acquisition of an exact
-existing hold does not create another tag. Enumeration deduplicates equivalent
-encodings, and release removes only matching owner-and-token tags after checking
-their stored snapshot. Pre-owner tags have a synthetic generation-zero legacy
-owner for cleanup only; validation requires an exact owner-tag. V121 backfilled attempts retain their
-own `legacy-<md5-job-id>` identity; adoption acquires a new exact hold before
-marking it pinned, including a Paimon snapshot retained solely by a legacy tag.
+Snapshot holds in Iceberg and Paimon use one canonical persistent owner tag:
+`pangrova_index_<sha256-index-id>_v3_<generation>_<hex-attempt>_<hex-token>`,
+with lowercase UTF-8 hexadecimal fields. Acquisition, validation and release
+operate only on the exact canonical owner-and-snapshot tag and verify its actual
+SDK snapshot reference. Repeated acquisition and release are idempotent, and a
+separate owner's hold remains independent. Unknown tag names cannot supply
+owner evidence or authorize release. If an index namespace contains such a
+tag, owner enumeration fails closed so the cleanup coordinator retains the
+descriptor for reconciliation. Table-wide retention observation conservatively
+retains the actual SDK snapshot reference of unknown Pangrova-prefixed tags,
+never the token guessed from their name. Unknown tags are not rewritten or
+removed.
 
-Paimon 1.4.1 stores tags as `tag-<name>` filenames. With the current decimal
+Paimon stores tags as `tag-<name>` filenames. With the current decimal
 signed-long snapshot ID (at most 19 digits), non-negative integer generation
-(at most 10 digits), and the longest current attempt (`legacy-` plus a
-32-character digest), the v3 filename occupies at most 215 ASCII bytes,
-within the common 255-byte component limit. This does not imply an unlimited
-opaque-token storage capacity: a future connector with longer or nonnumeric
-tokens must explicitly validate its storage limits and introduce a new codec
-version if its persistent representation needs to change.
-
-This is a forward-only write-format upgrade. Quiesce old coordinators and pin
-cleanup workers before enabling the new writer; do not run old and new writers
-or cleanup workers concurrently. Older binaries cannot read v3 holds. Rolling
-back requires stopping new writers, draining all v3 holds and verifying that
-the durable ledger has no live or pending v3 pin and the affected tables have
-no v3 tags before restarting the old binary. Do not remove live holds merely
-to enable rollback; if the system cannot drain them safely, remain on the
-new reader/writer. No existing tag is automatically rewritten or dropped on
-startup.
+(at most 10 digits), and the longest controlled generated attempt (39 ASCII
+bytes), the filename occupies at most 215 ASCII bytes, within the common
+255-byte component limit. This does not imply an unlimited opaque-token
+storage capacity: future connectors with longer or nonnumeric tokens must
+validate the storage limits and version their canonical encoding deliberately.
 
 Incremental index maintenance observes lineage before opening the snapshot file inventories. For a forward commit, the Connector uses one bound table observation, reads each immutable inventory once and derives the file delta from the same target inventory used for coverage validation. Replayed or superseded snapshots require only the lineage decision.
 

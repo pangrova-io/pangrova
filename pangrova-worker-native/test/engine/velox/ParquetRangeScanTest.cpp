@@ -23,6 +23,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -236,6 +237,115 @@ TEST(ParquetRangeScanTest, WholeIcebergParquetFileHasStableUniquePhysicalLocator
   EXPECT_EQ(read(4), expected);
 }
 
+
+TEST(ParquetRangeScanTest, PhysicalLocatorsSurviveProjectionOrderRangesAndDeletes) {
+  char temp[] = "/tmp/pangrova-parquet-projections-XXXXXX";
+  ASSERT_NE(mkdtemp(temp), nullptr);
+  const std::filesystem::path directory(temp);
+  auto cleanup = folly::makeGuard([&] { std::filesystem::remove_all(directory); });
+  const auto path = (directory / "scan.parquet").string();
+  const auto deletePath = (directory / "delete.parquet").string();
+  auto root = pangrova::test::testRootPool("ParquetPhysicalLocatorProjection");
+  auto pool = root->addLeafChild("scan");
+  sdk::test::VectorMaker maker(pool.get());
+  const std::vector<int64_t> ids{12, 2, 90, 4, 41, 1};
+  const std::vector<int64_t> weights{100, 101, 102, 103, 104, 105};
+  auto data = maker.rowVector({"id", "weight"}, {
+      maker.flatVector<int64_t>(ids), maker.flatVector<int64_t>(weights)});
+  writeParquet(path, data, *root, *pool);
+  writeParquet(deletePath, maker.rowVector({"file_path", "pos"}, {
+      maker.flatVector<sdk::StringView>({sdk::StringView(path), sdk::StringView(path)}),
+      maker.flatVector<int64_t>({1, 4})}), *root, *pool);
+
+  sdk::parquet::ParquetReader metadata(
+      std::make_unique<sdk::dwio::common::BufferedInput>(
+          std::make_shared<sdk::LocalReadFile>(path), *pool),
+      sdk::dwio::common::ReaderOptions(pool.get()));
+  const auto file = metadata.fileMetaData();
+  ASSERT_EQ(file.numRowGroups(), 2);
+  const auto group = file.rowGroup(1);
+  const auto column = group.columnChunk(0);
+  const auto boundary = group.hasFileOffset() && group.fileOffset() != 0
+      ? group.fileOffset()
+      : column.hasDictionaryPageOffset() ? column.dictionaryPageOffset() : column.dataPageOffset();
+  const auto size = static_cast<int64_t>(std::filesystem::file_size(path));
+  ASSERT_GT(boundary, 0);
+  ASSERT_LT(boundary, size);
+
+  auto read = [&](const sdk::RowTypePtr& projection, int64_t start, int64_t length,
+                  uint64_t batchRows, bool filter) {
+    PangrovaVeloxDataSource source(pool.get(), projection, data->rowType());
+    source.setReadBudget(std::make_shared<resource::TaskObjectReadBudget>(
+        std::numeric_limits<uint64_t>::max()));
+    if (filter) {
+      source.addDynamicFilter(projection->getChildIdx("id"),
+          std::make_shared<sdk::common::BigintRange>(4, 90, false));
+    }
+    split::SplitConfig split;
+    split.file_path = path;
+    split.file_format = split::FileFormatType::PARQUET;
+    split.start_offset = start;
+    split.length = length;
+    split.iceberg.emplace().delete_files.push_back({
+        .file_path = deletePath, .delete_type = "position"});
+    source.addSplit(std::make_shared<PangrovaConnectorSplit>(
+        PangrovaVeloxConnector::kConnectorId, split));
+    std::vector<std::vector<int64_t>> values;
+    sdk::ContinueFuture future = folly::makeSemiFuture();
+    for (auto batch = source.next(batchRows, future); batch && *batch;
+         batch = source.next(batchRows, future)) {
+      EXPECT_EQ((*batch)->type()->asRow().names(), projection->names());
+      if ((*batch)->childrenSize() != projection->size()) {
+        throw std::runtime_error("Parquet projection returned an unexpected number of fields");
+      }
+      const auto base = values.size();
+      values.resize(base + (*batch)->size(), std::vector<int64_t>(projection->size()));
+      for (size_t channel = 0; channel < projection->size(); ++channel) {
+        sdk::DecodedVector decoded(*(*batch)->childAt(channel));
+        for (sdk::vector_size_t row = 0; row < (*batch)->size(); ++row) {
+          EXPECT_FALSE(decoded.isNullAt(row));
+          values[base + row][channel] = decoded.valueAt<int64_t>(row);
+        }
+      }
+    }
+    if (filter) {
+      EXPECT_EQ(metric(source.getRuntimeStats(), "pangrovaDwioReaderFilterUpdates"), 0);
+    }
+    return values;
+  };
+
+  const std::string locator(kPhysicalRowPositionColumnName);
+  const std::vector<sdk::RowTypePtr> projections{
+      sdk::ROW({locator, "id", "weight"}, {sdk::BIGINT(), sdk::BIGINT(), sdk::BIGINT()}),
+      sdk::ROW({"id", locator, "weight"}, {sdk::BIGINT(), sdk::BIGINT(), sdk::BIGINT()}),
+      sdk::ROW({"id", "weight", locator}, {sdk::BIGINT(), sdk::BIGINT(), sdk::BIGINT()}),
+      sdk::ROW({locator}, {sdk::BIGINT()})};
+  auto expected = [&](const sdk::RowTypePtr& projection, const std::vector<int64_t>& positions) {
+    std::vector<std::vector<int64_t>> values;
+    for (const auto position : positions) {
+      std::vector<int64_t> row;
+      for (const auto& name : projection->names()) {
+        if (name == locator) row.push_back(position);
+        else if (name == "id") row.push_back(ids.at(position));
+        else if (name == "weight") row.push_back(weights.at(position));
+      }
+      values.push_back(std::move(row));
+    }
+    return values;
+  };
+  for (const auto& projection : projections) {
+    const auto visible = expected(projection, {0, 2, 3, 5});
+    EXPECT_EQ(read(projection, 0, size, 1, false), visible);
+    EXPECT_EQ(read(projection, 0, size, 4, false), visible);
+    auto adjacent = read(projection, 0, boundary, 2, false);
+    const auto right = read(projection, boundary, size - boundary, 2, false);
+    adjacent.insert(adjacent.end(), right.begin(), right.end());
+    EXPECT_EQ(adjacent, visible);
+    if (projection->containsChild("id")) {
+      EXPECT_EQ(read(projection, 0, size, 4, true), expected(projection, {0, 2, 3}));
+    }
+  }
+}
 
 TEST(ParquetRangeScanTest, EarlyDynamicFilterSkipsRealRowGroupsAndPreservesStatisticsAcrossSplits) {
   char temp[] = "/tmp/pangrova-parquet-early-filter-XXXXXX";

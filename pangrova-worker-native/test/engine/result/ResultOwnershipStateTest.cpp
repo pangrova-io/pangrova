@@ -2,7 +2,11 @@
 
 #include <atomic>
 #include <future>
+#include <memory>
+#include <type_traits>
+#include <utility>
 
+#include "engine/result/ResultFrameSource.h"
 #include "engine/result/ResultOwnershipState.h"
 
 namespace pangrova::result::test {
@@ -78,6 +82,40 @@ TEST_F(ResultOwnershipStateTest, ConcurrentRevocationKeepsTheActiveReaderCharged
   EXPECT_FALSE(state_->evidence().drained());
   state_->releaseReader();
   EXPECT_TRUE(state_->evidence().drained());
+}
+
+TEST_F(ResultOwnershipStateTest, DeferredSourceTransfersItsUniqueActualOwnerAndReleasesOnlyOnce) {
+  using Source = ResultFrameSource<int>;
+  static_assert(!std::is_copy_constructible_v<Source>);
+  static_assert(!std::is_copy_assignable_v<Source>);
+  static_assert(std::is_nothrow_move_constructible_v<Source>);
+  static_assert(std::is_nothrow_move_assignable_v<Source>);
+  struct ReleaseBatch {
+    void operator()(ResultOwnershipState* state) const noexcept { state->releaseBatch(); }
+  };
+  ASSERT_TRUE(state_->tryAcquireBatch());
+  Source original([owner = std::unique_ptr<ResultOwnershipState, ReleaseBatch>(state_.get())](int64_t bytes) {
+    return owner ? static_cast<int>(bytes) : -1;
+  });
+  auto queued = std::move(original);
+  EXPECT_FALSE(static_cast<bool>(original));
+  EXPECT_EQ(state_->evidence().retained_batch_owners, 1u);
+  Source active;
+  active = std::move(queued);
+  EXPECT_FALSE(static_cast<bool>(queued));
+  EXPECT_EQ(active(37), 37);
+  EXPECT_EQ(active(41), 41);
+  std::atomic<int> drains{0};
+  state_->watchDrain([&] { ++drains; });
+  state_->stopProducer();
+  state_->revokeAndClearQueue();
+  EXPECT_FALSE(state_->evidence().drained());
+  EXPECT_EQ(drains.load(), 0);
+  active = {};
+  EXPECT_FALSE(static_cast<bool>(active));
+  EXPECT_TRUE(state_->evidence().drained());
+  EXPECT_EQ(drains.load(), 1);
+  EXPECT_THROW(active(1), std::bad_function_call);
 }
 
 TEST_F(ResultOwnershipStateTest, PreparationAndRevocationCannotReportDrainEarly) {

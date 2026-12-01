@@ -31,7 +31,7 @@ final class PaimonSnapshotPinProvider implements SnapshotPinProvider {
         FileStoreTable table = load(schemaName, tableName);
         long snapshotId = snapshotId(snapshotToken);
         String tag = tag(owner, snapshotToken);
-        if (!exactTags(table, owner, snapshotToken, snapshotId).isEmpty()) {
+        if (exactTagExists(table, owner, snapshotToken, snapshotId)) {
             return;
         }
         try {
@@ -49,19 +49,8 @@ final class PaimonSnapshotPinProvider implements SnapshotPinProvider {
                               String snapshotToken, SnapshotPinOwner owner) {
         FileStoreTable table = load(schemaName, tableName);
         long snapshotId = snapshotId(snapshotToken);
-        for (String tag : exactTags(table, owner, snapshotToken, snapshotId)) {
-            table.deleteTag(tag);
-        }
-        if (!isLegacyOwner(owner)) {
-            return;
-        }
-        String legacyPrefix = SnapshotPinTags.indexPrefix(owner.indexId());
-        for (String legacy : List.of(legacyPrefix, legacyPrefix + "_" + snapshotToken)) {
-            Long legacySnapshot = taggedSnapshot(table, legacy);
-            if (legacySnapshot != null && legacySnapshot == snapshotId) {
-                requireExact(legacySnapshot, snapshotId, legacy);
-                table.deleteTag(legacy);
-            }
+        if (exactTagExists(table, owner, snapshotToken, snapshotId)) {
+            table.deleteTag(tag(owner, snapshotToken));
         }
     }
 
@@ -70,7 +59,7 @@ final class PaimonSnapshotPinProvider implements SnapshotPinProvider {
                                     String snapshotToken, SnapshotPinOwner owner) {
         FileStoreTable table = load(schemaName, tableName);
         long snapshotId = snapshotId(snapshotToken);
-        if (exactTags(table, owner, snapshotToken, snapshotId).isEmpty()) {
+        if (!exactTagExists(table, owner, snapshotToken, snapshotId)) {
             throw new SnapshotExpiredException(snapshotToken,
                     "Paimon index snapshot pin is absent for " + owner.id());
         }
@@ -99,15 +88,7 @@ final class PaimonSnapshotPinProvider implements SnapshotPinProvider {
                             new SnapshotPinOwner(indexId, decoded.generation(), decoded.attemptId())));
                     continue;
                 }
-                String legacy = SnapshotPinTags.legacySnapshotToken(tag, indexId);
-                if (legacy != null) {
-                    requireExact(entry.getKey().id(), snapshotId(legacy), tag);
-                    result.add(new SnapshotPinReference(legacy,
-                            new SnapshotPinOwner(indexId, 0, "legacy")));
-                } else if (tag.equals(prefix)) {
-                    result.add(new SnapshotPinReference(Long.toString(entry.getKey().id()),
-                            new SnapshotPinOwner(indexId, 0, "legacy")));
-                }
+                throw new IllegalStateException("Unqualified snapshot pin tag requires reconciliation: " + indexId);
             }
         }
         return result.stream().distinct().toList();
@@ -127,12 +108,8 @@ final class PaimonSnapshotPinProvider implements SnapshotPinProvider {
                     result.add(decoded.snapshotToken());
                     continue;
                 }
-                int separator = tag.indexOf('_', SnapshotPinTags.PREFIX.length() + 64);
-                String token = separator < 0 ? Long.toString(entry.getKey().id())
-                        : tag.substring(separator + 1);
-                if (token.matches("0|[1-9][0-9]*")) {
-                    result.add(token);
-                }
+                // Unknown names cannot authorize detach; retain the actual SDK snapshot.
+                result.add(Long.toString(entry.getKey().id()));
             }
         }
         return List.copyOf(result);
@@ -179,20 +156,15 @@ final class PaimonSnapshotPinProvider implements SnapshotPinProvider {
         }
     }
 
-    private static List<String> exactTags(FileStoreTable table, SnapshotPinOwner owner, String token, long snapshotId) {
-        var tags = table.tagManager().tags();
-        return SnapshotPinTags.matchingNames(owner.indexId(), owner.generation(), owner.attemptId(), token, tag -> {
-            Long actual = taggedSnapshot(tags, tag);
-            if (actual == null) {
-                return false;
-            }
-            requireExact(actual, snapshotId, tag);
-            return true;
-        });
-    }
-
-    private static boolean isLegacyOwner(SnapshotPinOwner owner) {
-        return owner.generation() == 0 && owner.attemptId().equals("legacy");
+    private static boolean exactTagExists(FileStoreTable table, SnapshotPinOwner owner,
+            String token, long snapshotId) {
+        String name = tag(owner, token);
+        Long actual = taggedSnapshot(table, name);
+        if (actual == null) {
+            return false;
+        }
+        requireExact(actual, snapshotId, name);
+        return true;
     }
 
     private static String tag(SnapshotPinOwner owner, String snapshotToken) {

@@ -101,13 +101,14 @@ class IcebergSnapshotPinProviderTest {
     }
 
     @Test
-    void mixedEncodingHoldsCanBeReadAndReleasedAfterRestart() throws IOException {
+    void unknownTagsAreRetainedWithoutConferringOwnerIdentityAfterRestart() throws IOException {
         HadoopTestGuard.assumeHadoopCompatible();
         var id = TableIdentifier.of("db", "items");
         String token;
-        var oldOwner = new SnapshotPinOwner("index-1", 0, "attempt-1");
-        var newOwner = new SnapshotPinOwner("index-1", 1, "attempt-2");
-        String legacyName = SnapshotPinTags.indexPrefix(oldOwner.indexId());
+        var first = new SnapshotPinOwner("index-1", 0, "attempt-1");
+        var second = new SnapshotPinOwner("index-1", 1, "attempt-2");
+        String prefix = SnapshotPinTags.indexPrefix(first.indexId());
+        String[] unknown;
         try (var catalog = new HadoopCatalog(new Configuration(), warehouse.toString())) {
             catalog.createNamespace(Namespace.of("db"));
             var table = catalog.createTable(id, new Schema(Types.NestedField.required(1, "id", Types.LongType.get())));
@@ -116,55 +117,72 @@ class IcebergSnapshotPinProviderTest {
             table.newFastAppend().appendFile(file).commit();
             long snapshot = table.currentSnapshot().snapshotId();
             token = Long.toString(snapshot);
-            String base64 = legacyName + "_v2_0_YXR0ZW1wdC0x_" + Base64.getEncoder()
-                    .encodeToString(token.getBytes(StandardCharsets.UTF_8));
-            String hex = SnapshotPinTags.forSnapshot(oldOwner.indexId(), 0, oldOwner.attemptId(), token)
-                    .replace("_v3_", "_v2_");
-            table.manageSnapshots().createTag(base64, snapshot).createTag(hex, snapshot)
-                    .createTag(legacyName, snapshot).createTag(legacyName + "_" + token, snapshot).commit();
+            String canonical = SnapshotPinTags.forSnapshot(first.indexId(), first.generation(), first.attemptId(), token);
+            unknown = new String[] {prefix, prefix + "_42", canonical.replace("_v3_", "_v2_"),
+                    prefix + "_v2_0_YXR0ZW1wdC0x_" + Base64.getEncoder()
+                            .encodeToString(token.getBytes(StandardCharsets.UTF_8))};
+            var update = table.manageSnapshots();
+            for (String name : unknown) {
+                update.createTag(name, snapshot);
+            }
+            update.commit();
             var pins = new IcebergSnapshotPinProvider(catalog);
-            pins.pinSnapshot("cat", "db", "items", token, oldOwner);
+            assertThatThrownBy(() -> pins.validateSnapshotPin("cat", "db", "items", token, first))
+                    .isInstanceOf(SnapshotExpiredException.class);
+            pins.pinSnapshot("cat", "db", "items", token, first);
+            pins.pinSnapshot("cat", "db", "items", token, first);
+            pins.pinSnapshot("cat", "db", "items", token, second);
             table.refresh();
-            assertThat(table.refs()).doesNotContainKey(SnapshotPinTags.forSnapshot(
-                    oldOwner.indexId(), 0, oldOwner.attemptId(), token));
-            pins.pinSnapshot("cat", "db", "items", token, newOwner);
+            assertThat(table.refs()).containsKey(canonical).containsKeys(unknown);
         }
         try (var catalog = new HadoopCatalog(new Configuration(), warehouse.toString())) {
             var pins = new IcebergSnapshotPinProvider(catalog);
-            var legacyOwner = new SnapshotPinOwner("index-1", 0, "legacy");
-            pins.validateSnapshotPin("cat", "db", "items", token, oldOwner);
-            pins.validateSnapshotPin("cat", "db", "items", token, newOwner);
-            assertThatThrownBy(() -> pins.validateSnapshotPin("cat", "db", "items", token, legacyOwner))
-                    .isInstanceOf(SnapshotExpiredException.class);
-            assertThat(pins.getPinnedSnapshots("cat", "db", "items")).containsExactly(token);
-            assertThat(pins.getSnapshotPinsForIndex("cat", "db", "items", "index-1"))
-                    .containsExactlyInAnyOrder(new SnapshotPinReference(token, oldOwner),
-                            new SnapshotPinReference(token, newOwner), new SnapshotPinReference(token, legacyOwner));
             var table = catalog.loadTable(id);
-            var replacementFile = DataFiles.builder(table.spec())
-                    .withPath(table.location() + "/data/replacement.parquet")
-                    .withFormat(FileFormat.PARQUET).withRecordCount(1).withFileSizeInBytes(32).build();
-            table.newFastAppend().appendFile(replacementFile).commit();
-            String conflicting = SnapshotPinTags.forSnapshot(oldOwner.indexId(), 0, oldOwner.attemptId(), token);
-            table.manageSnapshots().createTag(conflicting, table.currentSnapshot().snapshotId()).commit();
-            assertThatThrownBy(() -> pins.validateSnapshotPin("cat", "db", "items", token, oldOwner))
+            pins.validateSnapshotPin("cat", "db", "items", token, first);
+            pins.validateSnapshotPin("cat", "db", "items", token, second);
+            assertThat(pins.getPinnedSnapshots("cat", "db", "items")).containsExactly(token);
+            assertThatThrownBy(() -> pins.getSnapshotPinsForIndex("cat", "db", "items", first.indexId()))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("requires reconciliation");
+            pins.unpinSnapshot("cat", "db", "items", token, first);
+            pins.unpinSnapshot("cat", "db", "items", token, first);
+            pins.unpinSnapshot("cat", "db", "items", token, new SnapshotPinOwner(first.indexId(), 0, "legacy"));
+            pins.validateSnapshotPin("cat", "db", "items", token, second);
+            pins.unpinSnapshot("cat", "db", "items", token, second);
+            table.refresh();
+            assertThat(table.refs()).containsKeys(unknown)
+                    .doesNotContainKey(SnapshotPinTags.forSnapshot(first.indexId(), 0, first.attemptId(), token))
+                    .doesNotContainKey(SnapshotPinTags.forSnapshot(second.indexId(), 1, second.attemptId(), token));
+            assertThat(pins.getPinnedSnapshots("cat", "db", "items")).containsExactly(token);
+            assertThatThrownBy(() -> pins.getSnapshotPinsForIndex("cat", "db", "items", first.indexId()))
                     .isInstanceOf(IllegalStateException.class);
-            assertThatThrownBy(() -> pins.unpinSnapshot("cat", "db", "items", token, oldOwner))
+        }
+    }
+
+    @Test
+    void canonicalTagWithDifferentPhysicalSnapshotCannotBeValidatedOrDetached() throws IOException {
+        HadoopTestGuard.assumeHadoopCompatible();
+        var id = TableIdentifier.of("db", "items");
+        try (var catalog = new HadoopCatalog(new Configuration(), warehouse.toString())) {
+            catalog.createNamespace(Namespace.of("db"));
+            var table = catalog.createTable(id, new Schema(Types.NestedField.required(1, "id", Types.LongType.get())));
+            for (String name : java.util.List.of("first", "second")) {
+                var file = DataFiles.builder(table.spec()).withPath(table.location() + "/data/" + name + ".parquet")
+                        .withFormat(FileFormat.PARQUET).withRecordCount(1).withFileSizeInBytes(32).build();
+                table.newFastAppend().appendFile(file).commit();
+            }
+            long current = table.currentSnapshot().snapshotId();
+            String token = Long.toString(table.currentSnapshot().parentId());
+            var owner = new SnapshotPinOwner("index-1", 0, "attempt-1");
+            String conflicting = SnapshotPinTags.forSnapshot(owner.indexId(), 0, owner.attemptId(), token);
+            table.manageSnapshots().createTag(conflicting, current).commit();
+            var pins = new IcebergSnapshotPinProvider(catalog);
+            assertThatThrownBy(() -> pins.validateSnapshotPin("cat", "db", "items", token, owner))
+                    .isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(() -> pins.unpinSnapshot("cat", "db", "items", token, owner))
                     .isInstanceOf(IllegalStateException.class);
             table.refresh();
             assertThat(table.refs()).containsKey(conflicting);
-            table.manageSnapshots().removeTag(conflicting).commit();
-            assertThat(pins.getSnapshotPinsForIndex("cat", "db", "items", "index-1"))
-                    .containsExactlyInAnyOrder(new SnapshotPinReference(token, oldOwner),
-                            new SnapshotPinReference(token, newOwner), new SnapshotPinReference(token, legacyOwner));
-            pins.unpinSnapshot("cat", "db", "items", token, oldOwner);
-            pins.unpinSnapshot("cat", "db", "items", token, oldOwner);
-            assertThat(pins.getSnapshotPinsForIndex("cat", "db", "items", "index-1"))
-                    .containsExactlyInAnyOrder(new SnapshotPinReference(token, newOwner),
-                            new SnapshotPinReference(token, legacyOwner));
-            pins.unpinSnapshot("cat", "db", "items", token, legacyOwner);
-            pins.unpinSnapshot("cat", "db", "items", token, newOwner);
-            assertThat(pins.getPinnedSnapshots("cat", "db", "items")).isEmpty();
+            assertThat(table.refs().get(conflicting).snapshotId()).isEqualTo(current);
         }
     }
 

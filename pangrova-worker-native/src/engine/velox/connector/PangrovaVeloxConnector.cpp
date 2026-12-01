@@ -34,6 +34,7 @@
 #include "engine/velox/connector/PartitionColumnInjector.h"
 #include "engine/velox/connector/SchemaEvolution.h"
 #include "engine/velox/connector/PhysicalFileSchema.h"
+#include "engine/velox/connector/PhysicalRowIndexProjection.h"
 #include "engine/velox/connector/SourceObjectIdentityInjector.h"
 #include "engine/velox/connector/DynamicFilterEvaluator.h"
 #include "engine/velox/filter/PendingFilterRegistry.h"
@@ -358,6 +359,7 @@ void PangrovaVeloxDataSource::prepareSplitState(
   checkCancelled();
   file_evolution_output_type_.reset();
   parquet_uuid_read_plan_.reset();
+  parquet_requested_reader_type_.reset();
   physical_lance_file_ = config.physical_lance_file;
   current_data_object_id_ = config.data_object_id;
   current_source_id_ = config.table_name;
@@ -726,6 +728,30 @@ void PangrovaVeloxDataSource::createReaderPair(
     reader_types.push_back(facebook::velox::BIGINT());
     readerType = facebook::velox::ROW(
         std::move(reader_names), std::move(reader_types));
+  }
+  if (format == facebook::velox::dwio::common::FileFormat::PARQUET &&
+      readerType->containsChild(kPhysicalRowPositionColumnName)) {
+    const auto& names = readerType->names();
+    if (std::count(names.begin(), names.end(), kPhysicalRowPositionColumnName) != 1) {
+      throw std::invalid_argument("Parquet physical row-position projection must be unique");
+    }
+    const auto channel = readerType->getChildIdx(kPhysicalRowPositionColumnName);
+    if (channel + 1 < readerType->size()) {
+      if (requestedType) {
+        throw std::invalid_argument("Nested merge readers cannot reorder physical row positions");
+      }
+      // Pinned Velox Parquet checks regular output channels against the
+      // physical file width while constructing child readers. A synthetic row
+      // index before a real field can incorrectly mark that field missing.
+      // Keep file fields contiguous and put the generated index last; restore
+      // the requested field order before any downstream filtering or mapping.
+      parquet_requested_reader_type_ = readerType;
+      auto readerNames = names;
+      auto readerTypes = readerType->children();
+      movePhysicalRowIndexToEnd(readerNames, channel);
+      movePhysicalRowIndexToEnd(readerTypes, channel);
+      readerType = facebook::velox::ROW(std::move(readerNames), std::move(readerTypes));
+    }
   }
   current_reader_output_type_ = readerType;
 
@@ -1321,6 +1347,9 @@ std::optional<facebook::velox::RowVectorPtr> PangrovaVeloxDataSource::next(
         facebook::velox::BaseVector::create(output_type_, 0, pool_));
   }
   if (parquet_uuid_read_plan_) rowVector = parquet_uuid_read_plan_->convert(rowVector);
+  if (parquet_requested_reader_type_) {
+    rowVector = restoreParquetReaderProjection(std::move(rowVector));
+  }
 
   if (source_object_identity_requested_) {
     auto requested_reader_names = output_type_->names();
@@ -1396,6 +1425,26 @@ std::optional<facebook::velox::RowVectorPtr> PangrovaVeloxDataSource::next(
   // No DWIO support — signal split completion immediately.
   return facebook::velox::RowVectorPtr(nullptr);
 #endif
+}
+
+facebook::velox::RowVectorPtr PangrovaVeloxDataSource::restoreParquetReaderProjection(
+    facebook::velox::RowVectorPtr rows) {
+  const auto& readerType = rows->type()->asRow();
+  if (!current_reader_output_type_ ||
+      readerType.names() != current_reader_output_type_->names() ||
+      !readerType.equivalent(*current_reader_output_type_) ||
+      rows->childrenSize() != parquet_requested_reader_type_->size()) {
+    throw std::runtime_error("Parquet physical row-position reader layout differs from its projection");
+  }
+  const auto channel = parquet_requested_reader_type_->getChildIdx(kPhysicalRowPositionColumnName);
+  std::vector<facebook::velox::VectorPtr> children;
+  children.reserve(rows->childrenSize());
+  for (size_t index = 0; index < rows->childrenSize(); ++index) {
+    children.push_back(rows->childAt(index));
+  }
+  restorePhysicalRowIndexFromEnd(children, channel);
+  return std::make_shared<facebook::velox::RowVector>(rows->pool(),
+      parquet_requested_reader_type_, rows->nulls(), rows->size(), std::move(children));
 }
 
 facebook::velox::RowVectorPtr

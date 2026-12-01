@@ -2,6 +2,7 @@
 
 #include <arrow/array/builder_primitive.h>
 #include <arrow/buffer.h>
+#include <atomic>
 #include <chrono>
 #include <future>
 #include <thread>
@@ -178,8 +179,14 @@ TEST_F(ResultPayloadQueueTest, CancellationRetainsActualSourceUntilActivePrepara
     return arrow::Status::ExecutionError("late serialization fault");
   }, queue->windowBytes(), pool_, state_, {});
   ASSERT_TRUE(batchSource.ok());
+  std::atomic<int> drainCalls{0};
+  state_->watchDrain([&] {
+    EXPECT_TRUE(state_->evidence().drained());
+    ++drainCalls;
+  });
   ASSERT_TRUE(queue->submit(queue->windowBytes(), std::move(*batchSource),
       [&](const auto& status) { woke.set_value(status); }).ok());
+  EXPECT_FALSE(static_cast<bool>(*batchSource));
   ASSERT_TRUE(scheduled);
   auto begun = started.get_future();
   auto run = std::async(std::launch::async, std::move(scheduled));
@@ -196,12 +203,15 @@ TEST_F(ResultPayloadQueueTest, CancellationRetainsActualSourceUntilActivePrepara
   state_->stopProducer();
   state_->revokeAndClearQueue();
   EXPECT_FALSE(state_->evidence().drained());
+  EXPECT_EQ(drainCalls.load(), 0);
   EXPECT_EQ(wokeFuture.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
   resume.set_value();
   run.get();
   EXPECT_EQ(wokeFuture.get().ToString(), cause.ToString());
   EXPECT_EQ(queue->retainedBytes(), 0);
+  EXPECT_EQ(state_->evidence().retained_batch_owners, 0u);
   EXPECT_TRUE(state_->evidence().drained());
+  EXPECT_EQ(drainCalls.load(), 1);
 }
 
 TEST_F(ResultPayloadQueueTest, SchedulingFailureWakesAndRetainsExactError) {

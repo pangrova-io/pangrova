@@ -3,6 +3,8 @@
 #include <arrow/flight/types.h>
 #include <arrow/ipc/writer.h>
 
+#include "engine/result/ResultFrameSource.h"
+
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -46,7 +48,7 @@ class ResultPayloadQueue final : public std::enable_shared_from_this<ResultPaylo
     // than current credit and <= maximum_frame_bytes. No payload is retained.
     int64_t required_bytes = 0;
   };
-  using FrameSource = std::function<arrow::Result<Step>(int64_t availableBytes)>;
+  using FrameSource = ResultFrameSource<arrow::Result<Step>>;
   using WakeProducer = std::function<void(const arrow::Status&)>;
   using Schedule = std::function<void(std::function<void()>)>;
 
