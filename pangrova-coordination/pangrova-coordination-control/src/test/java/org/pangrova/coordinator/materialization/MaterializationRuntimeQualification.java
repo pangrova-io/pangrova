@@ -6,7 +6,8 @@ enum MaterializationRuntimeQualification {
     DRAIN_LOCAL, DRAIN_RECOVERED, DRAIN_ZERO, DRAIN_REMOTE_ZERO,
     DRAIN_JOURNAL_LOCAL, DRAIN_JOURNAL_RECOVERED, RELEASE_ZERO, RELEASE_JOURNAL_RECOVERED,
     FULL_RELEASE_ZERO, FULL_RELEASE_JOURNAL_RECOVERED,
-    PARTITION_RELEASE_CHANGED, PARTITION_RELEASE_BASE_ONLY, APPEND_RELEASE_ZERO, APPEND_RELEASE_RECOVERED, SUSPENDED_DYNAMIC_READ, SUSPENDED_MV_READ,
+    ALLOCATION_FULL_LOCAL, ALLOCATION_AFFECTED_RECOVERED, ALLOCATION_UNKNOWN,
+    PARTITION_RELEASE_CHANGED, PARTITION_RELEASE_BASE_ONLY, APPEND_RELEASE_ZERO, APPEND_RELEASE_RECOVERED, MAINTENANCE_RELEASE_ZERO, MAINTENANCE_RELEASE_RECOVERED, SUSPENDED_DYNAMIC_READ, SUSPENDED_MV_READ,
     PAUSED_REPLACEMENT_DIRECT, PAUSED_REPLACEMENT_RECOVERY, PAUSED_REPLACEMENT_STALE, SCHEDULE_CLAIM, SCHEDULE_CLAIM_RECOVERY, MODE_CHANGE_COMPLETION, SOURCE_FRESHNESS;
 
     boolean fullRuntime() { return this != NONE && !scheduledClaim() && !suspendedRead() && !pausedReplacement() && !modeChange() && this != SOURCE_FRESHNESS; }
@@ -15,26 +16,35 @@ enum MaterializationRuntimeQualification {
 
     boolean drainRuntime() {
         return this == DRAIN_LOCAL || this == DRAIN_RECOVERED || this == DRAIN_ZERO || this == DRAIN_REMOTE_ZERO
-                || journalOnly() || releaseRuntime();
+                || journalOnly() || releaseRuntime() || allocationOnly();
     }
 
     boolean journalOnly() {
-        return this == DRAIN_JOURNAL_LOCAL || this == DRAIN_JOURNAL_RECOVERED || this == RELEASE_JOURNAL_RECOVERED || this == FULL_RELEASE_JOURNAL_RECOVERED || this == PARTITION_RELEASE_CHANGED || this == APPEND_RELEASE_RECOVERED;
+        return this == DRAIN_JOURNAL_LOCAL || this == DRAIN_JOURNAL_RECOVERED || this == RELEASE_JOURNAL_RECOVERED || this == FULL_RELEASE_JOURNAL_RECOVERED || this == PARTITION_RELEASE_CHANGED || this == APPEND_RELEASE_RECOVERED || this == MAINTENANCE_RELEASE_RECOVERED;
     }
 
     boolean recovered() {
-        return this == DRAIN_RECOVERED || this == DRAIN_JOURNAL_RECOVERED || this == RELEASE_JOURNAL_RECOVERED || this == FULL_RELEASE_JOURNAL_RECOVERED || this == PARTITION_RELEASE_CHANGED || this == APPEND_RELEASE_RECOVERED;
+        return this == DRAIN_RECOVERED || this == DRAIN_JOURNAL_RECOVERED || this == RELEASE_JOURNAL_RECOVERED || this == FULL_RELEASE_JOURNAL_RECOVERED || this == PARTITION_RELEASE_CHANGED || this == APPEND_RELEASE_RECOVERED || this == MAINTENANCE_RELEASE_RECOVERED || this == ALLOCATION_AFFECTED_RECOVERED;
     }
 
-    boolean zeroTasks() { return this == DRAIN_ZERO || this == DRAIN_REMOTE_ZERO || this == RELEASE_ZERO || this == FULL_RELEASE_ZERO || this == PARTITION_RELEASE_BASE_ONLY || this == APPEND_RELEASE_ZERO; }
+    boolean zeroTasks() { return this == DRAIN_ZERO || this == DRAIN_REMOTE_ZERO || this == RELEASE_ZERO || this == FULL_RELEASE_ZERO || this == PARTITION_RELEASE_BASE_ONLY || this == APPEND_RELEASE_ZERO || this == MAINTENANCE_RELEASE_ZERO || allocationOnly(); }
 
-    boolean releaseRuntime() { return this == RELEASE_ZERO || this == RELEASE_JOURNAL_RECOVERED || fullRetained() || partitionRetained() || appendRetained(); }
+    boolean releaseRuntime() { return this == RELEASE_ZERO || this == RELEASE_JOURNAL_RECOVERED || fullRetained() || partitionRetained() || appendRetained() || this == ALLOCATION_AFFECTED_RECOVERED; }
 
     boolean partitionRetained() { return this == PARTITION_RELEASE_CHANGED || this == PARTITION_RELEASE_BASE_ONLY; }
 
-    boolean appendRetained() { return this == APPEND_RELEASE_ZERO || this == APPEND_RELEASE_RECOVERED; }
+    boolean appendRetained() { return this == APPEND_RELEASE_ZERO || this == APPEND_RELEASE_RECOVERED || maintenanceRelease(); }
 
-    boolean fullRetained() { return this == FULL_RELEASE_ZERO || this == FULL_RELEASE_JOURNAL_RECOVERED; }
+    boolean maintenanceRelease() { return this == MAINTENANCE_RELEASE_ZERO || this == MAINTENANCE_RELEASE_RECOVERED; }
+
+    boolean fullRetained() {
+        return this == FULL_RELEASE_ZERO || this == FULL_RELEASE_JOURNAL_RECOVERED
+                || this == ALLOCATION_FULL_LOCAL || this == ALLOCATION_UNKNOWN;
+    }
+
+    boolean allocationOnly() {
+        return this == ALLOCATION_FULL_LOCAL || this == ALLOCATION_AFFECTED_RECOVERED || this == ALLOCATION_UNKNOWN;
+    }
 
     boolean pausedReplacement() {
         return this == PAUSED_REPLACEMENT_DIRECT || this == PAUSED_REPLACEMENT_RECOVERY || this == PAUSED_REPLACEMENT_STALE;

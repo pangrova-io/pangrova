@@ -184,7 +184,7 @@ class BiToolConnectionIntegrationTest {
                     .isEqualTo("SELECT order_id, customer_name, amount FROM orders WHERE amount > 100.0 AND customer_name = 'Alice'");
             assertThat(capturedRequest.get().sqlSession()).isNull();
             assertThat(capturedRequest.get().sessionProperties())
-                    .containsExactlyEntriesOf(Map.of("catalog", "warehouse", "schema", "orders_schema"));
+                    .isEqualTo(Map.of("catalog", "warehouse", "schema", "orders_schema"));
         }
     }
 
@@ -555,20 +555,20 @@ class BiToolConnectionIntegrationTest {
                 .isEqualTo("UPDATE orders SET amount = 200 WHERE customer_name = 'Alice''s order'");
         assertThat(captured.get(1).query()).contains("amount = 300");
         assertThat(captured.get(0).sessionProperties())
-                .containsExactlyEntriesOf(Map.of("catalog", "warehouse", "schema", "sales"));
+                .isEqualTo(Map.of("catalog", "warehouse", "schema", "sales"));
         assertThat(captured.get(0).sqlSession()).isNull();
         assertThat(captured.get(1).sqlSession()).isNull();
         assertThat(captured.get(2).sqlSession()).isEqualTo(selection);
-        assertThat(captured.get(2).sessionProperties()).containsExactlyEntriesOf(Map.of("schema", "explicit"));
+        assertThat(captured.get(2).sessionProperties()).isEqualTo(Map.of("schema", "explicit"));
         assertThat(keys.get(2)).isEqualTo("selected-write");
         assertThat(captured.get(3).sqlSession()).isEqualTo(selection);
-        assertThat(captured.get(3).sessionProperties()).containsExactlyEntriesOf(Map.of("timezone", "UTC"));
+        assertThat(captured.get(3).sessionProperties()).isEqualTo(Map.of("timezone", "UTC"));
         assertThat(keys.get(3)).isEqualTo("selected-generic");
         assertThat(captured.get(4).sqlSession()).isNull();
         assertThat(captured.get(4).sessionProperties())
-                .containsExactlyEntriesOf(Map.of("catalog", "warehouse", "schema", "sales"));
+                .isEqualTo(Map.of("catalog", "warehouse", "schema", "sales"));
         assertThat(captured.get(5).sqlSession()).isEqualTo(selection);
-        assertThat(captured.get(5).sessionProperties()).containsExactlyEntriesOf(Map.of("schema", "read_explicit"));
+        assertThat(captured.get(5).sessionProperties()).isEqualTo(Map.of("schema", "read_explicit"));
         assertThat(keys.get(5)).isEqualTo("selected-read");
     }
 
@@ -672,10 +672,10 @@ class BiToolConnectionIntegrationTest {
         }
         assertThat(captured).hasSize(3).allSatisfy(query -> assertThat(query.sqlSession()).isNull());
         assertThat(captured.get(0).sessionProperties())
-                .containsExactlyEntriesOf(Map.of("catalog", "warehouse", "schema", "sales"));
+                .isEqualTo(Map.of("catalog", "warehouse", "schema", "sales"));
         assertThat(captured.get(1).query()).isEqualTo("UPDATE orders SET n = 2");
         assertThat(captured.get(1).sessionProperties())
-                .containsExactlyEntriesOf(Map.of("catalog", "analytics", "schema", "research"));
+                .isEqualTo(Map.of("catalog", "analytics", "schema", "research"));
         assertThat(captured.get(2).sessionProperties()).isEmpty();
     }
 
@@ -756,7 +756,7 @@ class BiToolConnectionIntegrationTest {
         assertThat(capture).hasSize(5);
         assertThat(keys.get(0)).isEqualTo("jdbc-update");
         assertThat(capture.get(0).sqlSession()).isEqualTo(new SqlSessionSelection(sessionId, 0));
-        assertThat(capture.get(0).sessionProperties()).containsExactlyEntriesOf(Map.of("timezone", "UTC"));
+        assertThat(capture.get(0).sessionProperties()).isEqualTo(Map.of("timezone", "UTC"));
         assertThat(keys.get(1)).isEqualTo("jdbc-read");
         assertThat(capture.get(1).sqlSession()).isEqualTo(new SqlSessionSelection(sessionId, 1));
         assertThat(capture.get(1).sessionProperties()).isEmpty();
@@ -764,11 +764,11 @@ class BiToolConnectionIntegrationTest {
         assertThat(capture.get(2).sqlSession()).isEqualTo(new SqlSessionSelection(sessionId, 1));
         assertThat(capture.get(3).sqlSession()).isNull();
         assertThat(capture.get(3).sessionProperties())
-                .containsExactlyEntriesOf(Map.of("catalog", "local-catalog", "schema", "local-schema"));
+                .isEqualTo(Map.of("catalog", "local-catalog", "schema", "local-schema"));
         assertThat(keys.get(4)).isEqualTo("jdbc-prepared");
         assertThat(capture.get(4).query()).contains("amount > 100");
         assertThat(capture.get(4).sqlSession()).isEqualTo(new SqlSessionSelection(sessionId, 1));
-        assertThat(capture.get(4).sessionProperties()).containsExactlyEntriesOf(Map.of("schema", "explicit"));
+        assertThat(capture.get(4).sessionProperties()).isEqualTo(Map.of("schema", "explicit"));
     }
 
     private void registerSelectedSessionEndpoints(UUID sessionId, AtomicInteger opens, AtomicInteger closes) {
@@ -777,7 +777,7 @@ class BiToolConnectionIntegrationTest {
                 opens.incrementAndGet();
                 assertThat(exchange.getRequestHeaders().getFirst("Idempotency-Key")).isEqualTo("jdbc-open");
                 var request = JsonMapperFactory.create().readValue(exchange.getRequestBody(), SqlSessionOpenRequest.class);
-                assertThat(request.properties()).containsExactlyEntriesOf(Map.of("schema", "initial"));
+                assertThat(request.properties()).isEqualTo(Map.of("schema", "initial"));
                 sendJsonResponse(exchange, 200, sessionReceipt(sessionId, 0, "initial"));
             } else if ("DELETE".equals(exchange.getRequestMethod())) {
                 closes.incrementAndGet();

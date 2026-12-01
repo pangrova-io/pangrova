@@ -1,6 +1,7 @@
 package org.pangrova.coordinator.materialization;
 
 import org.apache.iceberg.Table;
+import org.apache.iceberg.catalog.TableIdentifier;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.iceberg.IcebergMaterializationSourceProvider;
 import org.pangrova.coordinator.task.TestConnectorQuery;
@@ -8,6 +9,7 @@ import org.pangrova.materialization.api.domain.AttemptId;
 import org.pangrova.materialization.api.domain.DefinitionRevision;
 import org.pangrova.materialization.api.domain.Generation;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Role;
+import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRetainedReadReleaseStore.PendingMember;
 import org.pangrova.materialization.api.domain.PhysicalTableRef;
 import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRetainedReadHoldStore;
 import org.pangrova.persistence.materialization.postgresql.JdbcMaterializationPlanAdmissions;
@@ -18,9 +20,13 @@ import org.pangrova.query.api.session.QuerySession;
 
 import javax.sql.DataSource;
 import java.util.Optional;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.CountDownLatch;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Shared original generation, admitted child query and exact release oracle for incremental fixtures. */
 final class RetainedIncrementalReadFixture {
@@ -56,6 +62,86 @@ final class RetainedIncrementalReadFixture {
         }
     }
 
+    static void requireNoReleaseCandidate(AffectedKeyInsertReadFenceIntegrationTest.Fixture fixture,
+            AttemptId id) throws Exception {
+        var store = new JdbcMaterializationRetainedReadReleases(fixture.db());
+        assertThat(store.pendingAfter(Optional.empty(), 16)).isEmpty();
+        assertThat(new CoordinatorRetainedReadRelease(fixture.registry(), store).sweep(1).examined()).isZero();
+        assertThat(count(fixture.db(), id, "SELECT count(*) FROM materialization.retained_read_releases WHERE attempt_id=?"))
+                .isZero();
+        assertBaseReader(fixture.db(), id, true);
+    }
+
+    /** Exercises the actual bounded leader maintenance edge against real PG and official JDBC catalog CAS. */
+    static void verifyMaintenanceRelease(AffectedKeyInsertReadFenceIntegrationTest.Fixture fixture,
+            IcebergMaterializationSourceProvider provider, Table source, Table base, AttemptId id) throws Exception {
+        var db = fixture.db();
+        var store = new JdbcMaterializationRetainedReadReleases(db);
+        var original = new JdbcMaterializationRetainedReadHolds(db).find(id).orElseThrow();
+        assertThat(store.pendingAfter(Optional.empty(), 3)).containsExactly(
+                new PendingMember(id, Role.TARGET), new PendingMember(id, Role.BEFORE),
+                new PendingMember(id, Role.BASE_PHYSICAL));
+        assertThatThrownBy(() -> store.pendingAfter(Optional.empty(), 0)).hasMessageContaining("page size");
+        assertThatThrownBy(() -> store.pendingAfter(Optional.empty(), 257)).hasMessageContaining("page size");
+        assertBaseReader(db, id, true);
+
+        // Real tag removal succeeded, but the original durable acknowledgement was lost.
+        var intent = store.begin(id, Role.TARGET);
+        assertThat(provider.releaseRetainedRead(intent.request()).matches(intent.request())).isTrue();
+        var maintenance = new CoordinatorRetainedReadRelease(fixture.registry(), store);
+        assertThat(maintenance.sweep(1)).isEqualTo(new CoordinatorRetainedReadRelease.SweepReport(1, 1, 0));
+        assertThat(store.begin(id, Role.TARGET).id()).isEqualTo(intent.id());
+        assertBaseReader(db, id, true);
+
+        // A temporary reversible rename of our own isolated source makes BEFORE unavailable.
+        // The healthy BASE must still be examined on the next page; it cannot release the reader alone.
+        var name = TableIdentifier.of(original.reservation().selection(Role.BEFORE).source().schema(),
+                original.reservation().selection(Role.BEFORE).source().table());
+        var temporary = TableIdentifier.of(name.namespace(), "release_retry_" + UUID.randomUUID().toString().replace("-", ""));
+        fixture.sdk().renameTable(name, temporary);
+        try {
+            assertThat(maintenance.sweep(1)).isEqualTo(new CoordinatorRetainedReadRelease.SweepReport(1, 0, 1));
+            assertThat(maintenance.sweep(1)).isEqualTo(new CoordinatorRetainedReadRelease.SweepReport(1, 1, 0));
+            assertThat(store.begin(id, Role.BEFORE).confirmed()).isFalse();
+            assertThat(store.begin(id, Role.BASE_PHYSICAL).confirmed()).isTrue();
+            assertBaseReader(db, id, true);
+        } finally {
+            fixture.sdk().renameTable(temporary, name);
+        }
+        // End of the page order wraps, so the original unconfirmed BEFORE cannot starve.
+        assertThat(maintenance.sweep(1).examined()).isZero();
+        confirmConcurrentRetry(fixture, maintenance);
+        assertThat(maintenance.sweep(1).examined()).isZero();
+        assertThat(store.pendingAfter(Optional.empty(), 3)).isEmpty();
+        verifyReleased(fixture, source, base, id, original);
+    }
+
+    private static void confirmConcurrentRetry(AffectedKeyInsertReadFenceIntegrationTest.Fixture fixture,
+            CoordinatorRetainedReadRelease maintenance) throws Exception {
+        var peer = new CoordinatorRetainedReadRelease(fixture.registry(),
+                new JdbcMaterializationRetainedReadReleases(fixture.db()));
+        var start = new CountDownLatch(1);
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var first = pool.submit(() -> {
+                start.await();
+                return maintenance.sweep(1);
+            });
+            var second = pool.submit(() -> {
+                start.await();
+                return peer.sweep(1);
+            });
+            start.countDown();
+            var a = first.get(30, TimeUnit.SECONDS);
+            var b = second.get(30, TimeUnit.SECONDS);
+            assertThat(a.confirmed() + b.confirmed()).isGreaterThanOrEqualTo(1);
+            // An exact metadata CAS loser may be reported as retryable; positive completion is the oracle.
+            assertThat(a.failed() + b.failed()).isLessThanOrEqualTo(1);
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
     static void verifyRelease(AffectedKeyInsertReadFenceIntegrationTest.Fixture fixture,
             IcebergMaterializationSourceProvider provider, Table source, Table base, AttemptId id) throws Exception {
         var db = fixture.db();
@@ -73,6 +159,12 @@ final class RetainedIncrementalReadFixture {
         assertThat(recovered.release(id, Role.TARGET).confirmed()).isTrue();
         assertBaseReader(db, id, true);
         assertThat(recovered.release(id, Role.BASE_PHYSICAL).confirmed()).isTrue();
+        verifyReleased(fixture, source, base, id, original);
+    }
+
+    private static void verifyReleased(AffectedKeyInsertReadFenceIntegrationTest.Fixture fixture, Table source,
+            Table base, AttemptId id, MaterializationRetainedReadHoldStore.Recorded original) throws Exception {
+        var db = fixture.db();
         assertBaseReader(db, id, false);
         assertThat(count(db, id, "SELECT count(*) FROM materialization.retained_read_release_completions WHERE attempt_id=?"))
                 .isOne();

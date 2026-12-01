@@ -80,7 +80,7 @@ class LanceSplitManagerTest extends org.pangrova.testing.testkit.ContainerTestBa
         var retained = fixture.authority().pinRetainedSnapshot(key, 1, identity, held);
         assertThat(retained.reference().membershipId()).isEqualTo(original.getMembershipId());
         var calls = new java.util.concurrent.atomic.AtomicInteger();
-        var scan = LancePartitionSplitSourceTest.control((reference, after, limit) -> {
+        var scan = LanceScanTestSupport.control((reference, after, limit) -> {
             calls.incrementAndGet();
             try {
                 var result = sdk.scanPage(org.pangrova.protocol.source.SourceSnapshotCodec.encode(reference, catalog),

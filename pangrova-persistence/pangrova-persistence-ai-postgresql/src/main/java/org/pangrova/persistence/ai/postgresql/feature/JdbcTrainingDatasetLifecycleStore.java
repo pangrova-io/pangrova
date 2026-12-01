@@ -640,7 +640,8 @@ public final class JdbcTrainingDatasetLifecycleStore implements TrainingDatasetL
                 columns(row, "columns_json"),
                 java.util.Base64.getEncoder().encodeToString(row.getBytes("output_schema_bytes")),
                 row.getString("output_schema_sha256"), getInstant(row, "retention_until"), row.getString("pin_owner"),
-                ReadStrategy.valueOf(row.getString("read_strategy")), row.getString("source_catalog_sha256"));
+                ReadStrategy.valueOf(row.getString("read_strategy")), row.getString("source_catalog_sha256"),
+                row.getBoolean("private_singleton_qualification"));
         var bytes = row.getBytes("authorization_scope_bytes");
         Optional<Intent> intent = bytes == null ? Optional.empty() : Optional.of(new Intent(
                 row.getString("publication_principal"), DeferredAuthorizationScopeCodec.decode(bytes)));

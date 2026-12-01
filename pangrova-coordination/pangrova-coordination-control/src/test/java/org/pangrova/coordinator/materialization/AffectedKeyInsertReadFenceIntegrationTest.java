@@ -498,6 +498,17 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
                         Optional.of(proof), new PartitionAlignment(PartitionAlignmentShape.AGGREGATE,
                                 List.of(new PartitionAlignment.Column("group_key", "g", true)))));
                 var retainedBase = new MaterializationAdmissionEvidence.BaseRead(published, basePin, before);
+                if (runtime == MaterializationRuntimeQualification.ALLOCATION_AFFECTED_RECOVERED) {
+                    var failure = RetainedMaterializationSchedulerFixture.rejectBeforeAdmission(
+                            new RetainedMaterializationSchedulerFixture.Input(fixture, next, definition, plan, provider,
+                                    target, store), Optional.of(retainedBase), fixture.authority(physical));
+                    repository.settleAttempt(next.attempt(), next.attempt().fail("validation", Instant.now()),
+                            next.generation(), event(MaterializationEventType.ATTEMPT_FAILED, published.object()));
+                    drain.finishAllocationFailure(failure);
+                    MaterializationRetainedReadReleaseFixture.exerciseIfEnabled(
+                            runtime, fixture, next, published, provider, repository, before, target, basePin);
+                    return;
+                }
                 Allocation allocated;
                 if (runtime.affectedRuntime()) {
                     allocated = RetainedMaterializationSchedulerFixture.affected(

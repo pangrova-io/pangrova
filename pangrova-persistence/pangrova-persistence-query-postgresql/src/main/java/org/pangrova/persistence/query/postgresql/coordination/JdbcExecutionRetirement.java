@@ -74,9 +74,12 @@ public final class JdbcExecutionRetirement {
             retained_execution_drain AS (
                 INSERT INTO materialization.retained_execution_drain_receipts
                     (attempt_id,terminal_event_id,retirement_owner,retirement_incarnation,retirement_fencing_token,
-                     retirement_kind,coordinator_work_token,task_count,remote_revocation_generation,remote_converged_at)
+                     retirement_kind,coordinator_work_token,task_count,remote_revocation_generation,remote_converged_at,
+                     scope_kind)
                 SELECT r.admitted,r.terminal_event,r.owner_id,r.owner_incarnation,r.fencing_token,
-                    r.retirement_kind,r.coordinator_token,r.task_count,r.remote_generation,r.remote_converged
+                    r.retirement_kind,r.coordinator_token,r.task_count,r.remote_generation,r.remote_converged,
+                    (SELECT t.scope_kind FROM materialization.retained_execution_terminals t
+                        WHERE t.attempt_id=r.admitted AND t.event_id=r.terminal_event)
                 FROM removed r WHERE r.admitted IS NOT NULL
             ),
             source_read_roots AS (

@@ -42,6 +42,7 @@ import org.slf4j.LoggerFactory;
 import org.pangrova.generation.api.publication.GenerationManifest;
 import org.pangrova.generation.codec.format.TabularExportManifestCodec;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
+import org.pangrova.metadata.api.enums.CatalogDeploymentUse;
 import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.statement.CreateTrainingDatasetStatement;
 import org.pangrova.parser.api.ast.statement.PublishTrainingDatasetStatement;
@@ -148,9 +149,8 @@ public final class TrainingDatasetStatementService {
         if (mode == CreationMode.PUBLIC && definition.sources().size() != 1) {
             throw invalid("Multi-source Dataset reads are not yet qualified");
         }
-        if (mode == CreationMode.QUALIFICATION && (definition.sources().size() < 2
-                || definition.strategy() != ReadStrategy.SNAPSHOT)) {
-            throw invalid("Dataset qualification requires a multi-source snapshot definition");
+        if (mode == CreationMode.QUALIFICATION && definition.strategy() != ReadStrategy.SNAPSHOT) {
+            throw invalid("Dataset qualification requires a snapshot definition");
         }
         if (!definition.retentionUntil().isAfter(clock.instant())) {
             throw invalid("Training Dataset retention must be in the future");
@@ -159,6 +159,8 @@ public final class TrainingDatasetStatementService {
         var contexts = definition.sources().stream()
                 .map(selector -> retention.sourceContext(sourceSession, selector,
                         mode == CreationMode.QUALIFICATION)).toList();
+        boolean privateSingleton = mode == CreationMode.QUALIFICATION && contexts.size() == 1;
+        if (privateSingleton) requirePrivateSingleton(contexts);
         var compiled = compileSelected(definition.query(), sourceSession, contexts, mode);
         var output = validator.verifyCompiled(definition, compiled);
         String versionOwner = SnapshotPinOwner.forTrainingDataset(keyDigest(key)).id();
@@ -171,12 +173,21 @@ public final class TrainingDatasetStatementService {
                 clock.instant());
         contexts.forEach(retention::verifySourceContext);
         var durable = new Definition(key, primary.source(), compiled.outputNames(), output.base64(), output.sha256(),
-                definition.retentionUntil(), versionOwner, definition.strategy(), primary.catalogSha256());
+                definition.retentionUntil(), versionOwner, definition.strategy(), primary.catalogSha256(),
+                privateSingleton);
         if (mode == CreationMode.QUALIFICATION && session.queryAuthority().orElseThrow().isClosed()) {
             throw invalid("Private Dataset enrollment lost its query owner");
         }
         return lifecycle.createWithSources(candidate, durable, members, statement.ifNotExists(),
                 clock.instant());
+    }
+
+    private static void requirePrivateSingleton(List<SourceContext> contexts) {
+        if (contexts.size() != 1 || contexts.get(0).paimon().isEmpty()
+                || contexts.get(0).deployment().descriptor().deploymentUse()
+                        != CatalogDeploymentUse.PRIVATE_RETAINED_METADATA) {
+            throw invalid("Private singleton qualification requires its verified private Paimon deployment");
+        }
     }
 
     private AuthorizedRelation compileSelected(String query, QuerySession session,
@@ -308,10 +319,11 @@ public final class TrainingDatasetStatementService {
             QuerySession session) {
         var members = authorizeSource(version, candidate, session);
         authorizeTarget(version.definition().key(), session);
-        if (members.size() < 2 || version.definition().strategy() != ReadStrategy.SNAPSHOT
+        if (!version.definition().qualifiesMemberCount(members.size())
+                || version.definition().strategy() != ReadStrategy.SNAPSHOT
                 || (version.state() != State.DEFINED && version.state() != State.PUBLISHING)
                 || !version.definition().retentionUntil().isAfter(clock.instant())) {
-            throw invalid("Dataset qualification requires an unexpired multi-source snapshot candidate");
+            throw invalid("Dataset qualification requires an unexpired qualified snapshot candidate");
         }
         return members;
     }
@@ -327,10 +339,12 @@ public final class TrainingDatasetStatementService {
         var definition = validator.validate(candidate.definitionJson());
         requirePersistedDefinition(candidate, version, definition);
         var selectedSession = sourceSession(session, definition);
-        var mode = definition.sources().size() > 1 ? CreationMode.QUALIFICATION : CreationMode.PUBLIC;
+        var mode = definition.sources().size() > 1 || version.definition().privateSingletonQualification()
+                ? CreationMode.QUALIFICATION : CreationMode.PUBLIC;
         var contexts = definition.sources().stream()
                 .map(selector -> retention.sourceContext(selectedSession, selector,
                         mode == CreationMode.QUALIFICATION)).toList();
+        if (version.definition().privateSingletonQualification()) requirePrivateSingleton(contexts);
         if (definition.strategy() == ReadStrategy.MATERIALIZED) {
             planner.validateTrainingStorage(definition.primary().name(), contexts.get(0).connector());
         }
@@ -720,6 +734,9 @@ public final class TrainingDatasetStatementService {
             TrainingDatasetVersion logical, QuerySession session) {
         var members = authorizeSource(version, logical, session);
         authorizeTarget(version.definition().key(), session);
+        if (version.definition().privateSingletonQualification()) {
+            throw invalid("Private singleton Dataset qualification has no public publication or read route");
+        }
         if (members.size() > 1) throw invalid("Multi-source Dataset reads are not yet qualified");
         return members;
     }

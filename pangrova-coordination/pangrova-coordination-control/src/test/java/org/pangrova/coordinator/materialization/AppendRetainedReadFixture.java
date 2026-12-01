@@ -169,8 +169,17 @@ final class AppendRetainedReadFixture {
             repository.settleAttempt(next.attempt(), next.attempt().fail("cancelled", Instant.now()), next.generation(),
                     AffectedKeyInsertReadFenceIntegrationTest.event(
                             MaterializationEventType.ATTEMPT_FAILED, published.object()));
+            if (mode.maintenanceRelease()) {
+                RetainedIncrementalReadFixture.requireNoReleaseCandidate(fixture, id);
+            }
             drain.finish();
-            RetainedIncrementalReadFixture.verifyRelease(fixture, context.provider(), input.source(), input.base(), id);
+            if (mode.maintenanceRelease()) {
+                RetainedIncrementalReadFixture.verifyMaintenanceRelease(
+                        fixture, context.provider(), input.source(), input.base(), id);
+            } else {
+                RetainedIncrementalReadFixture.verifyRelease(
+                        fixture, context.provider(), input.source(), input.base(), id);
+            }
         }
     }
 

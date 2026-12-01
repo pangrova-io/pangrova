@@ -11,6 +11,7 @@ import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRet
 import javax.sql.DataSource;
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -21,6 +22,38 @@ public final class JdbcMaterializationRetainedReadReleases implements Materializ
 
     public JdbcMaterializationRetainedReadReleases(DataSource dataSource) {
         sql = new JdbcMaterializationSql(dataSource);
+    }
+
+    @Override
+    public List<PendingMember> pendingAfter(Optional<PendingMember> after, int limit) {
+        Objects.requireNonNull(after, "after");
+        if (limit < 1 || limit > MAX_CANDIDATE_PAGE) {
+            throw new IllegalArgumentException("Invalid retained release candidate page size");
+        }
+        // This is a retry hint only. The exact original V205 transaction takes the attempt lock again.
+        return List.copyOf(sql.queryList("list pending retained read releases", """
+                SELECT h.attempt_id,h.role
+                FROM materialization.retained_execution_drain_receipts d
+                JOIN materialization.attempts a ON a.attempt_id=d.attempt_id
+                JOIN materialization.retained_read_holds h ON h.attempt_id=d.attempt_id
+                WHERE a.state IN ('PUBLISHED','FAILED','ABANDONED','SUPERSEDED') AND h.state='HELD'
+                    AND NOT EXISTS (SELECT 1 FROM materialization.retained_read_release_completions c
+                        WHERE c.attempt_id=d.attempt_id)
+                    AND NOT EXISTS (SELECT 1 FROM materialization.retained_read_releases r
+                        WHERE r.attempt_id=h.attempt_id AND r.role=h.role AND r.state='RELEASED')
+                    AND (CAST(? AS uuid) IS NULL OR h.attempt_id>CAST(? AS uuid)
+                        OR (h.attempt_id=CAST(? AS uuid) AND h.role<CAST(? AS varchar)))
+                ORDER BY h.attempt_id,h.role DESC
+                LIMIT ?
+                """, statement -> {
+                    UUID attempt = after.map(value -> value.attempt().value()).orElse(null);
+                    statement.setObject(1, attempt);
+                    statement.setObject(2, attempt);
+                    statement.setObject(3, attempt);
+                    statement.setString(4, after.map(value -> value.role().name()).orElse(null));
+                    statement.setInt(5, limit);
+                }, row -> new PendingMember(new AttemptId(row.getObject(1, UUID.class)),
+                        Role.valueOf(row.getString(2)))));
     }
 
     @Override

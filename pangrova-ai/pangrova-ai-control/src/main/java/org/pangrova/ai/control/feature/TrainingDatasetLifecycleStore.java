@@ -73,7 +73,15 @@ public interface TrainingDatasetLifecycleStore {
 
     record Definition(Key key, Source source, List<String> columns, String outputSchemaBase64,
                       String outputSchemaSha256, Instant retentionUntil, String pinOwner,
-                      ReadStrategy strategy, String sourceCatalogSha256) {
+                      ReadStrategy strategy, String sourceCatalogSha256, boolean privateSingletonQualification) {
+        /** Preserves existing ordinary and multi-member definitions without inferring a private singleton. */
+        public Definition(Key key, Source source, List<String> columns, String outputSchemaBase64,
+                String outputSchemaSha256, Instant retentionUntil, String pinOwner,
+                ReadStrategy strategy, String sourceCatalogSha256) {
+            this(key, source, columns, outputSchemaBase64, outputSchemaSha256, retentionUntil, pinOwner,
+                    strategy, sourceCatalogSha256, false);
+        }
+
         public Definition {
             Objects.requireNonNull(key);
             Objects.requireNonNull(source);
@@ -89,6 +97,16 @@ public interface TrainingDatasetLifecycleStore {
             requireText(pinOwner, "pin owner");
             Objects.requireNonNull(strategy);
             requireDigest(sourceCatalogSha256);
+            if (privateSingletonQualification && (strategy != ReadStrategy.SNAPSHOT
+                    || !"PAIMON".equals(source.format()))) {
+                throw new IllegalArgumentException(
+                        "Private singleton qualification requires retained Paimon snapshot metadata");
+            }
+        }
+
+        /** A singleton is a qualification only with its immutable positive definition mode. */
+        public boolean qualifiesMemberCount(int count) {
+            return privateSingletonQualification ? count == 1 : count >= 2 && count <= DatasetSourceHold.MAX_SOURCES;
         }
     }
 
@@ -140,7 +158,7 @@ public interface TrainingDatasetLifecycleStore {
     /** Canonical logical reference identity; format-specific physical manifests stay separate. */
     static String snapshotManifestSha256(Definition definition, TrainingDatasetVersion version,
             String principal, String authorizationSha256, String sourceReadIdentity) {
-        if (definition.strategy() != ReadStrategy.SNAPSHOT
+        if (definition.strategy() != ReadStrategy.SNAPSHOT || definition.privateSingletonQualification()
                 || !definition.key().equals(new Key(version.id(), version.version()))
                 || !version.sourceSnapshots().equals(
                         java.util.Map.of(definition.source().id(), definition.source().snapshot()))) {
@@ -172,17 +190,19 @@ public interface TrainingDatasetLifecycleStore {
      */
     static String snapshotCandidateManifestSha256(Definition definition, TrainingDatasetVersion version,
             Intent intent, String authorizationSha256, List<DatasetSourceHold> holds) {
-        if (definition.strategy() != ReadStrategy.SNAPSHOT || holds.size() < 2
+        if (definition.strategy() != ReadStrategy.SNAPSHOT || !definition.qualifiesMemberCount(holds.size())
                 || !definition.key().equals(new Key(version.id(), version.version()))
                 || !version.ownerPrincipal().equals(intent.principal())
                 || !Sha256Digests.matchesSha256(version.normalizedPlan(), version.normalizedPlanSha256())) {
-            throw new IllegalArgumentException("Planning identity requires an exact immutable multi-source definition");
+            throw new IllegalArgumentException("Planning identity requires an exact immutable qualified definition");
         }
         requireDigest(authorizationSha256);
         var ordered = DatasetSourceHold.validate(holds, definition, version.sourceSnapshots());
         DatasetSourceHold.requireAuthority(ordered, definition, intent);
         var key = definition.key();
-        var fields = new java.util.ArrayList<>(List.of("snapshot-dataset-member-vector-v1",
+        String domain = definition.privateSingletonQualification()
+                ? "snapshot-dataset-private-paimon-singleton-v1" : "snapshot-dataset-member-vector-v1";
+        var fields = new java.util.ArrayList<>(List.of(domain,
                 key.id().tenantId(), key.id().catalogName(), key.id().schemaName(), key.id().datasetName(),
                 Long.toString(key.version()), definition.outputSchemaSha256(), version.definitionSha256(),
                 version.normalizedPlanSha256(), intent.principal(), authorizationSha256,
@@ -217,6 +237,10 @@ public interface TrainingDatasetLifecycleStore {
             Objects.requireNonNull(published);
             Objects.requireNonNull(snapshot);
             boolean reference = definition.strategy() == ReadStrategy.SNAPSHOT;
+            if (definition.privateSingletonQualification() && (state == State.PUBLISHED
+                    || export.isPresent() || published.isPresent() || snapshot.isPresent())) {
+                throw new IllegalArgumentException("Private singleton qualification has no public publication");
+            }
             if ((reference && (export.isPresent() || published.isPresent())) || (!reference && snapshot.isPresent())) {
                 throw new IllegalArgumentException("Dataset publication differs from its read strategy");
             }
@@ -310,7 +334,7 @@ public interface TrainingDatasetLifecycleStore {
             requireDigest(manifestSha256);
             if (version.state() != State.PUBLISHING || version.definition().strategy() != ReadStrategy.SNAPSHOT
                     || version.pinState() != PinState.PINNED || version.intent().isEmpty()
-                    || version.snapshot().isPresent() || members.size() < 2
+                    || version.snapshot().isPresent() || !version.definition().qualifiesMemberCount(members.size())
                     || members.stream().anyMatch(member -> member.state() != PinState.PINNED)) {
                 throw new IllegalStateException("Dataset planning requires every confirmed source hold");
             }
@@ -333,13 +357,13 @@ public interface TrainingDatasetLifecycleStore {
         throw new UnsupportedOperationException("Dataset multi-source planning unavailable");
     }
 
-    /** Immutable private metadata qualification, not a public publication or a Native read receipt. */
+    /** Immutable metadata qualification; a singleton is admitted only by the positive locked definition. */
     record SnapshotQualificationReceipt(String manifestSha256, String coverageSha256,
             int memberCount, Instant plannedAt) {
         public SnapshotQualificationReceipt {
             requireDigest(manifestSha256);
             requireDigest(coverageSha256);
-            if (memberCount < 2 || memberCount > DatasetSourceHold.MAX_SOURCES) {
+            if (memberCount < 1 || memberCount > DatasetSourceHold.MAX_SOURCES) {
                 throw new IllegalArgumentException("Invalid qualified Dataset member count");
             }
             Objects.requireNonNull(plannedAt);

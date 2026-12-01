@@ -74,6 +74,46 @@ try-with-resources. Closing a partial result closes Flight and requests
 cancellation if its query is still active. `isBeforeFirst()` and `isLast()`
 are optional JDBC operations and are unsupported for the streaming cursor.
 
+### Scalar result values
+
+The forward-only SQL result and detached JDBC metadata result use the same
+scalar conversion rules. Index and label getters support integral types,
+floating-point values, exact decimal values, booleans, binary cells and typed
+`getObject(..., Class<T>)` for their standard Java wrapper classes, `BigDecimal`,
+`byte[]`, `String`, `UUID` (when declared by the wire) and `Object`.
+SQL NULL returns zero/false from primitive getters, null from object getters,
+and updates `wasNull()`. Binary `getBytes` returns detached bytes of that SQL
+cell; it never dereferences a FILE. Binary `getString` uses hexadecimal text.
+
+Integral conversion rejects overflow and fractional truncation with a numeric
+range SQLException (SQLState `22003`). Floating-point conversion follows IEEE
+precision and rejects overflow/underflow to infinity/zero for finite nonzero
+values. Decimal precision is preserved; deprecated scale overloads use the supported DECIMAL(38) range and reject an
+inexact reduction. Invalid scalar conversion fails with SQLState `22018`.
+Signed Arrow integer widths map to the matching JDBC TINYINT, SMALLINT,
+INTEGER and BIGINT codes and their actual Java value classes. Decimal precision
+and scale and fixed-binary byte width come from the Arrow schema; variable
+binary width remains unspecified rather than inferred from one batch.
+UUID-annotated fixed binary remains UUID, not a generic BINARY cell.
+ResultSetMetaData nullability is the actual Arrow field declaration, including
+empty results and UUID, and a null in a required field is a transport error.
+Temporal getters preserve the Arrow field's declared semantics and actual
+fractional scale (0, 3, 6 or 9 digits); an unspecified display width is not
+inferred. `getObject(..., LocalDate.class)`, `LocalTime.class` and
+`LocalDateTime.class` preserve DATE, TIME and timezone-less TIMESTAMP exactly.
+Timezone-aware TIMESTAMP is an `OffsetDateTime` in the declared zone's actual
+offset at that instant; `getObject(..., Instant.class)` retains that instant.
+A timezone-less timestamp is never interpreted as UTC by the decoder.
+
+Legacy `getDate`, `getTime` and `getTimestamp` use the JVM zone only when
+the caller requests a legacy conversion of a wall-clock value; Calendar
+overloads use its explicit zone without modifying the Calendar. A timezone-
+aware timestamp retains its instant irrespective of Calendar. Ambiguous or
+nonexistent wall-clock instants at DST transitions fail with SQLState
+`22008`; request the exact java.time value instead. Legacy Time cannot
+represent sub-millisecond fractions; `LocalTime` preserves them. LOB streaming
+remains separate and is not silently approximated by scalar getters.
+
 ### Native catalog metadata
 
 The JDBC driver's `getCatalogs`, `getSchemas`, `getTables` and `getColumns`

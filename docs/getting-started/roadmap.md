@@ -96,7 +96,8 @@ independently deployed test gate; hosted production qualification is pending.
 Paimon retained-source ownership, selected SDK schema/file inspection and
 protected physical source compilation have private local verification; public
 Paimon Dataset enrollment, Native read and Flight delivery remain gated.
-Multi-source enrollment and protected compilation are also private; public
+Explicit private singleton Paimon and multi-source enrollment, qualification
+and protected compilation do not activate publication or data reads. Public
 multi-source publication and reads, stable split ordering and resumable snapshot
 cursors remain separately gated targets.
 See the [Dataset read strategy ADR](../architecture/training-dataset-read-adr.md)

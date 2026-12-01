@@ -29,4 +29,38 @@ class TrainingDatasetLifecycleDefinitionTest {
                 TrainingDatasetLifecycleStore.ReadStrategy.MATERIALIZED, hash))
                 .hasMessageContaining("checksum differs");
     }
+
+    @Test
+    void onlyExplicitPrivatePaimonSnapshotCanQualifyOneMember() {
+        var key = new TrainingDatasetLifecycleStore.Key(
+                new FeatureCatalogStore.TrainingDatasetId("tenant", "lake", "raw", "dataset"), 1);
+        var paimon = new TrainingDatasetLifecycleStore.Source("lake.raw.table", "1", "PAIMON",
+                "table-uuid", "oss://bucket/table", "schema-identity");
+        String bytes = Base64.getEncoder().encodeToString(new byte[]{1, 2, 3});
+        String hash = Sha256Digests.sha256Hex(new byte[]{1, 2, 3});
+        var ordinary = new TrainingDatasetLifecycleStore.Definition(key, paimon, List.of("id"),
+                bytes, hash, Instant.EPOCH.plusSeconds(60), "pin",
+                TrainingDatasetLifecycleStore.ReadStrategy.SNAPSHOT, hash);
+        var singleton = new TrainingDatasetLifecycleStore.Definition(key, paimon, List.of("id"),
+                bytes, hash, Instant.EPOCH.plusSeconds(60), "pin",
+                TrainingDatasetLifecycleStore.ReadStrategy.SNAPSHOT, hash, true);
+        assertThat(ordinary.privateSingletonQualification()).isFalse();
+        assertThat(ordinary.qualifiesMemberCount(1)).isFalse();
+        assertThat(ordinary.qualifiesMemberCount(2)).isTrue();
+        assertThat(singleton.privateSingletonQualification()).isTrue();
+        assertThat(singleton.qualifiesMemberCount(1)).isTrue();
+        assertThat(singleton.qualifiesMemberCount(2)).isFalse();
+        assertThat(singleton.qualifiesMemberCount(0)).isFalse();
+        assertThat(singleton).isNotEqualTo(ordinary);
+        assertThatThrownBy(() -> new TrainingDatasetLifecycleStore.Definition(key, paimon, List.of("id"),
+                bytes, hash, Instant.EPOCH.plusSeconds(60), "pin",
+                TrainingDatasetLifecycleStore.ReadStrategy.MATERIALIZED, hash, true))
+                .hasMessageContaining("requires retained Paimon snapshot metadata");
+        var iceberg = new TrainingDatasetLifecycleStore.Source("lake.raw.table", "1", "ICEBERG",
+                "table-uuid", "file:/data/table", "schema-identity");
+        assertThatThrownBy(() -> new TrainingDatasetLifecycleStore.Definition(key, iceberg, List.of("id"),
+                bytes, hash, Instant.EPOCH.plusSeconds(60), "pin",
+                TrainingDatasetLifecycleStore.ReadStrategy.SNAPSHOT, hash, true))
+                .hasMessageContaining("requires retained Paimon snapshot metadata");
+    }
 }

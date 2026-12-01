@@ -63,10 +63,12 @@ final class FullRetainedReadFixture {
                             Optional.empty(), candidate),
                     new AffectedKeyInsertReadFenceIntegrationTest.ReservationFence(epoch, drain.incarnation(),
                             Optional.empty(), command), List.of());
-            var pin = drain.acquireFull(fixture, full, SOURCE, observed, fixture.selected("raw", "events"));
+            var pin = drain.acquireFull(fixture, full, provider, SOURCE, observed, fixture.selected("raw", "events"));
             var hold = new JdbcMaterializationRetainedReadHolds(db).find(id).orElseThrow();
             assertThat(hold.states()).containsExactlyEntriesOf(Map.of(Role.TARGET,
-                    MaterializationRetainedReadHoldStore.State.HELD));
+                    mode == MaterializationRuntimeQualification.ALLOCATION_UNKNOWN
+                            ? MaterializationRetainedReadHoldStore.State.ACQUIRING
+                            : MaterializationRetainedReadHoldStore.State.HELD));
             assertThat(hold.reservation().scope().base()).isEmpty();
             var original = hold.reservation().selection(Role.TARGET);
             requireCanonicalScope(db, original);
@@ -76,19 +78,41 @@ final class FullRetainedReadFixture {
             assertThat(sourceTable.refs()).containsKey(originalTag).doesNotContainKey(tag(id.value().toString(), snapshot));
             assertThat(count(db, id, "SELECT count(*) FROM materialization.source_pins WHERE attempt_id=?")).isZero();
 
+            if (mode == MaterializationRuntimeQualification.ALLOCATION_UNKNOWN) {
+                repository.settleAttempt(full.attempt(), full.attempt().fail("acquisition-unknown", Instant.now()),
+                        full.generation(), AffectedKeyInsertReadFenceIntegrationTest.event(
+                                MaterializationEventType.ATTEMPT_FAILED, header.id()));
+                drain.finishUnknownAllocation();
+                org.assertj.core.api.Assertions.assertThatThrownBy(
+                        () -> new JdbcMaterializationRetainedReadReleases(db).begin(id, Role.TARGET))
+                        .hasMessageContaining("begin retained read release");
+                sourceTable.refresh();
+                assertThat(sourceTable.refs()).containsKey(originalTag);
+                assertThat(new JdbcMaterializationRetainedReadHolds(db).find(id).orElseThrow()).isEqualTo(hold);
+                return;
+            }
             var plan = new FullRefreshStrategyFactory().create().plan(new RefreshContext(definition, Optional.empty(),
                     full.attempt().sourceVector(), candidate, Map.of(), Optional.empty(), PartitionAlignment.NONE));
-            var allocated = RetainedMaterializationSchedulerFixture.full(
-                    new RetainedMaterializationSchedulerFixture.Input(fixture, full, definition, plan, provider,
-                            pin, admissions), access, sourceTable, originalFile, false, drain::issue);
-            // This fixture proves actual protected scheduler/journal admission, not successful Native work.
-            var journal = new JdbcWriteCommitJournal(db);
-            var intent = AffectedKeyInsertReadFenceIntegrationTest.intent(full, allocated, List.of());
-            assertThat(journal.recordIntent(intent)).isEqualTo(WriteCommitState.PENDING);
-            assertThat(journal.abortBeforePublication(intent, full.anchor().fencingToken())).isTrue();
-            repository.settleAttempt(full.attempt(), full.attempt().fail("cancelled", Instant.now()), full.generation(),
-                    AffectedKeyInsertReadFenceIntegrationTest.event(MaterializationEventType.ATTEMPT_FAILED, header.id()));
-            drain.finish();
+            var input = new RetainedMaterializationSchedulerFixture.Input(
+                    fixture, full, definition, plan, provider, pin, admissions);
+            if (mode.allocationOnly()) {
+                var failure = RetainedMaterializationSchedulerFixture.rejectBeforeAdmission(input, Optional.empty(), access);
+                repository.settleAttempt(full.attempt(), full.attempt().fail("validation", Instant.now()),
+                        full.generation(), AffectedKeyInsertReadFenceIntegrationTest.event(
+                                MaterializationEventType.ATTEMPT_FAILED, header.id()));
+                drain.finishAllocationFailure(failure);
+            } else {
+                var allocated = RetainedMaterializationSchedulerFixture.full(
+                        input, access, sourceTable, originalFile, false, drain::issue);
+                // This fixture proves protected scheduler/journal admission, not successful Native work.
+                var journal = new JdbcWriteCommitJournal(db);
+                var intent = AffectedKeyInsertReadFenceIntegrationTest.intent(full, allocated, List.of());
+                assertThat(journal.recordIntent(intent)).isEqualTo(WriteCommitState.PENDING);
+                assertThat(journal.abortBeforePublication(intent, full.anchor().fencingToken())).isTrue();
+                repository.settleAttempt(full.attempt(), full.attempt().fail("cancelled", Instant.now()), full.generation(),
+                        AffectedKeyInsertReadFenceIntegrationTest.event(MaterializationEventType.ATTEMPT_FAILED, header.id()));
+                drain.finish();
+            }
 
             // Lose the actual official JDBC-catalog CAS acknowledgement before confirmation.
             var releaseStore = new JdbcMaterializationRetainedReadReleases(db);

@@ -83,6 +83,9 @@ public final class DatasetRetainedSourceAuthority {
 
     /** Current qualified ordinary reads and exports require the actual canonical single-member receipt. */
     static DatasetSourceHold requireSinglePinned(Version version, List<SourceHoldStatus> stored) {
+        if (version.definition().privateSingletonQualification()) {
+            throw new IllegalStateException("Private singleton qualification is not a public retained read");
+        }
         if (stored.size() != 1) {
             throw new IllegalStateException("Single-source Dataset requires exactly one enrolled source hold");
         }
@@ -152,10 +155,12 @@ public final class DatasetRetainedSourceAuthority {
     }
 
     /** Metadata proof only: no SQL result, split descriptor, URI, or execution authority escapes the parent lock. */
-    record CandidatePlan(String manifestSha256, Map<String, SplitCoverage> sources) {
+    record CandidatePlan(String manifestSha256, Map<String, SplitCoverage> sources,
+            boolean privateSingletonQualification) {
         CandidatePlan {
             sources = Map.copyOf(sources);
-            if (!Sha256Digests.isSha256Hex(manifestSha256) || sources.size() < 2
+            if (!Sha256Digests.isSha256Hex(manifestSha256)
+                    || (privateSingletonQualification ? sources.size() != 1 : sources.size() < 2)
                     || sources.size() > DatasetSourceHold.MAX_SOURCES) {
                 throw new IllegalArgumentException("Invalid source planning summary");
             }
@@ -168,7 +173,8 @@ public final class DatasetRetainedSourceAuthority {
 
         String coverageSha256() {
             var digest = Sha256Digests.sha256();
-            appendFrame(digest, "dataset-source-vector-coverage-v1");
+            appendFrame(digest, privateSingletonQualification
+                    ? "dataset-private-paimon-singleton-coverage-v1" : "dataset-source-vector-coverage-v1");
             appendFrame(digest, manifestSha256);
             appendFrame(digest, Integer.toString(sources.size()));
             var ordered = new java.util.TreeMap<String, SplitCoverage>(
@@ -205,7 +211,7 @@ public final class DatasetRetainedSourceAuthority {
                     throw new IllegalArgumentException("Dataset split identities are not in canonical order");
                 }
             }
-            if (!sha256.equals(splitCoverageDigest(identities))) {
+            if (!Sha256Digests.equalSha256(sha256, splitCoverageDigest(identities))) {
                 throw new IllegalArgumentException("Dataset split coverage differs from its canonical identities");
             }
         }
@@ -472,7 +478,8 @@ public final class DatasetRetainedSourceAuthority {
         }
         var summary = new HashMap<String, SplitCoverage>();
         coverage.forEach((id, descriptors) -> summary.put(id, coverage(id, descriptors)));
-        return new CandidatePlan(receipt.manifestSha256(), summary);
+        return new CandidatePlan(receipt.manifestSha256(), summary,
+                receipt.version().definition().privateSingletonQualification());
     }
 
     private static void verifyPlanningSchemas(TrainingDatasetLifecycleStore.SnapshotPlanningReceipt receipt,

@@ -76,6 +76,7 @@ final class MaterializationRetainedExecutionDrainFixture implements AutoCloseabl
     private JdbcQueryStateJournal states;
     private ExecutionAnchor original;
     private Scope scope;
+    private org.pangrova.query.api.error.QueryFailure allocationFailure;
 
     static MaterializationRetainedExecutionDrainFixture open(DataSource db, MaterializationRuntimeQualification mode)
             throws java.io.IOException {
@@ -112,8 +113,8 @@ final class MaterializationRetainedExecutionDrainFixture implements AutoCloseabl
     }
 
     PinnedSource acquireFull(AffectedKeyInsertReadFenceIntegrationTest.Fixture fixture,
-            AffectedKeyInsertReadFenceIntegrationTest.Reserved full, SourceRef source, SourceSnapshotRef observed,
-            ConnectorReadSelection selected) {
+            AffectedKeyInsertReadFenceIntegrationTest.Reserved full, IcebergMaterializationSourceProvider provider,
+            SourceRef source, SourceSnapshotRef observed, ConnectorReadSelection selected) {
         initialize(full, java.util.Optional.empty(), full.attempt().object().tenant().value());
         var store = new JdbcMaterializationRetainedReadHolds(db);
         var edge = new CoordinatorRetainedReadHolds(fixture.registry(), store);
@@ -122,6 +123,13 @@ final class MaterializationRetainedExecutionDrainFixture implements AutoCloseabl
         assertThat(edge.reserve(reservation)).isEqualTo(MaterializationRetainedReadHoldStore.Outcome.RESERVED);
         assertThat(store.find(scope.attempt()).orElseThrow().states())
                 .containsExactlyEntriesOf(java.util.Map.of(Role.TARGET, MaterializationRetainedReadHoldStore.State.RESERVED));
+        if (mode == MaterializationRuntimeQualification.ALLOCATION_UNKNOWN) {
+            // Lose the actual provider receipt before durable HELD confirmation.
+            assertThat(store.begin(scope, Role.TARGET)).isEqualTo(MaterializationRetainedReadHoldStore.State.ACQUIRING);
+            var prior = provider.pin(source, scope.tenant(), observed, scope.pinOwner(Role.TARGET));
+            openIssuance();
+            return prior;
+        }
         var receipt = edge.acquire(scope, Role.TARGET);
         assertThat(receipt.matches(scope, selection)).isTrue();
         assertThat(edge.acquire(scope, Role.TARGET)).isEqualTo(receipt);
@@ -223,7 +231,15 @@ final class MaterializationRetainedExecutionDrainFixture implements AutoCloseabl
     void finish() throws Exception {
         if (mode.releaseRuntime()) {
             MaterializationRetainedReadReleaseFixture.requireNotReady(db, scope.attempt(),
-                    mode == MaterializationRuntimeQualification.RELEASE_ZERO || mode.fullRetained() || mode.partitionRetained() || mode.appendRetained());
+                    mode == MaterializationRuntimeQualification.RELEASE_ZERO || mode.fullRetained() || mode.partitionRetained()
+                            || mode.appendRetained() || mode.allocationOnly());
+        }
+        if (mode.allocationOnly()) {
+            assertThat(count("SELECT count(*) FROM materialization.retained_read_holds WHERE attempt_id=?"
+                    + " AND allocation_protocol='PREDISPATCH_FENCED_V1' AND state='HELD'"))
+                    .isEqualTo(scope.roles().size());
+            assertThat(count("SELECT count(*) FROM materialization.retained_execution_enrollments WHERE attempt_id=?"))
+                    .isZero();
         }
         tracker.sealQueryIssuance(original.executionId());
         if (mode.recovered()) {
@@ -240,6 +256,29 @@ final class MaterializationRetainedExecutionDrainFixture implements AutoCloseabl
                 """)).isEqualTo(scope.base().isPresent() ? 1 : 0);
     }
 
+    void finishAllocationFailure(org.pangrova.query.api.error.QueryFailure failure) throws Exception {
+        assertThat(mode.allocationOnly()).isTrue();
+        allocationFailure = java.util.Objects.requireNonNull(failure);
+        finish();
+    }
+
+    void finishUnknownAllocation() throws Exception {
+        assertThat(mode).isEqualTo(MaterializationRuntimeQualification.ALLOCATION_UNKNOWN);
+        assertThat(count("SELECT count(*) FROM materialization.retained_read_holds WHERE attempt_id=?"
+                + " AND allocation_protocol='PREDISPATCH_FENCED_V1' AND state='ACQUIRING'")).isOne();
+        tracker.sealQueryIssuance(original.executionId());
+        var terminal = queryEvent(original, "CANCELLED", new QueryTerminalOutcome(ResultDisposition.NONE, null, null));
+        states.appendOwnedTerminalSync(terminal, original);
+        tracker.requireQueryExecutionDrained(original.executionId());
+        assertThat(ready(original, true)).isFalse();
+        assertThat(states.durableRetirement().orElseThrow().test(original)).isFalse();
+        assertThat(new JdbcExecutionAnchorStore(db).isQueryRetired(original.executionId())).isFalse();
+        assertThat(count("SELECT count(*) FROM materialization.retained_execution_terminals WHERE attempt_id=?")).isZero();
+        assertThat(count("SELECT count(*) FROM materialization.retained_execution_drain_receipts WHERE attempt_id=?")).isZero();
+        assertThat(new JdbcMaterializationRetainedReadHolds(db).find(scope.attempt()).orElseThrow().states().values())
+                .containsOnly(MaterializationRetainedReadHoldStore.State.ACQUIRING);
+    }
+
     private void finishLocal() throws Exception {
         boolean remote = mode == MaterializationRuntimeQualification.DRAIN_REMOTE_ZERO;
         JdbcShuffleCleanupIntentStore shuffle = null;
@@ -250,7 +289,8 @@ final class MaterializationRetainedExecutionDrainFixture implements AutoCloseabl
             // Exactly the existing remote query terminal no-allocation protocol.
             shuffle.markPending(original);
         }
-        var terminal = queryEvent(original, "CANCELLED", new QueryTerminalOutcome(ResultDisposition.NONE, null, null));
+        var terminal = queryEvent(original, allocationFailure == null ? "CANCELLED" : "FAILED",
+                new QueryTerminalOutcome(ResultDisposition.NONE, allocationFailure, null));
         states.appendOwnedTerminalSync(terminal, original);
         if (!issued.isEmpty()) {
             acceptLocal(issued.get(0));
@@ -326,12 +366,17 @@ final class MaterializationRetainedExecutionDrainFixture implements AutoCloseabl
             positive.put(task.event().taskId(), compact.toByteArray());
             receipts.add(new DrainReceipt(task.rowId(), compact.toByteArray()));
         }
-        assertThat(states.retainTaskDrains(successor, List.of(receipts.get(0)))).isTrue();
-        assertThat(states.confirmRecoveredTaskDrains(successor)).isEqualTo(RecoveredTaskDrainOutcome.PENDING_RECEIPTS);
-        assertThat(anchors.releaseDrainedQuery(successor, false)).isFalse();
+        if (!receipts.isEmpty()) {
+            assertThat(states.retainTaskDrains(successor, List.of(receipts.get(0)))).isTrue();
+            assertThat(states.confirmRecoveredTaskDrains(successor)).isEqualTo(RecoveredTaskDrainOutcome.PENDING_RECEIPTS);
+            assertThat(anchors.releaseDrainedQuery(successor, false)).isFalse();
+            assertThat(states.retainTaskDrains(successor, receipts.subList(1, receipts.size()))).isTrue();
+        } else {
+            assertThat(mode).isEqualTo(MaterializationRuntimeQualification.ALLOCATION_AFFECTED_RECOVERED);
+            assertThat(ready(successor, false)).isFalse();
+        }
         assertThat(count("SELECT count(*) FROM materialization.retained_execution_drain_receipts WHERE attempt_id=?"))
                 .isZero();
-        assertThat(states.retainTaskDrains(successor, receipts.subList(1, receipts.size()))).isTrue();
         assertThat(states.confirmRecoveredTaskDrains(successor)).isEqualTo(RecoveredTaskDrainOutcome.CONFIRMED);
         var terminal = states.latestQueryEvent(original.executionId()).orElseThrow();
         assertThat(terminal.state()).isEqualTo("FAILED");
@@ -366,6 +411,15 @@ final class MaterializationRetainedExecutionDrainFixture implements AutoCloseabl
                 assertThat(rows.getLong("retirement_fencing_token")).isEqualTo(owner.fencingToken());
                 assertThat(rows.getLong("coordinator_work_token")).isEqualTo(original.fencingToken());
                 assertThat(rows.getLong("task_count")).isEqualTo(issued.size());
+                if (mode.allocationOnly()) {
+                    assertThat(rows.getString("scope_kind")).isEqualTo("ALLOCATION_ONLY");
+                    assertThat(rows.getObject("admitted_attempt_id")).isNull();
+                    assertThat(rows.getObject("allocation_attempt_id", UUID.class)).isEqualTo(scope.attempt().value());
+                } else {
+                    assertThat(rows.getString("scope_kind")).isNull();
+                    assertThat(rows.getObject("allocation_attempt_id")).isNull();
+                    assertThat(rows.getObject("admitted_attempt_id", UUID.class)).isEqualTo(scope.attempt().value());
+                }
                 if (remote) {
                     assertThat(rows.getLong("remote_revocation_generation")).isEqualTo(original.fencingToken());
                     assertThat(rows.getObject("remote_converged_at")).isNotNull();

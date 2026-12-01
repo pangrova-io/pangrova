@@ -27,7 +27,7 @@ import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
-import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
+import org.pangrova.persistence.ai.postgresql.feature.JdbcFeatureCatalogStore;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
 import org.pangrova.query.api.session.QuerySession;
@@ -83,7 +83,7 @@ class DatasetQualificationMigrationIntegrationTest extends ContainerTestBase {
             var selected = createSource(sdk, metadata, session, "a");
             var descriptor = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "iceberg", CatalogState.ACTIVE,
                     Map.of("warehouse", warehouse.toString()), "", Set.of("tenant-a"));
-            new PostgresCatalogDeploymentRepository(db).saveCatalogDescriptor(descriptor);
+            insertLegacyCatalog(db, descriptor);
             String catalogSha = Sha256Digests.sha256Hex(CatalogExecutionBindingFactory.from(descriptor).toByteArray());
             var relation = compile(List.of(selected), "SELECT id FROM lake.raw.a");
             var key = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", "legacy"), 1);
@@ -101,15 +101,18 @@ class DatasetQualificationMigrationIntegrationTest extends ContainerTestBase {
             var lifecycle = store(db, intent, new JdbcExecutionTransactionFence());
             var hold = new DatasetSourceHold(selected.source(), catalogSha, selected.selection().sourceIdentity(),
                     definition.pinOwner());
-            lifecycle.createWithSources(logical, definition, List.of(hold), false, now);
-            lifecycle.reservePublication(key, intent, now);
+            new JdbcFeatureCatalogStore(db).createTrainingDataset(logical);
+            insertLegacyDefinition(db, definition, hold, now);
+            reserveLegacyPublication(db, key, intent, now);
             var provider = metadata.getRetainedSnapshotPinProvider(session).orElseThrow();
-            lifecycle.confirmSourceHold(key, intent, hold, actual -> provider.pinRetainedSnapshot("lake", "raw", "a",
-                    actual.source().snapshot(), SnapshotPinOwner.fromId(actual.owner()), selected.identity()), now);
+            provider.pinRetainedSnapshot("lake", "raw", "a", hold.source().snapshot(),
+                    SnapshotPinOwner.fromId(hold.owner()), selected.identity());
+            provider.validateRetainedSnapshot("lake", "raw", "a", hold.source().snapshot(),
+                    SnapshotPinOwner.fromId(hold.owner()), selected.identity());
             String manifest = TrainingDatasetLifecycleStore.snapshotManifestSha256(definition, logical,
                     intent.principal(), DeferredAuthorizationScopeCodec.sha256(intent.authorizationScope()),
                     hold.readIdentity());
-            lifecycle.markSnapshotPublished(key, new SnapshotPublication(manifest, hold.readIdentity(), now), intent, now);
+            publishLegacySnapshot(db, key, new SnapshotPublication(manifest, hold.readIdentity(), now), now);
             var anchors = new JdbcExecutionAnchorStore(db);
             var anchor = anchors.tryAcquireLimitedQuery(context.queryId(), "coordinator", "legacy-process",
                     Duration.ofMinutes(2), context.tenantId(), 4).orElseThrow().anchor();
@@ -144,6 +147,127 @@ class DatasetQualificationMigrationIntegrationTest extends ContainerTestBase {
                     SnapshotPinOwner.fromId(hold.owner()), selected.identity());
             assertThat(lifecycle.acknowledgeSourceRelease(release, expired).state()).isEqualTo(State.RETIRED);
             requireLegacyPurpose(db, request);
+        }
+    }
+
+    // These are the actual prior schema shapes. The current binary intentionally has no fallback for missing
+    // catalog deployment-use or Dataset qualification-purpose columns before their migrations.
+    private static void insertLegacyCatalog(DataSource db, CatalogDescriptor descriptor) throws Exception {
+        try (var c = db.getConnection()) {
+            c.setAutoCommit(false);
+            for (String sql : List.of("""
+                    INSERT INTO catalog_definitions(name,type,provider,state,properties,comment,
+                        allowed_tenants,incarnation_id,revision) VALUES(?,?,?,?,?::jsonb,?,?::jsonb,?,?)
+                    """, """
+                    INSERT INTO catalog_descriptor_revisions(name,type,provider,state,properties,comment,
+                        allowed_tenants,incarnation_id,revision) VALUES(?,?,?,?,?::jsonb,?,?::jsonb,?,?)
+                    """)) {
+                try (var insert = c.prepareStatement(sql)) {
+                    insert.setString(1, descriptor.name());
+                    insert.setString(2, descriptor.type().name());
+                    insert.setString(3, descriptor.provider());
+                    insert.setString(4, descriptor.state().name());
+                    insert.setString(5, CanonicalJsonMapper.writeValueAsStringUnchecked(descriptor.properties()));
+                    insert.setString(6, descriptor.comment());
+                    insert.setString(7, CanonicalJsonMapper.writeValueAsStringUnchecked(descriptor.allowedTenants()));
+                    insert.setString(8, descriptor.incarnationId());
+                    insert.setLong(9, descriptor.revision());
+                    assertThat(insert.executeUpdate()).isOne();
+                }
+            }
+            c.commit();
+        }
+    }
+
+    private static int bindLegacyKey(java.sql.PreparedStatement statement, Key key, int i)
+            throws java.sql.SQLException {
+        statement.setString(i++, key.id().tenantId());
+        statement.setString(i++, key.id().catalogName());
+        statement.setString(i++, key.id().schemaName());
+        statement.setString(i++, key.id().datasetName());
+        statement.setLong(i++, key.version());
+        return i;
+    }
+
+    private static void insertLegacyDefinition(DataSource db, Definition definition, DatasetSourceHold hold,
+            Instant now) throws Exception {
+        try (var c = db.getConnection()) {
+            c.setAutoCommit(false);
+            var source = definition.source();
+            try (var insert = c.prepareStatement("""
+                    INSERT INTO training_dataset_lifecycle(tenant_id,catalog_name,schema_name,dataset_name,version,
+                        source_id,source_snapshot,source_format,source_uuid,source_location,source_schema_fingerprint,
+                        source_catalog_sha256,read_strategy,columns_json,output_schema_bytes,output_schema_sha256,
+                        retention_until,pin_owner,updated_at)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?::jsonb,?,?,?,?,?)
+                    """)) {
+                int i = bindLegacyKey(insert, definition.key(), 1);
+                insert.setString(i++, source.id());
+                insert.setString(i++, source.snapshot());
+                insert.setString(i++, source.format());
+                insert.setString(i++, source.uuid());
+                insert.setString(i++, source.location());
+                insert.setString(i++, source.schemaFingerprint());
+                insert.setString(i++, definition.sourceCatalogSha256());
+                insert.setString(i++, definition.strategy().name());
+                insert.setString(i++, CanonicalJsonMapper.writeValueAsStringUnchecked(definition.columns()));
+                insert.setBytes(i++, Base64.getDecoder().decode(definition.outputSchemaBase64()));
+                insert.setString(i++, definition.outputSchemaSha256());
+                insert.setTimestamp(i++, Timestamp.from(definition.retentionUntil()));
+                insert.setString(i++, definition.pinOwner());
+                insert.setTimestamp(i, Timestamp.from(now));
+                assertThat(insert.executeUpdate()).isOne();
+            }
+            try (var member = c.prepareStatement("""
+                    INSERT INTO dataset_source_retention_members(tenant_id,catalog_name,schema_name,dataset_name,
+                        version,ordinal,source_id,source_snapshot,source_format,source_uuid,source_location,
+                        source_schema_fingerprint,source_catalog_sha256,source_identity,pin_owner,pin_state)
+                    VALUES(?,?,?,?,?,0,?,?,?,?,?,?,?,?,?,'ABSENT')
+                    """)) {
+                int i = bindLegacyKey(member, definition.key(), 1);
+                member.setString(i++, source.id());
+                member.setString(i++, source.snapshot());
+                member.setString(i++, source.format());
+                member.setString(i++, source.uuid());
+                member.setString(i++, source.location());
+                member.setString(i++, source.schemaFingerprint());
+                member.setString(i++, hold.catalogSha256());
+                member.setString(i++, hold.readIdentity());
+                member.setString(i, hold.owner());
+                assertThat(member.executeUpdate()).isOne();
+            }
+            c.commit();
+        }
+    }
+
+    private static void reserveLegacyPublication(DataSource db, Key key, Intent intent, Instant now)
+            throws Exception {
+        try (var c = db.getConnection(); var update = c.prepareStatement("""
+                UPDATE training_dataset_lifecycle SET state='PUBLISHING',pin_state='INTENDED',
+                    publication_principal=?,authorization_scope_bytes=?,updated_at=?
+                WHERE tenant_id=? AND catalog_name=? AND schema_name=? AND dataset_name=? AND version=?
+                """)) {
+            update.setString(1, intent.principal());
+            update.setBytes(2, DeferredAuthorizationScopeCodec.encode(intent.authorizationScope()));
+            update.setTimestamp(3, Timestamp.from(now));
+            bindLegacyKey(update, key, 4);
+            assertThat(update.executeUpdate()).isOne();
+        }
+    }
+
+    private static void publishLegacySnapshot(DataSource db, Key key, SnapshotPublication publication, Instant now)
+            throws Exception {
+        try (var c = db.getConnection(); var update = c.prepareStatement("""
+                UPDATE training_dataset_lifecycle SET state='PUBLISHED',pin_state='PINNED',
+                    snapshot_manifest_sha256=?,snapshot_source_identity=?,snapshot_published_at=?,updated_at=?
+                WHERE tenant_id=? AND catalog_name=? AND schema_name=? AND dataset_name=? AND version=?
+                """)) {
+            update.setString(1, publication.manifestSha256());
+            update.setString(2, publication.sourceReadIdentity());
+            update.setTimestamp(3, Timestamp.from(publication.publishedAt()));
+            update.setTimestamp(4, Timestamp.from(now));
+            bindLegacyKey(update, key, 5);
+            assertThat(update.executeUpdate()).isOne();
         }
     }
 

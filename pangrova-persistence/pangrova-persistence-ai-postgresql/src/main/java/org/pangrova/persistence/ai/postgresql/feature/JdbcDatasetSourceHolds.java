@@ -79,13 +79,16 @@ final class JdbcDatasetSourceHolds {
 
     /** The current qualified single-source path uses the actual enrolled receipt, not synthetic scalar evidence. */
     static SourceHoldStatus requireSingle(Connection connection, Version version) throws SQLException {
+        if (version.definition().privateSingletonQualification()) {
+            throw new IllegalStateException("Private singleton qualification is not a public retained source");
+        }
         return single(connection, version).orElseThrow(
                 () -> new IllegalStateException("Dataset multi-source reads not qualified"));
     }
 
     static Optional<SourceHoldStatus> single(Connection connection, Version version) throws SQLException {
         var members = find(connection, version.definition().key());
-        if (members.size() != 1) return Optional.empty();
+        if (members.size() != 1 || version.definition().privateSingletonQualification()) return Optional.empty();
         var member = members.get(0);
         var definition = version.definition();
         if (!member.hold().source().equals(definition.source())

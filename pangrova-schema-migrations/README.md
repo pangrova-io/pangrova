@@ -353,3 +353,24 @@ incremental activation or physical data reclamation is introduced.
 V229 records the immutable original physical-source owner in the existing scalar
 snapshot-pin ledger. Unknown historical pins remain held and do not authorize
 physical retirement.
+
+V230 adds an immutable positive pre-dispatch allocation scope to the existing
+retained-role and execution-drain authority. A new original role reservation
+under exclusive ownership can record the actual live statement token before
+any task, redo or publication. Plan admission takes the same exclusive
+owner lock before the attempt, including concurrent exact replay. Each admitted terminal/drain still has its
+mandatory original enrollment FK; the disjoint allocation-only scope instead
+references its original TARGET and the same exact scoped terminal. No existing
+row gains inferred proof. All original roles must be positively HELD and the
+actual failed/cancelled owned terminal and positive local/recovered statement
+exit must close zero-task execution before the existing release can proceed.
+Unknown acquisition and historical unmarked allocation remain protected.
+No Native dispatch or physical data reclamation is activated.
+
+V231 admits an explicit private singleton Paimon metadata qualification through
+the existing immutable Dataset definition and V193 receipt. It retains the
+original accepted publication and original private catalog revision, requires
+the positive V180 owner for qualification and private lease admission, and
+preserves the original V208 retirement checks. Ordinary scalar publication,
+public read leases, and all previous multi-member receipts remain unchanged.
+The singleton has no public data route or Native activation.

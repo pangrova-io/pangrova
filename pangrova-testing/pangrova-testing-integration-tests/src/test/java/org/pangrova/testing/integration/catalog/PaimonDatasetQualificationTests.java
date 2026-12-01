@@ -140,7 +140,8 @@ final class PaimonDatasetQualificationTests {
         assertThatThrownBy(() -> restarted.publish(new PublishTrainingDatasetStatement(name, 1), actor))
                 .hasMessageContaining("not yet qualified");
 
-        verifyMetadataLease(fixture, actor, restartedStore, restarted, pinned, receipt, paimon, ice, authority);
+        verifyMetadataLease(fixture, actor, restartedStore, restarted, pinned, receipt, paimon,
+                Optional.of(ice), authority);
         assertThat(restartedStore.claimSourceReleases(key, Instant.now())).isEmpty();
         assertThat(revoked(fixture.db(), paimon.owner())).isFalse();
         // Only an actual expired retention promise permits release. No future-time claim affects provider.
@@ -159,6 +160,132 @@ final class PaimonDatasetQualificationTests {
                 .containsExactly(PinState.RELEASED, PinState.RELEASED);
         assertThat(restartedStore.find(key).orElseThrow().state()).isEqualTo(State.RETIRED);
         assertThat(revoked(fixture.db(), paimon.owner())).isTrue();
+    }
+
+    static void verifySingleton(PaimonDatasetEnrollmentTests.Fixture fixture, QuerySession actor,
+            PaimonDatasetEnrollmentTests.Sources sources, ObservedAuthority authority) throws Exception {
+        var name = Identifier.of(sources.paimon().catalog(), "ml", "paimon_private_singleton");
+        var key = TrainingDatasetStatementService.key(name, 1, actor);
+        var until = Instant.ofEpochMilli(System.currentTimeMillis() + 45_000);
+        var store = qualifiedStore(fixture.db());
+        var service = PaimonDatasetEnrollmentTests.service(fixture, store, authority);
+        long beforePins = PaimonDatasetEnrollmentTests.owners(fixture.db());
+        var ordinary = new CreateTrainingDatasetStatement(name, 1, false,
+                singletonDefinition(sources.iceberg().toString(), sources.icebergSelection(), until, false));
+        assertThatThrownBy(() -> service.createQualificationCandidate(ordinary, actor))
+                .hasMessageContaining("verified private Paimon deployment");
+        assertThat(store.find(key)).isEmpty();
+        var statement = new CreateTrainingDatasetStatement(name, 1, true,
+                singletonDefinition(sources.paimon().toString(), sources.paimonSelection(), until, true));
+        assertThatThrownBy(() -> service.create(statement, actor)).isInstanceOf(RuntimeException.class);
+        assertThat(store.find(key)).isEmpty();
+        var defined = service.createQualificationCandidate(statement, actor);
+        assertThat(defined.definition().privateSingletonQualification()).isTrue();
+        assertThat(defined.state()).isEqualTo(State.DEFINED);
+        assertThat(defined.pinState()).isEqualTo(PinState.ABSENT);
+        var original = store.sourceHolds(key);
+        assertThat(original).hasSize(1).allMatch(member -> member.state() == PinState.ABSENT);
+        var paimon = original.get(0).hold();
+        assertThat(paimon.owner()).isEqualTo(defined.definition().pinOwner());
+        assertThat(paimon.readIdentity()).isEqualTo(sources.paimonSelection().sourceIdentity());
+        assertThat(PaimonDatasetEnrollmentTests.owners(fixture.db())).isEqualTo(beforePins);
+        var restartedStore = qualifiedStore(fixture.db());
+        var restarted = PaimonDatasetEnrollmentTests.service(fixture, restartedStore, authority);
+        assertThat(restarted.createQualificationCandidate(statement, actor)).isEqualTo(defined);
+        assertThatThrownBy(() -> restarted.publish(new PublishTrainingDatasetStatement(name, 1), actor))
+                .hasMessageContaining("Private singleton Dataset qualification");
+        assertThat(restartedStore.sourceHolds(key)).isEqualTo(original);
+        var receipt = restarted.qualifyPublication(key, actor);
+        var pinned = restartedStore.find(key).orElseThrow();
+        assertThat(pinned.definition().privateSingletonQualification()).isTrue();
+        assertThat(pinned.state()).isEqualTo(State.PUBLISHING);
+        assertThat(pinned.pinState()).isEqualTo(PinState.PINNED);
+        assertThat(pinned.readManifestSha256()).isEmpty();
+        assertThat(receipt.memberCount()).isOne();
+        assertThat(restarted.qualifyPublication(key, actor)).isEqualTo(receipt);
+        assertThat(PaimonDatasetEnrollmentTests.owners(fixture.db())).isEqualTo(beforePins + 1);
+        requirePrivatePublicationBarrier(fixture.db(), pinned, receipt, paimon, restartedStore, restarted, name, actor);
+        verifyMetadataLease(fixture, actor, restartedStore, restarted, pinned, receipt, paimon,
+                Optional.empty(), authority);
+        assertThat(restartedStore.claimSourceReleases(key, Instant.now())).isEmpty();
+        assertThat(revoked(fixture.db(), paimon.owner())).isFalse();
+        await().pollInSameThread().pollInterval(Duration.ofMillis(100)).atMost(Duration.ofSeconds(50))
+                .until(() -> Instant.now().isAfter(until));
+        restarted.reconcileRetention();
+        assertThat(restartedStore.sourceHolds(key)).extracting(member -> member.state())
+                .containsExactly(PinState.RELEASED);
+        assertThat(restartedStore.find(key).orElseThrow().state()).isEqualTo(State.RETIRED);
+        assertThat(restartedStore.find(key).orElseThrow().definition().privateSingletonQualification()).isTrue();
+        assertThat(revoked(fixture.db(), paimon.owner())).isTrue();
+    }
+
+    static void verifyServingSingletonRejected(PaimonDatasetEnrollmentTests.Fixture fixture, QuerySession actor,
+            PaimonDatasetEnrollmentTests.Sources sources, PaimonSourceAuthority authority) throws Exception {
+        var name = Identifier.of(sources.paimon().catalog(), "ml", "paimon_serving_singleton_denied");
+        var key = TrainingDatasetStatementService.key(name, 1, actor);
+        var until = Instant.ofEpochMilli(System.currentTimeMillis() + 60_000);
+        var store = qualifiedStore(fixture.db());
+        var service = PaimonDatasetEnrollmentTests.service(fixture, store, authority);
+        var statement = new CreateTrainingDatasetStatement(name, 1, false,
+                singletonDefinition(sources.paimon().toString(), sources.paimonSelection(), until, true));
+        assertThat(fixture.registry().requireRetainedSourceDescriptor(sources.paimon().catalog(), actor.tenantId())
+                .deploymentUse()).isEqualTo(org.pangrova.metadata.api.enums.CatalogDeploymentUse.SERVING);
+        long before = PaimonDatasetEnrollmentTests.owners(fixture.db());
+        assertThatThrownBy(() -> service.createQualificationCandidate(statement, actor))
+                .hasMessageContaining("verified private Paimon deployment");
+        assertThat(store.find(key)).isEmpty();
+        assertThat(PaimonDatasetEnrollmentTests.owners(fixture.db())).isEqualTo(before);
+    }
+
+    private static String singletonDefinition(String source, ConnectorReadSelection selection, Instant until,
+            boolean paimon) {
+        var columns = paimon ? java.util.Map.of("id", "BIGINT", "region", "VARCHAR")
+                : java.util.Map.of("id", "BIGINT");
+        String sql = "SELECT " + (paimon ? "id, region" : "id") + " FROM " + source;
+        return org.pangrova.common.json.CanonicalJsonMapper.writeValueAsStringUnchecked(java.util.Map.of(
+                "source_snapshots", java.util.Map.of(source, Long.toString(selection.snapshotId().orElseThrow())),
+                "source_query", sql, "schema", columns, "lineage", java.util.List.of(source),
+                "read_strategy", "SNAPSHOT", "retention_until_epoch_ms", until.toEpochMilli()));
+    }
+
+    private static void requirePrivatePublicationBarrier(DataSource db,
+            org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version pinned,
+            org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SnapshotQualificationReceipt receipt,
+            DatasetSourceHold paimon, JdbcTrainingDatasetLifecycleStore store,
+            TrainingDatasetStatementService service, Identifier name, QuerySession actor) throws Exception {
+        var key = pinned.definition().key();
+        assertThatThrownBy(() -> service.publish(new PublishTrainingDatasetStatement(name, 1), actor))
+                .hasMessageContaining("Private singleton Dataset qualification");
+        var proposed = new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SnapshotPublication(
+                receipt.manifestSha256(), paimon.readIdentity(), Instant.now());
+        assertThatThrownBy(() -> store.markSnapshotPublished(key, proposed, pinned.intent().orElseThrow(), Instant.now()))
+                .hasStackTraceContaining("Private singleton qualification is not a public retained source");
+        try (var c = db.getConnection(); var update = c.prepareStatement("""
+                UPDATE training_dataset_lifecycle SET private_singleton_qualification=FALSE
+                WHERE tenant_id=? AND catalog_name=? AND schema_name=? AND dataset_name=? AND version=?
+                """)) {
+            update.setString(1, key.id().tenantId());
+            update.setString(2, key.id().catalogName());
+            update.setString(3, key.id().schemaName());
+            update.setString(4, key.id().datasetName());
+            update.setLong(5, key.version());
+            assertThatThrownBy(update::executeUpdate).hasStackTraceContaining("qualification mode is immutable");
+        }
+        try (var c = db.getConnection(); var update = c.prepareStatement("""
+                UPDATE training_dataset_lifecycle SET state='PUBLISHED',snapshot_manifest_sha256=?,
+                    snapshot_source_identity=?,snapshot_published_at=clock_timestamp()
+                WHERE tenant_id=? AND catalog_name=? AND schema_name=? AND dataset_name=? AND version=?
+                """)) {
+            update.setString(1, receipt.manifestSha256());
+            update.setString(2, paimon.readIdentity());
+            update.setString(3, key.id().tenantId());
+            update.setString(4, key.id().catalogName());
+            update.setString(5, key.id().schemaName());
+            update.setString(6, key.id().datasetName());
+            update.setLong(7, key.version());
+            assertThatThrownBy(update::executeUpdate).hasStackTraceContaining("dataset_private_singleton_shape");
+        }
+        assertThat(store.find(key)).contains(pinned);
     }
 
     static void verifyUnboundPolicyAndRebind(PaimonDatasetEnrollmentTests.Fixture fixture,
@@ -260,9 +387,9 @@ final class PaimonDatasetQualificationTests {
             JdbcTrainingDatasetLifecycleStore store, TrainingDatasetStatementService service,
             org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version pinned,
             org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SnapshotQualificationReceipt receipt,
-            DatasetSourceHold paimon, DatasetSourceHold ice, PaimonSourceAuthority authority) {
+            DatasetSourceHold paimon, Optional<DatasetSourceHold> ice, PaimonSourceAuthority authority) throws Exception {
         var key = pinned.definition().key();
-        String queryId = actor.queryId() + "-paimon-qualification-read";
+        String queryId = actor.queryId() + "-paimon-qualification-read-" + key.id().datasetName();
         var anchors = new JdbcExecutionAnchorStore(fixture.db());
         var anchor = anchors.tryAcquireLimitedQuery(queryId, "coordinator", "paimon-qualification-fixture",
                 Duration.ofMinutes(2), actor.tenantId(), 4).orElseThrow().anchor();
@@ -280,11 +407,28 @@ final class PaimonDatasetQualificationTests {
             assertThat(plan.lease().state()).isEqualTo(ReadState.PREPARING);
             assertThat(plan.coverageSha256()).isEqualTo(receipt.coverageSha256());
             var paimonPage = plan.page(paimon.source().id(), plan.start(paimon.source().id()), 1);
-            var icePage = plan.page(ice.source().id(), plan.start(ice.source().id()), 1);
             assertThat(paimonPage.members()).hasSize(1).allMatch(member -> member.sourceId().equals(paimon.source().id()));
-            assertThat(icePage.members()).hasSize(1).allMatch(member -> member.sourceId().equals(ice.source().id()));
-            assertThatThrownBy(() -> plan.page(ice.source().id(), paimonPage.next(), 1))
-                    .hasMessageContaining("exact source or lease");
+            if (ice.isPresent()) {
+                String iceSource = ice.orElseThrow().source().id();
+                var icePage = plan.page(iceSource, plan.start(iceSource), 1);
+                assertThat(icePage.members()).hasSize(1).allMatch(member -> member.sourceId().equals(iceSource));
+                assertThatThrownBy(() -> plan.page(iceSource, paimonPage.next(), 1))
+                        .hasMessageContaining("exact source or lease");
+            } else {
+                assertThatThrownBy(() -> plan.start("lake.raw.ordinary"))
+                        .hasMessageContaining("Unknown qualified Dataset source");
+                assertThatThrownBy(() -> store.prepareRead(request, pinned.intent().orElseThrow(), now))
+                        .hasStackTraceContaining("does not match a live published range");
+                try (var c = fixture.db().getConnection(); var update = c.prepareStatement("""
+                        UPDATE training_dataset_read_leases SET read_purpose='PUBLIC',
+                            qualification_manifest_sha256=NULL WHERE tenant_id=? AND read_id=?
+                        """)) {
+                    update.setString(1, caller.tenantId());
+                    update.setString(2, queryId);
+                    assertThatThrownBy(update::executeUpdate).hasStackTraceContaining(
+                            "Private singleton qualification has no public read route");
+                }
+            }
             var reopened = PaimonDatasetEnrollmentTests.service(fixture, qualifiedStore(fixture.db()),
                     authority).prepareQualificationRead(request, caller);
             assertThat(reopened.page(paimon.source().id(), paimonPage.next(), 2))

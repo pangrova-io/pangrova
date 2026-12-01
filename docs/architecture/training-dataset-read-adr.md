@@ -506,3 +506,16 @@ its revision identity is never a serving handle or ordinary catalog listing.
 A changed current revision must be reverified before a protected exact selection.
 Ordinary invalid startup still fails; private mode never enables public catalog
 admission or the complete Native/Flight data-read path.
+
+A new private singleton Paimon Dataset can use this same internal
+qualification without enrolling an unrelated second source. V231 requires an
+explicit immutable private singleton definition, derived only from the
+verified V227 Paimon deployment and exact protected SDK selection. The
+original accepted V221 inventory, V215 schema, V35 deployment revision and
+V180 owner independently fence the same V177 member and V193 receipt. The
+singleton uses separate manifest and coverage digest domains but existing
+multi-member receipt bytes are unchanged. Its only read handoff remains the
+private PREPARING metadata lease and existing whole-query retirement; public
+publication, public read activation, Native task dispatch and Flight delivery
+remain gated. Ordinary single-source Iceberg and Lance qualification and
+historical lifecycle evidence are not reclassified.

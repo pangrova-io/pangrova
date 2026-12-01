@@ -358,3 +358,38 @@ The same original three-member enrollment, positive execution drain and SDK
 release receipts are required before releasing the base reader. No public
 Native incremental dispatch or real multi-Worker/cloud execution is qualified
 by these local SDK/PostgreSQL fixtures.
+
+The elected Coordinator's existing materialization maintenance loop also
+processes original V204-positive retained-read releases. It shares the
+existing per-tick capacity with ordinary source-pin reclamation (alternating
+the extra slot for an odd capacity). The retained member cursor is bounded
+and advances past a failed member, wrapping on a later tick. Pending pages
+are scheduling hints only: every role still commits its exact original V205
+intent under the database's readiness checks, obtains the connector's actual
+exact-operation receipt and confirms the same intent. A temporarily
+unavailable source does not prevent later independently ready members from
+being examined, and the physical base reader stays protected until every
+original member is positively confirmed. Lost acknowledgements and peer
+maintenance workers replay the same durable intent; neither elapsed time,
+a missing query, nor a logical failure is evidence of release. The existing
+local official SDK release capability remains the limiting provider scope;
+no public Native route or physical data deletion is introduced.
+
+A failure before protected plan admission does not automatically mean that a
+retained allocation never issued work. V230 records a new original allocation
+protocol only while the exclusive execution anchor owns an actual live
+Coordinator statement and has no prior dispatch, redo or publication
+evidence. Existing task and write fences continue to require the original
+admitted plan once those roles exist. Plan admission takes that same exclusive
+owner lock before the attempt, so competing exact plan receipts do not
+upgrade a shared lock while holding the attempt. A positively held allocation can then
+obtain an allocation-only terminal and retirement receipt through the same
+actual fenced failure/cancellation and joined process exit paths, with zero
+tasks, no admitted plan, and no unresolved publication. The original admitted
+scope remains a mandatory foreign-key relationship; an allocation-only
+receipt is tied instead to its original TARGET and the same typed terminal.
+A lost acquisition receipt remains ACQUIRING, never silently promoted to HELD,
+even when the statement exits. Old unmarked allocations are likewise not
+retroactively classified. Positive allocation retirement allows the existing
+V205 role release intents and the exact connector receipts to run; it neither
+authorizes another dispatch nor physically deletes source data.

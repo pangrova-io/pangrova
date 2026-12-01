@@ -38,7 +38,8 @@ final class JdbcDatasetSnapshotPlanning {
         var logical = JdbcDatasetDefinitions.requireLogical(connection, key);
         var members = JdbcDatasetSourceHolds.find(connection, key);
         if (version.state() != State.PUBLISHING || version.pinState() != PinState.PINNED
-                || members.size() < 2 || members.stream().anyMatch(member -> member.state() != PinState.PINNED)) {
+                || !version.definition().qualifiesMemberCount(members.size())
+                || members.stream().anyMatch(member -> member.state() != PinState.PINNED)) {
             throw new IllegalStateException("Dataset planning requires every confirmed source hold");
         }
         var manifest = TrainingDatasetLifecycleStore.snapshotCandidateManifestSha256(version.definition(), logical,

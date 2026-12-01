@@ -147,7 +147,7 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
     /** Inspects one exact logical Dataset version through this REST owner. */
     public DatasetMetadataClient trainingDatasets() {
         return new DatasetMetadataClient(routing, executor, responseHandler, config.requestTimeout(),
-                this::addRequestHeaders);
+                this::addRequestHeaders, this::serializeBody);
     }
     /** Reads detached diagnostic history through this existing REST owner. */
     public QueryDiagnosticsClient queryDiagnostics() {

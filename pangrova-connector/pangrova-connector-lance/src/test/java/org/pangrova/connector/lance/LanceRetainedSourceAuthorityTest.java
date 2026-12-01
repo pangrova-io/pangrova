@@ -34,7 +34,7 @@ class LanceRetainedSourceAuthorityTest {
     @Test
     void physicalSelectorPinsRequireTheSameLiveGenerationAndVisibleVersion() throws Exception {
         var source = MigratedPostgres.create();
-        var fixture = LancePublishedSchemaEvolutionAuthorityTest.openRetentionFixture(source, warehouse);
+        var fixture = LanceHistoricalReadTestData.openRetentionFixture(source, warehouse);
         var catalog = fixture.catalog();
         var first = fixture.first();
         var next = fixture.later();
@@ -43,7 +43,7 @@ class LanceRetainedSourceAuthorityTest {
         var physical = physicalIdentity(first.table());
         assertThat(catalog.pinRetainedSnapshot(key, 1, physical, owner).reference().membershipId())
                 .isEqualTo(first.reference().membershipId());
-        LancePublishedSchemaEvolutionAuthorityTest.installPendingRetentionFixture(source, fixture);
+        LanceHistoricalReadTestData.installPendingRetentionFixture(source, fixture);
         try (var connection = source.getConnection(); var statement = connection.createStatement()) {
             assertThatThrownBy(() -> statement.executeUpdate("""
                     INSERT INTO managed_source_retained_snapshot_pins
@@ -78,7 +78,7 @@ class LanceRetainedSourceAuthorityTest {
     void v193UpgradePreservesExactOwnerTombstonesAcrossCatalogRouteChanges() throws Exception {
         var source = SharedPostgres.isolatedDataSource();
         Flyway.configure().dataSource(source).locations("classpath:db/migration").target("193").load().migrate();
-        var fixture = LancePublishedSchemaEvolutionAuthorityTest.openRetentionFixture(source, warehouse);
+        var fixture = LanceHistoricalReadTestData.openRetentionFixture(source, warehouse);
         var deployment = fixture.deployment();
         var original = fixture.catalog();
         var accepted = fixture.first();

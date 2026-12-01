@@ -19,6 +19,7 @@ import org.pangrova.persistence.materialization.api.publication.MaterializationC
 import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRepository;
 import org.pangrova.persistence.materialization.api.lifecycle.MaterializationPlanAdmissionStore;
 import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRetainedReadHoldStore;
+import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRetainedReadReleaseStore;
 import org.pangrova.planner.analysis.SqlCompiler;
 import org.pangrova.security.api.authorization.AccessControl;
 
@@ -73,10 +74,11 @@ public final class MaterializationKernelFactory {
 
     /** Existing durable admissions and exact original retained reads. */
     public record RetainedAuthorityStores(MaterializationPlanAdmissionStore admissions,
-            MaterializationRetainedReadHoldStore holds) {
+            MaterializationRetainedReadHoldStore holds, MaterializationRetainedReadReleaseStore releases) {
         public RetainedAuthorityStores {
             Objects.requireNonNull(admissions, "admissions");
             Objects.requireNonNull(holds, "holds");
+            Objects.requireNonNull(releases, "releases");
         }
     }
 
@@ -110,6 +112,10 @@ public final class MaterializationKernelFactory {
                 extensions,
                 new UuidIdGenerator(),
                 new CoordinatorClock()));
+    }
+
+    CoordinatorRetainedReadRelease retainedReadRelease() {
+        return new CoordinatorRetainedReadRelease(catalogs, retainedAuthority.releases());
     }
 
     public MaterializationRepository repository() {

@@ -43,10 +43,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.sql.Types;
-import java.time.Instant;
-import java.time.LocalDate;
-import java.time.LocalTime;
-import java.time.ZoneOffset;
+import java.time.DateTimeException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -64,15 +61,12 @@ import java.util.UUID;
 public final class ArrowBatchDecoder {
 
     private static final long DECODE_ALLOCATOR_LIMIT = 512L * 1024 * 1024;
-    private static final long NANOS_PER_SECOND = 1_000_000_000L;
-    private static final long NANOS_PER_MILLISECOND = 1_000_000L;
 
     /** Reported decimal-digit precision of an Arrow {@code Int(64)} column in JDBC metadata. */
     private static final int INT64_DECIMAL_PRECISION = 19;
     /** Reported decimal-digit precision of an Arrow {@code FloatingPoint(DOUBLE)} column in JDBC metadata. */
     private static final int DOUBLE_DECIMAL_PRECISION = 15;
     /** Reported display precision of an Arrow {@code Timestamp} column (date + time + fractional digits). */
-    private static final int TIMESTAMP_DISPLAY_PRECISION = 29;
     private static final String EXTENSION_NAME_KEY = "ARROW:extension:name";
     private static final String EXTENSION_METADATA_KEY = "ARROW:extension:metadata";
     private static final String VECTOR_EXTENSION_NAME = "pangrova.vector";
@@ -145,6 +139,9 @@ public final class ArrowBatchDecoder {
             return decodeVectorField(vector, row, column.precision(), column.allowsNull());
         }
         if (vector.isNull(row)) {
+            if (!column.allowsNull()) {
+                throw new TransportException("DECODE_FAILED", "Required Arrow result field is null", null);
+            }
             return null;
         }
         if (vector instanceof IntVector iv) return iv.get(row);
@@ -193,29 +190,19 @@ public final class ArrowBatchDecoder {
 
     private static Object extractComplexValue(FieldVector vector, int row) {
         if (vector instanceof BitVector bv) return bv.get(row) != 0;
-        return normalizeComplexValue(vector.getObject(row), vector.getField());
+        try {
+            return normalizeComplexValue(vector.getObject(row), vector.getField());
+        } catch (DateTimeException | ArithmeticException malformed) {
+            throw new TransportException("DECODE_FAILED", "Invalid Arrow result value", malformed);
+        }
     }
 
     /** Converts Arrow nested values using the declared field type, including MAP entries. */
     public static Object normalizeComplexValue(Object value, Field field) {
         if (uuidDeclaration(field)) return normalizeUuidValue(value);
         if (value == null) return null;
-        if (value instanceof Number number) {
-            if (field.getType() instanceof ArrowType.Date date) {
-                return switch (date.getUnit()) {
-                    case DAY -> LocalDate.ofEpochDay(number.longValue());
-                    case MILLISECOND -> Instant.ofEpochMilli(number.longValue()).atOffset(ZoneOffset.UTC).toLocalDate();
-                };
-            }
-            if (field.getType() instanceof ArrowType.Time time) {
-                long nanos = Math.multiplyExact(number.longValue(), switch (time.getUnit()) {
-                    case SECOND -> NANOS_PER_SECOND;
-                    case MILLISECOND -> NANOS_PER_MILLISECOND;
-                    case MICROSECOND -> 1_000L;
-                    case NANOSECOND -> 1L;
-                });
-                return LocalTime.ofNanoOfDay(nanos);
-            }
+        if (ArrowTemporalValues.supports(field.getType())) {
+            return ArrowTemporalValues.normalize(value, field.getType());
         }
         if (value instanceof Text || value instanceof CharSequence && !(value instanceof String)) {
             return value.toString();
@@ -341,21 +328,22 @@ public final class ArrowBatchDecoder {
     private static ColumnDescriptor toDescriptor(Field field) {
         ArrowType type = field.getType();
         if (uuidDeclaration(field)) {
-            return new ColumnDescriptor(field.getName(), Types.OTHER, "UUID", 0, 0, Optional.empty());
+            return new ColumnDescriptor(field.getName(), Types.OTHER, "UUID", 0, 0,
+                    field.isNullable(), Optional.empty());
         }
         int vectorDimension = vectorDimension(field);
         if (vectorDimension > 0) {
             LogicalType declaration = vectorDeclaration(field, vectorDimension);
             return new ColumnDescriptor(
                     field.getName(), Types.ARRAY,
-                    declaration.getCanonicalSql(), vectorDimension, 0, Optional.of(declaration));
+                    declaration.getCanonicalSql(), vectorDimension, 0, field.isNullable(), Optional.of(declaration));
         }
         return new ColumnDescriptor(
                 field.getName(),
                 mapSqlType(type),
                 type.toString(),
                 resolvePrecision(type),
-                resolveScale(type), Optional.empty());
+                resolveScale(type), field.isNullable(), Optional.empty());
     }
 
     /** A Flight reader may materialize physical storage before extension registration. */
@@ -425,7 +413,16 @@ public final class ArrowBatchDecoder {
     }
 
     private static int mapIntSqlType(ArrowType.Int intType) {
-        return intType.getBitWidth() <= 32 ? Types.INTEGER : Types.BIGINT;
+        if (!intType.getIsSigned()) {
+            return intType.getBitWidth() <= 32 ? Types.INTEGER : Types.BIGINT;
+        }
+        return switch (intType.getBitWidth()) {
+            case 8 -> Types.TINYINT;
+            case 16 -> Types.SMALLINT;
+            case 32 -> Types.INTEGER;
+            case 64 -> Types.BIGINT;
+            default -> Types.OTHER;
+        };
     }
 
     private static int mapFloatSqlType(ArrowType.FloatingPoint fp) {
@@ -436,9 +433,12 @@ public final class ArrowBatchDecoder {
     private static int mapStringBinaryTemporalSqlType(ArrowType type) {
         if (type instanceof ArrowType.Utf8 || type instanceof ArrowType.LargeUtf8) return Types.VARCHAR;
         if (type instanceof ArrowType.Binary || type instanceof ArrowType.LargeBinary) return Types.VARBINARY;
+        if (type instanceof ArrowType.FixedSizeBinary) return Types.BINARY;
         if (type instanceof ArrowType.Date) return Types.DATE;
         if (type instanceof ArrowType.Time) return Types.TIME;
-        if (type instanceof ArrowType.Timestamp) return Types.TIMESTAMP;
+        if (type instanceof ArrowType.Timestamp timestamp) {
+            return ArrowTemporalValues.hasTimezone(timestamp) ? Types.TIMESTAMP_WITH_TIMEZONE : Types.TIMESTAMP;
+        }
         return Types.OTHER;
     }
 
@@ -461,12 +461,16 @@ public final class ArrowBatchDecoder {
             };
         }
         if (type instanceof ArrowType.FixedSizeList fsl) return fsl.getListSize();
-        if (type instanceof ArrowType.Timestamp) return TIMESTAMP_DISPLAY_PRECISION;
+        if (type instanceof ArrowType.FixedSizeBinary binary) return binary.getByteWidth();
         return 0;
     }
 
     private static int resolveScale(ArrowType type) {
         if (type instanceof ArrowType.Decimal decimal) return decimal.getScale();
+        if (type instanceof ArrowType.Time time) return ArrowTemporalValues.fractionalDigits(time.getUnit());
+        if (type instanceof ArrowType.Timestamp timestamp) {
+            return ArrowTemporalValues.fractionalDigits(timestamp.getUnit());
+        }
         return 0;
     }
 }

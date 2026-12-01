@@ -784,6 +784,27 @@ retired versions. The bounded GET never opens a read lease or follows a
 Worker endpoint; it does not infer a row count for a logical snapshot or
 claim read authority from publication alone.
 
+For a published, unexpired **materialized** version, the typed Java SDK also
+discovers a nonempty bounded prefix without opening a read:
+
+```java
+import org.pangrova.common.client.metadata.DatasetRangeRequest;
+
+var request = new DatasetRangeRequest(status, 0, Math.min(status.rowCount(), 1000),
+        java.util.List.of("id"));
+var page = client.trainingDatasets().nextPage(request);
+System.out.println(page.request().stop());
+System.out.println(page.fullObjectBytes());
+```
+
+Use this only when the materialized version contains at least one row and the
+requested columns exist. The returned range is the next contiguous immutable
+prefix, with up to 256 referenced objects and 64 MiB of full referenced object
+bytes, not the bytes of a projected Arrow batch. The SDK checks the exact
+range echo, retention timestamp and counters in one bounded request; it does
+not retry the observation, follow object paths or acquire a read lease.
+Actual data reads remain a separate operation.
+
 | Strategy | Capability | Published manifest | Physical fields |
 | --- | --- | --- | --- |
 | `SNAPSHOT` | `SNAPSHOT_SQL` | Logical source, selection, schema, policy and retention identity | `generation`, `splitRowCounts`, `orderVersion`, `epoch`, `jobId` have no value |

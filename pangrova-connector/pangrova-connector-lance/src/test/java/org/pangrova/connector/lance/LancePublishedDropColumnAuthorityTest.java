@@ -63,7 +63,7 @@ class LancePublishedDropColumnAuthorityTest {
         var source = SharedPostgres.isolatedDataSource();
         var previous = Flyway.configure().dataSource(source).locations("classpath:db/migration").target("205").load();
         assertThat(previous.migrate().migrationsExecuted).isEqualTo(191);
-        var fixture = LancePublishedSchemaEvolutionAuthorityTest.openRetentionFixture(source,
+        var fixture = LanceHistoricalReadTestData.openRetentionFixture(source,
                 warehouse.resolve("history"));
         var store = new LanceCatalogStore(fixture.catalog());
         var base = fixture.later();
@@ -238,7 +238,7 @@ class LancePublishedDropColumnAuthorityTest {
     }
 
     private static JdbcManagedSourceCatalog dropAuthority(DataSource source,
-            LancePublishedSchemaEvolutionAuthorityTest.RetainedSourceFixture fixture,
+            LanceHistoricalReadTestData.RetainedSourceFixture fixture,
             AtomicReference<ExecutionAnchor> owner) {
         return new JdbcManagedSourceCatalog(source, fixture.deployment(), ignored -> owner.get(),
                 new JdbcExecutionTransactionFence(), new CurrentModelAuthority() {

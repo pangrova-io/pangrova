@@ -70,6 +70,7 @@ public final class MaterializationMaintenance implements AutoCloseable {
     private final CommitRecovery recovery;
     private final GenerationGarbageCollector collector;
     private final SourcePinSweeper sourcePins;
+    private final CoordinatorRetainedReadRelease retainedReads;
     private final MaterializationScheduler scheduler;
     private final ScheduledExecutorService ticker;
     private final ExecutorService controlExecutor;
@@ -79,6 +80,7 @@ public final class MaterializationMaintenance implements AutoCloseable {
     private final AtomicBoolean controlScheduled = new AtomicBoolean();
     private final AtomicBoolean schedulesScheduled = new AtomicBoolean();
     private volatile ScheduledFuture<?> tickTask;
+    private boolean retainedExtraBudget;
 
     /**
      * Creates the maintenance loops.
@@ -105,6 +107,7 @@ public final class MaterializationMaintenance implements AutoCloseable {
                 kernels.clock());
         this.sourcePins = new SourcePinSweeper(repository, dependencies.sourcePinning(),
                 kernels.clock());
+        this.retainedReads = kernels.retainedReadRelease();
         this.settings = dependencies.settings();
         this.scheduler = new MaterializationScheduler(repository, this::refresh, settings.scheduler());
         this.ticker = dependencies.ticker();
@@ -187,7 +190,7 @@ public final class MaterializationMaintenance implements AutoCloseable {
             return;
         }
         reconcile();
-        sweepSourcePins();
+        sweepSourceReads();
         try {
             var report = collector.runOnce(settings.gcPolicy());
             if (report.collected() > 0 || report.failed() > 0) {
@@ -227,9 +230,43 @@ public final class MaterializationMaintenance implements AutoCloseable {
         }
     }
 
-    private void sweepSourcePins() {
+    record SourceReadBudget(int ordinaryAttempts, int retainedMembers) {
+        static SourceReadBudget allocate(int capacity, boolean retainedExtra) {
+            if (capacity < 1) throw new IllegalArgumentException("Source read maintenance capacity must be positive");
+            int half = capacity / 2;
+            int extra = capacity % 2;
+            return new SourceReadBudget(half + (retainedExtra ? 0 : extra), half + (retainedExtra ? extra : 0));
+        }
+    }
+
+    private void sweepSourceReads() {
+        int capacity = settings.sourcePinsPerTick();
+        var budget = SourceReadBudget.allocate(capacity, retainedExtraBudget);
+        if (capacity % 2 != 0) retainedExtraBudget = !retainedExtraBudget;
+        // Share the existing per-tick capacity; even capacity=1 alternates the two populations.
+        if (budget.ordinaryAttempts() > 0 && running.get() && isElected()) {
+            sweepSourcePins(budget.ordinaryAttempts());
+        }
+        if (budget.retainedMembers() > 0 && running.get() && isElected()) {
+            sweepRetainedReads(budget.retainedMembers());
+        }
+    }
+
+    private void sweepRetainedReads(int budget) {
         try {
-            var report = sourcePins.sweep(settings.recoveryGrace(), settings.sourcePinsPerTick());
+            var report = retainedReads.sweep(budget);
+            if (report.examined() > 0) {
+                LOG.info("event=materialization_retained_reads_swept examined={} confirmed={} failed={}",
+                        report.examined(), report.confirmed(), report.failed());
+            }
+        } catch (RuntimeException failure) {
+            LOG.warn("event=materialization_retained_read_sweep_failed error={}", failure.getMessage(), failure);
+        }
+    }
+
+    private void sweepSourcePins(int budget) {
+        try {
+            var report = sourcePins.sweep(settings.recoveryGrace(), budget);
             if (report.examined() > 0) {
                 LOG.info("event=materialization_source_pins_swept examined={} released={} failed={}",
                         report.examined(), report.released(), report.failed());

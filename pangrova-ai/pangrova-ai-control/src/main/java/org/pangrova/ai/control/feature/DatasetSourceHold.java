@@ -52,7 +52,8 @@ public record DatasetSourceHold(Source source, String catalogSha256, String read
     /** Produces a canonical lock/order independent of planner or JSON map iteration. */
     public static List<DatasetSourceHold> validate(List<DatasetSourceHold> input, Definition definition,
             Map<String, String> snapshots) {
-        if (input.isEmpty() || input.size() > MAX_SOURCES) {
+        if (input.isEmpty() || input.size() > MAX_SOURCES
+                || (definition.privateSingletonQualification() && input.size() != 1)) {
             throw new IllegalArgumentException("Invalid source count");
         }
         var ordered = input.stream().sorted((a, b) -> Utf8Order.compareUnsigned(a.source.id(), b.source.id())).toList();

@@ -15,9 +15,14 @@ package org.pangrova.client.jdbc;
 
 import org.pangrova.transport.client.ColumnDescriptor;
 
+import java.math.BigDecimal;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.Types;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.UUID;
 
@@ -72,9 +77,17 @@ public final class PangrovaResultSetMetaData implements ResultSetMetaData {
         if (vectorClass.isPresent()) return vectorClass.orElseThrow().getName();
         return switch (getColumnType(column)) {
             case Types.BOOLEAN -> Boolean.class.getName();
+            case Types.TINYINT -> Byte.class.getName();
+            case Types.SMALLINT -> Short.class.getName();
             case Types.INTEGER -> Integer.class.getName();
             case Types.BIGINT -> Long.class.getName();
             case Types.FLOAT, Types.DOUBLE -> Double.class.getName();
+            case Types.DECIMAL -> BigDecimal.class.getName();
+            case Types.BINARY, Types.VARBINARY -> byte[].class.getName();
+            case Types.DATE -> LocalDate.class.getName();
+            case Types.TIME -> LocalTime.class.getName();
+            case Types.TIMESTAMP -> LocalDateTime.class.getName();
+            case Types.TIMESTAMP_WITH_TIMEZONE -> OffsetDateTime.class.getName();
             case Types.VARCHAR -> String.class.getName();
             default -> Object.class.getName();
         };
@@ -100,14 +113,19 @@ public final class PangrovaResultSetMetaData implements ResultSetMetaData {
     @Override
     public boolean isSigned(int column) throws SQLException {
         int type = getColumnType(column);
-        return type == Types.INTEGER || type == Types.BIGINT
-                || type == Types.FLOAT || type == Types.DOUBLE;
+        return type == Types.TINYINT || type == Types.SMALLINT || type == Types.INTEGER || type == Types.BIGINT
+                || type == Types.FLOAT || type == Types.DOUBLE || type == Types.DECIMAL;
     }
 
     @Override
     public int getColumnDisplaySize(int column) throws SQLException {
         ColumnDescriptor descriptor = getColumn(column);
-        return descriptor.sqlType() == Types.OTHER && descriptor.typeName().equals("UUID")
+        int type = descriptor.sqlType();
+        if (type == Types.DATE || type == Types.TIME || type == Types.TIMESTAMP
+                || type == Types.TIMESTAMP_WITH_TIMEZONE) {
+            return 0; // Arrow supplies temporal units, not a declared character display width.
+        }
+        return type == Types.OTHER && descriptor.typeName().equals("UUID")
                 ? UUID_DISPLAY_SIZE : DEFAULT_DISPLAY_SIZE;
     }
 

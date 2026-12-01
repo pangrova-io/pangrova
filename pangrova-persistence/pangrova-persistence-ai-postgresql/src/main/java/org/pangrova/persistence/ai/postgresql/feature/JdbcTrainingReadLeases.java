@@ -66,7 +66,8 @@ final class JdbcTrainingReadLeases implements SnapshotQualifications {
             var version = require(connection, request.key(), true);
             requireIntent(version, intent);
             var definition = version.definition();
-            if (version.state() != State.PUBLISHED || !definition.retentionUntil().isAfter(now)
+            if (definition.privateSingletonQualification() || version.state() != State.PUBLISHED
+                    || !definition.retentionUntil().isAfter(now)
                     || !request.expiresAt().isAfter(now) || request.expiresAt().isAfter(definition.retentionUntil())
                     || definition.strategy() != request.strategy()
                     || !version.readManifestSha256().filter(request.manifestSha256()::equals).isPresent()

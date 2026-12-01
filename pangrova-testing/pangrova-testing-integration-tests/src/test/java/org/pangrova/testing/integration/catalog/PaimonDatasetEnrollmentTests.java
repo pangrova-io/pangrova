@@ -136,6 +136,12 @@ final class PaimonDatasetEnrollmentTests {
             fixture.tracker().retireQueryIssuance(queryId);
         }
         PaimonDatasetQualificationTests.verify(fixture, actor, sources, borrowed);
+        if (fixture.registry().requireRetainedSourceDescriptor(sources.paimon().catalog(), actor.tenantId())
+                .deploymentUse() == org.pangrova.metadata.api.enums.CatalogDeploymentUse.PRIVATE_RETAINED_METADATA) {
+            PaimonDatasetQualificationTests.verifySingleton(fixture, actor, sources, borrowed);
+        } else {
+            PaimonDatasetQualificationTests.verifyServingSingletonRejected(fixture, actor, sources, borrowed);
+        }
     }
 
     static String definition(Sources sources, Instant until) {

@@ -497,6 +497,10 @@ class DatasetRetainedSourceAuthorityIntegrationTest extends ContainerTestBase {
         Runnable pin = () -> provider.pinRetainedSnapshot("lake", "raw", "a", hold.source().snapshot(),
                 SnapshotPinOwner.fromId(hold.owner()), first.identity());
         store.confirmSourceHold(key, intent, hold, ignored -> pin.run(), NOW);
+        assertThatThrownBy(() -> store.snapshotQualifications().recordQualification(key, intent, NOW,
+                ignored -> { throw new AssertionError("Ordinary singleton must not inspect private qualification"); }))
+                .hasStackTraceContaining("every confirmed source hold");
+        assertThat(store.find(key).orElseThrow().definition().privateSingletonQualification()).isFalse();
         String fingerprint = org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.snapshotManifestSha256(
                 definition, persisted, intent.principal(),
                 DeferredAuthorizationScopeCodec.sha256(intent.authorizationScope()), hold.readIdentity());

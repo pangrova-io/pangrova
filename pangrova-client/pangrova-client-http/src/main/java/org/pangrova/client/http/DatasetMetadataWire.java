@@ -4,12 +4,15 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectReader;
 import org.pangrova.common.client.exception.PangrovaProtocolException;
+import org.pangrova.common.client.metadata.DatasetPage;
+import org.pangrova.common.client.metadata.DatasetRangeRequest;
 import org.pangrova.common.client.metadata.DatasetVersionId;
 import org.pangrova.common.client.metadata.DatasetVersionStatus;
 import org.pangrova.common.client.metadata.DatasetVersionStatus.ReadCapability;
 import org.pangrova.common.client.metadata.DatasetVersionStatus.ReadStrategy;
 import org.pangrova.common.client.metadata.DatasetVersionStatus.SourceVersion;
 import org.pangrova.common.client.metadata.DatasetVersionStatus.State;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.JsonMapperFactory;
 
 import java.io.IOException;
@@ -18,12 +21,15 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
-/** Strict decoder of the current public Dataset version contract. */
+/** Strict codec of the current public Dataset metadata contracts. */
 final class DatasetMetadataWire {
     static final int MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
     private static final Set<String> VERSION_FIELDS = Set.of("catalog", "schema", "name", "version", "state",
             "generation", "manifestSha256", "schemaSha256", "columns", "splitRowCounts", "orderVersion", "epoch",
             "retentionUntilEpochMs", "jobId", "readStrategy", "readCapability", "sourceVersions");
+    private static final Set<String> RANGE_FIELDS = Set.of("catalog", "schema", "name", "version",
+            "manifestSha256", "split", "epoch", "orderVersion", "start", "stop", "columns");
+    private static final Set<String> PAGE_FIELDS = Set.of("range", "pageStop", "fullObjectBytes", "objectCount");
     private static final Set<String> SOURCE_FIELDS = Set.of("sourceId", "format", "snapshot");
     private static final ObjectReader READER = JsonMapperFactory.reader().forType(JsonNode.class)
             .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
@@ -50,6 +56,59 @@ final class DatasetMetadataWire {
                     optionalText(node.get("jobId")), sources(node.get("sourceVersions")));
         } catch (IOException | IllegalArgumentException failure) {
             throw invalid();
+        }
+    }
+
+    static RangePayload payload(DatasetRangeRequest request) {
+        var status = request.versionStatus();
+        var id = status.id();
+        return new RangePayload(id.catalog(), id.schema(), id.name(), id.version(), status.manifestSha256(),
+                "all", status.epoch(), status.orderVersion(), request.start(), request.stop(), request.columns());
+    }
+
+    static DatasetPage page(byte[] body, DatasetRangeRequest requested) {
+        try {
+            JsonNode node = READER.readTree(body);
+            requireFields(node, PAGE_FIELDS);
+            requireRangeEcho(node.get("range"), requested);
+            long stop = exactLong(node.get("pageStop"));
+            if (stop <= requested.start() || stop > requested.stop()) {
+                throw malformed();
+            }
+            var prefix = new DatasetRangeRequest(requested.versionStatus(), requested.start(), stop,
+                    requested.columns());
+            return new DatasetPage(prefix, exactLong(node.get("fullObjectBytes")),
+                    Math.toIntExact(exactLong(node.get("objectCount"))));
+        } catch (IOException | IllegalArgumentException | ArithmeticException failure) {
+            throw invalid();
+        }
+    }
+
+    private static void requireRangeEcho(JsonNode node, DatasetRangeRequest requested) {
+        requireFields(node, RANGE_FIELDS);
+        var status = requested.versionStatus();
+        var id = new DatasetVersionId(text(node.get("catalog")), text(node.get("schema")),
+                text(node.get("name")), exactLong(node.get("version")));
+        if (!status.id().equals(id)
+                || !Sha256Digests.equalSha256(status.manifestSha256(), text(node.get("manifestSha256")))
+                || !"all".equals(text(node.get("split"))) || exactLong(node.get("epoch")) != status.epoch()
+                || !status.orderVersion().equals(text(node.get("orderVersion")))
+                || exactLong(node.get("start")) != requested.start()
+                || exactLong(node.get("stop")) != requested.stop()) {
+            throw malformed();
+        }
+        var columns = node.get("columns");
+        if (!columns.isArray() || columns.size() != requested.columns().size()
+                || !requested.columns().equals(columns(columns))) {
+            throw malformed();
+        }
+    }
+
+    /** Only existing public range fields are serialized, not the full version status or any authority. */
+    record RangePayload(String catalog, String schema, String name, long version, String manifestSha256,
+            String split, int epoch, String orderVersion, long start, long stop, List<String> columns) {
+        RangePayload {
+            columns = List.copyOf(columns);
         }
     }
 

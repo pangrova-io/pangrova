@@ -7,6 +7,7 @@ import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Scope;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Selection;
 
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -14,6 +15,19 @@ import java.util.UUID;
 /** Internal positive release of the original held member set after durable execution retirement. */
 @Internal
 public interface MaterializationRetainedReadReleaseStore {
+    int MAX_CANDIDATE_PAGE = 256;
+
+    /** A bounded scheduling hint, never connector mutation authority. */
+    record PendingMember(AttemptId attempt, Role role) {
+        public PendingMember {
+            Objects.requireNonNull(attempt, "attempt");
+            Objects.requireNonNull(role, "role");
+        }
+    }
+
+    /** Original positively drained, settled, not-yet-confirmed members; begin still revalidates all evidence. */
+    List<PendingMember> pendingAfter(Optional<PendingMember> after, int limit);
+
     /** Immutable persisted role identity. A confirmed intent is historical, not permission for more I/O. */
     record Intent(UUID id, UUID terminalEvent, Scope scope, Selection selection,
             Optional<String> confirmedMetadataLocation) {

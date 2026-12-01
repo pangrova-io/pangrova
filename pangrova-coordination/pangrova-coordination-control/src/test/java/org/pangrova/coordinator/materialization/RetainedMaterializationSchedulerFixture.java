@@ -109,27 +109,10 @@ final class RetainedMaterializationSchedulerFixture {
         var reserved = input.reserved();
         var target = input.target();
         var plan = input.plan();
-        var anchors = new JdbcExecutionAnchorStore(fixture.db());
-        List<PinnedSource> held = base.map(value -> List.of(target, value.before(), value.physical()))
-                .orElse(List.of(target));
-        var holdStore = new org.pangrova.persistence.materialization.postgresql.JdbcMaterializationRetainedReadHolds(
-                fixture.db());
-        var retainedRead = (base.isEmpty() || plan.kind()
-                == org.pangrova.materialization.api.enums.RefreshKind.INCREMENTAL_PARTITION_REPLACE
-                || plan.kind() == org.pangrova.materialization.api.enums.RefreshKind.INCREMENTAL_APPEND_ONLY)
-                ? holdStore.find(reserved.attempt().id()).map(
-                org.pangrova.persistence.materialization.api.lifecycle.MaterializationRetainedReadHoldStore.Recorded::reservation)
-                : Optional.<org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds>empty();
-        var request = new ExecutionRequest(reserved.attempt(), input.definition(), reserved.capability(), Map.of(),
-                Optional.of(plan), held, retainedRead);
-        var authority = new MaterializationRetainedAdmission.RuntimeAuthority(input.store(),
-                holdStore, query -> anchors.current(query).orElseThrow(), (query, token) -> anchors.current(query)
-                        .filter(current -> current.fencingToken() == token).isPresent(),
-                org.pangrova.materialization.extension.MaterializationExtensionRegistry.discover(
-                        RetainedMaterializationSchedulerFixture.class.getClassLoader()), fixture::compiler, access);
-        MaterializationRetainedAdmission admission = choose(input, base, request, authority);
-        var session = fixture.actor().withSourceSnapshots(admission.selectors()).withSourceIncrementalRanges(admission.ranges());
-        assertThat(session.snapshotReadFence()).isEmpty(); // separate internal route, not a weakened Dataset fence
+        var qualified = qualify(input, base, access);
+        var admission = qualified.admission();
+        var session = qualified.session();
+        var retainedRead = qualified.retainedRead();
         var compiler = fixture.compiler(session);
         var result = MaterializationSchedulerOracle.prepare(fixture.registry(), session, compiler,
                 security(compiler, access), compiler.parseToAst("INSERT INTO "
@@ -155,6 +138,106 @@ final class RetainedMaterializationSchedulerFixture {
         assertThat(input.store().admit(exact)).isEqualTo(MaterializationPlanAdmissionStore.Outcome.REPLAYED);
         if (observer != null) observer.accept(result);
         return new Allocation(exact, output);
+    }
+
+    private record Qualified(MaterializationRetainedAdmission admission,
+            org.pangrova.query.api.session.QuerySession session,
+            Optional<org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds> retainedRead) {}
+
+    static org.pangrova.query.api.error.QueryFailure rejectBeforeAdmission(Input input,
+            Optional<MaterializationAdmissionEvidence.BaseRead> base, DynamicRbacAccessControl access)
+            throws java.sql.SQLException {
+        var fixture = input.fixture();
+        var qualified = qualify(input, base, access);
+        var session = qualified.session();
+        var compiler = fixture.compiler(session);
+        // The original candidate is legal; the statement fails ordinary column validation
+        // before any protected read/write admission is recorded.
+        var invalid = compiler.parseToAst("INSERT INTO "
+                + RefreshSql.qualified(input.reserved().attempt().candidateTable())
+                + " SELECT nonexistent_amount FROM lake.raw.events");
+        var error = org.assertj.core.api.Assertions.catchThrowable(() -> MaterializationSchedulerOracle.prepare(
+                fixture.registry(), session, compiler, security(compiler, access), invalid, authorityResolver(fixture),
+                qualified.admission()));
+        assertThat(error).isNotNull().hasStackTraceContaining("nonexistent_amount");
+        try (var connection = fixture.db().getConnection(); var statement = connection.prepareStatement(
+                "SELECT count(*) FROM materialization.attempt_plan_admissions WHERE attempt_id=?")) {
+            statement.setObject(1, input.reserved().attempt().id().value());
+            try (var rows = statement.executeQuery()) {
+                rows.next();
+                assertThat(rows.getLong(1)).isZero();
+            }
+        }
+        return new org.pangrova.query.api.error.QueryFailure("VALIDATION", "COMPILATION", error.getMessage());
+    }
+
+    private static Qualified qualify(Input input, Optional<MaterializationAdmissionEvidence.BaseRead> base,
+            DynamicRbacAccessControl access) {
+        var fixture = input.fixture();
+        var reserved = input.reserved();
+        var target = input.target();
+        var plan = input.plan();
+        var anchors = new JdbcExecutionAnchorStore(fixture.db());
+        List<PinnedSource> held = base.map(value -> List.of(target, value.before(), value.physical()))
+                .orElse(List.of(target));
+        var holdStore = new org.pangrova.persistence.materialization.postgresql.JdbcMaterializationRetainedReadHolds(
+                fixture.db());
+        var retainedRead = (base.isEmpty() || plan.kind()
+                == org.pangrova.materialization.api.enums.RefreshKind.INCREMENTAL_PARTITION_REPLACE
+                || plan.kind() == org.pangrova.materialization.api.enums.RefreshKind.INCREMENTAL_APPEND_ONLY)
+                ? holdStore.find(reserved.attempt().id()).map(
+                org.pangrova.persistence.materialization.api.lifecycle.MaterializationRetainedReadHoldStore.Recorded::reservation)
+                : Optional.<org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds>empty();
+        var request = new ExecutionRequest(reserved.attempt(), input.definition(), reserved.capability(), Map.of(),
+                Optional.of(plan), held, retainedRead);
+        MaterializationPlanAdmissionStore admissions = base.isEmpty() && retainedRead.isPresent()
+                ? concurrentOriginalAdmission(input) : input.store();
+        var authority = new MaterializationRetainedAdmission.RuntimeAuthority(admissions,
+                holdStore, query -> anchors.current(query).orElseThrow(), (query, token) -> anchors.current(query)
+                        .filter(current -> current.fencingToken() == token).isPresent(),
+                org.pangrova.materialization.extension.MaterializationExtensionRegistry.discover(
+                        RetainedMaterializationSchedulerFixture.class.getClassLoader()), fixture::compiler, access);
+        MaterializationRetainedAdmission admission = choose(input, base, request, authority);
+        var session = fixture.actor().withSourceSnapshots(admission.selectors()).withSourceIncrementalRanges(admission.ranges());
+        assertThat(session.snapshotReadFence()).isEmpty(); // separate internal route, not a weakened Dataset fence
+        return new Qualified(admission, session, retainedRead);
+    }
+
+    private static MaterializationPlanAdmissionStore concurrentOriginalAdmission(Input input) {
+        // Two independent ordinary JDBC callers race the same original, actually compiled
+        // admission. The second must observe its exact receipt, not block owner lock upgrade.
+        var firstCall = new java.util.concurrent.atomic.AtomicBoolean(true);
+        return original -> {
+            var peers = java.util.concurrent.Executors.newFixedThreadPool(2);
+            try {
+                var start = new java.util.concurrent.CountDownLatch(2);
+                java.util.concurrent.Callable<MaterializationPlanAdmissionStore.Outcome> admit = () -> {
+                    start.countDown();
+                    if (!start.await(10, java.util.concurrent.TimeUnit.SECONDS)) {
+                        throw new AssertionError("both admission peers must start");
+                    }
+                    return new JdbcMaterializationPlanAdmissions(input.fixture().db()).admit(original);
+                };
+                var first = peers.submit(admit);
+                var second = peers.submit(admit);
+                var outcomes = List.of(first.get(15, java.util.concurrent.TimeUnit.SECONDS),
+                        second.get(15, java.util.concurrent.TimeUnit.SECONDS));
+                if (firstCall.getAndSet(false)) {
+                    assertThat(outcomes).containsExactlyInAnyOrder(MaterializationPlanAdmissionStore.Outcome.ADMITTED,
+                            MaterializationPlanAdmissionStore.Outcome.REPLAYED);
+                    return MaterializationPlanAdmissionStore.Outcome.ADMITTED;
+                }
+                assertThat(outcomes).containsOnly(MaterializationPlanAdmissionStore.Outcome.REPLAYED);
+                return MaterializationPlanAdmissionStore.Outcome.REPLAYED;
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError("original admission peers interrupted", interrupted);
+            } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException failure) {
+                throw new AssertionError("original admission peers did not converge", failure);
+            } finally {
+                peers.shutdownNow();
+            }
+        };
     }
 
     private static MaterializationRetainedAdmission choose(Input input,
