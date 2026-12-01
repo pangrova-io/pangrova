@@ -196,7 +196,8 @@ public record Schedule(
      *
      * <p>A manual schedule becomes active; an active schedule recomputes its
      * deadline from the last success so a shortened lag takes effect
-     * immediately; a suspended schedule keeps its suspended state.</p>
+     * immediately; a suspended schedule stays suspended. An unchanged target preserves
+     * the entire schedule. Changing the target invalidates any outstanding claim.</p>
      *
      * @param newLag new freshness target
      * @param now observation instant used for a manual schedule
@@ -204,6 +205,9 @@ public record Schedule(
      */
     public Schedule changeTargetLag(TargetLag newLag, Instant now) {
         TargetLag lag = requireNonNullField(newLag, "targetLag");
+        if (targetLag.filter(lag::equals).isPresent()) {
+            return this;
+        }
         if (state == ScheduleState.DISABLED) {
             return new Schedule(object, Optional.of(lag), Optional.of(lag.deadlineFrom(now)),
                     lastSuccessAt, consecutiveFailures, ScheduleState.ACTIVE, Optional.empty(),
@@ -213,7 +217,7 @@ public record Schedule(
                 ? Optional.of(lag.deadlineFrom(lastSuccessAt.orElse(now)))
                 : Optional.empty();
         return new Schedule(object, Optional.of(lag), nextDue, lastSuccessAt,
-                consecutiveFailures, state, lease, version + 1);
+                consecutiveFailures, state, Optional.empty(), version + 1);
     }
 
     /**

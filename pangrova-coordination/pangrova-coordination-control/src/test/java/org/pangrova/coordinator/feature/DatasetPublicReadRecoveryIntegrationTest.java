@@ -3,7 +3,6 @@ package org.pangrova.coordinator.feature;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.hadoop.HadoopCatalog;
-import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
@@ -40,10 +39,13 @@ import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import org.pangrova.testing.testkit.postgres.SharedPostgres;
+import org.postgresql.ds.PGSimpleDataSource;
 
 import javax.sql.DataSource;
 import java.nio.file.Path;
+import java.sql.Connection;
 import java.sql.SQLException;
+import java.sql.SQLTransientConnectionException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -55,9 +57,11 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.pangrova.coordinator.feature.DatasetRetainedSourceAuthorityIntegrationTest.compile;
 import static org.pangrova.coordinator.feature.DatasetRetainedSourceAuthorityIntegrationTest.createSource;
 import static org.pangrova.coordinator.feature.DatasetRetainedSourceAuthorityIntegrationTest.logical;
@@ -76,59 +80,10 @@ class DatasetPublicReadRecoveryIntegrationTest extends ContainerTestBase {
 
     @Test
     void livePublicReadReceiptsSurviveV198Upgrade() throws Exception {
-        verifyUpgrade(SharedPostgres.isolatedDataSource(), warehouse);
-    }
-
-    static void verifyUpgrade(DataSource db, Path warehouse) throws Exception {
-        var before = Flyway.configure().dataSource(db).locations("classpath:db/migration").target("197").load();
-        assertThat(before.migrate().migrationsExecuted).isEqualTo(183);
-        verify(db, warehouse, () -> {
-            assertThat(receiptCount(db)).isEqualTo(6);
-            assertThat(recoveryIndex(db)).isEmpty();
-            var upgraded = Flyway.configure().dataSource(db).locations("classpath:db/migration").target("198").load();
-            assertThat(upgraded.migrate().migrationsExecuted).isOne();
-            upgraded.validate();
-            assertThat(upgraded.info().current().getVersion().getVersion()).isEqualTo("198");
-            assertThat(upgraded.migrate().migrationsExecuted).isZero();
-            assertThat(receiptCount(db)).isEqualTo(6);
-            assertThat(recoveryIndex(db)).hasValueSatisfying(index ->
-                    assertThat(index).contains("updated_at, read_id", "PUBLIC", "SNAPSHOT", "DRAINED"));
-            // Keep the historical index/row-shape proof distinct from the current execution-retirement contract.
-            var current = Flyway.configure().dataSource(db).locations("classpath:db/migration").load();
-            current.migrate();
-            current.validate();
-            assertThat(current.migrate().migrationsExecuted).isZero();
-            assertThat(receiptCount(db)).isEqualTo(6);
-        });
-    }
-
-    private static long receiptCount(DataSource db) {
-        try (var connection = db.getConnection(); var sql = connection.createStatement();
-             var rows = sql.executeQuery("SELECT count(*) FROM training_dataset_read_leases")) {
-            if (!rows.next()) throw new IllegalStateException("Missing read receipt count");
-            return rows.getLong(1);
-        } catch (SQLException failure) {
-            throw new IllegalStateException("Could not inspect live read receipts", failure);
-        }
-    }
-
-    private static Optional<String> recoveryIndex(DataSource db) {
-        try (var connection = db.getConnection(); var sql = connection.createStatement();
-             var rows = sql.executeQuery("SELECT indexdef FROM pg_indexes WHERE schemaname=current_schema()"
-                     + " AND indexname='idx_training_dataset_snapshot_read_recovery'")) {
-            return rows.next() ? Optional.of(rows.getString(1)) : Optional.empty();
-        } catch (SQLException failure) {
-            throw new IllegalStateException("Could not inspect recovery index", failure);
-        }
+        DatasetV197PublicReads.verifyUpgrade(SharedPostgres.isolatedDataSource());
     }
 
     static void verify(DataSource db, Path warehouse) throws Exception {
-        verify(db, warehouse, () -> { });
-    }
-
-    // The Docker-free migration oracle also exercises a V197 live-read
-    // cohort through the actual V198 upgrade before recovery begins.
-    static void verify(DataSource db, Path warehouse, Runnable beforeRecovery) throws Exception {
         try (var sdk = new HadoopCatalog(new Configuration(), warehouse.toString())) {
             sdk.createNamespace(Namespace.of("raw"));
             var metadata = new IcebergMetadata(sdk, "lake");
@@ -141,7 +96,7 @@ class DatasetPublicReadRecoveryIntegrationTest extends ContainerTestBase {
             var now = Instant.ofEpochMilli(System.currentTimeMillis());
             var cohort = publish(db, selected, provider, now);
             var anchors = new JdbcExecutionAnchorStore(db);
-            var live = recoverReads(db, anchors, cohort, now, beforeRecovery);
+            var live = recoverReads(db, anchors, cohort, now);
             provider.validateRetainedSnapshot("lake", "raw", "a", selected.source().snapshot(),
                     SnapshotPinOwner.fromId(cohort.definition().pinOwner()), selected.identity());
             assertThat(cohort.store().find(cohort.key()).orElseThrow().state()).isEqualTo(State.PUBLISHED);
@@ -207,7 +162,7 @@ class DatasetPublicReadRecoveryIntegrationTest extends ContainerTestBase {
     }
 
     private static Admitted recoverReads(DataSource db, JdbcExecutionAnchorStore anchors, Cohort cohort,
-            Instant now, Runnable beforeRecovery) throws Exception {
+            Instant now) throws Exception {
         var first = admit(anchors, cohort, now, ReadState.ACTIVE, true, Duration.ofSeconds(30));
         var second = admit(anchors, cohort, now.plusMillis(1), ReadState.PREPARING, true, Duration.ofSeconds(30));
         var third = admit(anchors, cohort, now.plusMillis(2), ReadState.CLOSING, true, Duration.ofSeconds(30));
@@ -215,8 +170,6 @@ class DatasetPublicReadRecoveryIntegrationTest extends ContainerTestBase {
         var legacy = admit(anchors, cohort, now.plusMillis(3), ReadState.ACTIVE, false, Duration.ofSeconds(30));
         var live = admit(anchors, cohort, now.plusMillis(4), ReadState.ACTIVE, true, Duration.ofSeconds(1));
         var slotOnly = admit(anchors, cohort, now.plusMillis(5), ReadState.CLOSING, true, Duration.ofSeconds(30));
-        // The historical upgrade observes all six live receipts before current retirement SQL is invoked.
-        beforeRecovery.run();
         for (var former : List.of(first, second, third, legacy)) {
             assertThat(anchors.releaseLocallyDrainedQuery(former.owner())).isTrue();
             assertThat(anchors.isQueryRetired(former.request().readId())).isTrue();
@@ -248,8 +201,54 @@ class DatasetPublicReadRecoveryIntegrationTest extends ContainerTestBase {
         assertThat(restarted.reconcileRetiredSnapshotReads(32, sweep)).isOne();
         assertState(restarted, slotOnly, ReadState.DRAINED);
         verifyConcurrentRecovery(anchors, cohort, restarted, now.plusSeconds(6));
+        verifyIndependentRecoveryAfterTransientFailure(db, anchors, cohort, restarted, now.plusSeconds(8));
         assertThat(restarted.find(cohort.key()).orElseThrow().pinState()).isEqualTo(PinState.PINNED);
         return live;
+    }
+
+    private static void verifyIndependentRecoveryAfterTransientFailure(DataSource db,
+            JdbcExecutionAnchorStore anchors, Cohort cohort, JdbcTrainingDatasetLifecycleStore restarted,
+            Instant now) {
+        var first = admit(anchors, cohort, now, ReadState.ACTIVE, true, Duration.ofSeconds(30));
+        var second = admit(anchors, cohort, now.plusMillis(1), ReadState.PREPARING, true, Duration.ofSeconds(30));
+        var third = admit(anchors, cohort, now.plusMillis(2), ReadState.CLOSING, true, Duration.ofSeconds(30));
+        var fourth = admit(anchors, cohort, now.plusMillis(3), ReadState.ACTIVE, true, Duration.ofSeconds(30));
+        for (var retired : List.of(first, second, third, fourth)) {
+            assertThat(anchors.releaseLocallyDrainedQuery(retired.owner())).isTrue();
+            assertThat(anchors.isQueryRetired(retired.request().readId())).isTrue();
+            assertState(restarted, retired, retired.state());
+        }
+
+        // The first connection performs genuine candidate discovery. Each later
+        // successful acquisition still uses the real PostgreSQL transaction.
+        var connections = new AtomicInteger();
+        DataSource transientDb = new PGSimpleDataSource() {
+            @Override public Connection getConnection() throws SQLException {
+                int attempt = connections.incrementAndGet();
+                if (attempt == 2) throw new SQLTransientConnectionException("First recovery connection unavailable");
+                if (attempt == 4) throw new SQLTransientConnectionException("Third recovery connection unavailable");
+                return db.getConnection();
+            }
+        };
+        var interrupted = store(transientDb, cohort.intent(), new JdbcExecutionTransactionFence());
+        var sweep = now.plusSeconds(5);
+        var failure = catchThrowable(() -> interrupted.reconcileRetiredSnapshotReads(4, sweep));
+        assertThat(failure).hasCauseInstanceOf(SQLTransientConnectionException.class)
+                .hasStackTraceContaining("First recovery connection unavailable");
+        assertState(restarted, second, ReadState.DRAINED);
+        assertState(restarted, fourth, ReadState.DRAINED);
+        assertState(restarted, first, ReadState.ACTIVE);
+        assertState(restarted, third, ReadState.CLOSING);
+        assertThat(connections).hasValue(5);
+        assertThat(failure.getSuppressed()).hasSize(1);
+        assertThat(failure.getSuppressed()[0]).hasCauseInstanceOf(SQLTransientConnectionException.class)
+                .hasStackTraceContaining("Third recovery connection unavailable");
+
+        assertThat(restarted.reconcileRetiredSnapshotReads(4, sweep)).isEqualTo(2);
+        for (var retired : List.of(first, second, third, fourth)) {
+            assertState(restarted, retired, ReadState.DRAINED);
+        }
+        assertThat(restarted.reconcileRetiredSnapshotReads(4, sweep)).isZero();
     }
 
     private static void verifyConcurrentRecovery(JdbcExecutionAnchorStore anchors, Cohort cohort,

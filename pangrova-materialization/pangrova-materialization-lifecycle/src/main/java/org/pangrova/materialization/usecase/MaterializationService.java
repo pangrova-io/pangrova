@@ -17,6 +17,7 @@ import org.pangrova.materialization.api.domain.Schedule;
 import org.pangrova.materialization.api.identity.StrategyId;
 import org.pangrova.materialization.api.enums.TriggerKind;
 import org.pangrova.materialization.api.port.SchedulingPauseCommand;
+import org.pangrova.materialization.api.port.SchedulingTargetLagCommand;
 import org.pangrova.materialization.api.port.CommandRecord;
 import org.pangrova.materialization.api.port.AttemptCommandIntent;
 import org.pangrova.materialization.api.port.AttemptCommandReceipt;
@@ -43,7 +44,6 @@ public final class MaterializationService {
     private static final Duration DEFAULT_SOURCE_PIN_TTL = Duration.ofHours(2);
 
     private final KernelPorts ports;
-    private final MaterializationSchedules schedules;
     private final MaterializationRemoval removal;
     private final MaterializationDefinitionPlanner definitions;
     private final MaterializationAttemptExecutor attemptExecutor;
@@ -66,8 +66,8 @@ public final class MaterializationService {
             throw new IllegalArgumentException("sourcePinTtl must be positive");
         }
         this.ports = ports;
-        this.schedules = new MaterializationSchedules(ports.repository());
-        this.removal = new MaterializationRemoval(ports.repository(), ports.authorizer(), ports.clock(), schedules);
+        this.removal = new MaterializationRemoval(ports.repository(), ports.authorizer(), ports.clock(),
+                new MaterializationSchedules(ports.repository()));
         this.definitions = new MaterializationDefinitionPlanner(ports.planner());
         this.attemptExecutor = new MaterializationAttemptExecutor(ports, executionLease,
                 sourcePinTtl);
@@ -494,9 +494,9 @@ public final class MaterializationService {
 
     /** Changes the freshness target, activating a manual schedule. */
     public void setTargetLag(SetTargetLag command) {
-        requireAlterable(command.object(), command.requester());
-        schedules.update(command.object(),
-                schedule -> schedule.changeTargetLag(command.targetLag(), ports.clock().now()));
+        var header = requireAlterable(command.object(), command.requester());
+        ports.repository().controlSchedule(new SchedulingTargetLagCommand(command.object(), header.incarnation(),
+                command.targetLag(), command.requester(), command.commandId()));
     }
 
     private MaterializationObject requireAlterable(

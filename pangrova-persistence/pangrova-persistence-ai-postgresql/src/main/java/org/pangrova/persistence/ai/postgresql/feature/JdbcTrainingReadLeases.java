@@ -405,9 +405,21 @@ final class JdbcTrainingReadLeases implements SnapshotQualifications {
             return List.copyOf(pending);
         });
         int reconciled = 0;
+        RuntimeException firstFailure = null;
         for (var request : candidates) {
-            if (reconcileSnapshot(request, now)) reconciled++;
+            try {
+                if (reconcileSnapshot(request, now)) reconciled++;
+            } catch (RuntimeException failure) {
+                // Each candidate has its own transaction. Preserve the failed receipt for
+                // retry, but do not abandon later independent retired reads in this sweep.
+                if (firstFailure == null) {
+                    firstFailure = failure;
+                } else if (firstFailure != failure) {
+                    firstFailure.addSuppressed(failure);
+                }
+            }
         }
+        if (firstFailure != null) throw firstFailure;
         return reconciled;
     }
 

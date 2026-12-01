@@ -15,7 +15,7 @@ import org.pangrova.materialization.api.port.MaterializationStatus;
 import org.pangrova.materialization.api.port.PublicationResult;
 import org.pangrova.materialization.api.port.PublishCommand;
 import org.pangrova.materialization.api.port.ReclaimableSourcePin;
-import org.pangrova.materialization.api.port.SchedulingPauseCommand;
+import org.pangrova.materialization.api.port.SchedulingControlCommand;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -346,7 +346,7 @@ public interface MaterializationRepository {
             CommandId commandId, MaterializationEvent event);
 
     /** Applies explicit scheduling control, its command receipt and audit in one transaction. */
-    void controlSchedule(SchedulingPauseCommand command);
+    void controlSchedule(SchedulingControlCommand command);
 
 
     /**

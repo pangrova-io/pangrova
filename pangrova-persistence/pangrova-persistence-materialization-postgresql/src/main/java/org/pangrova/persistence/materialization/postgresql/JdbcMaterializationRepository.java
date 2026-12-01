@@ -35,7 +35,7 @@ import org.pangrova.materialization.api.domain.ScheduleSettlement;
 import org.pangrova.materialization.api.domain.Schedule;
 import org.pangrova.materialization.api.domain.SourcePin;
 import org.pangrova.materialization.api.domain.TenantId;
-import org.pangrova.materialization.api.port.SchedulingPauseCommand;
+import org.pangrova.materialization.api.port.SchedulingControlCommand;
 import org.pangrova.materialization.api.port.AttemptCommandIntent;
 import org.pangrova.materialization.api.port.AttemptCommandReceipt;
 import org.pangrova.materialization.api.port.MaterializationCommandReceipt;
@@ -336,7 +336,10 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
                                     "materialization has no durable schedule"));
                     Schedule updatedSchedule = currentSchedule.changeTargetLag(
                             replacement.intent().targetLag().orElseThrow(), object.updatedAt());
-                    JdbcMaterializationWrites.updateSchedule(connection, updatedSchedule, currentSchedule.version());
+                    if (updatedSchedule.version() != currentSchedule.version()) {
+                        JdbcMaterializationWrites.updateSchedule(
+                                connection, updatedSchedule, currentSchedule.version());
+                    }
                 }
             } else {
                 JdbcMaterializationWrites.recordCommand(connection,
@@ -364,7 +367,7 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
         });
     }
     @Override
-    public void controlSchedule(SchedulingPauseCommand command) {
+    public void controlSchedule(SchedulingControlCommand command) {
         scheduling.control(command);
     }
 

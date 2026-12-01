@@ -62,7 +62,7 @@ final class SuspendedPublicationFixture {
 
     static boolean exerciseIfEnabled(MaterializationRuntimeQualification mode,
             AffectedKeyInsertReadFenceIntegrationTest.Fixture fixture, JdbcMaterializationRepository repo,
-            Generation generation, DynamicRbacAccessControl access) {
+            Generation generation, DynamicRbacAccessControl access) throws java.sql.SQLException {
         if (!mode.suspendedRead()) return false;
         var object = generation.object();
         var header = repo.findObject(object).orElseThrow();
@@ -108,6 +108,7 @@ final class SuspendedPublicationFixture {
             MaterializationStatusFixture.suspendedView(fixture, generation, access, false);
         }
         assertThat(repo.findReaderPins(generation.id())).isEmpty();
+        TargetLagCommandAcceptance.verify(fixture, generation, access);
         return true;
     }
 

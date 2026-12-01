@@ -284,7 +284,7 @@ planning time. A pinned strategy is never silently replaced by another one.
 
 ```sql
 CREATE DYNAMIC TABLE prod.analytics.daily_revenue_summary
-TARGET_LAG = '15 minutes'
+TARGET_LAG = 'PT15M'
 REFRESH_MODE = SNAPSHOT
 AS
 SELECT
@@ -301,7 +301,7 @@ GROUP BY CAST(order_date AS DATE);
 
 ```sql
 CREATE DYNAMIC TABLE prod.analytics.completed_orders
-TARGET_LAG = '10 minutes'
+TARGET_LAG = 'PT10M'
 REFRESH_MODE = AUTO
 AS
 SELECT order_id, user_id, amount
@@ -313,7 +313,7 @@ WHERE status = 'completed';
 
 ```sql
 CREATE DYNAMIC TABLE prod.analytics.completed_orders
-TARGET_LAG = '10 minutes'
+TARGET_LAG = 'PT10M'
 REFRESH_MODE = INCREMENTAL
 INCREMENTAL_STRATEGY = APPEND_ONLY
 AS
@@ -331,7 +331,7 @@ proof are rejected rather than silently recomputed.
 
 ```sql
 CREATE DYNAMIC TABLE prod.analytics.user_order_snapshot
-TARGET_LAG = '5 minutes'
+TARGET_LAG = 'PT5M'
 REFRESH_MODE = CDC
 AS
 SELECT u.user_id, u.name, COUNT(o.order_id) AS lifetime_orders
@@ -397,10 +397,12 @@ head revision; recovery cannot leave a partially applied configuration.
 ALTER DYNAMIC TABLE prod.analytics.daily_revenue_summary REFRESH;
 ```
 
-**SET TARGET_LAG:**
+**SET TARGET_LAG:** A target is a positive ISO-8601 duration in whole milliseconds, up to 365 days.
+Setting the same target leaves the deadline and current claim unchanged. Changing the target
+invalidates a superseded scheduler claim, but does not publish a generation or resume a paused schedule.
 
 ```sql
-ALTER DYNAMIC TABLE prod.analytics.daily_revenue_summary SET TARGET_LAG = '30 minutes';
+ALTER DYNAMIC TABLE prod.analytics.daily_revenue_summary SET TARGET_LAG = 'PT30M';
 ```
 
 **SET REFRESH_MODE (publishes the rebuild and new mode atomically):**
@@ -500,7 +502,7 @@ Names must be unquoted `catalog.schema.table` identifiers.
 
 ```sql
 CREATE MATERIALIZED VIEW prod.analytics.daily_revenue_mv
-TARGET_LAG = '30 minutes'
+TARGET_LAG = 'PT30M'
 REFRESH_MODE = SNAPSHOT
 AS
 SELECT
@@ -547,7 +549,7 @@ the same kind.
 ALTER MATERIALIZED VIEW prod.analytics.daily_revenue_mv SUSPEND;
 ALTER MATERIALIZED VIEW prod.analytics.daily_revenue_mv RESUME;
 ALTER MATERIALIZED VIEW prod.analytics.daily_revenue_mv REFRESH;
-ALTER MATERIALIZED VIEW prod.analytics.daily_revenue_mv SET TARGET_LAG = '10 minutes';
+ALTER MATERIALIZED VIEW prod.analytics.daily_revenue_mv SET TARGET_LAG = 'PT10M';
 ALTER MATERIALIZED VIEW prod.analytics.daily_revenue_mv SET REFRESH_MODE = INCREMENTAL;
 ALTER MATERIALIZED VIEW prod.analytics.daily_revenue_mv
   RENAME TO prod.analytics.daily_revenue_mv_v2;

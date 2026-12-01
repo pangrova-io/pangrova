@@ -24,6 +24,29 @@ class ScheduleTest {
     private static final TargetLag LAG = new TargetLag(Duration.ofMinutes(5));
 
     @Test
+    void targetLagMustBeExactlyRepresentableByTheDurableClock() {
+        assertThat(new TargetLag(Duration.ofMillis(1)).value()).isEqualTo(Duration.ofMillis(1));
+        assertThat(new TargetLag(Duration.ofDays(365)).value()).isEqualTo(Duration.ofDays(365));
+        assertThatIllegalArgumentException().isThrownBy(() -> new TargetLag(Duration.ofNanos(1)));
+        assertThatIllegalArgumentException().isThrownBy(
+                () -> new TargetLag(Duration.ofMillis(1).plusNanos(1)));
+    }
+
+    @Test
+    void onlyAnActualTargetChangeInvalidatesTheIssuedLease() {
+        Schedule claimed = Schedule.scheduled(OBJECT, LAG, NOW)
+                .claim("scheduler-1", NOW, Duration.ofSeconds(30));
+
+        assertThat(claimed.changeTargetLag(LAG, LATER)).isSameAs(claimed);
+        TargetLag newLag = new TargetLag(Duration.ofMinutes(2));
+        Schedule changed = claimed.changeTargetLag(newLag, LATER);
+        assertThat(changed.version()).isEqualTo(claimed.version() + 1);
+        assertThat(changed.targetLag()).contains(newLag);
+        assertThat(changed.lease()).isEmpty();
+        assertThat(changed.nextDueAt()).contains(LATER.plus(newLag.value()));
+    }
+
+    @Test
     void manualScheduleNeverFiresAndCannotBeClaimed() {
         Schedule schedule = Schedule.manual(OBJECT);
 

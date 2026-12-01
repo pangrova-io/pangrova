@@ -22,7 +22,7 @@ public record SchedulingPauseCommand(
         IncarnationId incarnation,
         Action action,
         Principal requester,
-        CommandId commandId) {
+        CommandId commandId) implements SchedulingControlCommand {
 
     public SchedulingPauseCommand {
         requireNonNullField(object, "object");
@@ -34,14 +34,8 @@ public record SchedulingPauseCommand(
 
     public enum Action { SUSPEND, RESUME }
 
-    /** Rejects a replaced logical incarnation before applying or replaying a command. */
-    public void requireIdentity(MaterializationObject current) {
-        if (!object.equals(current.id()) || !incarnation.equals(current.incarnation())) {
-            throw MaterializationException.concurrentPublication("materialization changed incarnation");
-        }
-    }
-
     /** Uses the current locked header and schedule to decide both changes together. */
+    @Override
     public Transition decide(MaterializationObject current, Schedule schedule, Instant now) {
         requireIdentity(current);
         if (!object.equals(schedule.object())) {
@@ -69,11 +63,10 @@ public record SchedulingPauseCommand(
                 schedule.state() == ScheduleState.SUSPENDED ? schedule.resume(now) : schedule);
     }
 
+    @Override
     public MaterializationEvent event(Principal effective, Instant occurredAt) {
         return new MaterializationEvent(UUID.randomUUID().toString(), MaterializationEventType.OBJECT_ALTERED,
                 object, Optional.of(commandId), Optional.empty(), Optional.empty(), Optional.empty(),
                 requester, effective, action == Action.SUSPEND ? "suspended" : "resumed", occurredAt);
     }
-
-    public record Transition(MaterializationObject object, Schedule schedule) { }
 }

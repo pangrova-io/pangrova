@@ -37,7 +37,8 @@ import org.pangrova.materialization.api.domain.ScheduleClaim;
 import org.pangrova.materialization.api.domain.ScheduleSettlement;
 import org.pangrova.materialization.api.domain.SourcePin;
 import org.pangrova.materialization.api.domain.TenantId;
-import org.pangrova.materialization.api.port.SchedulingPauseCommand;
+import org.pangrova.materialization.api.port.SchedulingControlCommand;
+import org.pangrova.materialization.api.port.SchedulingTargetLagCommand;
 import org.pangrova.materialization.api.port.Clock;
 import org.pangrova.materialization.api.port.AttemptCommandIntent;
 import org.pangrova.materialization.api.port.AttemptCommandReceipt;
@@ -73,7 +74,7 @@ public final class InMemoryMaterializationRepository implements MaterializationR
     private boolean rejectNextHeaderUpdate;
     private final Map<String, MaterializationCommandReceipt> materializationCommands = new HashMap<>();
     private final Map<String, CommandRecord> commands = new LinkedHashMap<>();
-    private final Map<String, SchedulingPauseCommand> schedulingCommands = new HashMap<>();
+    private final Map<String, SchedulingControlCommand> schedulingCommands = new HashMap<>();
     private final Map<GenerationId, List<ReaderPin>> readerPins = new HashMap<>();
     private final Map<AttemptId, List<SourcePin>> pinsByAttempt = new HashMap<>();
     private final Map<AttemptId, MaterializationWriteCapability> capabilities = new HashMap<>();
@@ -616,7 +617,7 @@ public final class InMemoryMaterializationRepository implements MaterializationR
     }
 
     @Override
-    public synchronized void controlSchedule(SchedulingPauseCommand command) {
+    public synchronized void controlSchedule(SchedulingControlCommand command) {
         var current = findObject(command.object()).orElseThrow();
         command.requireIdentity(current);
         String key = commandKey(command.object().tenant(), command.commandId());
@@ -637,7 +638,8 @@ public final class InMemoryMaterializationRepository implements MaterializationR
         }
         schedulingCommands.put(key, command);
         recordCommand(new CommandRecord(command.object().tenant(), command.commandId(),
-                reference(command.object(), "scheduling_pause"), clock.now()));
+                reference(command.object(), command instanceof SchedulingTargetLagCommand
+                        ? "scheduling_target_lag" : "scheduling_pause"), clock.now()));
     }
 
     @Override

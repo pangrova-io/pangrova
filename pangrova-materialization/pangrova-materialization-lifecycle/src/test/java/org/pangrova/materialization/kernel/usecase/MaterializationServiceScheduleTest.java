@@ -104,6 +104,38 @@ class MaterializationServiceScheduleTest {
     }
 
     @Test
+    void targetLagReplayDoesNotReapplyAnEarlierPolicyOrDuplicateTheAudit() {
+        MaterializationId object = MaterializationTestFixtures.objectId("orders_mv");
+        repository.putObject(active(object));
+        repository.putSchedule(Schedule.manual(object));
+        MaterializationService first = service();
+        MaterializationService recovered = service();
+        TargetLag oldTarget = new TargetLag(Duration.ofMinutes(2));
+        TargetLag newTarget = new TargetLag(Duration.ofMinutes(4));
+        SetTargetLag original = new SetTargetLag(object, MaterializationTestFixtures.REQUESTER,
+                oldTarget, new CommandId("lag-exact"));
+        first.setTargetLag(original);
+        recovered.setTargetLag(new SetTargetLag(object, MaterializationTestFixtures.REQUESTER,
+                newTarget, new CommandId("lag-later")));
+        Schedule current = repository.findSchedule(object).orElseThrow();
+        int eventCount = repository.events().size();
+
+        recovered.setTargetLag(original);
+        recovered.setTargetLag(new SetTargetLag(object, MaterializationTestFixtures.REQUESTER,
+                newTarget, new CommandId("lag-no-op")));
+        assertThatThrownBy(() -> recovered.setTargetLag(new SetTargetLag(object,
+                MaterializationTestFixtures.REQUESTER, newTarget, original.commandId())))
+                .isInstanceOf(MaterializationException.class);
+        assertThatThrownBy(() -> recovered.suspend(new SuspendMaterialization(object,
+                MaterializationTestFixtures.REQUESTER, original.commandId())))
+                .isInstanceOf(MaterializationException.class);
+
+        assertThat(repository.findSchedule(object)).contains(current);
+        assertThat(current.targetLag()).contains(newTarget);
+        assertThat(repository.events()).hasSize(eventCount);
+    }
+
+    @Test
     void setTargetLagActivatesManualSchedule() {
         MaterializationId object = MaterializationTestFixtures.objectId("orders_mv");
         repository.putObject(active(object));

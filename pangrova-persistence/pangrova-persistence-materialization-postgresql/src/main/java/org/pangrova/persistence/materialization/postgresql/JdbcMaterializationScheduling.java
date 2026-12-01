@@ -18,7 +18,9 @@ import org.pangrova.materialization.api.domain.ScheduleSettlement;
 import org.pangrova.materialization.api.domain.Schedule;
 import org.pangrova.materialization.api.exception.MaterializationException;
 import org.pangrova.materialization.api.port.CommandRecord;
+import org.pangrova.materialization.api.port.SchedulingControlCommand;
 import org.pangrova.materialization.api.port.SchedulingPauseCommand;
+import org.pangrova.materialization.api.port.SchedulingTargetLagCommand;
 
 import static org.pangrova.persistence.jdbc.operation.JdbcOperations.getInstant;
 import static org.pangrova.persistence.jdbc.operation.JdbcOperations.setInstant;
@@ -32,7 +34,7 @@ final class JdbcMaterializationScheduling {
         this.sql = java.util.Objects.requireNonNull(sql, "sql");
     }
 
-    void control(SchedulingPauseCommand command) {
+    void control(SchedulingControlCommand command) {
         sql.inTransaction("controlSchedule", connection -> {
             var current = lockObject(connection, command.object())
                     .orElseThrow(() -> MaterializationException.notFound(command.object().canonicalName()));
@@ -177,7 +179,8 @@ final class JdbcMaterializationScheduling {
         });
     }
 
-    private static Optional<String> receipt(Connection connection, SchedulingPauseCommand command) throws SQLException {
+    private static Optional<String> receipt(Connection connection, SchedulingControlCommand command)
+            throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(
                 "SELECT result_reference FROM materialization.commands WHERE tenant_id=? AND command_id=?")) {
             statement.setString(1, command.object().tenant().value());
@@ -198,29 +201,50 @@ final class JdbcMaterializationScheduling {
         }
     }
 
-    private static String reference(SchedulingPauseCommand command, SchedulingPauseCommand.Transition desired) {
+    private static String reference(SchedulingControlCommand command, SchedulingControlCommand.Transition desired) {
         var reference = MaterializationJson.mapper().createObjectNode();
         reference.put("object", command.object().canonicalName());
         reference.put("incarnation", command.incarnation().value().toString());
-        reference.put("action", JdbcMaterializationRows.SCHEDULING_PAUSE_ACTION);
-        reference.put("requested_action", command.action().name());
+        if (command instanceof SchedulingPauseCommand pause) {
+            reference.put("action", JdbcMaterializationRows.SCHEDULING_PAUSE_ACTION);
+            reference.put("requested_action", pause.action().name());
+        } else if (command instanceof SchedulingTargetLagCommand lag) {
+            reference.put("action", JdbcMaterializationRows.SCHEDULING_TARGET_LAG_ACTION);
+            reference.put("requested_target_lag_ms", lag.targetLag().value().toMillis());
+        } else {
+            throw new IllegalArgumentException("unsupported scheduling intent");
+        }
         reference.put("requesting", command.requester().name());
         reference.put("revision", desired.object().revision());
         reference.put("schedule_version", desired.schedule().version());
         return reference.toString();
     }
 
-    private static void requireReceiptScope(String receipt, SchedulingPauseCommand command) {
+    private static void requireReceiptScope(String receipt, SchedulingControlCommand command) {
         var reference = MaterializationJson.tree(receipt);
         if (reference == null || !fieldEquals(reference, "object", command.object().canonicalName())
                 || !fieldEquals(reference, "incarnation", command.incarnation().value().toString())
-                || !fieldEquals(reference, "action", JdbcMaterializationRows.SCHEDULING_PAUSE_ACTION)
-                || !fieldEquals(reference, "requested_action", command.action().name())
+                || !matchesIntent(reference, command)
                 || !fieldEquals(reference, "requesting", command.requester().name())) {
             throw MaterializationException.requestRejected(
                     "command id " + command.commandId().value() + " names another scheduling intent");
         }
     }
+
+    private static boolean matchesIntent(JsonNode reference, SchedulingControlCommand command) {
+        if (command instanceof SchedulingPauseCommand pause) {
+            return fieldEquals(reference, "action", JdbcMaterializationRows.SCHEDULING_PAUSE_ACTION)
+                    && fieldEquals(reference, "requested_action", pause.action().name());
+        }
+        if (command instanceof SchedulingTargetLagCommand lag) {
+            JsonNode saved = reference.path("requested_target_lag_ms");
+            return fieldEquals(reference, "action", JdbcMaterializationRows.SCHEDULING_TARGET_LAG_ACTION)
+                    && saved.isIntegralNumber() && saved.canConvertToLong()
+                    && saved.longValue() == lag.targetLag().value().toMillis();
+        }
+        return false;
+    }
+
     private static boolean fieldEquals(JsonNode reference, String field, String expected) {
         var value = reference.path(field);
         return value.isTextual() && expected.equals(value.textValue());

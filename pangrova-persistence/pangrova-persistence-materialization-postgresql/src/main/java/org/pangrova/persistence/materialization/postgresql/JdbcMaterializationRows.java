@@ -61,6 +61,7 @@ import static org.pangrova.persistence.jdbc.operation.JdbcOperations.getInstant;
 final class JdbcMaterializationRows {
 
     static final String SCHEDULING_PAUSE_ACTION = "scheduling_pause";
+    static final String SCHEDULING_TARGET_LAG_ACTION = "scheduling_target_lag";
 
     static final String OBJECT_COLUMNS =
             "tenant_id, object_name, object_kind, incarnation_id, definition_revision, revision, "
