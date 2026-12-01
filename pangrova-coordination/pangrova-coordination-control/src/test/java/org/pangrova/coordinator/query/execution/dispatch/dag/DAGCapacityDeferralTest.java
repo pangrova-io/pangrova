@@ -91,7 +91,7 @@ class DAGCapacityDeferralTest {
             var bound = fixture.selector.bindStagePlacement("fixture-tenant");
             assertThatThrownBy(() -> bound.selectCohortWorker("fixture-tenant", List.of(), List.of(),
                     0, Map.of(), Map.of())).isInstanceOfSatisfying(
-                    org.pangrova.coordinator.scheduler.placement.CohortCapacityPendingException.class, pending -> {
+                    org.pangrova.coordinator.exception.CohortCapacityPendingException.class, pending -> {
                         assertThat(pending.canDeferWholeCohort(2, QUERY)).isTrue();
                         assertThat(pending.canDeferWholeCohort(3, QUERY)).isFalse();
                         assertThat(pending.canDeferWholeCohort(2, OTHER)).isFalse();

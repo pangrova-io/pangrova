@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.scheduler.placement;
 
+import org.pangrova.coordinator.exception.CohortCapacityPendingException;
+
 import org.pangrova.scheduler.api.resource.SpillBudget;
 import java.util.List;
 import java.util.Map;

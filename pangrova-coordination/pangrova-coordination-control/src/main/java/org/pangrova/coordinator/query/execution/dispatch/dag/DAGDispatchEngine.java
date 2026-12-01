@@ -450,7 +450,7 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
         List<PartitionDispatch> partitions;
         try {
             partitions = issuance.get();
-        } catch (org.pangrova.coordinator.scheduler.placement.CohortCapacityPendingException pending) {
+        } catch (org.pangrova.coordinator.exception.CohortCapacityPendingException pending) {
             try {
                 deferStage(stage, state, observations, generation, plan, issuance, started, pending);
             } catch (RuntimeException | Error failure) {
@@ -471,7 +471,7 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
 
     private void deferStage(Stage stage, DAGExecutionState state, QueryStageObservations observations,
             int generation, StageNode plan, Supplier<List<PartitionDispatch>> issuance, long started,
-            org.pangrova.coordinator.scheduler.placement.CohortCapacityPendingException pending) {
+            org.pangrova.coordinator.exception.CohortCapacityPendingException pending) {
         if (!currentScheduling(stage, state, generation)) return;
         downstreamStageScheduler.deferCapacity(state, deadlines,
                 () -> currentScheduling(stage, state, generation),

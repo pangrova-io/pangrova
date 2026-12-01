@@ -121,7 +121,7 @@ final class LeafStageDispatcher {
             return () -> {
                 try {
                     return dispatchDurable(input, durablePlan);
-                } catch (org.pangrova.coordinator.scheduler.placement.CohortCapacityPendingException pending) {
+                } catch (org.pangrova.coordinator.exception.CohortCapacityPendingException pending) {
                     throw cannotDefer(pending);
                 }
             };
@@ -170,7 +170,7 @@ final class LeafStageDispatcher {
         try {
             candidates = complete ? completeCohort(input, prepared, taskBindings)
                     : partialCohort(input, prepared, first, last, taskBindings);
-        } catch (org.pangrova.coordinator.scheduler.placement.CohortCapacityPendingException pending) {
+        } catch (org.pangrova.coordinator.exception.CohortCapacityPendingException pending) {
             // Only the original, pure ordinary read cohort is eligible to be retried before
             // issuance. Artifact custody and partial/durable/WRITE cohorts use existing failure.
             if (complete && !prepared.hasArtifacts() && allowCapacityDeferral
@@ -182,7 +182,7 @@ final class LeafStageDispatcher {
         List<StagePartitionDispatcher.Issued> issued;
         try {
             issued = partitions.dispatchCohort(candidates);
-        } catch (org.pangrova.coordinator.scheduler.placement.CohortCapacityPendingException pending) {
+        } catch (org.pangrova.coordinator.exception.CohortCapacityPendingException pending) {
             // A failure after entering the issuance boundary has uncertain side effects; never reissue it.
             throw cannotDefer(pending);
         }
@@ -192,7 +192,7 @@ final class LeafStageDispatcher {
     }
 
     private static org.pangrova.scheduler.api.exception.NoAvailableWorkerException cannotDefer(
-            org.pangrova.coordinator.scheduler.placement.CohortCapacityPendingException pending) {
+            org.pangrova.coordinator.exception.CohortCapacityPendingException pending) {
         var failure = new org.pangrova.scheduler.api.exception.NoAvailableWorkerException(
                 "Complete cohort cannot be safely deferred with current capacity");
         failure.addSuppressed(pending);

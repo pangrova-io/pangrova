@@ -1,12 +1,14 @@
-package org.pangrova.coordinator.scheduler.placement;
+package org.pangrova.coordinator.exception;
 
 import java.util.List;
 import java.util.function.Predicate;
 
+import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.coordinator.worker.PreparedWorkerGrants;
 import org.pangrova.scheduler.api.exception.NoAvailableWorkerException;
 
 /** Transient pre-issuance contention with the original positively observed local grants. */
+@Internal
 public final class CohortCapacityPendingException extends NoAvailableWorkerException {
     private final long potentialSlots;
     private final boolean completeAssignment;
@@ -26,12 +28,12 @@ public final class CohortCapacityPendingException extends NoAvailableWorkerExcep
         this.retainedGrant = retainedGrant;
     }
 
-    static CohortCapacityPendingException selection(long potentialSlots, List<PreparedWorkerGrants> observations,
+    public static CohortCapacityPendingException selection(long potentialSlots, List<PreparedWorkerGrants> observations,
             Predicate<PreparedWorkerGrants.Attempt> retainedGrant) {
         return new CohortCapacityPendingException(potentialSlots, false, observations, retainedGrant);
     }
 
-    static CohortCapacityPendingException revalidation(PreparedWorkerGrants observation,
+    public static CohortCapacityPendingException revalidation(PreparedWorkerGrants observation,
             Predicate<PreparedWorkerGrants.Attempt> retainedGrant) {
         // Grant revalidation happens only after the complete cohort was assigned.
         return new CohortCapacityPendingException(0, true, List.of(observation), retainedGrant);
