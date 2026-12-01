@@ -101,6 +101,53 @@ class FileSpaceTaskIntegrationTest extends ContainerTestBase {
     }
 
     @Test
+    void nativeFileSpaceArrowSchemasAreStableForEmptyAndPopulatedListings() throws Exception {
+        var stageColumns = List.of("name", "type", "url", "storage_profile", "directory_enabled", "comment", "owner");
+        var volumeColumns = List.of("name", "type", "storage_profile", "location", "comment", "owner");
+        var stageTypes = Map.<String, org.apache.arrow.vector.types.pojo.ArrowType>of(
+                "directory_enabled", org.apache.arrow.vector.types.pojo.ArrowType.Bool.INSTANCE);
+        assertArrowSchema(execute("SHOW STAGES IN media.raw"), stageColumns, stageTypes, 0);
+        assertArrowSchema(execute("SHOW VOLUMES FROM media.raw"), volumeColumns, Map.of(), 0);
+        execute("CREATE STAGE media.raw.stage_landing DIRECTORY = (ENABLE = TRUE)");
+        execute("CREATE VOLUME media.raw.landing");
+        assertArrowSchema(execute("SHOW STAGES IN media.raw"), stageColumns, stageTypes, 1);
+        assertArrowSchema(execute("SHOW VOLUMES FROM media.raw"), volumeColumns, Map.of(), 1);
+        var describedStage = new java.util.ArrayList<>(stageColumns);
+        describedStage.addAll(List.of("created_at", "updated_at"));
+        var describedVolume = new java.util.ArrayList<>(volumeColumns);
+        describedVolume.addAll(List.of("created_at", "updated_at"));
+        assertArrowSchema(execute("DESCRIBE STAGE media.raw.stage_landing"), describedStage, stageTypes, 1);
+        assertArrowSchema(execute("DESCRIBE VOLUME media.raw.landing"), describedVolume, Map.of(), 1);
+    }
+
+    private static void assertArrowSchema(StatementResult result, List<String> columns,
+            Map<String, org.apache.arrow.vector.types.pojo.ArrowType> typedColumns, int expectedRows) throws Exception {
+        var scheduler = java.util.concurrent.Executors.newSingleThreadScheduledExecutor();
+        var buffer = new org.pangrova.coordinator.result.CoordinatorResultBuffer(scheduler, 60_000L);
+        try (var allocator = new org.apache.arrow.memory.RootAllocator();
+                var service = new org.pangrova.coordinator.result.CoordinatorResultService(buffer,
+                        new org.pangrova.coordinator.result.CoordinatorResultWriter(allocator),
+                        new org.pangrova.common.client.result.ResultEndpoint("localhost", 9091, "fixture", "grpc"),
+                        ignored -> () -> {})) {
+            String query = java.util.UUID.randomUUID().toString();
+            service.dispatchControlPlaneRows(query, result.rows(), result.columnNames(), result.columnTypes());
+            try (var reader = buffer.claim(query)) {
+                var root = org.pangrova.coordinator.result.CoordinatorResultTestAccess.streamedRoot(reader::streamTo);
+                assertThat(root.getSchema().getFields()).extracting(field -> field.getName())
+                        .containsExactlyElementsOf(columns);
+                assertThat(root.getSchema().getFields()).allSatisfy(field ->
+                        assertThat(field.getType()).as("Arrow type of %s", field.getName())
+                                .isEqualTo(typedColumns.getOrDefault(field.getName(),
+                                        org.apache.arrow.vector.types.pojo.ArrowType.Utf8.INSTANCE)));
+                assertThat(root.getRowCount()).isEqualTo(expectedRows);
+            }
+        } finally {
+            scheduler.shutdownNow();
+            assertThat(scheduler.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test
     void volumeLifecycleRenamesAndDropsGrantsWithAuditTrail() {
         execute("CREATE VOLUME media.raw.landing COMMENT 'landing zone'");
         assertThat(registry.find(FileSpaceType.VOLUME, "media", "raw", "landing").orElseThrow().owner())

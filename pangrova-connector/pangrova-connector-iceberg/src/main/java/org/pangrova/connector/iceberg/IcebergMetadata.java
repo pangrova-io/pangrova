@@ -221,17 +221,7 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
                         context.writeOutputBinding(),
                         context.principal(),
                         context.authorizationReceipt(), context.copyFile(),
-                        context.cdcSource() == null ? null
-                                : new org.pangrova.persistence.query.api.commit.CdcSourceIdentity(
-                                        context.cdcSource().streamId(),
-                                        context.cdcSource().sourceEpoch(),
-                                        context.cdcSource().ranges().stream()
-                                                .map(range ->
-                                                        new org.pangrova.persistence.query.api.commit
-                                                                .CdcSourceIdentity.OffsetRange(
-                                                                range.topic(), range.partition(),
-                                                                range.startOffset(), range.endOffset()))
-                                                .toList())),
+                        context.cdcSource()),
                 fragments);
             if (!expectedFingerprint.equals(context.commitFingerprint())) {
                 throw new IllegalArgumentException(

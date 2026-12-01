@@ -25,7 +25,7 @@ import org.pangrova.file.api.importing.StageImportRows;
 import org.pangrova.filesystem.api.blob.BlobObjectId;
 import org.pangrova.filesystem.api.blob.ExactManagedFileReference;
 import org.pangrova.filesystem.api.blob.ExactManagedFileReader;
-import org.pangrova.filesystem.api.blob.ManagedFileCapabilitySigner;
+import org.pangrova.filesystem.api.blob.ManagedFileCapabilityKeyring;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.filesystem.oss.blob.OssObjectStoreAccessorProvider;
@@ -133,15 +133,9 @@ class StageExactJoinedTaskIntegrationTest {
 
     private void run(byte[] bytes, int jobs, boolean cancelFirst, boolean upgradePending,
             boolean qualifyReader) throws Exception {
-        DataSource actual = upgradePending ? SharedPostgres.isolatedDataSource() : MigratedPostgres.create();
+        DataSource actual = importDatabase(bytes.length, qualifyReader, upgradePending);
         var observed = qualifyReader ? new SelectedReceiptQueries(actual) : null;
         DataSource db = observed == null ? actual : observed.dataSource();
-        if (upgradePending) {
-            var predecessor = Flyway.configure().dataSource(db).locations("classpath:db/migration")
-                    .target("213").load();
-            predecessor.migrate();
-            assertThat(predecessor.info().current().getVersion().getVersion()).isEqualTo("213");
-        }
         try (var http = new StageExactOssFixture(directory); var uploader = http.provider()) {
             var incoming = http.location("incoming");
             var destination = http.location("managed");
@@ -176,6 +170,19 @@ class StageExactJoinedTaskIntegrationTest {
             assertThat(http.writes()).isEqualTo(expectedWrites(bytes.length, jobs, qualifyReader));
             assertThat(http.multipartCompletions()).isEqualTo(bytes.length > PART_BYTES ? jobs : 0);
         }
+    }
+
+    private static DataSource importDatabase(int sourceBytes, boolean qualifyReader, boolean upgradePending)
+            throws Exception {
+        boolean upgradeExactIntent = qualifyReader && sourceBytes > 0;
+        if (!upgradePending && !upgradeExactIntent) return MigratedPostgres.create();
+        DataSource actual = SharedPostgres.isolatedDataSource();
+        String version = upgradePending ? "213" : "215";
+        var predecessor = Flyway.configure().dataSource(actual).locations("classpath:db/migration")
+                .target(version).load();
+        predecessor.migrate();
+        assertThat(predecessor.info().current().getVersion().getVersion()).isEqualTo(version);
+        return actual;
     }
 
     private static int expectedWrites(int sourceBytes, int jobs, boolean qualifyReader) {
@@ -309,13 +316,23 @@ class StageExactJoinedTaskIntegrationTest {
         assertThat(attempt.store().read(attempt.manifest().importId(), attempt.manifest().sha256(),
                 USER, attempt.owner()).prepared()).hasSize(content.size() > 0 ? 2 : 1);
         var destination = http.location("managed");
-        try (var provider = http.provider(); var signer = new ManagedFileCapabilitySigner(new byte[32])) {
-            var plan = verifyExactRows(attempt, signer, http, sdkPath);
+        if (content.size() > 0) {
+            // Original successful joined rows existed under the actual preceding V215 before freeze.
+            var migration = Flyway.configure().dataSource(db).locations("classpath:db/migration").load();
+            assertThat(migration.migrate().migrationsExecuted).isOne();
+            migration.validate();
+            assertThat(migration.migrate().migrationsExecuted).isZero();
+        }
+        var generations = StageExactIntentFixture.generations(sdkPath.resolveSibling("keys-" + UUID.randomUUID()));
+        try (var provider = http.provider(); var keys = generations.first()) {
+            var target = attempt.jobs().owned(attempt.manifest().importId(), attempt.owner()).submission().destination();
+            var plan = verifyExactRows(attempt, keys, target.target(), http, sdkPath);
+            var intent = StageExactIntentFixture.freeze(db, destination, attempt, keys, target, plan);
             observed.begin(attempt.request().sourceSha256());
             var selected = attempt.store().requireJoinedExactFile(attempt.request(), USER, attempt.owner());
             assertThat(selected.object()).isEqualTo(content);
             var accessor = provider.accessor(destination.profile());
-            var reference = signer.exactReference(selected);
+            var reference = keys.exactReference(selected);
             var decoded = ExactManagedFileReference.parse(reference.uri(), reference.mimeType(),
                     content.size(), content.checksum());
             assertThat(decoded).isEqualTo(reference);
@@ -339,7 +356,7 @@ class StageExactJoinedTaskIntegrationTest {
                 if (readBytes.addAndGet(size) > content.size()) throw new IllegalStateException("Private read budget");
             };
             int before = http.managedReads();
-            var reader = ExactManagedFileReader.open(decoded, signer, current, destination, accessor,
+            var reader = ExactManagedFileReader.open(decoded, keys, current, destination, accessor,
                     reserve, checkpoint);
             assertThat(reader.sizeBytes()).isEqualTo(content.size());
             assertThat(http.managedReads()).isEqualTo(before + 1); // exact immutable metadata only
@@ -349,7 +366,7 @@ class StageExactJoinedTaskIntegrationTest {
             int requests = http.requestCount();
             var anchors = new JdbcExecutionAnchorStore(db);
             assertThat(anchors.yield(attempt.owner())).isTrue();
-            assertThatThrownBy(() -> ExactManagedFileReader.open(decoded, signer, current, destination, accessor,
+            assertThatThrownBy(() -> ExactManagedFileReader.open(decoded, keys, current, destination, accessor,
                     reserve, checkpoint)).isInstanceOf(ExecutionOwnerLostException.class);
             if (content.size() > 0) {
                 var untouched = ByteBuffer.allocate(1);
@@ -361,30 +378,46 @@ class StageExactJoinedTaskIntegrationTest {
             assertThat(readBytes).hasValue(content.size());
             assertThat(observed.queries()).isEqualTo(observedQueries);
             observed.end();
+            keys.close();
             var recovered = anchors.tryAcquire(attempt.owner().executionId(), "recovered-owner",
                     UUID.randomUUID().toString(), Duration.ofMinutes(2)).orElseThrow();
             assertThat(recovered.fencingToken()).isGreaterThan(attempt.owner().fencingToken());
-            var recoveredCopies = attempt.store().requireJoinedExactFiles(attempt.manifest().importId(),
-                    attempt.manifest().sha256(), USER, recovered);
-            var recoveredPlan = StageImportRows.exactPlan(attempt.manifest(), recoveredCopies, signer, rowTarget());
-            assertThat(recoveredPlan).isEqualTo(plan);
+            try (var incomplete = generations.withoutOriginal()) {
+                var unavailable = StageOriginalLateReceiptIntegrationTest.exactIntentStore(db, destination, incomplete);
+                assertThatThrownBy(() -> unavailable.requireFrozenExactIntent(attempt.manifest().importId(),
+                        attempt.manifest().sha256(), USER, recovered)).isInstanceOf(IllegalArgumentException.class);
+            }
+            try (var rotated = generations.second()) {
+                var recoveredStore = StageOriginalLateReceiptIntegrationTest.exactIntentStore(db, destination, rotated);
+                var recoveredIntent = recoveredStore.requireFrozenExactIntent(attempt.manifest().importId(),
+                        attempt.manifest().sha256(), USER, recovered);
+                assertThat(recoveredIntent).isEqualTo(intent);
+                var recoveredCopies = recoveredStore.requireJoinedExactFiles(attempt.manifest().importId(),
+                        attempt.manifest().sha256(), USER, recovered);
+                var recoveredPlan = StageImportRows.replayExactPlan(attempt.manifest(), recoveredCopies,
+                        recoveredIntent.rows(), rotated, target.target());
+                assertThat(recoveredPlan).isEqualTo(plan);
+                assertThat(rotated.activeGeneration()).isNotEqualTo(intent.rows().keyGeneration());
+                assertThat(StageImportRows.exactPlan(attempt.manifest(), recoveredCopies, rotated, target.target()))
+                        .isNotEqualTo(plan);
+                assertThat(recoveredStore.freezeExactIntent(attempt.manifest().importId(), attempt.manifest().sha256(),
+                        intent, USER, recovered)).isEqualTo(intent);
+                StageExactIntentFixture.assertNoChild(db, attempt.manifest().importId(), intent);
+            }
             assertThat(http.requestCount()).isEqualTo(requests);
             assertThat(anchors.yield(recovered)).isTrue();
         }
     }
 
-    private static StageImportRows.Target rowTarget() {
-        return new StageImportRows.Target("lake", "data", "media", "payload");
-    }
-
     private static StageImportRows.Plan verifyExactRows(StageOriginalLateReceiptIntegrationTest.Attempt attempt,
-            ManagedFileCapabilitySigner signer, StageExactOssFixture http, java.nio.file.Path sdkPath) throws Exception {
+            ManagedFileCapabilityKeyring keys, StageImportRows.Target target,
+            StageExactOssFixture http, java.nio.file.Path sdkPath) throws Exception {
         int before = http.requestCount();
         var manifest = attempt.manifest();
         var copies = attempt.store().requireJoinedExactFiles(manifest.importId(), manifest.sha256(), USER,
                 attempt.owner());
         assertThat(copies).hasSize(manifest.sources().size());
-        var plan = StageImportRows.exactPlan(manifest, copies, signer, rowTarget());
+        var plan = StageImportRows.exactPlan(manifest, copies, keys, target);
         assertThat(plan.expectedRows()).isEqualTo(manifest.sources().size());
         assertThat(plan.rows()).extracting(StageImportRows.FileRow::sourceSha256)
                 .containsExactlyElementsOf(manifest.sources().stream().map(StageImportManifest.Source::sha256).toList());
@@ -392,7 +425,7 @@ class StageExactJoinedTaskIntegrationTest {
             var copy = copies.get(index);
             var row = plan.rows().get(index);
             var decoded = ExactManagedFileReference.parse(row.uri(), row.mimeType(), row.sizeBytes(), row.checksum());
-            signer.requireExactReference(decoded, copy.revision());
+            keys.requireExactReference(decoded, copy.revision());
         }
         var state = attempt.store().read(manifest.importId(), manifest.sha256(), USER, attempt.owner());
         assertThat(state.verified()).isEmpty();

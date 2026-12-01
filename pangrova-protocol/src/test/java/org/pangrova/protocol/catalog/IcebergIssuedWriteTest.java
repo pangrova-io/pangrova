@@ -32,7 +32,7 @@ class IcebergIssuedWriteTest {
                 .setAdmissionDomainId("00000000-0000-0000-0000-000000000001")
                 .setIncarnationId("00000000-0000-0000-0000-000000000002"));
         var seal = TaskAdmissionSealRequest.newBuilder().setProtocol(request.getProtocol()).setAttempt(attempt)
-                .setDeadlineEpochMs(request.getDeadlineEpochMs())
+                .setDeadlineEpochMs(1770000000000L)
                 .setCanonicalRequestChecksum(ProtocolChecksums.sha256(new byte[]{1, 2, 3})).build();
         var scope = new CatalogObjectMembership.Scope("a".repeat(64), "oss://fixture-bucket/warehouse/db/docs");
         var allocation = new IcebergIssuedWrite(seal,
@@ -49,6 +49,8 @@ class IcebergIssuedWriteTest {
         original.requireOperation(Operation.APPEND);
         original.requireAllocation(allocation);
         assertThat(original.encode()).containsExactly(receipt.encode());
+        assertThat(Sha256Digests.sha256Hex(original.encode()))
+                .isEqualTo("076ebede74f6a69a6a3cf4d30a5d616f557752d028dc254683163a8c44689877");
         assertThatThrownBy(() -> original.requireOperation(Operation.WHOLE_TABLE_OVERWRITE))
                 .hasMessageContaining("original write operation");
         var replacement = IcebergWorkerWriteReceipt.issued(allocation, object, overwrite, Operation.WHOLE_TABLE_OVERWRITE);
@@ -56,6 +58,8 @@ class IcebergIssuedWriteTest {
         restored.requireOperation(Operation.WHOLE_TABLE_OVERWRITE);
         restored.requireAllocation(allocation);
         assertThat(restored.encode()).containsExactly(replacement.encode());
+        assertThat(Sha256Digests.sha256Hex(restored.encode()))
+                .isEqualTo("e11aed44580b8b40750973d4157835b7befd9724669d279c45dddc5d739ae274");
         assertThatThrownBy(() -> restored.requireOperation(Operation.APPEND)).hasMessageContaining("original write operation");
         assertThatThrownBy(() -> IcebergWorkerWriteReceipt.issued(allocation, object, overwrite, Operation.APPEND))
                 .hasMessageContaining("original write operation");

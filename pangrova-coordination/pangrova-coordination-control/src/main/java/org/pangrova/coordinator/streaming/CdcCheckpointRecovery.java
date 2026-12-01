@@ -18,7 +18,9 @@ public final class CdcCheckpointRecovery {
         var source = checkpoint.cdcSource();
         if (checkpoint.state() != WriteCommitState.COMMITTED
                 || !source.streamId().equals(stream.streamName())
-                || !source.sourceEpoch().equals(stream.checkpointId())) {
+                || !source.sourceEpoch().equals(stream.checkpointId())
+                || source.eventTimeEvidence().filter(evidence ->
+                        !evidence.sourceFormat().equals(stream.sourceFormat())).isPresent()) {
             throw new IllegalStateException("CDC recovery requires the committed receipt for its stream checkpoint");
         }
         Map<TopicPartitionOffset, Long> recovered = new HashMap<>();

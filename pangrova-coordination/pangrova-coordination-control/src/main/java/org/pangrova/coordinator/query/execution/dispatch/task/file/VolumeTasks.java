@@ -162,7 +162,7 @@ public final class VolumeTasks {
                     return row.build();
                 })
                 .toList();
-        return new StatementResult(rows, COLUMNS, null, StatementCategory.QUERY);
+        return FileSpaceMetadataResult.of(rows, COLUMNS, Map.of());
     }
 
     private static StatementResult describe(FileSpaceRegistry registry, AccessControl accessControl,
@@ -182,7 +182,6 @@ public final class VolumeTasks {
         row.putRaw("owner", space.owner());
         row.putRaw("created_at", space.createdAt().toString());
         row.putRaw("updated_at", space.updatedAt().toString());
-        return new StatementResult(List.of(row.build()), DESCRIBE_COLUMNS, null,
-                StatementCategory.QUERY);
+        return FileSpaceMetadataResult.of(List.of(row.build()), DESCRIBE_COLUMNS, Map.of());
     }
 }

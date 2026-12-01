@@ -2,6 +2,7 @@ package org.pangrova.client.cli;
 
 import org.pangrova.client.http.PangrovaRestClient;
 import org.pangrova.client.http.QueryExecution;
+import org.pangrova.client.http.QueryObservation;
 import org.pangrova.common.client.enums.CancelOutcome;
 import org.pangrova.common.client.query.QueryStatusResponse;
 import org.pangrova.common.client.query.SubmitQueryResponse;
@@ -16,7 +17,6 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.TimeUnit;
 
 /** One explicit owner-bound query lifecycle action; no implicit execution, result fetch or cancellation. */
 sealed interface QueryJobCommand {
@@ -27,7 +27,6 @@ sealed interface QueryJobCommand {
     Set<String> OPTIONS = Set.of(ACTION, RECEIPT, TARGET, TIMEOUT);
     int MAX_SQL_BYTES = 8 * 1024 * 1024;
     Duration DEFAULT_STATUS_TIMEOUT = Duration.ofSeconds(30);
-    long MIN_OBSERVATION_INTERVAL_NANOS = TimeUnit.MILLISECONDS.toNanos(20);
 
     Object execute(PangrovaRestClient client) throws IOException;
 
@@ -124,46 +123,6 @@ sealed interface QueryJobCommand {
         return fields;
     }
 
-    private static boolean reached(QueryStatusResponse status, QueryWaitTarget target) {
-        return switch (target) {
-            case NEXT_VERSION -> true;
-            case TERMINAL -> terminal(status);
-            case DRAINED -> terminal(status) && Boolean.TRUE.equals(status.drained());
-            case RESULT_OR_TERMINAL -> throw new IllegalArgumentException("Query job does not consume results");
-        };
-    }
-
-    private static boolean terminal(QueryStatusResponse status) {
-        return switch (status.state()) {
-            case "FINISHED", "FAILED", "CANCELLED" -> true;
-            default -> false;
-        };
-    }
-
-    private static QueryStatusResponse observe(QueryExecution execution, QueryWaitTarget target, Duration timeout) {
-        long budget = timeout.toNanos();
-        long start = System.nanoTime();
-        while (true) {
-            long remaining = budget - (System.nanoTime() - start);
-            if (remaining <= 0) throw waitExpired();
-            long epochDeadline = System.currentTimeMillis() + Math.max(1, TimeUnit.NANOSECONDS.toMillis(remaining));
-            var status = execution.awaitStatus(target, epochDeadline);
-            remaining = budget - (System.nanoTime() - start);
-            if (remaining <= 0) throw waitExpired();
-            if (reached(status, target)) return status;
-            try {
-                TimeUnit.NANOSECONDS.sleep(Math.min(remaining, MIN_OBSERVATION_INTERVAL_NANOS));
-            } catch (InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
-                throw new IllegalStateException("Query job observation was interrupted", interrupted);
-            }
-        }
-    }
-
-    private static IllegalStateException waitExpired() {
-        return new IllegalStateException("Query job observation deadline expired; no implicit cancellation");
-    }
-
     record Submit(Path sqlFile, Path receipt, Map<String, String> properties,
             PangrovaCli.SelectedSession selected) implements QueryJobCommand {
         public Submit {
@@ -199,7 +158,8 @@ sealed interface QueryJobCommand {
     record Status(Path receipt, Duration timeout) implements QueryJobCommand {
         @Override
         public Map<String, Object> execute(PangrovaRestClient client) throws IOException {
-            return statusReceipt(observe(resume(client, receipt), QueryWaitTarget.NEXT_VERSION, timeout));
+            return statusReceipt(new QueryObservation(timeout)
+                    .await(resume(client, receipt), QueryWaitTarget.NEXT_VERSION));
         }
     }
 
@@ -224,7 +184,7 @@ sealed interface QueryJobCommand {
     record Await(Path receipt, QueryWaitTarget target, Duration timeout) implements QueryJobCommand {
         @Override
         public Map<String, Object> execute(PangrovaRestClient client) throws IOException {
-            var fields = statusReceipt(observe(resume(client, receipt), target, timeout));
+            var fields = statusReceipt(new QueryObservation(timeout).await(resume(client, receipt), target));
             fields.put("wait_target", target);
             return fields;
         }

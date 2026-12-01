@@ -32,10 +32,13 @@ final class IndexStatusReader {
 
     private final IndexMetadataStore store;
     private final ConnectorAccessorResolver accessors;
+    private final Optional<NativeIndexPublicationSource> nativeSource;
 
-    IndexStatusReader(IndexMetadataStore store, ConnectorAccessorResolver accessors) {
+    IndexStatusReader(IndexMetadataStore store, ConnectorAccessorResolver accessors,
+            Optional<NativeIndexPublicationSource> nativeSource) {
         this.store = store;
         this.accessors = accessors;
+        this.nativeSource = nativeSource;
     }
 
     /**
@@ -113,8 +116,12 @@ final class IndexStatusReader {
             return assessScalar(descriptor, source, manifest, freshness);
         }
         var published = nativePublishedPaths(descriptor, manifest);
-        return Status.observed(descriptor, source, manifest, freshness,
+        var status = Status.observed(descriptor, source, manifest, freshness,
                 published.map(paths -> (long) paths.size()).orElse(null));
+        if (freshness != Freshness.CURRENT_SOURCE || published.isEmpty() || source.rows().isEmpty()) {
+            return status;
+        }
+        return status.withNativeCoverage(published.orElseThrow(), source.rows().orElseThrow().keySet());
     }
 
     private Status assessScalar(IndexDescriptor descriptor, SourceObservation source,
@@ -139,15 +146,15 @@ final class IndexStatusReader {
             return Optional.empty();
         }
         try {
-            // Reuse the existing durable Native job/page/output coverage proof;
-            // this is not evidence of current table incarnation or ANN recall.
+            // Validate actual source allocations and the complete Native
+            // publication aggregate independently from selected identity or recall.
             return Optional.of(Set.copyOf(store.getNativeIndexSourcePaths(descriptor, manifest)));
         } catch (NativeIndexCoverageInvalidException | UnsupportedOperationException unqualified) {
             return Optional.empty();
         }
     }
 
-    private static Freshness freshness(IndexDescriptor descriptor, SourceObservation source,
+    private Freshness freshness(IndexDescriptor descriptor, SourceObservation source,
             IndexGenerationManifest manifest) {
         if (descriptor.state() != IndexState.READY) return Freshness.NOT_READY;
         if (!manifest.sourceSnapshot().equals(descriptor.lastIndexedSnapshotId())) {
@@ -157,14 +164,19 @@ final class IndexStatusReader {
         String publishedSnapshot = publicationSnapshot(descriptor, manifest);
         if (publishedSnapshot == null) return Freshness.UNQUALIFIED;
         if (!source.snapshotDisplay().equals(publishedSnapshot)) return Freshness.SOURCE_CHANGED;
-        // Native source_id retains the existing FQN contract, not the
-        // connector-selected incarnation identity. Comparing paths/numbers alone
-        // cannot qualify current coverage.
-        if (!manifest.format().isExactScalar(descriptor.indexType(), manifest.artifactType())) {
-            return Freshness.UNQUALIFIED;
-        }
         var selected = source.selected().orElseThrow();
-        if (!manifest.sourceId().equals(selected.sourceIdentity())) return Freshness.SOURCE_CHANGED;
+        Optional<String> publishedIdentity;
+        if (descriptor.indexType().requiresNativeArtifact()) {
+            // Native source_id remains the FQN. The exact selected identity is
+            // a separate canonical dependency of this immutable publication.
+            publishedIdentity = nativeSource.flatMap(sourceReader ->
+                    sourceReader.selectedIdentity(descriptor, manifest));
+        } else {
+            publishedIdentity = manifest.format().isExactScalar(descriptor.indexType(), manifest.artifactType())
+                    ? Optional.of(manifest.sourceId()) : Optional.empty();
+        }
+        if (publishedIdentity.isEmpty()) return Freshness.UNQUALIFIED;
+        if (!publishedIdentity.orElseThrow().equals(selected.sourceIdentity())) return Freshness.SOURCE_CHANGED;
         return matchesSchema(descriptor, selected) ? Freshness.CURRENT_SOURCE : Freshness.UNQUALIFIED;
     }
 
@@ -233,6 +245,18 @@ final class IndexStatusReader {
             var published = proof.indexedRows().orElseThrow();
             long covered = current.keySet().stream().filter(published::containsKey).count();
             boolean inconsistent = !proof.verifiesSelectedMembers(current);
+            Coverage status = inconsistent ? Coverage.INCONSISTENT
+                    : covered == current.size() ? Coverage.COMPLETE : Coverage.PARTIAL;
+            Double ratio = inconsistent ? null : current.isEmpty() ? 1.0 : (double) covered / current.size();
+            return new Status(currentSnapshot, publicationGeneration, publicationSnapshot, publishedAt,
+                    freshness, status, publishedSourceObjects, currentFiles, covered, ratio);
+        }
+
+        private Status withNativeCoverage(Set<String> published, Set<String> current) {
+            // Native allocation proof has already validated every output role
+            // and aggregate. Its artifact count is not the count of source files.
+            long covered = current.stream().filter(published::contains).count();
+            boolean inconsistent = !current.containsAll(published);
             Coverage status = inconsistent ? Coverage.INCONSISTENT
                     : covered == current.size() ? Coverage.COMPLETE : Coverage.PARTIAL;
             Double ratio = inconsistent ? null : current.isEmpty() ? 1.0 : (double) covered / current.size();

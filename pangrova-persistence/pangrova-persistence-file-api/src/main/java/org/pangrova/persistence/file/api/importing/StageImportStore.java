@@ -7,6 +7,7 @@ import org.pangrova.file.api.importing.StageExactMultipartPublication;
 import org.pangrova.file.api.importing.StageExactPublication;
 import org.pangrova.file.api.importing.StageImportAccess;
 import org.pangrova.file.api.importing.StageImportManifest;
+import org.pangrova.file.api.importing.StageImportRows;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.filesystem.api.blob.ManagedBlobStorage;
 import org.pangrova.filesystem.api.blob.ManagedFileRevision;
@@ -54,6 +55,23 @@ public interface StageImportStore {
      */
     List<StageImportManifest.JoinedExactCopy> requireJoinedExactFiles(UUID id, String manifestSha256,
             UserIdentity identity, ExecutionAnchor anchor);
+    /** Freezes a private exact row intent in the original child authority; never admits the child. */
+    FrozenExactIntent freezeExactIntent(UUID id, String manifestSha256, FrozenExactIntent intent,
+            UserIdentity identity, ExecutionAnchor anchor);
+    /** Returns only the original frozen intent after current authority verifies its retained generation. */
+    FrozenExactIntent requireFrozenExactIntent(UUID id, String manifestSha256,
+            UserIdentity identity, ExecutionAnchor anchor);
+
+    record FrozenExactIntent(StageWriteIntent write, StageImportRows.FrozenExactRows rows) {
+        public FrozenExactIntent {
+            Objects.requireNonNull(write);
+            Objects.requireNonNull(rows);
+            if (write.expectedRows() != rows.locators().size()) {
+                throw new IllegalArgumentException("Exact Stage intent differs from frozen row count");
+            }
+        }
+    }
+
     /** Records actual managed readback and governed FILE mint proof. */
     StageImportManifest.VerifiedCopy verify(StageImportAccess.Request request, StageImportManifest.VerifiedCopy receipt,
             UserIdentity identity, ExecutionAnchor anchor);

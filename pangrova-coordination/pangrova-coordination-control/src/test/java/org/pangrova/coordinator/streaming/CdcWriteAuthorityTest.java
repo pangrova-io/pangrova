@@ -36,12 +36,12 @@ class CdcWriteAuthorityTest {
     }
 
     @Test
-    void registeredPlanCarriesTheExactCdcSourceIdentity() {
+    void registeredPlanCarriesTheExactCdcSourceCommitIdentity() {
         var tracker = new org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker();
-        var source = new org.pangrova.persistence.query.api.commit.CdcSourceIdentity(
+        var source = new org.pangrova.connector.api.commit.CdcSourceCommitIdentity(
                 "stream", "epoch", java.util.List.of(
-                        new org.pangrova.persistence.query.api.commit.CdcSourceIdentity.OffsetRange(
-                                "orders", 0, 10, 20)));
+                        new org.pangrova.connector.api.commit.CdcSourceCommitIdentity.OffsetRange(
+                                "orders", 0, 10, 20)), java.util.Optional.empty());
         var receipt = new org.pangrova.connector.api.commit.WriteAuthorizationReceipt(
                 new byte[]{1},
                 new org.pangrova.connector.api.commit.WriteDeclarationSnapshot(

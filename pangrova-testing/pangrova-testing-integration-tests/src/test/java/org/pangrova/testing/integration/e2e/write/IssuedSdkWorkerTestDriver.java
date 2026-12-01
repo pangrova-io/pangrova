@@ -1,13 +1,11 @@
 package org.pangrova.testing.integration.e2e.write;
 
-import org.apache.iceberg.jdbc.JdbcCatalog;
 import org.pangrova.connector.api.data.ConnectorPageSink;
 import org.pangrova.connector.api.data.ConnectorPageSinkProvider;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.transaction.ConnectorTransactionHandle;
 import org.pangrova.connector.api.session.ConnectorSession;
-import org.pangrova.connector.iceberg.IcebergMetadata;
-import org.pangrova.connector.iceberg.handle.IcebergOutputTableHandle;
+import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.worker.catalog.CatalogResourceResolver;
 import org.pangrova.worker.connector.session.TaskConnectorSession;
@@ -23,11 +21,11 @@ import java.util.function.Supplier;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Exercises the real JVM side of the Native JNI write adapter with an explicitly qualified private sink. */
-public final class IssuedIcebergWorkerTestDriver {
-    private IssuedIcebergWorkerTestDriver() {}
+public final class IssuedSdkWorkerTestDriver {
+    private IssuedSdkWorkerTestDriver() {}
 
     /** The actual Arrow IPC batch and actual Worker session publish only the opaque sink-produced receipt. */
-    public static byte[] produce(TaskRequest request, IcebergOutputTableHandle handle,
+    public static byte[] produce(TaskRequest request, ConnectorOutputTableHandle handle, ConnectorMetadata metadata,
             Supplier<ConnectorPageSink> open, long value) throws IOException {
         String task = request.getAttempt().getTaskId();
         var session = TaskConnectorSession.from(request.getSecurity(), request.getAttempt(), "lake", Map.of());
@@ -35,13 +33,13 @@ public final class IssuedIcebergWorkerTestDriver {
             @Override
             public ConnectorPageSink createPageSink(ConnectorTransactionHandle transaction, ConnectorSession current,
                     ConnectorOutputTableHandle output) {
-                return selected(current, output, IcebergOutputTableHandle.MODE_INSERT);
+                return selected(current, output, "INSERT");
             }
 
             @Override
             public ConnectorPageSink createOverwritePageSink(ConnectorTransactionHandle transaction,
                     ConnectorSession current, ConnectorOutputTableHandle output) {
-                return selected(current, output, IcebergOutputTableHandle.MODE_OVERWRITE);
+                return selected(current, output, "OVERWRITE");
             }
 
             private ConnectorPageSink selected(ConnectorSession current, ConnectorOutputTableHandle output, String mode) {
@@ -51,7 +49,7 @@ public final class IssuedIcebergWorkerTestDriver {
                 return open.get();
             }
         };
-        var resources = new CatalogResourceResolver.CatalogResources(new IcebergMetadata(new JdbcCatalog(), "lake"),
+        var resources = new CatalogResourceResolver.CatalogResources(metadata,
                 sinkProvider, session, handle, List.of("id"));
         var resolver = new CatalogResourceResolver() {
             private boolean bound;

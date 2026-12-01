@@ -248,7 +248,7 @@ public final class DurableIndexBuildService {
                                 1_000, Duration.ofDays(1).toMillis()));
         var submission = DurableIndexBuildSubmission.create(
                 new DurableIndexBuildSubmission.Definition(
-                        tenantId, session.getUser(), jobId, descriptor, table, plan,
+                        tenantId, session.getUser(), jobId, descriptor, table, selected.sourceIdentity(), plan,
                         build.artifactType(), build.properties(), pages, generation,
                         stagingUri, idempotencyKey, grant, now));
         if (emptySnapshot) {
@@ -341,6 +341,11 @@ public final class DurableIndexBuildService {
 
     public int cancel(String artifactId, String tenantId, Instant now) {
         return store.cancelArtifactBuilds(requireTenantId(tenantId), artifactId, now);
+    }
+
+    /** Read-only selected-source proof for the exact ACTIVE index publication. */
+    NativeIndexPublicationSource publicationSource() {
+        return new NativeIndexPublicationSource(store);
     }
 
     /** Revalidates the durable and connector pin before publication can expose a generation. */

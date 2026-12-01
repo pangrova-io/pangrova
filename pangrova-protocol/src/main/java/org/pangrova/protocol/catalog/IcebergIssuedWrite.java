@@ -4,8 +4,6 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
-import org.pangrova.protocol.checksum.ProtocolChecksums;
-import org.pangrova.protocol.v2.WriteOutputBinding;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 
 import java.io.ByteArrayOutputStream;
@@ -20,7 +18,8 @@ import java.util.UUID;
 /** One exact immutable file allocated before dispatch, independent of the later winning-fragment fingerprint. */
 public record IcebergIssuedWrite(byte[] canonicalSeal, SourceCatalogDeployment deployment,
         String tenant, String schema, String table, UUID tableUuid, long baseSnapshot,
-        StorageType provider, CatalogObjectMembership.Scope scope, String outputHandleSha256) {
+        StorageType provider, CatalogObjectMembership.Scope scope, String outputHandleSha256)
+        implements OriginalSdkWriteIssuance {
 
     private static final int MAX_TEXT_BYTES = 255;
     private static final int MAX_SEAL_BYTES = 65_536;
@@ -80,27 +79,17 @@ public record IcebergIssuedWrite(byte[] canonicalSeal, SourceCatalogDeployment d
     /** One immutable physical URI, never an inferred prefix or a recycled task output filename. */
     public String uri() { return scope.tableRoot() + "/data/attempt-" + generation() + ".parquet"; }
 
+    @Override public String format() { return "iceberg"; }
+
     public String executionId() { return seal().getAttempt().getQueryOrJobId(); }
 
     public String taskId() { return seal().getAttempt().getTaskId(); }
 
     public String qualifiedTable() { return schema + "." + table; }
 
-    /** Verifies the persisted original connector handle, without exposing its transport message. */
+    /** Existing Iceberg API, sharing the persisted connector handle proof. */
     public static String originalOutputHandleSha256(byte[] encoded) {
-        try {
-            var binding = WriteOutputBinding.parseFrom(encoded);
-            if (!binding.hasConnector() || !binding.getConnector().hasOutputHandle()) {
-                throw new IllegalArgumentException("Original Iceberg worker handle unavailable");
-            }
-            var output = binding.getConnector().getOutputHandle();
-            if (!ProtocolChecksums.sha256(output.getPayload()).equals(output.getPayloadChecksum())) {
-                throw new IllegalArgumentException("Original Iceberg worker handle digest differs");
-            }
-            return HexFormat.of().formatHex(output.getPayloadChecksum().getDigest().toByteArray());
-        } catch (com.google.protobuf.InvalidProtocolBufferException invalid) {
-            throw new IllegalArgumentException("Malformed original Iceberg worker handle", invalid);
-        }
+        return OriginalSdkWriteIssuance.originalOutputHandleSha256(encoded);
     }
 
     /** Projects the exact original execution owner as a catalog-domain comparison. */

@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.indexing.ddl;
 
+import com.google.protobuf.ByteString;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.Schema;
@@ -29,10 +30,20 @@ import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.plugin.Connector;
 import org.pangrova.connector.iceberg.IcebergConnector;
 import org.pangrova.connector.paimon.PaimonConnectorFactory;
+import org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner;
 import org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver;
 import org.pangrova.coordinator.indexing.lifecycle.MetadataBackedGenerationChecker;
 import org.pangrova.coordinator.query.execution.dispatch.task.ShowIndexesTask;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
+import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
+import org.pangrova.generation.api.dependency.GenerationDependencySet;
+import org.pangrova.generation.api.enums.GenerationEmptyPartitionPolicy;
+import org.pangrova.generation.api.enums.GenerationExecutionKind;
+import org.pangrova.generation.api.enums.GenerationJobState;
+import org.pangrova.generation.api.job.GenerationDispatchSpec;
+import org.pangrova.generation.api.job.GenerationJob;
+import org.pangrova.generation.submission.GenerationDispatchSpecFactory;
+import org.pangrova.generation.submission.GenerationStageGraphFactory;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.indexing.api.descriptor.IndexSchemaFingerprint;
 import org.pangrova.indexing.api.enums.IndexState;
@@ -73,6 +84,11 @@ import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
 import org.pangrova.persistence.security.postgresql.policy.JdbcRoleStore;
 import org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore;
 import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
+import org.pangrova.planner.generation.GenerationPlan;
+import org.pangrova.protocol.v2.ArtifactFormatRef;
+import org.pangrova.protocol.v2.CapabilityRef;
+import org.pangrova.protocol.v2.OperatorBindingSet;
+import org.pangrova.protocol.v2.RowLocatorContract;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.query.dispatch.StatementExecutionContext;
 import org.pangrova.query.dispatch.StatementResult;
@@ -292,7 +308,7 @@ class IndexStatusSqlIntegrationTest {
     }
 
     @Test
-    void nativeEmptyPublicationIsDurableButSourceIncarnationIsNotQualified() throws Exception {
+    void nativeEmptyPublicationCapturesActualSelectedSourceIncarnation() throws Exception {
         var db = SharedPostgresContainer.migratedDataSource("index_status_native_empty");
         try (var catalog = new HadoopCatalog(new Configuration(), directory.resolve("iceberg").toUri().toString())) {
             catalog.createNamespace(Namespace.of("db"));
@@ -330,15 +346,155 @@ class IndexStatusSqlIntegrationTest {
                         executions.takeOwnership(TENANT, key.jobId(), "publisher", 7), 7,
                         Duration.ofSeconds(30), Instant.now()).orElseThrow();
                 artifacts.indexPublications(db).publishClaimed(claim, "publisher", 7, Instant.now());
-                var published = row(fixture.status(), "native_empty");
+                var published = row(fixture.statusWithNative(nativeService), "native_empty");
                 assertThat(published.getString("state")).isEqualTo("READY");
                 assertThat(published.getString("current_snapshot_id")).isEqualTo("EMPTY");
-                assertThat(published.getString("freshness_status")).isEqualTo("UNQUALIFIED");
-                assertThat(published.getString("coverage_status")).isEqualTo("UNKNOWN");
+                assertThat(job.dependencySet().selectedSourceIdentity("cat.db.items",
+                        job.sourceSnapshot())).isPresent();
+                assertCoverage(published, "EMPTY", 0, 0, 1.0);
                 assertThat(published.getRaw("published_source_objects")).isEqualTo(0L);
-                assertThat(published.getRaw("coverage_ratio")).isNull();
             }
         }
+    }
+
+    @Test
+    void selectedNativeZeroPagePublicationAndSnapshotOnlyMetadataDifferOnActualIceberg() throws Exception {
+        var db = SharedPostgresContainer.migratedDataSource("index_status_native_selected");
+        var conf = new Configuration();
+        try (var catalog = new HadoopCatalog(conf, directory.resolve("native-selected").toUri().toString())) {
+            catalog.createNamespace(Namespace.of("db"));
+            var name = TableIdentifier.of("db", "items");
+            var table = catalog.createTable(name,
+                    new Schema(Types.NestedField.required(1, "id", Types.StringType.get())));
+            var connector = new IcebergConnector("cat", catalog, new HadoopFileIO(conf), Set.of());
+            try (var fixture = new Fixture(db, connector, "iceberg", directory.resolve("indexes"))) {
+                var artifacts = GenerationAuthorityFixtures.artifacts();
+                var jobs = artifacts.builds(db);
+                var service = new DurableIndexBuildService(jobs, fixture.indexes, fixture.registry,
+                        directory.resolve("native").toUri().toString(),
+                        session -> fixture.resolver.forSession(session).resolveSnapshotPinProvider());
+                var caller = fixture.resolver.forSession(SessionContextConverter.toConnectorSession(
+                        actor(TENANT, "builder"), "cat", "db"));
+                var selected = caller.selectCurrentRead("cat", new SchemaTableName("db", "items")).orElseThrow();
+                assertThat(selected.state()).isEqualTo(org.pangrova.connector.api.enums.ReadSnapshotState.EMPTY);
+                String source = "cat.db.items";
+                String snapshot = SnapshotGenerationSplitPlanner.EMPTY_SNAPSHOT;
+                var dependencies = GenerationDependencySet.selectedSourceSnapshot(source, snapshot,
+                        selected.sourceIdentity());
+                String schema = IndexSchemaFingerprint.of(List.of("id"),
+                        selected.schemaIdentity().orElseThrow().fields());
+                // Zero-page metadata publication has no physical artifact, Worker
+                // read/write or provider ACK. It proves the actual selected SDK
+                // evidence and PostgreSQL manifest/ACTIVE contract only.
+                var exact = publishZeroPageMetadata(fixture, "exact-native", schema, dependencies);
+                var legacy = publishZeroPageMetadata(fixture, "snapshot-native", schema,
+                        GenerationDependencySet.sourceSnapshot(source, snapshot));
+                var status = fixture.statusWithNative(service);
+                assertCoverage(row(status, "exact-native"), "EMPTY", 0, 0, 1.0);
+                var unknown = row(status, "snapshot-native");
+                assertThat(unknown.getString("freshness_status")).isEqualTo("UNQUALIFIED");
+                assertThat(unknown.getRaw("published_source_objects")).isEqualTo(0L);
+                assertThat(unknown.getRaw("coverage_ratio")).isNull();
+
+                var descriptor = fixture.indexes.findIndex("exact-native").orElseThrow();
+                var sourceReader = new NativeIndexPublicationSource(jobs);
+                assertThat(sourceReader.selectedIdentity(descriptor, exact)).contains(selected.sourceIdentity());
+                assertThat(sourceReader.selectedIdentity(fixture.indexes.findIndex("snapshot-native").orElseThrow(),
+                        legacy)).isEmpty();
+                var other = new IndexGenerationManifest(exact.indexId(), exact.sourceId(), exact.generation(),
+                        exact.sourceSnapshot(), exact.artifactType(), exact.format(), exact.objectCount(),
+                        exact.rowCount(), exact.totalBytes(), "0".repeat(64),
+                        exact.publicationEpoch(), exact.publishedAt());
+                assertThat(sourceReader.selectedIdentity(descriptor, other)).isEmpty();
+
+                // The same EMPTY snapshot token and name do not prove a new
+                // incarnation is the source of this publication.
+                var declaration = table.schema();
+                assertThat(catalog.dropTable(name, true)).isTrue();
+                table = catalog.createTable(name, declaration);
+                var replacement = caller.selectCurrentRead("cat", new SchemaTableName("db", "items"))
+                        .orElseThrow();
+                assertThat(replacement.sourceIdentity()).isNotEqualTo(selected.sourceIdentity());
+                var recreated = row(fixture.statusWithNative(service), "exact-native");
+                assertThat(recreated.getString("current_snapshot_id")).isEqualTo("EMPTY");
+                assertThat(recreated.getString("freshness_status")).isEqualTo("SOURCE_CHANGED");
+                assertThat(recreated.getRaw("coverage_ratio")).isNull();
+
+                appendIceberg(table, "later");
+                var later = row(fixture.statusWithNative(service), "exact-native");
+                assertThat(later.getString("freshness_status")).isEqualTo("SOURCE_CHANGED");
+                assertThat(later.getRaw("current_files")).isEqualTo(1L);
+                assertThat(later.getRaw("published_source_objects")).isEqualTo(0L);
+                assertThat(later.getRaw("coverage_ratio")).isNull();
+                assertThat(fixture.indexes.findActiveIndexGeneration(descriptor.indexId())).contains(exact);
+            }
+        }
+    }
+
+    private static IndexGenerationManifest publishZeroPageMetadata(Fixture fixture, String id,
+            String schema, GenerationDependencySet dependencies) throws Exception {
+        var artifacts = GenerationAuthorityFixtures.artifacts();
+        var jobs = artifacts.builds(fixture.db);
+        var executions = new GenerationExecutionFixtures(fixture.db);
+        String source = "cat.db.items";
+        String snapshot = SnapshotGenerationSplitPlanner.EMPTY_SNAPSHOT;
+        Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+        var descriptor = new IndexDescriptor(id, id, "cat", "db", "items", List.of("id"),
+                IndexType.INVERTED, Map.of("analyzer", "standard-v1"), IndexState.BUILDING,
+                null, 0, snapshot, null, now, now, TENANT).withSourceSchemaFingerprint(schema);
+        fixture.indexes.registerIndexWithBuildAuthority(descriptor, "builder");
+        var scope = DeferredAuthorizationScope.raw(TABLE, Set.of("id"), TABLE);
+        var grant = new GenerationDispatchSpec.ResourceGrant(4096, 1, 4096, 60_000);
+        // The dedicated actual dispatch/catalog E2E above owns Native plan
+        // qualification. This zero-page metadata fixture never executes a
+        // plan or advertises a Native capability.
+        var format = ArtifactFormatRef.newBuilder().setFormatId("pangrova.bm25.segment")
+                .setMajorVersion(2).setSchemaSha256(ByteString.copyFrom(new byte[32]))
+                .setWriterBuildId("metadata-only-fixture").build();
+        var plan = new GenerationPlan(new byte[]{1}, "zero-page-metadata",
+                CapabilityRef.getDefaultInstance(), format, RowLocatorContract.getDefaultInstance());
+        String jobId = "job-" + id;
+        GenerationJob job;
+        GenerationDispatchSpec dispatch;
+        if (dependencies.selectedSourceIdentity(source, snapshot).isPresent()) {
+            var submission = DurableIndexBuildSubmission.create(new DurableIndexBuildSubmission.Definition(
+                    TENANT, "builder", jobId, descriptor, TABLE,
+                    dependencies.selectedSourceIdentity(source, snapshot).orElseThrow(), plan,
+                    GenerationOutputTypeIds.TEXT_INDEX, List.of(), List.of(), "0",
+                    fixture.directory.resolve(jobId).toUri().toString(), jobId, grant, now));
+            job = submission.job();
+            dispatch = submission.dispatch();
+            var output = OperatorBindingSet.parseFrom(dispatch.stageGraph().requireStage(0).bindingSetBytes())
+                    .getBindings(0).getOutputArtifact();
+            assertThat(output.getDependenciesList()).extracting(value -> value.getKind())
+                    .containsExactly("SOURCE_SELECTION", "SOURCE_SNAPSHOT");
+            assertThat(output.getDependencies(0).getVersion())
+                    .isEqualTo(dependencies.selectedSourceIdentity(source, snapshot).orElseThrow());
+            assertThat(job.dependencySet()).isEqualTo(dependencies);
+        } else {
+            job = new GenerationJob(TENANT, jobId, id, GenerationOutputTypeIds.TEXT_INDEX, "0", source,
+                    snapshot, GenerationExecutionKind.BUILD, dependencies, GenerationEmptyPartitionPolicy.ALLOW_ZERO_ROWS,
+                    fixture.directory.resolve(jobId).toUri().toString(), format.getFormatId(), 2, 0,
+                    "0".repeat(64), format.getWriterBuildId(), "", jobId, 0, 0, GenerationJobState.READY_TO_PUBLISH,
+                    0, now, now, now);
+            dispatch = GenerationDispatchSpecFactory.create(jobId,
+                    GenerationStageGraphFactory.forArtifactPages(plan.planBytes(), new byte[]{1}, List.of(), List.of()),
+                    TENANT, "builder", scope, grant);
+        }
+        jobs.createJob(job, dispatch, List.of());
+        assertThat(jobs.findPublishedGeneration(TENANT, id, "0", snapshot)).isEmpty();
+        var claimed = jobs.claimReadyForPublication(TENANT, jobId,
+                executions.takeOwnership(TENANT, jobId, "publisher", 7), 7,
+                Duration.ofSeconds(30), Instant.now()).orElseThrow();
+        assertThat(jobs.loadCompleteOutputs(TENANT, jobId)).isEmpty();
+        var published = artifacts.indexPublications(fixture.db).publishClaimed(
+                claimed, "publisher", 7, Instant.now());
+        assertThat(published.dependencySet()).isEqualTo(dependencies);
+        assertThat(jobs.findPublishedGeneration(TENANT, id, "0", snapshot)).contains(published);
+        var active = fixture.indexes.findActiveIndexGeneration(id).orElseThrow();
+        assertThat(active.manifestSha256()).isEqualTo(published.manifestSha256());
+        assertThat(active.objectCount()).isZero();
+        return active;
     }
 
     private static void assertCoverage(TypedRow row, String snapshot, long total, long covered, double ratio) {
@@ -354,7 +510,7 @@ class IndexStatusSqlIntegrationTest {
         return result.rows().stream().filter(row -> name.equals(row.getString("index_name"))).findFirst().orElseThrow();
     }
 
-    private static void appendIceberg(Table table, long id) throws Exception {
+    private static void appendIceberg(Table table, Object id) throws Exception {
         String path = table.location() + "/data/" + id + ".parquet";
         try (var out = Parquet.write(table.io().newOutputFile(path)).schema(table.schema())
                 .createWriterFunc(GenericParquetWriter::create).build()) {
@@ -463,6 +619,17 @@ class IndexStatusSqlIntegrationTest {
         }
 
         StatementResult status() { return execute(STATUS_SQL, actor(TENANT, "builder"), indexes); }
+
+        StatementResult statusWithNative(DurableIndexBuildService nativeService) {
+            var nativeServices = new IndexBuildServices(builds, nativeService);
+            try (var ddl = new IndexDdlExecutor(new IndexDdlContext(indexes, nativeServices, registry, resolver),
+                    null, access)) {
+                var session = actor(TENANT, "builder");
+                return new ShowIndexesTask(ddl).execute((ShowIndexesStatement) PARSER.parse(STATUS_SQL),
+                        new StatementExecutionContext(null, session.queryId(), session));
+            }
+        }
+
 
         StatementResult execute(String sql, QuerySession session, IndexMetadataStore store) {
             try (var ddl = ddl(store)) {

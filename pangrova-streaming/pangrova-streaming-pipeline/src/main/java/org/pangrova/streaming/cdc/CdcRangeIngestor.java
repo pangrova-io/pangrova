@@ -1,5 +1,7 @@
 package org.pangrova.streaming.cdc;
 
+import org.pangrova.connector.api.commit.CdcCommitEventTimeEvidence.RangeEvidence;
+import org.pangrova.connector.api.commit.CdcSourceCommitIdentity.OffsetRange;
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.SourceUnavailableException;
@@ -114,8 +116,8 @@ public final class CdcRangeIngestor {
         }
         staging.flush();
         var evidence = orderedCursors.stream().map(Cursor::evidence).toList();
-        long consumed = evidence.stream().mapToLong(CdcRangeEventTimeEvidence::consumedRecords).sum();
-        long decoded = evidence.stream().mapToLong(CdcRangeEventTimeEvidence::decodedEnvelopes).sum();
+        long consumed = evidence.stream().mapToLong(RangeEvidence::consumedRecords).sum();
+        long decoded = evidence.stream().mapToLong(RangeEvidence::decodedEnvelopes).sum();
         return new CdcRangeIngestResult(consumed, decoded, staging.fragments, evidence);
     }
 
@@ -284,8 +286,9 @@ public final class CdcRangeIngestor {
             }
         }
 
-        private CdcRangeEventTimeEvidence evidence() {
-            return new CdcRangeEventTimeEvidence(range, consumed, controls, decoded, missing,
+        private RangeEvidence evidence() {
+            return new RangeEvidence(new OffsetRange(range.topic(), range.partition(),
+                    range.startOffset(), range.endOffset()), consumed, controls, decoded, missing,
                     Optional.ofNullable(earliest), Optional.ofNullable(latest));
         }
     }

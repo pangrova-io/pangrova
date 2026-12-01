@@ -46,6 +46,25 @@ class GenerationDependencySetTest {
     }
 
     @Test
+    void exactSelectedSourceIsAnIndependentCanonicalDependency() {
+        String source = "cat.db.table";
+        var selected = GenerationDependencySet.selectedSourceSnapshot(source, "42", "actual-selection");
+        assertThat(selected.dependencies()).containsExactly(
+                dependency("SOURCE_SELECTION", source, "actual-selection"),
+                dependency("SOURCE_SNAPSHOT", source, "42"));
+        assertThat(selected.selectedSourceIdentity(source, "42")).contains("actual-selection");
+        assertThat(selected.selectedSourceIdentity(source, "43")).isEmpty();
+        assertThat(selected.selectedSourceIdentity("other.db.table", "42")).isEmpty();
+        var legacy = GenerationDependencySet.sourceSnapshot(source, "42");
+        assertThat(legacy.selectedSourceIdentity(source, "42")).isEmpty();
+        assertThat(legacy.sha256()).isNotEqualTo(selected.sha256());
+        var unrelated = GenerationDependencySet.of(List.of(
+                dependency("SOURCE_SELECTION", "other.db.table", "actual-selection"),
+                dependency("SOURCE_SNAPSHOT", source, "42")));
+        assertThat(unrelated.selectedSourceIdentity(source, "42")).isEmpty();
+    }
+
+    @Test
     void rejectsNulC1ControlAndMalformedUnicode() {
         assertThatThrownBy(() -> dependency("SOURCE\u0000SNAPSHOT", "id", "v1"))
                 .hasMessageContaining("control");

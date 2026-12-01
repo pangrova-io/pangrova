@@ -1,7 +1,8 @@
 package org.pangrova.file.api.importing;
 
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.filesystem.api.blob.ManagedFileCapabilitySigner;
+import org.pangrova.filesystem.api.blob.ExactManagedFileReference;
+import org.pangrova.filesystem.api.blob.ManagedFileCapabilityKeyring;
 
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
@@ -67,6 +68,29 @@ public final class StageImportRows {
         }
     }
 
+    /** Minimal bounded nonsecret row identity frozen in the existing durable child intent. */
+    public record ExactLocator(String sourceSha256, String uri) {
+        public ExactLocator {
+            if (!Sha256Digests.isSha256Hex(sourceSha256) || uri == null || uri.length() > 512) {
+                throw new IllegalArgumentException("Invalid exact FILE row locator");
+            }
+        }
+        @Override public String toString() { return "ExactLocator[redacted]"; }
+    }
+
+    /** One active mint generation and the original manifest-ordered locator sequence. */
+    public record FrozenExactRows(UUID keyGeneration, List<ExactLocator> locators) {
+        public FrozenExactRows {
+            Objects.requireNonNull(keyGeneration);
+            locators = List.copyOf(locators);
+            if (locators.isEmpty() || locators.size() > StageImportManifest.MAX_SOURCES) {
+                throw new IllegalArgumentException("Exact FILE intent requires bounded locators");
+            }
+        }
+        @Override public List<ExactLocator> locators() { return List.copyOf(locators); }
+        @Override public String toString() { return "FrozenExactRows[count=" + locators.size() + "]"; }
+    }
+
     /** Stable child identity is never regenerated on restart. */
     public static String childExecutionId(UUID importId) {
         return UUID.nameUUIDFromBytes(("stage-import-write:" + importId).getBytes(StandardCharsets.UTF_8)).toString();
@@ -101,19 +125,66 @@ public final class StageImportRows {
         return emit(manifest, target, bySource);
     }
 
-    /** Private exact row projection of actual joined evidence supplied by current Stage authority. */
+    /** Private exact row projection from actual joined evidence supplied by current Stage authority. */
     public static Plan exactPlan(StageImportManifest manifest, List<StageImportManifest.JoinedExactCopy> joined,
-                           ManagedFileCapabilitySigner signer, Target target) {
+            ManagedFileCapabilityKeyring keys, Target target) {
         Objects.requireNonNull(manifest);
-        Objects.requireNonNull(signer);
+        Objects.requireNonNull(keys);
         var bySource = new HashMap<String, FileRow>();
         for (var copy : joined) {
             manifest.requireReceipt(copy.receipt());
-            var reference = signer.exactReference(copy.revision());
+            var reference = keys.exactReference(copy.revision());
             var row = FileRow.from(copy.receipt(), reference.uri(), manifest.discoveredAt());
             if (bySource.putIfAbsent(row.sourceSha256(), row) != null) {
                 throw new IllegalArgumentException("Duplicate Stage exact joined source");
             }
+        }
+        return emit(manifest, target, bySource);
+    }
+
+    /** Captures the actual already emitted locator values; does not re-sign or create a child. */
+    public static FrozenExactRows freezeExactRows(Plan emitted, ManagedFileCapabilityKeyring keys) {
+        UUID generation = keys.activeGeneration();
+        var locators = new ArrayList<ExactLocator>();
+        for (var row : emitted.rows()) {
+            var locator = ExactManagedFileReference.parse(row.uri(), row.mimeType(), row.sizeBytes(), row.checksum());
+            if (!generation.equals(locator.keyGeneration())) {
+                throw new IllegalArgumentException("Stage exact row generation differs from active mint");
+            }
+            locators.add(new ExactLocator(row.sourceSha256(), row.uri()));
+        }
+        return new FrozenExactRows(generation, locators);
+    }
+
+    /** Reconstructs the immutable original projection using its retained key, never the active mint key. */
+    public static Plan replayExactPlan(StageImportManifest manifest, List<StageImportManifest.JoinedExactCopy> joined,
+            FrozenExactRows frozen, ManagedFileCapabilityKeyring keys, Target target) {
+        var copies = new HashMap<String, StageImportManifest.JoinedExactCopy>();
+        for (var copy : joined) {
+            manifest.requireReceipt(copy.receipt());
+            if (copies.putIfAbsent(copy.receipt().sourceSha256(), copy) != null) {
+                throw new IllegalArgumentException("Duplicate Stage exact joined source");
+            }
+        }
+        if (copies.size() != manifest.sources().size() || frozen.locators().size() != manifest.sources().size()) {
+            throw new IllegalArgumentException("Stage exact row freeze requires every joined source");
+        }
+        var bySource = new HashMap<String, FileRow>();
+        for (int index = 0; index < manifest.sources().size(); index++) {
+            String source = manifest.sources().get(index).sha256();
+            var locator = frozen.locators().get(index);
+            var copy = copies.get(source);
+            if (!Sha256Digests.equalSha256(source, locator.sourceSha256()) || copy == null) {
+                throw new IllegalArgumentException("Stage exact row freeze differs from immutable source order");
+            }
+            var receipt = copy.receipt();
+            var reference = ExactManagedFileReference.parse(locator.uri(), receipt.mimeType(),
+                    receipt.object().size(), receipt.object().checksum());
+            if (!frozen.keyGeneration().equals(reference.keyGeneration())) {
+                throw new IllegalArgumentException("Stage exact row freeze differs from its key generation");
+            }
+            keys.requireExactReference(reference, copy.revision());
+            bySource.put(source, FileRow.from(receipt, locator.uri(), manifest.discoveredAt()));
         }
         return emit(manifest, target, bySource);
     }

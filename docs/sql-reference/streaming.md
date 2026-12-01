@@ -68,6 +68,11 @@ publication cycle. An empty poll can occur while records are still available.
 If the provider reports an exclusive end below the admitted range end, the batch
 fails before publication and offset acknowledgement. A record at or beyond
 the range end can establish that a compacted interval was traversed.
+MAINTENANCE records the actual range observation with the original write
+intent and compact commit receipt. This retains exact source format,
+record/control/row counts and observed source times through recovery.
+COMBINED Worker receipts currently retain offsets without event-time
+observations; missing event time remains unknown, not the processing clock.
 
 After a role upgrade, stream generations with unresolved
 legacy transactions require reconciliation before they can ingest new offsets.

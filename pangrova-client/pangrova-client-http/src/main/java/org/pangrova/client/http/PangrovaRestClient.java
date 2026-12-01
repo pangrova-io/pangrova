@@ -147,6 +147,11 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
         return postNonIdempotent("/v1/query/submit", request, SubmitQueryResponse.class, selection, idempotencyKey);
     }
 
+    /** Native connector-neutral catalog metadata through this client's existing query/result owner. */
+    public CatalogMetadataClient catalogMetadata() {
+        return new CatalogMetadataClient(this);
+    }
+
     /** Borrows this REST client's owner for the public Stage import lifecycle. */
     public StageImportClient stageImports() {
         return new StageImportClient(new StageImportTransport(routing, executor, responseHandler,

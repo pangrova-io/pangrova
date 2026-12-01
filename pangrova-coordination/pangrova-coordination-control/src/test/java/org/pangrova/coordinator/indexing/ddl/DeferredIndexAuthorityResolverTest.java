@@ -64,7 +64,7 @@ class DeferredIndexAuthorityResolverTest extends ContainerTestBase {
         var plan = VectorGenerationPlanBuilder.build(List.of("lake", "raw", "items"), "embedding",
                 BuiltInCapabilityCatalog.hnswArtifactBuildPlanRef(), BuiltInCapabilityCatalog.hnswArtifactFormat());
         var submission = DurableIndexBuildSubmission.create(new DurableIndexBuildSubmission.Definition(
-                TENANT, "alice", legacyJobId(), previous, TABLE,
+                TENANT, "alice", legacyJobId(), previous, TABLE, "selected-source-fixture",
                 plan, GenerationOutputTypeIds.VECTOR_INDEX, List.of(), List.of(), "0", "s3://warehouse/staging/index-1/0",
                 "index-1-generation-0", new GenerationDispatchSpec.ResourceGrant(4096, 1, 4096, 60_000), NOW));
         builds.createJob(submission.job(), submission.dispatch(), List.of());
@@ -106,7 +106,7 @@ class DeferredIndexAuthorityResolverTest extends ContainerTestBase {
         var plan = VectorGenerationPlanBuilder.build(List.of("lake", "raw", "items"), "embedding",
                 BuiltInCapabilityCatalog.hnswArtifactBuildPlanRef(), BuiltInCapabilityCatalog.hnswArtifactFormat());
         var submission = DurableIndexBuildSubmission.create(new DurableIndexBuildSubmission.Definition(
-                TENANT, "bob", jobId, previous, TABLE, plan, GenerationOutputTypeIds.VECTOR_INDEX,
+                TENANT, "bob", jobId, previous, TABLE, "selected-source-fixture", plan, GenerationOutputTypeIds.VECTOR_INDEX,
                 List.of(), List.of(), "0", "s3://warehouse/staging/index-1/attempt-" + attempt,
                 jobId, new GenerationDispatchSpec.ResourceGrant(4096, 1, 4096, 60_000), NOW));
         builds.createJob(submission.job(), submission.dispatch(), List.of());

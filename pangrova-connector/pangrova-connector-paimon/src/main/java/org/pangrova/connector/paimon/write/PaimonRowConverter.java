@@ -54,7 +54,8 @@ public final class PaimonRowConverter {
         return genericRow;
     }
 
-    int[] columnOrdinals(List<String> columns) {
+    /** Maps original target columns to a caller-owned columnar input. */
+    public int[] columnOrdinals(List<String> columns) {
         int[] ordinals = new int[fields.size()];
         for (int column = 0; column < fields.size(); column++) {
             ordinals[column] = columns.indexOf(fields.get(column).name());
@@ -62,7 +63,8 @@ public final class PaimonRowConverter {
         return ordinals;
     }
 
-    GenericRow convertColumnarRow(ReadableBatch batch, int row, int[] ordinals, RowKind rowKind) {
+    /** Converts one original row without retaining the caller-owned batch. */
+    public GenericRow convertColumnarRow(ReadableBatch batch, int row, int[] ordinals, RowKind rowKind) {
         GenericRow result = new GenericRow(rowKind, fields.size());
         for (int column = 0; column < fields.size(); column++) {
             Object value = ordinals[column] < 0 ? null : batch.value(row, ordinals[column]);

@@ -28,7 +28,6 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.batch.api.page.Page;
-import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
 import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
 import org.pangrova.connector.api.enums.CdcRowKind;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
@@ -37,7 +36,7 @@ import org.pangrova.connector.api.transaction.ConnectorTransactionHandle;
 import org.pangrova.connector.iceberg.handle.IcebergOutputHandleCodec;
 import org.pangrova.connector.iceberg.handle.IcebergOutputTableHandle;
 import org.pangrova.connector.iceberg.write.IcebergPageSinkProvider;
-import org.pangrova.persistence.query.api.commit.CdcSourceIdentity;
+import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
 import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
 import org.pangrova.types.value.TypedRow;
 
@@ -373,15 +372,13 @@ class IcebergCdcPartitionMutationTest {
             String execution, long start, long end) {
         byte[] binding = IcebergCommitHandleFixtures.binding(output);
         var receipt = IcebergWriteReceiptFixtures.receipt();
-        var journalSource = new CdcSourceIdentity("stream", "owner",
-                List.of(new CdcSourceIdentity.OffsetRange("topic", 0, start, end)));
+        var journalSource = new CdcSourceCommitIdentity("stream", "owner",
+                List.of(new CdcSourceCommitIdentity.OffsetRange("topic", 0, start, end)), Optional.empty());
         String fingerprint = WriteCommitFingerprint.compute(new WriteCommitFingerprint.Intent(
                 execution, "cdc-tenant", CATALOG, NAME.toString(), output.writeMode(), output.baseSnapshotId(),
                 binding, SESSION.getUser(), receipt, null, journalSource), fragments);
-        var connectorSource = new CdcSourceCommitIdentity("stream", "owner",
-                List.of(new CdcSourceCommitIdentity.OffsetRange("topic", 0, start, end)));
         return new DistributedWriteCommitContext(execution, "cdc-tenant", output.baseSnapshotId(),
-                binding, fingerprint, SESSION.getUser(), receipt, null, connectorSource);
+                binding, fingerprint, SESSION.getUser(), receipt, null, journalSource);
     }
 
     private static void assertDeleteFilePartitions(Table table, long snapshot, List<DeleteFile> deleteFiles)

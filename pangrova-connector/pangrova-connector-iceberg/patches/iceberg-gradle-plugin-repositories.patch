@@ -1,0 +1,10 @@
+diff --git a/build.gradle b/build.gradle
+--- a/build.gradle
++++ b/build.gradle
+@@ -24,5 +24,6 @@
+ buildscript {
+   repositories {
++    mavenCentral()
+     gradlePluginPortal()
+   }
+   dependencies {

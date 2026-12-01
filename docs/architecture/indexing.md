@@ -378,6 +378,16 @@ of the same physical source. Unknown ownership, missing exact evidence and a
 changed incarnation require explicit authorized rebuild; maintenance does
 not adopt a same-name replacement table or release old ownership.
 
+A Native build captures the exact connector-selected source identity after
+binding the retained snapshot and schema. Its canonical generation dependency
+set carries both the primary FQN/snapshot and the distinct selected-source
+identity. The existing dependency digest follows the job, dispatch and
+publication. Status compares the complete immutable artifact publication to
+the ACTIVE index manifest before comparing this source identity and counting
+validated source allocations; a snapshot-only publication cannot prove
+incarnation or current coverage. This does not establish Worker physical
+artifact health or ANN recall.
+
 A READY Native generation whose source snapshot and validated source inventory
 are unchanged does not schedule a replacement on repeated consistency cycles.
 Forward commits still use connector lineage and file deltas, falling back to a

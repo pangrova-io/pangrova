@@ -117,6 +117,13 @@ final class PaimonSharedObjectFileIO implements FileIO {
                 null, file, config, Mode.STAGED);
     }
 
+    void admitIssued(PaimonAppendAuthority.IssuedObject original) throws IOException {
+        if (stage == null) throw new IllegalStateException("Not an original Paimon SDK staging view");
+        try (Lease ignored = acquire()) {
+            stage.admitIssued(original);
+        }
+    }
+
     PaimonRetainedObjects freezeStagedMembers() throws IOException {
         if (stage == null) throw new IllegalStateException("Not an original Paimon SDK staging view");
         try (Lease ignored = acquire()) {

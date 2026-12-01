@@ -1,5 +1,6 @@
 package org.pangrova.client.jdbc;
 
+import org.pangrova.common.client.metadata.MetadataNamePattern;
 import org.pangrova.common.client.metadata.MetadataTableIdentifier;
 import org.pangrova.common.client.metadata.MetadataColumnInfo;
 import org.pangrova.client.http.PangrovaRestClient;
@@ -12,8 +13,8 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
-import java.util.Comparator;
 import java.util.regex.Pattern;
+import java.util.Comparator;
 
 /**
  * Builds the ResultSet payloads returned by {@link PangrovaDatabaseMetaData}
@@ -65,9 +66,10 @@ final class MetadataResultSets {
     static ResultSet schemas(PangrovaRestClient restClient, String catalog, String schemaPattern) throws SQLException {
         try {
             List<Object[]> rows = new ArrayList<>();
+            var filter = MetadataNamePattern.compile(schemaPattern);
             for (String cat : catalogsToSearch(restClient, catalog)) {
                 for (String schema : restClient.listSchemas(cat)) {
-                    if (matchesPattern(schema, schemaPattern)) rows.add(new Object[]{schema, cat});
+                    if (filter.matches(schema)) rows.add(new Object[]{schema, cat});
                 }
             }
             rows.sort(Comparator.comparing((Object[] row) -> (String) row[1]).thenComparing(row -> (String) row[0]));
@@ -85,8 +87,9 @@ final class MetadataResultSets {
         }
         try {
             List<Object[]> rows = new ArrayList<>();
+            var filters = new NameFilters(schemaPattern, tableNamePattern, null);
             for (String cat : catalogsToSearch(restClient, catalog)) {
-                addTableRows(rows, restClient, cat, schemaPattern, tableNamePattern);
+                addTableRows(rows, restClient, cat, filters);
             }
             return new StaticResultSet(TABLE_COLUMNS, TABLE_TYPES, rows);
         } catch (Exception e) {
@@ -99,8 +102,9 @@ final class MetadataResultSets {
                              String tableNamePattern, String columnNamePattern) throws SQLException {
         try {
             List<Object[]> rows = new ArrayList<>();
+            var filters = new NameFilters(schemaPattern, tableNamePattern, columnNamePattern);
             for (String cat : catalogsToSearch(restClient, catalog)) {
-                addColumnRows(rows, restClient, cat, schemaPattern, tableNamePattern, columnNamePattern);
+                addColumnRows(rows, restClient, cat, filters);
             }
             return new StaticResultSet(COLUMN_COLUMNS, COLUMN_TYPES, rows);
         } catch (Exception e) {
@@ -164,57 +168,53 @@ final class MetadataResultSets {
     }
 
     private static void addTableRows(List<Object[]> rows, PangrovaRestClient restClient, String cat,
-                                     String schemaPattern, String tableNamePattern) {
+                                     NameFilters filters) {
         for (var table : tablesInCatalog(restClient, cat)) {
-            addTableRow(rows, table, cat, schemaPattern, tableNamePattern);
+            addTableRow(rows, table, cat, filters);
         }
     }
 
     private static void addTableRow(List<Object[]> rows, MetadataTableIdentifier table,
-                                    String cat, String schemaPattern, String tableNamePattern) {
-        if (!matchesPattern(table.name(), tableNamePattern)) {
+                                    String cat, NameFilters filters) {
+        if (!filters.table().matches(table.name())) {
             return;
         }
         String schema = schemaOf(table);
-        if (!matchesPattern(schema, schemaPattern)) {
+        if (!filters.schema().matches(schema)) {
             return;
         }
         rows.add(new Object[]{cat, schema, table.name(), "TABLE", "", null, null, null, null, null});
     }
 
     private static void addColumnRows(List<Object[]> rows, PangrovaRestClient restClient, String cat,
-                                      String schemaPattern, String tableNamePattern,
-                                      String columnNamePattern) {
+                                      NameFilters filters) {
         for (var table : tablesInCatalog(restClient, cat)) {
-            addTableColumnRows(rows, restClient, table, cat,
-                    schemaPattern, tableNamePattern, columnNamePattern);
+            addTableColumnRows(rows, restClient, table, cat, filters);
         }
     }
 
     private static void addTableColumnRows(List<Object[]> rows, PangrovaRestClient restClient,
-                                           MetadataTableIdentifier table, String cat,
-                                           String schemaPattern, String tableNamePattern,
-                                           String columnNamePattern) {
-        if (!matchesPattern(table.name(), tableNamePattern)) {
+                                           MetadataTableIdentifier table, String cat, NameFilters filters) {
+        if (!filters.table().matches(table.name())) {
             return;
         }
         String schema = schemaOf(table);
-        if (!matchesPattern(schema, schemaPattern)) {
+        if (!filters.schema().matches(schema)) {
             return;
         }
         // Load table metadata to get columns
         var tableInfo = restClient.loadTableMetadata(table.namespace(), table.name());
-        appendColumnRows(rows, tableInfo.columns(), cat, schema, table.name(), columnNamePattern);
+        appendColumnRows(rows, tableInfo.columns(), cat, schema, table.name(), filters.column());
     }
 
     private static void appendColumnRows(List<Object[]> rows,
                                          List<MetadataColumnInfo> columns,
                                          String cat, String schema, String tableName,
-                                         String columnNamePattern) {
+                                         MetadataNamePattern columnNamePattern) {
         int position = 1;
         for (var col : columns) {
             int ordinal = position++;
-            if (!matchesPattern(col.name(), columnNamePattern)) {
+            if (!columnNamePattern.matches(col.name())) {
                 continue;
             }
             int sqlType = mapToSqlType(col.type());
@@ -246,27 +246,11 @@ final class MetadataResultSets {
                 .thenComparing(MetadataTableIdentifier::name)).toList();
     }
 
-    private static boolean matchesPattern(String value, String pattern) {
-        if (pattern == null) return true;
-        var expression = new StringBuilder();
-        boolean escaped = false;
-        for (int codePoint : pattern.codePoints().toArray()) {
-            String literal = new String(Character.toChars(codePoint));
-            if (escaped) {
-                expression.append(Pattern.quote(literal));
-                escaped = false;
-            } else if (codePoint == '\\') {
-                escaped = true;
-            } else if (codePoint == '%') {
-                expression.append("(?s:.*)");
-            } else if (codePoint == '_') {
-                expression.append("(?s:.)");
-            } else {
-                expression.append(Pattern.quote(literal));
-            }
+    private record NameFilters(MetadataNamePattern schema, MetadataNamePattern table, MetadataNamePattern column) {
+        NameFilters(String schemaPattern, String tablePattern, String columnPattern) {
+            this(MetadataNamePattern.compile(schemaPattern), MetadataNamePattern.compile(tablePattern),
+                    MetadataNamePattern.compile(columnPattern));
         }
-        if (escaped) expression.append(Pattern.quote("\\"));
-        return value.matches(expression.toString());
     }
 
     private static int mapToSqlType(String pangrovaType) {

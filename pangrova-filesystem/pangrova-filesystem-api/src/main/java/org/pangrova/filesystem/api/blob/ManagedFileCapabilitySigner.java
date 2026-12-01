@@ -9,6 +9,7 @@ import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.HexFormat;
+import java.util.UUID;
 
 /** Shared Worker-local capability signer for governed FILE references; not a source authorization port. */
 @Internal
@@ -73,7 +74,7 @@ public final class ManagedFileCapabilitySigner implements AutoCloseable {
     }
 
     /** Mints a distinct logical exact reference only after the caller proves the selected retained publication. */
-    public synchronized ExactManagedFileReference exactReference(ManagedFileRevision selected) {
+    synchronized ExactManagedFileReference exactReference(UUID generation, ManagedFileRevision selected) {
         if (destroyed) throw new IllegalStateException("FILE capability signer is closed");
         var object = selected.object();
         var revision = selected.revision();
@@ -82,6 +83,7 @@ public final class ManagedFileCapabilitySigner implements AutoCloseable {
             Mac mac = Sha256Digests.hmacSha256(tenantKey);
             update(mac, object.tenantScope());
             update(mac, selected.publicationId().toString());
+            update(mac, generation.toString());
             update(mac, selected.mimeType());
             update(mac, Long.toString(object.size()));
             update(mac, object.checksum());
@@ -89,7 +91,7 @@ public final class ManagedFileCapabilitySigner implements AutoCloseable {
             update(mac, revision.scopeSha256());
             update(mac, revision.objectKey());
             update(mac, revision.versionId());
-            return new ExactManagedFileReference(selected.publicationId(), object, selected.mimeType(),
+            return new ExactManagedFileReference(selected.publicationId(), generation, object, selected.mimeType(),
                     HexFormat.of().formatHex(mac.doFinal()));
         } finally {
             Arrays.fill(tenantKey, (byte) 0);
@@ -97,8 +99,8 @@ public final class ManagedFileCapabilitySigner implements AutoCloseable {
     }
 
     /** Checks that the opaque reference denotes exactly the currently authorized selected FILE revision. */
-    public synchronized void requireExactReference(ExactManagedFileReference reference, ManagedFileRevision selected) {
-        var expected = exactReference(selected);
+    synchronized void requireExactReference(ExactManagedFileReference reference, ManagedFileRevision selected) {
+        var expected = exactReference(reference.keyGeneration(), selected);
         if (!expected.publicationId().equals(reference.publicationId()) || !expected.object().equals(reference.object())
                 || !expected.mimeType().equals(reference.mimeType())
                 || !MessageDigest.isEqual(expected.capability().getBytes(StandardCharsets.US_ASCII),

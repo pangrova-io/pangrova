@@ -863,3 +863,48 @@ for exact phase/field semantics and the qualification boundary.
 | `SSL handshake failed` | Wrong trust roots, missing client certificate, or hostname mismatch | REST HTTPS uses `sslTrustStore`/`sslTrustStorePassword`; result transport uses independent PEM `ResultTransportSecurity` trust roots and a paired client certificate/key for mutual TLS |
 | Slow first query | Possible JVM warmup, cold caches, Native initialization, or storage latency | Inspect the query profile and logs; do not assume subsequent queries will be faster |
 | `Query not found` after submit | Query was removed or results are no longer available | Inspect query status and result authorization deadline; Worker terminal retention does not extend either |
+
+
+## Java native catalog metadata
+
+The Java HTTP SDK exposes connector-neutral native SQL catalog queries through
+`client.catalogMetadata()`. This is distinct from the open-catalog REST
+interop API. Results follow the submitting identity and existing SQL authority;
+there is no additional provider routing or credential handling.
+
+```java
+try (var tables = client.catalogMetadata().listTables(
+        List.of("lake"), "raw%", "%", Duration.ofSeconds(30))) {
+    while (tables.next()) {
+        var table = tables.row();
+        System.out.println(table.namespace() + "." + table.name());
+    }
+    // Complete only after all observed child queries consumed results and drained.
+    if (!tables.complete()) throw new IllegalStateException("Incomplete catalog listing");
+}
+```
+
+Use `listCatalogs`, `listSchemas`, `listTables`, `describeTable`,
+`describeTableExtended`, `listColumns`, and `describeCatalog` for typed native
+metadata. Name patterns use case-sensitive JDBC percent, underscore, and
+backslash-escape semantics. Names and rows retain their actual native query
+identity and order. Extended column metadata includes nullable MANAGED or
+EXTERNAL FILE ownership; it does not fabricate a declaration for ordinary
+columns.
+
+Single-query metadata cursors yield detached typed rows within the underlying
+bounded Flight transport. EOF is not success until the actual terminal query
+status is FINISHED. `completion()` retains that evidence; `awaitDrained()`
+requires actual physical drain within the original observation budget.
+Closing an abandoned owned metadata cursor releases its Flight stream and
+requests query cancellation once; an uncertain outcome is not replayed or
+reported as drained. Detached query-job control remains separately explicit.
+
+Catalog-wide table listing builds only a bounded unique schema-name manifest
+(defaults: at most 4096 names and 16 MiB of UTF-8 names; callers may lower the
+limits with `TableScanOptions`). It consumes and actually drains the schema
+query before issuing any table query, then processes table queries sequentially
+with actual drain between them. No two query slots are required, no spill is
+hidden, and table rows are not buffered as a complete list. Exceeding the
+manifest bound fails explicitly; select an exact schema instead. This is live
+metadata traversal, not a cross-query snapshot.

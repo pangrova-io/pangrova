@@ -1,11 +1,12 @@
 package org.pangrova.coordinator.streaming;
 
+import org.pangrova.connector.api.commit.CdcCommitEventTimeEvidence.RangeEvidence;
 import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.commit.WriteAuthorizationReceipt;
 import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
-import org.pangrova.persistence.query.api.commit.CdcSourceIdentity;
+import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
 import org.pangrova.protocol.v2.ConnectorWriteBinding;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
 import org.pangrova.protocol.v2.SecurityContext;
@@ -23,6 +24,7 @@ import java.time.Instant;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.OptionalLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -81,13 +83,24 @@ class CdcTaskPlannerTest {
         var source = plan.sourceIdentity(stream());
         assertThat(source.sourceEpoch()).isEqualTo("checkpoint-1");
         assertThat(source.ranges()).containsExactly(
-                new CdcSourceIdentity.OffsetRange("orders", 0, 4, 6),
-                new CdcSourceIdentity.OffsetRange("orders", 0, 6, 8),
-                new CdcSourceIdentity.OffsetRange("orders", 0, 8, 10),
-                new CdcSourceIdentity.OffsetRange("orders", 1, 8, 10),
-                new CdcSourceIdentity.OffsetRange("orders", 1, 10, 12));
+                new CdcSourceCommitIdentity.OffsetRange("orders", 0, 4, 6),
+                new CdcSourceCommitIdentity.OffsetRange("orders", 0, 6, 8),
+                new CdcSourceCommitIdentity.OffsetRange("orders", 0, 8, 10),
+                new CdcSourceCommitIdentity.OffsetRange("orders", 1, 8, 10),
+                new CdcSourceCommitIdentity.OffsetRange("orders", 1, 10, 12));
         assertThat(plan.acknowledgedOffsets(source)).isEqualTo(plan.endOffsets())
                 .containsExactlyInAnyOrderEntriesOf(Map.of(first, 10L, second, 12L));
+        // Actual local observations may complete in any task order but must cover every original range.
+        var observed = source.ranges().stream().map(range -> new RangeEvidence(
+                range, 0, 0, 0, 0, Optional.empty(), Optional.empty())).toList();
+        var reordered = new java.util.ArrayList<>(observed);
+        java.util.Collections.reverse(reordered);
+        var observedSource = plan.sourceWithEventTime(stream(), reordered);
+        assertThat(observedSource.ranges()).isEqualTo(source.ranges());
+        assertThat(observedSource.eventTimeEvidence().orElseThrow().ranges()).hasSize(observed.size());
+        assertThat(plan.acknowledgedOffsets(observedSource)).isEqualTo(plan.endOffsets());
+        assertThatThrownBy(() -> plan.sourceWithEventTime(stream(), observed.subList(1, observed.size())))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("range membership");
         var replacement = stream().withReacquisition("replacement");
         assertThat(replacement.checkpointId()).isEqualTo(source.sourceEpoch());
         assertThatThrownBy(() -> plan.sourceIdentity(replacement))

@@ -7,7 +7,7 @@ import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.connector.api.session.ConnectorSession;
-import org.pangrova.persistence.query.api.commit.CdcSourceIdentity;
+import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
 import org.pangrova.protocol.v2.ConnectorWriteBinding;
 import org.pangrova.protocol.v2.WriteOutputBinding;
 import org.pangrova.streaming.api.checkpoint.StreamState;
@@ -24,8 +24,8 @@ class CdcWriteIntentFactoryTest {
 
     @Test
     void bindsFragmentsAndSourceIntoTheDurableIntent() {
-        var source = new CdcSourceIdentity("stream", "checkpoint-1", List.of(
-                new CdcSourceIdentity.OffsetRange("orders", 0, 10, 20)));
+        var source = new CdcSourceCommitIdentity("stream", "checkpoint-1", List.of(
+                new CdcSourceCommitIdentity.OffsetRange("orders", 0, 10, 20)), Optional.empty());
         var intent = CdcWriteIntentFactory.create(
                 "q-cdc", stream(), new Session(), plan(), source,
                 List.of(new byte[]{3}, new byte[]{4}), 42L, 1_000L,

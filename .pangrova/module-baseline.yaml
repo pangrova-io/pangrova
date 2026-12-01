@@ -1290,6 +1290,7 @@ artifacts:
     path: pangrova-file
     mainPackages:
       - org.pangrova.file.access
+      - org.pangrova.file.api
       - org.pangrova.file.api.access
       - org.pangrova.file.api.authority
       - org.pangrova.file.api.copy
@@ -1316,6 +1317,7 @@ artifacts:
         - pangrova-security-api
     exportedPackages:
       - org.pangrova.file.access
+      - org.pangrova.file.api
       - org.pangrova.file.api.access
       - org.pangrova.file.api.authority
       - org.pangrova.file.api.copy
@@ -5114,6 +5116,7 @@ artifacts:
       pangrova-security-auth-oauth2: test
       pangrova-security-codec: test
       pangrova-security-policy-builtin: test
+      pangrova-security-secret-file: test
       pangrova-security-secrets: test
       pangrova-server-coordinator: test
       pangrova-server-worker: test
@@ -5219,6 +5222,7 @@ artifacts:
         - pangrova-security-auth-oauth2
         - pangrova-security-codec
         - pangrova-security-policy-builtin
+        - pangrova-security-secret-file
         - pangrova-security-secrets
         - pangrova-server-coordinator
         - pangrova-shuffle-api

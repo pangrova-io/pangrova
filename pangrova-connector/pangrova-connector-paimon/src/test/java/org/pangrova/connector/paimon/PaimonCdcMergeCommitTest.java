@@ -1,6 +1,8 @@
 package org.pangrova.connector.paimon;
 
 import org.junit.jupiter.api.Test;
+import org.pangrova.connector.api.commit.CdcCommitEventTimeEvidence;
+import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
 import org.pangrova.connector.api.enums.CdcRowKind;
 import org.pangrova.connector.api.data.ConnectorCdcPageSink;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
@@ -10,7 +12,9 @@ import org.pangrova.connector.paimon.write.PaimonPageSinkProvider;
 import org.pangrova.testfixtures.tableformat.PaimonCommitFixture;
 import org.pangrova.types.value.TypedRow;
 
+import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -47,7 +51,18 @@ class PaimonCdcMergeCommitTest extends PaimonDeleteFixture {
         }
 
         assertThat(readRows()).containsExactlyInAnyOrder(original, survivor);
-        PaimonCommitFixture.finish(metadata, SESSION, output, List.of(fragment));
+        var range = new CdcSourceCommitIdentity.OffsetRange("orders", 0, 3, 4);
+        var sourceTime = Instant.ofEpochSecond(1700000000L, 123456789);
+        var evidence = new CdcCommitEventTimeEvidence("canal-json", List.of(
+                new CdcCommitEventTimeEvidence.RangeEvidence(range, 1, 0, 1, 0,
+                        Optional.of(sourceTime), Optional.of(sourceTime))));
+        var source = new CdcSourceCommitIdentity("orders", "checkpoint", List.of(range), Optional.of(evidence));
+        var context = PaimonCommitFixture.context(metadata, SESSION, output, List.of(fragment), source);
+        metadata.finishDistributedWrite(SESSION, output, List.of(fragment), context);
+
+        long published = snapshotId();
+        metadata.finishDistributedWrite(SESSION, output, List.of(fragment), context);
+        assertThat(snapshotId()).isEqualTo(published);
 
         assertThat(readRows()).containsExactlyInAnyOrder(updated, survivor);
     }

@@ -3,8 +3,6 @@
 set -euo pipefail
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 cache=${QUALIFY_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/pangrova-oss-range-qualification}
-sdk="$cache/oss-sdk-1.10.1"
-sha=c42600fb0b2057494ae3b77b93afeff42dfba0a4
 case "$(uname -s)" in Linux) ;; *) echo "Linux is required (ru_maxrss units and compiler flags)" >&2; exit 2;; esac
 mkdir -p "$cache"
 worker=$(cd -- "$here/../.." && pwd)
@@ -13,15 +11,10 @@ worker=$(cd -- "$here/../.." && pwd)
     "$here/lease_open.cc" "$worker/src/engine/resource/TaskObjectReadBudget.cpp" \
     -pthread -o "$cache/lease-open-probe"
 "$cache/lease-open-probe"
-if [[ ! -d "$sdk/.git" ]]; then
-  git clone --depth=1 --branch 1.10.1 https://github.com/aliyun/aliyun-oss-cpp-sdk.git "$sdk"
-fi
-[[ "$(git -C "$sdk" rev-parse HEAD)" == "$sha" ]] || { echo "wrong SDK checkout" >&2; exit 1; }
-# Upstream CMake writes its generated Config.h *into* the source path. Recreate
-# the exact committed tree separately; never compile the potentially dirty checkout.
+bash "$here/prepare-sdk.sh" "$cache"
+mapfile -t pin < "$here/sdk-source.lock"
+sha="${pin[1]}"
 source="$cache/source-$sha"
-mkdir -p "$source"
-git -C "$sdk" archive "$sha" | tar -x -C "$source"
 cmake=${CMAKE_BIN:-cmake}
 build="$cache/build-$sha"
 "$cmake" -S "$source" -B "$build" -G Ninja "-DCMAKE_MAKE_PROGRAM=${NINJA_BIN:-ninja}" \

@@ -481,11 +481,26 @@ official pinned Lance SDK's written and reopened five-field struct. This
 local format oracle does not provide a Pangrova accepted snapshot or child
 write receipt.
 
-Prior to public exact child activation, the existing durable child intent
-must freeze its exact emitted locator identities and signer generation;
-recomputing a different locator after actual signer rotation is not an
-acceptable replay. The private projection does not grant a child write,
-claim table membership, or change any reader/GC lifecycle.
+V216 freezes the exact emitted locator sequence and its generation in the
+original immutable child-intent table. It does so only for a complete
+positive joined source set under current private authority. The shared
+storage capability registry owns external cluster secret references, one
+active mint generation and explicitly retained verification generations.
+An opaque exact FILE locator includes the generation identity, never a
+secret or provider route. A legitimate successor owner can reconstruct the
+identical frozen row plan under a new active generation by verifying the old
+explicit retained generation, not reminting the locator. If that generation
+is unavailable, the original intent remains held; no replay or new provider
+I/O follows. The exact private intent remains excluded from ordinary
+scheduler state and actual query/redo/publication admission.
+
+Key generations must remain available for verification until their durable
+reference and live-reader lifecycle is positively resolved. V216 does not
+automatically retire keys or release roots. Existing public governed-content
+minting remains its current contract. The private storage registry is a
+qualification component, not a newly registered public child or provider
+route; production composition, accepted table membership and current query
+reader authority remain separate requirements.
 
 ### Semantic FILE declarations across formats
 

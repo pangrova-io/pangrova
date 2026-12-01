@@ -260,3 +260,22 @@ governed FILE receipt joined or enabling child writes or physical GC.
 V215 atomically enrolls the exclusive empty Paimon root and exact SDK-authored
 immutable initial schema URI, bytes and digest. Accepted membership must retain
 that declaration.
+
+V216 allows only the private exact Stage row intent to freeze one explicit
+signer generation and ordered opaque locators in the original immutable
+child-intent row. It requires all original V214 successful witness identities and
+no unresolved copy or child. The governed entry guard and actual child admission
+gate remain closed for this private mode. No key material, accepted snapshot,
+query/write receipt or physical reclamation is introduced.
+
+V217 adopts an acknowledged Paimon Worker object only from its exact durable
+original issuance and matching append parent, owner and physical target.
+The existing reserved submission lifecycle remains separate; earlier receipts
+are preserved without inventing issued events. No public Native route or
+physical deletion authority is enabled.
+
+V218 binds actual complete CDC range event-time evidence to the original
+write journal and compact outcome. It preserves immutable source format,
+exact range membership, record/control/row counts and nanosecond extrema;
+absent evidence is unknown, with no backfill. These observations do not
+establish a watermark.

@@ -106,14 +106,17 @@ form appends a typed, read-only observation:
 | `coverage_status` | `COMPLETE`, `PARTIAL`, `INCONSISTENT`, or `UNKNOWN` |
 | `published_source_objects` | Observed published mapping or durable Native source-allocation count |
 | `current_files` | Complete selected physical file inventory count when proven |
-| `covered_files` | Current physical files with exact selected scalar mappings |
-| `coverage_ratio` | Fraction of current files with mappings; 1 only for proven complete/empty coverage |
+| `covered_files` | Current physical files with exact scalar mappings or validated Native source allocations |
+| `coverage_ratio` | Fraction of current files covered; 1 only for proven complete/empty coverage |
 
-Status never changes a descriptor or submits a build. Current scalar coverage
+Status never changes a descriptor or submits a build. Current coverage
 requires the same ACTIVE generation, selected source incarnation, snapshot and
-indexed schema plus the complete connector inventory. Legacy writers, source
-drift, missing evidence and Native publications without a comparable selected
-source identity leave current coverage unknown. Publication aggregate or
+indexed schema plus the complete connector inventory. Native generations keep
+the source FQN and a separate canonical selected-source dependency. Status
+matches that dependency in the immutable artifact publication to the ACTIVE
+index manifest and counts validated source allocations, not physical output
+roles. A snapshot-only publication, legacy scalar writer, source drift or
+missing evidence leaves current coverage unknown. Publication aggregate or
 unexpected-path inconsistencies are not reported as complete coverage.
 Unknown counts/ratios are SQL NULL, never a fabricated zero or one.
 

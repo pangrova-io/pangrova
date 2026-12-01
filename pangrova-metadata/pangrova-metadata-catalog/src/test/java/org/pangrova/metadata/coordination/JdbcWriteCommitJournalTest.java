@@ -4,7 +4,7 @@ import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
 import org.pangrova.persistence.query.postgresql.transaction.JdbcObservedWriteStaging;
 import org.pangrova.persistence.query.api.exception.JournalWriteException;
-import org.pangrova.persistence.query.api.commit.CdcSourceIdentity;
+import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
 import org.junit.jupiter.api.BeforeEach;
@@ -159,9 +159,9 @@ class JdbcWriteCommitJournalTest extends ContainerTestBase {
 
     @Test
     void cdcSourceIdentityRoundTripsAndIsImmutable() throws SQLException {
-        CdcSourceIdentity source = new CdcSourceIdentity("stream-orders", "epoch-7",
-                List.of(new CdcSourceIdentity.OffsetRange("orders", 1, 40, 50),
-                        new CdcSourceIdentity.OffsetRange("orders", 0, 10, 20)));
+        CdcSourceCommitIdentity source = new CdcSourceCommitIdentity("stream-orders", "epoch-7",
+                List.of(new CdcSourceCommitIdentity.OffsetRange("orders", 1, 40, 50),
+                        new CdcSourceCommitIdentity.OffsetRange("orders", 0, 10, 20)), Optional.empty());
         WriteCommitEntry entry = cdcEntry(source);
 
         journal.recordIntent(entry);
@@ -169,8 +169,8 @@ class JdbcWriteCommitJournalTest extends ContainerTestBase {
 
         assertThat(reloaded.cdcSource()).isEqualTo(source);
         assertThat(reloaded.cdcSource().ranges()).containsExactly(
-                new CdcSourceIdentity.OffsetRange("orders", 0, 10, 20),
-                new CdcSourceIdentity.OffsetRange("orders", 1, 40, 50));
+                new CdcSourceCommitIdentity.OffsetRange("orders", 0, 10, 20),
+                new CdcSourceCommitIdentity.OffsetRange("orders", 1, 40, 50));
         assertThat(journal.replayPendingEntries(Set.of(entry.queryId()))).singleElement()
                 .extracting(WriteCommitEntry::cdcSource).isEqualTo(source);
 
@@ -186,8 +186,8 @@ class JdbcWriteCommitJournalTest extends ContainerTestBase {
 
     @Test
     void cdcSourceIdentityRequiresACompleteRangeArray() {
-        CdcSourceIdentity source = new CdcSourceIdentity("stream-orders", "epoch-7",
-                List.of(new CdcSourceIdentity.OffsetRange("orders", 0, 10, 20)));
+        CdcSourceCommitIdentity source = new CdcSourceCommitIdentity("stream-orders", "epoch-7",
+                List.of(new CdcSourceCommitIdentity.OffsetRange("orders", 0, 10, 20)), Optional.empty());
         WriteCommitEntry entry = cdcEntry(source);
         journal.recordIntent(entry);
 
@@ -550,7 +550,7 @@ class JdbcWriteCommitJournalTest extends ContainerTestBase {
         assertThat(journal.getEntry("does-not-exist")).isEmpty();
     }
 
-    private static WriteCommitEntry cdcEntry(CdcSourceIdentity source) {
+    private static WriteCommitEntry cdcEntry(CdcSourceCommitIdentity source) {
         List<byte[]> fragments = List.of(new byte[]{1, 2, 3});
         String fingerprint = WriteCommitFingerprint.compute(
                 new WriteCommitFingerprint.Intent("q-cdc", "tenant-a", "iceberg", "analytics.events",

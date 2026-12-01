@@ -4,7 +4,7 @@ import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.commit.WriteAuthorizationReceipt;
 import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
-import org.pangrova.persistence.query.api.commit.CdcSourceIdentity;
+import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
@@ -12,15 +12,16 @@ import org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJour
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class CdcWriteCommitCoordinatorTest {
 
-    private static final CdcSourceIdentity SOURCE = new CdcSourceIdentity(
+    private static final CdcSourceCommitIdentity SOURCE = new CdcSourceCommitIdentity(
             "stream-1", "epoch-1",
-            List.of(new CdcSourceIdentity.OffsetRange("orders", 0, 10, 20)));
+            List.of(new CdcSourceCommitIdentity.OffsetRange("orders", 0, 10, 20)), Optional.empty());
 
     @Test
     void publishesThenMarksCommittedThenAcknowledgesTheSource() {
@@ -74,8 +75,8 @@ class CdcWriteCommitCoordinatorTest {
         int[] acks = {0};
         var coordinator = new CdcWriteCommitCoordinator(journal, ignored -> {}, (source, fingerprint) -> acks[0]++);
         coordinator.commit(intent());
-        var next = new CdcSourceIdentity("stream-1", "epoch-1",
-                List.of(new CdcSourceIdentity.OffsetRange("orders", 0, 20, 30)));
+        var next = new CdcSourceCommitIdentity("stream-1", "epoch-1",
+                List.of(new CdcSourceCommitIdentity.OffsetRange("orders", 0, 20, 30)), Optional.empty());
         assertThatThrownBy(() -> coordinator.commit(intent(next)))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("Conflicting write commit intent");
         assertThat(acks[0]).isOne();
@@ -85,7 +86,7 @@ class CdcWriteCommitCoordinatorTest {
         return intent(SOURCE);
     }
 
-    private static WriteCommitEntry intent(CdcSourceIdentity source) {
+    private static WriteCommitEntry intent(CdcSourceCommitIdentity source) {
         var receipt = new WriteAuthorizationReceipt(new byte[]{1},
                 new WriteDeclarationSnapshot(
                         new QualifiedTableName("catalog", "schema", "target"),

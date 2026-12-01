@@ -33,8 +33,8 @@ record DurableIndexBuildSubmission(
         String sourceId = String.join(".",
                 definition.table().catalog(), definition.table().schema(),
                 definition.table().table());
-        GenerationDependencySet dependencies = GenerationDependencySet.sourceSnapshot(
-                sourceId, definition.descriptor().buildSnapshotId());
+        GenerationDependencySet dependencies = GenerationDependencySet.selectedSourceSnapshot(
+                sourceId, definition.descriptor().buildSnapshotId(), definition.selectedSourceIdentity());
         ArtifactWriteBinding output = outputBinding(
                 definition, sourceId, dependencies);
         OperatorBinding binding = OperatorBinding.newBuilder()
@@ -76,10 +76,9 @@ record DurableIndexBuildSubmission(
                 .setRowLocator(definition.plan().rowLocator())
                 .setExecutionKind(org.pangrova.protocol.v2.ArtifactExecutionKind
                         .ARTIFACT_EXECUTION_KIND_BUILD)
-                .addDependencies(ArtifactDependency.newBuilder()
-                        .setKind("SOURCE_SNAPSHOT")
-                        .setId(sourceId)
-                        .setVersion(definition.descriptor().buildSnapshotId()))
+                .addAllDependencies(dependencies.dependencies().stream().map(dependency ->
+                        ArtifactDependency.newBuilder().setKind(dependency.kind()).setId(dependency.id())
+                                .setVersion(dependency.version()).build()).toList())
                 .setDependencySetChecksum(Checksum.newBuilder()
                         .setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
                         .setDigest(ByteString.copyFrom(
@@ -128,6 +127,7 @@ record DurableIndexBuildSubmission(
             String jobId,
             IndexDescriptor descriptor,
             QualifiedTableName table,
+            String selectedSourceIdentity,
             GenerationPlan plan,
             String artifactType,
             List<NamedValue> buildProperties,

@@ -1,5 +1,8 @@
 package org.pangrova.persistence.query.api.commit;
 
+import org.pangrova.connector.api.commit.CdcCommitEventTimeEvidence;
+
+import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
 import org.pangrova.common.crypto.Sha256Digests;
 
 import org.pangrova.connector.api.commit.WriteAuthorizationReceipt;
@@ -11,6 +14,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
@@ -22,6 +26,7 @@ public final class WriteCommitFingerprint {
 
     private static final String CONTRACT_VERSION = "pangrova-distributed-write-v4";
     private static final String CDC_CONTRACT_VERSION = "pangrova-distributed-write-v5-cdc";
+    private static final String CDC_EVENT_TIME_VERSION = "pangrova-distributed-write-v6-cdc-event-time";
 
     private WriteCommitFingerprint() {
     }
@@ -51,8 +56,8 @@ public final class WriteCommitFingerprint {
         try {
             ByteArrayOutputStream bytes = new ByteArrayOutputStream();
             try (DataOutputStream out = new DataOutputStream(bytes)) {
-                CdcSourceIdentity cdcSource = intent.cdcSource();
-                writeString(out, cdcSource == null ? CONTRACT_VERSION : CDC_CONTRACT_VERSION);
+                CdcSourceCommitIdentity cdcSource = intent.cdcSource();
+                writeString(out, contractVersion(cdcSource));
                 writeString(out, intent.executionId());
                 writeString(out, intent.tenantId());
                 writeString(out, intent.catalogName());
@@ -78,11 +83,14 @@ public final class WriteCommitFingerprint {
                     writeString(out, cdcSource.streamId());
                     writeString(out, cdcSource.sourceEpoch());
                     out.writeInt(cdcSource.ranges().size());
-                    for (CdcSourceIdentity.OffsetRange range : cdcSource.ranges()) {
+                    for (CdcSourceCommitIdentity.OffsetRange range : cdcSource.ranges()) {
                         writeString(out, range.topic());
                         out.writeInt(range.partition());
                         out.writeLong(range.startOffset());
                         out.writeLong(range.endOffset());
+                    }
+                    if (cdcSource.eventTimeEvidence().isPresent()) {
+                        writeCdcEventTime(out, cdcSource.eventTimeEvidence().orElseThrow());
                     }
                 }
                 out.writeInt(fragmentDigests.size());
@@ -100,7 +108,7 @@ public final class WriteCommitFingerprint {
     public record Intent(String executionId, String tenantId, String catalogName, String tableName,
                          String writeMode, long baseSnapshotId, byte[] writeOutputBinding,
                          String principal, WriteAuthorizationReceipt authorizationReceipt,
-                         CopyFileCommitClaim copyFile, CdcSourceIdentity cdcSource) {
+                         CopyFileCommitClaim copyFile, CdcSourceCommitIdentity cdcSource) {
 
         /** Ordinary non-CDC intent. */
         public Intent(String executionId, String tenantId, String catalogName, String tableName,
@@ -122,6 +130,35 @@ public final class WriteCommitFingerprint {
         @Override
         public byte[] writeOutputBinding() { return writeOutputBinding.clone(); }
 
+    }
+
+    private static String contractVersion(CdcSourceCommitIdentity source) {
+        if (source == null) {
+            return CONTRACT_VERSION;
+        }
+        return source.eventTimeEvidence().isPresent() ? CDC_EVENT_TIME_VERSION : CDC_CONTRACT_VERSION;
+    }
+
+    private static void writeCdcEventTime(DataOutputStream output, CdcCommitEventTimeEvidence evidence)
+            throws IOException {
+        writeString(output, evidence.sourceFormat());
+        // Evidence membership is exactly the already encoded canonical range list.
+        for (var range : evidence.ranges()) {
+            output.writeLong(range.consumedRecords());
+            output.writeLong(range.controlRecords());
+            output.writeLong(range.decodedEnvelopes());
+            output.writeLong(range.missingEventTimes());
+            output.writeBoolean(range.earliest().isPresent());
+            if (range.earliest().isPresent()) {
+                writeInstant(output, range.earliest().orElseThrow());
+                writeInstant(output, range.latest().orElseThrow());
+            }
+        }
+    }
+
+    private static void writeInstant(DataOutputStream output, Instant value) throws IOException {
+        output.writeLong(value.getEpochSecond());
+        output.writeInt(value.getNano());
     }
 
     private static void writeDeclaration(DataOutputStream output, WriteDeclarationSnapshot declaration)

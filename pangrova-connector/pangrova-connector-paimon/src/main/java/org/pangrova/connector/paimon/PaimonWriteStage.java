@@ -2,6 +2,7 @@ package org.pangrova.connector.paimon;
 
 import org.apache.paimon.fs.Path;
 import org.pangrova.protocol.catalog.PaimonStagedObject;
+import org.pangrova.protocol.catalog.PaimonAppendAuthority;
 
 import java.io.FileNotFoundException;
 import java.io.IOException;
@@ -80,6 +81,29 @@ final class PaimonWriteStage {
         } catch (RuntimeException | IOException | Error error) {
             fail();
             throw error;
+        }
+    }
+
+    void admitIssued(PaimonAppendAuthority.IssuedObject original) throws IOException {
+        var slot = original.slot();
+        synchronized (this) {
+            if (sealed || failed || active != 0 || !slot.plan().equals(plan) || exact.containsKey(slot.uri())) {
+                throw new IOException("Paimon original Worker belongs to another staging generation");
+            }
+        }
+        try {
+            var receipt = writer.verify(slot);
+            var expected = original.receipt().object();
+            if (!expected.toMembershipReceipt(plan.root().scope()).equals(receipt)) {
+                throw new IOException("Paimon verified original Worker acknowledgement differs");
+            }
+            synchronized (this) {
+                add(slot.uri(), new PaimonRetainedObjects.Member(receipt.namespaceId(), expected.revision(),
+                        receipt.sha256()));
+            }
+        } catch (RuntimeException | IOException | Error failure) {
+            fail();
+            throw failure;
         }
     }
 

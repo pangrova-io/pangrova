@@ -2,7 +2,7 @@ package org.pangrova.coordinator.streaming;
 
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.session.ConnectorSession;
-import org.pangrova.persistence.query.api.commit.CdcSourceIdentity;
+import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
@@ -22,7 +22,7 @@ public final class CdcWriteIntentFactory {
             StreamState stream,
             ConnectorSession session,
             CdcWriteAuthority.CdcWritePlan writePlan,
-            CdcSourceIdentity source,
+            CdcSourceCommitIdentity source,
             List<byte[]> fragments,
             long baseSnapshotId,
             long timestampMs,
@@ -35,6 +35,10 @@ public final class CdcWriteIntentFactory {
         Objects.requireNonNull(source, "source");
         if (!source.streamId().equals(stream.streamName()) || !source.sourceEpoch().equals(stream.checkpointId())) {
             throw new IllegalStateException("CDC intent source differs from its stream checkpoint");
+        }
+        if (source.eventTimeEvidence().isPresent()
+                && !source.eventTimeEvidence().orElseThrow().sourceFormat().equals(stream.sourceFormat())) {
+            throw new IllegalStateException("CDC event-time evidence differs from its admitted source format");
         }
         QualifiedTableName target = QualifiedTableName.resolve(
                 List.of(stream.targetTable().split("\\.")));

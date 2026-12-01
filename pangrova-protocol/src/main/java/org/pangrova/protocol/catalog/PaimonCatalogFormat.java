@@ -59,6 +59,9 @@ public interface PaimonCatalogFormat {
             PaimonAppendAuthority authority, Map<String, String> resolvedCatalog, Path drafts, Publisher publisher)
             throws Exception;
 
+    void appendIssued(PaimonStagedObject.Plan plan, PaimonInitialSchema seed, PaimonAppendAuthority authority,
+            Map<String, String> resolvedCatalog, Path drafts, Publisher publisher) throws Exception;
+
     boolean retry(PaimonStagedObject.Plan plan, PaimonAppendAuthority.Preparations authority, Publisher publisher)
             throws Exception;
 

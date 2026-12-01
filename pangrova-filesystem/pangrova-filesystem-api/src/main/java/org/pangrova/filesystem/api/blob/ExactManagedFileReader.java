@@ -19,7 +19,7 @@ import java.util.function.Supplier;
 public final class ExactManagedFileReader {
     private final ExactManagedFileReference reference;
     private final ManagedFileRevision admitted;
-    private final ManagedFileCapabilitySigner signer;
+    private final ManagedFileCapabilityKeyring keys;
     private final Supplier<ManagedFileRevision> authority;
     private final ObjectLocation location;
     private final ObjectStoreAccessor accessor;
@@ -27,11 +27,11 @@ public final class ExactManagedFileReader {
     private final Runnable checkpoint;
 
     private ExactManagedFileReader(ExactManagedFileReference reference, ManagedFileRevision admitted,
-            ManagedFileCapabilitySigner signer, Supplier<ManagedFileRevision> authority, ObjectLocation location,
+            ManagedFileCapabilityKeyring keys, Supplier<ManagedFileRevision> authority, ObjectLocation location,
             ObjectStoreAccessor accessor, LongConsumer reserveRead, Runnable checkpoint) {
         this.reference = reference;
         this.admitted = admitted;
-        this.signer = signer;
+        this.keys = keys;
         this.authority = authority;
         this.location = location;
         this.accessor = accessor;
@@ -43,11 +43,11 @@ public final class ExactManagedFileReader {
      * Verifies the current selected authority and its exact reserved version before any body read.
      * The supplied accessor is borrowed from the host; all range I/O joins before a method returns.
      */
-    public static ExactManagedFileReader open(ExactManagedFileReference reference, ManagedFileCapabilitySigner signer,
+    public static ExactManagedFileReader open(ExactManagedFileReference reference, ManagedFileCapabilityKeyring keys,
             Supplier<ManagedFileRevision> authority, ObjectLocation location, ObjectStoreAccessor accessor,
             LongConsumer reserveRead, Runnable checkpoint) {
         Objects.requireNonNull(reference);
-        Objects.requireNonNull(signer);
+        Objects.requireNonNull(keys);
         Objects.requireNonNull(authority);
         Objects.requireNonNull(location);
         Objects.requireNonNull(accessor);
@@ -55,8 +55,8 @@ public final class ExactManagedFileReader {
         Objects.requireNonNull(checkpoint);
         checkpoint.run();
         var admitted = Objects.requireNonNull(authority.get(), "Current managed FILE authority");
-        signer.requireExactReference(reference, admitted);
-        var reader = new ExactManagedFileReader(reference, admitted, signer, authority, location,
+        keys.requireExactReference(reference, admitted);
+        var reader = new ExactManagedFileReader(reference, admitted, keys, authority, location,
                 accessor, reserveRead, checkpoint);
         reader.requireHistoricalMetadata();
         reader.requireCurrent();
@@ -83,7 +83,7 @@ public final class ExactManagedFileReader {
     private void requireCurrent() {
         checkpoint.run();
         var current = Objects.requireNonNull(authority.get(), "Current managed FILE authority");
-        signer.requireExactReference(reference, current);
+        keys.requireExactReference(reference, current);
         if (!admitted.equals(current)) {
             throw new IllegalStateException("Managed FILE selected revision changed");
         }

@@ -17,6 +17,7 @@ import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTrans
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.protocol.catalog.PaimonCatalogFormat;
+import org.pangrova.protocol.catalog.PaimonInitialSchema;
 import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
 import org.pangrova.protocol.catalog.PaimonRetainedFileRead;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
@@ -105,9 +106,14 @@ public final class PaimonAuthoritativeCatalogFactory {
     /** Metadata-only observation; not a retained owner, read grant, result ticket or dispatch authority. */
     public record ObservedMetadata(PaimonRetainedPublication publication, ConnectorReadSelection selection) {}
 
-    public record Planned(PaimonRetainedPublication.Root root, UUID revision, long snapshot, byte[] outputWire) {
+    public record Planned(PaimonRetainedPublication.Root root, UUID revision, long snapshot, byte[] outputWire,
+            PaimonInitialSchema seed) {
         public Planned {
             outputWire = outputWire.clone();
+            Objects.requireNonNull(seed);
+            if (!seed.fingerprint().equals(root.schemaFingerprint())) {
+                throw new IllegalArgumentException("Planned Paimon output differs from the enrolled SDK schema");
+            }
         }
 
         @Override public byte[] outputWire() { return outputWire.clone(); }
@@ -155,7 +161,7 @@ public final class PaimonAuthoritativeCatalogFactory {
                 throw new SecurityException("Paimon planned source differs from its immutable route");
             }
             byte[] wire = format.planOutput(input.declaration(), input.root(), input.snapshot(), input.seed());
-            return new Planned(input.root(), input.revision(), input.snapshot(), wire);
+            return new Planned(input.root(), input.revision(), input.snapshot(), wire, input.seed());
         }
 
         /** Actual SDK writer with original journal authority; cannot choose its own schema or parent. */
@@ -167,6 +173,17 @@ public final class PaimonAuthoritativeCatalogFactory {
             var authority = jdbc.session(owner);
             var plan = input.plan();
             format.append(plan, input.seed(), rows, authority, resolved(current(deployment),
+                    plan.root().tenant()), drafts, request -> jdbc.publishPrepared(owner, request));
+            return jdbc.committedPublication(owner, plan);
+        }
+
+        /** Commit the original elected SDK Worker receipts through the same journal and parent CAS. */
+        public PaimonRetainedPublication appendIssued(ExecutionAnchor owner, UUID table, Path drafts) throws Exception {
+            var input = jdbc.appendInput(owner, table);
+            if (input.replay()) throw new IllegalStateException("Paimon append is already prepared; replay it");
+            format.requireSeedOutput(input.intent(), input.seed());
+            var plan = input.plan();
+            format.appendIssued(plan, input.seed(), jdbc.session(owner), resolved(current(deployment),
                     plan.root().tenant()), drafts, request -> jdbc.publishPrepared(owner, request));
             return jdbc.committedPublication(owner, plan);
         }

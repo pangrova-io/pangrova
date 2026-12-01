@@ -186,6 +186,32 @@ or grant physical cleanup. An unknown started submission without the original
 acknowledgement remains held. A moved deployment, revoked authorization or
 untrusted owner still cannot establish a receipt.
 
+The private issued Paimon Worker path (V217) additionally qualifies one
+unpartitioned, append-only Parquet file per nonempty winning attempt. Its exact
+NETWORK task, authorized table root, parent revision and schema seed come from
+the original coordinator plan, and the immutable V156 issuance precedes any
+provider PUT. The official Paimon SDK writes a bounded, process-owned local
+draft; its `DataFileMeta.rename` changes only the logical filename to the
+pre-issued object. The opposite rename must reproduce the original SDK message
+bytes exactly. The Worker submits the unchanged draft once through the shared
+filesystem SPI and returns the original immutable provider version, content
+digest and canonical SDK commit message. An empty, cancelled, over-budget or
+unacknowledged attempt cannot create a winning receipt.
+
+The Coordinator accepts only the elected journal fragments and exact original
+issued owner. V217 adopts the originating ACK into the existing V183 slot
+ledger, including a terminal task whose immutable V156 inventory has already
+archived. It independently reads the acknowledged version and verifies its
+digest before the SDK commits those same messages, not reconstructed row data.
+Every selected original slot must occur in the accepted manifest closure. The
+same parent CAS and sealed-wire replay rules apply; errors never authorize
+another PUT, an SDK rebase or physical deletion. The original row ingress
+cannot rewrite issued winners. Actual qualification uses the Java Worker
+Arrow write adapter, Paimon 1.4.1, PostgreSQL and the OSS Java V2 SDK through
+an isolated TLS provider fixture. It is not general task admission, a Native
+C++ writer or production cloud qualification. Partitioned, MOR, multi-file,
+large single-file and maintenance paths require their own bounded qualification.
+
 For a Native physical Paimon append, the Coordinator resolves the table and
 durable binding once. Before a replacement attempt is issued, the Coordinator
 checks the original principal and tenant, and binds the admitted allocation to

@@ -7,7 +7,7 @@ import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJour
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.pangrova.testing.testkit.postgres.SharedPostgresContainer;
-import org.pangrova.persistence.query.api.commit.CdcSourceIdentity;
+import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
 import org.pangrova.persistence.query.api.commit.CdcWriteCheckpoint;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
@@ -17,6 +17,7 @@ import org.pangrova.testing.testkit.ContainerTestBase;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -249,8 +250,8 @@ class JdbcWriteCommitJournalPostgresTest extends ContainerTestBase {
 
     @Test
     void cdcCheckpointPrefersPendingAndIsScopedToTheExactStreamGeneration() {
-        var source = new CdcSourceIdentity("orders", "stream:orders-v1",
-                List.of(new CdcSourceIdentity.OffsetRange("source", 0, 0, 10)));
+        var source = new CdcSourceCommitIdentity("orders", "stream:orders-v1",
+                List.of(new CdcSourceCommitIdentity.OffsetRange("source", 0, 0, 10)), Optional.empty());
         var olderPending = pending("cdc-pending", 1_000L, source);
         var confirmed = pending("cdc-confirmed", 2_000L, source);
         journal.recordIntent(olderPending);
@@ -271,9 +272,9 @@ class JdbcWriteCommitJournalPostgresTest extends ContainerTestBase {
 
     @Test
     void compactCdcReceiptRestoresOnlyItsExactAttributedRangesAfterPurge() {
-        var source = new CdcSourceIdentity("orders", "orders-v1", List.of(
-                new CdcSourceIdentity.OffsetRange("source", 1, 4, 8),
-                new CdcSourceIdentity.OffsetRange("source", 0, 1, 3)));
+        var source = new CdcSourceCommitIdentity("orders", "orders-v1", List.of(
+                new CdcSourceCommitIdentity.OffsetRange("source", 1, 4, 8),
+                new CdcSourceCommitIdentity.OffsetRange("source", 0, 1, 3)), Optional.empty());
         var intent = pending("cdc-compact", 1_000, source);
         journal.recordIntent(intent);
         journal.markCommitted(intent.queryId());
@@ -289,14 +290,14 @@ class JdbcWriteCommitJournalPostgresTest extends ContainerTestBase {
         assertThat(reopened.findCdcCheckpoint("tenant-a", "orders", "orders-v1")).contains(expected);
         assertThat(reopened.findCdcCheckpoint("other", "orders", "orders-v1")).isEmpty();
         assertThat(reopened.findCdcCheckpoint("tenant-a", "other", "orders-v1")).isEmpty();
-        var aborted = pending("cdc-aborted", 2_000, new CdcSourceIdentity("orders", "orders-v2", source.ranges()));
+        var aborted = pending("cdc-aborted", 2_000, new CdcSourceCommitIdentity("orders", "orders-v2", source.ranges(), Optional.empty()));
         reopened.recordIntent(aborted);
         reopened.markAborted(aborted.queryId(), aborted.commitFingerprint());
         assertThat(reopened.findCdcCheckpoint("tenant-a", "orders", "orders-v2")).isEmpty();
         assertThat(reopened.recordIntent(intent)).isEqualTo(WriteCommitState.COMMITTED);
         assertThat(reopened.getEntry(intent.queryId())).isEmpty();
-        var differentRange = new CdcSourceIdentity("orders", "orders-v1",
-                List.of(new CdcSourceIdentity.OffsetRange("source", 0, 1, 4)));
+        var differentRange = new CdcSourceCommitIdentity("orders", "orders-v1",
+                List.of(new CdcSourceCommitIdentity.OffsetRange("source", 0, 1, 4)), Optional.empty());
         assertThatThrownBy(() -> reopened.recordIntent(pending(intent.queryId(), 2_000, differentRange)))
                 .isInstanceOf(JournalWriteException.class).hasMessageContaining("Conflicting write commit intent");
     }
@@ -306,18 +307,23 @@ class JdbcWriteCommitJournalPostgresTest extends ContainerTestBase {
         var database = SharedPostgresContainer.isolatedDataSource("cdc_receipt_upgrade");
         org.flywaydb.core.Flyway.configure().dataSource(database)
                 .locations("classpath:db/migration").target("156").load().migrate();
-        var legacy = new JdbcWriteCommitJournal(database);
-        var ranges = List.of(new CdcSourceIdentity.OffsetRange("source", 0, 3, 7));
-        var retained = pending("retained", 100, new CdcSourceIdentity("stream", "current", ranges));
-        var retired = pending("retired", 200, new CdcSourceIdentity("stream", "previous", ranges));
-        for (var intent : List.of(retained, retired)) {
-            legacy.recordIntent(intent);
-            legacy.markCommitted(intent.queryId());
-            legacy.acknowledgeNoDeferredWork(intent.commitFingerprint());
-        }
-        legacy.purge(retired.queryId());
+        verifyLegacyReceiptUpgrade(database, "classpath:db/migration");
+    }
 
-        org.flywaydb.core.Flyway.configure().dataSource(database).locations("classpath:db/migration").load().migrate();
+    private static void verifyLegacyReceiptUpgrade(javax.sql.DataSource database, String location) throws Exception {
+        var ranges = List.of(new CdcSourceCommitIdentity.OffsetRange("source", 0, 3, 7));
+        var retained = pending("retained", 100, new CdcSourceCommitIdentity("stream", "current", ranges, Optional.empty()));
+        var retired = pending("retired", 200, new CdcSourceCommitIdentity("stream", "previous", ranges, Optional.empty()));
+        for (var intent : List.of(retained, retired)) {
+            insertCommittedLegacyCdc(database, intent);
+        }
+        try (var connection = database.getConnection(); var statement = connection.prepareStatement(
+                "DELETE FROM write_commit_journal WHERE query_id=?")) {
+            statement.setString(1, retired.queryId());
+            assertThat(statement.executeUpdate()).isEqualTo(1);
+        }
+
+        org.flywaydb.core.Flyway.configure().dataSource(database).locations(location).load().migrate();
         var upgraded = new JdbcWriteCommitJournal(database);
         upgraded.purge(retained.queryId());
         assertThat(upgraded.findCdcCheckpoint("tenant-a", "stream", "current")).contains(new CdcWriteCheckpoint(
@@ -333,6 +339,43 @@ class JdbcWriteCommitJournalPostgresTest extends ContainerTestBase {
                     "UPDATE write_commit_receipts SET cdc_source_epoch='forged' WHERE query_id='retained'"))
                     .isInstanceOf(java.sql.SQLException.class).hasMessageContaining("immutable");
         }
+    }
+
+    @Test
+    void upgradePreservesUnknownEventTimeAndOriginalV5Receipt() throws Exception {
+        var database = SharedPostgresContainer.isolatedDataSource("cdc_event_time_upgrade");
+        org.flywaydb.core.Flyway.configure().dataSource(database)
+                .locations("classpath:db/migration").target("217").load().migrate();
+        verifyLegacyEventTimeUpgrade(database, "classpath:db/migration");
+    }
+
+    private static void verifyLegacyEventTimeUpgrade(javax.sql.DataSource database, String location) throws Exception {
+        var source = new CdcSourceCommitIdentity("stream", "original-checkpoint",
+                List.of(new CdcSourceCommitIdentity.OffsetRange("source", 0, 3, 7)), Optional.empty());
+        var original = pending("original-v5-cdc", 100, source);
+        insertCommittedLegacyCdc(database, original);
+        String preserved;
+        try (var connection = database.getConnection(); var statement = connection.prepareStatement("""
+                SELECT commit_fingerprint FROM write_commit_receipts WHERE query_id=?
+                """)) {
+            statement.setString(1, original.queryId());
+            try (var rows = statement.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                preserved = rows.getString(1);
+            }
+        }
+        var flyway = org.flywaydb.core.Flyway.configure().dataSource(database).locations(location).load();
+        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(1);
+        assertThat(flyway.migrate().migrationsExecuted).isZero();
+        var reopened = new JdbcWriteCommitJournal(database);
+        assertThat(reopened.getEntry(original.queryId()).orElseThrow().cdcSource()).isEqualTo(source);
+        assertThat(reopened.getReceipt(original.queryId()).orElseThrow().commitFingerprint()).isEqualTo(preserved);
+        assertThat(reopened.getReceipt(original.queryId()).orElseThrow().cdcSource()).isEqualTo(source);
+        reopened.purge(original.queryId());
+        assertThat(reopened.getEntry(original.queryId())).isEmpty();
+        assertThat(reopened.recordIntent(original)).isEqualTo(WriteCommitState.COMMITTED);
+        assertThat(reopened.findCdcCheckpoint(original.tenantId(), source.streamId(), source.sourceEpoch()))
+                .contains(new CdcWriteCheckpoint(original.queryId(), preserved, WriteCommitState.COMMITTED, source));
     }
 
     @Test
@@ -680,15 +723,56 @@ class JdbcWriteCommitJournalPostgresTest extends ContainerTestBase {
         }
     }
 
+    private static void insertCommittedLegacyCdc(javax.sql.DataSource database, WriteCommitEntry intent)
+            throws java.sql.SQLException {
+        // Actual historical schema, not a current-generation DAO running against an old database.
+        var source = intent.cdcSource();
+        try (var connection = database.getConnection(); var statement = connection.prepareStatement("""
+                INSERT INTO write_commit_journal (query_id, catalog_name, table_name, state, timestamp_ms, fragments,
+                    write_mode, idempotency_key, tenant_id, principal, deferred_authorization_scope, base_snapshot_id,
+                    write_output_binding, commit_fingerprint, owner_id, owner_incarnation, execution_fencing_token,
+                    deferred_work_acknowledged, cdc_stream_id, cdc_source_epoch, cdc_offset_ranges)
+                VALUES (?, ?, ?, 'PENDING', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, false, ?, ?, ?::jsonb)
+                """)) {
+            int index = 1;
+            statement.setString(index++, intent.queryId());
+            statement.setString(index++, intent.catalogName());
+            statement.setString(index++, intent.tableName());
+            statement.setLong(index++, intent.timestampMs());
+            statement.setObject(index++, intent.fragments().toArray(byte[][]::new));
+            statement.setString(index++, intent.writeMode());
+            statement.setString(index++, intent.idempotencyKey());
+            statement.setString(index++, intent.tenantId());
+            statement.setString(index++, intent.principal());
+            statement.setBytes(index++, intent.authorizationReceipt().authorizationScope());
+            statement.setLong(index++, intent.baseSnapshotId());
+            statement.setBytes(index++, intent.writeOutputBinding());
+            statement.setString(index++, intent.commitFingerprint());
+            statement.setString(index++, intent.ownerId());
+            statement.setString(index++, intent.ownerIncarnation());
+            statement.setLong(index++, intent.executionFencingToken());
+            statement.setString(index++, source.streamId());
+            statement.setString(index++, source.sourceEpoch());
+            statement.setString(index, "[{\"topic\":\"source\",\"partition\":0,\"startOffset\":3,\"endOffset\":7}]");
+            assertThat(statement.executeUpdate()).isEqualTo(1);
+        }
+        try (var connection = database.getConnection(); var statement = connection.prepareStatement("""
+                UPDATE write_commit_journal SET state='COMMITTED', deferred_work_acknowledged=true WHERE query_id=?
+                """)) {
+            statement.setString(1, intent.queryId());
+            assertThat(statement.executeUpdate()).isEqualTo(1);
+        }
+    }
+
     private static WriteCommitEntry pending(String queryId, long timestampMs) {
         return pending(queryId, timestampMs, null);
     }
 
-    private static WriteCommitEntry pending(String queryId, long timestampMs, CdcSourceIdentity source) {
+    private static WriteCommitEntry pending(String queryId, long timestampMs, CdcSourceCommitIdentity source) {
         return pending(queryId, timestampMs, source, 7L);
     }
 
-    private static WriteCommitEntry pending(String queryId, long timestampMs, CdcSourceIdentity source, long token) {
+    private static WriteCommitEntry pending(String queryId, long timestampMs, CdcSourceCommitIdentity source, long token) {
         var fragments = List.of(new byte[]{1, 2, 3});
         String fingerprint = WriteCommitFingerprint.compute(
                 new org.pangrova.persistence.query.api.commit.WriteCommitFingerprint.Intent(

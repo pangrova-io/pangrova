@@ -8,7 +8,7 @@ import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
-import org.pangrova.persistence.query.api.commit.CdcSourceIdentity;
+import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal;
 import org.pangrova.protocol.rest.data.WriteResultDescriptor;
@@ -42,8 +42,8 @@ class CdcStreamExecutionTest {
         var tracker = new CoordinatorTaskTracker();
         var completions = new CdcTaskCompletionRegistry(tracker);
         var journal = new InMemoryWriteCommitJournal();
-        var source = new CdcSourceIdentity("stream", "checkpoint-1", List.of(
-                new CdcSourceIdentity.OffsetRange("orders", 0, 0, 10)));
+        var source = new CdcSourceCommitIdentity("stream", "checkpoint-1", List.of(
+                new CdcSourceCommitIdentity.OffsetRange("orders", 0, 0, 10)), Optional.empty());
         var publisher = new java.util.ArrayList<WriteCommitEntry>();
         var acked = new java.util.ArrayList<Map<TopicPartitionOffset, Long>>();
         var observed = new CdcTaskPlanner.SourceOffsets(Map.of(new TopicPartitionOffset("orders", 0), 10L));

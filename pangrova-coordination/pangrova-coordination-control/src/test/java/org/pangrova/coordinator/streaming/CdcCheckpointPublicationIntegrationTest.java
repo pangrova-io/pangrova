@@ -32,8 +32,10 @@ import org.pangrova.coordinator.query.task.write.WriteAllocationIntent;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.generation.codec.column.GeneratedColumnMetadataCodec;
 import org.pangrova.persistence.coordination.postgresql.lease.JdbcDistributedLease;
-import org.pangrova.persistence.query.api.commit.CdcSourceIdentity;
+import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
+import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
+import org.pangrova.persistence.query.api.exception.JournalWriteException;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
@@ -143,6 +145,32 @@ class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
                 assertThat(evidence.earliest()).contains(Instant.ofEpochMilli(1700000000000L));
                 assertThat(evidence.latest()).contains(Instant.ofEpochMilli(1700000001000L));
             });
+            assertThat(journal.recordIntent(first.intent())).isEqualTo(WriteCommitState.PENDING);
+            assertThat(journal.findCdcCheckpoint(TENANT, stream.streamName(), stream.checkpointId())
+                    .orElseThrow().cdcSource()).isEqualTo(first.intent().cdcSource());
+            // An independent replay cannot turn the original observed receipt into unknown evidence.
+            var withoutEvidence = withoutEventTime(first.intent());
+            assertThatThrownBy(() -> new JdbcWriteCommitJournal(db).recordIntent(withoutEvidence))
+                    .isInstanceOf(JournalWriteException.class).hasMessageContaining("Conflicting write commit intent");
+            assertThat(new JdbcWriteCommitJournal(db).recordIntent(first.intent())).isEqualTo(WriteCommitState.PENDING);
+            try (var connection = db.getConnection(); var statement = connection.prepareStatement("""
+                    SELECT j.cdc_event_time_evidence = r.cdc_event_time_evidence
+                    FROM write_commit_journal j JOIN write_commit_receipts r USING(query_id)
+                    WHERE query_id = ?
+                    """)) {
+                statement.setString(1, first.intent().queryId());
+                try (var rows = statement.executeQuery()) {
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getBoolean(1)).isTrue();
+                }
+            }
+            try (var connection = db.getConnection(); var statement = connection.prepareStatement("""
+                    UPDATE write_commit_journal SET cdc_event_time_evidence=NULL WHERE query_id=?
+                    """)) {
+                statement.setString(1, first.intent().queryId());
+                assertThatThrownBy(statement::executeUpdate).isInstanceOf(java.sql.SQLException.class)
+                        .hasMessageContaining("CDC event-time evidence is immutable");
+            }
             assertThatThrownBy(() -> new CdcWriteCommitCoordinator(journal,
                     intent -> publish(metadata, journal, first, intent), (source, fingerprint) -> {
                         // The catalog and journal have committed; the acknowledgement I/O did not complete.
@@ -177,9 +205,19 @@ class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
             var checkpoint = recoveredJournal.findCdcCheckpoint(TENANT, stream.streamName(), stream.checkpointId())
                     .orElseThrow();
             assertThat(checkpoint.commitFingerprint()).isEqualTo(first.intent().commitFingerprint());
-            assertThat(checkpoint.cdcSource()).isEqualTo(first.plan().sourceIdentity(stream));
+            assertThat(checkpoint.cdcSource()).isEqualTo(first.intent().cdcSource());
+            assertThat(recoveredJournal.getReceipt(first.intent().queryId()).orElseThrow().cdcSource())
+                    .isEqualTo(first.intent().cdcSource());
+            assertThat(checkpoint.cdcSource().eventTimeEvidence()).isPresent();
+            assertThat(checkpoint.cdcSource().eventTimeEvidence().orElseThrow().sourceFormat()).isEqualTo("canal-json");
+            assertThat(checkpoint.cdcSource().eventTimeEvidence().orElseThrow().ranges()).singleElement()
+                    .satisfies(evidence -> {
+                        assertThat(evidence.decodedEnvelopes()).isEqualTo(3);
+                        assertThat(evidence.earliest()).contains(Instant.ofEpochMilli(1700000000000L));
+                        assertThat(evidence.latest()).contains(Instant.ofEpochMilli(1700000001000L));
+                    });
             assertThat(checkpoint.cdcSource().ranges()).containsExactly(
-                    new CdcSourceIdentity.OffsetRange("orders", 0, 0, 3));
+                    new CdcSourceCommitIdentity.OffsetRange("orders", 0, 0, 3));
             var saved = recoveredOffsets.loadOffsets(stream.streamName());
             var advance = CdcCheckpointRecovery.advance(checkpoint, replacement, saved);
             assertThat(advance).containsExactlyEntriesOf(Map.of(PARTITION, 3L));
@@ -202,6 +240,15 @@ class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
                     intent -> publish(metadata, recoveredJournal, second, intent),
                     (source, fingerprint) -> recoveredOffsets.acknowledge(replacement,
                             second.plan().acknowledgedOffsets(source))).commit(second.intent());
+            var secondCheckpoint = new JdbcWriteCommitJournal(db).findCdcCheckpoint(TENANT, stream.streamName(),
+                    stream.checkpointId()).orElseThrow();
+            assertThat(secondCheckpoint.cdcSource()).isEqualTo(second.intent().cdcSource());
+            assertThat(secondCheckpoint.cdcSource().eventTimeEvidence().orElseThrow().ranges()).singleElement()
+                    .satisfies(evidence -> {
+                        assertThat(evidence.missingEventTimes()).isEqualTo(2);
+                        assertThat(evidence.earliest()).isEmpty();
+                        assertThat(evidence.latest()).isEmpty();
+                    });
             assertThat(recoveredOffsets.loadOffsets(stream.streamName())).containsExactlyEntriesOf(Map.of(PARTITION, 5L));
             assertThat(CdcCheckpointRecovery.advance(checkpoint, replacement,
                     recoveredOffsets.loadOffsets(stream.streamName()))).isEmpty();
@@ -305,9 +352,24 @@ class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
                 new BoundCdcPageSinkWriter(sinks, SESSION, actualOutput), () -> false).ingest();
         assertThat(actual.consumedRecordCount()).isEqualTo(payloads.size());
         var intent = CdcWriteIntentFactory.create(anchor.executionId(), stream, SESSION, writePlan,
-                plan.sourceIdentity(stream), actual.commitFragments(), output.baseSnapshotId(), System.currentTimeMillis(),
+                plan.sourceWithEventTime(stream, actual.rangeEvidence()), actual.commitFragments(), output.baseSnapshotId(), System.currentTimeMillis(),
                 anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken());
         return new Staged(plan, output, intent, actual);
+    }
+
+    private static WriteCommitEntry withoutEventTime(WriteCommitEntry original) {
+        var source = original.cdcSource();
+        var unknown = new CdcSourceCommitIdentity(source.streamId(), source.sourceEpoch(), source.ranges(),
+                Optional.empty());
+        var fingerprint = WriteCommitFingerprint.compute(new WriteCommitFingerprint.Intent(original.queryId(),
+                original.tenantId(), original.catalogName(), original.tableName(), original.writeMode(),
+                original.baseSnapshotId(), original.writeOutputBinding(), original.principal(),
+                original.authorizationReceipt(), original.copyFile(), unknown), original.fragments());
+        return new WriteCommitEntry(original.queryId(), original.catalogName(), original.tableName(),
+                WriteCommitState.PENDING, original.timestampMs(), original.fragments(), original.writeMode(),
+                fingerprint, original.tenantId(), original.principal(), original.authorizationReceipt(),
+                original.baseSnapshotId(), original.writeOutputBinding(), fingerprint, original.ownerId(),
+                original.ownerIncarnation(), original.executionFencingToken(), null, original.copyFile(), unknown);
     }
 
     private static void publish(IcebergMetadata metadata, JdbcWriteCommitJournal journal, Staged staged,

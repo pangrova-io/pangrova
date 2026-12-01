@@ -132,3 +132,27 @@ its real returned-byte evidence. A subsequent call must win the same owner
 fences before entering the provider. A shared exact range reservation
 authorizes at most one backend call; the task owner also supports serial
 multi-range calls, never overlapping unsettled calls within one attempt.
+
+## Hosted component and provenance
+
+The existing Linux Native platform workflow explicitly builds
+`pangrova_oss_range_qualification` after the hermetic Native CMake configure.
+Both standalone and hosted paths consume `sdk-source.lock`: the exact official
+checkout is validated before extracting its committed source archive. The
+hosted probe links the existing canonical `pangrova_proto` target and the same
+selected Native curl/OpenSSL targets, rather than a second protobuf or
+transport toolchain. The standalone range, lifecycle, CNAME, cancellation,
+bounded-read and lease fixtures must all pass before the artifact is created.
+A failure fails the normal Native job; default Worker linking and existing
+Native tests are unchanged.
+
+The same-run `native-oss-sdk-<platform>` artifact contains committed source
+archive, actual SDK headers/archive, built probe and link map, explicit
+toolchain/protocol/transport provenance (including SDK compile commands
+and verification of its selected curl/OpenSSL inputs), fixture log, and
+SHA-256 manifest. Downloaders must validate the selected run's repository,
+commit and artifact digest, followed by every entry of the internal manifest;
+a different run or copied archive is not equivalent qualification.
+Only Linux component qualification is covered. It does not qualify a shared
+Worker process SDK lifecycle, production Native linkage, macOS, or actual cloud
+operations, and does not change public OSS admission.

@@ -61,6 +61,12 @@ public final class JdbcStageImportStore implements StageImportStore {
                 byte[] canonicalResult, boolean succeeded) throws SQLException;
         void requirePredecessorDrained(Connection connection, StageImportManifest manifest,
                 StageImportAccess.Attempt predecessor, byte[] canonicalDrain) throws SQLException;
+        /** Private composition may verify an actual frozen locator using its retained storage key registry. */
+        default void requireExactIntent(Connection connection, State state, FrozenExactIntent intent,
+                java.util.List<StageImportManifest.JoinedExactCopy> joined, UserIdentity identity,
+                boolean initial) throws SQLException {
+            throw denied();
+        }
         void requireBinding(Connection connection, State state, StageWriteIntent binding, UserIdentity identity)
                 throws SQLException;
         void requireCommitted(Connection connection, State state, SnapshotPublication publication,
@@ -493,7 +499,7 @@ public final class JdbcStageImportStore implements StageImportStore {
         return transaction(anchor, connection -> {
             // This read-only resolver needs one immutable source's evidence, not the entire job ledger.
             var state = lockedState(connection, request.importId(), request.manifestSha256(), identity, anchor,
-                    request.sourceSha256());
+                    request.sourceSha256(), true);
             var admission = admission(connection, request, state, anchor, false);
             requireOpen(admission.state());
             if (!Boolean.TRUE.equals(admission.closedSuccess()) || admission.closedDigest() == null) throw denied();
@@ -513,15 +519,40 @@ public final class JdbcStageImportStore implements StageImportStore {
     public java.util.List<StageImportManifest.JoinedExactCopy> requireJoinedExactFiles(UUID id, String digest,
             UserIdentity identity, ExecutionAnchor anchor) {
         return transaction(anchor, connection -> {
-            var state = lockedState(connection, id, digest, identity, anchor);
-            requireOpen(state);
-            var location = exactDestination.orElseThrow(JdbcStageImportStore::denied);
-            var copies = JdbcStageExactPublicationRows.joinedFiles(connection, state);
-            for (var copy : copies) {
-                var revision = copy.revision().revision();
-                location.requireRevisionPath(location.profile().type(), revision);
-            }
-            return copies;
+            var state = lockedState(connection, id, digest, identity, anchor, null, true);
+            return joinedExactFiles(connection, state);
+        });
+    }
+
+    private java.util.List<StageImportManifest.JoinedExactCopy> joinedExactFiles(Connection connection, State state)
+            throws SQLException {
+        requireOpen(state);
+        var location = exactDestination.orElseThrow(JdbcStageImportStore::denied);
+        var copies = JdbcStageExactPublicationRows.joinedFiles(connection, state);
+        for (var copy : copies) {
+            location.requireRevisionPath(location.profile().type(), copy.revision().revision());
+        }
+        return copies;
+    }
+
+    @Override
+    public FrozenExactIntent freezeExactIntent(UUID id, String digest, FrozenExactIntent intent,
+            UserIdentity identity, ExecutionAnchor anchor) {
+        Objects.requireNonNull(intent);
+        return transaction(anchor, connection -> {
+            var state = lockedState(connection, id, digest, identity, anchor, null, true);
+            return JdbcStageExactIntent.freeze(connection, state, joinedExactFiles(connection, state),
+                    intent, identity, authority);
+        });
+    }
+
+    @Override
+    public FrozenExactIntent requireFrozenExactIntent(UUID id, String digest,
+            UserIdentity identity, ExecutionAnchor anchor) {
+        return transaction(anchor, connection -> {
+            var state = lockedState(connection, id, digest, identity, anchor, null, true);
+            return JdbcStageExactIntent.requireFrozen(connection, state, joinedExactFiles(connection, state),
+                    identity, authority);
         });
     }
 
@@ -763,12 +794,13 @@ public final class JdbcStageImportStore implements StageImportStore {
 
     private State lockedState(Connection connection, UUID id, String digest,
             UserIdentity identity, ExecutionAnchor anchor) throws SQLException {
-        return lockedState(connection, id, digest, identity, anchor, null);
+        return lockedState(connection, id, digest, identity, anchor, null, false);
     }
 
-    /** A non-null source is used only by the private read-only exact FILE evidence resolver. */
+    /** Only the private exact read/freeze cohort can observe an unqualified exact child intent. */
     private State lockedState(Connection connection, UUID id, String digest,
-            UserIdentity identity, ExecutionAnchor anchor, String sourceSha256) throws SQLException {
+            UserIdentity identity, ExecutionAnchor anchor, String sourceSha256, boolean allowPrivateExact)
+            throws SQLException {
         StageImportManifest manifest;
         Optional<SnapshotPublication> publication;
         boolean aborted;
@@ -799,6 +831,22 @@ public final class JdbcStageImportStore implements StageImportStore {
             try (var rows = query.executeQuery()) {
                 binding = rows.next() ? Optional.of(decode(rows.getString(1), StageWriteIntent.class))
                         : Optional.empty();
+            }
+        }
+        if (binding.isPresent()) {
+            // Do not materialize the locator sequence for ordinary state reads or each single-source range.
+            try (var query = connection.prepareStatement("""
+                    SELECT publication_mode FROM stage_import_write_bindings WHERE import_id=?
+                    """)) {
+                query.setObject(1, id);
+                try (var rows = query.executeQuery()) {
+                    if (!rows.next()) throw denied();
+                    String mode = rows.getString(1);
+                    if (!StagePublicationMode.GOVERNED_CONTENT.name().equals(mode)
+                            && !(allowPrivateExact && StagePublicationMode.EXACT_VERSIONED.name().equals(mode))) {
+                        throw denied();
+                    }
+                }
             }
         }
         return new State(manifest, copies.prepared(), copies.verified(), copies.joined(),

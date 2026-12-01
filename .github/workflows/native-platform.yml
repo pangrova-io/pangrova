@@ -416,6 +416,38 @@ jobs:
             source ~/.pangrova/env.sh
             cmake --preset dev-release
 
+      - name: Qualify pinned Native OSS SDK component
+        id: native-oss-qualification
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/run-native-step
+        with:
+          log: native-oss-sdk
+          title: Native OSS component qualification failed
+          working-directory: pangrova-worker-native
+          command: cmake --build build --target pangrova_oss_range_qualification
+
+      - name: Seal actual Native OSS qualification artifacts
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          artifact="$NATIVE_LIB_DIR/oss-range-qualification/artifact"
+          cp "$RUNNER_TEMP/native-oss-sdk.log" "$artifact/qualification.log"
+          cd "$artifact"
+          sha256sum official-source.tar sdk-headers.tar.gz libalibabacloud-oss-cpp-sdk.a \
+            oss-range-probe probe-link.map sdk-compile-commands.json provenance.txt qualification.log > SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      - name: Upload same-run Native OSS qualification artifacts
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-oss-sdk-${{ fromJSON(inputs.platform).name }}
+          path: pangrova-worker-native/build/oss-range-qualification/artifact/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+
       - name: CMake build
         id: native-cmake-build
         uses: ./.github/actions/run-native-step

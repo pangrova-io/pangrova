@@ -1,5 +1,6 @@
 package org.pangrova.streaming.cdc;
 
+import org.pangrova.connector.api.commit.CdcCommitEventTimeEvidence.RangeEvidence;
 import org.pangrova.common.api.annotation.Experimental;
 
 import java.util.List;
@@ -10,7 +11,7 @@ public record CdcRangeIngestResult(
         long consumedRecordCount,
         long decodedEnvelopeCount,
         List<byte[]> commitFragments,
-        List<CdcRangeEventTimeEvidence> rangeEvidence) {
+        List<RangeEvidence> rangeEvidence) {
 
     public CdcRangeIngestResult {
         if (consumedRecordCount < 0 || decodedEnvelopeCount < 0) {
@@ -23,13 +24,13 @@ public record CdcRangeIngestResult(
                 : commitFragments.stream().map(byte[]::clone).toList();
     }
 
-    private static void requireEvidenceCounts(List<CdcRangeEventTimeEvidence> ranges, long consumed, long decoded) {
-        long actualConsumed = ranges.stream().mapToLong(CdcRangeEventTimeEvidence::consumedRecords)
+    private static void requireEvidenceCounts(List<RangeEvidence> ranges, long consumed, long decoded) {
+        long actualConsumed = ranges.stream().mapToLong(RangeEvidence::consumedRecords)
                 .reduce(0L, Math::addExact);
-        long actualDecoded = ranges.stream().mapToLong(CdcRangeEventTimeEvidence::decodedEnvelopes)
+        long actualDecoded = ranges.stream().mapToLong(RangeEvidence::decodedEnvelopes)
                 .reduce(0L, Math::addExact);
         if (ranges.isEmpty() || actualConsumed != consumed || actualDecoded != decoded
-                || ranges.stream().map(CdcRangeEventTimeEvidence::range).distinct().count() != ranges.size()) {
+                || ranges.stream().map(RangeEvidence::range).distinct().count() != ranges.size()) {
             throw new IllegalArgumentException("CDC range evidence must match exactly the consumed and decoded counts");
         }
     }

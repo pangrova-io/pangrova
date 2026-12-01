@@ -1,6 +1,8 @@
 package org.pangrova.coordinator.streaming;
 
-import org.pangrova.persistence.query.api.commit.CdcSourceIdentity;
+import org.pangrova.connector.api.commit.CdcCommitEventTimeEvidence.RangeEvidence;
+import org.pangrova.connector.api.commit.CdcCommitEventTimeEvidence;
+import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
 import org.pangrova.protocol.v2.SecurityContext;
 import org.pangrova.protocol.v2.StageResourceGrant;
 import org.pangrova.protocol.v2.TaskAttemptId;
@@ -14,6 +16,7 @@ import org.pangrova.streaming.cdc.CdcTaskRange;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Optional;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -117,13 +120,15 @@ public final class CdcTaskPlanner {
         private final List<TaskRequest> tasks;
         private final Map<TopicPartitionOffset, Long> endOffsets;
         private final String tenantId;
+        private final String sourceFormat;
         private final long streamEpoch;
-        private final CdcSourceIdentity source;
+        private final CdcSourceCommitIdentity source;
 
         private CdcTaskPlan(StreamState stream, List<TaskRequest> tasks,
                 Map<TopicPartitionOffset, Long> starts, Map<TopicPartitionOffset, Long> admittedEnds) {
             this.tasks = List.copyOf(tasks);
             this.tenantId = stream.tenantId();
+            this.sourceFormat = stream.sourceFormat();
             this.streamEpoch = stream.epoch();
             if (tasks.isEmpty()) {
                 if (!starts.isEmpty() || !admittedEnds.isEmpty()) {
@@ -141,9 +146,10 @@ public final class CdcTaskPlanner {
         public Map<TopicPartitionOffset, Long> endOffsets() { return endOffsets; }
 
         /** The checkpoint ID is stable across maintenance-owner revisions; neither is inferred from the other. */
-        public CdcSourceIdentity sourceIdentity(StreamState stream) {
+        public CdcSourceCommitIdentity sourceIdentity(StreamState stream) {
             if (source == null) throw new IllegalStateException("Empty CDC plan has no durable checkpoint");
             if (!tenantId.equals(stream.tenantId()) || streamEpoch != stream.epoch()
+                    || !sourceFormat.equals(stream.sourceFormat())
                     || !source.streamId().equals(stream.streamName())
                     || !source.sourceEpoch().equals(stream.checkpointId())) {
                 throw new IllegalStateException("CDC plan belongs to a different stream revision");
@@ -151,16 +157,29 @@ public final class CdcTaskPlanner {
             return source;
         }
 
+        /** Bind only the actual complete staged range observations to the original admitted intervals. */
+        public CdcSourceCommitIdentity sourceWithEventTime(
+                StreamState stream, List<RangeEvidence> observed) {
+            var admitted = sourceIdentity(stream);
+            var evidence = new CdcCommitEventTimeEvidence(stream.sourceFormat(), observed);
+            return new CdcSourceCommitIdentity(admitted.streamId(), admitted.sourceEpoch(), admitted.ranges(),
+                    Optional.of(evidence));
+        }
+
         /** Resolve the original acknowledgement boundary from the same journaled source, including replay. */
-        public Map<TopicPartitionOffset, Long> acknowledgedOffsets(CdcSourceIdentity committed) {
-            if (source == null || !source.equals(committed)) {
+        public Map<TopicPartitionOffset, Long> acknowledgedOffsets(CdcSourceCommitIdentity committed) {
+            if (source == null || committed == null || !source.streamId().equals(committed.streamId())
+                    || !source.sourceEpoch().equals(committed.sourceEpoch())
+                    || !source.ranges().equals(committed.ranges())
+                    || committed.eventTimeEvidence().filter(evidence ->
+                            !sourceFormat.equals(evidence.sourceFormat())).isPresent()) {
                 throw new IllegalStateException("CDC publication source differs from its admitted plan");
             }
             return endOffsets;
         }
 
-        private static CdcSourceIdentity sourceFromTasks(StreamState stream, List<TaskRequest> tasks) {
-            List<CdcSourceIdentity.OffsetRange> ranges = new ArrayList<>();
+        private static CdcSourceCommitIdentity sourceFromTasks(StreamState stream, List<TaskRequest> tasks) {
+            List<CdcSourceCommitIdentity.OffsetRange> ranges = new ArrayList<>();
             for (TaskRequest task : tasks) {
                 if (!task.hasCdcIngest()) {
                     throw new IllegalStateException("CDC task has no admitted source intervals");
@@ -174,14 +193,14 @@ public final class CdcTaskPlanner {
                     throw new IllegalStateException("CDC task belongs to a different stream revision or source");
                 }
                 for (var range : ingest.getRangesList()) {
-                    ranges.add(new CdcSourceIdentity.OffsetRange(range.getTopic(), range.getPartition(),
+                    ranges.add(new CdcSourceCommitIdentity.OffsetRange(range.getTopic(), range.getPartition(),
                             range.getStartOffset(), range.getEndOffset()));
                 }
             }
-            return new CdcSourceIdentity(stream.streamName(), stream.checkpointId(), ranges);
+            return new CdcSourceCommitIdentity(stream.streamName(), stream.checkpointId(), ranges, Optional.empty());
         }
 
-        private static Map<TopicPartitionOffset, Long> exactCoverage(CdcSourceIdentity source,
+        private static Map<TopicPartitionOffset, Long> exactCoverage(CdcSourceCommitIdentity source,
                 Map<TopicPartitionOffset, Long> starts, Map<TopicPartitionOffset, Long> admittedEnds) {
             Map<TopicPartitionOffset, Long> covered = new HashMap<>(starts);
             // The intervals must be contiguous even though the source log's visible records may be sparse.

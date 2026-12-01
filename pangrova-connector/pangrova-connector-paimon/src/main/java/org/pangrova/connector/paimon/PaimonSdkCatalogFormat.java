@@ -117,7 +117,8 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
                         .setOutputHandle(org.pangrova.protocol.v2.SerializedConnectorOutputHandle.newBuilder()
                                 .setTypeUrl(codec.typeUrl()).setCodecVersion(codec.codecVersion())
                                 .setPayload(com.google.protobuf.ByteString.copyFrom(payload))
-                                .setPayloadChecksum(org.pangrova.protocol.checksum.ProtocolChecksums.sha256(payload))))
+                                .setPayloadChecksum(org.pangrova.protocol.checksum.ProtocolChecksums.sha256(payload))
+                                .addAllWriteColumnNames(codec.writeColumnNames(handle))))
                 .build().toByteArray();
     }
 
@@ -178,6 +179,22 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
             }
         };
         PaimonCatalogAppendSession.append(plan, schema, sdkRows, authority, location,
+                () -> ObjectStoreProviders.open(location.profile().type(), getClass().getClassLoader()),
+                drafts, LIMITS, () -> new EmbeddedCommit(plan, publisher));
+    }
+
+    @Override public void appendIssued(PaimonStagedObject.Plan plan, PaimonInitialSchema seed,
+            PaimonAppendAuthority authority, Map<String, String> resolvedCatalog, Path drafts, Publisher publisher)
+            throws Exception {
+        var schema = TableSchema.fromJson(seed.json());
+        requireInitial(schema);
+        if (!schema.partitionKeys().isEmpty()
+                || !Sha256Digests.equalSha256(seed.fingerprint(), plan.root().schemaFingerprint())
+                || !seed.json().equals(JsonSerdeUtil.toJson(schema))) {
+            throw new IllegalArgumentException("Issued Paimon append requires its original unpartitioned SDK schema");
+        }
+        var location = PaimonObjectStoreCatalog.retainedRoute(resolvedCatalog, plan.root().scope().tableRoot());
+        PaimonCatalogAppendSession.appendIssued(plan, schema, authority, location,
                 () -> ObjectStoreProviders.open(location.profile().type(), getClass().getClassLoader()),
                 drafts, LIMITS, () -> new EmbeddedCommit(plan, publisher));
     }

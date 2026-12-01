@@ -49,6 +49,72 @@ final class JdbcPaimonStagedObjects {
         return slot;
     }
 
+    static PaimonStagedObject adopt(Connection c, PaimonStagedObject.Plan plan, UUID event,
+            CatalogObjectMembership.ExactReceipt receipt) throws SQLException {
+        var slot = new PaimonStagedObject(event, plan, receipt.uri(), receipt.revision().sizeBytes(),
+                receipt.sha256());
+        slot.requireRevision(receipt.revision());
+        receipt.toMembershipReceipt(plan.root().scope());
+        try (var read = c.prepareStatement(
+                "SELECT * FROM paimon_reserved_append_objects WHERE issued_event=? FOR UPDATE")) {
+            read.setObject(1, event);
+            try (var row = read.executeQuery()) {
+                if (row.next()) {
+                    if (!matches(row, slot) || !receipt.revision().versionId().equals(row.getString("object_version"))
+                            || !java.util.List.of("ACKNOWLEDGED", "VERIFIED").contains(row.getString("state"))) {
+                        throw new IllegalStateException(
+                                "Original Paimon Worker adoption differs from its retained slot");
+                    }
+                    return slot;
+                }
+            }
+        }
+        try (var insert = c.prepareStatement("""
+                INSERT INTO paimon_reserved_append_objects
+                (reservation,fingerprint,table_uuid,branch,parent_revision,parent_snapshot,provider,storage_scope,
+                 uri,object_key,bytes,sha256,state,object_version,issued_event)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'ACKNOWLEDGED',?,?)
+                """)) {
+            int i = 1;
+            insert.setObject(i++, event);
+            insert.setString(i++, plan.fingerprint());
+            insert.setObject(i++, plan.root().tableUuid());
+            insert.setString(i++, plan.root().branch());
+            insert.setObject(i++, plan.parentRevision());
+            insert.setLong(i++, plan.parentSnapshot());
+            insert.setString(i++, slot.provider().name());
+            insert.setString(i++, slot.scope());
+            insert.setString(i++, slot.uri());
+            insert.setString(i++, slot.objectKey());
+            insert.setLong(i++, slot.bytes());
+            insert.setBytes(i++, HexFormat.of().parseHex(slot.sha256()));
+            insert.setString(i++, receipt.revision().versionId());
+            insert.setObject(i, event);
+            insert.executeUpdate();
+        }
+        return slot;
+    }
+
+    static void requireVerifiedAdopted(Connection c, PaimonStagedObject.Plan plan, UUID event,
+            CatalogObjectMembership.ExactReceipt exact) throws SQLException {
+        var slot = new PaimonStagedObject(event, plan, exact.uri(), exact.revision().sizeBytes(), exact.sha256());
+        slot.requireRevision(exact.revision());
+        try (var read = c.prepareStatement("""
+                SELECT s.* FROM paimon_reserved_append_objects s
+                JOIN paimon_catalog_members m ON m.fingerprint=s.fingerprint AND m.uri=s.uri
+                   AND m.object_version=s.object_version AND m.bytes=s.bytes AND m.sha256=s.sha256
+                WHERE s.issued_event=? AND s.state='VERIFIED'
+                """)) {
+            read.setObject(1, event);
+            try (var row = read.executeQuery()) {
+                if (!row.next() || !matches(row, slot)
+                        || !exact.revision().versionId().equals(row.getString("object_version"))) {
+                    throw new IllegalStateException("Paimon accepted closure lacks its exact verified original Worker");
+                }
+            }
+        }
+    }
+
     static void start(Connection c, PaimonStagedObject slot) throws SQLException {
         if (!"RESERVED".equals(lock(c, slot).state())) {
             throw new IllegalStateException("Paimon object submission was already started; do not resubmit");

@@ -49,7 +49,10 @@ class CdcRangeSourceEvidenceTest {
         assertThat(staged).hasSize(5);
         assertThat(result.rangeEvidence()).hasSize(2);
         assertThat(result.rangeEvidence().get(0)).satisfies(evidence -> {
-            assertThat(evidence.range()).isEqualTo(first);
+            assertThat(evidence.range().topic()).isEqualTo(first.topic());
+            assertThat(evidence.range().partition()).isEqualTo(first.partition());
+            assertThat(evidence.range().startOffset()).isEqualTo(first.startOffset());
+            assertThat(evidence.range().endOffset()).isEqualTo(first.endOffset());
             assertThat(evidence.consumedRecords()).isEqualTo(2);
             assertThat(evidence.decodedEnvelopes()).isEqualTo(3);
             assertThat(evidence.missingEventTimes()).isZero();
@@ -57,7 +60,10 @@ class CdcRangeSourceEvidenceTest {
             assertThat(evidence.latest()).contains(Instant.ofEpochMilli(1000));
         });
         assertThat(result.rangeEvidence().get(1)).satisfies(evidence -> {
-            assertThat(evidence.range()).isEqualTo(second);
+            assertThat(evidence.range().topic()).isEqualTo(second.topic());
+            assertThat(evidence.range().partition()).isEqualTo(second.partition());
+            assertThat(evidence.range().startOffset()).isEqualTo(second.startOffset());
+            assertThat(evidence.range().endOffset()).isEqualTo(second.endOffset());
             assertThat(evidence.consumedRecords()).isEqualTo(2);
             assertThat(evidence.decodedEnvelopes()).isEqualTo(2);
             assertThat(evidence.missingEventTimes()).isEqualTo(1);

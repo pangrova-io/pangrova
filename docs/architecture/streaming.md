@@ -62,10 +62,16 @@ connector processing timestamp; Canal uses binlog execution time rather than
 message-build time; Maxwell uses its declared source event timestamp. Missing
 or unsupported timestamps are absent, not synthesized from the epoch,
 broker position, or processing clock. Snapshot data reads do not establish
-historical change event time. A receipt describes actual staged data only;
-it is not yet an accepted catalog commit or a watermark. Journal-bound,
-partition-complete event-time progress and late-data policy remain a separate
-qualification.
+historical change event time. A staging result is not an accepted commit.
+The MAINTENANCE role binds its complete staged range evidence to the original
+write intent. The same canonical connector identity carries the exact source
+range membership, source format, cardinalities and event-time extrema through
+publication and recovery. The journal and its compact receipt preserve this
+evidence atomically, including after the redo files are retired. Worker
+terminal receipts do not yet carry these observations; absent evidence remains
+unknown. An accepted range is still not a partition-complete watermark:
+bounded-lateness policy, complete partition inventory and atomic progress
+advancement remain separate qualification.
 
 
 ## 0. Product Positioning
@@ -510,8 +516,8 @@ and [DML](../sql-reference/dml.md).
 
 ### 5.2 Table-Level Watermark (design only)
 
-The following is illustrative until exact committed event-time receipts and a
-complete partition/late-data policy qualify this path. The CDC pipeline does
+The following is illustrative until complete partition/late-data policy
+and accepted-range progress qualification are available in both roles. The CDC pipeline does
 not advance table watermarks from a batch maximum. Existing persisted
 watermark state is restored but not guessed or advanced by that pipeline.
 

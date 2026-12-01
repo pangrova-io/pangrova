@@ -34,7 +34,7 @@ import org.pangrova.protocol.v2.SecurityContext;
 import org.pangrova.protocol.v2.TaskExecutionOptions;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.TaskRequest;
-import org.pangrova.testing.integration.e2e.write.IssuedIcebergWorkerTestDriver;
+import org.pangrova.testing.integration.e2e.write.IssuedSdkWorkerTestDriver;
 import org.pangrova.protocol.v2.WorkerExecutionIdentity;
 import org.pangrova.protocol.v2.WriteOutputBinding;
 import org.pangrova.protocol.v2.WriteTaskOptions;
@@ -417,7 +417,8 @@ public class IcebergIssuedWorkerIntegrationTest {
     private static byte[] produce(IcebergWriteObjectAuthorityIntegrationTest.Planned p,
             IcebergOutputTableHandle handle, Issued issued, Supplier<ObjectStoreAccessorProvider> stores, Path spool,
             long value) throws IOException {
-        byte[] receipt = IssuedIcebergWorkerTestDriver.produce(issued.request(), handle,
+        byte[] receipt = IssuedSdkWorkerTestDriver.produce(issued.request(), handle,
+                new org.pangrova.connector.iceberg.IcebergMetadata(new org.apache.iceberg.jdbc.JdbcCatalog(), "lake"),
                 () -> sink(p, handle, issued, stores, spool), value);
         assertThatThrownBy(() -> sink(p, handle, issued, stores, spool))
                 .hasMessageContaining("already opened");

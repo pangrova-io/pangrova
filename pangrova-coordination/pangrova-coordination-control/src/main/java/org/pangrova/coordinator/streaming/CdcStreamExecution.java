@@ -1,7 +1,7 @@
 package org.pangrova.coordinator.streaming;
 
 import org.pangrova.connector.api.session.ConnectorSession;
-import org.pangrova.persistence.query.api.commit.CdcSourceIdentity;
+import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.persistence.query.api.commit.WriteCommitJournal;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
@@ -28,7 +28,7 @@ public final class CdcStreamExecution {
     @FunctionalInterface
     public interface OffsetCommitter {
         void commit(
-                CdcSourceIdentity source,
+                CdcSourceCommitIdentity source,
                 Map<TopicPartitionOffset, Long> endOffsets,
                 String commitFingerprint);
     }
@@ -73,7 +73,7 @@ public final class CdcStreamExecution {
         if (plan.tasks().isEmpty()) {
             throw new IllegalArgumentException("CDC execution has no planned tasks");
         }
-        CdcSourceIdentity source = plan.sourceIdentity(stream);
+        CdcSourceCommitIdentity source = plan.sourceIdentity(stream);
         List<byte[]> fragments = new ArrayList<>();
         for (TaskRequest task : plan.tasks()) {
             dispatcher.dispatch(task);

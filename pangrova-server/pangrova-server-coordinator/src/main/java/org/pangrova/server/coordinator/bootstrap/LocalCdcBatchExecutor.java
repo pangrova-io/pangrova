@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.connector.api.commit.CdcCommitEventTimeEvidence.RangeEvidence;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.coordinator.coordination.CoordinatorExecutionAuthority;
 import org.pangrova.coordinator.query.task.write.WriteCommitRecoveryService;
@@ -10,7 +11,7 @@ import org.pangrova.coordinator.streaming.CdcWriteCommitCoordinator;
 import org.pangrova.coordinator.streaming.CdcWriteIntentFactory;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.metadata.api.catalog.CatalogHandle;
-import org.pangrova.persistence.query.api.commit.CdcSourceIdentity;
+import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
 import org.pangrova.persistence.query.api.commit.CdcWriteCheckpoint;
 import org.pangrova.persistence.query.api.commit.WriteCommitJournal;
 import org.pangrova.persistence.query.api.transaction.WriteCommitQuarantineStore;
@@ -55,18 +56,19 @@ final class LocalCdcBatchExecutor {
             CdcSourceReader reader, CdcWriteAuthority.CdcWritePlan writePlan, CdcTaskPlan plan,
             ExecutionAnchor anchor, BooleanSupplier stagingCancelled, Runnable fence,
             CdcWriteCommitCoordinator.Publisher publisher, CdcStreamExecution.OffsetCommitter acknowledge) {
-        CdcSourceIdentity source = plan.sourceIdentity(stream);
+        plan.sourceIdentity(stream); // Validate the admitted stream revision before staging any private files.
         var converter = converters.get(stream.sourceFormat());
         var writer = new BoundCdcPageSinkWriter(catalog.getPageSinkProvider(), session, writePlan.outputHandle());
         var allowed = CdcWriteAuthority.privileges(stream);
         var fragments = new ArrayList<byte[]>();
+        var evidence = new ArrayList<RangeEvidence>();
         for (var task : plan.tasks()) {
             var ranges = task.getCdcIngest().getRangesList().stream().map(range -> new CdcTaskRange(
                     range.getTopic(), range.getPartition(), range.getStartOffset(), range.getEndOffset())).toList();
             var spec = new CdcRangeIngestSpec(stream.streamName(), stream.checkpointId(), ranges,
                     MAX_RECORDS_PER_POLL, POLL_TIMEOUT, IDLE_TIMEOUT);
             // Only private files are staged here. Check durable ownership again before recording the intent.
-            fragments.addAll(new CdcRangeIngestor(spec, reader, converter, envelopes -> {
+            var ingested = new CdcRangeIngestor(spec, reader, converter, envelopes -> {
                 envelopes.forEach(envelope -> {
                     Privilege operation = Privilege.valueOf(envelope.operation().name());
                     if (!allowed.contains(operation)) {
@@ -76,9 +78,12 @@ final class LocalCdcBatchExecutor {
                 return writer.writeBatch(envelopes);
             }, () -> Thread.currentThread().isInterrupted() || stagingCancelled.getAsBoolean()
                     || System.currentTimeMillis() >= task.getDeadlineEpochMs())
-                    .ingest(writer.requiresSingleRange()).commitFragments());
+                    .ingest(writer.requiresSingleRange());
+            fragments.addAll(ingested.commitFragments());
+            evidence.addAll(ingested.rangeEvidence());
         }
         fence.run();
+        CdcSourceCommitIdentity source = plan.sourceWithEventTime(stream, evidence);
         var intent = CdcWriteIntentFactory.create(anchor.executionId(), stream, session, writePlan, source,
                 fragments, writePlan.outputHandle().writeBaseSnapshotId().orElse(-1L), System.currentTimeMillis(),
                 anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken());

@@ -236,6 +236,15 @@ class PaimonSharedObjectFileIOTest {
     }
 
     static final class StageJournal implements PaimonAppendAuthority.Reservations {
+        @Override public void requireUnissuedRows(org.pangrova.protocol.catalog.PaimonStagedObject.Plan plan) {
+            java.util.Objects.requireNonNull(plan);
+        }
+
+        @Override public java.util.List<PaimonAppendAuthority.IssuedObject> adoptOriginalWorkers(
+                org.pangrova.protocol.catalog.PaimonStagedObject.Plan plan) {
+            throw new IllegalStateException("Stage-only fixture has no original Worker issuance");
+        }
+
         private final Map<String, org.pangrova.protocol.catalog.PaimonStagedObject> slots = new HashMap<>();
         private final java.util.Set<java.util.UUID> started = new java.util.HashSet<>();
         private final Map<java.util.UUID, ExactObjectRevision> acknowledgements = new HashMap<>();

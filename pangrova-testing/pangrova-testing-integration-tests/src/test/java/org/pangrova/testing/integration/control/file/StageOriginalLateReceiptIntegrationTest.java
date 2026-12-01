@@ -32,6 +32,7 @@ import org.pangrova.file.api.importing.StageImportAccess;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.file.api.importing.StageImportRows;
 import org.pangrova.filesystem.api.blob.BlobObjectId;
+import org.pangrova.filesystem.api.blob.ManagedFileCapabilityKeyring;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.persistence.file.api.importing.StageImportJobStore;
@@ -723,12 +724,23 @@ class StageOriginalLateReceiptIntegrationTest {
         }
     }
 
+    static JdbcStageImportStore exactIntentStore(DataSource db, ObjectLocation destination,
+            ManagedFileCapabilityKeyring keys) {
+        return new JdbcStageImportStore(db, new JdbcExecutionTransactionFence(), new FixtureAuthority(null, keys),
+                destination);
+    }
+
     /** Existing Stage current-authority interface with explicit isolated actor/exit fixtures; no public producer. */
     private static final class FixtureAuthority implements JdbcStageImportStore.CurrentAuthority {
         private final StageImportCurrentAuthority issuance;
+        private final ManagedFileCapabilityKeyring exactKeys;
 
         FixtureAuthority() { this(null); }
-        FixtureAuthority(StageImportCurrentAuthority issuance) { this.issuance = issuance; }
+        FixtureAuthority(StageImportCurrentAuthority issuance) { this(issuance, null); }
+        FixtureAuthority(StageImportCurrentAuthority issuance, ManagedFileCapabilityKeyring exactKeys) {
+            this.issuance = issuance;
+            this.exactKeys = exactKeys;
+        }
 
         @Override public void requireCurrent(Connection c, StageImportManifest manifest, UserIdentity actor) {
             if (!USER.equals(actor) || !manifest.tenantId().equals("tenant")) throw new AccessDeniedException("fixture");
@@ -759,6 +771,12 @@ class StageOriginalLateReceiptIntegrationTest {
                 throw new AccessDeniedException("fixture");
             }
         }
+        @Override public void requireExactIntent(Connection c, StageImportStore.State state,
+                StageImportStore.FrozenExactIntent intent, List<StageImportManifest.JoinedExactCopy> joined,
+                UserIdentity actor, boolean initial) throws java.sql.SQLException {
+            StageExactIntentFixture.requireCurrentIntent(c, state, intent, joined, exactKeys, initial);
+        }
+
         @Override public void requireBinding(Connection c, StageImportStore.State state,
                 StageImportStore.StageWriteIntent binding, UserIdentity actor) {
             throw new AccessDeniedException("Private fixture has no child publication");

@@ -20,7 +20,7 @@ import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
-import org.pangrova.persistence.query.api.commit.CdcSourceIdentity;
+import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
 import org.junit.jupiter.api.Test;
@@ -78,7 +78,7 @@ class DefaultWriteCommitReconcilerTest extends org.pangrova.testing.testkit.Cont
     }
 
     private static WriteCommitEntry pending(String tableName, List<byte[]> fragments, String writeMode,
-            CdcSourceIdentity cdcSource) {
+            CdcSourceCommitIdentity cdcSource) {
         byte[] binding = ConnectorWriteBindingFactory.create(
                 catalog(new RecordingMetadata()),
                 new TestOutputHandle(new SchemaTableName("sales", "orders"), writeMode, false))
@@ -121,8 +121,8 @@ class DefaultWriteCommitReconcilerTest extends org.pangrova.testing.testkit.Cont
         var metadata = new RecordingMetadata();
         var reconciler = new DefaultWriteCommitReconciler(
                 new InMemoryWriteCommitJournal(), ignored -> catalog(metadata));
-        var source = new CdcSourceIdentity("orders", "checkpoint-1",
-                List.of(new CdcSourceIdentity.OffsetRange("orders", 0, 10, 11)));
+        var source = new CdcSourceCommitIdentity("orders", "checkpoint-1",
+                List.of(new CdcSourceCommitIdentity.OffsetRange("orders", 0, 10, 11)), Optional.empty());
 
         var outcome = reconciler.reconcile(pending(TABLE, List.of(new byte[]{1}), "MERGE", source), 0L);
 

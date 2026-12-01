@@ -1,6 +1,7 @@
 package org.pangrova.protocol.catalog;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
 
 import java.util.List;
@@ -21,7 +22,22 @@ public record PaimonAppendAuthority(Parent parent, Reservations reservations, Pr
         List<CatalogObjectMembership.Receipt> members(PaimonStagedObject.Plan plan, PaimonRetainedPublication accepted);
     }
 
+    /** Originating Worker ACK already adopted into the existing physical slot ledger. */
+    public record IssuedObject(PaimonStagedObject slot, PaimonWorkerWriteReceipt receipt) {
+        public IssuedObject {
+            Objects.requireNonNull(slot);
+            Objects.requireNonNull(receipt);
+            if (!slot.uri().equals(receipt.object().uri())
+                    || !Sha256Digests.equalSha256(slot.sha256(), receipt.object().sha256())) {
+                throw new IllegalArgumentException("Paimon issued object differs from its original ACK");
+            }
+            slot.requireRevision(receipt.object().revision());
+        }
+    }
+
     public interface Reservations {
+        void requireUnissuedRows(PaimonStagedObject.Plan plan);
+        List<IssuedObject> adoptOriginalWorkers(PaimonStagedObject.Plan plan);
         PaimonStagedObject reserve(PaimonStagedObject.Plan plan, String uri, long bytes, String sha256);
         void start(PaimonStagedObject slot);
         void acknowledge(PaimonStagedObject slot, ExactObjectRevision revision);

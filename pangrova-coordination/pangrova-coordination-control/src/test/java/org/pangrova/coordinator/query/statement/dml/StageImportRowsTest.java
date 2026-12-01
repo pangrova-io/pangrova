@@ -8,14 +8,16 @@ import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.file.api.importing.StageImportRows;
 import org.pangrova.filesystem.api.blob.BlobObjectId;
 import org.pangrova.filesystem.api.blob.ExactManagedFileReference;
-import org.pangrova.filesystem.api.blob.ManagedFileCapabilitySigner;
+import org.pangrova.filesystem.api.blob.ManagedFileCapabilityKeyring;
 import org.pangrova.filesystem.api.blob.ManagedFileRevision;
 import org.pangrova.parser.api.ast.InsertStatement;
 import org.pangrova.parser.syntax.AntlrSqlParser;
 import org.pangrova.types.value.ColumnValue;
 
 import java.time.Instant;
+import java.util.Base64;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
@@ -62,9 +64,11 @@ class StageImportRowsTest {
         var left = selected(first, "c".repeat(64));
         var right = selected(second, "d".repeat(64));
         var target = new StageImportRows.Target("lake", "data", "events", "file");
-        try (var signer = new ManagedFileCapabilitySigner(new byte[32])) {
-            var plan = StageImportRows.exactPlan(manifest, List.of(right, left), signer, target);
-            assertThat(StageImportRows.exactPlan(manifest, List.of(left, right), signer, target)).isEqualTo(plan);
+        UUID generation = UUID.randomUUID();
+        try (var keys = ManagedFileCapabilityKeyring.resolve(generation, Map.of(generation, "fixture"),
+                ref -> Base64.getEncoder().encodeToString(new byte[32]))) {
+            var plan = StageImportRows.exactPlan(manifest, List.of(right, left), keys, target);
+            assertThat(StageImportRows.exactPlan(manifest, List.of(left, right), keys, target)).isEqualTo(plan);
             assertThat(plan.expectedRows()).isEqualTo(2);
             assertThat(plan.sqlSha256()).isEqualTo(Sha256Digests.sha256Hex(plan.sql()));
             var parsed = (InsertStatement) new AntlrSqlParser().parse(plan.sql());
@@ -82,12 +86,12 @@ class StageImportRowsTest {
                 assertThat(row.fields().get(4)).isNotNull();
                 var reference = ExactManagedFileReference.parse(value.uri(), value.mimeType(), value.sizeBytes(),
                         value.checksum());
-                signer.requireExactReference(reference, i == 0 ? left.revision() : right.revision());
+                keys.requireExactReference(reference, i == 0 ? left.revision() : right.revision());
             }
             assertThat(StageImportRows.requestFingerprint(manifest, plan)).isEqualTo(
                     StageImportRows.requestFingerprint(manifest,
-                            StageImportRows.exactPlan(manifest, List.of(right, left), signer, target)));
-            assertThatThrownBy(() -> StageImportRows.exactPlan(manifest, List.of(left), signer, target))
+                            StageImportRows.exactPlan(manifest, List.of(right, left), keys, target)));
+            assertThatThrownBy(() -> StageImportRows.exactPlan(manifest, List.of(left), keys, target))
                     .isInstanceOf(IllegalArgumentException.class);
         }
     }

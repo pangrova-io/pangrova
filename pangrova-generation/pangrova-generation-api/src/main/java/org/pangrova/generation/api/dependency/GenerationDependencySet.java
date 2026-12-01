@@ -10,6 +10,7 @@ import java.util.Comparator;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 
 /** Canonically ordered dependency set and its stable SHA-256 identity. */
@@ -51,6 +52,29 @@ public record GenerationDependencySet(List<GenerationDependency> dependencies, S
     /** Canonical singleton form used by existing table-snapshot artifact jobs. */
     public static GenerationDependencySet sourceSnapshot(String sourceId, String snapshot) {
         return of(List.of(new GenerationDependency("SOURCE_SNAPSHOT", sourceId, snapshot)));
+    }
+
+    /** Exact connector-selected source evidence; the primary source FQN remains separately pinned. */
+    public static GenerationDependencySet selectedSourceSnapshot(
+            String sourceId, String snapshot, String selectedSourceIdentity) {
+        return of(List.of(new GenerationDependency("SOURCE_SNAPSHOT", sourceId, snapshot),
+                new GenerationDependency("SOURCE_SELECTION", sourceId, selectedSourceIdentity)));
+    }
+
+    /**
+     * Only the exact canonical single-source contract proves a selected source.
+     * A legacy snapshot singleton or another dependency shape cannot supply
+     * the connector-owned identity by inference from a name or snapshot token.
+     */
+    public Optional<String> selectedSourceIdentity(String sourceId, String snapshot) {
+        if (dependencies.size() != 2) {
+            return Optional.empty();
+        }
+        return dependencies.stream().filter(dependency -> dependency.kind().equals("SOURCE_SELECTION")
+                        && dependency.id().equals(sourceId))
+                .map(GenerationDependency::version)
+                .filter(identity -> equals(selectedSourceSnapshot(sourceId, snapshot, identity)))
+                .findFirst();
     }
 
     /** A tabular physical output schema is independent of the artifact format signature. */

@@ -1,5 +1,6 @@
 package org.pangrova.persistence.query.api.commit;
 
+import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
 import org.pangrova.connector.api.enums.NativeWriteCommitOutcome;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
@@ -70,7 +71,7 @@ public record WriteCommitEntry(
         long executionFencingToken,
         NativeWriteFinalization publication,
         CopyFileCommitClaim copyFile,
-        CdcSourceIdentity cdcSource) {
+        CdcSourceCommitIdentity cdcSource) {
 
     public WriteCommitEntry {
         requireText(queryId, "queryId");
@@ -172,20 +173,9 @@ public record WriteCommitEntry(
 
     /** Binds the current coordinator's claim without changing the stored write identity. */
     DistributedWriteCommitContext commitContext(java.util.function.BooleanSupplier claim) {
-        org.pangrova.connector.api.commit.CdcSourceCommitIdentity connectorCdc =
-                cdcSource == null ? null
-                        : new org.pangrova.connector.api.commit.CdcSourceCommitIdentity(
-                                cdcSource.streamId(), cdcSource.sourceEpoch(),
-                                cdcSource.ranges().stream()
-                                        .map(range ->
-                                                new org.pangrova.connector.api.commit
-                                                        .CdcSourceCommitIdentity.OffsetRange(
-                                                        range.topic(), range.partition(),
-                                                        range.startOffset(), range.endOffset()))
-                                        .toList());
         return new DistributedWriteCommitContext(
                 queryId, tenantId, baseSnapshotId, writeOutputBinding, commitFingerprint,
-                principal, authorizationReceipt, copyFile, connectorCdc, claim);
+                principal, authorizationReceipt, copyFile, cdcSource, claim);
     }
 
     /**

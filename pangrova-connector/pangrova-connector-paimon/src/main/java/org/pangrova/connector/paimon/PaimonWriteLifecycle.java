@@ -204,23 +204,12 @@ final class PaimonWriteLifecycle {
             throw new ConnectorException(PangrovaErrorCode.CONNECTOR_WRITE_ERROR,
                     "Paimon commit context does not match the bound write handle");
         }
-        var cdcSource = context.cdcSource() == null ? null
-                : new org.pangrova.persistence.query.api.commit.CdcSourceIdentity(
-                        context.cdcSource().streamId(),
-                        context.cdcSource().sourceEpoch(),
-                        context.cdcSource().ranges().stream()
-                                .map(range ->
-                                        new org.pangrova.persistence.query.api.commit
-                                                .CdcSourceIdentity.OffsetRange(
-                                                range.topic(), range.partition(),
-                                                range.startOffset(), range.endOffset()))
-                                .toList());
         String expected = org.pangrova.persistence.query.api.commit.WriteCommitFingerprint.compute(
                 new org.pangrova.persistence.query.api.commit.WriteCommitFingerprint.Intent(context.executionId(),
                         context.tenantId(), catalogName,
                         new SchemaTableName(handle.schemaName(), handle.tableName()).toString(),
                         handle.writeMode(), handle.baseSnapshotId(), bindingBytes,
-                        context.principal(), context.authorizationReceipt(), null, cdcSource), fragments);
+                        context.principal(), context.authorizationReceipt(), null, context.cdcSource()), fragments);
         if (!expected.equals(context.commitFingerprint())) {
             throw new ConnectorException(PangrovaErrorCode.CONNECTOR_WRITE_ERROR,
                     "Paimon write payload does not match durable commit fingerprint");

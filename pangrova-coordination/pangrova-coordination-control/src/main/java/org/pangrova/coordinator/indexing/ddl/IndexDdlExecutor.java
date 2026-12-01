@@ -294,7 +294,10 @@ public final class IndexDdlExecutor implements AutoCloseable {
         }
         var accessors = deps.accessorResolver().forSession(
                 SessionContextConverter.toConnectorSession(context, tableRef.catalog(), tableRef.schema()));
-        var statuses = new IndexStatusReader(deps.indexMetadataStore(), accessors).read(tableRef, indexes);
+        var nativeSource = Optional.ofNullable(deps.buildServices().aiNative())
+                .map(DurableIndexBuildService::publicationSource);
+        var statuses = new IndexStatusReader(deps.indexMetadataStore(), accessors, nativeSource)
+                .read(tableRef, indexes);
         return java.util.stream.IntStream.range(0, indexes.size())
                 .mapToObj(i -> statuses.get(i).appendTo(descriptorRow(indexes.get(i)))).toList();
     }

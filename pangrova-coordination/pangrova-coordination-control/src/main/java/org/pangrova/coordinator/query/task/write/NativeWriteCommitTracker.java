@@ -5,7 +5,7 @@ import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.commit.WriteAuthorizationReceipt;
 import org.pangrova.common.file.CopyFileCommitClaim;
-import org.pangrova.persistence.query.api.commit.CdcSourceIdentity;
+import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -78,7 +78,7 @@ public class NativeWriteCommitTracker {
                                      WriteAuthorizationReceipt authorizationReceipt,
                                      WriteAllocationIntent allocationIntent,
                                      CopyFileCommitClaim copyFile,
-                                     CdcSourceIdentity cdcSource) {
+                                     CdcSourceCommitIdentity cdcSource) {
         checkNotNull(queryId, "queryId must not be null");
         checkNotNull(catalogName, "catalogName must not be null");
         checkNotNull(outputHandle, "outputHandle must not be null");
@@ -325,7 +325,7 @@ public class NativeWriteCommitTracker {
         private final WriteAuthorizationReceipt authorizationReceipt;
         private final WriteAllocationIntent allocationIntent;
         private final CopyFileCommitClaim copyFile;
-        private final CdcSourceIdentity cdcSource;
+        private final CdcSourceCommitIdentity cdcSource;
         private final List<byte[]> fragments = new ArrayList<>();
         private volatile long lastUpdateTimeMs;
 
@@ -333,7 +333,7 @@ public class NativeWriteCommitTracker {
                          ConnectorSession session, byte[] writeOutputBinding,
                          WriteAuthorizationReceipt authorizationReceipt,
                          WriteAllocationIntent allocationIntent, CopyFileCommitClaim copyFile,
-                         CdcSourceIdentity cdcSource) {
+                         CdcSourceCommitIdentity cdcSource) {
             this.catalogName = catalogName;
             this.outputHandle = outputHandle;
             this.session = session;
@@ -378,7 +378,7 @@ public class NativeWriteCommitTracker {
 
         public CopyFileCommitClaim copyFile() { return copyFile; }
 
-        public CdcSourceIdentity cdcSource() { return cdcSource; }
+        public CdcSourceCommitIdentity cdcSource() { return cdcSource; }
 
         /**
          * Returns an immutable copy of collected fragments.

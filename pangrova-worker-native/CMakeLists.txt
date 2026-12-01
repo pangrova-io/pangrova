@@ -728,6 +728,9 @@ if(PANGROVA_BUILD_TESTS)
   # silent regression there breaks the build long before any C++ test runs, so
   # its unit tests belong in the same `ctest` invocation as everything else.
   find_package(Python3 3.10 COMPONENTS Interpreter REQUIRED)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT PANGROVA_PRODUCTION_BUILD)
+    include(PangrovaOssQualification)
+  endif()
   if(Python3_Interpreter_FOUND)
     add_test(
       NAME patch_flight_types

@@ -1,0 +1,106 @@
+package org.pangrova.persistence.catalog.postgresql.source;
+
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
+import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
+import org.pangrova.protocol.catalog.OriginalSdkWriteIssuance;
+import org.pangrova.protocol.catalog.PaimonAppendAuthority;
+import org.pangrova.protocol.catalog.PaimonCatalogProposal;
+import org.pangrova.protocol.catalog.PaimonStagedObject;
+import org.pangrova.protocol.catalog.PaimonWorkerWriteReceipt;
+
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.UUID;
+
+/** The elected original SDK Worker envelope is adopted into the existing V183 physical authority. */
+final class JdbcPaimonWorkerReceipts {
+    private static final int MAX_WINNERS = 32768;
+    private static final long MAX_FRAGMENT_BYTES = 64L * 1024 * 1024;
+
+    private JdbcPaimonWorkerReceipts() {}
+
+    static void requireUnissuedRows(WriteCommitEntry intent) {
+        if (intent.fragments().stream().anyMatch(PaimonWorkerWriteReceipt::isEnvelope)) {
+            throw new IllegalStateException("Original issued Paimon winners must be adopted, not rewritten as rows");
+        }
+    }
+
+    static List<PaimonAppendAuthority.IssuedObject> adopt(Connection c, WriteCommitEntry intent,
+            PaimonStagedObject.Plan plan) throws SQLException {
+        var result = new ArrayList<PaimonAppendAuthority.IssuedObject>();
+        for (var worker : originalWorkers(c, intent, plan)) {
+            var slot = JdbcPaimonStagedObjects.adopt(c, plan, worker.event(), worker.receipt().object());
+            result.add(new PaimonAppendAuthority.IssuedObject(slot, worker.receipt()));
+        }
+        return List.copyOf(result);
+    }
+
+    /** Every original winner must be independently verified AND actually included in the prepared closure. */
+    static void requireVerified(Connection c, WriteCommitEntry intent, PaimonCatalogProposal proposal)
+            throws SQLException {
+        if (intent.fragments().stream().noneMatch(PaimonWorkerWriteReceipt::isEnvelope)) return;
+        PaimonStagedObject.Plan plan;
+        try (var read = c.prepareStatement("SELECT * FROM paimon_catalog_heads WHERE table_uuid=? AND branch=?")) {
+            read.setObject(1, proposal.tableUuid());
+            read.setString(2, proposal.branch());
+            try (var row = read.executeQuery()) {
+                if (!row.next()) throw new IllegalStateException("Original Paimon table unavailable");
+                plan = new PaimonStagedObject.Plan(JdbcPaimonAcceptedRequests.root(row), proposal.parentRevision(),
+                        proposal.parentSnapshot(), proposal.fingerprint());
+            }
+        }
+        for (var worker : originalWorkers(c, intent, plan)) {
+            JdbcPaimonStagedObjects.requireVerifiedAdopted(c, plan, worker.event(), worker.receipt().object());
+        }
+    }
+
+    private record Worker(UUID event, PaimonWorkerWriteReceipt receipt) {}
+
+    private static List<Worker> originalWorkers(Connection c, WriteCommitEntry intent, PaimonStagedObject.Plan plan)
+            throws SQLException {
+        var fragments = recognizedOriginal(intent);
+        String originalHandle = OriginalSdkWriteIssuance.originalOutputHandleSha256(intent.writeOutputBinding());
+        var result = new ArrayList<Worker>(fragments.size());
+        var tasks = new HashSet<String>();
+        var uris = new HashSet<String>();
+        for (byte[] bytes : fragments) {
+            var receipt = PaimonWorkerWriteReceipt.decode(bytes);
+            var allocation = receipt.restoreAllocation(plan, originalHandle);
+            if (!intent.queryId().equals(allocation.executionId())
+                    || !allocation.matchesOriginalOwner(intent.ownerId(), intent.ownerIncarnation(),
+                            intent.executionFencingToken())
+                    || !tasks.add(allocation.taskId()) || !uris.add(allocation.uri())) {
+                throw new IllegalArgumentException("Paimon original Worker winners differ from their elected owners");
+            }
+            result.add(new Worker(JdbcOriginalWorkerIssuance.requireEvent(c, allocation), receipt));
+        }
+        return List.copyOf(result);
+    }
+
+    private static List<byte[]> recognizedOriginal(WriteCommitEntry intent) {
+        var fragments = intent.fragments();
+        if (!"INSERT".equals(intent.writeMode()) || intent.copyFile() != null || intent.cdcSource() != null
+                || fragments.isEmpty() || fragments.size() > MAX_WINNERS) {
+            throw new IllegalArgumentException("Paimon Worker adoption requires ordinary bounded append winners");
+        }
+        long bytes = 0;
+        for (var fragment : fragments) {
+            bytes = Math.addExact(bytes, fragment.length);
+            if (bytes > MAX_FRAGMENT_BYTES || !PaimonWorkerWriteReceipt.isEnvelope(fragment)) {
+                throw new IllegalArgumentException("Paimon Worker adoption requires all exact original receipts");
+            }
+        }
+        var actual = WriteCommitFingerprint.compute(new WriteCommitFingerprint.Intent(intent.queryId(),
+                intent.tenantId(), intent.catalogName(), intent.tableName(), intent.writeMode(),
+                intent.baseSnapshotId(), intent.writeOutputBinding(), intent.principal(),
+                intent.authorizationReceipt(), intent.copyFile(), intent.cdcSource()), fragments);
+        if (!Sha256Digests.equalSha256(actual, intent.commitFingerprint())) {
+            throw new IllegalArgumentException("Paimon Worker receipts differ from the elected original fingerprint");
+        }
+        return fragments;
+    }
+}

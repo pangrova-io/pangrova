@@ -108,6 +108,19 @@ public final class JdbcPaimonCatalogAuthority {
             return originalAppendMembers(owner, plan, accepted);
         }
 
+        @Override public void requireUnissuedRows(PaimonStagedObject.Plan plan) {
+            authorized(owner, (c, intent) -> {
+                requireActiveStage(c, owner, plan, intent);
+                JdbcPaimonWorkerReceipts.requireUnissuedRows(intent);
+                return null;
+            });
+        }
+
+        @Override public java.util.List<PaimonAppendAuthority.IssuedObject> adoptOriginalWorkers(
+                PaimonStagedObject.Plan plan) {
+            return JdbcPaimonCatalogAuthority.this.adoptOriginalWorkers(owner, plan);
+        }
+
         @Override public PaimonStagedObject reserve(PaimonStagedObject.Plan plan, String uri, long bytes, String sha) {
             return reserveStage(owner, plan, uri, bytes, sha);
         }
@@ -309,6 +322,7 @@ public final class JdbcPaimonCatalogAuthority {
             }
             JdbcPaimonCatalogMembers.retain(connection, p, rows);
             JdbcPaimonStagedObjects.requireProvenance(connection, p);
+            JdbcPaimonWorkerReceipts.requireVerified(connection, intent, p);
             JdbcPaimonInitialSchemas.verifyIfEnrolled(connection, p);
         });
     }
@@ -442,6 +456,15 @@ public final class JdbcPaimonCatalogAuthority {
         });
     }
 
+    /** Adopt only elected original Worker acknowledgements; existing V183 slots own independent verification. */
+    public java.util.List<PaimonAppendAuthority.IssuedObject> adoptOriginalWorkers(ExecutionAnchor owner,
+            PaimonStagedObject.Plan plan) {
+        return authorized(owner, (c, intent) -> {
+            requireActiveStage(c, owner, plan, intent);
+            return JdbcPaimonWorkerReceipts.adopt(c, intent, plan);
+        });
+    }
+
     /** Reserve one SDK-generated name, before any physical submission. No reusable allocation or namespace override. */
     public PaimonStagedObject reserveStage(ExecutionAnchor owner, PaimonStagedObject.Plan plan,
             String uri, long bytes, String sha256) {
@@ -481,13 +504,18 @@ public final class JdbcPaimonCatalogAuthority {
 
     private <T> T stage(ExecutionAnchor owner, PaimonStagedObject.Plan plan, StageAction<T> action) {
         return authorized(owner, (c, intent) -> {
-            requireStageIntent(plan, intent);
-            requireOriginalParent(c, owner, plan.root(), plan.parentRevision(), plan.parentSnapshot(), intent);
-            if (JdbcPaimonCatalogRequests.frozen(c, intent).isPresent()) {
-                throw new IllegalStateException("Paimon already has a sealed preparation");
-            }
+            requireActiveStage(c, owner, plan, intent);
             return action.run(c);
         });
+    }
+
+    private void requireActiveStage(Connection c, ExecutionAnchor owner, PaimonStagedObject.Plan plan,
+            WriteCommitEntry intent) throws SQLException {
+        requireStageIntent(plan, intent);
+        requireOriginalParent(c, owner, plan.root(), plan.parentRevision(), plan.parentSnapshot(), intent);
+        if (JdbcPaimonCatalogRequests.frozen(c, intent).isPresent()) {
+            throw new IllegalStateException("Paimon already has a sealed preparation");
+        }
     }
 
     /** Physical observations can finish after logical seal or head advance, but never create another submit permit. */
