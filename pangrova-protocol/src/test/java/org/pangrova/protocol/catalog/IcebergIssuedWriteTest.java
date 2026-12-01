@@ -6,12 +6,17 @@ import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.protocol.CanonicalTaskRequestTestFixture;
 import org.pangrova.protocol.catalog.IcebergCatalogPublication.Operation;
+import org.pangrova.protocol.v2.ExactObjectRevisionRef;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.WorkerExecutionIdentity;
 
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.util.HexFormat;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -25,7 +30,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class IcebergIssuedWriteTest {
     @Test
-    void opaqueOriginalReceiptRetainsBytesAndRequiresItsOriginalOperation() {
+    void opaqueOriginalReceiptRetainsBytesAndRequiresItsOriginalOperation() throws IOException {
         var request = CanonicalTaskRequestTestFixture.builder("task", "query", TaskKind.TASK_KIND_WRITE,
                 new byte[]{1}).build();
         var attempt = request.getAttempt().toBuilder().setWorkerExecutionIdentity(WorkerExecutionIdentity.newBuilder()
@@ -49,8 +54,10 @@ class IcebergIssuedWriteTest {
         original.requireOperation(Operation.APPEND);
         original.requireAllocation(allocation);
         assertThat(original.encode()).containsExactly(receipt.encode());
-        assertThat(Sha256Digests.sha256Hex(original.encode()))
-                .isEqualTo("076ebede74f6a69a6a3cf4d30a5d616f557752d028dc254683163a8c44689877");
+
+        byte[] expectedAppend = expectedReceipt(seal, append);
+        assertThat(original.encode()).containsExactly(expectedAppend);
+        assertThat(Sha256Digests.sha256Hex(original.encode())).isEqualTo(Sha256Digests.sha256Hex(expectedAppend));
         assertThatThrownBy(() -> original.requireOperation(Operation.WHOLE_TABLE_OVERWRITE))
                 .hasMessageContaining("original write operation");
         var replacement = IcebergWorkerWriteReceipt.issued(allocation, object, overwrite, Operation.WHOLE_TABLE_OVERWRITE);
@@ -58,11 +65,63 @@ class IcebergIssuedWriteTest {
         restored.requireOperation(Operation.WHOLE_TABLE_OVERWRITE);
         restored.requireAllocation(allocation);
         assertThat(restored.encode()).containsExactly(replacement.encode());
-        assertThat(Sha256Digests.sha256Hex(restored.encode()))
-                .isEqualTo("e11aed44580b8b40750973d4157835b7befd9724669d279c45dddc5d739ae274");
+        byte[] expectedOverwrite = expectedReceipt(seal, overwrite);
+        assertThat(restored.encode()).containsExactly(expectedOverwrite);
+        assertThat(Sha256Digests.sha256Hex(restored.encode())).isEqualTo(Sha256Digests.sha256Hex(expectedOverwrite));
         assertThatThrownBy(() -> restored.requireOperation(Operation.APPEND)).hasMessageContaining("original write operation");
         assertThatThrownBy(() -> IcebergWorkerWriteReceipt.issued(allocation, object, overwrite, Operation.APPEND))
                 .hasMessageContaining("original write operation");
+    }
+
+    // Independent PIR1 byte-layout oracle: the current descriptor is part of the issued seal,
+    // but changing that identity must not silently change the receipt format or allocation domain.
+    private static byte[] expectedReceipt(TaskAdmissionSealRequest seal, byte[] fragment) throws IOException {
+        byte[] canonicalSeal = seal.toByteArray();
+        var hex = HexFormat.of();
+        String root = "oss://fixture-bucket/warehouse/db/docs";
+        String generation = hex.formatHex(seal.getCanonicalRequestChecksum().getDigest().toByteArray());
+        String uri = root + "/data/attempt-" + generation + ".parquet";
+        var allocation = new ByteArrayOutputStream();
+        try (var out = new DataOutputStream(allocation)) {
+            text(out, "pangrova-iceberg-issued-append-v1");
+            field(out, canonicalSeal);
+            text(out, "lake");
+            text(out, "00000000-0000-0000-0000-000000000003");
+            out.writeLong(1);
+            text(out, "tenant");
+            text(out, "db");
+            text(out, "docs");
+            text(out, "00000000-0000-0000-0000-000000000004");
+            out.writeLong(42);
+            text(out, "OSS");
+            text(out, "a".repeat(64));
+            text(out, root);
+            text(out, "b".repeat(64));
+            text(out, uri);
+        }
+        var revision = ExactObjectRevisionRef.newBuilder().setProvider(ExactObjectRevisionRef.Provider.PROVIDER_OSS)
+                .setScopeSha256(ByteString.copyFrom(hex.parseHex("a".repeat(64))))
+                .setObjectKey(URI.create(uri).getRawPath().substring(1)).setVersionId("v1").setSizeBytes(4).build();
+        var envelope = new ByteArrayOutputStream();
+        try (var out = new DataOutputStream(envelope)) {
+            out.writeInt(0x50495231);
+            field(out, canonicalSeal);
+            out.write(Sha256Digests.sha256().digest(allocation.toByteArray()));
+            text(out, uri);
+            field(out, revision.toByteArray());
+            out.write(hex.parseHex("c".repeat(64)));
+            field(out, fragment);
+        }
+        return envelope.toByteArray();
+    }
+
+    private static void text(DataOutputStream out, String value) throws IOException {
+        field(out, value.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static void field(DataOutputStream out, byte[] value) throws IOException {
+        out.writeInt(value.length);
+        out.write(value);
     }
 
     @Test

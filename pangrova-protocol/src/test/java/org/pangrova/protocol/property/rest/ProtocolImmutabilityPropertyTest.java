@@ -3,23 +3,35 @@ package org.pangrova.protocol.property.rest;
 import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.pangrova.common.client.metadata.MetadataNamePattern;
 import org.pangrova.common.client.result.ResultEndpoint;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.common.file.StagePreparationCapability;
+import org.pangrova.common.file.StagePublicationMode;
 import org.pangrova.protocol.rest.task.TaskReportEvidence;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import java.io.File;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.lang.reflect.ParameterizedType;
+import java.lang.reflect.Type;
 import java.lang.reflect.RecordComponent;
 import java.net.URL;
 import java.net.JarURLConnection;
+import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Exhaustive test verifying immutability of all REST DTO classes
@@ -62,8 +74,12 @@ class ProtocolImmutabilityPropertyTest {
     private static final Set<Class<?>> ALLOWED_IMMUTABLE_TYPES = Set.of(
             String.class, UUID.class, Long.class, Integer.class, Boolean.class,
             Double.class, Float.class, Short.class, Byte.class,
-            Character.class, ByteString.class
+            Character.class, ByteString.class, Instant.class
     );
+
+    /** Shared non-DTO value records are admitted only after checking their component structure. */
+    private static final Set<Class<?>> AUDITED_VALUE_RECORDS = Set.of(
+            ExactObjectRevision.class, ExactObjectRevision.Target.class, StagePreparationCapability.class);
 
     private static final List<Class<?>> ALL_DTO_CLASSES = discoverDtoClasses();
 
@@ -94,7 +110,7 @@ class ProtocolImmutabilityPropertyTest {
             }
             assertThat(java.lang.reflect.Modifier.isFinal(field.getModifiers()))
                     .as("DTO %s field %s must be final", dtoClass.getSimpleName(), field.getName()).isTrue();
-            assertThat(isImmutableComponentType(field.getType()))
+            assertThat(isImmutableComponentType(field.getType()) || isPrivateMetadataPatternTokens(field))
                     .as("DTO %s field %s must have an immutable representation",
                             dtoClass.getSimpleName(), field.getName()).isTrue();
         }
@@ -183,6 +199,9 @@ class ProtocolImmutabilityPropertyTest {
                 && java.lang.reflect.Modifier.isFinal(type.getModifiers())) {
             return true;
         }
+        if (AUDITED_VALUE_RECORDS.contains(type)) {
+            return hasImmutableValueComponents(type);
+        }
         // Another protocol record is immutable by induction
         if (type.isRecord() && DTO_TYPE_ROOTS.stream().anyMatch(root -> type.getPackageName().equals(root)
                 || type.getPackageName().startsWith(root + "."))) {
@@ -190,6 +209,67 @@ class ProtocolImmutabilityPropertyTest {
         }
         // The envelope's final fields are checked separately by the DTO audit.
         return type == TaskReportEvidence.class && ALL_DTO_CLASSES.contains(type);
+    }
+
+    private static boolean hasImmutableValueComponents(Class<?> type) {
+        return type.isRecord() && Arrays.stream(type.getRecordComponents())
+                .allMatch(component -> isImmutableValueType(component.getGenericType()));
+    }
+
+    private static boolean isImmutableValueType(Type type) {
+        if (type instanceof Class<?> value) {
+            return value.isPrimitive() || value.isEnum() || ALLOWED_IMMUTABLE_TYPES.contains(value)
+                    || AUDITED_VALUE_RECORDS.contains(value) && hasImmutableValueComponents(value);
+        }
+        // This collection boundary is deliberately checked by its actual generic element type.
+        return type instanceof ParameterizedType collection && collection.getRawType() == Set.class
+                && Arrays.stream(collection.getActualTypeArguments()).allMatch(
+                        ProtocolImmutabilityPropertyTest::isImmutableValueType);
+    }
+
+    private static boolean isPrivateMetadataPatternTokens(Field field) {
+        return field.getDeclaringClass() == MetadataNamePattern.class && field.getName().equals("tokens")
+                && field.getType() == int[].class && Modifier.isPrivate(field.getModifiers())
+                && Modifier.isFinal(field.getModifiers());
+    }
+
+    @Test
+    void sharedValueRecordsHaveImmutableComponentsAndAnOwnedMimePolicy() {
+        assertThat(AUDITED_VALUE_RECORDS).allMatch(ProtocolImmutabilityPropertyTest::hasImmutableValueComponents);
+        assertThat(hasImmutableValueComponents(MutableValue.class)).isFalse();
+        assertThat(hasImmutableValueComponents(MutableSet.class)).isFalse();
+
+        var sourceMimeTypes = new HashSet<>(Set.of("image/png"));
+        var stage = new StagePreparationCapability(StagePublicationMode.EXACT_VERSIONED,
+                "a".repeat(64), 1024, sourceMimeTypes);
+        sourceMimeTypes.clear();
+        assertThat(stage.allowedMimeTypes()).containsExactly("image/png");
+        assertThatThrownBy(() -> stage.allowedMimeTypes().clear()).isInstanceOf(UnsupportedOperationException.class);
+        assertThat(stage.supportsSource(1024, "image/png")).isTrue();
+    }
+
+    private record MutableValue(StringBuilder value) {}
+
+    private record MutableSet(Set<StringBuilder> values) {}
+
+    @Test
+    void compiledMetadataPatternOwnsPrivateTokensWithoutExposingOrMutatingThem() throws ReflectiveOperationException {
+        var tokens = MetadataNamePattern.class.getDeclaredField("tokens");
+        assertThat(isPrivateMetadataPatternTokens(tokens)).isTrue();
+        assertThat(isImmutableComponentType(int[].class)).isFalse();
+        assertThat(MetadataNamePattern.class.getDeclaredConstructors())
+                .allMatch(constructor -> Modifier.isPrivate(constructor.getModifiers()));
+        assertThat(MetadataNamePattern.class.getDeclaredMethods()).noneMatch(method ->
+                !Modifier.isPrivate(method.getModifiers()) && (method.getReturnType().isArray()
+                        || Arrays.stream(method.getParameterTypes()).anyMatch(Class::isArray)));
+
+        var pattern = MetadataNamePattern.compile("湖_%");
+        tokens.setAccessible(true);
+        int[] before = ((int[]) tokens.get(pattern)).clone();
+        assertThat(pattern.matches("湖😀_data")).isTrue();
+        assertThat(pattern.matches("湖")).isFalse();
+        assertThat(pattern.matches("湖x")).isTrue();
+        assertThat((int[]) tokens.get(pattern)).containsExactly(before);
     }
 
     /**
