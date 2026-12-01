@@ -6,6 +6,7 @@ import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.connector.api.enums.TableDeclarationEvidence;
 import org.pangrova.connector.api.metadata.Constraint;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSchemaIdentity;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
@@ -70,7 +71,7 @@ class IndexSchemaGuardTest {
         var binding = new ConnectorReadSelection(new ConnectorTableHandle() {},
                 new ConnectorTableReadMetadata(metadata, TableDeclarationEvidence.EXACT),
                 TableStatistics.UNKNOWN, ReadSnapshotState.SNAPSHOT, OptionalLong.of(1), "source-1",
-                identity, Optional.empty());
+                identity, Optional.empty(), Optional.of(new PhysicalSourceOwner("a".repeat(64))));
         var read = new SplitSourceDescriptor("lake", "raw", "items", Constraint.EMPTY,
                 List.of("value", "Value"), Optional.of(binding));
         var fetcher = fetcher(descriptor(), new AtomicReference<>());
@@ -127,6 +128,21 @@ class IndexSchemaGuardTest {
     }
 
     @Test
+    void missingPhysicalOwnerNeverQualifiesMatchingSnapshotAndSchema() {
+        var known = source(PangrovaType.BIGINT, true);
+        var selected = known.readBinding().orElseThrow();
+        var unqualified = new ConnectorReadSelection(selected.handle(), selected.declaration(),
+                selected.statistics(), selected.state(), selected.snapshotId(), selected.sourceIdentity(),
+                selected.schemaIdentity(), selected.statisticsVersion(), Optional.empty());
+        var source = new SplitSourceDescriptor(known.catalogName(), known.schemaName(), known.tableName(),
+                known.constraint(), known.tableColumns(), Optional.of(unqualified));
+        var fenced = new AtomicReference<IndexDescriptor>();
+        assertThat(fetcher(descriptor(), fenced).lookupIndexesForQuery(
+                "tenant", "lake.raw.items", "value", List.of(source), Map.of())).isEmpty();
+        assertThat(fenced).hasValue(null);
+    }
+
+    @Test
     void ambiguousSelfJoinSchemasFailClosedWithoutChoosingTheFirstScan() {
         var fenced = new AtomicReference<IndexDescriptor>();
         var fetcher = fetcher(descriptor(), fenced);
@@ -144,7 +160,7 @@ class IndexSchemaGuardTest {
         var one = first.readBinding().orElseThrow();
         var other = new ConnectorReadSelection(one.handle(), one.declaration(), one.statistics(),
                 ReadSnapshotState.SNAPSHOT, OptionalLong.of(2), "source-2",
-                one.schemaIdentity(), Optional.empty());
+                one.schemaIdentity(), Optional.empty(), one.physicalOwner());
         var second = new SplitSourceDescriptor(first.catalogName(), first.schemaName(), first.tableName(),
                 first.constraint(), first.tableColumns(), Optional.of(other));
         var fetcher = fetcher(descriptor(), new AtomicReference<>());
@@ -177,7 +193,7 @@ class IndexSchemaGuardTest {
         var binding = new ConnectorReadSelection(
                 new ConnectorTableHandle() {}, new ConnectorTableReadMetadata(metadata, TableDeclarationEvidence.EXACT),
                 TableStatistics.UNKNOWN, ReadSnapshotState.SNAPSHOT, OptionalLong.of(1), "source-2",
-                identity, Optional.empty());
+                identity, Optional.empty(), Optional.of(new PhysicalSourceOwner("a".repeat(64))));
         var missingColumnSource = new SplitSourceDescriptor(
                 "lake", "raw", "items", Constraint.EMPTY, List.of("other"), Optional.of(binding));
 
@@ -236,7 +252,8 @@ class IndexSchemaGuardTest {
         // Exact selected snapshot declaration, not a live observation.
         var binding = new ConnectorReadSelection(
                 new ConnectorTableHandle() {}, declaration, TableStatistics.UNKNOWN,
-                ReadSnapshotState.SNAPSHOT, OptionalLong.of(1), "source-1", identity, capturedVersion);
+                ReadSnapshotState.SNAPSHOT, OptionalLong.of(1), "source-1", identity, capturedVersion,
+                identity.map(ignored -> new PhysicalSourceOwner("a".repeat(64))));
         return new SplitSourceDescriptor(
                 "lake", "raw", "items", Constraint.EMPTY, List.of("value"), Optional.of(binding));
     }

@@ -68,7 +68,7 @@ final class PaimonBranchReadBinder {
         var binding = new ConnectorReadSelection(pinned, declaration,
                 new TableStatistics(count, -1, count, java.util.Map.of()),
                 ReadSnapshotState.METADATA, OptionalLong.empty(),
-                pinned.sourceIdentity(), java.util.Optional.empty(), java.util.Optional.empty());
+                pinned.sourceIdentity(), java.util.Optional.empty(), java.util.Optional.empty(), Optional.empty());
         if (selector.bound()) {
             validate(catalog, binding);
         }

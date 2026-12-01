@@ -1,15 +1,15 @@
 package org.pangrova.coordinator.indexing.ddl;
 
-import org.pangrova.common.validation.Preconditions;
+import org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity;
 
-/** A replacement proves either the identical selected snapshot or its retained physical owner. */
-record NativeIndexReplacementSource(Kind kind, String identity) {
+/** A replacement proves either the identical selected snapshot or its original physical owner. */
+record NativeIndexReplacementSource(Kind kind, NativeSourceIdentity sourceProof) {
 
     enum Kind { SELECTED_SNAPSHOT, PHYSICAL_OWNER }
 
     NativeIndexReplacementSource {
         java.util.Objects.requireNonNull(kind, "kind");
-        Preconditions.requireText(identity, "identity");
+        java.util.Objects.requireNonNull(sourceProof, "sourceProof");
     }
 
     boolean requiresCurrentOwner() {

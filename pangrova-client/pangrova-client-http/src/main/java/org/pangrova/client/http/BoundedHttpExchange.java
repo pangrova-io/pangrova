@@ -25,26 +25,57 @@ import java.util.function.Consumer;
 final class BoundedHttpExchange {
     private BoundedHttpExchange() {}
 
+    /** Product-specific error semantics over the same bounded HTTP owner. */
+    enum Purpose {
+        FILE("FILE", "INVALID_FILE_RESPONSE", "FILE"),
+        DATASET_METADATA("DATASET_METADATA", "INVALID_DATASET_METADATA_RESPONSE", "Dataset metadata");
+
+        private final String prefix;
+        private final String invalidCode;
+        private final String label;
+
+        Purpose(String prefix, String invalidCode, String label) {
+            this.prefix = prefix;
+            this.invalidCode = invalidCode;
+            this.label = label;
+        }
+
+        PangrovaConnectionException connection(String suffix, String detail) {
+            return new PangrovaConnectionException(prefix + "_REQUEST_" + suffix, label + " request " + detail);
+        }
+
+        PangrovaProtocolException invalid(String message, int status) {
+            return new PangrovaProtocolException(invalidCode, message, status);
+        }
+    }
+
     static HttpResponse<byte[]> bytes(HttpClient client, HttpRequest request, int limit, Duration timeout) {
         return bytes(client, request, limit, timeout, ignored -> {});
     }
 
     static HttpResponse<byte[]> bytes(HttpClient client, HttpRequest request, int limit, Duration timeout,
             Consumer<CompletableFuture<?>> started) {
-        return exchange(client, request, ignored -> new BoundedSubscriber(limit), timeout, started);
+        return exchange(client, request, ignored -> new BoundedSubscriber(limit), timeout, started, Purpose.FILE);
+    }
+
+    static HttpResponse<byte[]> bytes(HttpClient client, HttpRequest request, int limit, Duration timeout,
+            Purpose purpose) {
+        return exchange(client, request, ignored -> new BoundedSubscriber(limit), timeout, ignored -> {}, purpose);
     }
 
     static HttpResponse<InputStream> stream(HttpClient client, HttpRequest request, Duration timeout) {
-        return exchange(client, request, HttpResponse.BodyHandlers.ofInputStream(), timeout, ignored -> {});
+        return exchange(client, request, HttpResponse.BodyHandlers.ofInputStream(), timeout, ignored -> {},
+                Purpose.FILE);
     }
 
     private static <T> HttpResponse<T> exchange(HttpClient client, HttpRequest request,
-            HttpResponse.BodyHandler<T> handler, Duration timeout, Consumer<CompletableFuture<?>> started) {
+            HttpResponse.BodyHandler<T> handler, Duration timeout, Consumer<CompletableFuture<?>> started,
+            Purpose purpose) {
         CompletableFuture<HttpResponse<T>> future;
         try {
             future = client.sendAsync(request, handler);
         } catch (RuntimeException failure) {
-            throw new PangrovaConnectionException("FILE_REQUEST_FAILED", "FILE request could not start");
+            throw purpose.connection("FAILED", "could not start");
         }
         try {
             started.accept(future);
@@ -52,17 +83,17 @@ final class BoundedHttpExchange {
         } catch (InterruptedException interrupted) {
             cancelAndClose(future);
             Thread.currentThread().interrupt();
-            throw new PangrovaConnectionException("FILE_REQUEST_INTERRUPTED", "FILE request was interrupted");
+            throw purpose.connection("INTERRUPTED", "was interrupted");
         } catch (TimeoutException timeoutFailure) {
             cancelAndClose(future);
-            throw timeout();
+            throw purpose.connection("TIMEOUT", "deadline expired");
         } catch (CancellationException cancelled) {
-            throw new PangrovaConnectionException("FILE_REQUEST_INTERRUPTED", "FILE request was cancelled");
+            throw purpose.connection("INTERRUPTED", "was cancelled");
         } catch (ExecutionException failed) {
             if (containsLimitFailure(failed)) {
-                throw invalidResponse("FILE control response exceeds its byte limit", -1);
+                throw purpose.invalid(purpose.label + " control response exceeds its byte limit", -1);
             }
-            throw new PangrovaConnectionException("FILE_REQUEST_FAILED", "FILE request could not complete");
+            throw purpose.connection("FAILED", "could not complete");
         }
     }
 
@@ -89,11 +120,11 @@ final class BoundedHttpExchange {
     }
 
     static PangrovaProtocolException invalidResponse(String message, int httpStatus) {
-        return new PangrovaProtocolException("INVALID_FILE_RESPONSE", message, httpStatus);
+        return Purpose.FILE.invalid(message, httpStatus);
     }
 
     static PangrovaConnectionException timeout() {
-        return new PangrovaConnectionException("FILE_REQUEST_TIMEOUT", "FILE request deadline expired");
+        return Purpose.FILE.connection("TIMEOUT", "deadline expired");
     }
 
     private static final class BodyLimitExceeded extends RuntimeException {}

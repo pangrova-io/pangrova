@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.indexing.lifecycle;
 
+import org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.Schema;
@@ -63,7 +64,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import static org.pangrova.coordinator.indexing.lifecycle.NativeIndexMaintenanceTestFixture.INDEX;
-import static org.pangrova.coordinator.indexing.lifecycle.NativeIndexMaintenanceTestFixture.SOURCE;
 import static org.pangrova.coordinator.indexing.lifecycle.NativeIndexMaintenanceTestFixture.TENANT;
 import static org.pangrova.coordinator.indexing.lifecycle.NativeIndexMaintenanceTestFixture.actor;
 
@@ -107,7 +107,7 @@ class NativeIndexMaintenanceSourceIntegrationTest extends ContainerTestBase {
     }
 
     @Test
-    void actualRetiredNativeExpiredOwnerDefersAutomaticButAllowsLiveAuthorizedRebuild() throws Exception {
+    void actualRetiredNativeExpiredSnapshotWithOriginalOwnerCanBuildFresh() throws Exception {
         var db = (PGSimpleDataSource) SharedPostgresContainer.migratedDataSource("native_retired_expired");
         try (var catalog = icebergCatalog(db)) {
             var table = createVectorTable(catalog);
@@ -123,31 +123,32 @@ class NativeIndexMaintenanceSourceIntegrationTest extends ContainerTestBase {
                 var provider = fixture.accessors.forSession(SessionContextConverter.toConnectorSession(
                         actor(), "cat", "db")).resolveSnapshotPinProvider();
                 var owner = new SnapshotPinOwner(INDEX, original.pin().generation(), original.pin().attemptId());
+                Instant cutoff = Instant.now().plusSeconds(1);
+                assertThat(fixture.jobs.claimSnapshotPinCleanup(TENANT, original.pin().pinOwner(),
+                        cutoff, cutoff, cutoff.plus(Duration.ofHours(2)))).hasValueSatisfying(pin ->
+                                assertThat(pin.state()).isEqualTo(SnapshotPinState.RELEASING));
                 provider.unpinSnapshot("cat", "db", "items", original.active().sourceSnapshot(), owner);
+                assertThat(fixture.jobs.markSnapshotPinReleased(TENANT, original.pin().pinOwner(),
+                        cutoff.plus(Duration.ofHours(2)))).isTrue();
+                var released = fixture.jobs.findSnapshotPinForJob(TENANT, original.jobId()).orElseThrow();
+                assertThat(released.state()).isEqualTo(SnapshotPinState.RELEASED);
                 table.refresh();
                 table.expireSnapshots().expireSnapshotId(Long.parseLong(original.active().sourceSnapshot()))
                         .cleanExpiredFiles(false).commit();
                 try (var enabled = fixture.checker(true, "retired-expired-enabled")) {
                     enabled.checkAll();
                     enabled.checkAll();
-                    fixture.assertRetired(original, "native_source_snapshot_changed");
-                    assertThat(fixture.indexes.findIndexGenerationSubmissionAttempt(INDEX, 1, target)).isEmpty();
+                    fixture.assertRetiredReplacementWithOriginalPinState(original, target, 2, released);
+                    assertThat(table.snapshot(Long.parseLong(original.active().sourceSnapshot()))).isNull();
+                    assertThat(provider.getSnapshotPinsForIndex("cat", "db", "items", INDEX))
+                            .noneMatch(pin -> pin.snapshotToken().equals(original.active().sourceSnapshot()));
                 }
-                // A separately admitted current explicit DDL can establish new ownership.
-                var previous = fixture.indexes.findIndex(INDEX).orElseThrow();
-                Instant reserved = Instant.now().truncatedTo(ChronoUnit.MICROS);
-                String attempt = java.util.UUID.randomUUID().toString();
-                assertThat(fixture.indexes.beginNativeIndexGeneration(INDEX, 1, target, reserved,
-                        previous.updatedAt(), previous.state(), previous.generation(), null, attempt)).isTrue();
-                var requested = previous.withGeneration(1, reserved).withBuildSnapshotId(target, reserved);
-                fixture.service.submit(requested, SOURCE, actor(), attempt);
-                fixture.assertRetiredReplacement(original, target, 2);
             }
         }
     }
 
     @Test
-    void actualRetiredPinCleanupClaimDuringObservationDefersAutomaticBuild() throws Exception {
+    void actualRetiredOriginalPinCleanupDoesNotAuthorizeReuseOrBlockFreshBuild() throws Exception {
         var db = (PGSimpleDataSource) SharedPostgresContainer.migratedDataSource("native_retired_cleanup_race");
         try (var catalog = icebergCatalog(db)) {
             var table = createVectorTable(catalog);
@@ -160,19 +161,13 @@ class NativeIndexMaintenanceSourceIntegrationTest extends ContainerTestBase {
                 String target = fixture.actualSnapshotFiles().snapshotId();
                 fixture.checker.checkAll();
                 fixture.assertRetired(original, "native_source_snapshot_changed");
-                fixture.afterOriginalPinValidation.set(() -> {
-                    Instant cutoff = Instant.now().plusSeconds(1);
-                    var claimed = fixture.jobs.claimSnapshotPinCleanup(TENANT, original.pin().pinOwner(),
-                            cutoff, cutoff, cutoff.plus(Duration.ofHours(2))).orElseThrow();
-                    assertThat(claimed.state()).isEqualTo(SnapshotPinState.RELEASING);
-                });
+                Instant cutoff = Instant.now().plusSeconds(1);
+                var claimed = fixture.jobs.claimSnapshotPinCleanup(TENANT, original.pin().pinOwner(),
+                        cutoff, cutoff, cutoff.plus(Duration.ofHours(2))).orElseThrow();
+                assertThat(claimed.state()).isEqualTo(SnapshotPinState.RELEASING);
                 try (var enabled = fixture.checker(true, "retired-cleanup-enabled")) {
                     enabled.checkAll();
-                    assertThat(fixture.afterOriginalPinValidation.get()).isNull();
-                    assertThat(fixture.indexes.findIndexGenerationSubmissionAttempt(INDEX, 1, target)).isEmpty();
-                    assertThat(fixture.indexes.findActiveIndexGeneration(INDEX)).isEmpty();
-                    assertThat(fixture.jobs.findSnapshotPinForJob(TENANT, original.jobId()).orElseThrow().state())
-                            .isEqualTo(SnapshotPinState.RELEASING);
+                    fixture.assertRetiredReplacementWithOriginalPinState(original, target, 2, claimed);
                 }
             }
         }
@@ -273,7 +268,7 @@ class NativeIndexMaintenanceSourceIntegrationTest extends ContainerTestBase {
     }
 
     @Test
-    void actualExpiredOriginalSnapshotDefersPeriodicAndDurableEventWithoutRebinding() throws Exception {
+    void actualExpiredOriginalSnapshotAllowsSameOwnerFreshBuildWithoutRebinding() throws Exception {
         var db = (PGSimpleDataSource) SharedPostgresContainer.migratedDataSource("native_nonempty_expired");
         try (var catalog = icebergCatalog(db)) {
             var table = createVectorTable(catalog);
@@ -293,10 +288,13 @@ class NativeIndexMaintenanceSourceIntegrationTest extends ContainerTestBase {
                 var current = fixture.actualSnapshotFiles();
                 fixture.checker.checkAll();
                 fixture.checker.checkAll();
-                fixture.assertNoReplacement(original, current.snapshotId(), IndexState.READY);
+                fixture.assertFreshReplacement(original, current.snapshotId(), 2);
+                var attempt = fixture.indexes.findIndexGenerationSubmissionAttempt(INDEX, 1, current.snapshotId());
                 fixture.commitEvent(current.snapshotId(), CommitEventType.APPEND,
                         current.files().stream().map(file -> file.path()).toList(), List.of(), false);
-                fixture.assertNoReplacement(original, current.snapshotId(), IndexState.READY);
+                fixture.assertFreshReplacement(original, current.snapshotId(), 2);
+                assertThat(fixture.indexes.findIndexGenerationSubmissionAttempt(INDEX, 1, current.snapshotId()))
+                        .isEqualTo(attempt);
             }
         }
     }
@@ -696,8 +694,8 @@ class NativeIndexMaintenanceSourceIntegrationTest extends ContainerTestBase {
                 var active = fixture.indexes.findActiveIndexGeneration(INDEX).orElseThrow();
                 var pin = fixture.jobs.findSnapshotPinForJob(TENANT, jobId).orElseThrow();
                 assertThat(pin.state()).isEqualTo(SnapshotPinState.PINNED);
-                assertThat(fixture.service.publishedSourceIdentity(
-                        fixture.indexes.findIndex(INDEX).orElseThrow(), active)).contains(selected.sourceIdentity());
+                assertThat(fixture.service.publishedSourceProof(
+                        fixture.indexes.findIndex(INDEX).orElseThrow(), active)).contains(new NativeSourceIdentity(selected.sourceIdentity(), selected.physicalOwner().orElseThrow().identity()));
 
                 fixture.checker.checkAll();
                 assertThat(fixture.indexes.findIndex(INDEX).orElseThrow().state()).isEqualTo(IndexState.READY);

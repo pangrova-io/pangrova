@@ -62,7 +62,8 @@ class TaskObjectReadBudget final : public std::enable_shared_from_this<TaskObjec
 
    private:
     friend class TaskObjectReadBudget;
-    Attempt(std::shared_ptr<TaskObjectReadBudget> owner, uint64_t bytes, Operation operation) noexcept;
+    Attempt(std::shared_ptr<TaskObjectReadBudget> owner, uint64_t bytes, Operation operation,
+        bool started) noexcept;
     std::shared_ptr<TaskObjectReadBudget> owner_;
     uint64_t reserved_bytes_;
     Operation operation_;
@@ -76,7 +77,15 @@ class TaskObjectReadBudget final : public std::enable_shared_from_this<TaskObjec
   // One exact task deadline shared across readers, splits and credential rotations.
   // The first expired admission stays absent; a different epoch is not a new grant.
   std::shared_ptr<const ScopedTaskReadDeadline> exactReadDeadline(uint64_t deadlineEpochMs);
-  Attempt begin(uint64_t requested_bytes, Operation operation = Operation::PAYLOAD);
+  Attempt begin(uint64_t requested_bytes, Operation operation = Operation::PAYLOAD) {
+    return beginAttempt(requested_bytes, operation, false);
+  }
+  // For an immediately following backend call only: reserve and linearize
+  // its start at once. Operations with preparation or multiple ranges must
+  // retain begin() and the separate startCall() checkpoints.
+  Attempt beginCall(uint64_t requested_bytes, Operation operation = Operation::PAYLOAD) {
+    return beginAttempt(requested_bytes, operation, true);
+  }
   void requestCancel();
   bool stopped() const noexcept;
   void stopAndDrain();
@@ -87,6 +96,7 @@ class TaskObjectReadBudget final : public std::enable_shared_from_this<TaskObjec
   uint64_t activeReads() const;
 
  private:
+  Attempt beginAttempt(uint64_t requested_bytes, Operation operation, bool started);
   const uint64_t limit_;
   mutable std::mutex mutex_;
   std::condition_variable drained_;

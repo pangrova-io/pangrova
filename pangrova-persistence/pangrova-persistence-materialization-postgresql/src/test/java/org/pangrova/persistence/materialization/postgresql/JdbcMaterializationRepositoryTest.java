@@ -36,6 +36,7 @@ import org.pangrova.execution.api.identity.QueryId;
 import org.pangrova.materialization.api.domain.ReaderId;
 import org.pangrova.materialization.api.domain.ReaderPin;
 import org.pangrova.common.enums.PangrovaErrorCode;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.materialization.api.domain.AttemptId;
 import org.pangrova.materialization.api.domain.DefinitionFingerprint;
 import org.pangrova.materialization.api.domain.ColumnDefinition;
@@ -86,11 +87,10 @@ import org.pangrova.connector.api.materialization.SourceSnapshotRef;
 import org.pangrova.testing.testkit.ContainerTestBase;
 
 /**
- * Exercises the JDBC authority against the real V68 schema.
+ * Exercises the JDBC authority against the actual canonical migration chain.
  *
- * <p>Each test migrates an isolated schema, so durable auxiliary tables
- * (anchors, leases, commit journal) are private while the shared
- * {@code materialization} schema is partitioned by a random tenant.
+ * <p>Each test migrates its isolated database, including the fixed
+ * {@code materialization} schema and its auxiliary authority tables.</p>
  */
 class JdbcMaterializationRepositoryTest extends ContainerTestBase {
 
@@ -130,6 +130,124 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
             Throwable failure, SQLException rollbackFailure) throws Exception {
         exercisePublicationLifecycle(MigratedPostgres.create(), failure, rollbackFailure);
     }
+
+    @Test
+    void ordinaryCrashLeftoversAndExpiredRefreshReadersAreNotReleaseEvidence() throws Exception {
+        exerciseConservativeRetention(MigratedPostgres.create());
+    }
+
+    static void exerciseConservativeRetention(DataSource dataSource) throws Exception {
+        var repository = new JdbcMaterializationRepository(dataSource);
+        var peer = new JdbcMaterializationRepository(dataSource);
+        var now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+        var object = objectId(uniqueTenant());
+        var principal = new Principal("user:alice");
+        var source = new SourceRef("iceberg", "lake", "raw", "orders");
+        var snapshot = new SourceSnapshotRef("iceberg", "snap-1", "b".repeat(64), "c".repeat(64), now, true);
+        var vector = new SourceVector(Map.of(source, snapshot), 1);
+        var header = MaterializationObject.creating(object, MaterializationKind.DYNAMIC_TABLE,
+                IncarnationId.random(), principal, SecurityMode.DEFINER, RefreshMode.FULL, Optional.empty(), now);
+        var definition = definition(object, source, principal, now);
+        var schedule = Schedule.scheduled(object, new TargetLag(Duration.ofMinutes(5)), now);
+        var command = CommandId.random();
+        repository.createObject(header, definition, schedule, command, definitionIntent(header, definition, schedule),
+                event(MaterializationEventType.OBJECT_CREATED, object, principal, principal, now));
+        var first = reserveRetentionAttempt(dataSource, repository, header, definition, vector,
+                command, TriggerKind.CREATION, now);
+        var head = publishRetentionAttempt(dataSource, repository, first, now);
+        var second = reserveRetentionAttempt(dataSource, peer, head, definition, vector, CommandId.random(),
+                TriggerKind.MANUAL, now.plusSeconds(1));
+        head = publishRetentionAttempt(dataSource, peer, second, now.plusSeconds(1));
+        var retired = repository.findGeneration(first.generation().id()).orElseThrow();
+        assertThat(retired.state()).isEqualTo(GenerationState.RETIRED);
+
+        var uncertain = reserveRetentionAttempt(dataSource, repository, head, definition, vector,
+                CommandId.random(), TriggerKind.MANUAL, now.plusSeconds(2));
+        var building = uncertain.attempt().markBuilding(now.plusSeconds(3));
+        repository.markAttemptBuilding(building.id(), building.updatedAt());
+        var quarantined = building.quarantine("uncertain execution", now.plusSeconds(4));
+        repository.settleAttempt(building, quarantined, uncertain.generation().quarantine(),
+                event(MaterializationEventType.ATTEMPT_QUARANTINED, object, principal, principal, now.plusSeconds(4)));
+        var future = now.plusSeconds(120);
+        assertThat(peer.findReclaimableSourcePins(future, future, 100)).isEmpty();
+        repository.settleAttempt(quarantined, quarantined.abandon("output not established", now.plusSeconds(5)),
+                uncertain.generation().quarantine(),
+                event(MaterializationEventType.ATTEMPT_RECONCILED, object, principal, principal, now.plusSeconds(5)));
+        assertThat(peer.findReclaimableSourcePins(future, future, 100)).isEmpty();
+        for (var attempt : List.of(first.attempt().id(), second.attempt().id(), uncertain.attempt().id())) {
+            try (var connection = dataSource.getConnection(); var query = connection.prepareStatement(
+                    "SELECT state FROM materialization.source_pins WHERE attempt_id=?")) {
+                query.setObject(1, attempt.value());
+                try (var rows = query.executeQuery()) {
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getString(1)).isEqualTo("ACQUIRED");
+                    assertThat(rows.next()).isFalse();
+                }
+            }
+        }
+
+        var refreshReader = ReaderId.refreshAttempt(uncertain.attempt().id());
+        var queryReader = ReaderId.query(new QueryId(uncertain.attempt().id().value().toString()));
+        var expiredRefresh = new ReaderPin(retired.id(), refreshReader, "original-refresh",
+                now.minusSeconds(1), now.minusSeconds(2));
+        var expiredQuery = new ReaderPin(retired.id(), queryReader, "query", now.minusSeconds(1), now.minusSeconds(2));
+        repository.pinReader(expiredRefresh);
+        peer.pinReader(expiredQuery);
+        assertThat(peer.purgeExpiredReaderPins(future)).isOne();
+        assertThat(repository.findReaderPins(retired.id())).containsExactly(expiredRefresh);
+        assertThat(peer.findCollectableGenerations(future, future, 100)).extracting(Generation::id)
+                .doesNotContain(retired.id());
+        var entry = GcLedgerEntry.pending(retired.id(), "stale collection observation", now);
+        repository.recordGcDecision(entry);
+        assertThat(peer.collectGeneration(retired, entry,
+                event(MaterializationEventType.GC_COLLECTED, object, principal, principal, now), () -> {
+                    throw new AssertionError("refresh reader was not explicitly released");
+                })).isFalse();
+        assertThat(repository.findGeneration(retired.id()).orElseThrow().state()).isEqualTo(GenerationState.RETIRED);
+        // Explicit fixture release proves the reader predicate, without invoking physical collection.
+        repository.releaseReaderPins(refreshReader);
+        assertThat(peer.findReaderPins(retired.id())).isEmpty();
+        assertThat(peer.findCollectableGenerations(future, future, 100)).extracting(Generation::id)
+                .contains(retired.id());
+    }
+
+    private static RetentionAttempt reserveRetentionAttempt(DataSource dataSource, MaterializationRepository repository,
+            MaterializationObject header, DefinitionRevision definition, SourceVector vector, CommandId command,
+            TriggerKind trigger, Instant now) throws SQLException {
+        var authority = seedCoordinatorAuthority(dataSource);
+        var fence = new ExecutionFence(authority.anchor(), CONTROL_EPOCH, now.plusSeconds(600));
+        var candidate = candidateTable();
+        var attemptId = AttemptId.random();
+        var generationId = GenerationId.random();
+        var attempt = RefreshAttempt.reserve(attemptId, command, header, definition, header.definer(),
+                new RefreshAttempt.AttemptScope(Optional.empty(), RefreshKind.FULL, vector, trigger, fence, candidate), now);
+        var generation = Generation.candidate(generationId, header.id(), header.incarnation(), definition.revision(),
+                attemptId, Optional.empty(), candidate, RefreshKind.FULL, vector, now);
+        var capability = new MaterializationWriteCapability(header.id(), header.incarnation(), definition.revision(),
+                attemptId, candidate, generationId, vector.canonicalHash(), header.definer(), CONTROL_EPOCH,
+                now, now.plusSeconds(600));
+        var pins = vector.snapshots().entrySet().stream().map(entry -> SourcePin.acquired(attemptId,
+                entry.getKey(), entry.getValue(), now.plusSeconds(10))).toList();
+        repository.reserveAttempt(attempt, generation, pins, capability, attemptIntent(repository, attempt, Optional.empty()),
+                Optional.empty(), reservationEvent(attempt, generation));
+        return new RetentionAttempt(attempt, generation, authority);
+    }
+
+    private static MaterializationObject publishRetentionAttempt(DataSource dataSource,
+            MaterializationRepository repository, RetentionAttempt fixture, Instant now) throws SQLException {
+        var attempt = fixture.attempt();
+        repository.markAttemptBuilding(attempt.id(), now);
+        var evidence = new CommitEvidence("iceberg", Sha256Digests.sha256Hex(attempt.id().value().toString()),
+                MANIFEST_HASH, "iceberg-v3", now);
+        seedCommittedJournal(dataSource, fixture.authority(), attempt.object().tenant().value(), attempt.requesting(),
+                attempt.candidateTable(), evidence, now);
+        repository.recordCommitEvidence(attempt.id(), evidence, now);
+        return repository.publish(new PublishCommand(attempt.object(), fixture.generation(), attempt, evidence, attempt.fence()),
+                event(MaterializationEventType.GENERATION_PUBLISHED, attempt.object(), attempt.requesting(),
+                        attempt.definer(), now)).object();
+    }
+
+    private record RetentionAttempt(RefreshAttempt attempt, Generation generation, Authority authority) { }
 
     @Test
     void admitsTenantCommandOnlyOnceAcrossIndependentObjects() throws Exception {

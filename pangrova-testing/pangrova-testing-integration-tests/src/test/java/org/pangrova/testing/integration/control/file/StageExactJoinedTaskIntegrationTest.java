@@ -24,7 +24,6 @@ import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.file.api.importing.StageImportRows;
 import org.pangrova.filesystem.api.blob.BlobObjectId;
 import org.pangrova.filesystem.api.blob.ExactManagedFileReference;
-import org.pangrova.filesystem.api.blob.ExactManagedFileReader;
 import org.pangrova.filesystem.api.blob.ManagedFileCapabilityKeyring;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.config.file.FileStorageConfig;
@@ -63,7 +62,6 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.net.InetSocketAddress;
-import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -76,7 +74,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -122,6 +119,11 @@ class StageExactJoinedTaskIntegrationTest {
         Arrays.fill(bytes, 0, PART_BYTES, (byte) 31);
         Arrays.fill(bytes, PART_BYTES, bytes.length, (byte) 47);
         run(bytes, 1, false, false, true);
+    }
+
+    @Test
+    void joinedSmallReferenceStreamsOriginalHistoricalBytesAfterOrdinaryCurrentReplacement() throws Exception {
+        run(new byte[]{19, 21, 36}, 1, false, false, true);
     }
 
     @Test
@@ -357,40 +359,15 @@ class StageExactJoinedTaskIntegrationTest {
                     new ByteArrayInputStream(new byte[Math.toIntExact(content.size())]),
                     content.size(), MIME);
             assertThat(replacement.versionId()).isNotEqualTo(selected.revision().versionId());
-            var readBytes = new AtomicLong();
-            var reauthorizations = new AtomicInteger();
-            long readerDeadline = System.nanoTime() + Duration.ofSeconds(60).toNanos();
-            Runnable checkpoint = () -> {
-                if (System.nanoTime() >= readerDeadline) throw new IllegalStateException("Private reader deadline");
-            };
-            java.util.function.Supplier<org.pangrova.filesystem.api.blob.ManagedFileRevision> current = () -> {
-                reauthorizations.incrementAndGet();
-                return attempt.store().requireJoinedExactFile(attempt.request(), USER, attempt.owner());
-            };
-            java.util.function.LongConsumer reserve = size -> {
-                if (readBytes.addAndGet(size) > content.size()) throw new IllegalStateException("Private read budget");
-            };
-            int before = http.managedReads();
-            var reader = ExactManagedFileReader.open(decoded, keys, current, destination, accessor,
-                    reserve, checkpoint);
-            assertThat(reader.sizeBytes()).isEqualTo(content.size());
-            assertThat(http.managedReads()).isEqualTo(before + 1); // exact immutable metadata only
-            verifyRanges(reader, content, readBytes, reauthorizations, http, before);
-            int observedQueries = 1 + reauthorizations.get();
+            var reads = StageExactManagedReaderProbe.verify(decoded, keys,
+                    () -> attempt.store().requireJoinedExactFile(attempt.request(), USER, attempt.owner()),
+                    destination, accessor, http);
+            int observedQueries = 1 + reads.reauthorizations();
             assertThat(observed.queries()).isEqualTo(observedQueries);
             int requests = http.requestCount();
             var anchors = new JdbcExecutionAnchorStore(db);
             assertThat(anchors.yield(attempt.owner())).isTrue();
-            assertThatThrownBy(() -> ExactManagedFileReader.open(decoded, keys, current, destination, accessor,
-                    reserve, checkpoint)).isInstanceOf(ExecutionOwnerLostException.class);
-            if (content.size() > 0) {
-                var untouched = ByteBuffer.allocate(1);
-                assertThatThrownBy(() -> reader.readAt(0, 1, untouched))
-                        .isInstanceOf(ExecutionOwnerLostException.class);
-                assertThat(untouched.position()).isZero();
-            }
-            assertThat(http.requestCount()).isEqualTo(requests);
-            assertThat(readBytes).hasValue(content.size());
+            reads.verifyOwnerLost();
             assertThat(observed.queries()).isEqualTo(observedQueries);
             observed.end();
             keys.close();
@@ -450,25 +427,6 @@ class StageExactJoinedTaskIntegrationTest {
         LanceExactManagedRowOracle.verify(sdkPath, plan.rows());
         assertThat(http.requestCount()).isEqualTo(before);
         return plan;
-    }
-
-    private static void verifyRanges(ExactManagedFileReader reader, BlobObjectId content, AtomicLong readBytes,
-            AtomicInteger reauthorizations, StageExactOssFixture http, int before) throws Exception {
-        var digest = Sha256Digests.sha256();
-        ByteBuffer buffer = ByteBuffer.allocate(1024 * 1024);
-        int ranges = 0;
-        for (long offset = 0; offset < content.size();) {
-            buffer.clear();
-            int length = (int) Math.min(buffer.remaining(), content.size() - offset);
-            reader.readAt(offset, length, buffer);
-            digest.update(buffer.flip());
-            ranges++;
-            offset += length;
-        }
-        assertThat(java.util.HexFormat.of().formatHex(digest.digest())).isEqualTo(content.checksum());
-        assertThat(readBytes).hasValue(content.size());
-        assertThat(reauthorizations).hasValue(2 + 2 * ranges);
-        assertThat(http.managedReads()).isEqualTo(before + 1 + ranges);
     }
 
     static PrepareStageImportRequest request(StageOriginalLateReceiptIntegrationTest.IssuedAttempt issued) {

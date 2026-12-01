@@ -11,6 +11,7 @@ import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
+import org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity;
 import org.pangrova.indexing.api.descriptor.IndexSchemaFingerprint;
 import java.util.Optional;
 
@@ -68,31 +69,42 @@ final class NativeIndexBuildSource {
             throw validation("Current Native source owner is unavailable");
         }
         metadata.validateReadBinding(session, selected);
-        requireReplacementSource(metadata, selected, previous);
+        requireReplacementSource(requireSourceProof(metadata, selected), previous);
     }
 
-    static Optional<String> physicalOwner(ConnectorMetadata metadata, ConnectorReadSelection selected) {
-        return selected.state() == ReadSnapshotState.EMPTY
-                ? Optional.of(selected.sourceIdentity())
-                : metadata.getIndexSupport().flatMap(support -> support.emptySelectedSourceIdentity(selected));
+    /** The same exact physical owner captured in the read must survive connector revalidation. */
+    static NativeSourceIdentity requireSourceProof(ConnectorMetadata metadata, ConnectorReadSelection selected) {
+        var expected = selected.physicalOwner().orElseThrow(() ->
+                new org.pangrova.generation.api.exception.GenerationSourceUnqualifiedException(
+                        "Native selected source has no physical owner evidence"));
+        var owner = metadata.getIndexSupport().flatMap(support -> support.validateSelectedSourceOwner(selected))
+                .filter(expected::equals).orElseThrow(() ->
+                        new org.pangrova.generation.api.exception.GenerationSourceUnqualifiedException(
+                                "Native selected physical owner cannot be revalidated"));
+        return new NativeSourceIdentity(selected.sourceIdentity(), owner.identity());
     }
 
-    /** Every automatic replacement must prove its retained, exact predecessor. */
-    static void requireReplacementSource(ConnectorMetadata metadata,
-            ConnectorReadSelection selected, NativeIndexReplacementSource previous) {
-        String observed = previous.requiresCurrentOwner()
-                ? physicalOwner(metadata, selected).orElseThrow(() -> new IllegalStateException(
-                        "Native replacement source owner evidence is unavailable"))
-                : selected.sourceIdentity();
-        if (!previous.identity().equals(observed)) {
+    /** Every observation in one pinned compilation must identify the same exact selected source and owner. */
+    static void requireSameSourceProof(NativeSourceIdentity expected, NativeSourceIdentity observed) {
+        if (!expected.equals(observed)) {
+            throw new org.pangrova.generation.api.exception.GenerationSourceUnqualifiedException(
+                    "Native source identity changed during exact pinned compilation");
+        }
+    }
+
+    static void requireReplacementSource(NativeSourceIdentity observed, NativeIndexReplacementSource previous) {
+        boolean matches = previous.requiresCurrentOwner()
+                ? previous.sourceProof().ownerIdentity().equals(observed.ownerIdentity())
+                : previous.sourceProof().equals(observed);
+        if (!matches) {
             throw new org.pangrova.generation.api.exception.GenerationSourceUnqualifiedException(
                     "Native replacement selects another source incarnation; explicit rebuild required");
         }
     }
 
-    static void requireReplacementSource(ConnectorMetadata metadata, ConnectorReadSelection selected,
-            Optional<NativeIndexReplacementSource> previous) {
-        previous.ifPresent(source -> requireReplacementSource(metadata, selected, source));
+    static void requireReplacementSource(
+            NativeSourceIdentity observed, Optional<NativeIndexReplacementSource> previous) {
+        previous.ifPresent(source -> requireReplacementSource(observed, source));
     }
 
     static ConnectorTableMetadata.Column resolveColumn(

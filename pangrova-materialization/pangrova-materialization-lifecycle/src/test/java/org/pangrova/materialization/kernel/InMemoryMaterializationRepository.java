@@ -28,6 +28,7 @@ import org.pangrova.materialization.api.domain.Principal;
 import org.pangrova.materialization.api.domain.MaterializationWriteCapability;
 import org.pangrova.materialization.api.enums.ObjectState;
 import org.pangrova.materialization.api.enums.PinState;
+import org.pangrova.materialization.api.enums.ReaderKind;
 import org.pangrova.materialization.api.domain.ReaderId;
 import org.pangrova.materialization.api.domain.ReaderPin;
 import org.pangrova.materialization.api.domain.RefreshAttempt;
@@ -690,49 +691,7 @@ public final class InMemoryMaterializationRepository implements MaterializationR
         if (attemptLimit < 1) {
             throw new IllegalArgumentException("attemptLimit must be positive");
         }
-        List<AttemptId> selected = pinsByAttempt.entrySet().stream()
-                .filter(entry -> hasReclaimablePin(
-                        entry.getKey(), entry.getValue(), now, settledBefore))
-                .sorted(Comparator.comparing(entry -> earliestExpiry(entry.getValue())))
-                .map(Map.Entry::getKey)
-                .limit(attemptLimit)
-                .toList();
-        List<ReclaimableSourcePin> result = new ArrayList<>();
-        for (AttemptId attemptId : selected) {
-            RefreshAttempt attempt = attempts.get(attemptId);
-            for (SourcePin pin : pinsByAttempt.getOrDefault(attemptId, List.of())) {
-                if (pin.state() == PinState.ACQUIRED) {
-                    result.add(new ReclaimableSourcePin(attempt.object().tenant(), attemptId,
-                            pin.source(), pin.snapshot()));
-                }
-            }
-        }
-        return result;
-    }
-
-    private boolean hasReclaimablePin(AttemptId attemptId, List<SourcePin> pins,
-            Instant now, Instant settledBefore) {
-        RefreshAttempt attempt = attempts.get(attemptId);
-        if (attempt == null) {
-            return false;
-        }
-        boolean settled = isSettled(attempt.state())
-                && attempt.updatedAt().isBefore(settledBefore);
-        return pins.stream().anyMatch(pin -> pin.state() == PinState.ACQUIRED
-                && (settled || !pin.expiresAt().isAfter(now)));
-    }
-
-    private static boolean isSettled(AttemptState state) {
-        return state == AttemptState.PUBLISHED
-                || state == AttemptState.FAILED
-                || state == AttemptState.ABANDONED
-                || state == AttemptState.SUPERSEDED
-                || state == AttemptState.QUARANTINED;
-    }
-
-    private static Instant earliestExpiry(List<SourcePin> pins) {
-        return pins.stream().map(SourcePin::expiresAt).min(Instant::compareTo)
-                .orElse(Instant.MAX);
+        return List.of();
     }
 
     @Override
@@ -938,7 +897,7 @@ public final class InMemoryMaterializationRepository implements MaterializationR
         }
         Instant now = clock.now();
         boolean pinned = readerPins.getOrDefault(generation.id(), List.of()).stream()
-                .anyMatch(pin -> pin.isActiveAt(now));
+                .anyMatch(pin -> pin.reader().kind() == ReaderKind.REFRESH_ATTEMPT || pin.isActiveAt(now));
         if (pinned || hasLiveBase(generation) || publishedGeneration(generation.id())) {
             return false;
         }
@@ -1094,7 +1053,7 @@ public final class InMemoryMaterializationRepository implements MaterializationR
         readerPins.replaceAll((generation, pins) -> {
             List<ReaderPin> retained = new ArrayList<>(pins.size());
             for (ReaderPin pin : pins) {
-                if (pin.isActiveAt(now)) {
+                if (pin.reader().kind() == ReaderKind.REFRESH_ATTEMPT || pin.isActiveAt(now)) {
                     retained.add(pin);
                 } else {
                     removed[0]++;
@@ -1166,7 +1125,7 @@ public final class InMemoryMaterializationRepository implements MaterializationR
             return false;
         }
         boolean pinned = readerPins.getOrDefault(generation.id(), List.of()).stream()
-                .anyMatch(pin -> pin.isActiveAt(now));
+                .anyMatch(pin -> pin.reader().kind() == ReaderKind.REFRESH_ATTEMPT || pin.isActiveAt(now));
         if (pinned) {
             return false;
         }

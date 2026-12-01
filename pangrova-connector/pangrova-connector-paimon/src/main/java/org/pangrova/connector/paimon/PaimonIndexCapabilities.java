@@ -13,6 +13,7 @@ import org.apache.paimon.table.AppendOnlyFileStoreTable;
 import org.apache.paimon.table.PrimaryKeyFileStoreTable;
 import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
 import org.pangrova.connector.paimon.fs.PaimonColumnValueReader;
 import org.pangrova.connector.paimon.handle.PaimonTableHandle;
 import org.pangrova.connector.paimon.index.PaimonSnapshotAwareMetadata;
@@ -83,8 +84,9 @@ final class PaimonIndexCapabilities implements ConnectorIndexCapabilities {
     }
 
     @Override
-    public Optional<String> emptySelectedSourceIdentity(ConnectorReadSelection source) {
+    public Optional<PhysicalSourceOwner> validateSelectedSourceOwner(ConnectorReadSelection source) {
         if (!(source.handle() instanceof PaimonTableHandle handle)
+                || source.physicalOwner().isEmpty()
                 || (source.state() != ReadSnapshotState.EMPTY && source.state() != ReadSnapshotState.SNAPSHOT)
                 || source.schemaIdentity().isEmpty() || handle.incrementalRange().isPresent()) {
             return Optional.empty();
@@ -94,7 +96,7 @@ final class PaimonIndexCapabilities implements ConnectorIndexCapabilities {
         // Do not infer authority across arbitrary branch namespaces.
         if (!"main".equals(table.snapshotManager().branch())) return Optional.empty();
         PaimonReadBinder.validate(catalog, source);
-        return Optional.of(PaimonReadBinder.identity(table, null));
+        return source.physicalOwner();
     }
 
     @Override

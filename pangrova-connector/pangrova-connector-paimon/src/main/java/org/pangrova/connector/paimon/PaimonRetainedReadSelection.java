@@ -65,7 +65,7 @@ final class PaimonRetainedReadSelection {
                 fields, FieldIdStability.SELECTED_SOURCE);
         return new ConnectorReadSelection(handle, declaration, new TableStatistics(-1, -1, files, Map.of()),
                 ReadSnapshotState.SNAPSHOT, OptionalLong.of(publication.snapshot()), handle.readIdentity(),
-                Optional.of(schemaIdentity), Optional.empty());
+                Optional.of(schemaIdentity), Optional.empty(), Optional.empty());
     }
 
     /** No mutable catalog operation or ordinary SDK dispatch capability is attached to this handle. */

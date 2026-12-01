@@ -2,6 +2,7 @@ package org.pangrova.connector.api.index;
 
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
 
 import java.util.List;
 import java.util.Optional;
@@ -44,11 +45,10 @@ public interface ConnectorIndexCapabilities {
     }
 
     /**
-     * Canonical empty-source identity of the same validated physical incarnation
-     * as this exact selected source. This is owner evidence, not a claim that
-     * the target snapshot is empty. Unknown ownership returns an empty optional.
+     * Revalidates the exact selected complete read and its connector-captured physical owner.
+     * Unknown or unsupported owner evidence is not inferred from another snapshot or table name.
      */
-    default Optional<String> emptySelectedSourceIdentity(ConnectorReadSelection source) {
+    default Optional<PhysicalSourceOwner> validateSelectedSourceOwner(ConnectorReadSelection source) {
         return Optional.empty();
     }
 

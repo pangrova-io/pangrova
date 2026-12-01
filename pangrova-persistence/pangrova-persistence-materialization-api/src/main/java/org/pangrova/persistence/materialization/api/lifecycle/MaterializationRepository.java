@@ -428,13 +428,13 @@ public interface MaterializationRepository {
     /**
      * Lists acquired source pins that can be reclaimed without re-running data.
      *
-     * <p>An attempt's pins are reclaimable when the attempt settled before
-     * {@code settledBefore}, or when every hold expired at or before
-     * {@code now}. The result contains all acquired pins of each selected
-     * attempt so a durable release never hides a hold the sweep did not see.</p>
+     * <p>Recovery may return only original physical acquisitions with positive execution-drain
+     * or exact no-dispatch evidence. Expiry and logical terminal state are not release proof.
+     * The ordinary source-pin cohort does not yet carry this complete evidence and is retained.
+     * Direct positively completed execution and original pre-dispatch release remain separate.</p>
      *
-     * @param now current instant used to evaluate expiry
-     * @param settledBefore only attempts settled before this instant qualify
+     * @param now current observation instant
+     * @param settledBefore minimum age for already qualified recovery
      * @param attempts maximum number of distinct attempts to return
      * @return acquired pins of the selected attempts
      */
@@ -521,7 +521,8 @@ public interface MaterializationRepository {
      * Renews every reader pin held by one query or refresh attempt.
      *
      * <p>Renewal must only extend the lease; an expired pin stays expired
-     * unless its owner renews it before purge. Renewal cannot reinsert a purged or released pin.</p>
+     * unless its owner renews it before purge. Refresh-attempt pins require explicit release.
+     * Renewal cannot reinsert a purged or released pin.</p>
      *
      * @param reader exact reader kind and identifier
      * @param expiresAt new expiry instant
@@ -530,7 +531,7 @@ public interface MaterializationRepository {
     void renewReaderPins(ReaderId reader, Instant expiresAt, Instant heartbeatAt);
 
     /**
-     * Deletes expired reader pins.
+     * Deletes expired query reader pins. Refresh-attempt pins require explicit release.
      *
      * @param now current instant
      * @return number of deleted pins
@@ -549,9 +550,10 @@ public interface MaterializationRepository {
      * Lists generations whose physical tables are eligible for collection.
      *
      * <p>A generation is eligible when it is retired past its retention
-     * deadline, or unpublished with a terminal attempt, and no live reader pin,
-     * no active base reference, and no published head still depends on it.
-     * Quarantined generations are never returned.</p>
+     * deadline, or unpublished with an eligible logical attempt state, and no
+     * unexpired query reader, no surviving refresh-attempt reader, no active
+     * base reference, and no published head still depends on it. Reader retention
+     * is not itself a proof of physical output drain.</p>
      *
      * @param now current instant used to evaluate reader pins
      * @param eligibleBefore only generations settled before this instant

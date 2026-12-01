@@ -46,37 +46,50 @@ final class RestResponseHandler {
      * @param response the HTTP response to check
      */
     void check(HttpResponse<String> response) {
-        int statusCode = response.statusCode();
+        check(response.statusCode(), response.body(), true);
+    }
+
+    /** Bounded control responses retain typed errors without echoing malformed response bodies. */
+    void checkBounded(HttpResponse<byte[]> response) {
+        int status = response.statusCode();
+        if (status < HttpStatusCodes.OK || status >= HttpStatusCodes.MULTIPLE_CHOICES) {
+            check(status, new String(response.body(), java.nio.charset.StandardCharsets.UTF_8), false);
+        }
+    }
+
+    private void check(int statusCode, String body, boolean includeRawFallback) {
         if (statusCode >= HttpStatusCodes.OK && statusCode < HttpStatusCodes.MULTIPLE_CHOICES) {
             return;
         }
         if (statusCode >= HttpStatusCodes.INTERNAL_SERVER_ERROR) {
-            throw parseServerError(response);
+            throw parseServerError(statusCode, body, includeRawFallback);
         }
         if (statusCode >= HttpStatusCodes.BAD_REQUEST) {
-            throw parseClientHttpError(response);
+            throw parseClientHttpError(statusCode, body, includeRawFallback);
         }
         throw new PangrovaProtocolException("UNEXPECTED_STATUS",
-                "Unexpected HTTP status " + statusCode + ": " + response.body(), statusCode);
+                "Unexpected HTTP status " + statusCode + (includeRawFallback ? ": " + body : ""), statusCode);
     }
 
-    private PangrovaServerException parseServerError(HttpResponse<String> response) {
+    private PangrovaServerException parseServerError(int statusCode, String body, boolean includeRawFallback) {
         try {
-            ErrorDetail error = readError(response.body());
-            return new PangrovaServerException(error.errorCode(), error.message(), response.statusCode());
+            ErrorDetail error = readError(body);
+            return new PangrovaServerException(error.errorCode(), error.message(), statusCode);
         } catch (JsonProcessingException | IllegalArgumentException e) {
             return new PangrovaServerException("SERVER_ERROR",
-                    "HTTP " + response.statusCode() + ": " + response.body(), response.statusCode(), e);
+                    "HTTP " + statusCode + (includeRawFallback ? ": " + body : ""), statusCode,
+                    includeRawFallback ? e : null);
         }
     }
 
-    private PangrovaClientException parseClientHttpError(HttpResponse<String> response) {
+    private PangrovaClientException parseClientHttpError(int statusCode, String body, boolean includeRawFallback) {
         try {
-            ErrorDetail error = readError(response.body());
+            ErrorDetail error = readError(body);
             return new PangrovaClientException(error.errorCode(), error.message());
         } catch (JsonProcessingException | IllegalArgumentException e) {
-            return new PangrovaProtocolException("HTTP_" + response.statusCode(),
-                    "HTTP " + response.statusCode() + ": " + response.body(), response.statusCode(), e);
+            return new PangrovaProtocolException("HTTP_" + statusCode,
+                    "HTTP " + statusCode + (includeRawFallback ? ": " + body : ""), statusCode,
+                    includeRawFallback ? e : null);
         }
     }
 

@@ -45,12 +45,9 @@ import org.pangrova.materialization.api.identity.StrategyId;
 import org.pangrova.materialization.api.domain.TargetLag;
 import org.pangrova.materialization.api.domain.TenantId;
 import org.pangrova.materialization.api.enums.TriggerKind;
-import org.pangrova.materialization.api.port.ReclaimableSourcePin;
 import org.pangrova.materialization.api.port.MaterializationEvent;
 import org.pangrova.materialization.api.enums.MaterializationEventType;
 import org.pangrova.connector.api.materialization.CommitEvidence;
-import org.pangrova.connector.api.materialization.SourceRef;
-import org.pangrova.connector.api.materialization.SourceSnapshotRef;
 
 import static org.pangrova.persistence.jdbc.operation.JdbcOperations.getInstant;
 
@@ -236,19 +233,6 @@ final class JdbcMaterializationRows {
                 error == null ? Optional.empty() : Optional.of(error),
                 getInstant(result, "created_at"),
                 getInstant(result, "updated_at"));
-    }
-
-    static ReclaimableSourcePin mapReclaimableSourcePin(ResultSet result) throws SQLException {
-        String connectorId = result.getString("connector_id");
-        return new ReclaimableSourcePin(
-                new TenantId(result.getString("tenant_id")),
-                new AttemptId(result.getObject("attempt_id", UUID.class)),
-                new SourceRef(connectorId, result.getString("catalog_name"),
-                        result.getString("schema_name"), result.getString("table_name")),
-                new SourceSnapshotRef(connectorId, result.getString("snapshot_token"),
-                        result.getString("schema_fingerprint"),
-                        result.getString("policy_fingerprint"),
-                        getInstant(result, "observed_at"), true));
     }
 
     static MaterializationWriteCapability mapCapability(ResultSet result) throws SQLException {

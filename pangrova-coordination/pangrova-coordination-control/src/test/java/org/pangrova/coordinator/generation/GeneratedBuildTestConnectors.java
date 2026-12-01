@@ -145,7 +145,7 @@ public final class GeneratedBuildTestConnectors {
                     Optional.of(new ConnectorReadSchemaIdentity(
                             new TableIdentity("fixture", "documents-owner", "/fixture/documents", "schema-v1"),
                             "fixture.field-ids", fields, FieldIdStability.NON_REUSABLE_NAMESPACE)),
-                    Optional.empty());
+                    Optional.empty(), Optional.empty());
         }
 
         @Override

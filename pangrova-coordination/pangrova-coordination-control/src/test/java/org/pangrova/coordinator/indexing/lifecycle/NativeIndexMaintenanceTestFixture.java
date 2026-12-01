@@ -1,8 +1,8 @@
 package org.pangrova.coordinator.indexing.lifecycle;
 
+import org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity;
 import org.pangrova.connector.api.enums.CommitEventType;
 import org.pangrova.connector.api.index.CommitEvent;
-import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.indexing.storage.NativeIndexArtifactLayout;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
@@ -47,7 +47,6 @@ import java.nio.charset.StandardCharsets;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicReference;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
@@ -91,7 +90,6 @@ final class NativeIndexMaintenanceTestFixture implements AutoCloseable {
     final IndexConsistencyChecker checker;
     final IndexingConfig config;
     final AtomicBoolean interruptAfterPin = new AtomicBoolean();
-    final AtomicReference<Runnable> afterOriginalPinValidation = new AtomicReference<>();
 
     NativeIndexMaintenanceTestFixture(DataSource dataSource, Connector connector, Path directory) {
         this(dataSource, connector, directory, "iceberg");
@@ -124,11 +122,6 @@ final class NativeIndexMaintenanceTestFixture implements AutoCloseable {
                             if (method.getName().equals("pinSnapshot")
                                     && interruptAfterPin.compareAndSet(true, false)) {
                                 throw new IllegalStateException("fixture interrupted after actual physical pin");
-                            }
-                            if (method.getName().equals("validateSnapshotPin")
-                                    && ((SnapshotPinOwner) arguments[4]).generation() == 0) {
-                                var observed = afterOriginalPinValidation.getAndSet(null);
-                                if (observed != null) observed.run();
                             }
                             return result;
                         } catch (InvocationTargetException failure) {
@@ -253,6 +246,17 @@ final class NativeIndexMaintenanceTestFixture implements AutoCloseable {
     }
 
     private void assertQueuedReplacement(OriginalPublication original, String snapshot, int expectedPages) {
+        assertQueuedReplacement(original, snapshot, expectedPages, original.pin());
+    }
+
+    void assertRetiredReplacementWithOriginalPinState(OriginalPublication original, String snapshot,
+            int expectedPages, org.pangrova.persistence.generation.api.job.SnapshotPinIntent oldPin) {
+        assertThat(indexes.findActiveIndexGeneration(INDEX)).isEmpty();
+        assertQueuedReplacement(original, snapshot, expectedPages, oldPin);
+    }
+
+    private void assertQueuedReplacement(OriginalPublication original, String snapshot, int expectedPages,
+            org.pangrova.persistence.generation.api.job.SnapshotPinIntent oldPin) {
         assertThat(original.pin().state()).isEqualTo(SnapshotPinState.PINNED);
         String attempt = indexes.findIndexGenerationSubmissionAttempt(INDEX, 1, snapshot).orElseThrow();
         var descriptor = indexes.findIndex(INDEX).orElseThrow()
@@ -260,11 +264,13 @@ final class NativeIndexMaintenanceTestFixture implements AutoCloseable {
         String jobId = NativeIndexArtifactLayout.attempt(TENANT, descriptor, attempt).jobId();
         var job = jobs.findJob(TENANT, jobId).orElseThrow();
         assertThat(job.expectedPages()).isEqualTo(expectedPages);
-        assertThat(job.dependencySet().selectedSourceIdentity("cat.db.items", snapshot))
-                .contains(current().sourceIdentity());
+        var selected = current();
+        assertThat(job.dependencySet().nativeSourceIdentity("cat.db.items", snapshot))
+                .contains(new NativeSourceIdentity(selected.sourceIdentity(),
+                        selected.physicalOwner().orElseThrow().identity()));
         assertThat(jobs.findSnapshotPinForJob(TENANT, jobId).orElseThrow().state())
                 .isEqualTo(SnapshotPinState.PINNED);
-        assertThat(jobs.findSnapshotPinForJob(TENANT, original.jobId())).contains(original.pin());
+        assertThat(jobs.findSnapshotPinForJob(TENANT, original.jobId())).contains(oldPin);
     }
 
     void ageUnboundIntent(String owner) throws Exception {

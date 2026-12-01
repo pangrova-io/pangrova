@@ -32,6 +32,7 @@ import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.connector.api.enums.TableDeclarationEvidence;
 import org.pangrova.connector.api.metadata.Constraint;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSchemaIdentity;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
@@ -129,7 +130,7 @@ class DispatchContextEnricherTest {
         var binding = new ConnectorReadSelection(new ConnectorTableHandle() {},
                 new ConnectorTableReadMetadata(metadata, TableDeclarationEvidence.EXACT),
                 TableStatistics.UNKNOWN, ReadSnapshotState.SNAPSHOT, OptionalLong.of(11),
-                "source-1", Optional.of(identity), Optional.empty());
+                "source-1", Optional.of(identity), Optional.empty(), Optional.of(new PhysicalSourceOwner("a".repeat(64))));
         var root = CalciteSchema.createRootSchema(false);
         root.plus().add("catalog", new AbstractSchema()).add("schema", new AbstractSchema())
                 .add("docs", new AbstractTable() {
@@ -293,7 +294,7 @@ class DispatchContextEnricherTest {
         var binding = new ConnectorReadSelection(
                 new ConnectorTableHandle() {}, declaration, TableStatistics.UNKNOWN,
                 ReadSnapshotState.SNAPSHOT, OptionalLong.of(11), "source-1",
-                Optional.of(identity), Optional.empty());
+                Optional.of(identity), Optional.empty(), Optional.of(new PhysicalSourceOwner("a".repeat(64))));
         return List.of(new SplitSourceDescriptor(
                 "catalog", "schema", "docs", Constraint.EMPTY,
                 List.of("content"), Optional.of(binding)));

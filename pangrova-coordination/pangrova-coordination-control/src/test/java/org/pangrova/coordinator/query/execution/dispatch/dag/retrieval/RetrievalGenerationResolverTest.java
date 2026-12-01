@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.query.execution.dispatch.dag.retrieval;
 
+import org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity;
 import org.pangrova.planner.api.enums.RetrievalKind;
 import org.pangrova.planner.api.enums.RetrievalScoreDirection;
 import org.pangrova.execution.stage.binding.RetrievalGenerationIntent;
@@ -60,7 +61,7 @@ class RetrievalGenerationResolverTest {
     }
 
     private static RetrievalGenerationIntent intent(String source, boolean fullText) {
-        return new RetrievalGenerationIntent("tenant", source, "artifact", "format", "1", "table", "snapshot", "selected-fixture-source",
+        return new RetrievalGenerationIntent("tenant", source, "artifact", "format", "1", "table", "snapshot", new NativeSourceIdentity("selected-fixture-source", "a".repeat(64)),
                 fullText ? BuiltInCapabilityCatalog.bm25RetrievalPlanRef() : BuiltInCapabilityCatalog.hnswRetrievalPlanRef(),
                 List.of(), 10);
     }

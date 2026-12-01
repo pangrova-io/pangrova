@@ -43,7 +43,7 @@ class RetrievalIntentCollectorTest {
                 var intents = collector.collectRetrievalArtifactIntents(context.vectorSearchNode(), context.rerankerPlan(), "tenant", selectedSources());
                 assertThat(intents).hasSize(1);
                 assertThat(intents.get(0).capability()).isEqualTo(capability);
-                assertThat(intents.get(0).selectedSourceIdentity()).isEqualTo("41");
+                assertThat(intents.get(0).sourceProof().selectedIdentity()).isEqualTo("41");
                 assertThat(intents.get(0).invocationOptions())
                         .filteredOn(option -> option.getName().equals("metric"))
                         .singleElement().satisfies(option ->
@@ -65,6 +65,8 @@ class RetrievalIntentCollectorTest {
                 new VectorHybridSearchStrategy(HybridSearchMode.ANN_THEN_FILTER, 2), 7, "41", "41", 0);
         assertThat(collector.collectRetrievalArtifactIntents(
                 Optional.of(node), Optional.empty(), "tenant", List.of())).isEmpty();
+        assertThat(collector.collectRetrievalArtifactIntents(
+                Optional.of(node), Optional.empty(), "tenant", selectedSources(false))).isEmpty();
         var exact = selectedSources().get(0);
         assertThat(collector.collectRetrievalArtifactIntents(
                 Optional.of(node), Optional.empty(), "tenant", List.of(exact, exact))).isEmpty();
@@ -75,12 +77,21 @@ class RetrievalIntentCollectorTest {
     }
 
     private static List<SplitSourceDescriptor> selectedSources() {
+        return selectedSources(true);
+    }
+
+    private static List<SplitSourceDescriptor> selectedSources(boolean withOwner) {
         var connector = new GeneratedBuildTestConnectors.SnapshotConnector(Map.of(), "41", () -> {});
         var metadata = connector.getMetadata(null);
         var handle = metadata.getTableHandle(null, new SchemaTableName("sales", "documents"));
         var selected = metadata.bindRead(null, handle);
+        var witnessed = new org.pangrova.connector.api.metadata.table.ConnectorReadSelection(
+                selected.handle(), selected.declaration(), selected.statistics(), selected.state(), selected.snapshotId(),
+                selected.sourceIdentity(), selected.schemaIdentity(), selected.statisticsVersion(),
+                withOwner ? Optional.of(new org.pangrova.connector.api.metadata.table.PhysicalSourceOwner("a".repeat(64)))
+                        : Optional.empty());
         return List.of(new SplitSourceDescriptor("catalog", "sales", "documents", Constraint.EMPTY,
-                selected.declaration().metadata().columns(), Optional.of(selected)));
+                witnessed.declaration().metadata().columns(), Optional.of(witnessed)));
     }
 
     @Test

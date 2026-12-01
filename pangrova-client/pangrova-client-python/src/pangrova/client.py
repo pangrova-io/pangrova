@@ -17,6 +17,8 @@ from urllib.parse import quote, urlencode
 from urllib.error import URLError
 
 from ._flight import FlightBatchStream, DEFAULT_FLIGHT_MESSAGE_BYTES, MAXIMUM_FLIGHT_MESSAGE_BYTES
+from .catalog import (CatalogCollectionLimits, CatalogMetadataCursor, DEFAULT_COLLECTION_LIMITS,
+                      MAX_SCHEMA_NAMES, MAX_SCHEMA_BYTES, collect, remaining, require_schema_bounds, sorted_unique)
 from ._http import RestTransport
 from ._sql import bind_parameters
 from .errors import ConnectionError, PangrovaError, ProtocolError, RequestError, QueryError, _close_preserving
@@ -61,10 +63,10 @@ def _properties(value: Mapping[str, str] | None) -> dict[str, str]:
     return dict(value)
 
 
-def _matches_pattern(value: str, pattern: str | None) -> bool:
+def _metadata_pattern(pattern: str | None):
     """JDBC metadata pattern semantics: %, _, backslash escape; case-sensitive."""
     if pattern is None:
-        return True
+        return lambda value: True
     if type(pattern) is not str:
         raise TypeError("Metadata pattern must be text")
     expression = []
@@ -83,7 +85,8 @@ def _matches_pattern(value: str, pattern: str | None) -> bool:
             expression.append(re.escape(char))
     if escaped:
         expression.append(re.escape("\\"))
-    return re.fullmatch("".join(expression), value, re.DOTALL) is not None
+    compiled = re.compile("".join(expression), re.DOTALL)
+    return lambda value: compiled.fullmatch(value) is not None
 
 
 def _query_path(query_id: str) -> str:
@@ -349,6 +352,13 @@ class Client:
                session_properties: Mapping[str, str] | None = None,
                idempotency_key: str | None = None,
                sql_session: SqlSessionSelection | None = None) -> Query:
+        return self._submit(sql, parameters, session_properties=session_properties,
+                            idempotency_key=idempotency_key, sql_session=sql_session)
+
+    def _submit(self, sql: str, parameters: Sequence[object] = (), *,
+                session_properties: Mapping[str, str] | None = None,
+                idempotency_key: str | None = None, sql_session: SqlSessionSelection | None = None,
+                timeout: float | None = None) -> Query:
         rendered = bind_parameters(sql, parameters)
         if sql_session is not None:
             if not isinstance(sql_session, SqlSessionSelection):
@@ -368,7 +378,7 @@ class Client:
         body = {"query": rendered, "session_properties": properties}
         if sql_session is not None:
             body["sql_session"] = sql_session.to_wire()
-        _, payload = self._request_json("POST", "/v1/query/submit", body=body,
+        _, payload = self._request_json("POST", "/v1/query/submit", body=body, timeout=timeout,
             headers={"X-Pangrova-Request-Id": request_id, "Idempotency-Key": key})
         return self.resume_query(payload)
 
@@ -406,134 +416,304 @@ class Client:
         _close_preserving(stream.close, failure)
         raise failure
 
-    def _metadata_rows(self, sql: str, *, expected_columns: tuple[str, ...] | None = None) -> list[dict]:
-        # Native SQL SHOW/DESCRIBE returns the connector metadata under the
-        # submitting identity, unlike the simplified open-table REST catalog.
-        with self.submit(sql) as query, query.batches() as stream:
-            if stream.schema is None:
-                raise ProtocolError("Metadata statement returned no result schema")
-            if expected_columns is not None:
-                import pyarrow as pa
-                if tuple(stream.schema.names) != expected_columns or any(
-                        not pa.types.is_string(field.type) for field in stream.schema):
-                    raise ProtocolError("Metadata statement returned an unexpected result schema")
-            return [row for batch in stream for row in batch.to_pylist()]
+    def _metadata_deadline(self, timeout: float | None) -> float:
+        self._require_open()
+        return monotonic() + (self.query_timeout if timeout is None else _positive(timeout, "timeout"))
 
-    def list_catalogs(self) -> list[str]:
-        return sorted({text(row.get("catalog_name"), "catalog name")
-                       for row in self._metadata_rows("SHOW CATALOGS")})
+    def _metadata_cursor(self, sql: str, *, expected_columns: tuple[str, ...] | None = None,
+                         decode=lambda row: row, include=lambda row: True,
+                         timeout: float | None = None, deadline: float | None = None,
+                         require_drain: bool = False) -> CatalogMetadataCursor:
+        # One monotonic observation budget covers submit, Flight reads, terminal
+        # confirmation and, for sequential catalog traversal, physical drain.
+        if deadline is None:
+            deadline = self._metadata_deadline(timeout)
 
-    def list_schemas(self, catalog: str, *, pattern: str | None = None) -> list[str]:
-        names = {text(row.get("schema_name"), "schema name")
-                 for row in self._metadata_rows("SHOW SCHEMAS IN " + _identifier(catalog))}
-        return sorted(name for name in names if _matches_pattern(name, pattern))
+        def rows():
+            query = self._submit(sql, timeout=remaining(deadline))
+            try:
+                stream = query._batches_deadline(deadline)
+                if stream.schema is None:
+                    raise ProtocolError("Metadata statement returned no result schema")
+                names = tuple(stream.schema.names)
+                if len(set(names)) != len(names):
+                    raise ProtocolError("Metadata statement returned duplicate column names")
+                if expected_columns is not None:
+                    import pyarrow as pa
+                    if names != expected_columns or any(not pa.types.is_string(field.type) for field in stream.schema):
+                        raise ProtocolError("Metadata statement returned an unexpected result schema")
+                for batch in stream:
+                    if tuple(batch.schema.names) != names:
+                        raise ProtocolError("Metadata batch changed the result schema")
+                    for index in range(batch.num_rows):
+                        remaining(deadline)
+                        # Detach one row. Do not convert the whole batch into a
+                        # Python list or retain any previously emitted rows.
+                        row = {name: batch.column(i)[index].as_py() for i, name in enumerate(names)}
+                        value = decode(row)
+                        if include(value):
+                            yield value
+                if require_drain:
+                    terminal = stream.terminal_status
+                    if terminal is None:
+                        raise ProtocolError("Metadata result has no terminal receipt")
+                    if not terminal.drained:
+                        _require_success(query._wait_deadline("DRAINED", deadline))
+            except GeneratorExit:
+                # Explicit closure must propagate uncertain cancellation rather
+                # than hide it behind the generator's normal GeneratorExit.
+                query.close()
+                raise
+            except BaseException as failure:
+                _close_preserving(query.close, failure)
+                raise
+            else:
+                query.close()
 
-    def list_tables(self, namespace: Sequence[str], *, schema_pattern: str | None = None,
-                    table_pattern: str | None = None) -> list[tuple[tuple[str, ...], str]]:
+        return CatalogMetadataCursor(rows())
+
+    def iter_catalogs(self, *, timeout: float | None = None) -> CatalogMetadataCursor[str]:
+        return self._metadata_cursor("SHOW CATALOGS", expected_columns=("catalog_name",),
+            decode=lambda row: text(row["catalog_name"], "catalog name"), timeout=timeout)
+
+    def list_catalogs(self, *, limits: CatalogCollectionLimits = DEFAULT_COLLECTION_LIMITS,
+                      timeout: float | None = None) -> list[str]:
+        return sorted_unique(collect(self.iter_catalogs(timeout=timeout), limits))
+
+    def iter_schemas(self, catalog: str, *, pattern: str | None = None,
+                     timeout: float | None = None) -> CatalogMetadataCursor[str]:
+        return self._metadata_cursor("SHOW SCHEMAS IN " + _identifier(catalog),
+            expected_columns=("schema_name",), decode=lambda row: text(row["schema_name"], "schema name"),
+            include=_metadata_pattern(pattern), timeout=timeout)
+
+    def list_schemas(self, catalog: str, *, pattern: str | None = None,
+                     limits: CatalogCollectionLimits = DEFAULT_COLLECTION_LIMITS,
+                     timeout: float | None = None) -> list[str]:
+        return sorted_unique(collect(self.iter_schemas(catalog, pattern=pattern, timeout=timeout), limits))
+
+    def iter_tables(self, namespace: Sequence[str], *, schema_pattern: str | None = None,
+                    table_pattern: str | None = None, max_schemas: int = MAX_SCHEMA_NAMES,
+                    max_schema_bytes: int = MAX_SCHEMA_BYTES,
+                    timeout: float | None = None) -> CatalogMetadataCursor[tuple[tuple[str, ...], str]]:
         if isinstance(namespace, (str, bytes)) or len(namespace) not in {1, 2}:
             raise ValueError("Namespace must contain a catalog and optional schema")
-        _qualified_name(namespace)
-        schemas = [namespace[1]] if len(namespace) == 2 else self.list_schemas(namespace[0])
-        result = []
-        for schema in schemas:
-            if not _matches_pattern(schema, schema_pattern):
-                continue
-            parts = (namespace[0], schema)
-            rows = self._metadata_rows("SHOW TABLES IN " + _qualified_name(parts))
-            names = {text(row.get("table_name"), "table name") for row in rows}
-            result.extend((parts, name) for name in sorted(names) if _matches_pattern(name, table_pattern))
-        return result
+        names = tuple(namespace)
+        _qualified_name(names)
+        require_schema_bounds(max_schemas, max_schema_bytes)
+        schema_filter = _metadata_pattern(schema_pattern)
+        table_filter = _metadata_pattern(table_pattern)
+        deadline = self._metadata_deadline(timeout)
 
-    def describe_table(self, namespace: Sequence[str], table: str) -> list[dict]:
+        def tables():
+            if len(names) == 2:
+                schemas = (names[1],) if schema_filter(names[1]) else ()
+            else:
+                # The bounded manifest must completely drain before opening a
+                # table query, including deployments with one execution slot.
+                manifest = {}
+                size = 0
+                with self._metadata_cursor("SHOW SCHEMAS IN " + _identifier(names[0]),
+                        expected_columns=("schema_name",), decode=lambda row: text(row["schema_name"], "schema name"),
+                        include=schema_filter, deadline=deadline, require_drain=True) as scan:
+                    for schema in scan:
+                        if schema in manifest:
+                            continue
+                        size += len(schema.encode("utf-8"))
+                        if len(manifest) >= max_schemas or size > max_schema_bytes:
+                            raise PangrovaError("Catalog schema manifest limit exceeded; select an exact schema")
+                        manifest[schema] = None
+                schemas = tuple(manifest)
+            for schema in schemas:
+                parts = (names[0], schema)
+                with self._metadata_cursor("SHOW TABLES IN " + _qualified_name(parts),
+                        expected_columns=("table_name",),
+                        decode=lambda row: (parts, text(row["table_name"], "table name")),
+                        include=lambda row: table_filter(row[1]), deadline=deadline, require_drain=True) as scan:
+                    yield from scan
+
+        return CatalogMetadataCursor(tables())
+
+    def list_tables(self, namespace: Sequence[str], *, schema_pattern: str | None = None,
+                    table_pattern: str | None = None, max_schemas: int = MAX_SCHEMA_NAMES,
+                    max_schema_bytes: int = MAX_SCHEMA_BYTES,
+                    limits: CatalogCollectionLimits = DEFAULT_COLLECTION_LIMITS,
+                    timeout: float | None = None) -> list[tuple[tuple[str, ...], str]]:
+        cursor = self.iter_tables(namespace, schema_pattern=schema_pattern, table_pattern=table_pattern,
+            max_schemas=max_schemas, max_schema_bytes=max_schema_bytes, timeout=timeout)
+        return sorted_unique(collect(cursor, limits))
+
+    def iter_columns(self, namespace: Sequence[str], table: str, *, pattern: str | None = None,
+                     timeout: float | None = None) -> CatalogMetadataCursor[dict]:
         if isinstance(namespace, (str, bytes)) or len(namespace) != 2:
             raise ValueError("Table description requires catalog and schema")
-        rows = self._metadata_rows("DESCRIBE TABLE " + _qualified_name((*namespace, table)))
-        for row in rows:
-            text(row.get("column_name"), "column name")
-            text(row.get("data_type"), "column data type")
-        return rows
+        match = _metadata_pattern(pattern)
 
+        def column(row):
+            text(row["column_name"], "column name")
+            text(row["data_type"], "column data type")
+            return row
 
-    def describe_table_extended(self, namespace: Sequence[str], table: str) -> list[ExtendedColumnDescription]:
-        """Describe columns and exact FILE ownership without changing the legacy description."""
+        return self._metadata_cursor("DESCRIBE TABLE " + _qualified_name((*namespace, table)),
+            expected_columns=("column_name", "data_type"), decode=column,
+            include=lambda row: match(row["column_name"]), timeout=timeout)
+
+    def describe_table(self, namespace: Sequence[str], table: str, *,
+                       limits: CatalogCollectionLimits = DEFAULT_COLLECTION_LIMITS,
+                       timeout: float | None = None) -> list[dict]:
+        return collect(self.iter_columns(namespace, table, timeout=timeout), limits)
+
+    def iter_extended_columns(self, namespace: Sequence[str], table: str, *,
+                              timeout: float | None = None) -> CatalogMetadataCursor[ExtendedColumnDescription]:
         if isinstance(namespace, (str, bytes)) or len(namespace) != 2:
             raise ValueError("Table description requires catalog and schema")
-        rows = self._metadata_rows("DESCRIBE TABLE " + _qualified_name((*namespace, table)) + " EXTENDED",
-                                   expected_columns=("column_name", "data_type", "file_storage"))
-        result: list[ExtendedColumnDescription] = []
-        for row in rows:
-            data_type = text(row.get("data_type"), "column data type")
-            if "file_storage" not in row or row["file_storage"] not in (None, "MANAGED", "EXTERNAL"):
+
+        def column(row):
+            data_type = text(row["data_type"], "column data type")
+            if row["file_storage"] not in (None, "MANAGED", "EXTERNAL"):
                 raise ProtocolError("Invalid FILE storage declaration")
             storage = row["file_storage"]
             if storage is not None and data_type != "STRUCT":
                 raise ProtocolError("FILE storage declaration requires a STRUCT column")
-            result.append(ExtendedColumnDescription(column_name=text(row.get("column_name"), "column name"),
-                data_type=data_type, file_storage=storage))
-        return result
+            return ExtendedColumnDescription(column_name=text(row["column_name"], "column name"),
+                data_type=data_type, file_storage=storage)
 
-    def list_columns(self, namespace: Sequence[str], table: str, *, pattern: str | None = None) -> list[dict]:
+        return self._metadata_cursor("DESCRIBE TABLE " + _qualified_name((*namespace, table)) + " EXTENDED",
+            expected_columns=("column_name", "data_type", "file_storage"), decode=column, timeout=timeout)
+
+    def describe_table_extended(self, namespace: Sequence[str], table: str, *,
+                                limits: CatalogCollectionLimits = DEFAULT_COLLECTION_LIMITS,
+                                timeout: float | None = None) -> list[ExtendedColumnDescription]:
+        return collect(self.iter_extended_columns(namespace, table, timeout=timeout), limits)
+
+    def list_columns(self, namespace: Sequence[str], table: str, *, pattern: str | None = None,
+                     limits: CatalogCollectionLimits = DEFAULT_COLLECTION_LIMITS,
+                     timeout: float | None = None) -> list[dict]:
         """Filter actual DESCRIBE columns; add no fabricated nullability or JDBC type."""
-        return [row for row in self.describe_table(namespace, table)
-                if _matches_pattern(row["column_name"], pattern)]
+        return collect(self.iter_columns(namespace, table, pattern=pattern, timeout=timeout), limits)
 
-    def describe_catalog(self, catalog: str) -> list[dict]:
-        return self._metadata_rows("DESCRIBE CATALOG " + _identifier(catalog))
+    def iter_catalog_description(self, catalog: str, *, timeout: float | None = None) -> CatalogMetadataCursor[dict]:
+        return self._metadata_cursor("DESCRIBE CATALOG " + _identifier(catalog), timeout=timeout)
 
-    def _schema_metadata(self, command: str, namespace: Sequence[str]) -> list[dict]:
+    def describe_catalog(self, catalog: str, *, limits: CatalogCollectionLimits = DEFAULT_COLLECTION_LIMITS,
+                         timeout: float | None = None) -> list[dict]:
+        return collect(self.iter_catalog_description(catalog, timeout=timeout), limits)
+
+    def _schema_metadata(self, command: str, namespace: Sequence[str],
+                         timeout: float | None) -> CatalogMetadataCursor[dict]:
         if isinstance(namespace, (str, bytes)) or len(namespace) != 2:
             raise ValueError("Metadata requires catalog and schema")
-        return self._metadata_rows(command + _qualified_name(namespace))
+        return self._metadata_cursor(command + _qualified_name(namespace), timeout=timeout)
 
-    def list_views(self, namespace: Sequence[str]) -> list[dict]:
-        return self._schema_metadata("SHOW VIEWS FROM ", namespace)
-
-    def list_stages(self, namespace: Sequence[str]) -> list[dict]:
-        return self._schema_metadata("SHOW STAGES IN ", namespace)
-
-    def list_volumes(self, namespace: Sequence[str]) -> list[dict]:
-        return self._schema_metadata("SHOW VOLUMES FROM ", namespace)
-
-    def _table_metadata(self, command: str, table: Sequence[str]) -> list[dict]:
+    def _table_metadata(self, command: str, table: Sequence[str],
+                        timeout: float | None) -> CatalogMetadataCursor[dict]:
         if isinstance(table, (str, bytes)) or len(table) != 3:
             raise ValueError("Metadata requires catalog, schema, and object name")
-        return self._metadata_rows(command + _qualified_name(table))
+        return self._metadata_cursor(command + _qualified_name(table), timeout=timeout)
 
-    def describe_stage(self, stage: Sequence[str]) -> list[dict]:
-        return self._table_metadata("DESCRIBE STAGE ", stage)
+    def iter_views(self, namespace: Sequence[str], *, timeout: float | None = None) -> CatalogMetadataCursor[dict]:
+        return self._schema_metadata("SHOW VIEWS FROM ", namespace, timeout)
 
-    def describe_volume(self, volume: Sequence[str]) -> list[dict]:
-        return self._table_metadata("DESCRIBE VOLUME ", volume)
+    def list_views(self, namespace: Sequence[str], *, limits: CatalogCollectionLimits = DEFAULT_COLLECTION_LIMITS,
+                   timeout: float | None = None) -> list[dict]:
+        return collect(self.iter_views(namespace, timeout=timeout), limits)
 
-    def list_snapshots(self, table: Sequence[str]) -> list[dict]:
-        return self._table_metadata("SHOW SNAPSHOTS FROM ", table)
+    def iter_stages(self, namespace: Sequence[str], *, timeout: float | None = None) -> CatalogMetadataCursor[dict]:
+        return self._schema_metadata("SHOW STAGES IN ", namespace, timeout)
 
-    def list_data_files(self, table: Sequence[str]) -> list[dict]:
-        return self._table_metadata("SHOW FILES FROM ", table)
+    def list_stages(self, namespace: Sequence[str], *, limits: CatalogCollectionLimits = DEFAULT_COLLECTION_LIMITS,
+                   timeout: float | None = None) -> list[dict]:
+        return collect(self.iter_stages(namespace, timeout=timeout), limits)
 
-    def list_manifests(self, table: Sequence[str]) -> list[dict]:
-        return self._table_metadata("SHOW MANIFESTS FROM ", table)
+    def iter_volumes(self, namespace: Sequence[str], *, timeout: float | None = None) -> CatalogMetadataCursor[dict]:
+        return self._schema_metadata("SHOW VOLUMES FROM ", namespace, timeout)
 
-    def list_partitions(self, table: Sequence[str]) -> list[dict]:
-        return self._table_metadata("SHOW PARTITIONS FROM ", table)
+    def list_volumes(self, namespace: Sequence[str], *, limits: CatalogCollectionLimits = DEFAULT_COLLECTION_LIMITS,
+                   timeout: float | None = None) -> list[dict]:
+        return collect(self.iter_volumes(namespace, timeout=timeout), limits)
 
-    def list_table_controls(self, namespace: Sequence[str]) -> list[dict]:
-        return self._schema_metadata("SHOW TABLE CONTROLS FROM ", namespace)
+    def iter_stage_description(self, stage: Sequence[str], *, timeout: float | None = None) -> CatalogMetadataCursor[dict]:
+        return self._table_metadata("DESCRIBE STAGE ", stage, timeout)
 
-    def list_streams(self) -> list[dict]:
-        return self._metadata_rows("SHOW STREAMS")
+    def describe_stage(self, stage: Sequence[str], *, limits: CatalogCollectionLimits = DEFAULT_COLLECTION_LIMITS,
+                   timeout: float | None = None) -> list[dict]:
+        return collect(self.iter_stage_description(stage, timeout=timeout), limits)
 
-    def describe_stream(self, name: str) -> list[dict]:
-        return self._metadata_rows("DESCRIBE STREAM " + _identifier(name))
+    def iter_volume_description(self, volume: Sequence[str], *, timeout: float | None = None) -> CatalogMetadataCursor[dict]:
+        return self._table_metadata("DESCRIBE VOLUME ", volume, timeout)
 
-    def list_indexes(self, table: Sequence[str]) -> list[dict]:
-        return self._table_metadata("SHOW INDEXES FROM ", table)
+    def describe_volume(self, volume: Sequence[str], *, limits: CatalogCollectionLimits = DEFAULT_COLLECTION_LIMITS,
+                   timeout: float | None = None) -> list[dict]:
+        return collect(self.iter_volume_description(volume, timeout=timeout), limits)
 
-    def list_branches(self, table: Sequence[str]) -> list[dict]:
-        return self._table_metadata("SHOW BRANCHES ON ", table)
+    def iter_snapshots(self, table: Sequence[str], *, timeout: float | None = None) -> CatalogMetadataCursor[dict]:
+        return self._table_metadata("SHOW SNAPSHOTS FROM ", table, timeout)
 
-    def list_tags(self, table: Sequence[str]) -> list[dict]:
-        return self._table_metadata("SHOW TAGS ON ", table)
+    def list_snapshots(self, table: Sequence[str], *, limits: CatalogCollectionLimits = DEFAULT_COLLECTION_LIMITS,
+                   timeout: float | None = None) -> list[dict]:
+        return collect(self.iter_snapshots(table, timeout=timeout), limits)
+
+    def iter_data_files(self, table: Sequence[str], *, timeout: float | None = None) -> CatalogMetadataCursor[dict]:
+        return self._table_metadata("SHOW FILES FROM ", table, timeout)
+
+    def list_data_files(self, table: Sequence[str], *, limits: CatalogCollectionLimits = DEFAULT_COLLECTION_LIMITS,
+                   timeout: float | None = None) -> list[dict]:
+        return collect(self.iter_data_files(table, timeout=timeout), limits)
+
+    def iter_manifests(self, table: Sequence[str], *, timeout: float | None = None) -> CatalogMetadataCursor[dict]:
+        return self._table_metadata("SHOW MANIFESTS FROM ", table, timeout)
+
+    def list_manifests(self, table: Sequence[str], *, limits: CatalogCollectionLimits = DEFAULT_COLLECTION_LIMITS,
+                   timeout: float | None = None) -> list[dict]:
+        return collect(self.iter_manifests(table, timeout=timeout), limits)
+
+    def iter_partitions(self, table: Sequence[str], *, timeout: float | None = None) -> CatalogMetadataCursor[dict]:
+        return self._table_metadata("SHOW PARTITIONS FROM ", table, timeout)
+
+    def list_partitions(self, table: Sequence[str], *, limits: CatalogCollectionLimits = DEFAULT_COLLECTION_LIMITS,
+                   timeout: float | None = None) -> list[dict]:
+        return collect(self.iter_partitions(table, timeout=timeout), limits)
+
+    def iter_table_controls(self, namespace: Sequence[str], *, timeout: float | None = None) -> CatalogMetadataCursor[dict]:
+        return self._schema_metadata("SHOW TABLE CONTROLS FROM ", namespace, timeout)
+
+    def list_table_controls(self, namespace: Sequence[str], *, limits: CatalogCollectionLimits = DEFAULT_COLLECTION_LIMITS,
+                   timeout: float | None = None) -> list[dict]:
+        return collect(self.iter_table_controls(namespace, timeout=timeout), limits)
+
+    def iter_indexes(self, table: Sequence[str], *, timeout: float | None = None) -> CatalogMetadataCursor[dict]:
+        return self._table_metadata("SHOW INDEXES FROM ", table, timeout)
+
+    def list_indexes(self, table: Sequence[str], *, limits: CatalogCollectionLimits = DEFAULT_COLLECTION_LIMITS,
+                   timeout: float | None = None) -> list[dict]:
+        return collect(self.iter_indexes(table, timeout=timeout), limits)
+
+    def iter_branches(self, table: Sequence[str], *, timeout: float | None = None) -> CatalogMetadataCursor[dict]:
+        return self._table_metadata("SHOW BRANCHES ON ", table, timeout)
+
+    def list_branches(self, table: Sequence[str], *, limits: CatalogCollectionLimits = DEFAULT_COLLECTION_LIMITS,
+                   timeout: float | None = None) -> list[dict]:
+        return collect(self.iter_branches(table, timeout=timeout), limits)
+
+    def iter_tags(self, table: Sequence[str], *, timeout: float | None = None) -> CatalogMetadataCursor[dict]:
+        return self._table_metadata("SHOW TAGS ON ", table, timeout)
+
+    def list_tags(self, table: Sequence[str], *, limits: CatalogCollectionLimits = DEFAULT_COLLECTION_LIMITS,
+                   timeout: float | None = None) -> list[dict]:
+        return collect(self.iter_tags(table, timeout=timeout), limits)
+
+    def iter_streams(self, *, timeout: float | None = None) -> CatalogMetadataCursor[dict]:
+        return self._metadata_cursor("SHOW STREAMS", timeout=timeout)
+
+    def list_streams(self, *, limits: CatalogCollectionLimits = DEFAULT_COLLECTION_LIMITS,
+                     timeout: float | None = None) -> list[dict]:
+        return collect(self.iter_streams(timeout=timeout), limits)
+
+    def iter_stream_description(self, name: str, *, timeout: float | None = None) -> CatalogMetadataCursor[dict]:
+        return self._metadata_cursor("DESCRIBE STREAM " + _identifier(name), timeout=timeout)
+
+    def describe_stream(self, name: str, *, limits: CatalogCollectionLimits = DEFAULT_COLLECTION_LIMITS,
+                        timeout: float | None = None) -> list[dict]:
+        return collect(self.iter_stream_description(name, timeout=timeout), limits)
 
 
 class Query:
@@ -800,11 +980,14 @@ class Query:
 
     def batches(self, *, timeout: float | None = None) -> QueryBatchStream:
         """Open a query's one-shot result; exhaust it to establish terminal success."""
+        deadline = monotonic() + (self._client.query_timeout if timeout is None else _positive(timeout, "timeout"))
+        return self._batches_deadline(deadline)
+
+    def _batches_deadline(self, deadline: float) -> QueryBatchStream:
         if self._closed:
             raise PangrovaError("Query handle is closed")
         if self._opened:
             raise PangrovaError("Query result has already been opened")
-        deadline = monotonic() + (self._client.query_timeout if timeout is None else _positive(timeout, "timeout"))
         # Acceptance is ordinarily PENDING; wait for stream readability before
         # waiting for completion, because bounded Worker output needs a reader.
         # Always consult the current owner/recovered outcome, even if the

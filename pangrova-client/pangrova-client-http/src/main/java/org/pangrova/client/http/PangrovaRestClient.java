@@ -144,6 +144,11 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
         return new CatalogMetadataClient(this);
     }
 
+    /** Inspects one exact logical Dataset version through this REST owner. */
+    public DatasetMetadataClient trainingDatasets() {
+        return new DatasetMetadataClient(routing, executor, responseHandler, config.requestTimeout(),
+                this::addRequestHeaders);
+    }
     /** Borrows this REST client's owner for the public Stage import lifecycle. */
     public StageImportClient stageImports() {
         return new StageImportClient(new StageImportTransport(routing, executor, responseHandler,
@@ -301,8 +306,6 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
         }
         return expected;
     }
-
-
 
     /**
      * Lists all catalogs (top-level namespaces) from the coordinator.

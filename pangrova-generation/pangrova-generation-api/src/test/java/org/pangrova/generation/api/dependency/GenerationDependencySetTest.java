@@ -46,22 +46,33 @@ class GenerationDependencySetTest {
     }
 
     @Test
-    void exactSelectedSourceIsAnIndependentCanonicalDependency() {
+    void exactSelectedSourceAndPhysicalOwnerAreIndependentCanonicalDependencies() {
         String source = "cat.db.table";
-        var selected = GenerationDependencySet.selectedSourceSnapshot(source, "42", "actual-selection");
+        var proof = new GenerationDependencySet.NativeSourceIdentity("actual-selection", "a".repeat(64));
+        var selected = GenerationDependencySet.nativeSourceSnapshot(source, "42", proof);
         assertThat(selected.dependencies()).containsExactly(
-                dependency("SOURCE_SELECTION", source, "actual-selection"),
+                dependency("SOURCE_OWNER", source, proof.ownerIdentity()),
+                dependency("SOURCE_SELECTION", source, proof.selectedIdentity()),
                 dependency("SOURCE_SNAPSHOT", source, "42"));
-        assertThat(selected.selectedSourceIdentity(source, "42")).contains("actual-selection");
-        assertThat(selected.selectedSourceIdentity(source, "43")).isEmpty();
-        assertThat(selected.selectedSourceIdentity("other.db.table", "42")).isEmpty();
+        assertThat(selected.nativeSourceIdentity(source, "42")).contains(proof);
+        assertThat(selected.nativeSourceIdentity(source, "43")).isEmpty();
+        assertThat(selected.nativeSourceIdentity("other.db.table", "42")).isEmpty();
         var legacy = GenerationDependencySet.sourceSnapshot(source, "42");
-        assertThat(legacy.selectedSourceIdentity(source, "42")).isEmpty();
+        assertThat(legacy.nativeSourceIdentity(source, "42")).isEmpty();
         assertThat(legacy.sha256()).isNotEqualTo(selected.sha256());
-        var unrelated = GenerationDependencySet.of(List.of(
-                dependency("SOURCE_SELECTION", "other.db.table", "actual-selection"),
+        var selectedOnly = GenerationDependencySet.of(List.of(
+                dependency("SOURCE_SELECTION", source, proof.selectedIdentity()),
                 dependency("SOURCE_SNAPSHOT", source, "42")));
-        assertThat(unrelated.selectedSourceIdentity(source, "42")).isEmpty();
+        assertThat(selectedOnly.nativeSourceIdentity(source, "42")).isEmpty();
+        var unrelated = GenerationDependencySet.of(List.of(
+                dependency("SOURCE_OWNER", "other.db.table", proof.ownerIdentity()),
+                dependency("SOURCE_SELECTION", source, proof.selectedIdentity()),
+                dependency("SOURCE_SNAPSHOT", source, "42")));
+        assertThat(unrelated.nativeSourceIdentity(source, "42")).isEmpty();
+        var otherOwner = GenerationDependencySet.nativeSourceSnapshot(source, "42",
+                new GenerationDependencySet.NativeSourceIdentity(proof.selectedIdentity(), "b".repeat(64)));
+        assertThat(otherOwner).isNotEqualTo(selected);
+        assertThat(otherOwner.sha256()).isNotEqualTo(selected.sha256());
     }
 
     @Test

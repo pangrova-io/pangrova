@@ -707,7 +707,7 @@ See [Dataset SQL](../../sql-reference/versioning.md#dataset-versions). A complet
 MATERIALIZED PUBLISH statement is a submission acknowledgement, not a published
 artifact manifest. SNAPSHOT publication establishes retained logical identity
 without an export job. In either case, inspect the authoritative state before
-reading. The following legacy-named routes require a Coordinator with durable
+reading. The following routes require a Coordinator with durable
 Dataset and tenant authorization services. All require the authenticated owning
 principal and current tenant, resource and publication authorization.
 
@@ -722,8 +722,27 @@ principal and current tenant, resource and publication authorization.
 Version metadata contains `catalog`, `schema`, `name`, positive `version`,
 `state`, `generation`, `manifestSha256`, `schemaSha256`, ordered `columns`,
 `splitRowCounts`, `orderVersion`, `epoch`, `retentionUntilEpochMs`, `jobId`,
-`readStrategy` and `readCapability`. Manifest fields are populated when a durable
-publication exists. Only an unexpired `PUBLISHED` version admits new reads.
+`readStrategy`, `readCapability` and the nonempty canonical `sourceVersions`
+list of logical source IDs, formats and opaque source snapshots. Manifest fields
+are populated when a durable publication exists. Only an unexpired `PUBLISHED`
+version may be considered for a new read; actual admission reauthorizes it.
+
+The Java REST SDK exposes this exact observation through the existing
+authenticated client owner:
+
+```java
+import org.pangrova.common.client.metadata.DatasetVersionId;
+
+var status = client.trainingDatasets().versionStatus(
+        new DatasetVersionId("lakehouse", "training", "samples", 7));
+System.out.println(status.state());
+System.out.println(status.sourceVersions());
+```
+
+The response is a detached immutable status, including pending, failed and
+retired versions. The bounded GET never opens a read lease or follows a
+Worker endpoint; it does not infer a row count for a logical snapshot or
+claim read authority from publication alone.
 
 | Strategy | Capability | Published manifest | Physical fields |
 | --- | --- | --- | --- |

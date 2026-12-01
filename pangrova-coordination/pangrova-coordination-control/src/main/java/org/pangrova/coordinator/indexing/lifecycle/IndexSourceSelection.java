@@ -11,7 +11,8 @@ final class IndexSourceSelection {
     static boolean sameSelection(ConnectorReadSelection left, ConnectorReadSelection right) {
         return left.state() == right.state() && left.snapshotId().equals(right.snapshotId())
                 && left.sourceIdentity().equals(right.sourceIdentity())
-                && left.schemaIdentity().equals(right.schemaIdentity());
+                && left.schemaIdentity().equals(right.schemaIdentity())
+                && left.physicalOwner().equals(right.physicalOwner());
     }
 
     static boolean matchesDeclaration(IndexDescriptor descriptor, ConnectorReadSelection source) {

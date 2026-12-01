@@ -7,23 +7,23 @@
 #include <stdexcept>
 #include <string_view>
 #include <unordered_map>
-#include <unordered_set>
 
 namespace pangrova::retrieval {
 namespace {
+
+constexpr size_t kUnseenSource = std::numeric_limits<size_t>::max();
 
 struct Aggregate {
   double score{0.0};
   size_t representative_ordinal{0};
   uint64_t representative_rank{std::numeric_limits<uint64_t>::max()};
-  bool initialized{false};
+  size_t last_source{kUnseenSource};
 };
 
 struct SourceStats {
   ScoreDirection direction;
   double weight;
   std::vector<size_t> ordinals;
-  std::unordered_set<std::string_view> keys;
   double min_score{std::numeric_limits<double>::infinity()};
   double max_score{-std::numeric_limits<double>::infinity()};
 };
@@ -59,7 +59,7 @@ SourceMap validateInputs(
     }
     if (!source_map.emplace(
             source.source_id,
-            SourceStats{source.score_direction, source.weight, {}, {}})
+            SourceStats{source.score_direction, source.weight, {}})
              .second) {
       throw std::invalid_argument(
           "duplicate retrieval source configuration: " + source.source_id);
@@ -77,10 +77,6 @@ SourceMap validateInputs(
       throw std::invalid_argument(
           "candidate references undeclared source: " + candidate.source_id);
     }
-    if (!source->second.keys.emplace(candidate.stable_key).second) {
-      throw std::invalid_argument(
-          "duplicate candidate stable key within retrieval source");
-    }
     source->second.ordinals.push_back(i);
     source->second.min_score =
         std::min(source->second.min_score, candidate.score);
@@ -88,9 +84,6 @@ SourceMap validateInputs(
         std::max(source->second.max_score, candidate.score);
   }
   for (auto& [id, source] : source_map) {
-    // Duplicate detection is complete. Release its temporary per-key nodes
-    // and buckets before aggregation allocates the distinct candidates.
-    decltype(source.keys){}.swap(source.keys);
     std::sort(source.ordinals.begin(), source.ordinals.end(), [&](size_t left, size_t right) {
       const auto& a = candidates[left];
       const auto& b = candidates[right];
@@ -108,20 +101,30 @@ AggregateMap accumulate(
     Contribution contribution) {
   AggregateMap aggregates;
   aggregates.reserve(candidates.size());
+  size_t source_ordinal = 0;
   for (const auto& [id, source] : sources) {
     uint64_t rank = 0;
     for (size_t index : source.ordinals) {
       const auto& row = candidates[index];
       auto& aggregate = aggregates[row.stable_key];
+      // All rows of one canonical source are processed together. The same
+      // aggregate entry detects duplicates even at nonadjacent source ranks,
+      // while allowing the same physical key in any distinct retrieval source.
+      if (aggregate.last_source == source_ordinal) {
+        throw std::invalid_argument(
+            "duplicate candidate stable key within retrieval source");
+      }
+      const bool first = aggregate.last_source == kUnseenSource;
+      aggregate.last_source = source_ordinal;
       aggregate.score += contribution(source, row.score, ++rank);
       // At equal rank the first (lexicographically least) source owns the payload,
       // not the first worker batch to arrive.
-      if (!aggregate.initialized || rank < aggregate.representative_rank) {
-        aggregate.initialized = true;
+      if (first || rank < aggregate.representative_rank) {
         aggregate.representative_rank = rank;
         aggregate.representative_ordinal = row.input_ordinal;
       }
     }
+    ++source_ordinal;
   }
   return aggregates;
 }

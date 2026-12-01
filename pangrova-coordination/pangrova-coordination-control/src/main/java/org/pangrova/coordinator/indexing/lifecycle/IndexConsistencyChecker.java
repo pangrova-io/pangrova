@@ -354,9 +354,12 @@ public final class IndexConsistencyChecker implements AutoCloseable {
             }
             return Optional.empty();
         }
-        var expected = deps.buildServices().aiNative().publishedSourceIdentity(descriptor, active);
+        var expected = deps.buildServices().aiNative().publishedSourceProof(descriptor, active).orElse(null);
+        var owner = accessors.validateSelectedSourceOwner(descriptor.catalogName(), selected);
+        if (owner.isEmpty()) return Optional.empty();
         if (!active.sourceSnapshot().equals(snapshot)
-                || expected.filter(selected.sourceIdentity()::equals).isEmpty()
+                || expected == null || !expected.selectedIdentity().equals(selected.sourceIdentity())
+                || !expected.ownerIdentity().equals(owner.orElseThrow().identity())
                 || !IndexSourceSelection.matchesDeclaration(descriptor, selected)) {
             if (nativeObservationCurrent(descriptor, snapshot, active, accessors, selected)) {
                 markIndexStale(descriptor, IndexSchemaRebuildPolicy.SOURCE_INCARNATION_UNVERIFIED);

@@ -100,9 +100,17 @@ DROP DYNAMIC TABLE iceberg.sales.orders_rollup CASCADE;
 - Publication requires a committed Iceberg snapshot. The CAS compares tenant,
   fully qualified name, incarnation, and revision, so a stale attempt cannot
   overwrite a newer head.
-- Reader pins are leased through the query lifecycle. Published generations
-  remain readable after replacement or logical drop until GC proves them
-  unpinned and task-drained.
+- Query reader pins are leased through the query lifecycle. Refresh-attempt
+  base-generation pins protect the original base until explicit release; their
+  expiry is not physical drain evidence. Both GC discovery and locked collection
+  check that distinction.
+- Ambiguous execution retains its already acquired original source holds and
+  base reader. Existing synchronous pre-dispatch and confirmed successful
+  execution release paths are unchanged. The ordinary source-pin recovery rows
+  lack complete original physical acquisition and execution-drain membership;
+  the automatic sweeper therefore retains them regardless of age or logical
+  terminal state. This intentionally over-retains unresolved crash leftovers
+  until exact recovery authority is qualified. No historical receipt is inferred.
 - A materialization definition never rewrites recursively through another
   published materialization; dependency revisions form an acyclic graph
   enforced at write time.
@@ -112,9 +120,10 @@ DROP DYNAMIC TABLE iceberg.sales.orders_rollup CASCADE;
 `SHOW` and `DESCRIBE` report the published revision, refresh strategy, schedule
 state, target lag, and published generation. The maintenance tick is
 leader-gated and runs schedule claims, attempt reconciliation, source-pin
-sweeping, and GC in that order. Recovery and GC rely on durable attempt and
-commit evidence rather than process-local state, so a coordinator restart
-resumes from the published head.
+sweeping, and GC in that order. The ordinary sweeper has no eligible holds
+without positive original authority; the private retained-release lifecycle
+remains distinct and exact. Recovery resumes from the published head rather
+than treating a process timeout as a release receipt.
 The reconciliation scan reads each attempt together with its persisted commit
 evidence. Attempts without evidence remain eligible for reconciliation; an
 expired execution lease does not discard evidence already recorded by a writer.

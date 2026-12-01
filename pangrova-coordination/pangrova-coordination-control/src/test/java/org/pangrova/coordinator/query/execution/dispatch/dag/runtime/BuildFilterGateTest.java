@@ -370,7 +370,7 @@ class BuildFilterGateTest {
                 new ConnectorTableReadMetadata(declaration, TableDeclarationEvidence.EXACT),
                 new TableStatistics(2_048, 32_768, 40, Map.of()),
                 ReadSnapshotState.SNAPSHOT, OptionalLong.of(snapshot), "selected-items",
-                Optional.of(schema), Optional.empty());
+                Optional.of(schema), Optional.empty(), Optional.empty());
     }
 
     private static PlanFragment probeFragment(RelOptCluster cluster, ConnectorReadSelection binding) {

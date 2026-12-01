@@ -49,7 +49,7 @@ class PlanningDerivedReadIntegrationTest extends ContainerTestBase {
             var derived = new ConnectorReadSelection(new DerivedHandle(definition),
                     new ConnectorTableReadMetadata(metadata, TableDeclarationEvidence.EXACT),
                     TableStatistics.UNKNOWN, ReadSnapshotState.METADATA,
-                    OptionalLong.empty(), selected.sourceIdentity(), java.util.Optional.empty(), java.util.Optional.empty());
+                    OptionalLong.empty(), selected.sourceIdentity(), java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
             var root = org.apache.calcite.jdbc.CalciteSchema.createRootSchema(false, false);
             var catalog = root.add("bound", new org.apache.calcite.schema.impl.AbstractSchema());
             var schema = catalog.add("db", new org.apache.calcite.schema.impl.AbstractSchema());

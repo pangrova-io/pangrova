@@ -226,7 +226,7 @@ class ConnectorDerivedQueryExpansionTest {
                 columns.stream().map(ConnectorTableMetadata.Column::name).toList(), columns, Map.of());
         return new ConnectorReadSelection(handle,
                 new ConnectorTableReadMetadata(metadata, TableDeclarationEvidence.EXACT),
-                TableStatistics.UNKNOWN, ReadSnapshotState.METADATA, OptionalLong.empty(), identity, java.util.Optional.empty(), java.util.Optional.empty());
+                TableStatistics.UNKNOWN, ReadSnapshotState.METADATA, OptionalLong.empty(), identity, java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
     }
 
     private static List<TableScan> scans(RelNode root) {
@@ -244,6 +244,7 @@ class ConnectorDerivedQueryExpansionTest {
 
     private static final class BoundTable extends AbstractTable {
         private final ConnectorReadSelection binding;
+
         BoundTable(ConnectorReadSelection binding) { this.binding = binding; }
         @Override public RelDataType getRowType(RelDataTypeFactory factory) {
             return ConnectorColumnTypeMapper.rowType(binding.declaration().metadata().typedColumns(), factory);

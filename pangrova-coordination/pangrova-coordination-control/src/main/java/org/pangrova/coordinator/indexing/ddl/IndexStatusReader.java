@@ -4,6 +4,7 @@ import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.connector.api.exception.ConnectorException;
 import org.pangrova.connector.api.exception.SnapshotExpiredException;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner;
@@ -48,14 +49,12 @@ final class IndexStatusReader {
     List<Status> read(QualifiedTableName table, List<IndexDescriptor> descriptors) {
         if (descriptors.isEmpty()) return List.of();
         var selected = selectCurrent(table);
-        boolean observeScalar = descriptors.stream()
-                .anyMatch(descriptor -> !descriptor.indexType().requiresNativeArtifact());
-        var owner = observeScalar ? scalarOwner(table, selected) : Optional.<String>empty();
+        var owner = physicalOwner(table, selected);
         var current = new SourceObservation(selected, currentRows(table, selected), owner);
         var statuses = descriptors.stream().map(descriptor -> readOne(descriptor, current)).toList();
         var reselected = selectCurrent(table);
         if (!sameSelection(selected, reselected)
-                || (observeScalar && !owner.equals(scalarOwner(table, reselected)))) {
+                || !owner.equals(physicalOwner(table, reselected))) {
             // Neither file counts nor freshness from the first observation may
             // masquerade as the source that changed while the command ran.
             return Collections.nCopies(descriptors.size(), Status.changed());
@@ -75,10 +74,11 @@ final class IndexStatusReader {
         }
     }
 
-    private Optional<String> scalarOwner(QualifiedTableName table, Optional<ConnectorReadSelection> selected) {
+    private Optional<String> physicalOwner(QualifiedTableName table, Optional<ConnectorReadSelection> selected) {
         if (selected.isEmpty() || selected.orElseThrow().schemaIdentity().isEmpty()) return Optional.empty();
         try {
-            return accessors.emptySelectedSourceIdentity(table.catalog(), selected.orElseThrow());
+            return accessors.validateSelectedSourceOwner(table.catalog(), selected.orElseThrow())
+                    .map(PhysicalSourceOwner::identity);
         } catch (ConnectorException unavailable) {
             return switch (unavailable.getErrorCode()) {
                 case CONNECTOR_TABLE_NOT_FOUND, CONNECTOR_SNAPSHOT_NOT_FOUND, CONNECTOR_UNSUPPORTED_OPERATION ->
@@ -110,7 +110,8 @@ final class IndexStatusReader {
         return left.state() == right.state()
                 && left.snapshotId().equals(right.snapshotId())
                 && left.sourceIdentity().equals(right.sourceIdentity())
-                && left.schemaIdentity().equals(right.schemaIdentity());
+                && left.schemaIdentity().equals(right.schemaIdentity())
+                && left.physicalOwner().equals(right.physicalOwner());
     }
 
     private Status readOne(IndexDescriptor descriptor, SourceObservation source) {
@@ -185,26 +186,32 @@ final class IndexStatusReader {
         if (publishedSnapshot == null) return Freshness.UNQUALIFIED;
         if (!source.snapshotDisplay().equals(publishedSnapshot)) return Freshness.SOURCE_CHANGED;
         var selected = source.selected().orElseThrow();
-        Optional<String> publishedIdentity;
-        if (descriptor.indexType().requiresNativeArtifact()) {
-            // Native source_id remains the FQN. The exact selected identity is
-            // a separate canonical dependency of this immutable publication.
-            publishedIdentity = nativeSource.flatMap(sourceReader ->
-                    sourceReader.selectedIdentity(descriptor, manifest));
-        } else {
-            var authority = manifest.scalarSourceAuthority().filter(proof -> proof.verifies(manifest));
-            if (!manifest.format().isExactScalar(descriptor.indexType(), manifest.artifactType())
-                    || authority.isEmpty()) return Freshness.UNQUALIFIED;
-            if (source.scalarOwner().isEmpty()) return Freshness.UNKNOWN;
-            if (!source.scalarOwner().orElseThrow().equals(authority.orElseThrow().ownerIdentity())) {
-                return Freshness.SOURCE_CHANGED;
-            }
-            publishedIdentity = Optional.of(manifest.sourceId());
+        var publishedSource = publicationSource(descriptor, manifest);
+        if (publishedSource.isEmpty()) return Freshness.UNQUALIFIED;
+        if (source.physicalOwner().isEmpty()) return Freshness.UNKNOWN;
+        var proof = publishedSource.orElseThrow();
+        if (!source.physicalOwner().orElseThrow().equals(proof.owner())
+                || !proof.selection().equals(selected.sourceIdentity())) {
+            return Freshness.SOURCE_CHANGED;
         }
-        if (publishedIdentity.isEmpty()) return Freshness.UNQUALIFIED;
-        if (!publishedIdentity.orElseThrow().equals(selected.sourceIdentity())) return Freshness.SOURCE_CHANGED;
         return matchesSchema(descriptor, selected) ? Freshness.CURRENT_SOURCE : Freshness.UNQUALIFIED;
     }
+
+    private Optional<PublicationSource> publicationSource(IndexDescriptor descriptor,
+            IndexGenerationManifest manifest) {
+        if (descriptor.indexType().requiresNativeArtifact()) {
+            // Native source_id remains the FQN. The canonical dependency captures both identities.
+            return nativeSource.flatMap(sourceReader -> sourceReader.sourceProof(descriptor, manifest))
+                    .map(proof -> new PublicationSource(proof.selectedIdentity(), proof.ownerIdentity()));
+        }
+        if (!manifest.format().isExactScalar(descriptor.indexType(), manifest.artifactType())) {
+            return Optional.empty();
+        }
+        return manifest.scalarSourceAuthority().filter(proof -> proof.verifies(manifest))
+                .map(proof -> new PublicationSource(manifest.sourceId(), proof.ownerIdentity()));
+    }
+
+    private record PublicationSource(String selection, String owner) {}
 
     private static boolean matchesSchema(IndexDescriptor descriptor, ConnectorReadSelection selected) {
         return selected.schemaIdentity().map(schema -> {
@@ -227,7 +234,7 @@ final class IndexStatusReader {
     }
 
     private record SourceObservation(Optional<ConnectorReadSelection> selected, Optional<Map<String, Long>> rows,
-            Optional<String> scalarOwner) {
+            Optional<String> physicalOwner) {
         String snapshotDisplay() {
             return selected.map(source -> source.state() == ReadSnapshotState.EMPTY ? EMPTY
                     : Long.toString(source.snapshotId().orElseThrow())).orElse(null);

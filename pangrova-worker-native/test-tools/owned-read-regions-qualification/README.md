@@ -9,3 +9,11 @@ a 100 GiB offset uses thirteen calls of at most 8 MiB. No physical 100 GiB
 transfer, full Folly/Velox integration or real provider claim is made. The
 Native gtests separately exercise the actual local filesystem and Velox leaf
 pool when those dependencies are available.
+
+The actual file-descriptor fixture also compares the existing separate
+reservation/start with the combined immediately-adjacent call admission:
+one and four threads each read 100,000 real 4 KiB local ranges per thread per
+sample with identical byte/call counters. Five paired measurements alternate
+the order and report local median wall and process CPU times (not a provider
+or Velox throughput benchmark). The fixture verifies ordinary metadata, EOF
+failure, grant admission, cancellation and joined drain behavior.

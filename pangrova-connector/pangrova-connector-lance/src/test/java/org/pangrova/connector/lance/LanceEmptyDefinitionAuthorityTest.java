@@ -96,7 +96,7 @@ class LanceEmptyDefinitionAuthorityTest extends ContainerTestBase {
             // A compatibility identity does not permit replacing the bound revision evidence.
             var wrongVersion = new ConnectorReadSelection(latest.handle(), latest.declaration(), latest.statistics(),
                     latest.state(), latest.snapshotId(), added.tableId() + ":0", latest.schemaIdentity(),
-                    selected.statisticsVersion());
+                    selected.statisticsVersion(), Optional.empty());
             assertThatThrownBy(() -> metadata.validateReadBinding(session, wrongVersion))
                     .hasMessageContaining("declaration differs");
 
@@ -133,7 +133,7 @@ class LanceEmptyDefinitionAuthorityTest extends ContainerTestBase {
     private static ConnectorReadSelection legacyIdentity(ConnectorReadSelection selected, LanceTableHandle table) {
         return new ConnectorReadSelection(selected.handle(), selected.declaration(), selected.statistics(),
                 selected.state(), selected.snapshotId(), table.tableId() + ":0", selected.schemaIdentity(),
-                selected.statisticsVersion());
+                selected.statisticsVersion(), Optional.empty());
     }
 
     private static void requireStale(LanceMetadata metadata, LanceSplitManager splits,

@@ -164,7 +164,7 @@ class VectorSearchRewriterEligibilityTest {
         var selection = new ConnectorReadSelection(new SourceHandle(),
                 new ConnectorTableReadMetadata(metadata, TableDeclarationEvidence.EXACT),
                 new TableStatistics(1_000_000, 80_000_000, 2, Map.of()),
-                ReadSnapshotState.SNAPSHOT, OptionalLong.of(1), "snapshot", Optional.empty(), Optional.empty());
+                ReadSnapshotState.SNAPSHOT, OptionalLong.of(1), "snapshot", Optional.empty(), Optional.empty(), Optional.empty());
         root.add("items", new AbstractTable() {
             @Override
             public RelDataType getRowType(RelDataTypeFactory factory) {

@@ -16,6 +16,7 @@ import org.pangrova.connector.iceberg.handle.IcebergPartitionTableHandle;
 import org.pangrova.connector.iceberg.handle.IcebergManifestTableHandle;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata;
@@ -44,7 +45,7 @@ final class IcebergReadBinder {
             return new ConnectorReadSelection(partitions, new ConnectorTableReadMetadata(metadata,
                     TableDeclarationEvidence.EXACT), TableStatistics.UNKNOWN,
                     ReadSnapshotState.METADATA, OptionalLong.empty(),
-                    partitions.sourceIdentity(), Optional.empty(), Optional.empty());
+                    partitions.sourceIdentity(), Optional.empty(), Optional.empty(), Optional.empty());
         }
         if (selector instanceof IcebergFileTableHandle files) {
             IcebergFileReadSelector.validate(files, tables.resolveTable(files.baseTable()));
@@ -55,7 +56,7 @@ final class IcebergReadBinder {
             return new ConnectorReadSelection(files, new ConnectorTableReadMetadata(metadata,
                     TableDeclarationEvidence.EXACT), TableStatistics.UNKNOWN,
                     ReadSnapshotState.METADATA, OptionalLong.empty(),
-                    fileSourceIdentity(files), java.util.Optional.empty(), Optional.empty());
+                    fileSourceIdentity(files), java.util.Optional.empty(), Optional.empty(), Optional.empty());
         }
         if (selector instanceof IcebergManifestTableHandle manifests) {
             IcebergManifestReadSelector.validate(manifests, tables.resolveTable(manifests.baseTable()));
@@ -66,7 +67,7 @@ final class IcebergReadBinder {
             return new ConnectorReadSelection(manifests, new ConnectorTableReadMetadata(metadata,
                     TableDeclarationEvidence.EXACT), TableStatistics.UNKNOWN,
                     ReadSnapshotState.METADATA, OptionalLong.empty(),
-                    manifestSourceIdentity(manifests), java.util.Optional.empty(), Optional.empty());
+                    manifestSourceIdentity(manifests), java.util.Optional.empty(), Optional.empty(), Optional.empty());
         }
         if (selector instanceof IcebergSystemTableHandle system) {
             IcebergMetadataBase.captured(system).orElseThrow().requireCurrent(tables);
@@ -77,7 +78,7 @@ final class IcebergReadBinder {
             return new ConnectorReadSelection(system, new ConnectorTableReadMetadata(metadata,
                     TableDeclarationEvidence.EXACT), TableStatistics.UNKNOWN,
                     ReadSnapshotState.METADATA, OptionalLong.empty(),
-                    system.metadataLocation(), Optional.empty(), Optional.empty());
+                    system.metadataLocation(), Optional.empty(), Optional.empty(), Optional.empty());
         }
         var handle = (IcebergTableHandle) selector;
         return bindData(tables.resolveTable(handle), handle, null);
@@ -102,9 +103,9 @@ final class IcebergReadBinder {
             if (currentSchemaJson == null) currentSchemaJson = SchemaParser.toJson(capturedMetadata.schema());
             beforeSnapshotBinding.accept(Optional.of(IcebergReadSchema.identity(capturedMetadata, currentSchemaJson)));
         }
-        Snapshot snapshot = selectedSnapshot(table, handle);
+        Snapshot snapshot = selectedSnapshot(capturedMetadata, handle);
         IcebergManifestCompatibility.requireSelected(table, snapshot);
-        String identity = identity(table, snapshot);
+        String identity = identity(capturedMetadata, snapshot);
         var properties = new LinkedHashMap<>(table.properties());
         properties.put(IcebergTableHandle.SOURCE_IDENTITY_PROPERTY, identity);
         var readSchema = IcebergReadSchema.resolve(handle, table, capturedMetadata, currentSchemaJson);
@@ -118,13 +119,14 @@ final class IcebergReadBinder {
                 : Optional.<org.pangrova.connector.api.metadata.table.ConnectorReadSchemaIdentity>empty();
         String partitionSpecJson = discovered == null
                 ? PartitionSpecParser.toJson(capturedMetadata.spec()) : discovered.partitionSpecJson();
-        var bound = new IcebergTableHandle(handle.schemaName(), handle.tableName(), table.location(),
+        var bound = new IcebergTableHandle(handle.schemaName(), handle.tableName(), capturedMetadata.location(),
                 snapshot == null ? Optional.empty() : Optional.of(snapshot.snapshotId()),
                 readSchema.schemaJson(), partitionSpecJson,
                 capturedMetadata.formatVersion(), properties, handle.readMode(), handle.fromSnapshotId(),
                 handle.toSnapshotId(), handle.pushedLimit());
         TableStatistics statistics = snapshot == null ? new TableStatistics(0, 0, 0, Map.of())
                 : IcebergStatisticsCollector.planningStatistics(snapshot, table, bound, schema);
+        var physicalOwner = physicalOwner(capturedMetadata, bound, schemaIdentity.isPresent());
         return new ConnectorReadSelection(bound, declaration, statistics,
                 snapshot == null ? ReadSnapshotState.EMPTY
                         : ReadSnapshotState.SNAPSHOT,
@@ -132,7 +134,13 @@ final class IcebergReadBinder {
                 schemaIdentity, IcebergTableHandle.READ_MODE_FULL.equals(handle.readMode())
                         && handle.snapshotId().isEmpty() && capturedMetadata.currentSnapshot() == snapshot
                         && capturedMetadata.schema().schemaId() == schema.schemaId()
-                        ? Optional.of(currentVersion(capturedMetadata)) : Optional.empty());
+                        ? Optional.of(currentVersion(capturedMetadata)) : Optional.empty(), physicalOwner);
+    }
+
+    private static Optional<PhysicalSourceOwner> physicalOwner(
+            TableMetadata metadata, IcebergTableHandle bound, boolean exactSchema) {
+        return exactSchema && bound.incrementalRange().isEmpty()
+                ? Optional.of(new PhysicalSourceOwner(identity(metadata, null))) : Optional.empty();
     }
 
     static TableIdentity liveIdentity(TableMetadata metadata) {
@@ -183,13 +191,18 @@ final class IcebergReadBinder {
 
     static void validate(Table table, IcebergTableHandle handle, ConnectorReadSelection binding) {
         // An empty view remains empty after a first write; only its table identity is validated.
+        TableMetadata selectedMetadata = metadata(table);
         Snapshot snapshot = binding.state() == ReadSnapshotState.EMPTY
-                ? null : selectedSnapshot(table, handle);
+                ? null : selectedSnapshot(selectedMetadata, handle);
         if (binding.snapshotId().isPresent()
                 && (snapshot == null || snapshot.snapshotId() != binding.snapshotId().orElseThrow())) {
             throw new IllegalStateException("Selected table or snapshot identity changed");
         }
-        String observed = identity(table, snapshot);
+        String observed = identity(selectedMetadata, snapshot);
+        if (binding.physicalOwner().filter(owner -> !owner.identity().equals(identity(selectedMetadata, null)))
+                .isPresent()) {
+            throw new IllegalStateException("Selected physical source owner changed");
+        }
         String selected = handle.properties().get(IcebergTableHandle.SOURCE_IDENTITY_PROPERTY);
         if (!binding.sourceIdentity().equals(observed) || (selected != null && !selected.equals(observed))) {
             throw new IllegalStateException("Selected table or snapshot identity changed");
@@ -198,7 +211,9 @@ final class IcebergReadBinder {
 
     static void validateSelected(Table table, IcebergTableHandle handle) {
         String expected = handle.properties().get(IcebergTableHandle.SOURCE_IDENTITY_PROPERTY);
-        if (expected != null && !expected.equals(identity(table, selectedSnapshot(table, handle)))) {
+        if (expected == null) return;
+        TableMetadata selectedMetadata = metadata(table);
+        if (!expected.equals(identity(selectedMetadata, selectedSnapshot(selectedMetadata, handle)))) {
             throw new IllegalStateException("Selected table or snapshot identity changed before split planning");
         }
     }
@@ -215,8 +230,20 @@ final class IcebergReadBinder {
         return snapshot;
     }
 
+    private static Snapshot selectedSnapshot(TableMetadata table, IcebergTableHandle handle) {
+        if (!table.location().equals(handle.tableLocation())) {
+            throw new IllegalStateException("Selected table location changed");
+        }
+        if (handle.snapshotId().isEmpty()) return table.currentSnapshot();
+        Snapshot snapshot = table.snapshot(handle.snapshotId().orElseThrow());
+        if (snapshot == null) {
+            throw new IllegalStateException("Selected snapshot is unavailable: " + handle.snapshotId().orElseThrow());
+        }
+        return snapshot;
+    }
+
     static String identity(Table table, Snapshot snapshot) {
-        return identity(metadata(table).uuid(), table.location(), snapshot);
+        return identity(metadata(table), snapshot);
     }
 
     static String identity(TableMetadata selected, Snapshot snapshot) {

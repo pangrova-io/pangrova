@@ -38,6 +38,7 @@ import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSchemaIdentity;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata;
@@ -518,8 +519,8 @@ class IndexCommitHandlerStatisticsTest {
                 }
 
                 @Override
-                public Optional<String> emptySelectedSourceIdentity(ConnectorReadSelection source) {
-                    return Optional.of(REPLAY_OWNER);
+                public Optional<PhysicalSourceOwner> validateSelectedSourceOwner(ConnectorReadSelection source) {
+                    return Optional.of(new PhysicalSourceOwner(REPLAY_OWNER));
                 }
             });
         }
@@ -555,7 +556,8 @@ class IndexCommitHandlerStatisticsTest {
             return new ConnectorReadSelection(handle,
                     new ConnectorTableReadMetadata(metadata, TableDeclarationEvidence.EXACT),
                     TableStatistics.UNKNOWN, ReadSnapshotState.SNAPSHOT, OptionalLong.of(handle.snapshot()),
-                    "selected-" + handle.snapshot(), Optional.of(identity), Optional.empty());
+                    "selected-" + handle.snapshot(), Optional.of(identity), Optional.empty(),
+                    Optional.of(new PhysicalSourceOwner(REPLAY_OWNER)));
         }
         @Override public org.pangrova.connector.api.metadata.table.ConnectorTableMetadata getTableMetadata(ConnectorSession s, org.pangrova.connector.api.metadata.table.ConnectorTableHandle t) { return null; }
         @Override public Map<String, org.pangrova.connector.api.metadata.table.ColumnHandle> getColumnHandles(ConnectorSession s, org.pangrova.connector.api.metadata.table.ConnectorTableHandle t) { return Map.of(); }

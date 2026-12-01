@@ -141,7 +141,8 @@ public interface ConnectorMetadata
         return new org.pangrova.connector.api.metadata.table.ConnectorReadSelection(table,
                 getTableReadMetadata(session, table), TableStatistics.UNKNOWN,
                 org.pangrova.connector.api.enums.ReadSnapshotState.UNVERSIONED,
-                java.util.OptionalLong.empty(), "", java.util.Optional.empty(), java.util.Optional.empty());
+                java.util.OptionalLong.empty(), "", java.util.Optional.empty(), java.util.Optional.empty(),
+                Optional.empty());
     }
 
     /** Checks the current physical identity before binding the selected snapshot. */

@@ -20,6 +20,7 @@ import org.pangrova.execution.stage.binding.RetrievalGenerationIntent;
 import org.pangrova.execution.stage.binding.RetrievalMergeIntent;
 import org.pangrova.coordinator.worker.WorkerManager;
 import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
+import org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity;
 import org.pangrova.planner.rerank.RerankerPlanNode;
 import org.pangrova.planner.analysis.SplitSourceDescriptor;
 import org.pangrova.connector.api.enums.ReadSnapshotState;
@@ -59,7 +60,7 @@ public final class RetrievalIntentCollector {
                     && (node.serializedPreFilters().isEmpty()
                         || node.retrievalCapability().getCapabilityId().equals(
                                 BuiltInCapabilityIdentifiers.FILTERED_DISKANN_RETRIEVAL_ID))) {
-                var identity = selectedSourceIdentity(selectedSources, node.tableName(), node.indexSnapshot());
+                var identity = selectedSourceProof(selectedSources, node.tableName(), node.indexSnapshot());
                 if (identity.isEmpty()) return; // The original exact SQL plan remains admissible.
                 int candidateLimit = vectorCandidateLimit(vectorSearch, rerankerPlan, node);
                 String sourceKey = "VECTOR:" + node.vectorColumn();
@@ -85,7 +86,8 @@ public final class RetrievalIntentCollector {
                         && !node.indexSnapshot().isBlank()
                         && node.serializedPreFilters().isEmpty())
                 .forEach(node -> {
-                    String identity = selectedSourceIdentity(selectedSources, node.tableName(), node.indexSnapshot())
+                    NativeSourceIdentity identity = selectedSourceProof(
+                            selectedSources, node.tableName(), node.indexSnapshot())
                             .orElseThrow(() -> new PangrovaException(PangrovaErrorCode.RUNTIME_TASK_FAILED,
                                     "BM25_SCORE requires an exact selected source at the query snapshot: "
                                             + node.indexId()));
@@ -103,7 +105,7 @@ public final class RetrievalIntentCollector {
         return List.copyOf(intents.values());
     }
 
-    private static Optional<String> selectedSourceIdentity(List<SplitSourceDescriptor> sources,
+    private static Optional<NativeSourceIdentity> selectedSourceProof(List<SplitSourceDescriptor> sources,
             String table, String snapshot) {
         // Compare the already-resolved physical authority; never interpret a metadata
         // relation display name as a physical source or look up a newer catalog.
@@ -122,7 +124,8 @@ public final class RetrievalIntentCollector {
                                 base.schema(), base.table()))
                         && selected.schemaIdentity().isPresent()
                         && selected.handle().incrementalRange().isEmpty())
-                .map(org.pangrova.connector.api.metadata.table.ConnectorReadSelection::sourceIdentity);
+                .flatMap(selected -> selected.physicalOwner().map(owner ->
+                        new NativeSourceIdentity(selected.sourceIdentity(), owner.identity())));
     }
 
     /** Builds the global Native merge contract for a hybrid retrieval plan. */

@@ -160,6 +160,32 @@ class GenerationGarbageCollectorTest {
     }
 
     @Test
+    void expiredRefreshAttemptReaderStillProtectsTheRetiredGeneration() {
+        Generation head = published(HEAD_ID, HEAD_ATTEMPT, candidateTable(1), NOW);
+        Generation retired = published(RETIRED_ID, RETIRED_ATTEMPT, candidateTable(0),
+                NOW.minus(Duration.ofHours(2))).retire();
+        repository.putObject(object.publish(HEAD_ID, 0, NOW));
+        repository.putGeneration(head);
+        repository.putGeneration(retired);
+        var refresh = ReaderId.refreshAttempt(AttemptId.random());
+        var pin = new ReaderPin(RETIRED_ID, refresh, "original-refresh",
+                NOW.minus(Duration.ofMinutes(1)), NOW.minus(Duration.ofMinutes(2)));
+        repository.pinReader(pin);
+        assertThat(collector.runOnce(new GcPolicy(RETENTION, 10)).examined()).isZero();
+        assertThat(repository.findReaderPins(RETIRED_ID)).containsExactly(pin);
+        assertThat(store.dropped).isEmpty();
+        var entry = GcLedgerEntry.pending(RETIRED_ID, "stale selection", NOW);
+        repository.recordGcDecision(entry);
+        assertThat(repository.collectGeneration(retired, entry,
+                new MaterializationEvent(UUID.randomUUID().toString(), MaterializationEventType.GC_COLLECTED,
+                        retired.object(), Optional.empty(), Optional.empty(), Optional.of(RETIRED_ID), Optional.empty(),
+                        MaterializationTestFixtures.REQUESTER, MaterializationTestFixtures.DEFINER, "gc", NOW),
+                () -> { throw new AssertionError("Original refresh reader has not been released"); })).isFalse();
+        assertThat(repository.findReaderPins(RETIRED_ID)).containsExactly(pin);
+        assertThat(store.dropped).isEmpty();
+    }
+
+    @Test
     void collectsGenerationWhoseReaderPinExpired() {
         Generation head = published(HEAD_ID, HEAD_ATTEMPT, candidateTable(1), NOW);
         Generation retired = published(RETIRED_ID, RETIRED_ATTEMPT, candidateTable(0),

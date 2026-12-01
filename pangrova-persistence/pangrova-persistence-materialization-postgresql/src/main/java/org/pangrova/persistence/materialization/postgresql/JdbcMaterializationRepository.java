@@ -636,7 +636,8 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
             throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(
                 "SELECT 1 FROM materialization.reader_pins p "
-                        + "WHERE p.generation_id=? AND p.expires_at > clock_timestamp() "
+                        + "WHERE p.generation_id=? "
+                        + "AND (p.reader_kind='REFRESH_ATTEMPT' OR p.expires_at > clock_timestamp()) "
                         + "UNION ALL SELECT 1 FROM materialization.retained_read_holds h "
                         + "WHERE h.base_generation_id=? AND h.role='BASE_PHYSICAL' "
                         + "AND NOT EXISTS (SELECT 1 FROM materialization.retained_read_release_completions c "

@@ -6,6 +6,7 @@ import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 
 import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.util.Objects;
 import java.util.function.LongConsumer;
@@ -88,6 +89,20 @@ public final class ExactManagedFileReader {
             throw new IllegalStateException("Managed FILE selected revision changed");
         }
         checkpoint.run();
+    }
+
+    /**
+     * Copies a caller-selected interval using one reusable bounded byte window and the same exact reader.
+     * Each window is charged and its provider response joins before the sink receives bytes; the current
+     * authority is checked again after delivery. The sink is borrowed and never flushed or closed here.
+     * On failure, no completion is returned and the caller must discard any incomplete sink output.
+     */
+    public synchronized long copyRangeTo(long offset, long length, int windowBytes, OutputStream sink)
+            throws IOException {
+        long copied = ExactObjectRangeTransfer.copyTo(admitted.revision(), offset, length, windowBytes,
+                this::readAt, sink, checkpoint);
+        requireCurrent();
+        return copied;
     }
 
     /**

@@ -92,7 +92,7 @@ class StageSplitFetcherTest {
         return new ConnectorReadSelection(new ConnectorTableHandle() {},
                 new ConnectorTableReadMetadata(declaration, TableDeclarationEvidence.EXACT),
                 TableStatistics.UNKNOWN, ReadSnapshotState.SNAPSHOT, OptionalLong.of(snapshot), "selected-items",
-                Optional.empty(), Optional.empty());
+                Optional.empty(), Optional.empty(), Optional.empty());
     }
 
     @Test

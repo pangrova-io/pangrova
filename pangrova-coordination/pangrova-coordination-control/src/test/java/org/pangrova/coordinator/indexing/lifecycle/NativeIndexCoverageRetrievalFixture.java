@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.indexing.lifecycle;
 
+import org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity;
 import org.pangrova.generation.publication.read.PublishedGenerationBindingResolver;
 import org.pangrova.coordinator.query.execution.dispatch.dag.retrieval.RetrievalGenerationResolver;
 import org.pangrova.coordinator.query.execution.split.QuerySplit;
@@ -49,7 +50,8 @@ final class NativeIndexCoverageRetrievalFixture {
                 RetrievalKind.VECTOR, source, 0, 10, RetrievalScoreDirection.LOWER_IS_BETTER,
                 List.of(1), new byte[0])));
         var intent = new RetrievalGenerationIntent(TENANT, source, INDEX, GenerationOutputTypeIds.VECTOR_INDEX,
-                "0", TABLE.toString(), SNAPSHOT, selectedSourceIdentity,
+                "0", TABLE.toString(), SNAPSHOT, new NativeSourceIdentity(
+                        selectedSourceIdentity, NativeIndexCoverageReadMetadata.ownerIdentity()),
                 filtered ? BuiltInCapabilityCatalog.filteredDiskAnnRetrievalPlanRef()
                         : BuiltInCapabilityCatalog.vectorRetrievalPlanRef(algorithm),
                 List.of(org.pangrova.protocol.v2.NamedValue.newBuilder()
@@ -72,7 +74,8 @@ final class NativeIndexCoverageRetrievalFixture {
     }
 
     static GenerationDependencySet fixtureDependencies() {
-        return GenerationDependencySet.selectedSourceSnapshot(TABLE.toString(), SNAPSHOT, fixtureSelectedIdentity());
+        return GenerationDependencySet.nativeSourceSnapshot(TABLE.toString(), SNAPSHOT,
+                new NativeSourceIdentity(fixtureSelectedIdentity(), NativeIndexCoverageReadMetadata.ownerIdentity()));
     }
 
 }

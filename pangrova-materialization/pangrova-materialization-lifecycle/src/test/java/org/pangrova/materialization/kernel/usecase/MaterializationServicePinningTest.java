@@ -174,6 +174,20 @@ class MaterializationServicePinningTest {
     }
 
     @Test
+    void ambiguousExecutionDoesNotReleaseOriginalSourceHolds() {
+        execution.failure = new IllegalStateException("execution outcome unknown");
+        assertThatThrownBy(() -> service(MaterializationTestFixtures.vector(MaterializationTestFixtures.source("orders")))
+                .create(command())).isSameAs(execution.failure);
+        var capability = authorizer.singleCapability();
+        assertThat(repository.findAttempt(capability.attempt()).orElseThrow().state())
+                .isEqualTo(org.pangrova.materialization.api.enums.AttemptState.QUARANTINED);
+        assertThat(pins.pinned()).hasSize(1);
+        assertThat(pins.released()).isEmpty();
+        assertThat(repository.sourcePins(capability.attempt())).hasSize(1)
+                .allSatisfy(pin -> assertThat(pin.state()).isEqualTo(PinState.ACQUIRED));
+    }
+
+    @Test
     void releaseFailureAfterPublicationIsReportedAndKeepsDurablePinsForRecovery() {
         SourceRef source = MaterializationTestFixtures.source("orders");
         pins.failUnpin(new IllegalStateException("tag release failed"));
@@ -227,10 +241,12 @@ class MaterializationServicePinningTest {
     private static final class RecordingExecution implements ExecutionEngine {
 
         private final List<ExecutionRequest> requests = new ArrayList<>();
+        private RuntimeException failure;
 
         @Override
         public ExecutionResult execute(ExecutionRequest request) {
             requests.add(request);
+            if (failure != null) throw failure;
             return new ExecutionResult(
                     MaterializationTestFixtures.evidence("pin-commit"), 2, "execution-1");
         }

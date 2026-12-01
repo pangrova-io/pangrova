@@ -6,6 +6,7 @@ import org.pangrova.connector.api.exception.ConnectorException;
 import org.pangrova.connector.api.exception.SnapshotExpiredException;
 import org.pangrova.connector.api.index.SnapshotAwareMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver;
 import org.pangrova.coordinator.indexing.ScalarSelectedSource;
@@ -101,7 +102,8 @@ final class ScalarPublicationSource {
         }
         if (!active.sourceId().equals(selected.sourceIdentity())
                 || !IndexSourceSelection.matchesDeclaration(descriptor, selected)
-                || accessors.emptySelectedSourceIdentity(descriptor.catalogName(), selected)
+                || accessors.validateSelectedSourceOwner(descriptor.catalogName(), selected)
+                        .map(PhysicalSourceOwner::identity)
                         .filter(active.scalarSourceAuthority().orElseThrow().ownerIdentity()::equals).isEmpty()) {
             return Optional.empty();
         }
@@ -141,11 +143,13 @@ final class ScalarPublicationSource {
         if (!exactEmptyBase(descriptor, active)
                 || !IndexSourceSelection.matchesDeclaration(descriptor, target)) return false;
         if (target.state() == ReadSnapshotState.EMPTY) {
-            return active.sourceId().equals(target.sourceIdentity());
+            return active.sourceId().equals(target.sourceIdentity())
+                    && accessors.validateSelectedSourceOwner(descriptor.catalogName(), target)
+                            .map(PhysicalSourceOwner::identity).filter(active.sourceId()::equals).isPresent();
         }
         return target.state() == ReadSnapshotState.SNAPSHOT
-                && accessors.emptySelectedSourceIdentity(descriptor.catalogName(), target)
-                        .filter(active.sourceId()::equals).isPresent();
+                && accessors.validateSelectedSourceOwner(descriptor.catalogName(), target)
+                        .map(PhysicalSourceOwner::identity).filter(active.sourceId()::equals).isPresent();
     }
 
     /**

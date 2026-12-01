@@ -54,27 +54,37 @@ public record GenerationDependencySet(List<GenerationDependency> dependencies, S
         return of(List.of(new GenerationDependency("SOURCE_SNAPSHOT", sourceId, snapshot)));
     }
 
-    /** Exact connector-selected source evidence; the primary source FQN remains separately pinned. */
-    public static GenerationDependencySet selectedSourceSnapshot(
-            String sourceId, String snapshot, String selectedSourceIdentity) {
+    /** Canonical Native source selection and its independently proven physical owner. */
+    public static GenerationDependencySet nativeSourceSnapshot(
+            String sourceId, String snapshot, NativeSourceIdentity source) {
         return of(List.of(new GenerationDependency("SOURCE_SNAPSHOT", sourceId, snapshot),
-                new GenerationDependency("SOURCE_SELECTION", sourceId, selectedSourceIdentity)));
+                new GenerationDependency("SOURCE_SELECTION", sourceId, source.selectedIdentity()),
+                new GenerationDependency("SOURCE_OWNER", sourceId, source.ownerIdentity())));
     }
 
-    /**
-     * Only the exact canonical single-source contract proves a selected source.
-     * A legacy snapshot singleton or another dependency shape cannot supply
-     * the connector-owned identity by inference from a name or snapshot token.
-     */
-    public Optional<String> selectedSourceIdentity(String sourceId, String snapshot) {
-        if (dependencies.size() != 2) {
-            return Optional.empty();
+    /** Only the exact canonical three-role Native dependency can establish a physical owner. */
+    public Optional<NativeSourceIdentity> nativeSourceIdentity(String sourceId, String snapshot) {
+        if (dependencies.size() != 3) return Optional.empty();
+        String selected = dependencyVersion("SOURCE_SELECTION", sourceId).orElse(null);
+        String owner = dependencyVersion("SOURCE_OWNER", sourceId).orElse(null);
+        if (selected == null || owner == null || !owner.matches("[0-9a-f]{64}")) return Optional.empty();
+        var source = new NativeSourceIdentity(selected, owner);
+        return equals(nativeSourceSnapshot(sourceId, snapshot, source)) ? Optional.of(source) : Optional.empty();
+    }
+
+    private Optional<String> dependencyVersion(String kind, String sourceId) {
+        return dependencies.stream().filter(value -> value.kind().equals(kind) && value.id().equals(sourceId))
+                .map(GenerationDependency::version).findFirst();
+    }
+
+    /** Immutable source proof used by Native production, publication and query consumption. */
+    public record NativeSourceIdentity(String selectedIdentity, String ownerIdentity) {
+        public NativeSourceIdentity {
+            if (selectedIdentity == null || selectedIdentity.isBlank()
+                    || ownerIdentity == null || !ownerIdentity.matches("[0-9a-f]{64}")) {
+                throw new IllegalArgumentException("Native source requires exact selected and physical owner evidence");
+            }
         }
-        return dependencies.stream().filter(dependency -> dependency.kind().equals("SOURCE_SELECTION")
-                        && dependency.id().equals(sourceId))
-                .map(GenerationDependency::version)
-                .filter(identity -> equals(selectedSourceSnapshot(sourceId, snapshot, identity)))
-                .findFirst();
     }
 
     /** A tabular physical output schema is independent of the artifact format signature. */

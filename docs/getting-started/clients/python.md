@@ -350,8 +350,42 @@ Additional governed metadata methods: `describe_catalog`, `list_views`,
 `list_streams` and `describe_stream`. Table-scoped methods take the three
 identifier components; namespace-scoped methods take catalog and schema.
 Connector-specific unsupported metadata raises the actual server error.
-These convenience methods collect metadata rows; use `submit().batches()`
-for arbitrarily large metadata or data queries.
+Use the context-managed `iter_*` methods for large metadata results. They
+detach one row at a time from bounded Arrow batches and preserve server result
+order. A catalog-wide `iter_tables` first completely consumes and drains its
+schema manifest (at most 4,096 distinct schemas and 16 MiB of UTF-8 names),
+then queries one schema at a time. Select an exact schema if the manifest
+exceeds that limit. One monotonic timeout covers the entire traversal.
+
+```python
+from pangrova import CatalogCollectionLimits
+
+with client.iter_tables(("lakehouse",), schema_pattern="raw%", timeout=60) as tables:
+    for namespace, table in tables:
+        print(namespace, table)
+
+with client.iter_data_files(("lakehouse", "raw", "samples")) as files:
+    for file in files:
+        print(file)
+
+# Intentionally collect a small listing; a limit error returns no partial list.
+tables = client.list_tables(("lakehouse", "raw"),
+    limits=CatalogCollectionLimits(max_rows=1000, max_bytes=8 * 1024 * 1024))
+```
+
+Every `list_*` and `describe_*` convenience call is bounded: the defaults
+allow 4,096 rows and 16 MiB of estimated retained Python object bytes, with
+explicit limits up to 100,000 rows and 64 MiB. These estimates are not a process
+RSS guarantee; Arrow transport limits apply independently. The iterator
+counterpart uses `iter_*` for listings, `iter_columns` /
+`iter_extended_columns` for table descriptions and
+`iter_catalog_description`, `iter_stage_description`,
+`iter_volume_description` or `iter_stream_description` for other descriptions.
+Close a cursor before closing its Client. Early cursor closure releases its
+Flight stream and requests cancellation of the current managed query;
+cancellation intent is not a physical drain receipt. A complete traversal
+requires actual terminal success, and does not open another schema until
+physical drain is confirmed.
 
 ## Supported capability parity
 

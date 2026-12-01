@@ -4,6 +4,7 @@ import org.pangrova.connector.iceberg.manifest.IcebergManifestCompatibility;
 import org.pangrova.connector.iceberg.fs.IcebergSnapshotColumnValueReader;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
 import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.connector.iceberg.fs.IcebergFileSystemAccessor;
 import org.pangrova.connector.iceberg.index.IcebergNativeIndexEvaluator;
@@ -105,15 +106,16 @@ final class IcebergIndexAccessors implements ConnectorIndexCapabilities {
     }
 
     @Override
-    public Optional<String> emptySelectedSourceIdentity(ConnectorReadSelection source) {
+    public Optional<PhysicalSourceOwner> validateSelectedSourceOwner(ConnectorReadSelection source) {
         if (!(source.handle() instanceof IcebergTableHandle handle)
+                || source.physicalOwner().isEmpty()
                 || (source.state() != ReadSnapshotState.EMPTY && source.state() != ReadSnapshotState.SNAPSHOT)
                 || source.schemaIdentity().isEmpty() || handle.incrementalRange().isPresent()) {
             return Optional.empty();
         }
         Table table = catalog.loadTable(TableIdentifier.of(handle.schemaName(), handle.tableName()));
         IcebergReadBinder.validate(table, handle, source);
-        return Optional.of(IcebergReadBinder.identity(table, null));
+        return source.physicalOwner();
     }
 
     @Override

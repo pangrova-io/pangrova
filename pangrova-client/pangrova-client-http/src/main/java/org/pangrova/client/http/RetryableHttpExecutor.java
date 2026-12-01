@@ -91,11 +91,16 @@ final class RetryableHttpExecutor {
 
     /** One bounded control response, reusing the existing owner without replay or raw body diagnostics. */
     HttpResponse<byte[]> executeBounded(EndpointSelector.SelectedRequest selectedRequest, int maxBytes) {
+        return executeBounded(selectedRequest, maxBytes, BoundedHttpExchange.Purpose.FILE);
+    }
+
+    HttpResponse<byte[]> executeBounded(EndpointSelector.SelectedRequest selectedRequest, int maxBytes,
+            BoundedHttpExchange.Purpose purpose) {
         routing.validate(selectedRequest);
         HttpRequest request = selectedRequest.request();
         try (var operation = httpOwner.enter()) {
             var response = BoundedHttpExchange.bytes(httpOwner.client(), request, maxBytes,
-                    request.timeout().orElse(requestTimeout));
+                    request.timeout().orElse(requestTimeout), purpose);
             ApiVersionHeaders.checkResponseVersion(response);
             return response;
         }

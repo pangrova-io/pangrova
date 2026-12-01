@@ -137,6 +137,34 @@ class MaterializationServiceIncrementalTest {
     }
 
     @Test
+    void ambiguousIncrementalExecutionKeepsBothSourceEndpointsAndOriginalBaseReader() {
+        planner.kinds = Set.of(RefreshKind.FULL, RefreshKind.INCREMENTAL_APPEND_ONLY);
+        var base = service().create(command(RefreshMode.INCREMENTAL, Optional.of(StrategyId.APPEND_ONLY),
+                "create-ambiguous")).generation();
+        planner.vector = MaterializationTestFixtures.vector(Map.of(ORDERS,
+                MaterializationTestFixtures.snapshot(ORDERS, "snap-2")), 2);
+        execution.failure = new IllegalStateException("execution outcome unknown");
+        assertThatThrownBy(() -> service().refresh(new RefreshMaterialization(OBJECT,
+                MaterializationTestFixtures.REQUESTER, TriggerKind.MANUAL,
+                new CommandId("refresh-ambiguous"), Optional.empty()))).isSameAs(execution.failure);
+        var attempt = capability(1).attempt();
+        assertThat(repository.findAttempt(attempt).orElseThrow().state()).isEqualTo(AttemptState.QUARANTINED);
+        assertThat(pins.pinned()).hasSize(3);
+        assertThat(pins.released()).containsExactly(pins.pinned().get(0));
+        assertThat(pins.pinned().subList(1, 3)).extracting(pin -> pin.snapshot().snapshotToken())
+                .containsExactlyInAnyOrder("snap-0", "snap-2");
+        var before = repository.findReaderPins(base.id());
+        assertThat(before).singleElement().satisfies(pin -> assertThat(pin.reader()).isEqualTo(
+                org.pangrova.materialization.api.domain.ReaderId.refreshAttempt(attempt)));
+        var later = MaterializationTestFixtures.NOW.plus(Duration.ofDays(2));
+        assertThat(repository.purgeExpiredReaderPins(later)).isZero();
+        assertThat(repository.findReaderPins(base.id())).containsExactlyElementsOf(before);
+        assertThat(repository.findReclaimableSourcePins(later, later, 10)).isEmpty();
+        assertThat(repository.sourcePins(attempt)).hasSize(1).allSatisfy(pin -> assertThat(pin.state()).isEqualTo(
+                org.pangrova.materialization.api.enums.PinState.ACQUIRED));
+    }
+
+    @Test
     void appendOnlyFailureNeverFallsBackToAFullRefresh() {
         planner.kinds = Set.of(RefreshKind.FULL, RefreshKind.INCREMENTAL_APPEND_ONLY);
         service().create(command(RefreshMode.INCREMENTAL,
@@ -342,10 +370,12 @@ class MaterializationServiceIncrementalTest {
     private static final class RecordingExecution implements ExecutionEngine {
 
         private final List<ExecutionRequest> requests = new ArrayList<>();
+        private RuntimeException failure;
 
         @Override
         public ExecutionResult execute(ExecutionRequest request) {
             requests.add(request);
+            if (failure != null) throw failure;
             return new ExecutionResult(
                     MaterializationTestFixtures.evidence("commit-" + requests.size()),
                     requests.size(), "execution-" + requests.size());

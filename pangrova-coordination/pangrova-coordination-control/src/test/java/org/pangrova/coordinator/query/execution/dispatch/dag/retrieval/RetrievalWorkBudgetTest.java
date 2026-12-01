@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.query.execution.dispatch.dag.retrieval;
 
+import org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity;
 import io.substrait.proto.Expression;
 import io.substrait.proto.FetchRel;
 import io.substrait.proto.NamedStruct;
@@ -104,7 +105,7 @@ class RetrievalWorkBudgetTest {
     }
 
     private static RetrievalGenerationIntent intent(CapabilityRef capability, int candidates, NamedValue... options) {
-        return new RetrievalGenerationIntent("tenant", VECTOR, "artifact", "VECTOR_INDEX", "1", "table", "snapshot", "selected-fixture-source",
+        return new RetrievalGenerationIntent("tenant", VECTOR, "artifact", "VECTOR_INDEX", "1", "table", "snapshot", new NativeSourceIdentity("selected-fixture-source", "a".repeat(64)),
                 capability, List.of(options), candidates);
     }
 

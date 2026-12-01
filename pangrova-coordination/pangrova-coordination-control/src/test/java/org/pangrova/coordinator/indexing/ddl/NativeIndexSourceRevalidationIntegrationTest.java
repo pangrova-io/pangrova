@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.indexing.ddl;
 
+import org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity;
 import com.google.protobuf.ByteString;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.DataFiles;
@@ -190,14 +191,14 @@ class NativeIndexSourceRevalidationIntegrationTest {
                 appendIceberg(table, "later");
                 service.validateSnapshotPin(qualified);
                 assertThat(qualified.sourceSnapshot()).isEqualTo(snapshot);
-                assertThat(qualified.dependencySet().selectedSourceIdentity("cat.db.items", snapshot)).isPresent();
+                assertThat(qualified.dependencySet().nativeSourceIdentity("cat.db.items", snapshot)).isPresent();
 
                 var old = jobs.findJob(TENANT, legacyId).orElseThrow();
                 var oldPin = jobs.findSnapshotPinForJob(TENANT, legacyId).orElseThrow();
                 assertThat(oldPin.state()).isEqualTo(SnapshotPinState.PINNED);
                 assertThatThrownBy(() -> service.validateSnapshotPin(old))
                         .isInstanceOf(GenerationSourceUnqualifiedException.class)
-                        .hasMessageContaining("selected-source evidence is absent");
+                        .hasMessageContaining("selected-source owner is absent");
                 var caller = SessionContextConverter.toConnectorSession(actor(), "cat", "db");
                 var provider = fixture.resolver.forSession(caller).resolveSnapshotPinProvider();
                 var oldReferences = provider.getSnapshotPinsForIndex("cat", "db", "items", old.artifactId());
@@ -289,12 +290,15 @@ class NativeIndexSourceRevalidationIntegrationTest {
         var plan = Bm25GenerationPlanBuilder.build(List.of("cat", "db", "items"), "id");
         var grant = new GenerationDispatchSpec.ResourceGrant(64L * 1024 * 1024, 1, 64L * 1024 * 1024, 60_000);
         var submission = DurableIndexBuildSubmission.create(new DurableIndexBuildSubmission.Definition(
-                TENANT, "builder", jobId, descriptor, TABLE, selected.sourceIdentity(), plan,
+                TENANT, "builder", jobId, descriptor, TABLE, new NativeSourceIdentity(selected.sourceIdentity(), selected.physicalOwner().orElseThrow().identity()), plan,
                 GenerationOutputTypeIds.TEXT_INDEX, List.of(), pages, "0", fixture.directory.resolve(indexId)
                         .toUri().toString(), jobId, grant, now));
-        // Construct the exact historical canonical singleton, not an inconsistent
+        // Construct the prior selected-only canonical dependency set, not an inconsistent
         // job/dispatch pair. No page is executed or Worker receipt fabricated.
-        var oldDependencies = GenerationDependencySet.sourceSnapshot(source, snapshot);
+        var oldDependencies = GenerationDependencySet.of(List.of(
+                new org.pangrova.generation.api.dependency.GenerationDependency("SOURCE_SELECTION", source,
+                        selected.sourceIdentity()),
+                new org.pangrova.generation.api.dependency.GenerationDependency("SOURCE_SNAPSHOT", source, snapshot)));
         var modern = submission.job();
         var job = new GenerationJob(modern.tenantId(), modern.jobId(), modern.artifactId(), modern.artifactType(),
                 modern.stagingGeneration(), modern.sourceId(), modern.sourceSnapshot(), modern.executionKind(),
@@ -308,6 +312,8 @@ class NativeIndexSourceRevalidationIntegrationTest {
                     .bindingSetBytes());
             var binding = bindings.getBindings(0);
             var output = binding.getOutputArtifact().toBuilder().clearDependencies()
+                    .addDependencies(ArtifactDependency.newBuilder().setKind("SOURCE_SELECTION")
+                            .setId(source).setVersion(selected.sourceIdentity()))
                     .addDependencies(ArtifactDependency.newBuilder().setKind("SOURCE_SNAPSHOT")
                             .setId(source).setVersion(snapshot))
                     .setDependencySetChecksum(Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)

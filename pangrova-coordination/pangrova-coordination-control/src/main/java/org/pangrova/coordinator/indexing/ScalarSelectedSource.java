@@ -36,13 +36,13 @@ public final class ScalarSelectedSource {
                         .orElse(false)) {
             throw new IllegalArgumentException("Scalar publication differs from its exact selected source");
         }
-        var owner = accessors.emptySelectedSourceIdentity(descriptor.catalogName(), source)
+        var owner = accessors.validateSelectedSourceOwner(descriptor.catalogName(), source)
                 .orElseThrow(() -> new IllegalStateException(
                         "Connector cannot prove the selected scalar source owner"));
-        if (source.state() == ReadSnapshotState.EMPTY && !source.sourceIdentity().equals(owner)) {
+        if (source.state() == ReadSnapshotState.EMPTY && !source.sourceIdentity().equals(owner.identity())) {
             throw new IllegalStateException("Selected logical empty source differs from its physical owner");
         }
-        return new ScalarSelectedSource(source, owner);
+        return new ScalarSelectedSource(source, owner.identity());
     }
 
     public ConnectorReadSelection selection() {

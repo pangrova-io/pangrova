@@ -4,6 +4,7 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.file.ExactObjectRevision;
 
 import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.util.Objects;
 
@@ -14,6 +15,50 @@ public final class ExactObjectRangeTransfer {
     private static final int BUFFER_BYTES = 64 * 1024;
 
     private ExactObjectRangeTransfer() {}
+
+    /** Caller-owned, authorized synchronous read; commits the buffer position only on complete success. */
+    @FunctionalInterface
+    public interface RangeReader {
+        void read(long offset, int length, ByteBuffer destination) throws IOException;
+    }
+
+    /**
+     * Streams one exact interval through a reusable bounded window. The reader must own authorization,
+     * byte accounting and joined provider responses. The borrowed sink must consume each write before
+     * returning; its backpressure stops all further reads. The caller owns the sink's blocking and
+     * cancellation policy: checkpoints cannot interrupt an entered sink write. No retries, flush or close.
+     * A failed transfer may have delivered a prefix: callers must discard any incomplete output.
+     * Returns the requested length only after every complete window and final checkpoint succeed.
+     */
+    public static long copyTo(ExactObjectRevision revision, long offset, long length, int windowBytes,
+            RangeReader reader, OutputStream sink, Runnable checkpoint) throws IOException {
+        Objects.requireNonNull(revision);
+        Objects.requireNonNull(reader);
+        Objects.requireNonNull(sink);
+        Objects.requireNonNull(checkpoint);
+        long size = revision.sizeBytes();
+        if (offset < 0 || length < 0 || offset > size || length > size - offset
+                || windowBytes <= 0 || windowBytes > MAX_RANGE_BYTES) {
+            throw new IllegalArgumentException("Exact object transfer exceeds its admitted revision or window");
+        }
+        checkpoint.run();
+        if (length == 0) return 0;
+        ByteBuffer window = ByteBuffer.allocate((int) Math.min(windowBytes, length));
+        long copied = 0;
+        while (copied < length) {
+            int count = (int) Math.min(window.capacity(), length - copied);
+            window.clear().limit(count);
+            reader.read(offset + copied, count, window);
+            if (window.position() != count) {
+                throw new IOException("Exact object transfer did not complete its bounded window");
+            }
+            checkpoint.run();
+            sink.write(window.array(), 0, count);
+            checkpoint.run();
+            copied += count;
+        }
+        return copied;
+    }
 
     /** Pure validation before a caller may reserve bytes or enter the provider. */
     public static void requireRange(ExactObjectRevision revision, long offset, int length, ByteBuffer destination) {

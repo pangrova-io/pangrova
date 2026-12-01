@@ -20,13 +20,15 @@ import java.util.OptionalLong;
  * @param schemaIdentity exact field evidence and its explicit stability scope, empty when unproven
  * @param statisticsVersion exact version of the complete table selected by this binding,
  *        comparable to a version observed for ANALYZE
+ * @param physicalOwner exact connector-proven immutable physical table owner, absent when unqualified
  */
 @Experimental
 public record ConnectorReadSelection(ConnectorTableHandle handle,
         ConnectorTableReadMetadata declaration, TableStatistics statistics,
         ReadSnapshotState state, OptionalLong snapshotId, String sourceIdentity,
         Optional<ConnectorReadSchemaIdentity> schemaIdentity,
-        Optional<TableVersionToken> statisticsVersion) {
+        Optional<TableVersionToken> statisticsVersion,
+        Optional<PhysicalSourceOwner> physicalOwner) {
 
     public ConnectorReadSelection {
         Objects.requireNonNull(handle, "handle");
@@ -37,10 +39,10 @@ public record ConnectorReadSelection(ConnectorTableHandle handle,
         Objects.requireNonNull(sourceIdentity, "sourceIdentity");
         Objects.requireNonNull(schemaIdentity, "schemaIdentity");
         Objects.requireNonNull(statisticsVersion, "statisticsVersion");
-        if (statisticsVersion.isPresent()
-                && ((state != ReadSnapshotState.SNAPSHOT && state != ReadSnapshotState.EMPTY)
-                    || declaration.declarationEvidence() != TableDeclarationEvidence.EXACT
-                    || handle.incrementalRange().isPresent())) {
+        Objects.requireNonNull(physicalOwner, "physicalOwner");
+        boolean complete = completeSnapshot(state, declaration, handle);
+        validatePhysicalOwner(physicalOwner, complete, schemaIdentity, state, sourceIdentity);
+        if (statisticsVersion.isPresent() && !complete) {
             throw new IllegalArgumentException("Analyzed statistics require an exact complete table version");
         }
         if ((state == ReadSnapshotState.SNAPSHOT) != snapshotId.isPresent()
@@ -57,6 +59,11 @@ public record ConnectorReadSelection(ConnectorTableHandle handle,
                 || statistics.sourceWorkUnits() < -1) {
             throw new IllegalArgumentException("Unknown statistics use -1, not another negative value");
         }
+        validateSchema(schemaIdentity, state, declaration);
+    }
+
+    private static void validateSchema(Optional<ConnectorReadSchemaIdentity> schemaIdentity,
+            ReadSnapshotState state, ConnectorTableReadMetadata declaration) {
         if (schemaIdentity.isPresent()) {
             var evidence = schemaIdentity.orElseThrow();
             var metadata = declaration.metadata();
@@ -67,6 +74,21 @@ public record ConnectorReadSelection(ConnectorTableHandle handle,
                             .map(ConnectorTableMetadata.Column::name).toList())) {
                 throw new IllegalArgumentException("Selected schema identity differs from the exact read declaration");
             }
+        }
+    }
+
+    private static boolean completeSnapshot(ReadSnapshotState state, ConnectorTableReadMetadata declaration,
+            ConnectorTableHandle handle) {
+        return (state == ReadSnapshotState.SNAPSHOT || state == ReadSnapshotState.EMPTY)
+                && declaration.declarationEvidence() == TableDeclarationEvidence.EXACT
+                && handle.incrementalRange().isEmpty();
+    }
+
+    private static void validatePhysicalOwner(Optional<PhysicalSourceOwner> owner, boolean complete,
+            Optional<ConnectorReadSchemaIdentity> schema, ReadSnapshotState state, String selected) {
+        if (owner.isPresent() && (!complete || schema.isEmpty()
+                || (state == ReadSnapshotState.EMPTY && !owner.orElseThrow().identity().equals(selected)))) {
+            throw new IllegalArgumentException("Physical source owner requires an exact complete selected read");
         }
     }
 

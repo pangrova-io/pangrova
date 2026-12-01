@@ -165,6 +165,12 @@
         </dependency>
 
         <!-- Test dependencies -->
+        <!-- IcebergGenerics and InternalRecordWrapper are published in the standalone data SDK. -->
+        <dependency>
+            <groupId>org.apache.iceberg</groupId>
+            <artifactId>iceberg-data</artifactId>
+            <scope>test</scope>
+        </dependency>
         <dependency>
             <groupId>org.junit.jupiter</groupId>
             <artifactId>junit-jupiter</artifactId>

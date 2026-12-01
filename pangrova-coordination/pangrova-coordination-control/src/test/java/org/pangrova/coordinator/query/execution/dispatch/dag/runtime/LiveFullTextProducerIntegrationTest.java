@@ -118,16 +118,19 @@ class LiveFullTextProducerIntegrationTest {
                 assertThat(original.snapshotId()).hasValue(1L);
                 var originalPlan = compiler(original).compileToPlannedQuery(TEXT_SQL);
                 var oldIntent = intent("1", "content", "distributed", originalPlan.splitSources());
-                assertThat(oldIntent.selectedSourceIdentity()).isEqualTo(original.sourceIdentity());
+                assertThat(oldIntent.sourceProof().selectedIdentity()).isEqualTo(original.sourceIdentity());
+                assertThat(oldIntent.sourceProof().ownerIdentity()).isEqualTo(original.physicalOwner().orElseThrow().identity());
 
                 append(sdk.getTable(name), 2);
                 var visible = metadata.bindRead(session, metadata.getPhysicalTableHandle(session, table));
                 metadata.validateReadBinding(session, visible);
                 assertThat(visible.snapshotId()).hasValue(2L);
                 assertThat(visible.sourceIdentity()).isNotEqualTo(original.sourceIdentity());
+                assertThat(visible.physicalOwner()).isEqualTo(original.physicalOwner());
                 var currentPlan = compiler(visible).compileToPlannedQuery(TEXT_SQL);
-                assertThat(intent("2", "content", "distributed", currentPlan.splitSources()).selectedSourceIdentity())
-                        .isEqualTo(visible.sourceIdentity());
+                var currentIntent = intent("2", "content", "distributed", currentPlan.splitSources());
+                assertThat(currentIntent.sourceProof().selectedIdentity()).isEqualTo(visible.sourceIdentity());
+                assertThat(currentIntent.sourceProof().ownerIdentity()).isEqualTo(oldIntent.sourceProof().ownerIdentity());
                 assertThatThrownBy(() -> intent("1", "content", "distributed", currentPlan.splitSources()))
                         .hasMessageContaining("requires an exact selected source");
 
@@ -383,7 +386,8 @@ class LiveFullTextProducerIntegrationTest {
         var binding = new ConnectorReadSelection(new ConnectorTableHandle() {},
                 new ConnectorTableReadMetadata(metadata, TableDeclarationEvidence.EXACT),
                 new TableStatistics(1000, 100000, 2, Map.of()), ReadSnapshotState.SNAPSHOT,
-                OptionalLong.of(snapshot), sourceIdentity, Optional.of(identity), Optional.empty());
+                OptionalLong.of(snapshot), sourceIdentity, Optional.of(identity), Optional.empty(),
+                Optional.of(new org.pangrova.connector.api.metadata.table.PhysicalSourceOwner("a".repeat(64))));
         return compiler(binding);
     }
 

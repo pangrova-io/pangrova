@@ -63,6 +63,26 @@ Downloading to disk is not proof that a complete object is in memory.
 Publish a local completed file only after exact receipt/checksum validation.
 Do not treat an ETag as SHA-256 or a transport byte count as model consumption.
 
+
+The private managed FILE reader can stream an explicitly selected immutable
+interval into a caller-owned sink. It reuses one window of at most 8 MiB and
+at most 64 KiB of additional transfer scratch per range. Each range is
+charged, verified against current authority and fully joined before its
+bytes are delivered. The next range is not opened until the sink returns.
+Cancellation is checked between operations; the sink owner must bound an
+already-entered sink write. Only complete delivery and the final authority
+check return success. An incomplete output must be discarded; the reader
+does not retry, flush, close or publish it.
+
+The private SDK regression reads two selected intervals from an actual sparse
+100 GiB test file on each provider, including offsets above 5 GiB and at the
+end, after replacing the current version. It verifies 19 bytes over six exact
+range requests, not a whole-object upload/readback or bandwidth measurement.
+The separate PostgreSQL and official SDK regression exercises the existing
+joined Stage authority, ordinary selected payload streaming and cancellation.
+Neither fixture enables a public historical FILE route, Native Blob v2
+publication, real cloud qualification or physical reclamation.
+
 ## Exact provider object revisions
 
 For remote S3 and native OSS byte access, the shared storage contract now

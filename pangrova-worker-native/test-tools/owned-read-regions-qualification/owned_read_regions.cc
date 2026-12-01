@@ -4,10 +4,22 @@
 #include "engine/resource/RetainedPoolBuffer.h"
 #include "engine/resource/TaskObjectReadBudget.h"
 
+#include <algorithm>
 #include <array>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <iostream>
+#include <optional>
+#include <thread>
 #include <unordered_map>
+#include <vector>
+
+#include <sys/stat.h>
+#include <unistd.h>
 
 using namespace pangrova::resource;
 namespace {
@@ -167,6 +179,178 @@ void actualBoundedRangeAccounting() {
   require(rejected && unexpected == 0, "Overflowing range issued a backend operation");
   std::cout << "PASS logical 96 MiB + 17 range at 100 GiB offset: 13 calls <=8 MiB, exact task accounting\n";
 }
+
+using FixtureBytes = std::array<char, 4096>;
+
+ssize_t readLocal(int descriptor, char* destination, size_t bytes, off_t offset) {
+  ssize_t received;
+  do { received = ::pread(descriptor, destination, bytes, offset); }
+  while (received < 0 && errno == EINTR);
+  return received;
+}
+
+void singleCallLifecycle(int descriptor, const FixtureBytes& expected) {
+  {
+    auto budget = std::make_shared<TaskObjectReadBudget>(expected.size());
+    {
+      auto metadata = budget->beginCall(0, TaskObjectReadBudget::Operation::METADATA);
+      struct stat stat{};
+      require(::fstat(descriptor, &stat) == 0 && stat.st_size == static_cast<off_t>(expected.size()),
+          "Actual single-call file metadata differs");
+      metadata.completeCall(0);
+    }
+    bool refused = false;
+    try { (void)budget->beginCall(expected.size() + 1); }
+    catch (const ObjectReadRejected& failure) {
+      refused = failure.reason() == ObjectReadRejected::Reason::EXHAUSTED;
+    }
+    require(refused && budget->snapshot().requested_bytes == 0 && budget->activeReads() == 0,
+        "Single-call reservation admitted more than its grant");
+    {
+      auto failed = budget->beginCall(expected.size());
+      FixtureBytes output{};
+      // An ordinary read at EOF returns no complete requested range.
+      require(readLocal(descriptor, output.data(), output.size(), expected.size()) == 0,
+          "Expected actual local EOF");
+    }
+    const auto stats = budget->snapshot();
+    require(stats.requested_bytes == expected.size() && stats.returned_bytes == 0
+        && stats.metadata_calls == 1 && stats.payload_calls == 1 && stats.failed_calls == 1
+        && budget->activeReads() == 0, "Single-call metadata or failure evidence differs");
+  }
+  auto budget = std::make_shared<TaskObjectReadBudget>(expected.size());
+  auto owner = std::make_optional(budget->beginCall(expected.size()));
+  bool overlapRejected = false;
+  try { owner->startCall(); } catch (const std::logic_error&) { overlapRejected = true; }
+  FixtureBytes output{};
+  const auto received = readLocal(descriptor, output.data(), output.size(), 0);
+  require(received == static_cast<ssize_t>(output.size()) && output == expected,
+      "Admitted actual local range differs");
+  std::atomic_bool drained{false};
+  std::thread drain([&] {
+    budget->stopAndDrain();
+    drained = true;
+  });
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (!budget->stopped() && std::chrono::steady_clock::now() < until) {
+    std::this_thread::yield();
+  }
+  const bool entered = budget->stopped();
+  if (!entered) budget->requestCancel();
+  const bool held = !drained && budget->activeReads() == 1;
+  bool revoked = false;
+  try { (void)budget->beginCall(0); } catch (const ObjectReadRejected& failure) {
+    revoked = failure.reason() == ObjectReadRejected::Reason::CANCELLED;
+  }
+  owner->completeCall(static_cast<uint64_t>(received));
+  owner.reset();
+  drain.join();
+  const auto result = budget->snapshot();
+  require(overlapRejected && entered && held && revoked && drained && budget->activeReads() == 0
+      && result.requested_bytes == expected.size() && result.returned_bytes == expected.size()
+      && result.payload_calls == 1 && result.failed_calls == 0,
+      "Joined single-call result lost its exact cancellation, drain or ownership evidence");
+  std::cout << "PASS real local single-call metadata, grant rejection, EOF failure, cancellation and drain\n";
+}
+
+struct ReadMeasurement {
+  double wallMs;
+  double cpuMs;
+};
+
+ReadMeasurement localReadMeasurement(int descriptor, const FixtureBytes& expected, unsigned threads,
+    bool combined) {
+  constexpr unsigned reads = 100000;
+  const uint64_t calls = static_cast<uint64_t>(threads) * reads;
+  const auto payload = calls * expected.size();
+  auto budget = std::make_shared<TaskObjectReadBudget>(payload);
+  std::atomic_uint ready{0};
+  std::atomic_bool start{false};
+  std::atomic_bool failed{false};
+  std::vector<std::thread> workers;
+  try {
+    for (unsigned index = 0; index < threads; ++index) {
+      workers.emplace_back([&] {
+        FixtureBytes bytes{};
+        ++ready;
+        while (!start.load()) std::this_thread::yield();
+        try {
+          for (unsigned i = 0; i < reads; ++i) {
+            auto attempt = combined ? budget->beginCall(bytes.size()) : budget->begin(bytes.size());
+            if (!combined) attempt.startCall();
+            const auto actual = readLocal(descriptor, bytes.data(), bytes.size(), 0);
+            if (actual != static_cast<ssize_t>(bytes.size()) || bytes != expected) {
+              failed = true;
+              return;
+            }
+            attempt.completeCall(static_cast<uint64_t>(actual));
+          }
+        } catch (...) {
+          failed = true;
+        }
+      });
+    }
+  } catch (...) {
+    start = true;
+    for (auto& worker : workers) worker.join();
+    throw;
+  }
+  while (ready != threads) std::this_thread::yield();
+  const auto began = std::chrono::steady_clock::now();
+  const auto cpuBegan = std::clock();
+  start = true;
+  for (auto& worker : workers) worker.join();
+  const auto elapsed = std::chrono::steady_clock::now() - began;
+  const auto cpuEnded = std::clock();
+  const auto counters = budget->snapshot();
+  require(!failed && budget->activeReads() == 0 && counters.requested_bytes == payload
+      && counters.returned_bytes == payload && counters.payload_calls == calls
+      && counters.metadata_calls == 0 && counters.failed_calls == 0,
+      "Local single-call comparison changed byte or call evidence");
+  require(cpuBegan != static_cast<std::clock_t>(-1) && cpuEnded >= cpuBegan,
+      "Cannot measure local process CPU time");
+  return {std::chrono::duration<double, std::milli>(elapsed).count(),
+      1000.0 * static_cast<double>(cpuEnded - cpuBegan) / CLOCKS_PER_SEC};
+}
+
+void actualSingleCallComparison() {
+  const auto close = [](std::FILE* file) { (void)std::fclose(file); };
+  std::unique_ptr<std::FILE, decltype(close)> file(std::tmpfile(), close);
+  require(static_cast<bool>(file), "Cannot create ordinary local pread fixture");
+  FixtureBytes expected{};
+  for (size_t i = 0; i < expected.size(); ++i) expected[i] = static_cast<char>(i % 251);
+  require(std::fwrite(expected.data(), 1, expected.size(), file.get()) == expected.size()
+      && std::fflush(file.get()) == 0, "Cannot prepare ordinary local pread fixture");
+  const int descriptor = ::fileno(file.get());
+  require(descriptor >= 0, "Cannot open local pread fixture");
+  singleCallLifecycle(descriptor, expected);
+  for (unsigned threads : {1U, 4U}) {
+    std::array<ReadMeasurement, 5> separate{}, combined{};
+    for (size_t sample = 0; sample < separate.size(); ++sample) {
+      if (sample % 2 == 0) {
+        separate[sample] = localReadMeasurement(descriptor, expected, threads, false);
+        combined[sample] = localReadMeasurement(descriptor, expected, threads, true);
+      } else {
+        combined[sample] = localReadMeasurement(descriptor, expected, threads, true);
+        separate[sample] = localReadMeasurement(descriptor, expected, threads, false);
+      }
+      std::cout << "Local sample " << threads << " threads " << sample + 1
+                << " separate wall/cpu ms=" << separate[sample].wallMs << '/' << separate[sample].cpuMs
+                << " combined=" << combined[sample].wallMs << '/' << combined[sample].cpuMs << '\n';
+    }
+    const auto wallMs = [](const ReadMeasurement& a, const ReadMeasurement& b) { return a.wallMs < b.wallMs; };
+    const auto cpuMs = [](const ReadMeasurement& a, const ReadMeasurement& b) { return a.cpuMs < b.cpuMs; };
+    std::sort(separate.begin(), separate.end(), wallMs);
+    std::sort(combined.begin(), combined.end(), wallMs);
+    std::cout << "PASS " << threads << " concurrent local pread threads, " << threads * 100000
+              << " calls per sample, exact " << threads * 409600000ULL << " bytes"
+              << "; median wall separate=" << separate[2].wallMs << " ms, combined=" << combined[2].wallMs;
+    std::sort(separate.begin(), separate.end(), cpuMs);
+    std::sort(combined.begin(), combined.end(), cpuMs);
+    std::cout << " ms; median process CPU separate=" << separate[2].cpuMs
+              << " ms, combined=" << combined[2].cpuMs << " ms (local component only)\n";
+  }
+}
 }  // namespace
 
 int main() {
@@ -174,6 +358,7 @@ int main() {
     retainedActualPayload();
     stagedFailureAndPublication();
     actualBoundedRangeAccounting();
+    actualSingleCallComparison();
     std::cout << "PASS actual task-owned 8 MiB payload, bounded region failure, atomic publication and callback release\n";
   } catch (const std::exception& failure) {
     std::cerr << failure.what() << '\n';

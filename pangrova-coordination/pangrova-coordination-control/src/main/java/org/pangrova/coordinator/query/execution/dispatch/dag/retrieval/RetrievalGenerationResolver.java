@@ -171,8 +171,8 @@ public final class RetrievalGenerationResolver {
                         intent.tenantId(), intent.artifactId(), intent.artifactType(), intent.generation(),
                         intent.sourceId(), intent.sourceSnapshot(),
                         GenerationSourceCoverage.COMPLETE_GENERATION, Optional.of(
-                                GenerationDependencySet.selectedSourceSnapshot(intent.sourceId(),
-                                        intent.sourceSnapshot(), intent.selectedSourceIdentity()))), sourceSplits)
+                                GenerationDependencySet.nativeSourceSnapshot(intent.sourceId(),
+                                        intent.sourceSnapshot(), intent.sourceProof()))), sourceSplits)
                 // A graph produced before the connectivity proof is optional.
                 // Reject its format before dispatch, preserving ordinary exact SQL.
                 .filter(resolved -> {

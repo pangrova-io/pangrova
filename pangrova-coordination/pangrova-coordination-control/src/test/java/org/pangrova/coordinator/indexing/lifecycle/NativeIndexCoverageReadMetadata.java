@@ -9,6 +9,7 @@ import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.table.ColumnHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSchemaIdentity;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata;
@@ -39,6 +40,10 @@ final class NativeIndexCoverageReadMetadata implements ConnectorMetadata {
         this.snapshots = snapshots;
     }
 
+    static String ownerIdentity() {
+        return org.pangrova.common.crypto.Sha256Digests.sha256Hex("native-coverage-test-items-owner");
+    }
+
     @Override
     public Optional<ConnectorIndexCapabilities> getIndexSupport() {
         return Optional.of(new ConnectorIndexCapabilities() {
@@ -48,10 +53,10 @@ final class NativeIndexCoverageReadMetadata implements ConnectorMetadata {
             }
 
             @Override
-            public Optional<String> emptySelectedSourceIdentity(ConnectorReadSelection source) {
+            public Optional<PhysicalSourceOwner> validateSelectedSourceOwner(ConnectorReadSelection source) {
                 assertThat(source.handle()).isInstanceOf(Handle.class);
                 assertThat(source.sourceIdentity()).isEqualTo(((Handle) source.handle()).snapshot());
-                return Optional.of("fixture-items-owner");
+                return Optional.of(new PhysicalSourceOwner(ownerIdentity()));
             }
         });
     }
@@ -93,7 +98,7 @@ final class NativeIndexCoverageReadMetadata implements ConnectorMetadata {
                 snapshot, Optional.of(new ConnectorReadSchemaIdentity(
                         new TableIdentity("fixture", "items-owner", "/fixture/items", "schema-v1"),
                         "fixture.field-ids", columns(), FieldIdStability.NON_REUSABLE_NAMESPACE)),
-                Optional.empty());
+                Optional.empty(), Optional.of(new PhysicalSourceOwner(ownerIdentity())));
     }
 
     @Override

@@ -24,8 +24,7 @@ uint64_t fileSize(const std::shared_ptr<facebook::velox::ReadFile>& input,
     const std::shared_ptr<TaskObjectReadBudget>& budget, const folly::CancellationToken& cancellation) {
   if (!input || !budget) throw std::invalid_argument("Task backend requires its admitted read owner");
   checkpoint(cancellation, *budget);
-  auto attempt = budget->begin(0, TaskObjectReadBudget::Operation::METADATA);
-  attempt.startCall();
+  auto attempt = budget->beginCall(0, TaskObjectReadBudget::Operation::METADATA);
   const auto size = input->size();
   attempt.completeCall(0);
   checkpoint(cancellation, *budget);
@@ -111,9 +110,8 @@ std::string_view TaskBudgetReadFile::pread(uint64_t offset, uint64_t length,
     void* buffer, const facebook::velox::FileIoContext& context) const {
   checkpoint(cancellation_, *budget_);
   addLength(offset, length);
-  auto attempt = budget_->begin(length);
-  attempt.startCall();
   const auto s3_context = s3ReadContext(context);
+  auto attempt = budget_->beginCall(length);
   auto output = input_->pread(offset, length, buffer, s3_context ? *s3_context : context);
   attempt.completeCall(output.size());
   checkpoint(cancellation_, *budget_);
@@ -126,9 +124,8 @@ uint64_t TaskBudgetReadFile::preadv(uint64_t offset,
   checkpoint(cancellation_, *budget_);
   const auto bytes = requested(buffers);
   addLength(offset, bytes);
-  auto attempt = budget_->begin(bytes);
-  attempt.startCall();
   const auto s3_context = s3ReadContext(context);
+  auto attempt = budget_->beginCall(bytes);
   const auto output = input_->preadv(offset, buffers, s3_context ? *s3_context : context);
   attempt.completeCall(output);
   checkpoint(cancellation_, *budget_);
@@ -198,11 +195,10 @@ folly::SemiFuture<uint64_t> TaskBudgetReadFile::preadvAsync(uint64_t offset,
     }
     const auto bytes = requested(buffers);
     addLength(offset, bytes);
-    auto attempt = budget_->begin(bytes);
     // SDK hasPreadvAsync=false guarantees this branch is synchronous. Never
     // delegate a native async read whose caller-owned buffers may be released.
-    attempt.startCall();
     const auto s3_context = s3ReadContext(context);
+    auto attempt = budget_->beginCall(bytes);
     return input_->preadvAsync(offset, buffers, s3_context ? *s3_context : context)
         .via(&folly::InlineExecutor::instance())
         .thenTry([attempt = std::move(attempt), input = input_, token = cancellation_, budget = budget_]

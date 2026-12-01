@@ -26,7 +26,7 @@ std::shared_ptr<const ScopedTaskReadDeadline> TaskObjectReadBudget::exactReadDea
   return exact_read_deadline_;
 }
 
-TaskObjectReadBudget::Attempt TaskObjectReadBudget::begin(uint64_t bytes, Operation operation) {
+TaskObjectReadBudget::Attempt TaskObjectReadBudget::beginAttempt(uint64_t bytes, Operation operation, bool started) {
   auto owner = shared_from_this();
   std::lock_guard<std::mutex> lock(mutex_);
   if (stopped_) throw ObjectReadRejected(ObjectReadRejected::Reason::CANCELLED);
@@ -35,12 +35,12 @@ TaskObjectReadBudget::Attempt TaskObjectReadBudget::begin(uint64_t bytes, Operat
   }
   counters_.requested_bytes += bytes;
   ++active_;
-  return Attempt(std::move(owner), bytes, operation);
+  return Attempt(std::move(owner), bytes, operation, started);
 }
 
 TaskObjectReadBudget::Attempt::Attempt(std::shared_ptr<TaskObjectReadBudget> owner, uint64_t bytes,
-                                       Operation operation) noexcept
-    : owner_(std::move(owner)), reserved_bytes_(bytes), operation_(operation) {}
+                                       Operation operation, bool started) noexcept
+    : owner_(std::move(owner)), reserved_bytes_(bytes), operation_(operation), calls_(started ? 1 : 0) {}
 
 TaskObjectReadBudget::Attempt::~Attempt() {
   if (!owner_) return;

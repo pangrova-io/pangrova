@@ -54,8 +54,8 @@ import org.pangrova.connector.api.materialization.SourceSnapshotRef;
  * <p>The executor owns the whole attempt lifecycle after the header and
  * definition are frozen: it pins exact source snapshots, plans and proves any
  * change set, reserves the candidate, executes it, records exact evidence, and
- * publishes under the header CAS. Every failure settles the attempt and
- * releases its holds; an ambiguous commit outcome quarantines the candidate.</p>
+ * publishes under the header CAS. A pre-dispatch failure releases acquired holds;
+ * an ambiguous execution outcome quarantines the candidate and preserves its holds.</p>
  */
 final class MaterializationAttemptExecutor {
 
@@ -154,7 +154,8 @@ final class MaterializationAttemptExecutor {
                     attempt, definition, capability, sessionProperties, Optional.of(plan), held));
         } catch (RuntimeException failure) {
             quarantine(attempt, generation, failure);
-            releasePins(held, attemptId, baseReader, failure);
+            // A logical failure or lease expiry cannot establish that issued readers exited.
+            // Keep the original physical source holds and base-generation reader for exact recovery.
             throw failure;
         }
 

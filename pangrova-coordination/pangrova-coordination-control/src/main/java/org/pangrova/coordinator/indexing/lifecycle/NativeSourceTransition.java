@@ -6,14 +6,13 @@ import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner;
 import org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver;
 import org.pangrova.coordinator.indexing.ddl.IndexBuildServices;
-import org.pangrova.coordinator.indexing.ddl.NativeSourceOwnerObservation;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.persistence.indexing.api.metadata.IndexGenerationManifest;
 import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
 
 import java.util.Optional;
 
-/** Exact current/retained owner admission; never a lineage or mapping-reuse proof. */
+/** Exact current/original published owner admission; never a lineage or mapping-reuse proof. */
 final class NativeSourceTransition {
     enum Observation { QUALIFIED, UNQUALIFIED, UNAVAILABLE }
 
@@ -34,9 +33,8 @@ final class NativeSourceTransition {
         }
         var selected = selectedCurrent(descriptor, accessors, targetSnapshot).orElse(null);
         if (selected == null) return Observation.UNAVAILABLE;
-        var result = active != null && active.sourceSnapshot().equals(targetSnapshot)
-                ? qualifySameSnapshot(descriptor, builds, active, selected)
-                : qualifyTransition(descriptor, builds, active, accessors, selected);
+        var result = qualify(descriptor, builds, active, accessors, selected,
+                descriptor.lastIndexedSnapshotId().equals(targetSnapshot));
         if (result == Observation.UNAVAILABLE) return result;
         // Only the same current source and immutable active descriptor may
         // yield a definitive decision; the reservation CAS is still required.
@@ -47,35 +45,21 @@ final class NativeSourceTransition {
                 ? result : Observation.UNAVAILABLE;
     }
 
-    private static Observation qualifySameSnapshot(IndexDescriptor descriptor, IndexBuildServices builds,
-            IndexGenerationManifest active, ConnectorReadSelection selected) {
-        var expected = builds.aiNative().publishedSourceIdentity(descriptor, active);
-        return expected.filter(selected.sourceIdentity()::equals).isPresent()
-                && IndexSourceSelection.matchesDeclaration(descriptor, selected)
-                ? Observation.QUALIFIED : Observation.UNQUALIFIED;
-    }
-
-    private static Observation qualifyTransition(IndexDescriptor descriptor, IndexBuildServices builds,
-            IndexGenerationManifest active, ConnectorAccessorResolver accessors, ConnectorReadSelection selected) {
-        var expected = builds.aiNative().publishedSourceOwner(descriptor, active);
-        if (expected.state() == NativeSourceOwnerObservation.State.UNAVAILABLE) {
-            return Observation.UNAVAILABLE;
+    private static Observation qualify(IndexDescriptor descriptor, IndexBuildServices builds,
+            IndexGenerationManifest active, ConnectorAccessorResolver accessors,
+            ConnectorReadSelection selected, boolean sameSnapshot) {
+        var expected = builds.aiNative().publishedSourceProof(descriptor, active).orElse(null);
+        if (expected == null) {
+            return active != null && sameSnapshot ? Observation.UNQUALIFIED : Observation.UNAVAILABLE;
         }
-        if (expected.state() == NativeSourceOwnerObservation.State.CHANGED
-                || !IndexSourceSelection.matchesDeclaration(descriptor, selected)
-                || (active == null && isIndexedSnapshot(descriptor, selected)
-                    && expected.selectedIdentity().filter(selected.sourceIdentity()::equals).isEmpty())) {
+        if (!IndexSourceSelection.matchesDeclaration(descriptor, selected)
+                || (sameSnapshot && !expected.selectedIdentity().equals(selected.sourceIdentity()))) {
             return Observation.UNQUALIFIED;
         }
-        var owner = selected.state() == ReadSnapshotState.EMPTY ? Optional.of(selected.sourceIdentity())
-                : accessors.emptySelectedSourceIdentity(descriptor.catalogName(), selected);
+        var owner = accessors.validateSelectedSourceOwner(descriptor.catalogName(), selected);
         if (owner.isEmpty()) return Observation.UNAVAILABLE;
-        return owner.equals(expected.identity()) ? Observation.QUALIFIED : Observation.UNQUALIFIED;
-    }
-
-    private static boolean isIndexedSnapshot(IndexDescriptor descriptor, ConnectorReadSelection selected) {
-        return selected.state() == ReadSnapshotState.SNAPSHOT
-                && Long.toString(selected.snapshotId().orElseThrow()).equals(descriptor.lastIndexedSnapshotId());
+        return expected.ownerIdentity().equals(owner.orElseThrow().identity())
+                ? Observation.QUALIFIED : Observation.UNQUALIFIED;
     }
 
     private static Optional<ConnectorReadSelection> selectedCurrent(IndexDescriptor descriptor,

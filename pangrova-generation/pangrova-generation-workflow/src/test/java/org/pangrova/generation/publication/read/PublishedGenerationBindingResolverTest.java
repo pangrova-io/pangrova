@@ -1,5 +1,6 @@
 package org.pangrova.generation.publication.read;
 
+import org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity;
 import org.pangrova.protocol.constants.BuiltInCapabilityIdentifiers;
 import org.pangrova.generation.submission.GenerationDispatchSpecFactory;
 
@@ -70,8 +71,8 @@ class PublishedGenerationBindingResolverTest {
 
     @Test
     void selectedSourceDependencyMustMatchBeforeRangeOrDispatchHydration() {
-        var expected = GenerationDependencySet.selectedSourceSnapshot("catalog.schema.table", "snapshot-1",
-                "exact-selected-source");
+        var expected = GenerationDependencySet.nativeSourceSnapshot("catalog.schema.table", "snapshot-1",
+                new NativeSourceIdentity("exact-selected-source", "a".repeat(64)));
         var request = new GenerationResolutionIntent(TENANT, "index-1", "VECTOR_INDEX", "7",
                 "catalog.schema.table", "snapshot-1", GenerationSourceCoverage.COMPLETE_GENERATION,
                 Optional.of(expected));
@@ -83,15 +84,23 @@ class PublishedGenerationBindingResolverTest {
         assertThat(historical.dispatchReads).isZero();
 
         var anotherSource = new StoreStub(outputs("object-a"), false,
-                GenerationDependencySet.selectedSourceSnapshot("catalog.schema.table", "snapshot-1", "other"));
+                GenerationDependencySet.nativeSourceSnapshot("catalog.schema.table", "snapshot-1",
+                        new NativeSourceIdentity("other", "a".repeat(64))));
         assertThat(new PublishedGenerationBindingResolver(anotherSource).resolveTemplate(request, splits)).isEmpty();
         assertThat(anotherSource.rangeReads).isZero();
         assertThat(anotherSource.dispatchReads).isZero();
 
+        var anotherOwner = new StoreStub(outputs("object-a"), false,
+                GenerationDependencySet.nativeSourceSnapshot("catalog.schema.table", "snapshot-1",
+                        new NativeSourceIdentity("exact-selected-source", "b".repeat(64))));
+        assertThat(new PublishedGenerationBindingResolver(anotherOwner).resolveTemplate(request, splits)).isEmpty();
+        assertThat(anotherOwner.rangeReads).isZero();
+        assertThat(anotherOwner.dispatchReads).isZero();
+
         var selected = new StoreStub(outputs("object-a"), false, expected);
         var resolved = new PublishedGenerationBindingResolver(selected).resolveTemplate(request, splits).orElseThrow();
         assertThat(resolved.binding().getDependenciesList()).extracting(value -> value.getKind())
-                .containsExactly("SOURCE_SELECTION", "SOURCE_SNAPSHOT");
+                .containsExactly("SOURCE_OWNER", "SOURCE_SELECTION", "SOURCE_SNAPSHOT");
         assertThat(selected.rangeReads).isEqualTo(1);
         assertThat(selected.dispatchReads).isEqualTo(1);
     }

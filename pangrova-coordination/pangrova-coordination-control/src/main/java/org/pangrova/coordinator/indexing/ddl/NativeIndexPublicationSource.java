@@ -3,8 +3,8 @@ package org.pangrova.coordinator.indexing.ddl;
 import org.pangrova.generation.api.enums.GenerationExecutionKind;
 import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
 import org.pangrova.generation.api.enums.GenerationJobState;
-import org.pangrova.generation.api.exception.GenerationSourceUnqualifiedException;
 import org.pangrova.generation.api.job.GenerationJob;
+import org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity;
 import org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner;
 import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
 import org.pangrova.generation.api.publication.GenerationManifest;
@@ -27,75 +27,58 @@ final class NativeIndexPublicationSource {
         this.jobs = Objects.requireNonNull(jobs, "jobs");
     }
 
-    Optional<String> selectedIdentity(IndexDescriptor descriptor, IndexGenerationManifest active) {
+    Optional<NativeSourceIdentity> sourceProof(IndexDescriptor descriptor, IndexGenerationManifest active) {
+        if (active == null) return retiredSourceProof(descriptor);
         if (descriptor.generation() != active.generation()) return Optional.empty();
-        return matchingPublication(descriptor, active).flatMap(OriginalPublication::identity);
-    }
-
-    NativeSourceOwnerObservation retainedOwner(IndexDescriptor descriptor, IndexGenerationManifest active,
-            ArtifactSnapshotPinValidator validator) {
-        if (active == null) return observeRetiredOwner(descriptor, validator);
-        if (descriptor.generation() != active.generation()) return NativeSourceOwnerObservation.unavailable();
-        return observeOwner(matchingPublication(descriptor, active), validator);
+        return matchingPublication(descriptor, active).flatMap(NativeIndexPublicationSource::sourceIdentity);
     }
 
     /** Automatic/recovered submissions cannot inherit another table's source. */
     Optional<NativeIndexReplacementSource> requiredPreviousSource(IndexDescriptor descriptor,
-            IndexMetadataStore indexes, ArtifactSnapshotPinValidator validator, boolean explicitDdl) {
+            IndexMetadataStore indexes, boolean explicitDdl) {
         if (explicitDdl) return Optional.empty();
         var active = indexes.findActiveIndexGeneration(descriptor.indexId()).orElse(null);
-        if (active == null) return requiredRetiredSource(descriptor, indexes, validator);
+        if (active == null) return requiredRetiredSource(descriptor, indexes);
         if ((long) descriptor.generation() != (long) active.generation() + 1
                 || !active.sourceSnapshot().equals(descriptor.lastIndexedSnapshotId())) {
             throw new IllegalStateException("Native replacement predecessor observation changed");
         }
-        if (active.sourceSnapshot().equals(descriptor.buildSnapshotId())) {
-            return Optional.of(new NativeIndexReplacementSource(NativeIndexReplacementSource.Kind.SELECTED_SNAPSHOT,
-                    matchingPublication(descriptor, active).flatMap(OriginalPublication::identity)
-                            .orElseThrow(() -> new IllegalStateException(
-                                    "Native predecessor has no exact selected source; explicit rebuild required"))));
-        }
-        return Optional.of(requireOwnerReplacement(
-                observeOwner(matchingPublication(descriptor, active), validator), false));
+        var proof = matchingPublication(descriptor, active).flatMap(NativeIndexPublicationSource::sourceIdentity);
+        return Optional.of(requireReplacementProof(proof,
+                active.sourceSnapshot().equals(descriptor.buildSnapshotId())));
     }
 
     private Optional<NativeIndexReplacementSource> requiredRetiredSource(IndexDescriptor requested,
-            IndexMetadataStore indexes, ArtifactSnapshotPinValidator validator) {
+            IndexMetadataStore indexes) {
         if (requested.lastIndexedSnapshotId() == null) return Optional.empty();
         var previous = indexes.findIndex(requested.indexId()).orElse(null);
         if (previous == null || (long) requested.generation() != (long) previous.generation() + 1
                 || !Objects.equals(previous.lastIndexedSnapshotId(), requested.lastIndexedSnapshotId())) {
             throw new IllegalStateException("Retired Native predecessor observation changed");
         }
-        var owner = observeRetiredOwner(previous, validator);
+        var proof = retiredSourceProof(previous);
         if (indexes.findActiveIndexGeneration(requested.indexId()).isPresent()
                 || indexes.findIndex(requested.indexId()).filter(previous::equals).isEmpty()) {
             throw new IllegalStateException("Retired Native predecessor observation changed");
         }
-        return Optional.of(requireOwnerReplacement(owner,
+        return Optional.of(requireReplacementProof(proof,
                 requested.lastIndexedSnapshotId().equals(requested.buildSnapshotId())));
     }
 
-    private static NativeIndexReplacementSource requireOwnerReplacement(NativeSourceOwnerObservation owner,
-            boolean sameSnapshot) {
-        if (owner.state() == NativeSourceOwnerObservation.State.CHANGED) {
-            throw new GenerationSourceUnqualifiedException(
-                    "Original Native publication source incarnation changed; explicit rebuild required");
-        }
-        var identity = sameSnapshot ? owner.selectedIdentity() : owner.identity();
+    private static NativeIndexReplacementSource requireReplacementProof(
+            Optional<NativeSourceIdentity> proof, boolean sameSnapshot) {
         var kind = sameSnapshot ? NativeIndexReplacementSource.Kind.SELECTED_SNAPSHOT
                 : NativeIndexReplacementSource.Kind.PHYSICAL_OWNER;
-        return new NativeIndexReplacementSource(kind, identity.orElseThrow(() -> new IllegalStateException(
-                "Original Native publication has no retained owner proof; explicit rebuild required")));
+        return new NativeIndexReplacementSource(kind, proof.orElseThrow(() -> new IllegalStateException(
+                "Original Native publication has no physical owner proof; explicit rebuild required")));
     }
 
-    private NativeSourceOwnerObservation observeRetiredOwner(
-            IndexDescriptor descriptor, ArtifactSnapshotPinValidator validator) {
-        if (!isRetiredPredecessor(descriptor)) return NativeSourceOwnerObservation.unavailable();
-        // The retired projection supplies no query or artifact admission. Its
-        // predecessor is the exact canonical published job and retained pin.
-        return observeOwner(matchingPublication(descriptor, descriptor.generation(),
-                descriptor.lastIndexedSnapshotId()), validator);
+    private Optional<NativeSourceIdentity> retiredSourceProof(IndexDescriptor descriptor) {
+        if (!isRetiredPredecessor(descriptor)) return Optional.empty();
+        // The retired projection supplies no read/reuse authority. The immutable
+        // original publication can prove an owner for a fresh independently pinned build.
+        return matchingPublication(descriptor, descriptor.generation(), descriptor.lastIndexedSnapshotId())
+                .flatMap(NativeIndexPublicationSource::sourceIdentity);
     }
 
     private static boolean isRetiredPredecessor(IndexDescriptor descriptor) {
@@ -108,23 +91,10 @@ final class NativeIndexPublicationSource {
                 && descriptor.lastIndexedSnapshotId().equals(descriptor.buildSnapshotId());
     }
 
-    private static NativeSourceOwnerObservation observeOwner(
-            Optional<OriginalPublication> original, ArtifactSnapshotPinValidator validator) {
-        var publication = original.orElse(null);
-        if (publication == null) return NativeSourceOwnerObservation.unavailable();
-        var selected = publication.identity();
-        if (selected.isEmpty()) return NativeSourceOwnerObservation.unavailable();
-        if (SnapshotGenerationSplitPlanner.EMPTY_SNAPSHOT.equals(publication.manifest().sourceSnapshot())) {
-            // A logical EMPTY source has no historical snapshot to select again.
-            return NativeSourceOwnerObservation.qualified(selected.orElseThrow(), selected.orElseThrow());
-        }
-        return validator.retainedOwner(publication.job());
-    }
-
-    private record OriginalPublication(GenerationManifest manifest, GenerationJob job) {
-        Optional<String> identity() {
-            return manifest.dependencySet().selectedSourceIdentity(manifest.sourceId(), manifest.sourceSnapshot());
-        }
+    private static Optional<NativeSourceIdentity> sourceIdentity(GenerationManifest publication) {
+        return publication.dependencySet().nativeSourceIdentity(publication.sourceId(), publication.sourceSnapshot())
+                .filter(proof -> !SnapshotGenerationSplitPlanner.EMPTY_SNAPSHOT.equals(publication.sourceSnapshot())
+                        || proof.selectedIdentity().equals(proof.ownerIdentity()));
     }
 
     private static boolean matchesJob(GenerationManifest publication, GenerationJob job) {
@@ -184,7 +154,7 @@ final class NativeIndexPublicationSource {
      * damaged index projection may still permit a fresh build from the same
      * source. Coverage/pruning must separately verify every artifact field.
      */
-    private Optional<OriginalPublication> matchingPublication(
+    private Optional<GenerationManifest> matchingPublication(
             IndexDescriptor descriptor, IndexGenerationManifest active) {
         if (!descriptor.indexId().equals(active.indexId())
                 || !active.sourceSnapshot().equals(descriptor.lastIndexedSnapshotId())
@@ -195,7 +165,7 @@ final class NativeIndexPublicationSource {
         return matchingPublication(descriptor, active.generation(), active.sourceSnapshot());
     }
 
-    private Optional<OriginalPublication> matchingPublication(
+    private Optional<GenerationManifest> matchingPublication(
             IndexDescriptor descriptor, int generation, String snapshot) {
         if (!descriptor.indexType().requiresNativeArtifact()) return Optional.empty();
         return jobs.findPublishedGeneration(
@@ -203,7 +173,7 @@ final class NativeIndexPublicationSource {
                 .filter(publication -> matches(descriptor, generation, snapshot, publication))
                 .flatMap(publication -> jobs.findJob(publication.tenantId(), publication.jobId())
                         .filter(job -> matchesJob(publication, job))
-                        .map(job -> new OriginalPublication(publication, job)));
+                        .map(job -> publication));
     }
 
     private static boolean matches(IndexDescriptor descriptor, int generation, String snapshot,

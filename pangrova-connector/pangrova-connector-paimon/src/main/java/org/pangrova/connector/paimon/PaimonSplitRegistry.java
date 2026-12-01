@@ -111,7 +111,7 @@ public final class PaimonSplitRegistry implements AutoCloseable {
             if (selected.pushedLimit() == selector.pushedLimit()) return binding;
             return new ConnectorReadSelection(selected.withLimit(selector.pushedLimit()), binding.declaration(),
                     binding.statistics(), binding.state(), binding.snapshotId(), binding.sourceIdentity(),
-                    binding.schemaIdentity(), binding.statisticsVersion());
+                    binding.schemaIdentity(), binding.statisticsVersion(), binding.physicalOwner());
         }
     }
 

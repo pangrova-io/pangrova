@@ -409,12 +409,14 @@ public final class IndexAwareSplitFetcher implements org.pangrova.coordinator.qu
 
     private static boolean supportsSnapshotRead(ConnectorReadSelection selected) {
         return selected != null && selected.state() == ReadSnapshotState.SNAPSHOT
-                && selected.schemaIdentity().isPresent() && selected.handle().incrementalRange().isEmpty();
+                && selected.schemaIdentity().isPresent() && selected.physicalOwner().isPresent()
+                && selected.handle().incrementalRange().isEmpty();
     }
 
     private static boolean sameSelectedSource(ConnectorReadSelection first, ConnectorReadSelection other) {
         return supportsSnapshotRead(other) && first.snapshotId().equals(other.snapshotId())
                 && first.sourceIdentity().equals(other.sourceIdentity())
-                && first.schemaIdentity().equals(other.schemaIdentity());
+                && first.schemaIdentity().equals(other.schemaIdentity())
+                && first.physicalOwner().equals(other.physicalOwner());
     }
 }

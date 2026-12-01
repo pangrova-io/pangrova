@@ -87,7 +87,9 @@ final class LiveFullTextProducer {
                 || binding.schemaIdentity().isEmpty() || binding.snapshotId().isEmpty()
                 || binding.handle().incrementalRange().isPresent()
                 || !Long.toString(binding.snapshotId().getAsLong()).equals(intent.sourceSnapshot())
-                || !binding.sourceIdentity().equals(intent.selectedSourceIdentity())) {
+                || !binding.sourceIdentity().equals(intent.sourceProof().selectedIdentity())
+                || binding.physicalOwner().filter(owner ->
+                        owner.identity().equals(intent.sourceProof().ownerIdentity())).isEmpty()) {
             return Optional.empty();
         }
         Long requestedSnapshot = context.snapshotOverrides().get(source.qualifiedName());

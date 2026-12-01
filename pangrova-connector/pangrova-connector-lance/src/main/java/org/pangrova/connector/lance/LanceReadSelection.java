@@ -25,7 +25,7 @@ final class LanceReadSelection {
                 statistics(evidence),
                 empty ? ReadSnapshotState.EMPTY : ReadSnapshotState.SNAPSHOT,
                 empty ? OptionalLong.empty() : OptionalLong.of(selected.version()),
-                evidence.sourceIdentity(), Optional.empty(), Optional.of(version(selected)));
+                evidence.sourceIdentity(), Optional.empty(), Optional.of(version(selected)), Optional.empty());
     }
 
     static void requireSame(LanceSnapshotResolver.Selection evidence, ConnectorReadSelection binding) {

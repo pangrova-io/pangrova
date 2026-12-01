@@ -8,6 +8,7 @@ import org.pangrova.generation.api.job.GenerationJob;
 import org.pangrova.generation.api.enums.GenerationJobState;
 import org.pangrova.generation.api.page.GenerationPage;
 import org.pangrova.generation.api.dependency.GenerationDependencySet;
+import org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity;
 import org.pangrova.generation.api.enums.GenerationEmptyPartitionPolicy;
 import org.pangrova.generation.api.enums.GenerationExecutionKind;
 import org.pangrova.planner.generation.GenerationPlan;
@@ -33,8 +34,8 @@ record DurableIndexBuildSubmission(
         String sourceId = String.join(".",
                 definition.table().catalog(), definition.table().schema(),
                 definition.table().table());
-        GenerationDependencySet dependencies = GenerationDependencySet.selectedSourceSnapshot(
-                sourceId, definition.descriptor().buildSnapshotId(), definition.selectedSourceIdentity());
+        GenerationDependencySet dependencies = GenerationDependencySet.nativeSourceSnapshot(
+                sourceId, definition.descriptor().buildSnapshotId(), definition.sourceProof());
         ArtifactWriteBinding output = outputBinding(
                 definition, sourceId, dependencies);
         OperatorBinding binding = OperatorBinding.newBuilder()
@@ -127,7 +128,7 @@ record DurableIndexBuildSubmission(
             String jobId,
             IndexDescriptor descriptor,
             QualifiedTableName table,
-            String selectedSourceIdentity,
+            NativeSourceIdentity sourceProof,
             GenerationPlan plan,
             String artifactType,
             List<NamedValue> buildProperties,

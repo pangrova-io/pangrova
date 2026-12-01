@@ -1,6 +1,7 @@
 package org.pangrova.execution.stage.binding;
 
 import org.pangrova.protocol.v2.CapabilityRef;
+import org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity;
 import org.pangrova.protocol.v2.NamedValue;
 
 import java.util.List;
@@ -20,7 +21,7 @@ public record RetrievalGenerationIntent(
         String generation,
         String sourceId,
         String sourceSnapshot,
-        String selectedSourceIdentity,
+        NativeSourceIdentity sourceProof,
         CapabilityRef capability,
         List<NamedValue> invocationOptions,
         int candidateLimit) {
@@ -33,7 +34,7 @@ public record RetrievalGenerationIntent(
         requireText(generation, "generation");
         requireText(sourceId, "sourceId");
         requireText(sourceSnapshot, "sourceSnapshot");
-        requireText(selectedSourceIdentity, "selectedSourceIdentity");
+        java.util.Objects.requireNonNull(sourceProof, "sourceProof");
         if (capability == null || capability.getCapabilityId().isBlank()
                 || capability.getSemanticVersion().isBlank()
                 || capability.getSignatureSha256().size() != 32) {

@@ -376,23 +376,23 @@ class LancePublishedSchemaEvolutionAuthorityTest {
         var legacy = new ConnectorReadSelection(historical.handle(), historical.declaration(),
                 new TableStatistics(historicalStats.rowCount(), -1, -1, Map.of()),
                 historical.state(), historical.snapshotId(), historical.sourceIdentity(),
-                historical.schemaIdentity(), historical.statisticsVersion());
+                historical.schemaIdentity(), historical.statisticsVersion(), Optional.empty());
         metadata.validateReadBinding(session, legacy);
         var wrongCount = new ConnectorReadSelection(historical.handle(), historical.declaration(),
                 new TableStatistics(historicalStats.rowCount(), -1, historicalStats.sourceWorkUnits() + 1, Map.of()),
                 historical.state(), historical.snapshotId(), historical.sourceIdentity(),
-                historical.schemaIdentity(), historical.statisticsVersion());
+                historical.schemaIdentity(), historical.statisticsVersion(), Optional.empty());
         assertThatThrownBy(() -> metadata.validateReadBinding(session, wrongCount))
                 .hasMessageContaining("declaration differs");
         var wrongStats = new TableStatistics(historical.statistics().rowCount() + 1, -1, -1, Map.of());
         var inconsistent = new ConnectorReadSelection(historical.handle(), historical.declaration(),
                 wrongStats, historical.state(), historical.snapshotId(), historical.sourceIdentity(),
-                historical.schemaIdentity(), historical.statisticsVersion());
+                historical.schemaIdentity(), historical.statisticsVersion(), Optional.empty());
         assertThatThrownBy(() -> metadata.validateReadBinding(session, inconsistent))
                 .hasMessageContaining("declaration differs");
         var wrongVersion = new ConnectorReadSelection(historical.handle(), historical.declaration(),
                 historical.statistics(), historical.state(), latest.snapshotId(), historical.sourceIdentity(),
-                historical.schemaIdentity(), latest.statisticsVersion());
+                historical.schemaIdentity(), latest.statisticsVersion(), Optional.empty());
         assertThatThrownBy(() -> metadata.validateReadBinding(session, wrongVersion))
                 .hasMessageContaining("declaration differs");
     }

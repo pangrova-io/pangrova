@@ -15,6 +15,7 @@ import org.pangrova.connector.paimon.scan.PaimonReadSchema;
 import org.pangrova.connector.paimon.type.PaimonTypeMapper;
 import org.pangrova.connector.api.exception.ConnectorException;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
@@ -54,6 +55,9 @@ final class PaimonReadBinder {
         var statistics = snapshot != null && selector.incrementalRange().isPresent()
                 ? TableStatistics.UNKNOWN : PaimonTableStatisticsReader.build(table, snapshot, schema.rowType());
         validateSelected(table, bound);
+        var physicalOwner = "main".equals(table.snapshotManager().branch()) && selector.incrementalRange().isEmpty()
+                ? Optional.of(new PhysicalSourceOwner(identity(table, null)))
+                : Optional.<PhysicalSourceOwner>empty();
         return new ConnectorReadSelection(bound, declaration, statistics,
                 snapshot == null ? ReadSnapshotState.EMPTY
                         : ReadSnapshotState.SNAPSHOT,
@@ -65,7 +69,7 @@ final class PaimonReadBinder {
                         org.pangrova.connector.api.enums.FieldIdStability
                                 .SELECTED_SOURCE)),
                 selector.snapshotId().isEmpty() && selector.incrementalRange().isEmpty()
-                        ? Optional.of(version(table, snapshot)) : Optional.empty());
+                        ? Optional.of(version(table, snapshot)) : Optional.empty(), physicalOwner);
     }
 
     static TableVersionToken version(FileStoreTable table, Snapshot snapshot) {
@@ -83,6 +87,10 @@ final class PaimonReadBinder {
                 ? null : selectedSnapshot(table, handle);
         if (!binding.sourceIdentity().equals(identity(table, snapshot))) {
             throw new IllegalStateException("Selected source identity changed");
+        }
+        if (binding.physicalOwner().filter(owner -> !"main".equals(table.snapshotManager().branch())
+                || !owner.identity().equals(identity(table, null))).isPresent()) {
+            throw new IllegalStateException("Selected physical source owner changed");
         }
     }
 

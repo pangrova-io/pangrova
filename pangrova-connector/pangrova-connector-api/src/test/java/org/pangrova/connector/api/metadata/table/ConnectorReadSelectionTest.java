@@ -8,6 +8,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.OptionalLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -76,21 +77,53 @@ class ConnectorReadSelectionTest {
                 "allocator", List.of(field), FieldIdStability.SELECTED_SOURCE);
         assertThatThrownBy(() -> new ConnectorReadSelection(handle, declaration, TableStatistics.UNKNOWN,
                 ReadSnapshotState.SNAPSHOT, OptionalLong.of(1), "source",
-                java.util.Optional.of(evidence), java.util.Optional.empty())).isInstanceOf(IllegalArgumentException.class);
+                java.util.Optional.of(evidence), java.util.Optional.empty(), Optional.empty())).isInstanceOf(IllegalArgumentException.class);
         var metadata = new ConnectorTableMetadata(new SchemaTableName("db", "table"),
                 List.of("email"), List.of(field), Map.of());
         var unavailable = new ConnectorTableReadMetadata(metadata,
                 TableDeclarationEvidence.UNAVAILABLE);
         assertThatThrownBy(() -> new ConnectorReadSelection(handle, unavailable, TableStatistics.UNKNOWN,
                 ReadSnapshotState.SNAPSHOT, OptionalLong.of(1), "source",
-                java.util.Optional.of(evidence), java.util.Optional.empty())).isInstanceOf(IllegalArgumentException.class);
+                java.util.Optional.of(evidence), java.util.Optional.empty(), Optional.empty())).isInstanceOf(IllegalArgumentException.class);
         var exact = new ConnectorTableReadMetadata(metadata, TableDeclarationEvidence.EXACT);
         assertThatThrownBy(() -> new ConnectorReadSelection(handle, exact, TableStatistics.UNKNOWN,
                 ReadSnapshotState.UNVERSIONED, OptionalLong.empty(), "",
-                java.util.Optional.of(evidence), java.util.Optional.empty())).isInstanceOf(IllegalArgumentException.class);
+                java.util.Optional.of(evidence), java.util.Optional.empty(), Optional.empty())).isInstanceOf(IllegalArgumentException.class);
         assertThat(new ConnectorReadSelection(handle, exact, TableStatistics.UNKNOWN,
                 ReadSnapshotState.SNAPSHOT, OptionalLong.of(1), "source",
-                java.util.Optional.of(evidence), java.util.Optional.empty()).schemaIdentity()).containsSame(evidence);
+                java.util.Optional.of(evidence), java.util.Optional.empty(), Optional.empty()).schemaIdentity()).containsSame(evidence);
+    }
+
+    @Test
+    void physicalOwnerRequiresCompleteExactReadAndEmptyOwnerEquality() {
+        var field = new ConnectorTableMetadata.Column("email",
+                org.pangrova.types.enums.PangrovaType.VARCHAR, java.util.OptionalInt.of(0));
+        var schema = new ConnectorReadSchemaIdentity(new TableIdentity("FORMAT", "owner", "location", "schema"),
+                "allocator", List.of(field), FieldIdStability.SELECTED_SOURCE);
+        var exact = new ConnectorTableReadMetadata(new ConnectorTableMetadata(new SchemaTableName("db", "table"),
+                List.of("email"), List.of(field), Map.of()), TableDeclarationEvidence.EXACT);
+        var owner = new PhysicalSourceOwner("a".repeat(64));
+        assertThat(new ConnectorReadSelection(handle, exact, TableStatistics.UNKNOWN, ReadSnapshotState.SNAPSHOT,
+                OptionalLong.of(1), "selected-source", Optional.of(schema), Optional.empty(),
+                Optional.of(owner)).physicalOwner()).contains(owner);
+        assertThatThrownBy(() -> new ConnectorReadSelection(handle, exact, TableStatistics.UNKNOWN,
+                ReadSnapshotState.SNAPSHOT, OptionalLong.of(1), "selected-source", Optional.empty(),
+                Optional.empty(), Optional.of(owner))).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new ConnectorReadSelection(handle, exact, TableStatistics.UNKNOWN,
+                ReadSnapshotState.METADATA, OptionalLong.empty(), "selected-source", Optional.of(schema),
+                Optional.empty(), Optional.of(owner))).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new ConnectorReadSelection(handle, exact, TableStatistics.UNKNOWN,
+                ReadSnapshotState.UNVERSIONED, OptionalLong.empty(), "", Optional.of(schema),
+                Optional.empty(), Optional.of(owner))).isInstanceOf(IllegalArgumentException.class);
+        var empty = new TableStatistics(0, 0, 0, Map.of());
+        assertThat(new ConnectorReadSelection(handle, exact, empty, ReadSnapshotState.EMPTY,
+                OptionalLong.empty(), owner.identity(), Optional.of(schema), Optional.empty(),
+                Optional.of(owner)).physicalOwner()).contains(owner);
+        assertThatThrownBy(() -> new ConnectorReadSelection(handle, exact, empty, ReadSnapshotState.EMPTY,
+                OptionalLong.empty(), "other", Optional.of(schema), Optional.empty(),
+                Optional.of(owner))).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new PhysicalSourceOwner("not-a-canonical-owner"))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test
@@ -103,7 +136,7 @@ class ConnectorReadSelectionTest {
     private ConnectorReadSelection binding(ReadSnapshotState state, OptionalLong snapshot,
             TableStatistics statistics, String evidence) {
         return new ConnectorReadSelection(handle, declaration, statistics, state, snapshot, evidence,
-                java.util.Optional.empty(), java.util.Optional.empty());
+                java.util.Optional.empty(), java.util.Optional.empty(), Optional.empty());
     }
 
     private record SelectedHandle(String identity) implements ConnectorTableHandle {}

@@ -291,6 +291,34 @@ TEST(RetrievalFusionTest, RejectsDuplicateKeyWithinSource) {
       std::invalid_argument);
 }
 
+TEST(RetrievalFusionTest, DuplicateValidationSpansNonadjacentRanksAndEverySource) {
+  std::vector<SourceConfig> sources;
+  std::vector<Candidate> candidates;
+  // The component's caller-supplied fan-in is not restricted to a machine
+  // word. A source ordinal is a structural identity, not a bit shift.
+  for (size_t source = 0; source < 80; ++source) {
+    const auto name = "source-" + std::to_string(source);
+    sources.push_back({name, ScoreDirection::kHigherIsBetter, 1.0});
+    candidates.push_back({"shared", name, 10.0, candidates.size()});
+    candidates.push_back({"other-" + name, name, 5.0, candidates.size()});
+  }
+  ASSERT_EQ(RetrievalFusion::rrf(candidates, sources, 60, 100,
+      candidates.size(), sources.size()).size(), 81);
+  ASSERT_EQ(RetrievalFusion::linear(candidates, sources, 100,
+      candidates.size(), sources.size()).size(), 81);
+
+  // Each selected source can repeat a key after other ranks and other sources
+  // have been interleaved in the input; neither merge may emit partial output.
+  for (const auto& source : sources) {
+    auto duplicate = candidates;
+    duplicate.push_back({"shared", source.source_id, -10.0, duplicate.size()});
+    EXPECT_THROW(RetrievalFusion::rrf(duplicate, sources, 60, 1,
+        duplicate.size(), sources.size()), std::invalid_argument);
+    EXPECT_THROW(RetrievalFusion::linear(duplicate, sources, 1,
+        duplicate.size(), sources.size()), std::invalid_argument);
+  }
+}
+
 TEST(RetrievalFusionTest, RejectsUnknownSourceAndNonFiniteScore) {
   EXPECT_THROW(
       RetrievalFusion::rrf(

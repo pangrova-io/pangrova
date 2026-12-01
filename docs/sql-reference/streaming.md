@@ -447,7 +447,13 @@ object. Physical generations are retained until reader pins and GC allow
 collection. Query scans hold reader leases until physical query drain. Incremental
 refresh attempts independently pin their base generation. Renewal and release use
 both the reader kind and its ID, even when a query and a refresh attempt share the
-same UUID. GC checks all unexpired readers before deleting a generation.
+same UUID. GC checks unexpired query readers and every surviving refresh-attempt
+reader before collecting a base generation. An expired refresh lease is not a
+physical drain receipt. Ambiguous execution retains original source holds and
+the base reader; ordinary automatic source-pin recovery does not release them
+from elapsed time or logical terminal state. Unresolved crash leftovers may
+therefore retain storage until the exact original acquisition/drain lifecycle
+is qualified. Healthy synchronous release remains unchanged.
 
 The dropped name keeps a durable tombstone, and creating the same
 name again starts a new incarnation at definition revision 1 instead of

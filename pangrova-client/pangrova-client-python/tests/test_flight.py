@@ -11,7 +11,7 @@ import unittest
 import pyarrow as pa
 import pyarrow.flight as flight
 
-from pangrova import Client, PangrovaError, ProtocolError, QueryError, ResultEndpoint
+from pangrova import CatalogCollectionLimits, Client, PangrovaError, ProtocolError, QueryError, ResultEndpoint
 from test_client import CoordinatorFixture, coordinator
 
 
@@ -468,8 +468,9 @@ class FlightTest(unittest.TestCase):
                         client.describe_table_extended(ns, "sample")
             self.assertEqual(requests, ['DESCRIBE TABLE "lake"."raw"."sample"'] +
                 ['DESCRIBE TABLE "lake"."raw"."sample" EXTENDED'] * 6)
-            # Invalid result schemas are rejected before EOF and abandon their managed query.
-            self.assertEqual(len(cancelled), 2)
+            # Both invalid schemas and invalid rows fail during streaming,
+            # deliberately abandoning their current managed query before EOF.
+            self.assertEqual(len(cancelled), 4)
 
     def test_catalog_metadata_uses_sql_and_real_flight(self):
         fixture = CoordinatorFixture()
@@ -483,6 +484,161 @@ class FlightTest(unittest.TestCase):
                 self.assertEqual(client.list_tables(("warehouse", "analytics")),
                                  [(("warehouse", "analytics"), "first"), (("warehouse", "analytics"), "second")])
         self.assertEqual(fixture.requests[0][3]["query"], 'SHOW TABLES IN "warehouse"."analytics"')
+
+
+class CatalogCursorTest(unittest.TestCase):
+    def test_large_sparse_metadata_stream_and_bounded_list(self):
+        fixture = CoordinatorFixture()
+        with result_server() as server:
+            schema = pa.schema([("table_name", pa.string())])
+            batches = [pa.record_batch([pa.array(
+                [f"wanted-{page}"] + [f"ordinary-{page}-{i}" for i in range(1023)])], schema=schema)
+                for page in range(16)]
+            cancels = []
+
+            def response(method, path, body):
+                if path == "/v1/query/submit":
+                    server.schema, server.batches = schema, batches
+                    server.eof.clear()
+                    return 200, fixture.receipt(body)
+                if path.endswith("/cancel"):
+                    cancels.append(path)
+                    return 202, {"query_id": fixture.query_id, "cancelled": True, "outcome": "CANCEL_ACCEPTED"}
+                return 200, streaming_status(fixture, server)
+
+            fixture.override = response
+            ns = ("lake", "raw")
+            with coordinator(fixture) as url, Client(url, allow_insecure=True, max_batch_rows=1024) as client:
+                with client.iter_tables(ns, table_pattern="wanted-%") as rows:
+                    self.assertEqual(list(rows), [(ns, f"wanted-{page}") for page in range(16)])
+                with self.assertRaisesRegex(PangrovaError, "collection limit exceeded"):
+                    client.list_tables(ns, limits=CatalogCollectionLimits(max_rows=3))
+                with self.assertRaisesRegex(PangrovaError, "collection limit exceeded"):
+                    client.list_tables(ns, limits=CatalogCollectionLimits(max_bytes=1))
+                self.assertEqual(client._streams, set())
+            self.assertEqual(len(server.tickets), 3)
+            self.assertEqual(len(cancels), 2)
+
+    def test_catalog_wide_scan_waits_for_physical_drain_before_next_query(self):
+        fixture = CoordinatorFixture()
+        with result_server() as server:
+            events = []
+            active = {"query": None, "drained": True}
+            expected = {
+                'SHOW SCHEMAS IN "lake"': {"schema_name": ["z", "a", "a"]},
+                'SHOW TABLES IN "lake"."z"': {"table_name": ["z1"]},
+                'SHOW TABLES IN "lake"."a"': {"table_name": ["a1"]},
+            }
+
+            def response(method, path, body):
+                if path == "/v1/query/submit":
+                    if not active["drained"]:
+                        return 409, {"message": "fixture has one execution slot"}
+                    sql = body["query"]
+                    events.append(("submit", sql))
+                    active.update(query=sql, drained=False)
+                    batch = pa.record_batch(expected[sql])
+                    server.schema, server.batches = batch.schema, [batch]
+                    server.eof.clear()
+                    return 200, fixture.receipt(body)
+                status = streaming_status(fixture, server)
+                if server.eof.is_set() and "until=DRAINED" in path:
+                    active["drained"] = True
+                    events.append(("drain", active["query"]))
+                    status["version"] = 3
+                status["drained"] = active["drained"]
+                return 200, status
+
+            fixture.override = response
+            with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
+                with client.iter_tables(("lake",)) as rows:
+                    self.assertEqual(list(rows), [(("lake", "z"), "z1"), (("lake", "a"), "a1")])
+                self.assertEqual(client._streams, set())
+            self.assertEqual(events, [(kind, sql) for sql in expected for kind in ("submit", "drain")])
+
+    def test_schema_manifest_limits_do_not_submit_table_queries(self):
+        fixture = CoordinatorFixture()
+        with result_server() as server:
+            submissions = []
+            cancels = []
+            def response(method, path, body):
+                if path == "/v1/query/submit":
+                    submissions.append(body["query"])
+                    batch = pa.record_batch({"schema_name": ["first", "第二"]})
+                    server.schema, server.batches = batch.schema, [batch]
+                    server.eof.clear()
+                    return 200, fixture.receipt(body)
+                if path.endswith("/cancel"):
+                    cancels.append(path)
+                    return 202, {"query_id": fixture.query_id, "cancelled": True, "outcome": "CANCEL_ACCEPTED"}
+                return 200, streaming_status(fixture, server)
+
+            fixture.override = response
+            with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
+                for bounds in ({"max_schemas": 1}, {"max_schema_bytes": 5}):
+                    with self.assertRaisesRegex(PangrovaError, "schema manifest limit exceeded"):
+                        with client.iter_tables(("lake",), **bounds) as rows:
+                            next(rows)
+                self.assertEqual(client._streams, set())
+            self.assertEqual(submissions, ['SHOW SCHEMAS IN "lake"'] * 2)
+            self.assertEqual(len(cancels), 2)
+
+    def test_early_catalog_close_cancels_once_and_uncertain_cancel_is_visible(self):
+        for cancel in ((202, True, "CANCEL_ACCEPTED"), (404, False, "NOT_FOUND")):
+            with self.subTest(cancel=cancel):
+                fixture = CoordinatorFixture()
+                server = PausedProducerFlightFixture()
+                try:
+                    schema = pa.schema([("table_name", pa.string())])
+                    server.schema = schema
+                    server.batches = [pa.record_batch([pa.array(["first"])], schema=schema),
+                                      pa.record_batch([pa.array(["second"])], schema=schema)]
+                    attempts = []
+
+                    def response(method, path, body):
+                        if path == "/v1/query/submit":
+                            return 200, fixture.receipt(body)
+                        if path.endswith("/cancel"):
+                            attempts.append(path)
+                            status, accepted, outcome = cancel
+                            return status, {"query_id": fixture.query_id, "cancelled": accepted, "outcome": outcome}
+                        if path.endswith("/receipt-recovery"):
+                            return 404, {"error_code": "NOT_FOUND", "message": "No retained fixture receipt"}
+                        return 200, streaming_status(fixture, server)
+
+                    fixture.override = response
+                    with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
+                        rows = client.iter_tables(("lake", "raw"))
+                        self.assertEqual(next(rows), (("lake", "raw"), "first"))
+                        self.assertTrue(server.waiting.wait(2))
+                        if cancel[0] == 202:
+                            rows.close()
+                        else:
+                            with self.assertRaisesRegex(PangrovaError, "cancellation was not confirmed"):
+                                rows.close()
+                        rows.close()
+                        self.assertEqual(client._streams, set())
+                        self.assertTrue(server.cancelled.wait(2))
+                    self.assertEqual(len(attempts), 1)
+                    self.assertFalse(server.eof.is_set())
+                finally:
+                    server.release.set()
+                    server.shutdown()
+
+    def test_abandoned_unopened_or_expired_catalog_cursor_issues_no_request(self):
+        fixture = CoordinatorFixture()
+        with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
+            with client.iter_catalogs():
+                pass
+            with client.iter_tables(("lake", "raw"), schema_pattern="another") as rows:
+                self.assertEqual(list(rows), [])
+            with client.iter_catalogs(timeout=0.01) as rows:
+                sleep(0.03)
+                with self.assertRaises(TimeoutError):
+                    next(rows)
+            with self.assertRaises(ValueError):
+                client.iter_tables(("lake",), max_schemas=4097)
+        self.assertEqual(fixture.requests, [])
 
 
 class CloseFailure(RuntimeError):

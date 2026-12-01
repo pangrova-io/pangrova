@@ -378,20 +378,29 @@ of the same physical source. Unknown ownership, missing exact evidence and a
 changed incarnation require explicit authorized rebuild; maintenance does
 not adopt a same-name replacement table or release old ownership.
 
-A Native build captures the exact connector-selected source identity after
-binding the retained snapshot and schema. Its canonical generation dependency
-set carries both the primary FQN/snapshot and the distinct selected-source
-identity. The existing dependency digest follows the job, dispatch and
-publication. Status compares the complete immutable artifact publication to
-the ACTIVE index manifest before comparing this source identity and counting
-validated source allocations; a snapshot-only publication cannot prove
-incarnation or current coverage. This does not establish Worker physical
-artifact health or ANN recall.
+A Native build captures the selected snapshot, schema and physical source
+owner from one exact connector selection and revalidates that owner against
+the connector before pinning, after pinning and after enumerating inputs.
+The canonical generation dependency set includes SOURCE_SNAPSHOT,
+SOURCE_SELECTION and SOURCE_OWNER; the same digest follows the job, dispatch,
+publication and query dependency comparison. The physical owner is distinct
+from the selected source hash and identifies the connector-observed table
+incarnation and location; admission separately revalidates the catalog
+deployment. Neither proof is inferred from a table name or snapshot number.
+A publication missing the complete source proof cannot establish ownership or
+admit retrieval. Status separately verifies the immutable artifact publication
+and ACTIVE index manifest before counting source allocations; source authority
+alone is not evidence of Worker artifact health or ANN recall.
 
 A READY Native generation whose source snapshot and validated source inventory
 are unchanged does not schedule a replacement on repeated consistency cycles.
-Forward commits still use connector lineage and file deltas, falling back to a
-complete replacement only when the predicted target inventory differs.
+An exact original published job and manifest establish the owner of a future
+full replacement even after retirement and legitimate expiry of the original
+snapshot. The selected target must still have the same physical owner and
+acquire an independent live pin. This does not authorize reading or reusing old
+artifacts, releasing old ownership or adopting a different table incarnation.
+An original publication lacking the owner proof requires explicit authorized
+rebuild.
 
 ## Query flow
 

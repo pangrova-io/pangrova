@@ -81,8 +81,8 @@ final class MaterializationRetainedReadHoldFixture {
                 .containsOnly(MaterializationRetainedReadHoldStore.State.HELD);
         assertThat(retainedBefore.pin().pinOwner()).isNotEqualTo(prior.pinOwner());
 
-        // Existing ordinary settlement may remove legacy readers/pins, but the exact
-        // new role owners and the original physical base must survive even after expiry.
+        // A timeout does not authorize ordinary source release. The original role
+        // owners and the original physical base must also survive expiry.
         var repository = new JdbcMaterializationRepository(fixture.db());
         assertThat(new JdbcExecutionAnchorStore(fixture.db()).yield(anchor)).isTrue();
         assertThatThrownBy(() -> recovered.acquire(scope, Role.TARGET)).hasMessageContaining("begin retained read");
@@ -93,7 +93,10 @@ final class MaterializationRetainedReadHoldFixture {
         var sweeper = new SourcePinSweeper(repository, new CoordinatorSourceSnapshotPinner(fixture.registry()), () -> now);
         var report = sweeper.sweep(Duration.ZERO, 20);
         assertThat(report.failed()).isZero();
-        assertThat(report.released()).isGreaterThanOrEqualTo(1);
+        assertThat(report.released()).isZero();
+        assertThat(provider.resolveExactSnapshot(target).snapshotId()).isPresent();
+        // These three ordinary holds were acquired only by this isolated fixture.
+        provider.unpin(target);
         provider.unpin(before);
         provider.unpin(base);
         verifyLegacyReaderAndGc(fixture, repository, published, next, now);

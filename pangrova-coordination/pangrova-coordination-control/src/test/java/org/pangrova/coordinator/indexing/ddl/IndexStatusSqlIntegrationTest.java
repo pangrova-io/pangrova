@@ -37,6 +37,7 @@ import org.pangrova.coordinator.query.execution.dispatch.task.ShowIndexesTask;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
 import org.pangrova.generation.api.dependency.GenerationDependencySet;
+import org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity;
 import org.pangrova.generation.api.enums.GenerationEmptyPartitionPolicy;
 import org.pangrova.generation.api.enums.GenerationExecutionKind;
 import org.pangrova.generation.api.enums.GenerationJobState;
@@ -354,7 +355,7 @@ class IndexStatusSqlIntegrationTest {
                 var published = row(fixture.statusWithNative(nativeService), "native_empty");
                 assertThat(published.getString("state")).isEqualTo("READY");
                 assertThat(published.getString("current_snapshot_id")).isEqualTo("EMPTY");
-                assertThat(job.dependencySet().selectedSourceIdentity("cat.db.items",
+                assertThat(job.dependencySet().nativeSourceIdentity("cat.db.items",
                         job.sourceSnapshot())).isPresent();
                 assertCoverage(published, "EMPTY", 0, 0, 1.0);
                 assertThat(published.getRaw("published_source_objects")).isEqualTo(0L);
@@ -396,8 +397,9 @@ class IndexStatusSqlIntegrationTest {
                 assertThat(selected.state()).isEqualTo(org.pangrova.connector.api.enums.ReadSnapshotState.EMPTY);
                 String source = "cat.db.items";
                 String snapshot = SnapshotGenerationSplitPlanner.EMPTY_SNAPSHOT;
-                var dependencies = GenerationDependencySet.selectedSourceSnapshot(source, snapshot,
-                        selected.sourceIdentity());
+                var sourceProof = new NativeSourceIdentity(selected.sourceIdentity(),
+                        selected.physicalOwner().orElseThrow().identity());
+                var dependencies = GenerationDependencySet.nativeSourceSnapshot(source, snapshot, sourceProof);
                 String schema = IndexSchemaFingerprint.of(List.of("id"),
                         selected.schemaIdentity().orElseThrow().fields());
                 // Zero-page metadata publication has no physical artifact, Worker
@@ -415,14 +417,16 @@ class IndexStatusSqlIntegrationTest {
 
                 var descriptor = fixture.indexes.findIndex("exact-native").orElseThrow();
                 var sourceReader = new NativeIndexPublicationSource(jobs);
-                assertThat(sourceReader.selectedIdentity(descriptor, exact)).contains(selected.sourceIdentity());
-                assertThat(sourceReader.selectedIdentity(fixture.indexes.findIndex("snapshot-native").orElseThrow(),
+                assertThat(sourceReader.sourceProof(descriptor, exact)).contains(sourceProof);
+                assertThat(sourceReader.sourceProof(fixture.indexes.findIndex("snapshot-native").orElseThrow(),
                         legacy)).isEmpty();
                 var other = new IndexGenerationManifest(exact.indexId(), exact.sourceId(), exact.scalarSourceAuthority(), exact.generation(),
                         exact.sourceSnapshot(), exact.artifactType(), exact.format(), exact.objectCount(),
                         exact.rowCount(), exact.totalBytes(), "0".repeat(64),
                         exact.publicationEpoch(), exact.publishedAt());
-                assertThat(sourceReader.selectedIdentity(descriptor, other)).isEmpty();
+                // The correct source owner permits a fresh replacement only.
+                // Damage in the index projection is not a read or coverage proof.
+                assertThat(sourceReader.sourceProof(descriptor, other)).contains(sourceProof);
 
                 // The same EMPTY snapshot token and name do not prove a new
                 // incarnation is the source of this publication.
@@ -473,10 +477,10 @@ class IndexStatusSqlIntegrationTest {
         String jobId = "job-" + id;
         GenerationJob job;
         GenerationDispatchSpec dispatch;
-        if (dependencies.selectedSourceIdentity(source, snapshot).isPresent()) {
+        if (dependencies.nativeSourceIdentity(source, snapshot).isPresent()) {
             var submission = DurableIndexBuildSubmission.create(new DurableIndexBuildSubmission.Definition(
                     TENANT, "builder", jobId, descriptor, TABLE,
-                    dependencies.selectedSourceIdentity(source, snapshot).orElseThrow(), plan,
+                    dependencies.nativeSourceIdentity(source, snapshot).orElseThrow(), plan,
                     GenerationOutputTypeIds.TEXT_INDEX, List.of(), List.of(), "0",
                     fixture.directory.resolve(jobId).toUri().toString(), jobId, grant, now));
             job = submission.job();
@@ -484,9 +488,10 @@ class IndexStatusSqlIntegrationTest {
             var output = OperatorBindingSet.parseFrom(dispatch.stageGraph().requireStage(0).bindingSetBytes())
                     .getBindings(0).getOutputArtifact();
             assertThat(output.getDependenciesList()).extracting(value -> value.getKind())
-                    .containsExactly("SOURCE_SELECTION", "SOURCE_SNAPSHOT");
-            assertThat(output.getDependencies(0).getVersion())
-                    .isEqualTo(dependencies.selectedSourceIdentity(source, snapshot).orElseThrow());
+                    .containsExactly("SOURCE_OWNER", "SOURCE_SELECTION", "SOURCE_SNAPSHOT");
+            var proof = dependencies.nativeSourceIdentity(source, snapshot).orElseThrow();
+            assertThat(output.getDependencies(0).getVersion()).isEqualTo(proof.ownerIdentity());
+            assertThat(output.getDependencies(1).getVersion()).isEqualTo(proof.selectedIdentity());
             assertThat(job.dependencySet()).isEqualTo(dependencies);
         } else {
             job = new GenerationJob(TENANT, jobId, id, GenerationOutputTypeIds.TEXT_INDEX, "0", source,
@@ -698,7 +703,7 @@ class IndexStatusSqlIntegrationTest {
                         mapping.checksum(), 0, active.sourceSnapshot(), 0, now, 0));
             }
             boolean qualified = IndexGenerationFormat.EXACT_SCALAR_SOURCE_OWNER_WRITER.equals(writer);
-            String owner = caller.emptySelectedSourceIdentity("cat", selected).orElseThrow();
+            String owner = caller.validateSelectedSourceOwner("cat", selected).orElseThrow().identity();
             indexes.publishIndexGeneration(new IndexPublicationRequest(id, qualified ? selected.sourceIdentity() : id,
                     owner, 0, active.sourceSnapshot(), "BTREE", IndexGenerationFormat.currentScalar(),
                     count, now, now.plusSeconds(1)));

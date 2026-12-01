@@ -87,7 +87,8 @@ final class PaimonSystemReadBinder {
         var binding = new ConnectorReadSelection(pinned, declaration,
                 new TableStatistics(rows, -1, workUnits, java.util.Map.of()),
                 ReadSnapshotState.METADATA, OptionalLong.empty(),
-                pinned.sourceIdentity(), java.util.Optional.empty(), java.util.Optional.empty());
+                pinned.sourceIdentity(), java.util.Optional.empty(), java.util.Optional.empty(),
+                java.util.Optional.empty());
         if (selector.bound()) {
             validate(catalog, binding);
         }

@@ -14,6 +14,7 @@ import org.pangrova.indexing.build.DataFileInfo;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.indexing.api.descriptor.IndexSchemaFingerprint;
@@ -169,10 +170,13 @@ public final class ConnectorAccessorResolver implements CatalogIndexEvaluation {
         });
     }
 
-    /** Connector-derived canonical empty identity of the validated selected owner. */
-    public Optional<String> emptySelectedSourceIdentity(String catalogName, ConnectorReadSelection source) {
+    /** Revalidates the physical owner captured with this exact selected read. */
+    public Optional<PhysicalSourceOwner> validateSelectedSourceOwner(
+            String catalogName, ConnectorReadSelection source) {
+        if (source.physicalOwner().isEmpty()) return Optional.empty();
         ConnectorMetadata metadata = getMetadata(catalogName, source.declaration().metadata().table().schema());
-        return metadata.getIndexSupport().flatMap(support -> support.emptySelectedSourceIdentity(source));
+        return metadata.getIndexSupport().flatMap(support -> support.validateSelectedSourceOwner(source))
+                .filter(source.physicalOwner().orElseThrow()::equals);
     }
 
     /** Pairwise connector value proof; absence of proof cannot admit reusable artifacts. */
