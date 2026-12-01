@@ -31,7 +31,7 @@ class MaxwellJsonConverterTest {
                   "ts": 1700000000
                 }
                 """;
-        CdcEnvelope env = converter.deserialize(json.getBytes(StandardCharsets.UTF_8));
+        CdcEnvelope env = decodeOne(json.getBytes(StandardCharsets.UTF_8));
 
         assertThat(env.operation()).isEqualTo(CdcOperation.INSERT);
         assertThat(env.tableName()).isEqualTo("mydb.users");
@@ -40,7 +40,7 @@ class MaxwellJsonConverterTest {
         assertThat(env.after().get("id")).isEqualTo(1);
         assertThat(env.after().get("name")).isEqualTo("Alice");
         // Maxwell ts is in seconds
-        assertThat(env.eventTime()).isEqualTo(Instant.ofEpochSecond(1700000000L));
+        assertThat(env.eventTime()).contains(Instant.ofEpochSecond(1700000000L));
     }
 
     @Test
@@ -55,9 +55,10 @@ class MaxwellJsonConverterTest {
                   "ts": 1700000001
                 }
                 """;
-        CdcEnvelope env = converter.deserialize(json.getBytes(StandardCharsets.UTF_8));
+        CdcEnvelope env = decodeOne(json.getBytes(StandardCharsets.UTF_8));
 
         assertThat(env.operation()).isEqualTo(CdcOperation.UPDATE);
+        assertThat(env.before().get("id")).isEqualTo(1);
         assertThat(env.before().get("name")).isEqualTo("Alice");
         assertThat(env.after().get("name")).isEqualTo("Bob");
     }
@@ -73,7 +74,7 @@ class MaxwellJsonConverterTest {
                   "ts": 1700000002
                 }
                 """;
-        CdcEnvelope env = converter.deserialize(json.getBytes(StandardCharsets.UTF_8));
+        CdcEnvelope env = decodeOne(json.getBytes(StandardCharsets.UTF_8));
 
         assertThat(env.operation()).isEqualTo(CdcOperation.DELETE);
         assertThat(env.before()).isNotNull();
@@ -91,7 +92,7 @@ class MaxwellJsonConverterTest {
                   "ts": 1700000000
                 }
                 """;
-        assertThatThrownBy(() -> converter.deserialize(json.getBytes(StandardCharsets.UTF_8)))
+        assertThatThrownBy(() -> decodeOne(json.getBytes(StandardCharsets.UTF_8)))
                 .isInstanceOf(CdcRecordConversionException.class)
                 .hasMessageContaining("'type' field");
     }
@@ -107,7 +108,7 @@ class MaxwellJsonConverterTest {
                   "ts": 1700000000
                 }
                 """;
-        assertThatThrownBy(() -> converter.deserialize(json.getBytes(StandardCharsets.UTF_8)))
+        assertThatThrownBy(() -> decodeOne(json.getBytes(StandardCharsets.UTF_8)))
                 .isInstanceOf(CdcRecordConversionException.class)
                 .hasMessageContaining("Unknown Maxwell operation type");
     }
@@ -116,13 +117,13 @@ class MaxwellJsonConverterTest {
     void malformedJsonThrows() {
         byte[] garbage = "not json".getBytes(StandardCharsets.UTF_8);
 
-        assertThatThrownBy(() -> converter.deserialize(garbage))
+        assertThatThrownBy(() -> decodeOne(garbage))
                 .isInstanceOf(CdcRecordConversionException.class)
                 .hasMessageContaining("Failed to parse Maxwell JSON");
     }
 
     @Test
-    void updateWithoutOldFieldHasNullBefore() {
+    void updateWithoutOldFieldRejectsIncompleteBefore() {
         String json = """
                 {
                   "database": "mydb",
@@ -132,11 +133,8 @@ class MaxwellJsonConverterTest {
                   "ts": 1700000001
                 }
                 """;
-        CdcEnvelope env = converter.deserialize(json.getBytes(StandardCharsets.UTF_8));
-
-        assertThat(env.operation()).isEqualTo(CdcOperation.UPDATE);
-        assertThat(env.before()).isNull();
-        assertThat(env.after().get("name")).isEqualTo("Bob");
+        assertThatThrownBy(() -> decodeOne(json.getBytes(StandardCharsets.UTF_8)))
+                .isInstanceOf(CdcRecordConversionException.class).hasMessageContaining("old");
     }
 
     @Test
@@ -149,7 +147,7 @@ class MaxwellJsonConverterTest {
                   "ts": 1700000000
                 }
                 """;
-        CdcEnvelope env = converter.deserialize(json.getBytes(StandardCharsets.UTF_8));
+        CdcEnvelope env = decodeOne(json.getBytes(StandardCharsets.UTF_8));
 
         assertThat(env.tableName()).isEqualTo("users");
     }
@@ -165,7 +163,7 @@ class MaxwellJsonConverterTest {
                   "ts": 1700000000
                 }
                 """;
-        CdcEnvelope env = converter.deserialize(json.getBytes(StandardCharsets.UTF_8));
+        CdcEnvelope env = decodeOne(json.getBytes(StandardCharsets.UTF_8));
 
         assertThat(env.operation()).isEqualTo(CdcOperation.INSERT);
     }
@@ -180,9 +178,9 @@ class MaxwellJsonConverterTest {
                   "data": {"id": 1}
                 }
                 """;
-        CdcEnvelope env = converter.deserialize(json.getBytes(StandardCharsets.UTF_8));
+        CdcEnvelope env = decodeOne(json.getBytes(StandardCharsets.UTF_8));
 
-        assertThat(env.eventTime()).isEqualTo(Instant.EPOCH);
+        assertThat(env.eventTime()).isEmpty();
     }
 
     @Test
@@ -196,7 +194,7 @@ class MaxwellJsonConverterTest {
                   "ts": 1700000000
                 }
                 """;
-        CdcEnvelope env = converter.deserialize(json.getBytes(StandardCharsets.UTF_8));
+        CdcEnvelope env = decodeOne(json.getBytes(StandardCharsets.UTF_8));
 
         assertThat(env.schemaVersion()).isZero();
     }
@@ -212,10 +210,17 @@ class MaxwellJsonConverterTest {
                   "ts": 1700000000
                 }
                 """;
-        CdcEnvelope env = converter.deserialize(json.getBytes(StandardCharsets.UTF_8));
+        CdcEnvelope env = decodeOne(json.getBytes(StandardCharsets.UTF_8));
 
         assertThat(env.sourceInfo())
                 .containsEntry("database", "mydb")
                 .containsEntry("table", "users");
+    }
+    private static org.pangrova.streaming.api.source.SourceRecord source(byte[] payload) {
+        return new org.pangrova.streaming.api.source.SourceRecord("fixture", 0, 1, new byte[]{1}, payload, 0);
+    }
+
+    private CdcEnvelope decodeOne(byte[] payload) {
+        return converter.decode(source(payload)).envelopes().get(0);
     }
 }

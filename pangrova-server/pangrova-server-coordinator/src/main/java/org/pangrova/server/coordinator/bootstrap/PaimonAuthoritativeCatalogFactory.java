@@ -3,6 +3,8 @@ package org.pangrova.server.coordinator.bootstrap;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
@@ -15,6 +17,8 @@ import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTrans
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.protocol.catalog.PaimonCatalogFormat;
+import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
+import org.pangrova.protocol.catalog.PaimonRetainedFileRead;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.security.api.secret.SecretResolver;
 import org.pangrova.security.secret.resolution.SecretTemplates;
@@ -25,6 +29,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.Map;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.ServiceLoader;
@@ -191,9 +196,44 @@ public final class PaimonAuthoritativeCatalogFactory {
         /** Reopen by the exact durable reference and existing owner, never the current same-name table. */
         public void read(PaimonRetainedPublication.Reference reference, SnapshotPinOwner owner,
                 Consumer<TypedRow> consumer) throws Exception {
+            var input = retainedInput(reference, owner);
+            format.read(input.accepted(), input.members().iterator(), input.resolvedCatalog(),
+                    proof -> retained.validate(proof, owner), consumer);
+            requireComplete(input, owner);
+        }
+
+        /**
+         * Exact protected schema and accepted per-file membership for private Dataset planning only.
+         * The visitor is metadata-only. An incomplete or failed inspection cannot certify coverage or dispatch.
+         */
+        public ConnectorReadSelection inspect(PaimonRetainedPublication.Reference reference, SnapshotPinOwner owner,
+                Consumer<PaimonRetainedFileRead> visitor) throws Exception {
+            Objects.requireNonNull(visitor);
+            var input = retainedInput(reference, owner);
+            var publication = input.accepted().accepted();
+            var selection = format.inspect(input.accepted(), input.members().iterator(), input.resolvedCatalog(),
+                    input.declaration(), proof -> retained.validate(proof, owner),
+                    candidate -> visitor.accept(retained.requireFile(publication, owner, candidate)));
+            requireComplete(input, owner);
+            if (!selection.sourceIdentity().equals(reference.readIdentity())
+                    || selection.snapshotId().isEmpty() || selection.snapshotId().getAsLong() != reference.snapshot()) {
+                throw new IllegalStateException("Paimon retained schema differs from the exact selected publication");
+            }
+            return selection;
+        }
+
+        private record RetainedInput(PaimonAcceptedRequest accepted, List<CatalogObjectMembership.Receipt> members,
+                SourceCatalogDeclaration declaration, Map<String, String> resolvedCatalog) {
+            private RetainedInput {
+                members = List.copyOf(members);
+                resolvedCatalog = Map.copyOf(resolvedCatalog);
+            }
+        }
+
+        private RetainedInput retainedInput(PaimonRetainedPublication.Reference reference, SnapshotPinOwner owner) {
             requireDeployment(reference.deployment());
             var publication = retained.restore(reference, owner);
-            requireEnrolled(publication.root());
+            var declaration = requireEnrolled(publication.root());
             if (publication.memberCount() > PaimonRetainedPublication.MAX_SDK_INVENTORY_OBJECTS) {
                 throw new IllegalStateException("Paimon retained membership exceeds SDK limits");
             }
@@ -211,16 +251,26 @@ public final class PaimonAuthoritativeCatalogFactory {
                     members.add(receipt);
                 }
             }
-            format.read(accepted, members.iterator(), resolved(current(deployment), publication.root().tenant()),
-                    proof -> retained.validate(proof, owner), consumer);
+            return new RetainedInput(accepted, members, declaration,
+                    resolved(current(deployment), publication.root().tenant()));
         }
 
-        private void requireEnrolled(PaimonRetainedPublication.Root expected) {
+        private void requireComplete(RetainedInput input, SnapshotPinOwner owner) {
+            var publication = input.accepted().accepted();
+            retained.validate(publication, owner);
+            if (!input.declaration().equals(requireEnrolled(publication.root()))) {
+                throw new IllegalStateException("Paimon retained catalog declaration changed during inspection");
+            }
+            current(deployment);
+        }
+
+        private SourceCatalogDeclaration requireEnrolled(PaimonRetainedPublication.Root expected) {
             // The head lookup proves immutable enrollment only, not which snapshot to read.
             var enrolled = jdbc.planningInput(expected.tenant(), expected.tableUuid());
             if (!expected.equals(enrolled.root())) {
                 throw new IllegalStateException("Paimon retained root has no exact authoritative enrollment");
             }
+            return enrolled.declaration();
         }
 
         private void requireDeployment(SourceCatalogDeployment expected) {

@@ -43,10 +43,11 @@ class CanalJsonConverterTest {
                   "type": "INSERT",
                   "database": "mydb",
                   "table": "users",
-                  "ts": 1700000000000
+                  "es": 1700000000000,
+                  "ts": 1700000000999
                 }
                 """;
-        CdcEnvelope env = converter.deserialize(json.getBytes(StandardCharsets.UTF_8));
+        CdcEnvelope env = decodeOne(json.getBytes(StandardCharsets.UTF_8));
 
         assertThat(env.operation()).isEqualTo(CdcOperation.INSERT);
         assertThat(env.tableName()).isEqualTo("mydb.users");
@@ -54,7 +55,7 @@ class CanalJsonConverterTest {
         assertThat(env.after()).isNotNull();
         assertThat(env.after().get("id")).isEqualTo(1);
         assertThat(env.after().get("name")).isEqualTo("Alice");
-        assertThat(env.eventTime()).isEqualTo(Instant.ofEpochMilli(1700000000000L));
+        assertThat(env.eventTime()).contains(Instant.ofEpochMilli(1700000000000L));
     }
 
     @Test
@@ -62,16 +63,17 @@ class CanalJsonConverterTest {
         String json = """
                 {
                   "data": [{"id": 1, "name": "Bob"}],
-                  "old": [{"id": 1, "name": "Alice"}],
+                  "old": [{"name": "Alice"}],
                   "type": "UPDATE",
                   "database": "mydb",
                   "table": "users",
                   "ts": 1700000001000
                 }
                 """;
-        CdcEnvelope env = converter.deserialize(json.getBytes(StandardCharsets.UTF_8));
+        CdcEnvelope env = decodeOne(json.getBytes(StandardCharsets.UTF_8));
 
         assertThat(env.operation()).isEqualTo(CdcOperation.UPDATE);
+        assertThat(env.before().get("id")).isEqualTo(1);
         assertThat(env.before().get("name")).isEqualTo("Alice");
         assertThat(env.after().get("name")).isEqualTo("Bob");
     }
@@ -87,7 +89,7 @@ class CanalJsonConverterTest {
                   "ts": 1700000002000
                 }
                 """;
-        CdcEnvelope env = converter.deserialize(json.getBytes(StandardCharsets.UTF_8));
+        CdcEnvelope env = decodeOne(json.getBytes(StandardCharsets.UTF_8));
 
         assertThat(env.operation()).isEqualTo(CdcOperation.DELETE);
         assertThat(env.before()).isNotNull();
@@ -107,7 +109,7 @@ class CanalJsonConverterTest {
                 }
                 """;
         List<CdcEnvelope> envelopes = converter.convertBatch(
-                List.of(json.getBytes(StandardCharsets.UTF_8)),
+                List.of(source(json.getBytes(StandardCharsets.UTF_8))),
                 (payload, ex) -> { throw new AssertionError("unexpected dead letter"); });
 
         assertThat(envelopes).hasSize(2);
@@ -116,7 +118,7 @@ class CanalJsonConverterTest {
     }
 
     @Test
-    void deserializeReturnsSingleRowFromMultiRowMessage() {
+    void oneRecordDecodesEveryRowWithoutTruncating() {
         String json = """
                 {
                   "data": [{"id": 1}, {"id": 2}],
@@ -126,9 +128,8 @@ class CanalJsonConverterTest {
                   "ts": 1700000000000
                 }
                 """;
-        CdcEnvelope env = converter.deserialize(json.getBytes(StandardCharsets.UTF_8));
-
-        assertThat(env.after().get("id")).isEqualTo(1);
+        var rows = converter.decode(source(json.getBytes(StandardCharsets.UTF_8))).envelopes();
+        assertThat(rows).extracting(env -> env.after().get("id")).containsExactly(1, 2);
     }
 
     @Test
@@ -141,7 +142,7 @@ class CanalJsonConverterTest {
                   "ts": 1700000000000
                 }
                 """;
-        assertThatThrownBy(() -> converter.deserialize(json.getBytes(StandardCharsets.UTF_8)))
+        assertThatThrownBy(() -> decodeOne(json.getBytes(StandardCharsets.UTF_8)))
                 .isInstanceOf(CdcRecordConversionException.class)
                 .hasMessageContaining("'type' field");
     }
@@ -156,7 +157,7 @@ class CanalJsonConverterTest {
                   "ts": 1700000000000
                 }
                 """;
-        assertThatThrownBy(() -> converter.deserialize(json.getBytes(StandardCharsets.UTF_8)))
+        assertThatThrownBy(() -> decodeOne(json.getBytes(StandardCharsets.UTF_8)))
                 .isInstanceOf(CdcRecordConversionException.class)
                 .hasMessageContaining("'data' array");
     }
@@ -172,7 +173,7 @@ class CanalJsonConverterTest {
                   "ts": 1700000000000
                 }
                 """;
-        assertThatThrownBy(() -> converter.deserialize(json.getBytes(StandardCharsets.UTF_8)))
+        assertThatThrownBy(() -> decodeOne(json.getBytes(StandardCharsets.UTF_8)))
                 .isInstanceOf(CdcRecordConversionException.class)
                 .hasMessageContaining("empty");
     }
@@ -188,7 +189,7 @@ class CanalJsonConverterTest {
                   "ts": 1700000000000
                 }
                 """;
-        assertThatThrownBy(() -> converter.deserialize(json.getBytes(StandardCharsets.UTF_8)))
+        assertThatThrownBy(() -> decodeOne(json.getBytes(StandardCharsets.UTF_8)))
                 .isInstanceOf(CdcRecordConversionException.class)
                 .hasMessageContaining("Unknown Canal operation type");
     }
@@ -197,7 +198,7 @@ class CanalJsonConverterTest {
     void malformedJsonThrows() {
         byte[] garbage = "not json".getBytes(StandardCharsets.UTF_8);
 
-        assertThatThrownBy(() -> converter.deserialize(garbage))
+        assertThatThrownBy(() -> decodeOne(garbage))
                 .isInstanceOf(CdcRecordConversionException.class)
                 .hasMessageContaining("Failed to parse Canal JSON");
     }
@@ -211,8 +212,8 @@ class CanalJsonConverterTest {
 
         List<byte[]> deadLettered = new ArrayList<>();
         List<CdcEnvelope> results = converter.convertBatch(
-                List.of(valid, invalid),
-                (payload, ex) -> deadLettered.add(payload));
+                List.of(source(valid), source(invalid)),
+                (record, ex) -> deadLettered.add(record.value()));
 
         assertThat(results).hasSize(1);
         assertThat(deadLettered).hasSize(1);
@@ -230,7 +231,7 @@ class CanalJsonConverterTest {
                   "ts": 1700000000000
                 }
                 """;
-        CdcEnvelope env = converter.deserialize(json.getBytes(StandardCharsets.UTF_8));
+        CdcEnvelope env = decodeOne(json.getBytes(StandardCharsets.UTF_8));
 
         assertThat(env.operation()).isEqualTo(CdcOperation.INSERT);
     }
@@ -245,8 +246,37 @@ class CanalJsonConverterTest {
                   "ts": 1700000000000
                 }
                 """;
-        CdcEnvelope env = converter.deserialize(json.getBytes(StandardCharsets.UTF_8));
+        CdcEnvelope env = decodeOne(json.getBytes(StandardCharsets.UTF_8));
 
         assertThat(env.tableName()).isEqualTo("users");
+    }
+    @Test
+    void missingOrInvalidLaterRowRejectsTheWholeSourceRecord() {
+        byte[] payload = """
+                {"database":"db","table":"t","type":"INSERT","data":[{"id":1},null],"ts":1234}
+                """.getBytes(StandardCharsets.UTF_8);
+        assertThatThrownBy(() -> converter.decode(source(payload)))
+                .isInstanceOf(CdcRecordConversionException.class);
+        byte[] mismatched = """
+                {"type":"UPDATE","data":[{"id":1},{"id":2}],"old":[{"id":0}]}
+                """.getBytes(StandardCharsets.UTF_8);
+        assertThatThrownBy(() -> converter.decode(source(mismatched)))
+                .isInstanceOf(CdcRecordConversionException.class);
+    }
+
+    @Test
+    void processingTimestampAloneIsNotSourceEventTime() {
+        byte[] payload = """
+                {"type":"INSERT","data":[{"id":1}],"ts":1700000000000}
+                """.getBytes(StandardCharsets.UTF_8);
+        assertThat(decodeOne(payload).eventTime()).isEmpty();
+    }
+
+    private static org.pangrova.streaming.api.source.SourceRecord source(byte[] payload) {
+        return new org.pangrova.streaming.api.source.SourceRecord("fixture", 0, 1, new byte[]{1}, payload, 0);
+    }
+
+    private CdcEnvelope decodeOne(byte[] payload) {
+        return converter.decode(source(payload)).envelopes().get(0);
     }
 }

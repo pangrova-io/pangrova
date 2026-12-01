@@ -5,6 +5,10 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.streaming.api.cdc.CdcEnvelope;
+import org.pangrova.streaming.api.cdc.CdcDecodedRecord;
+import org.pangrova.streaming.api.source.SourceRecord;
+import org.pangrova.streaming.format.json.SourceEventTime;
+import java.util.Optional;
 import org.pangrova.streaming.api.enums.CdcOperation;
 import org.pangrova.streaming.api.exception.CdcRecordConversionException;
 import org.pangrova.streaming.api.cdc.CdcRecordConverter;
@@ -16,7 +20,6 @@ import java.util.Locale;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.function.BiConsumer;
 
 /**
  * Converts Canal JSON CDC messages into {@link CdcEnvelope}.
@@ -34,8 +37,8 @@ import java.util.function.BiConsumer;
  * }</pre>
  *
  * <p>Canal emits one JSON message per DML statement, with {@code data} containing
- * all affected rows. Each row produces a separate {@link CdcEnvelope}. For single-row
- * {@link #deserialize(byte[])}, only the first row is returned.</p>
+ * all affected rows. Each row produces a separate {@link CdcEnvelope}, and the exact source record
+ * succeeds only when all rows decode.</p>
  *
  * <p>Stateless and thread-safe.</p>
  */
@@ -51,10 +54,10 @@ public final class CanalJsonConverter implements CdcRecordConverter {
     }
 
     @Override
-    public CdcEnvelope deserialize(byte[] payload) {
+    public CdcDecodedRecord decode(SourceRecord record) {
         try {
-            JsonNode root = objectMapper.readTree(payload);
-            return buildFirstEnvelope(root);
+            JsonNode root = objectMapper.readTree(record.value());
+            return CdcDecodedRecord.data(buildAllEnvelopes(root));
         } catch (CdcRecordConversionException e) {
             throw e;
         } catch (Exception e) {
@@ -63,41 +66,17 @@ public final class CanalJsonConverter implements CdcRecordConverter {
         }
     }
 
-    /**
-     * Canal messages may contain multiple rows per message. This override
-     * expands each row into a separate envelope, routing parse failures
-     * to the dead-letter callback.
-     */
-    @Override
-    public List<CdcEnvelope> convertBatch(List<byte[]> payloads,
-                                          BiConsumer<byte[], Exception> deadLetter) {
-        List<CdcEnvelope> results = new ArrayList<>();
-        for (byte[] payload : payloads) {
-            try {
-                JsonNode root = objectMapper.readTree(payload);
-                results.addAll(buildAllEnvelopes(root));
-            } catch (Exception e) {
-                deadLetter.accept(payload, e);
-            }
-        }
-        return results;
-    }
-
-    private CdcEnvelope buildFirstEnvelope(JsonNode root) {
-        List<CdcEnvelope> envelopes = buildAllEnvelopes(root);
-        if (envelopes.isEmpty()) {
-            throw new CdcRecordConversionException(
-                    "Canal JSON 'data' array is empty", null);
-        }
-        return envelopes.get(0);
-    }
-
     private List<CdcEnvelope> buildAllEnvelopes(JsonNode root) {
         CdcOperation op = requireOp(root);
         JsonNode dataArray = requireDataArray(root);
         JsonNode oldArray = root.get("old");
+        if (root.path("isDdl").asBoolean(false)
+                || (op == CdcOperation.UPDATE
+                    && (oldArray == null || !oldArray.isArray() || oldArray.size() != dataArray.size()))) {
+            throw new CdcRecordConversionException("Unsupported Canal DDL or mismatched old row array", null);
+        }
         String tableName = resolveTableName(root);
-        Instant eventTime = resolveEventTime(root);
+        Optional<Instant> eventTime = SourceEventTime.milliseconds(root.get("es"));
         Map<String, String> sourceInfo = Map.of(
                 "database", textOrEmpty(root, "database"),
                 "table", textOrEmpty(root, "table"));
@@ -119,6 +98,9 @@ public final class CanalJsonConverter implements CdcRecordConverter {
             throw new CdcRecordConversionException(
                     "Canal JSON missing or invalid 'data' array", null);
         }
+        if (dataArray.isEmpty()) {
+            throw new CdcRecordConversionException("Canal JSON 'data' array is empty", null);
+        }
         return dataArray;
     }
 
@@ -128,36 +110,22 @@ public final class CanalJsonConverter implements CdcRecordConverter {
         return database.isEmpty() ? table : database + "." + table;
     }
 
-    private static Instant resolveEventTime(JsonNode root) {
-        JsonNode tsNode = root.get("ts");
-        return (tsNode != null && !tsNode.isNull())
-                ? Instant.ofEpochMilli(tsNode.asLong())
-                : Instant.EPOCH;
-    }
-
     private static List<CdcEnvelope> buildEnvelopeList(JsonNode dataArray, JsonNode oldArray,
                                                        CdcOperation op, String tableName,
-                                                       Instant eventTime, Map<String, String> sourceInfo) {
+                                                       Optional<Instant> eventTime, Map<String, String> sourceInfo) {
         List<CdcEnvelope> envelopes = new ArrayList<>(dataArray.size());
         for (int i = 0; i < dataArray.size(); i++) {
             CdcRow after = (op == CdcOperation.DELETE)
-                    ? null : CdcRowParser.toCdcRow(dataArray.get(i));
-            CdcRow before = resolveBefore(dataArray, oldArray, op, i);
+                    ? null : CdcRowParser.requireRow(dataArray.get(i), "after");
+            CdcRow before = switch (op) {
+                case INSERT -> null;
+                case DELETE -> CdcRowParser.requireRow(dataArray.get(i), "before");
+                case UPDATE -> CdcRowParser.restoreBefore(after, oldArray.get(i));
+            };
             envelopes.add(new CdcEnvelope(op, tableName, before, after,
                     eventTime, 0, sourceInfo));
         }
         return envelopes;
-    }
-
-    private static CdcRow resolveBefore(JsonNode dataArray, JsonNode oldArray,
-                                        CdcOperation op, int index) {
-        if (op == CdcOperation.DELETE) {
-            return CdcRowParser.toCdcRow(dataArray.get(index));
-        }
-        if (oldArray != null && oldArray.isArray() && index < oldArray.size()) {
-            return CdcRowParser.toCdcRow(oldArray.get(index));
-        }
-        return null;
     }
 
     private static CdcOperation mapOp(String type) {

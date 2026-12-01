@@ -141,7 +141,7 @@ class BoundCdcPageSinkWriterTest {
     }
 
     private static CdcEnvelope envelope(CdcOperation operation, CdcRow before, CdcRow after) {
-        return new CdcEnvelope(operation, "target", before, after, Instant.EPOCH, 0, Map.of());
+        return new CdcEnvelope(operation, "target", before, after, java.util.Optional.of(Instant.EPOCH), 0, Map.of());
     }
 
     private static CdcRow row(int id) {

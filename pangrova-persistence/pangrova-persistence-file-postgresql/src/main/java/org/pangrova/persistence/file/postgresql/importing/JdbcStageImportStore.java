@@ -509,6 +509,22 @@ public final class JdbcStageImportStore implements StageImportStore {
         });
     }
 
+    @Override
+    public java.util.List<StageImportManifest.JoinedExactCopy> requireJoinedExactFiles(UUID id, String digest,
+            UserIdentity identity, ExecutionAnchor anchor) {
+        return transaction(anchor, connection -> {
+            var state = lockedState(connection, id, digest, identity, anchor);
+            requireOpen(state);
+            var location = exactDestination.orElseThrow(JdbcStageImportStore::denied);
+            var copies = JdbcStageExactPublicationRows.joinedFiles(connection, state);
+            for (var copy : copies) {
+                var revision = copy.revision().revision();
+                location.requireRevisionPath(location.profile().type(), revision);
+            }
+            return copies;
+        });
+    }
+
     private void joinExact(Connection connection, StageImportAccess.Request request, Admission admission,
             StageImportAccess.JoinedExactPublication joined, String resultSha256) throws SQLException {
         var candidate = currentExactSelection(connection, request, admission).orElseThrow(JdbcStageImportStore::denied);

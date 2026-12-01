@@ -5,10 +5,13 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
+
+namespace pangrova::resource { class OwnerMemoryResource; }
 
 namespace pangrova::text::bm25 {
 
@@ -30,6 +33,21 @@ class Bm25CorpusStats final {
   static void mergeSortedShards(
       const std::vector<std::string>& input_paths,
       const std::string& output_path);
+
+  /**
+   * Single bounded merge implementation for admitted immutable shard inputs.
+   * The supplied owner governs the merge's payload/stream buffers; caller
+   * retains input leases and owns the private output scratch path. Byte
+   * admission includes the complete serialized sparse index before writes.
+   * Checkpoint throws on cancellation/deadline; incomplete output is never
+   * a successful receipt and remains caller-owned scratch.
+   */
+  static void mergeSortedShards(
+      const std::vector<std::string>& input_paths,
+      const std::string& output_path,
+      resource::OwnerMemoryResource& owner,
+      uint64_t max_output_bytes,
+      const std::function<void()>& checkpoint);
 
   static Bm25CorpusStats load(
       const std::string& path,

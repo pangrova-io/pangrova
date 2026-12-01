@@ -39,12 +39,12 @@ class DebeziumJsonConverterTest {
                 {
                   "before": null,
                   "after": {"id": 1, "name": "Alice"},
-                  "source": {"db": "inventory", "table": "customers", "struct_version": "1"},
+                  "source": {"db": "inventory", "table": "customers", "struct_version": "1", "ts_ms": 1700000000000},
                   "op": "c",
-                  "ts_ms": 1700000000000
+                  "ts_ms": 1700000000999
                 }
                 """;
-        CdcEnvelope env = converter.deserialize(json.getBytes(StandardCharsets.UTF_8));
+        CdcEnvelope env = decodeOne(json.getBytes(StandardCharsets.UTF_8));
 
         assertThat(env.operation()).isEqualTo(CdcOperation.INSERT);
         assertThat(env.tableName()).isEqualTo("inventory.customers");
@@ -52,7 +52,7 @@ class DebeziumJsonConverterTest {
         assertThat(env.after()).isNotNull();
         assertThat(env.after().get("id")).isEqualTo(1);
         assertThat(env.after().get("name")).isEqualTo("Alice");
-        assertThat(env.eventTime()).isEqualTo(Instant.ofEpochMilli(1700000000000L));
+        assertThat(env.eventTime()).contains(Instant.ofEpochMilli(1700000000000L));
         assertThat(env.schemaVersion()).isEqualTo(1);
         assertThat(env.sourceInfo()).containsEntry("db", "inventory");
     }
@@ -68,7 +68,7 @@ class DebeziumJsonConverterTest {
                   "ts_ms": 1700000001000
                 }
                 """;
-        CdcEnvelope env = converter.deserialize(json.getBytes(StandardCharsets.UTF_8));
+        CdcEnvelope env = decodeOne(json.getBytes(StandardCharsets.UTF_8));
 
         assertThat(env.operation()).isEqualTo(CdcOperation.UPDATE);
         assertThat(env.before().get("name")).isEqualTo("Alice");
@@ -86,7 +86,7 @@ class DebeziumJsonConverterTest {
                   "ts_ms": 1700000002000
                 }
                 """;
-        CdcEnvelope env = converter.deserialize(json.getBytes(StandardCharsets.UTF_8));
+        CdcEnvelope env = decodeOne(json.getBytes(StandardCharsets.UTF_8));
 
         assertThat(env.operation()).isEqualTo(CdcOperation.DELETE);
         assertThat(env.before()).isNotNull();
@@ -104,7 +104,7 @@ class DebeziumJsonConverterTest {
                   "ts_ms": 1700000003000
                 }
                 """;
-        CdcEnvelope env = converter.deserialize(json.getBytes(StandardCharsets.UTF_8));
+        CdcEnvelope env = decodeOne(json.getBytes(StandardCharsets.UTF_8));
 
         assertThat(env.operation()).isEqualTo(CdcOperation.INSERT);
     }
@@ -122,7 +122,7 @@ class DebeziumJsonConverterTest {
                   }
                 }
                 """;
-        CdcEnvelope env = converter.deserialize(json.getBytes(StandardCharsets.UTF_8));
+        CdcEnvelope env = decodeOne(json.getBytes(StandardCharsets.UTF_8));
 
         assertThat(env.operation()).isEqualTo(CdcOperation.INSERT);
         assertThat(env.tableName()).isEqualTo("db1.t1");
@@ -138,7 +138,7 @@ class DebeziumJsonConverterTest {
                   "ts_ms": 1700000000000
                 }
                 """;
-        assertThatThrownBy(() -> converter.deserialize(json.getBytes(StandardCharsets.UTF_8)))
+        assertThatThrownBy(() -> decodeOne(json.getBytes(StandardCharsets.UTF_8)))
                 .isInstanceOf(CdcRecordConversionException.class)
                 .hasMessageContaining("'op' field");
     }
@@ -154,7 +154,7 @@ class DebeziumJsonConverterTest {
                   "ts_ms": 1700000000000
                 }
                 """;
-        assertThatThrownBy(() -> converter.deserialize(json.getBytes(StandardCharsets.UTF_8)))
+        assertThatThrownBy(() -> decodeOne(json.getBytes(StandardCharsets.UTF_8)))
                 .isInstanceOf(CdcRecordConversionException.class)
                 .hasMessageContaining("Unknown Debezium op: x");
     }
@@ -163,7 +163,7 @@ class DebeziumJsonConverterTest {
     void malformedJsonThrows() {
         byte[] garbage = "not json".getBytes(StandardCharsets.UTF_8);
 
-        assertThatThrownBy(() -> converter.deserialize(garbage))
+        assertThatThrownBy(() -> decodeOne(garbage))
                 .isInstanceOf(CdcRecordConversionException.class)
                 .hasMessageContaining("Failed to parse Debezium JSON");
     }
@@ -178,7 +178,7 @@ class DebeziumJsonConverterTest {
                   "ts_ms": 1700000000000
                 }
                 """;
-        CdcEnvelope env = converter.deserialize(json.getBytes(StandardCharsets.UTF_8));
+        CdcEnvelope env = decodeOne(json.getBytes(StandardCharsets.UTF_8));
 
         assertThat(env.tableName()).isEqualTo("unknown");
         assertThat(env.sourceInfo()).isEmpty();
@@ -197,7 +197,7 @@ class DebeziumJsonConverterTest {
                   "ts_ms": 1700000000000
                 }
                 """;
-        CdcEnvelope env = converter.deserialize(json.getBytes(StandardCharsets.UTF_8));
+        CdcEnvelope env = decodeOne(json.getBytes(StandardCharsets.UTF_8));
 
         // source.version is the connector version (not schema version), no struct_version present
         // → falls back to sorted field-name hash
@@ -215,7 +215,7 @@ class DebeziumJsonConverterTest {
                   "ts_ms": 1700000000000
                 }
                 """;
-        CdcEnvelope env = converter.deserialize(json.getBytes(StandardCharsets.UTF_8));
+        CdcEnvelope env = decodeOne(json.getBytes(StandardCharsets.UTF_8));
 
         assertThat(env.after().containsColumn("email")).isTrue();
         assertThat(env.after().get("email")).isNull();
@@ -232,12 +232,40 @@ class DebeziumJsonConverterTest {
                   "ts_ms": 1700000000000
                 }
                 """;
-        CdcEnvelope env = converter.deserialize(json.getBytes(StandardCharsets.UTF_8));
+        CdcEnvelope env = decodeOne(json.getBytes(StandardCharsets.UTF_8));
 
         assertThat(env.after().get("i")).isEqualTo(42);
         assertThat(env.after().get("l")).isEqualTo(9999999999L);
         assertThat(env.after().get("d")).isEqualTo(3.14);
         assertThat(env.after().get("b")).isEqualTo(true);
         assertThat(env.after().get("s")).isEqualTo("text");
+    }
+    @Test
+    void keyedTombstoneIsAnExplicitZeroRowControlNotADeleteOrMalformedRecord() {
+        var control = converter.decode(source(null));
+        assertThat(control.kind()).isEqualTo(org.pangrova.streaming.api.cdc.CdcDecodedRecord.Kind.TOMBSTONE);
+        assertThat(control.envelopes()).isEmpty();
+        assertThatThrownBy(() -> converter.decode(new org.pangrova.streaming.api.source.SourceRecord(
+                "fixture", 0, 2, null, null, 0))).isInstanceOf(CdcRecordConversionException.class);
+    }
+
+    @Test
+    void missingSourceTimestampAndSnapshotReadsDoNotInventEventTime() {
+        byte[] processingOnly = """
+                {"op":"c","after":{"id":1},"ts_ms":1700000000000}
+                """.getBytes(StandardCharsets.UTF_8);
+        assertThat(decodeOne(processingOnly).eventTime()).isEmpty();
+        byte[] snapshot = """
+                {"op":"r","after":{"id":1},"source":{"ts_ms":1700000000000}}
+                """.getBytes(StandardCharsets.UTF_8);
+        assertThat(decodeOne(snapshot).eventTime()).isEmpty();
+    }
+
+    private static org.pangrova.streaming.api.source.SourceRecord source(byte[] payload) {
+        return new org.pangrova.streaming.api.source.SourceRecord("fixture", 0, 1, new byte[]{1}, payload, 0);
+    }
+
+    private CdcEnvelope decodeOne(byte[] payload) {
+        return converter.decode(source(payload)).envelopes().get(0);
     }
 }

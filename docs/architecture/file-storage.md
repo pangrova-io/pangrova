@@ -461,6 +461,32 @@ managed FILE reader must still have positive accepted table/snapshot
 membership, current query authorization and a retained reader lifecycle.
 No public managed-provider eligibility, Native or physical GC is enabled.
 
+### Canonical exact FILE row projection
+
+The private row-emission proof requires the current Stage execution owner,
+the same immutable manifest and destination authority, every original
+source's successful V214 joined witness, its retained selected physical
+revision, and no unresolved original copy attempt. It uses the historical
+positive witness, not a recovered Worker bearer: a new legitimate execution
+owner can reconstruct the same ordered projection after the predecessor
+has yielded. A prepared object or an incomplete source set cannot produce
+a row plan.
+
+The governed-content and private exact cohorts use one canonical FILE row
+projection, one SQL renderer, and the original manifest-order row digest
+and child request fingerprint. Exact rows contain only the opaque signed
+FILE locator and the canonical four metadata values, not a provider route.
+The isolated actual PostgreSQL/Worker/OSS proof is checked against the
+official pinned Lance SDK's written and reopened five-field struct. This
+local format oracle does not provide a Pangrova accepted snapshot or child
+write receipt.
+
+Prior to public exact child activation, the existing durable child intent
+must freeze its exact emitted locator identities and signer generation;
+recomputing a different locator after actual signer rotation is not an
+acceptable replay. The private projection does not grant a child write,
+claim table membership, or change any reader/GC lifecycle.
+
 ### Semantic FILE declarations across formats
 
 SQL `FILE` declares a canonical named five-field `STRUCT`

@@ -21,6 +21,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.file.api.importing.StageImportManifest;
+import org.pangrova.file.api.importing.StageImportRows;
 import org.pangrova.filesystem.api.blob.BlobObjectId;
 import org.pangrova.filesystem.api.blob.ExactManagedFileReference;
 import org.pangrova.filesystem.api.blob.ExactManagedFileReader;
@@ -172,10 +173,14 @@ class StageExactJoinedTaskIntegrationTest {
                 if (priorWinner != null) assertThat(winner).isEqualTo(priorWinner);
                 priorWinner = winner;
             }
-            assertThat(http.writes()).isEqualTo((bytes.length > PART_BYTES ? 2 : 2 + jobs)
-                    + (qualifyReader ? jobs : 0) + (qualifyReader && bytes.length > 0 ? 2 * jobs : 0));
+            assertThat(http.writes()).isEqualTo(expectedWrites(bytes.length, jobs, qualifyReader));
             assertThat(http.multipartCompletions()).isEqualTo(bytes.length > PART_BYTES ? jobs : 0);
         }
+    }
+
+    private static int expectedWrites(int sourceBytes, int jobs, boolean qualifyReader) {
+        return (sourceBytes > PART_BYTES ? 2 : 2 + jobs)
+                + (qualifyReader ? jobs : 0) + (qualifyReader && sourceBytes > 0 ? 2 * jobs : 0);
     }
 
     private StageOriginalLateReceiptIntegrationTest.IssuedAttempt prepareOtherSource(DataSource db,
@@ -273,6 +278,8 @@ class StageExactJoinedTaskIntegrationTest {
                     int before = http.requestCount();
                     assertThatThrownBy(() -> attempt.store().requireJoinedExactFile(
                             attempt.request(), USER, attempt.owner())).isInstanceOf(AccessDeniedException.class);
+                    assertThatThrownBy(() -> attempt.store().requireJoinedExactFiles(attempt.manifest().importId(),
+                            attempt.manifest().sha256(), USER, attempt.owner())).isInstanceOf(AccessDeniedException.class);
                     assertThat(http.requestCount()).isEqualTo(before);
                 }
                 UUID winner = requireJoined(db, issued, request, result, content, priorWinner);
@@ -284,7 +291,10 @@ class StageExactJoinedTaskIntegrationTest {
                 assertThat(replay).isEqualTo(result);
                 assertThat(requireJoined(db, issued, request, replay, content, priorWinner)).isEqualTo(winner);
                 assertThat(http.requestCount()).isEqualTo(requests);
-                if (qualifyReader) verifyManagedRead(db, http, issued, content, observed);
+                if (qualifyReader) {
+                    verifyManagedRead(db, http, issued, content, observed,
+                            directory.resolve("joined-file-rows-" + UUID.randomUUID()));
+                }
                 return winner;
             } finally {
                 server.stop();
@@ -294,15 +304,16 @@ class StageExactJoinedTaskIntegrationTest {
 
     private static void verifyManagedRead(DataSource db, StageExactOssFixture http,
             StageOriginalLateReceiptIntegrationTest.IssuedAttempt issued, BlobObjectId content,
-            SelectedReceiptQueries observed) throws Exception {
+            SelectedReceiptQueries observed, java.nio.file.Path sdkPath) throws Exception {
         var attempt = issued.attempt();
         assertThat(attempt.store().read(attempt.manifest().importId(), attempt.manifest().sha256(),
                 USER, attempt.owner()).prepared()).hasSize(content.size() > 0 ? 2 : 1);
-        observed.begin(attempt.request().sourceSha256());
-        var selected = attempt.store().requireJoinedExactFile(attempt.request(), USER, attempt.owner());
-        assertThat(selected.object()).isEqualTo(content);
         var destination = http.location("managed");
         try (var provider = http.provider(); var signer = new ManagedFileCapabilitySigner(new byte[32])) {
+            var plan = verifyExactRows(attempt, signer, http, sdkPath);
+            observed.begin(attempt.request().sourceSha256());
+            var selected = attempt.store().requireJoinedExactFile(attempt.request(), USER, attempt.owner());
+            assertThat(selected.object()).isEqualTo(content);
             var accessor = provider.accessor(destination.profile());
             var reference = signer.exactReference(selected);
             var decoded = ExactManagedFileReference.parse(reference.uri(), reference.mimeType(),
@@ -336,7 +347,8 @@ class StageExactJoinedTaskIntegrationTest {
             int observedQueries = 1 + reauthorizations.get();
             assertThat(observed.queries()).isEqualTo(observedQueries);
             int requests = http.requestCount();
-            assertThat(new JdbcExecutionAnchorStore(db).yield(attempt.owner())).isTrue();
+            var anchors = new JdbcExecutionAnchorStore(db);
+            assertThat(anchors.yield(attempt.owner())).isTrue();
             assertThatThrownBy(() -> ExactManagedFileReader.open(decoded, signer, current, destination, accessor,
                     reserve, checkpoint)).isInstanceOf(ExecutionOwnerLostException.class);
             if (content.size() > 0) {
@@ -348,7 +360,48 @@ class StageExactJoinedTaskIntegrationTest {
             assertThat(http.requestCount()).isEqualTo(requests);
             assertThat(readBytes).hasValue(content.size());
             assertThat(observed.queries()).isEqualTo(observedQueries);
+            observed.end();
+            var recovered = anchors.tryAcquire(attempt.owner().executionId(), "recovered-owner",
+                    UUID.randomUUID().toString(), Duration.ofMinutes(2)).orElseThrow();
+            assertThat(recovered.fencingToken()).isGreaterThan(attempt.owner().fencingToken());
+            var recoveredCopies = attempt.store().requireJoinedExactFiles(attempt.manifest().importId(),
+                    attempt.manifest().sha256(), USER, recovered);
+            var recoveredPlan = StageImportRows.exactPlan(attempt.manifest(), recoveredCopies, signer, rowTarget());
+            assertThat(recoveredPlan).isEqualTo(plan);
+            assertThat(http.requestCount()).isEqualTo(requests);
+            assertThat(anchors.yield(recovered)).isTrue();
         }
+    }
+
+    private static StageImportRows.Target rowTarget() {
+        return new StageImportRows.Target("lake", "data", "media", "payload");
+    }
+
+    private static StageImportRows.Plan verifyExactRows(StageOriginalLateReceiptIntegrationTest.Attempt attempt,
+            ManagedFileCapabilitySigner signer, StageExactOssFixture http, java.nio.file.Path sdkPath) throws Exception {
+        int before = http.requestCount();
+        var manifest = attempt.manifest();
+        var copies = attempt.store().requireJoinedExactFiles(manifest.importId(), manifest.sha256(), USER,
+                attempt.owner());
+        assertThat(copies).hasSize(manifest.sources().size());
+        var plan = StageImportRows.exactPlan(manifest, copies, signer, rowTarget());
+        assertThat(plan.expectedRows()).isEqualTo(manifest.sources().size());
+        assertThat(plan.rows()).extracting(StageImportRows.FileRow::sourceSha256)
+                .containsExactlyElementsOf(manifest.sources().stream().map(StageImportManifest.Source::sha256).toList());
+        for (int index = 0; index < plan.rows().size(); index++) {
+            var copy = copies.get(index);
+            var row = plan.rows().get(index);
+            var decoded = ExactManagedFileReference.parse(row.uri(), row.mimeType(), row.sizeBytes(), row.checksum());
+            signer.requireExactReference(decoded, copy.revision());
+        }
+        var state = attempt.store().read(manifest.importId(), manifest.sha256(), USER, attempt.owner());
+        assertThat(state.verified()).isEmpty();
+        assertThat(state.joinedSources()).isEmpty();
+        assertThat(state.writeBinding()).isEmpty();
+        assertThat(state.published()).isEmpty();
+        LanceExactManagedRowOracle.verify(sdkPath, plan.rows());
+        assertThat(http.requestCount()).isEqualTo(before);
+        return plan;
     }
 
     private static void verifyRanges(ExactManagedFileReader reader, BlobObjectId content, AtomicLong readBytes,
@@ -524,6 +577,8 @@ class StageExactJoinedTaskIntegrationTest {
         }
 
         int queries() { return queries.get(); }
+
+        void end() { source.set(null); }
 
         DataSource dataSource() {
             return (DataSource) Proxy.newProxyInstance(getClass().getClassLoader(),

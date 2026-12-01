@@ -170,8 +170,9 @@ class StreamingGovernanceChainTest extends org.pangrova.server.coordinator.testi
     void debeziumConverterParsesMessage() {
         var converter = new org.pangrova.streaming.format.debezium.DebeziumJsonConverter();
 
-        CdcEnvelope envelope = converter.deserialize(
-                buildDebeziumJson().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        CdcEnvelope envelope = converter.decode(new org.pangrova.streaming.api.source.SourceRecord(
+                "fixture", 0, 1, new byte[]{1}, buildDebeziumJson().getBytes(java.nio.charset.StandardCharsets.UTF_8), 0))
+                .envelopes().get(0);
 
         assertThat(envelope.operation()).isEqualTo(CdcOperation.INSERT);
         assertThat(envelope.after()).isNotNull();

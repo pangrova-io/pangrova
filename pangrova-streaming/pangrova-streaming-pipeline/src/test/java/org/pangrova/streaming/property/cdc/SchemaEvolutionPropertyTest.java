@@ -207,19 +207,20 @@ class SchemaEvolutionPropertyTest {
         SchemaVersionConverter(int schemaVersion) { this.schemaVersion = schemaVersion; }
 
         @Override public String formatId() { return "schema-stub"; }
-        @Override public CdcEnvelope deserialize(byte[] payload) {
-            return new CdcEnvelope(CdcOperation.INSERT, TABLE, null, null,
-                    Instant.now(), schemaVersion, Map.of());
+        @Override public CdcDecodedRecord decode(SourceRecord record) {
+            return CdcDecodedRecord.data(java.util.List.of(new CdcEnvelope(CdcOperation.INSERT, TABLE, null, null,
+                    java.util.Optional.of(Instant.now()), schemaVersion, Map.of())));
         }
     }
 
     /** Converter that reads schemaVersion from the payload bytes. */
     static class DynamicSchemaVersionConverter implements CdcRecordConverter {
         @Override public String formatId() { return "dynamic-schema-stub"; }
-        @Override public CdcEnvelope deserialize(byte[] payload) {
+        @Override public CdcDecodedRecord decode(SourceRecord record) {
+            byte[] payload = record.value();
             int version = decodeVersion(payload);
-            return new CdcEnvelope(CdcOperation.INSERT, TABLE, null, null,
-                    Instant.now(), version, Map.of());
+            return CdcDecodedRecord.data(java.util.List.of(new CdcEnvelope(CdcOperation.INSERT, TABLE, null, null,
+                    java.util.Optional.of(Instant.now()), version, Map.of())));
         }
     }
 

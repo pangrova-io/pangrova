@@ -1,5 +1,7 @@
 package org.pangrova.streaming.worker;
 
+import org.pangrova.streaming.api.cdc.CdcDecodedRecord;
+
 import org.junit.jupiter.api.Test;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.v2.CdcIngestBinding;
@@ -42,10 +44,11 @@ class CdcWorkerTaskBackendTest {
         }
 
         @Override
-        public CdcEnvelope deserialize(byte[] payload) {
-            return new CdcEnvelope(CdcOperation.INSERT, "target", null,
+        public CdcDecodedRecord decode(SourceRecord record) {
+            byte[] payload = record.value();
+            return CdcDecodedRecord.data(java.util.List.of(new CdcEnvelope(CdcOperation.INSERT, "target", null,
                     CdcRow.of(Map.of("payload", new String(payload, StandardCharsets.UTF_8))),
-                    Instant.EPOCH, 0, Map.of());
+                    java.util.Optional.of(Instant.EPOCH), 0, Map.of())));
         }
     };
 

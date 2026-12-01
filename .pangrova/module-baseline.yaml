@@ -973,6 +973,7 @@ artifacts:
       pangrova-shuffle-api: compile
       pangrova-shuffle-exchange: compile
       pangrova-streaming-api: compile
+      pangrova-streaming-formats-builtin: test
       pangrova-streaming-pipeline: compile
       pangrova-streaming-source-kafka: test
       pangrova-table: compile

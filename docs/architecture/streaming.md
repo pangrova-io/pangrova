@@ -48,6 +48,26 @@ The store closes its connection without restoring auto-commit in a failure path,
 which could otherwise commit pending offsets. This is local database atomicity;
 it does not make source acknowledgement and lake publication one transaction.
 
+Bounded range ingestion now decodes the complete source record, including every
+row in a multi-row Canal message, before acknowledging that record's offset.
+Canal and Maxwell UPDATE restore the full original row from the full after
+image and explicit changed old fields. Missing or mismatched images, malformed
+rows and unsupported schema controls fail the whole record. A keyed Debezium
+null-value tombstone is an explicit zero-row control, not a DELETE row event.
+
+A staged range records consumed source-record count, decoded data-row count,
+explicit control count, missing event-time count and observed minimum/maximum
+actual source timestamps. Debezium uses source event time, not the outer
+connector processing timestamp; Canal uses binlog execution time rather than
+message-build time; Maxwell uses its declared source event timestamp. Missing
+or unsupported timestamps are absent, not synthesized from the epoch,
+broker position, or processing clock. Snapshot data reads do not establish
+historical change event time. A receipt describes actual staged data only;
+it is not yet an accepted catalog commit or a watermark. Journal-bound,
+partition-complete event-time progress and late-data policy remain a separate
+qualification.
+
+
 ## 0. Product Positioning
 
 The Pangrova streaming module is a **declarative incremental data transformation** engine.
@@ -488,7 +508,12 @@ and [DML](../sql-reference/dml.md).
 
 ![Watermark Management](../../website/static/img/diagrams/generated/streaming-16-46c1b624f0.svg)
 
-### 5.2 Table-Level Watermark
+### 5.2 Table-Level Watermark (design only)
+
+The following is illustrative until exact committed event-time receipts and a
+complete partition/late-data policy qualify this path. The CDC pipeline does
+not advance table watermarks from a batch maximum. Existing persisted
+watermark state is restored but not guessed or advanced by that pipeline.
 
 ```sql
 -- Set the table's Watermark column
@@ -795,7 +820,7 @@ See [14 §7](./observability.md) for structured logging format.
 > **TableMaintenance Authoritative Definition**: The authoritative async interface is defined in §2.9 of this document. All references in [00 §5.1](./overview.md) and [02 §13.2](./query-execution.md) have been updated to match the async signatures here. Method names use `*Async` suffix with `CompletableFuture<*>` return types.
 
 
-> **Watermark State Machine (§5)**:
+> **Watermark State Machine (§5, design only)**:
 >
 > | State | Trigger | Next State | Action |
 > |-------|---------|------------|--------|

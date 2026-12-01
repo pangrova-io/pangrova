@@ -1,5 +1,7 @@
 package org.pangrova.streaming.cdc;
 
+import org.pangrova.streaming.api.cdc.CdcDecodedRecord;
+
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.exception.SourceUnavailableException;
 import org.pangrova.streaming.api.cdc.CdcEnvelope;
@@ -32,10 +34,11 @@ class CdcRangeIngestorTest {
         }
 
         @Override
-        public CdcEnvelope deserialize(byte[] payload) {
-            return new CdcEnvelope(CdcOperation.INSERT, "target",
+        public CdcDecodedRecord decode(SourceRecord record) {
+            byte[] payload = record.value();
+            return CdcDecodedRecord.data(java.util.List.of(new CdcEnvelope(CdcOperation.INSERT, "target",
                     null, CdcRow.of(Map.of("payload", new String(payload, StandardCharsets.UTF_8))),
-                    Instant.EPOCH, 0, Map.of());
+                    java.util.Optional.of(Instant.EPOCH), 0, Map.of())));
         }
     };
 

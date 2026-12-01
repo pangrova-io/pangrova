@@ -4,6 +4,7 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.types.value.TypedRow;
 
 import java.nio.file.Path;
@@ -60,6 +61,15 @@ public interface PaimonCatalogFormat {
 
     boolean retry(PaimonStagedObject.Plan plan, PaimonAppendAuthority.Preparations authority, Publisher publisher)
             throws Exception;
+
+    /**
+     * Exact retained schema and already admitted physical file candidates, not an ordinary task or row read.
+     * The host must confirm each emitted ordinal against the same publication owner and only use a complete result.
+     */
+    ConnectorReadSelection inspect(PaimonAcceptedRequest accepted, Iterator<CatalogObjectMembership.Receipt> members,
+            Map<String, String> resolvedCatalog, SourceCatalogDeclaration declaration,
+            Consumer<PaimonRetainedPublication> requireOwner,
+            Consumer<PaimonRetainedFileRead.Candidate> visitor) throws Exception;
 
     /** Complete immutable file scan; the caller's retained owner is checked by the actual SDK session. */
     void read(PaimonAcceptedRequest accepted, Iterator<CatalogObjectMembership.Receipt> members,

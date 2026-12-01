@@ -194,8 +194,8 @@ class WriteCommitOrderingPropertyTest {
 
     static class StubConverter implements CdcRecordConverter {
         @Override public String formatId() { return "stub"; }
-        @Override public CdcEnvelope deserialize(byte[] payload) {
-            return new CdcEnvelope(CdcOperation.INSERT, TABLE, null, null, Instant.now(), 1, Map.of());
+        @Override public CdcDecodedRecord decode(SourceRecord record) {
+            return CdcDecodedRecord.data(java.util.List.of(new CdcEnvelope(CdcOperation.INSERT, TABLE, null, null, java.util.Optional.of(Instant.now()), 1, Map.of())));
         }
     }
 

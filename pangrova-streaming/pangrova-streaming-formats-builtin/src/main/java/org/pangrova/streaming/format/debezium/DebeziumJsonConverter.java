@@ -5,6 +5,10 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.streaming.api.cdc.CdcEnvelope;
+import org.pangrova.streaming.api.cdc.CdcDecodedRecord;
+import org.pangrova.streaming.api.source.SourceRecord;
+import org.pangrova.streaming.format.json.SourceEventTime;
+import java.util.Optional;
 import org.pangrova.streaming.api.enums.CdcOperation;
 import org.pangrova.streaming.api.exception.CdcRecordConversionException;
 import org.pangrova.streaming.api.cdc.CdcRecordConverter;
@@ -47,11 +51,17 @@ public final class DebeziumJsonConverter implements CdcRecordConverter {
     }
 
     @Override
-    public CdcEnvelope deserialize(byte[] payload) {
+    public CdcDecodedRecord decode(SourceRecord record) {
+        if (record.value() == null) {
+            if (record.key() == null) {
+                throw new CdcRecordConversionException("Debezium tombstone requires a source key", null);
+            }
+            return CdcDecodedRecord.tombstone();
+        }
         try {
-            JsonNode root = objectMapper.readTree(payload);
+            JsonNode root = objectMapper.readTree(record.value());
             JsonNode body = root.has("payload") ? root.get("payload") : root;
-            return buildEnvelope(body);
+            return CdcDecodedRecord.data(List.of(buildEnvelope(body)));
         } catch (CdcRecordConversionException e) {
             throw e;
         } catch (Exception e) {
@@ -67,13 +77,16 @@ public final class DebeziumJsonConverter implements CdcRecordConverter {
                     "Debezium JSON missing required 'op' field", null);
         }
         CdcOperation op = mapOp(opNode.asText());
-        CdcRow before = CdcRowParser.toCdcRow(body.get("before"));
-        CdcRow after = CdcRowParser.toCdcRow(body.get("after"));
+        CdcRow before = op == CdcOperation.INSERT
+                ? CdcRowParser.toCdcRow(body.get("before"))
+                : CdcRowParser.requireRow(body.get("before"), "before");
+        CdcRow after = op == CdcOperation.DELETE
+                ? CdcRowParser.toCdcRow(body.get("after"))
+                : CdcRowParser.requireRow(body.get("after"), "after");
 
-        JsonNode tsNode = body.get("ts_ms");
-        Instant eventTime = (tsNode != null && !tsNode.isNull())
-                ? Instant.ofEpochMilli(tsNode.asLong())
-                : Instant.EPOCH;
+        // The envelope's own timestamp is connector processing time, not database event time.
+        Optional<Instant> eventTime = "r".equals(opNode.asText()) ? Optional.empty()
+                : SourceEventTime.milliseconds(body.path("source").get("ts_ms"));
 
         String tableName = extractTableName(body);
         int schemaVersion = extractSchemaVersion(body);

@@ -6,12 +6,14 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <numeric>
 #include <new>
 #include <stdexcept>
 #include <utility>
 #include <vector>
 
 #include "TestTempDirectory.h"
+#include "capabilities/artifact/ArtifactRowEligibility.h"
 #include "capabilities/artifact/RowLocatorIndex.h"
 #include "capabilities/artifact/RowLocatorSidecar.h"
 
@@ -44,6 +46,67 @@ class CountingOwner final : public resource::OwnerMemoryResource {
   size_t used_{0};
   size_t peak_{0};
 };
+
+ArtifactSourceScope eligibilityScope() {
+  return {{"index", "generation-1", "immutable-source-1", "cat.db.items", "snapshot-1"},
+      "object-a", "locator-a"};
+}
+
+TEST(ArtifactRowEligibilityTest, ExactSourceScopeAndImmutableOrdinalMask) {
+  pangrova::test::TestTempDirectory directory;
+  const auto path = (directory.path() / "locators").string();
+  const std::vector<uint64_t> positions{23, 0, 17, 7, 9};
+  RowLocatorSidecar::writePhysicalRowPositions(path, positions);
+  CountingOwner owner;
+  {
+    ArtifactRowEligibility eligibility(eligibilityScope(), path, positions.size(), owner, [] {});
+    EXPECT_THROW(eligibility.mask(), std::logic_error);
+    EXPECT_THROW(eligibility.positions(), std::logic_error);
+    EXPECT_THROW(eligibility.add({"immutable-source-2", "cat.db.items", "snapshot-1", "object-a", 17}),
+        std::invalid_argument);
+    EXPECT_THROW(eligibility.add({"immutable-source-1", "cat.db.items", "snapshot-2", "object-a", 17}),
+        std::invalid_argument);
+    EXPECT_THROW(eligibility.add({"immutable-source-1", "cat.db.items", "snapshot-1", "object-b", 17}),
+        std::invalid_argument);
+    EXPECT_EQ(eligibility.eligibleCount(), 0);
+    const EligibleSourceRow first{"immutable-source-1", "cat.db.items", "snapshot-1", "object-a", 17};
+    eligibility.add(first);
+    eligibility.add({"immutable-source-1", "cat.db.items", "snapshot-1", "object-a", 0});
+    EXPECT_THROW(eligibility.add(first), std::runtime_error);
+    EXPECT_THROW(eligibility.add({"immutable-source-1", "cat.db.items", "snapshot-1", "object-a", 999}),
+        std::runtime_error);
+    EXPECT_EQ(eligibility.eligibleCount(), 2);
+    eligibility.seal();
+    eligibility.seal();
+    EXPECT_EQ(std::vector<uint8_t>(eligibility.mask().begin(), eligibility.mask().end()),
+        (std::vector<uint8_t>{0, 1, 1, 0, 0}));
+    EXPECT_EQ(std::vector<uint64_t>(eligibility.positions().begin(), eligibility.positions().end()), positions);
+    EXPECT_THROW(eligibility.add(first), std::logic_error);
+    EXPECT_EQ(eligibility.rowCount(), positions.size());
+    // Positions, sparse inverse pairs and the single ordinal membership array.
+    EXPECT_EQ(owner.used(), positions.size() * (sizeof(uint64_t) + sizeof(uint64_t) + sizeof(size_t) + 1));
+  }
+  EXPECT_EQ(owner.used(), 0);
+}
+
+TEST(ArtifactRowEligibilityTest, AllocationDenialAndCancellationReleaseTheSameOwner) {
+  pangrova::test::TestTempDirectory directory;
+  const auto path = (directory.path() / "locators").string();
+  std::vector<uint64_t> positions(128);
+  std::iota(positions.begin(), positions.end(), uint64_t{0});
+  RowLocatorSidecar::writePhysicalRowPositions(path, positions);
+  CountingOwner bounded(positions.size() * sizeof(uint64_t));
+  EXPECT_THROW(ArtifactRowEligibility(eligibilityScope(), path, positions.size(), bounded, [] {}), std::bad_alloc);
+  EXPECT_EQ(bounded.used(), 0);
+  CountingOwner cancelled;
+  size_t calls = 0;
+  EXPECT_THROW(ArtifactRowEligibility(eligibilityScope(), path, positions.size(), cancelled, [&] {
+    if (++calls == 64) throw std::runtime_error("cancelled");
+  }), std::runtime_error);
+  EXPECT_EQ(cancelled.used(), 0);
+  EXPECT_THROW(ArtifactRowEligibility(eligibilityScope(), path, 0, cancelled, [] {}), std::invalid_argument);
+  EXPECT_EQ(cancelled.used(), 0);
+}
 
 TEST(RowLocatorIndexTest, ContiguousAndGappedPositionsRequireOnlyForwardArray) {
   pangrova::test::TestTempDirectory directory;

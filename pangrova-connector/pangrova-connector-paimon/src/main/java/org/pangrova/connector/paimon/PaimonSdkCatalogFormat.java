@@ -12,6 +12,7 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 import org.pangrova.connector.paimon.read.PaimonRowExtractor;
 import org.pangrova.connector.paimon.schema.PaimonSchemaBuilder;
@@ -25,6 +26,7 @@ import org.pangrova.protocol.catalog.PaimonCatalogFormat;
 import org.pangrova.protocol.catalog.PaimonCatalogProposal;
 import org.pangrova.protocol.catalog.PaimonInitialSchema;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
+import org.pangrova.protocol.catalog.PaimonRetainedFileRead;
 import org.pangrova.protocol.catalog.PaimonStagedObject;
 import org.pangrova.types.value.TypedRow;
 
@@ -188,11 +190,7 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
     @Override public void read(PaimonAcceptedRequest accepted, Iterator<CatalogObjectMembership.Receipt> members,
             Map<String, String> resolvedCatalog, Consumer<PaimonRetainedPublication> requireOwner,
             Consumer<TypedRow> consumer) throws Exception {
-        var location = PaimonObjectStoreCatalog.retainedRoute(resolvedCatalog,
-                accepted.accepted().root().scope().tableRoot());
-        try (var scan = PaimonRetainedFileScan.open(accepted, members, location,
-                () -> ObjectStoreProviders.open(location.profile().type(), getClass().getClassLoader()),
-                requireOwner)) {
+        try (var scan = retainedScan(accepted, members, resolvedCatalog, requireOwner)) {
             var fields = scan.rowType().getFields();
             for (var split : scan.splits()) {
                 scan.read(split, row -> {
@@ -205,6 +203,28 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
                 });
             }
         }
+    }
+
+    @Override public ConnectorReadSelection inspect(PaimonAcceptedRequest accepted,
+            Iterator<CatalogObjectMembership.Receipt> members, Map<String, String> resolvedCatalog,
+            SourceCatalogDeclaration declaration, Consumer<PaimonRetainedPublication> requireOwner,
+            Consumer<PaimonRetainedFileRead.Candidate> visitor) throws Exception {
+        try (var scan = retainedScan(accepted, members, resolvedCatalog, requireOwner)) {
+            var selection = scan.readSelection();
+            for (var split : scan.splits()) {
+                visitor.accept(scan.nativeCandidate(split, declaration));
+            }
+            return selection;
+        }
+    }
+
+    private PaimonRetainedFileScan retainedScan(PaimonAcceptedRequest accepted,
+            Iterator<CatalogObjectMembership.Receipt> members, Map<String, String> resolvedCatalog,
+            Consumer<PaimonRetainedPublication> requireOwner) throws Exception {
+        var location = PaimonObjectStoreCatalog.retainedRoute(resolvedCatalog,
+                accepted.accepted().root().scope().tableRoot());
+        return PaimonRetainedFileScan.open(accepted, members, location,
+                () -> ObjectStoreProviders.open(location.profile().type(), getClass().getClassLoader()), requireOwner);
     }
 
     /** Same official typed SDK request as the REST callback, direct to its local owning transaction. */

@@ -362,6 +362,18 @@
             <scope>test</scope>
         </dependency>
         <dependency>
+            <groupId>com.lancedb</groupId>
+            <artifactId>lance-core</artifactId>
+            <version>0.39.0</version>
+            <scope>test</scope>
+            <exclusions>
+                <exclusion>
+                    <groupId>org.apache.arrow</groupId>
+                    <artifactId>*</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
+        <dependency>
             <groupId>org.pangrova</groupId>
             <artifactId>pangrova-indexing-lifecycle</artifactId>
             <scope>test</scope>

@@ -29,7 +29,8 @@ class CdcFormatDiscoveryTest {
         for (var example : examples) {
             var decoder = registry.get(example.format());
             assertThat(registry.get(example.format())).isSameAs(decoder);
-            var events = decoder.convertBatch(List.of(example.payload().getBytes(StandardCharsets.UTF_8)),
+            var events = decoder.convertBatch(List.of(new org.pangrova.streaming.api.source.SourceRecord(
+                    "fixture", 0, 1, new byte[]{1}, example.payload().getBytes(StandardCharsets.UTF_8), 0)),
                     (payload, error) -> { throw new AssertionError("Rejected valid " + example.format(), error); });
             assertThat(events).allSatisfy(event -> {
                 assertThat(event.tableName()).isEqualTo("inventory.items");

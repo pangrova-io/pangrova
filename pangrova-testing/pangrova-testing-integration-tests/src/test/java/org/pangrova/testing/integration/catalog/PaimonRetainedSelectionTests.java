@@ -51,6 +51,12 @@ final class PaimonRetainedSelectionTests {
     static ConnectorReadSelection verify(DataSource db, PaimonRetainedFileScan reader,
             PaimonRetainedPublication proof, DatasetSourceHold hold, List<DataSplit> splits) throws Exception {
         var selection = reader.readSelection();
+        assertThat(reader.readSelection()).isEqualTo(selection);
+        return verifySelected(db, selection, proof, hold, splits);
+    }
+
+    static ConnectorReadSelection verifySelected(DataSource db, ConnectorReadSelection selection,
+            PaimonRetainedPublication proof, DatasetSourceHold hold, List<DataSplit> splits) throws Exception {
         var schema = selection.schemaIdentity().orElseThrow();
         assertThat(schema.tableIdentity().formatTableUuid()).isEqualTo(proof.root().tableUuid().toString());
         assertThat(schema.tableIdentity().location()).isEqualTo(proof.root().scope().tableRoot());
@@ -73,7 +79,7 @@ final class PaimonRetainedSelectionTests {
 
         var root = proof.root();
         var source = new QualifiedTableName(root.deployment().catalog(), root.schema(), root.table());
-        var relation = compile(db, source, reader);
+        var relation = compile(db, source, selection);
         assertThat(relation.sources()).hasSize(1);
         var scan = relation.sources().get(0);
         assertThat(scan.readBinding()).contains(selection);
@@ -83,7 +89,6 @@ final class PaimonRetainedSelectionTests {
         var expected = relation.sourceSchemas().get(source.toString());
         DatasetSelectedSourceEvidence.requireSelection(hold, scan, expected);
         splits.forEach(split -> DatasetSelectedSourceEvidence.requireSplit(hold, split));
-        assertThat(reader.readSelection()).isEqualTo(selection);
         return selection;
     }
 
@@ -104,11 +109,11 @@ final class PaimonRetainedSelectionTests {
         }
     }
 
-    private static AuthorizedRelation compile(DataSource db, QualifiedTableName source, PaimonRetainedFileScan reader)
+    private static AuthorizedRelation compile(DataSource db, QualifiedTableName source, ConnectorReadSelection selection)
             throws Exception {
         var root = CalciteSchema.createRootSchema(false);
         root.add(source.catalog(), new AbstractSchema()).add(source.schema(), new AbstractSchema())
-                .add(source.table(), MetadataResolvedTable.fromReadBinding(reader::readSelection));
+                .add(source.table(), MetadataResolvedTable.fromReadBinding(() -> selection));
         var compiler = new SqlCompiler(new PangrovaPlanner(root, List.of(source.catalog(), source.schema())),
                 new SubstraitConverter(), new SubstraitPlanSerializer());
 

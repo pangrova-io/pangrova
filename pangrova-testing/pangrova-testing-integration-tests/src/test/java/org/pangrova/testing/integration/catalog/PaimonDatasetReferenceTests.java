@@ -101,7 +101,7 @@ final class PaimonDatasetReferenceTests {
             assertThat(version.state()).isEqualTo(State.PUBLISHING);
             var recovered = restarted.sourceHolds(key).get(0);
             assertThat(recovered).isEqualTo(new SourceHoldStatus(hold, PinState.PINNED));
-            var held = new Held(catalog, retained, version, recovered, proof, owner);
+            var held = new Held(catalog, retained, restarted, version, recovered, proof, owner);
             assertThat(held.restore()).isEqualTo(proof);
             verifyReferenceFailures(held);
             return held;
@@ -202,6 +202,7 @@ final class PaimonDatasetReferenceTests {
     }
 
     record Held(CatalogRegistry catalog, JdbcPaimonRetainedPublications retained,
+            JdbcTrainingDatasetLifecycleStore lifecycle,
             org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version version,
             SourceHoldStatus status, PaimonRetainedPublication proof, SnapshotPinOwner owner) implements AutoCloseable {
         PaimonRetainedPublication restore() {

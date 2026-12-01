@@ -2,6 +2,9 @@ package org.pangrova.persistence.file.postgresql.importing;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -10,6 +13,8 @@ import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.file.api.importing.StageExactPublication;
 import org.pangrova.file.api.importing.StageImportAccess;
 import org.pangrova.file.api.importing.StageImportManifest;
+import org.pangrova.filesystem.api.blob.ManagedFileRevision;
+import org.pangrova.persistence.file.api.importing.StageImportStore;
 import org.pangrova.security.api.exception.AccessDeniedException;
 
 /** Durable append-only physical publication facts; the caller owns the existing Stage transaction and nonce fence. */
@@ -257,6 +262,65 @@ final class JdbcStageExactPublicationRows {
                 if (!rows.next()) throw denied();
             }
         }
+    }
+
+    /**
+     * All-source private emission proof. V214's exact positive relation and original closed-result
+     * digest are mandatory. Identical successful retries collapse only by immutable selected identity;
+     * differently selected revisions or incomplete manifest coverage are not a row plan.
+     */
+    static List<StageImportManifest.JoinedExactCopy> joinedFiles(Connection connection,
+            StageImportStore.State state) throws SQLException {
+        var manifest = state.manifest();
+        var prepared = new HashMap<String, StageImportManifest.CopyReceipt>();
+        for (var receipt : state.prepared()) {
+            manifest.requireReceipt(receipt);
+            if (prepared.putIfAbsent(receipt.sourceSha256(), receipt) != null) throw denied();
+        }
+        var joined = new HashMap<String, StageImportManifest.JoinedExactCopy>();
+        try (var query = connection.prepareStatement("""
+                SELECT DISTINCT a.source_sha256,j.selected_publication_id,r.provider,r.scope_sha256,
+                    r.object_key,ack.version_id,r.content_bytes
+                FROM stage_import_copy_admissions a
+                JOIN stage_import_exact_joined_selections j ON j.nonce_sha256=a.nonce_sha256
+                    AND j.closed_result_sha256=a.closed_result_sha256
+                JOIN stage_import_exact_publication_reservations r ON r.publication_id=j.selected_publication_id
+                JOIN stage_import_exact_publication_acks ack ON ack.publication_id=r.publication_id
+                WHERE a.import_id=? AND a.execution_id=? AND a.manifest_sha256=?
+                    AND a.closed_kind='RESULT' AND a.closed_succeeded AND a.redeemed
+                    AND a.closed_result_sha256=encode(sha256(a.closed_result_bytes),'hex')
+                    AND NOT EXISTS(SELECT 1 FROM stage_import_copy_admissions pending
+                        WHERE pending.import_id=a.import_id AND pending.closed_result_sha256 IS NULL)
+                    AND stage_exact_joined_selection_matches(j.nonce_sha256,j.candidate_publication_id,
+                        j.selected_publication_id)
+                LIMIT ?
+                """)) {
+            query.setObject(1, manifest.importId());
+            query.setString(2, manifest.executionId());
+            query.setString(3, manifest.sha256());
+            query.setInt(4, manifest.sources().size() + 1);
+            try (var rows = query.executeQuery()) {
+                while (rows.next()) {
+                    String source = rows.getString(1);
+                    var receipt = prepared.get(source);
+                    if (receipt == null) throw denied();
+                    var revision = new ExactObjectRevision(StorageType.valueOf(rows.getString(3)), rows.getString(4),
+                            rows.getString(5), rows.getString(6), rows.getLong(7));
+                    var selected = new ManagedFileRevision(rows.getObject(2, UUID.class), receipt.object(),
+                            receipt.mimeType(), revision);
+                    if (joined.putIfAbsent(source, new StageImportManifest.JoinedExactCopy(receipt, selected))
+                            != null) throw denied();
+                }
+            }
+        }
+        var result = new ArrayList<StageImportManifest.JoinedExactCopy>();
+        for (var source : manifest.sources()) {
+            var copy = joined.get(source.sha256());
+            if (copy == null) throw denied();
+            result.add(copy);
+        }
+        if (joined.size() != result.size()) throw denied();
+        return List.copyOf(result);
     }
 
     // The original prepared root is permanent under V187 and excluded from retirement by V200.

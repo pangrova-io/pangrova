@@ -9,15 +9,29 @@ import java.util.List;
 public record CdcRangeIngestResult(
         long consumedRecordCount,
         long decodedEnvelopeCount,
-        List<byte[]> commitFragments) {
+        List<byte[]> commitFragments,
+        List<CdcRangeEventTimeEvidence> rangeEvidence) {
 
     public CdcRangeIngestResult {
         if (consumedRecordCount < 0 || decodedEnvelopeCount < 0) {
             throw new IllegalArgumentException("CDC ingest counts must be non-negative");
         }
+        rangeEvidence = List.copyOf(rangeEvidence);
+        requireEvidenceCounts(rangeEvidence, consumedRecordCount, decodedEnvelopeCount);
         commitFragments = commitFragments == null
                 ? List.of()
                 : commitFragments.stream().map(byte[]::clone).toList();
+    }
+
+    private static void requireEvidenceCounts(List<CdcRangeEventTimeEvidence> ranges, long consumed, long decoded) {
+        long actualConsumed = ranges.stream().mapToLong(CdcRangeEventTimeEvidence::consumedRecords)
+                .reduce(0L, Math::addExact);
+        long actualDecoded = ranges.stream().mapToLong(CdcRangeEventTimeEvidence::decodedEnvelopes)
+                .reduce(0L, Math::addExact);
+        if (ranges.isEmpty() || actualConsumed != consumed || actualDecoded != decoded
+                || ranges.stream().map(CdcRangeEventTimeEvidence::range).distinct().count() != ranges.size()) {
+            throw new IllegalArgumentException("CDC range evidence must match exactly the consumed and decoded counts");
+        }
     }
 
     @Override

@@ -5,6 +5,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.RelativeObjectPath;
 import org.pangrova.common.file.StageSourceSelection;
 import org.pangrova.filesystem.api.blob.BlobObjectId;
+import org.pangrova.filesystem.api.blob.ManagedFileRevision;
 
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
@@ -100,6 +101,17 @@ public record StageImportManifest(UUID importId, String tenantId, String princip
                     || !Sha256Digests.isSha256Hex(governedFileUri.substring(prefix.length(),
                             prefix.length() + 64))) {
                 throw new IllegalArgumentException("Verified FILE URI differs from its immutable content receipt");
+            }
+        }
+    }
+
+    /** A selected exact revision for one original source. The value alone does not establish a joined task. */
+    public record JoinedExactCopy(CopyReceipt receipt, ManagedFileRevision revision) {
+        public JoinedExactCopy {
+            Objects.requireNonNull(receipt);
+            Objects.requireNonNull(revision);
+            if (!receipt.object().equals(revision.object()) || !receipt.mimeType().equals(revision.mimeType())) {
+                throw new IllegalArgumentException("Exact FILE selection differs from its original content receipt");
             }
         }
     }

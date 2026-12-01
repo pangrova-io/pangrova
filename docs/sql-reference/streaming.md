@@ -170,6 +170,10 @@ Dynamic Table; unsupported changes fail rather than trigger a hidden full refres
 `PT0S` is rejected. Manage the object using `ALTER DYNAMIC TABLE`, `DROP DYNAMIC TABLE`,
 `DESCRIBE DYNAMIC TABLE` and `SHOW DYNAMIC TABLES`. Scheduling is interval-driven,
 not watermark-driven; refreshed snapshots describe final state, not a CDC event log.
+The CDC ingestion path does not infer a watermark from offsets, processing
+time, or publication age. Event-time watermark advancement remains separately
+qualified and is not implied by a successfully committed source range.
+
 
 ### CREATE DYNAMIC TABLE
 

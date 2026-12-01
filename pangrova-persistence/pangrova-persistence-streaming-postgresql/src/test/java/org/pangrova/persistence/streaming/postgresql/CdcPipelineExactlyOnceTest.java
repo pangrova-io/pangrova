@@ -1,5 +1,7 @@
 package org.pangrova.persistence.streaming.postgresql;
 
+import org.pangrova.streaming.api.cdc.CdcDecodedRecord;
+
 import org.pangrova.testing.testkit.constants.TestObservability;
 
 import org.pangrova.common.concurrency.BackoffStrategy;
@@ -54,7 +56,6 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.BiConsumer;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -143,21 +144,13 @@ class CdcPipelineExactlyOnceTest extends org.pangrova.testing.testkit.ContainerT
         public String formatId() { return "fake-json"; }
 
         @Override
-        public CdcEnvelope deserialize(byte[] payload) {
-            return new CdcEnvelope(
+        public CdcDecodedRecord decode(SourceRecord record) {
+            return CdcDecodedRecord.data(java.util.List.of(new CdcEnvelope(
                 CdcOperation.INSERT, TARGET_TABLE, null, null,
-                Instant.now(), 1, Map.of());
+                java.util.Optional.of(Instant.now()), 1, Map.of())));
         }
 
-        @Override
-        public List<CdcEnvelope> convertBatch(List<byte[]> payloads,
-                                               BiConsumer<byte[], Exception> deadLetter) {
-            List<CdcEnvelope> results = new ArrayList<>();
-            for (byte[] p : payloads) {
-                results.add(deserialize(p));
-            }
-            return results;
-        }
+
     }
 
     static class FakeWriteSink implements CdcWriteSink {

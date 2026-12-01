@@ -8,6 +8,7 @@
 #include <functional>
 #include <limits>
 #include <optional>
+#include <span>
 #include <string>
 
 #include "engine/resource/OwnerMemoryResource.h"
@@ -33,6 +34,7 @@ class RowLocatorIndex final {
             const std::function<void()>& checkpoint);
 
   size_t size() const noexcept { return positions_.size(); }
+  std::span<const uint64_t> positions() const noexcept { return positions_; }
   uint64_t positionForNode(size_t node) const { return positions_.at(node); }
   std::optional<size_t> nodeForPosition(uint64_t position) const {
     if (order_ == Order::CONTIGUOUS) {

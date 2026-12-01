@@ -47,6 +47,13 @@ public interface StageImportStore {
     /** Current private evidence resolver: only an actual closed joined exact result and its retained winner. */
     ManagedFileRevision requireJoinedExactFile(StageImportAccess.Request request, UserIdentity identity,
             ExecutionAnchor anchor);
+    /**
+     * Current private row emission evidence for every immutable manifest source. Resolves original
+     * joined selections under the current Stage owner, without retaining or reconstructing Worker tickets.
+     * This is not accepted table membership, a child write permit, or a read grant.
+     */
+    List<StageImportManifest.JoinedExactCopy> requireJoinedExactFiles(UUID id, String manifestSha256,
+            UserIdentity identity, ExecutionAnchor anchor);
     /** Records actual managed readback and governed FILE mint proof. */
     StageImportManifest.VerifiedCopy verify(StageImportAccess.Request request, StageImportManifest.VerifiedCopy receipt,
             UserIdentity identity, ExecutionAnchor anchor);

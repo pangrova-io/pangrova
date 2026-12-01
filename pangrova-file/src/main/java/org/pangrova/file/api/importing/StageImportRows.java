@@ -1,15 +1,20 @@
 package org.pangrova.file.api.importing;
 
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.filesystem.api.blob.ManagedFileCapabilitySigner;
 
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
@@ -33,9 +38,34 @@ public final class StageImportRows {
         }
     }
 
-    /** Immutable deterministic execution and byte identities. */
+    /** Canonical named FILE struct values in the immutable source sequence; no provider route is exposed. */
+    public record FileRow(String sourceSha256, String uri, String mimeType, long sizeBytes,
+                          String checksum, Instant createdAt) {
+        private static FileRow from(StageImportManifest.CopyReceipt receipt, String uri, Instant createdAt) {
+            return new FileRow(receipt.sourceSha256(), uri, receipt.mimeType(), receipt.object().size(),
+                    receipt.object().checksum(), createdAt.truncatedTo(ChronoUnit.MICROS));
+        }
+
+        @Override public String toString() {
+            return "FileRow[size=" + sizeBytes + ", identity=REDACTED]";
+        }
+    }
+
+    /** Immutable deterministic execution, row values and byte identities. The plan is not a write permit. */
     public record Plan(String childExecutionId, String sql, String rowManifestSha256, String sqlSha256,
-                       int expectedRows) {}
+                       List<FileRow> rows) {
+        public Plan {
+            rows = List.copyOf(rows);
+        }
+
+        @Override public List<FileRow> rows() { return List.copyOf(rows); }
+
+        public int expectedRows() { return rows.size(); }
+
+        @Override public String toString() {
+            return "StageImportRows.Plan[expectedRows=" + rows.size() + ", identity=REDACTED]";
+        }
+    }
 
     /** Stable child identity is never regenerated on restart. */
     public static String childExecutionId(UUID importId) {
@@ -57,39 +87,64 @@ public final class StageImportRows {
     public static Plan plan(StageImportManifest manifest, List<StageImportManifest.VerifiedCopy> verified,
                             Set<String> joinedSources, Target target) {
         Objects.requireNonNull(manifest);
-        Objects.requireNonNull(target);
-        var bySource = new HashMap<String, StageImportManifest.VerifiedCopy>();
+        var bySource = new HashMap<String, FileRow>();
         for (var copy : verified) {
             manifest.requireReceipt(copy.receipt());
-            if (bySource.putIfAbsent(copy.receipt().sourceSha256(), copy) != null) {
+            var row = FileRow.from(copy.receipt(), copy.governedFileUri(), manifest.discoveredAt());
+            if (bySource.putIfAbsent(row.sourceSha256(), row) != null) {
                 throw new IllegalArgumentException("Duplicate Stage receipt");
             }
         }
-        if (bySource.size() != manifest.sources().size() || !bySource.keySet().equals(joinedSources)) {
+        if (!bySource.keySet().equals(joinedSources)) {
             throw new IllegalArgumentException("Stage row emission requires all exact joined sources");
         }
+        return emit(manifest, target, bySource);
+    }
+
+    /** Private exact row projection of actual joined evidence supplied by current Stage authority. */
+    public static Plan exactPlan(StageImportManifest manifest, List<StageImportManifest.JoinedExactCopy> joined,
+                           ManagedFileCapabilitySigner signer, Target target) {
+        Objects.requireNonNull(manifest);
+        Objects.requireNonNull(signer);
+        var bySource = new HashMap<String, FileRow>();
+        for (var copy : joined) {
+            manifest.requireReceipt(copy.receipt());
+            var reference = signer.exactReference(copy.revision());
+            var row = FileRow.from(copy.receipt(), reference.uri(), manifest.discoveredAt());
+            if (bySource.putIfAbsent(row.sourceSha256(), row) != null) {
+                throw new IllegalArgumentException("Duplicate Stage exact joined source");
+            }
+        }
+        return emit(manifest, target, bySource);
+    }
+
+    private static Plan emit(StageImportManifest manifest, Target target, Map<String, FileRow> bySource) {
+        Objects.requireNonNull(target);
+        if (bySource.size() != manifest.sources().size()) {
+            throw new IllegalArgumentException("Stage row emission requires all exact joined sources");
+        }
+        var rows = new ArrayList<FileRow>();
         var sql = new StringBuilder("INSERT INTO ").append(identifier(target.catalog())).append('.')
                 .append(identifier(target.schema())).append('.').append(identifier(target.table()))
                 .append(" (").append(identifier(target.fileColumn())).append(") VALUES ");
         try (var bytes = new ByteArrayOutputStream(); var digest = new DataOutputStream(bytes)) {
             digest.writeInt(1);
             digest.writeInt(manifest.sources().size());
-            String createdAt = CREATED_AT.format(manifest.discoveredAt());
-            boolean first = true;
             for (var source : manifest.sources()) {
-                var copy = Objects.requireNonNull(bySource.get(source.sha256()));
-                var receipt = copy.receipt();
-                text(digest, source.sha256());
-                text(digest, copy.governedFileUri());
-                text(digest, receipt.mimeType());
-                digest.writeLong(receipt.object().size());
-                text(digest, receipt.object().checksum());
+                var row = bySource.get(source.sha256());
+                if (row == null) throw new IllegalArgumentException("Stage row emission lacks an exact source");
+                String createdAt = CREATED_AT.format(row.createdAt());
+                text(digest, row.sourceSha256());
+                text(digest, row.uri());
+                text(digest, row.mimeType());
+                digest.writeLong(row.sizeBytes());
+                text(digest, row.checksum());
                 text(digest, createdAt);
-                if (!first) sql.append(',');
-                first = false;
-                sql.append("(STRUCT(").append(literal(copy.governedFileUri())).append(',')
-                        .append(literal(receipt.mimeType())).append(',').append(receipt.object().size()).append(',')
-                        .append(literal(receipt.object().checksum())).append(",TIMESTAMP ")
+                if (!rows.isEmpty()) sql.append(',');
+                rows.add(row);
+                sql.append("(STRUCT(").append(literal(row.uri())).append(',')
+                        .append(literal(row.mimeType())).append(',').append(row.sizeBytes()).append(',')
+                        .append(literal(row.checksum())).append(",TIMESTAMP ")
                         .append(literal(createdAt)).append("))");
             }
             String rendered = sql.toString();
@@ -97,8 +152,7 @@ public final class StageImportRows {
                 throw new IllegalArgumentException("Stage child SQL exceeds the bounded submission size");
             }
             return new Plan(childExecutionId(manifest.importId()), rendered,
-                    Sha256Digests.sha256Hex(bytes.toByteArray()), Sha256Digests.sha256Hex(rendered),
-                    manifest.sources().size());
+                    Sha256Digests.sha256Hex(bytes.toByteArray()), Sha256Digests.sha256Hex(rendered), rows);
         } catch (IOException impossible) {
             throw new IllegalStateException("Cannot render Stage row manifest", impossible);
         }

@@ -56,11 +56,11 @@ class IndexSelectedTextCorpusIntegrationTest {
             var table = catalog.createTable(TableIdentifier.of("db", "documents"), SCHEMA);
             Map<String, List<Document>> expected = new HashMap<>();
             for (int object = 0; object < OBJECT_ROWS.length; object++) {
-                append(table, object, OBJECT_ROWS[object], expected);
+                append(table, object, OBJECT_ROWS[object], false, expected);
             }
             var connector = new IcebergConnector("cat", catalog, new HadoopFileIO(conf), Set.of());
             var selected = SelectedIcebergCorpus.capture(connector, TABLE, "selected-text-corpus");
-            append(table, OBJECT_ROWS.length, 80, expected);
+            append(table, OBJECT_ROWS.length, 80, false, expected);
             var later = SelectedIcebergCorpus.capture(connector, TABLE, "later-text-corpus");
             assertThat(later.snapshot()).isNotEqualTo(selected.snapshot());
             assertThat(later.objects()).hasSize(selected.objects().size() + 1);
@@ -78,7 +78,48 @@ class IndexSelectedTextCorpusIntegrationTest {
         }
     }
 
-    private static void append(Table table, int object, int rows, Map<String, List<Document>> expected) throws Exception {
+    @Test
+    void selectedTextCorpusEvolutionIncludesRetainedNewRemovedAndEmptyFiles() throws Exception {
+        exerciseEvolution(null);
+    }
+
+    void exerciseEvolution(Path exportDirectory) throws Exception {
+        var conf = new Configuration();
+        try (var catalog = new HadoopCatalog(conf, directory.resolve("warehouse").toUri().toString())) {
+            catalog.createNamespace(Namespace.of("db"));
+            var table = catalog.createTable(TableIdentifier.of("db", "documents"), SCHEMA);
+            Map<String, List<Document>> expected = new HashMap<>();
+            for (int object = 0; object < OBJECT_ROWS.length; object++) {
+                append(table, object, OBJECT_ROWS[object], false, expected);
+            }
+            var connector = new IcebergConnector("cat", catalog, new HadoopFileIO(conf), Set.of());
+            var before = SelectedIcebergCorpus.capture(connector, TABLE, "before-text-evolution");
+            var oldCorpus = readSelected(table, before, expected);
+            String removed = before.objects().get(0).getDataObjectId();
+            append(table, 3, 80, false, expected);
+            append(table, 4, 32, true, expected);
+            table.newDelete().deleteFile(removed).validateFilesExist().commit();
+            var target = SelectedIcebergCorpus.capture(connector, TABLE, "target-text-evolution");
+            var targetCorpus = readSelected(table, target, expected);
+            assertThat(target.snapshot()).isNotEqualTo(before.snapshot());
+            assertThat(oldCorpus).hasSize(3);
+            assertThat(targetCorpus).hasSize(4);
+            assertThat(targetCorpus.stream().map(ObjectDocuments::object).toList())
+                    .doesNotContain(removed).containsAll(oldCorpus.stream().skip(1).map(ObjectDocuments::object)
+                            .toList());
+            assertThat(targetCorpus.stream().filter(object -> object.documents().isEmpty()).toList())
+                    .singleElement().satisfies(object -> assertThat(object.physicalRows()).isEqualTo(32));
+            assertThat(targetCorpus.stream().mapToLong(object -> object.documents().size()).sum())
+                    .isEqualTo(338);
+            if (exportDirectory != null) {
+                writeCorpus(exportDirectory.resolve("before-text-corpus.txt"), before, oldCorpus);
+                writeCorpus(exportDirectory.resolve("target-text-corpus.txt"), target, targetCorpus);
+            }
+        }
+    }
+
+    private static void append(Table table, int object, int rows, boolean nullBodies,
+                               Map<String, List<Document>> expected) throws Exception {
         String path = table.location() + "/data/documents-" + object + ".parquet";
         List<Document> documents = new ArrayList<>();
         try (var writer = Parquet.write(table.io().newOutputFile(path)).schema(SCHEMA)
@@ -87,7 +128,7 @@ class IndexSelectedTextCorpusIntegrationTest {
                 var record = GenericRecord.create(SCHEMA);
                 long id = (long) object * 1000 + row;
                 String category = row % 17 == 0 ? null : row % 7 == 1 ? "keep" : "drop";
-                String text = body(row, object);
+                String text = nullBodies ? null : body(row, object);
                 record.setField("id", id);
                 record.setField("category", category);
                 record.setField("body", text);

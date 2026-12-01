@@ -1,5 +1,9 @@
 package org.pangrova.testing.integration.catalog;
 
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.State;
+import org.pangrova.protocol.source.ExactSourceReadContract;
+import org.pangrova.protocol.catalog.PaimonRetainedFileRead;
+import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonRetainedPublications;
 import com.aliyun.sdk.service.oss2.hash.CRC64;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -45,6 +49,7 @@ import java.io.ByteArrayInputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -195,6 +200,12 @@ class PaimonAuthoritativeCatalogFactoryIntegrationTest {
         assertThat(count(db, "paimon_catalog_publications")).isEqualTo(2);
         var nextOwner = new SnapshotPinOwner(UUID.randomUUID().toString(), 0, "second-retained");
         restarted.pin(second, nextOwner);
+        verifyRetainedReads(db, wire, deployment, first, second, owner, nextOwner, table, drafts);
+    }
+
+    private static void verifyRetainedReads(DataSource db, OssVersionedObjectFixture wire,
+            SourceCatalogDeployment deployment, PaimonRetainedPublication first, PaimonRetainedPublication second,
+            SnapshotPinOwner owner, SnapshotPinOwner nextOwner, UUID table, Path drafts) throws Exception {
         var reopened = discover(db).open(deployment);
         var historical = new ArrayList<Long>();
         reopened.read(first.reference(), owner, row -> historical.add(row.getLong("id")));
@@ -203,6 +214,7 @@ class PaimonAuthoritativeCatalogFactoryIntegrationTest {
         reopened.read(second.reference(), nextOwner, row -> live.add(row.getLong("id")));
         assertThat(live).hasSize(2).contains(101L);
         assertThat(live).containsAnyOf(202L, 303L);
+        verifyDatasetInspection(db, reopened, first);
         assertThat(wire.requests()).noneMatch(req -> "DELETE".equals(req.method()));
         assertThat(wire.requests()).allSatisfy(request -> {
             assertThat(request.authorization()).startsWith("OSS4-HMAC-SHA256").contains("cn-hangzhou");
@@ -235,6 +247,58 @@ class PaimonAuthoritativeCatalogFactoryIntegrationTest {
         reopened.revoke(second, nextOwner);
         try (var remaining = Files.list(drafts)) {
             assertThat(remaining).isEmpty();
+        }
+    }
+
+    private static void verifyDatasetInspection(DataSource db, PaimonAuthoritativeCatalogFactory.Catalog catalog,
+            PaimonRetainedPublication publication) throws Exception {
+        var retained = new JdbcPaimonRetainedPublications(db);
+        try (var held = PaimonDatasetReferenceTests.enroll(db, retained, publication)) {
+            var restored = held.restore();
+            assertThat(restored).isEqualTo(publication);
+            var selected = new ArrayList<PaimonRetainedFileRead>();
+            var declaration = catalog.inspect(restored.reference(), held.owner(), selected::add);
+            assertThat(selected).hasSize(1).allMatch(file -> file.publication().equals(publication));
+            var splits = selected.stream().map(file -> file.candidate().descriptor()).toList();
+            PaimonRetainedSelectionTests.verifySelected(db, declaration, publication, held.status().hold(), splits);
+            for (var split : splits) {
+                assertThatThrownBy(() -> ExactSourceReadContract.requireOrdinaryReaderSupported(split))
+                        .isInstanceOf(IllegalArgumentException.class);
+            }
+            var restarted = discover(db).open(publication.root().deployment());
+            var replay = new ArrayList<PaimonRetainedFileRead>();
+            assertThat(restarted.inspect(restored.reference(), held.owner(), replay::add)).isEqualTo(declaration);
+            assertThat(replay).containsExactlyElementsOf(selected);
+
+            // Final current-owner proof is mandatory even when the last candidate was already visited.
+            var interrupted = SnapshotPinOwner.forTrainingDataset(
+                    org.pangrova.common.crypto.Sha256Digests.sha256Hex("interrupted-" + publication.fingerprint()));
+            restarted.pin(publication, interrupted);
+            var visited = new java.util.concurrent.atomic.AtomicInteger();
+            assertThatThrownBy(() -> restarted.inspect(restored.reference(), interrupted, file -> {
+                visited.incrementAndGet();
+                restarted.revoke(publication, interrupted);
+            })).isInstanceOf(IllegalStateException.class);
+            assertThat(visited).hasValue(1);
+            assertThatThrownBy(() -> restarted.inspect(restored.reference(), interrupted, file -> {
+                throw new AssertionError("No metadata for a previously revoked owner");
+            })).isInstanceOf(IllegalStateException.class);
+
+            // Retire only this disposable Dataset's original exact V177/V180 owner under V208.
+            var lifecycle = held.lifecycle();
+            var key = held.version().definition().key();
+            lifecycle.retire(key, Instant.now());
+            var expired = held.version().definition().retentionUntil().plusSeconds(1);
+            var claims = lifecycle.claimSourceReleases(key, expired);
+            assertThat(claims).singleElement().satisfies(claim -> {
+                assertThat(claim.hold()).isEqualTo(held.status().hold());
+                restarted.revoke(publication, held.owner());
+                lifecycle.acknowledgeSourceRelease(claim, expired);
+            });
+            assertThat(lifecycle.find(key).orElseThrow().state()).isEqualTo(State.RETIRED);
+            assertThatThrownBy(() -> restarted.inspect(restored.reference(), held.owner(), file -> {
+                throw new AssertionError("Retired Dataset must not receive metadata");
+            })).isInstanceOf(IllegalStateException.class);
         }
     }
 

@@ -4,13 +4,16 @@ import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.SourceUnavailableException;
 import org.pangrova.streaming.api.cdc.CdcEnvelope;
+import org.pangrova.streaming.api.cdc.CdcDecodedRecord;
 import org.pangrova.streaming.api.cdc.CdcRecordConverter;
 import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
 import org.pangrova.streaming.api.source.CdcSourceReader;
 import org.pangrova.streaming.api.source.SourceRecord;
 import org.pangrova.streaming.exception.CdcIngestCancelledException;
 
+import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Optional;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -30,7 +33,8 @@ import java.util.function.BooleanSupplier;
 @Experimental
 public final class CdcRangeIngestor {
     private static final long MAX_ORDERED_BATCH_BYTES = 16L * 1024 * 1024;
-    private static final long MAX_ORDERED_BATCH_RECORDS = 10_000;
+    private static final long MAX_ORDERED_RANGE_OFFSETS = 10_000;
+    private static final int MAX_DECODED_ROWS_PER_BATCH = 10_000;
 
     private final CdcRangeIngestSpec spec;
     private final CdcSourceReader reader;
@@ -61,30 +65,26 @@ public final class CdcRangeIngestor {
     public CdcRangeIngestResult ingest(boolean orderedRange) {
         if (orderedRange && (spec.ranges().size() != 1
                 || spec.ranges().get(0).endOffset() - spec.ranges().get(0).startOffset()
-                        > MAX_ORDERED_BATCH_RECORDS)) {
+                        > MAX_ORDERED_RANGE_OFFSETS)) {
             throw new IllegalArgumentException("CDC ordered staging requires one range of at most 10000 offsets");
         }
-        List<CdcEnvelope> ordered = new ArrayList<>();
-        long bytes = 0;
+        var staging = new Staging(orderedRange);
         Map<TopicPartitionOffset, List<Cursor>> cursors = new HashMap<>();
         Map<TopicPartitionOffset, Long> starts = new HashMap<>();
-        int cursorCount = 0;
+        List<Cursor> orderedCursors = new ArrayList<>();
         for (CdcTaskRange range : spec.ranges()) {
-            cursors.computeIfAbsent(range.partitionKey(), ignored -> new ArrayList<>())
-                    .add(new Cursor(range));
+            Cursor cursor = new Cursor(range);
+            cursors.computeIfAbsent(range.partitionKey(), ignored -> new ArrayList<>()).add(cursor);
             starts.putIfAbsent(range.partitionKey(), range.startOffset());
-            cursorCount++;
+            orderedCursors.add(cursor);
         }
         reader.seekToOffsets(Map.copyOf(starts));
 
-        long consumed = 0;
-        long decoded = 0;
-        List<byte[]> fragments = new ArrayList<>();
         Set<Cursor> completed = new HashSet<>();
         long lastProgress = System.nanoTime();
         long idleNanos = spec.idleTimeout().toNanos();
 
-        while (completed.size() < cursorCount) {
+        while (completed.size() < orderedCursors.size()) {
             requireNotCancelled();
             List<SourceRecord> batch = reader.pollBatch(
                     spec.maxRecordsPerPoll(), spec.pollTimeout());
@@ -101,74 +101,104 @@ public final class CdcRangeIngestor {
                 }
                 continue;
             }
-            List<CdcEnvelope> envelopes = new ArrayList<>();
             boolean progressed = false;
             for (SourceRecord record : batch) {
-                List<Cursor> partitionCursors = cursors.get(
-                        new TopicPartitionOffset(record.topic(), record.partition()));
-                if (partitionCursors == null) {
-                    continue;
-                }
-                for (Cursor cursor : partitionCursors) {
-                    if (completed.contains(cursor)) {
-                        continue;
-                    }
-                    if (record.offset() < cursor.startOffset) {
-                        break;
-                    }
-                    if (record.offset() >= cursor.endOffset) {
-                        completed.add(cursor);
-                        progressed = true;
-                        continue;
-                    }
-                    if (record.offset() < cursor.nextOffset) {
-                        break;
-                    }
-                    if (record.offset() > cursor.nextOffset) {
-                        // Source logs may contain compaction gaps inside one admitted interval.
-                        cursor.nextOffset = record.offset();
-                    }
-                    if (record.value() == null) {
-                        throw new IllegalStateException(
-                                "CDC record has no payload at " + cursor.key + "@" + record.offset());
-                    }
-                    if (orderedRange) {
-                        bytes += record.value().length;
-                        if (bytes > MAX_ORDERED_BATCH_BYTES) {
-                            throw new IllegalArgumentException("CDC ordered range exceeds its payload limit");
-                        }
-                    }
-                    CdcEnvelope envelope = Objects.requireNonNull(
-                            converter.deserialize(record.value()),
-                            "CDC converter returned a null envelope");
-                    envelopes.add(envelope);
-                    consumed++;
-                    decoded++;
-                    cursor.nextOffset = record.offset() + 1;
+                if (consumeRecord(record, cursors, completed, staging)) {
                     progressed = true;
-                    if (cursor.nextOffset >= cursor.endOffset) {
-                        completed.add(cursor);
-                    }
-                    break;
                 }
             }
-            if (!envelopes.isEmpty()) {
-                requireNotCancelled();
-                if (orderedRange) {
-                    ordered.addAll(envelopes);
-                } else {
-                    stage(envelopes, fragments);
-                }
-            }
+            staging.finishPoll();
             if (progressed) {
                 lastProgress = System.nanoTime();
             }
         }
-        if (orderedRange) {
-            requireNotCancelled();
-            stage(ordered, fragments);
+        staging.flush();
+        var evidence = orderedCursors.stream().map(Cursor::evidence).toList();
+        long consumed = evidence.stream().mapToLong(CdcRangeEventTimeEvidence::consumedRecords).sum();
+        long decoded = evidence.stream().mapToLong(CdcRangeEventTimeEvidence::decodedEnvelopes).sum();
+        return new CdcRangeIngestResult(consumed, decoded, staging.fragments, evidence);
+    }
+
+    private boolean consumeRecord(SourceRecord record, Map<TopicPartitionOffset, List<Cursor>> cursors,
+            Set<Cursor> completed, Staging staging) {
+        var partitionCursors = cursors.get(new TopicPartitionOffset(record.topic(), record.partition()));
+        if (partitionCursors == null) {
+            return false;
         }
-        return new CdcRangeIngestResult(consumed, decoded, fragments);
+        boolean progressed = false;
+        for (Cursor cursor : partitionCursors) {
+            if (completed.contains(cursor)) {
+                continue;
+            }
+            if (record.offset() < cursor.startOffset) {
+                break;
+            }
+            if (record.offset() >= cursor.endOffset) {
+                completed.add(cursor);
+                progressed = true;
+                continue;
+            }
+            if (record.offset() < cursor.nextOffset) {
+                break;
+            }
+            // Source logs may contain compaction gaps inside one admitted interval.
+            staging.accept(record, cursor);
+            cursor.nextOffset = record.offset() + 1;
+            if (cursor.nextOffset >= cursor.endOffset) {
+                completed.add(cursor);
+            }
+            return true;
+        }
+        return progressed;
+    }
+
+    /** Bounded complete-record staging shared by the independent and ordered connector paths. */
+    private final class Staging {
+        private final boolean ordered;
+        private final List<CdcEnvelope> pending = new ArrayList<>();
+        private final List<byte[]> fragments = new ArrayList<>();
+        private long orderedBytes;
+
+        private Staging(boolean ordered) {
+            this.ordered = ordered;
+        }
+
+        private void accept(SourceRecord record, Cursor cursor) {
+            if (ordered && record.value() != null) {
+                orderedBytes += record.value().length;
+                if (orderedBytes > MAX_ORDERED_BATCH_BYTES) {
+                    throw new IllegalArgumentException("CDC ordered range exceeds its payload limit");
+                }
+            }
+            CdcDecodedRecord result = Objects.requireNonNull(converter.decode(record),
+                    "CDC converter returned a null record").requireSourceRecord(record);
+            var changes = result.envelopes();
+            if (changes.size() > MAX_DECODED_ROWS_PER_BATCH) {
+                throw new IllegalArgumentException("CDC source record exceeds its decoded row limit");
+            }
+            if (pending.size() + changes.size() > MAX_DECODED_ROWS_PER_BATCH) {
+                if (ordered) {
+                    throw new IllegalArgumentException("CDC ordered range exceeds its decoded row limit");
+                }
+                flush();
+            }
+            pending.addAll(changes);
+            cursor.observe(result);
+        }
+
+        private void finishPoll() {
+            if (!ordered) {
+                flush();
+            }
+        }
+
+        private void flush() {
+            if (!pending.isEmpty()) {
+                requireNotCancelled();
+                stage(pending, fragments);
+                pending.clear();
+            }
+        }
     }
 
     private void stage(List<CdcEnvelope> envelopes, List<byte[]> fragments) {
@@ -216,16 +246,47 @@ public final class CdcRangeIngestor {
     }
 
     private static final class Cursor {
+        private final CdcTaskRange range;
         private final TopicPartitionOffset key;
         private final long startOffset;
         private final long endOffset;
         private long nextOffset;
+        private long consumed;
+        private long controls;
+        private long decoded;
+        private long missing;
+        private Instant earliest;
+        private Instant latest;
 
         private Cursor(CdcTaskRange range) {
+            this.range = range;
             this.key = range.partitionKey();
             this.startOffset = range.startOffset();
             this.endOffset = range.endOffset();
             this.nextOffset = range.startOffset();
+        }
+
+        private void observe(CdcDecodedRecord result) {
+            consumed++;
+            if (result.kind() != CdcDecodedRecord.Kind.DATA_CHANGE) {
+                controls++;
+            }
+            for (CdcEnvelope envelope : result.envelopes()) {
+                decoded++;
+                var time = envelope.eventTime();
+                if (time.isEmpty()) {
+                    missing++;
+                } else {
+                    Instant actual = time.orElseThrow();
+                    if (earliest == null || actual.isBefore(earliest)) earliest = actual;
+                    if (latest == null || actual.isAfter(latest)) latest = actual;
+                }
+            }
+        }
+
+        private CdcRangeEventTimeEvidence evidence() {
+            return new CdcRangeEventTimeEvidence(range, consumed, controls, decoded, missing,
+                    Optional.ofNullable(earliest), Optional.ofNullable(latest));
         }
     }
 }

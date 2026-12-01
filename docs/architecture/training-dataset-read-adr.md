@@ -75,6 +75,17 @@ original acquire never acknowledged; a delayed acquire is rejected. Historical
 revocation remains exact after a catalog name is reused. Revoking one logical owner
 does not delete publication objects or release a permanent SDK tag.
 
+The V215 authoritative Paimon host uses the same admitted immutable SDK input for
+retained row reads and for private selected-schema/file inspection. Every SDK
+file candidate is joined to its exact persisted membership ordinal and current
+catalog declaration under the same V180 owner. An interrupted inspection may
+have observed metadata but cannot return a complete coverage result, read lease,
+or dispatch grant; the host revalidates the owner and deployment before return.
+A historical Dataset owner can therefore reopen the same selected schema and
+candidate file versions after later appends. Ordinary connector/Native dispatch
+still rejects this retained private selection; public Dataset Paimon enrollment
+and data execution require separate protected compiler and runtime qualification.
+
 The private format adapter can validate the exact typed SDK request and attach a
 permanent tag to an already exclusively owned physical main-branch table. Its
 reserved tag namespace is not available to ordinary Pangrova create/drop-tag SQL or create/delete-tag and rollback procedures.
